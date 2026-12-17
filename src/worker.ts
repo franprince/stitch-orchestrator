@@ -31,12 +31,17 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.sha === sha
   );
 }
-export function allowed(path: string) {
+export function allowed(path: string, repo?: Repo) {
+  if (
+    (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
+    repo !== "brave-video-downloader"
+  )
+    return false;
   return (
-    /^(src|app|apps|packages|tests?|e2e|docs|components|lib)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json)$/.test(
+    /^(src|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
       path,
     ) &&
-    !/(^|\/)(api|auth|billing|payments?|checkout|admin|migrations?|security|server|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|docker|database|password/i.test(
+    !/(^|\/)(api|auth|billing|payments?|checkout|admin|migrations?|security|server|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|database|password/i.test(
       path,
     )
   );
@@ -59,7 +64,7 @@ export function validResult(b: Batch, c: any) {
     c.files.every(
       (f: any) =>
         paths.has(f.filename) &&
-        allowed(f.filename) &&
+        allowed(f.filename, b.repo) &&
         !f.previous_filename &&
         typeof f.patch === "string",
     ) &&
@@ -166,7 +171,9 @@ export class Worker {
         files.length !== p.changed_files ||
         files.some(
           (f: any) =>
-            !allowed(f.filename) || f.previous_filename || seen.has(f.filename),
+            !allowed(f.filename, r) ||
+            f.previous_filename ||
+            seen.has(f.filename),
         )
       )
         continue;

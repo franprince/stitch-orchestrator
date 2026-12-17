@@ -61,6 +61,29 @@ export async function monitor(x: Release, api: API) {
     )
       ? "done"
       : "monitoring";
+  if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
+    const file = workflows[x.repo];
+    const run = runs.find(
+      (r: any) =>
+        r.path === ".github/workflows/" + file && r.conclusion === "success",
+    );
+    if (!run) return "monitoring";
+    const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+    const expected =
+      x.repo === "brave-video-downloader"
+        ? ["Koma tests", "Publish Koma"]
+        : ["verify", "Production health"];
+    return expected.every((name) =>
+      jobs.jobs.some(
+        (j: any) =>
+          j.head_sha === merged &&
+          j.name === name &&
+          j.conclusion === "success",
+      ),
+    )
+      ? "done"
+      : "blocked";
+  }
   if (x.repo !== "nihongo-renshuu") return "monitoring";
   const tip = await api("commits/main");
   if (

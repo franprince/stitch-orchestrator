@@ -189,3 +189,30 @@ test("a concurrent change to main blocks the release before merge", async () => 
   await scheduler.step(candidate, date.getTime());
   expect(scheduler.list()[0].state).toBe("blocked");
 });
+for (const [name, file, verify, publish] of [
+  ["spoty-stats", "deployment-persistence.yml", "verify", "Production health"],
+  ["brave-video-downloader", "ci.yml", "Koma tests", "Publish Koma"],
+] as const)
+  test(name + " requires successful publication on the merge SHA", async () => {
+    const item = { ...x, repo: name };
+    const push = {
+      ...run,
+      event: "push",
+      head_branch: "main",
+      head_sha: x.merge,
+      path: ".github/workflows/" + file,
+    };
+    for (const status of ["skipped", "success"]) {
+      const result = await monitor(item, async (path) =>
+        path.startsWith("actions/runs?")
+          ? { workflow_runs: [push] }
+          : {
+              jobs: [
+                { name: verify, head_sha: x.merge, conclusion: "success" },
+                { name: publish, head_sha: x.merge, conclusion: status },
+              ],
+            },
+      );
+      expect(result).toBe(status === "success" ? "done" : "blocked");
+    }
+  });

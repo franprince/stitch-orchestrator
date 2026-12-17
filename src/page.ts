@@ -5,7 +5,7 @@ const shell = (body: string, logout = "") =>
   `<!doctype html><html lang="es-AR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel · Stitch Orchestrator</title><style>${style}</style></head><body><nav><a href="/dashboard"><svg width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="#67ebbb" stroke-width="2.6" aria-hidden="true"><path d="M7 10v12m18-12v1c0 10-18 0-18 10"/><circle cx="7" cy="6" r="4"/><circle cx="25" cy="6" r="4"/><circle cx="7" cy="26" r="4"/></svg>Stitch Orchestrator</a>${logout}</nav>${body}</body></html>`;
 export function loginPage(error: boolean) {
   return shell(
-    `<main><form class="login" method="post" action="/dashboard/login"><h1>Panel privado</h1><p class="muted">Ingresá para ver los PRs y gestionar releases.</p><label>Contraseña<input required type="password" name="password" autocomplete="current-password"></label>${error ? '<p role="alert">Contraseña incorrecta.</p>' : ""}<button class="primary">Ingresar</button><a href="/">← Estado del servicio</a></form></main>`,
+    `<main><section class="login"><h1>Panel privado</h1><p class="muted">Usá tu cuenta autorizada para ver los PRs y gestionar releases.</p>${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}<a class="primary" style="display:block;padding:12px;border-radius:9px;text-align:center;margin-bottom:18px" href="/dashboard/login">Ingresar con GitHub</a><a href="/">← Estado del servicio</a></section></main>`,
   );
 }
 export function dashboardPage(data: any, nonce: string) {

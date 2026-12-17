@@ -1,3 +1,4 @@
+import { GitHubLogin } from "./oauth";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
 import { feedback } from "./stitch";
@@ -51,9 +52,13 @@ if (cmd === "release") {
     releases,
     enabled,
     releaseRepos,
-    process.env.DASHBOARD_HASH || "",
+    new GitHubLogin({
+      client: process.env.GITHUB_CLIENT_ID || "",
+      key: process.env.GITHUB_CLIENT_SECRET || "",
+      owner: process.env.DASHBOARD_OWNER_ID || "",
+    }),
   );
-  if (process.env.GITHUB_TOKEN && panel.passwordHash)
+  if (process.env.GITHUB_TOKEN && panel.login.ready)
     void panel.metrics.poll(enabled);
   Bun.serve({
     maxRequestBodySize: 4096,

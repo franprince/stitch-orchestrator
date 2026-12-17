@@ -180,3 +180,8 @@ test("failed check schedules one reconstruction, second failure stops", async ()
   expect(second.state).toBe("hold");
   expect(retries).toBe(1);
 });
+test("native helper paths are scoped to Brave", () => {
+  expect(allowed("helper/bvd/render.py", "brave-video-downloader")).toBeTrue();
+  expect(allowed("extension/manifest.json", "brave-video-downloader")).toBeFalse();
+  expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeFalse();
+});

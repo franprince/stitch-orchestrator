@@ -2,18 +2,24 @@ import { expect, test } from "bun:test";
 import { Queue } from "./queue";
 import { Worker } from "./worker";
 import { Releases } from "./releases";
-import { Dashboard, digest } from "./dashboard";
+import { Dashboard } from "./dashboard";
 import { summarize, classify } from "./metrics";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
-function setup() {
+import { GitHubLogin } from "./oauth";
+function setup(owner = "42") {
   const q = new Queue();
   const panel = new Dashboard(
     new Worker(q),
     new Releases(q.db),
     [repo, "spoty-stats"],
     [repo],
-    digest("local-test"),
+    new GitHubLogin({ client: "test", key: "test", owner }, (async (
+      url: string,
+    ) =>
+      url.endsWith("/user")
+        ? Response.json({ id: 42 })
+        : Response.json({ access_token: "test" })) as unknown as typeof fetch),
   );
   let cookie = "";
   async function send(
@@ -29,19 +35,26 @@ function setup() {
       }),
     );
     if (r.headers.has("set-cookie"))
-      cookie = r.headers.get("set-cookie")!.split(";")[0];
+      cookie = r.headers.getSetCookie().at(-1)!.split(";")[0];
     return r;
   }
-  return { panel, send };
+  async function login() {
+    const url = new URL((await send("/login")).headers.get("location")!);
+    expect(url.searchParams.has("scope")).toBeFalse();
+    expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+    return send("/callback?code=test&state=" + url.searchParams.get("state"));
+  }
+  return { panel, send, login };
 }
 test("private data and manual releases require authentication, same origin and CSRF", async () => {
-  const { panel, send } = setup();
+  const { panel, send, login } = setup();
   expect(await (await send("")).text()).not.toContain(repo);
   expect((await send("/release", { repo })).status).toBe(403);
-  expect((await send("/login", { password: "incorrect" })).status).toBe(401);
-  const auth = await send("/login", { password: "local-test" });
-  expect(auth.headers.get("set-cookie")).toContain(
-    "HttpOnly; Secure; SameSite=Strict",
+  expect((await send("/callback?code=test&state=bad")).status).toBe(403);
+  expect((await setup("123").login()).status).toBe(403);
+  const auth = await login();
+  expect(auth.headers.getSetCookie().at(-1)).toContain(
+    "HttpOnly; Secure; SameSite=Lax",
   );
   const page = await (await send("")).text();
   const csrf = page.match(/name="csrf" value="([a-f0-9]+)"/)![1];
@@ -103,7 +116,7 @@ test("updated refs, reviews and rejected PRs use independent signals", () => {
   ).toMatchObject({ reviewed: true, integrated: true });
 });
 test("PR titles never break out of the script", async () => {
-  const { panel, send } = setup();
+  const { panel, send, login } = setup();
   await panel.metrics.sync(repo, (async () =>
     Response.json({
       data: {
@@ -124,7 +137,7 @@ test("PR titles never break out of the script", async () => {
         },
       },
     })) as typeof fetch);
-  await send("/login", { password: "local-test" });
+  await login();
   const page = await (await send("")).text();
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];

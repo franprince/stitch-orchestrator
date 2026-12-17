@@ -1,4 +1,5 @@
-import { randomBytes, timingSafeEqual, createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import { GitHubLogin } from "./oauth";
 import { Metrics, classify } from "./metrics";
 import { dashboardPage, loginPage } from "./page";
 import type { Releases } from "./releases";
@@ -8,8 +9,6 @@ import type { Repo } from "./queue";
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
 const cookie = "__Host-stitch";
-export const digest = (s: string) =>
-  createHash("sha256").update(s).digest("hex");
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   metrics: Metrics;
@@ -18,7 +17,7 @@ export class Dashboard {
     public releases: Releases,
     public repos: Repo[],
     public publish: Repo[],
-    public passwordHash: string,
+    public login: GitHubLogin,
   ) {
     this.metrics = new Metrics(worker.q.db);
   }
@@ -45,8 +44,7 @@ export class Dashboard {
       headers.set("Location", where);
       return respond("", 303);
     };
-    if (!/^[a-f0-9]{64}$/.test(this.passwordHash))
-      return respond("No disponible", 503);
+    if (!this.login.ready) return respond("No disponible", 503);
     const now = Date.now();
     for (const [k, v] of this.sessions)
       if (v.expires <= now) this.sessions.delete(k);
@@ -67,6 +65,35 @@ export class Dashboard {
       };
       return respond(dashboardPage(data, nonce));
     }
+    if (req.method === "GET" && path === "/dashboard/login") {
+      try {
+        return redirect(this.login.begin(headers));
+      } catch {
+        return respond(loginPage(true), 429);
+      }
+    }
+    if (req.method === "GET" && path === "/dashboard/callback") {
+      headers.set(
+        "Set-Cookie",
+        "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+      );
+      try {
+        if (!(await this.login.finish(req)))
+          return respond(loginPage(true), 403);
+      } catch {
+        return respond(loginPage(true), 502);
+      }
+      const id = random();
+      this.sessions.set(id, { csrf: random(), expires: now + 43200000 });
+      headers.append(
+        "Set-Cookie",
+        cookie +
+          "=" +
+          id +
+          "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=43200",
+      );
+      return redirect("/dashboard");
+    }
     if (req.method !== "POST") return respond("", 405);
     if (
       req.headers.get("origin") !== origin ||
@@ -75,23 +102,6 @@ export class Dashboard {
     )
       return respond("", 403);
     const form = new URLSearchParams(await req.text());
-    if (path === "/dashboard/login") {
-      const candidate = digest(form.get("password") || "");
-      if (
-        !timingSafeEqual(Buffer.from(candidate), Buffer.from(this.passwordHash))
-      )
-        return respond(loginPage(true), 401);
-      const id = random();
-      this.sessions.set(id, { csrf: random(), expires: now + 43200000 });
-      headers.set(
-        "Set-Cookie",
-        cookie +
-          "=" +
-          id +
-          "; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=43200",
-      );
-      return redirect("/dashboard");
-    }
     if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
     if (path === "/dashboard/logout") {
       this.sessions.delete(sid);

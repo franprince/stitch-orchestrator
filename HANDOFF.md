@@ -16,3 +16,7 @@ Completar la verificación HTTPS de stitch.franprince.dev y agregar un dashboard
 ## Actualización del dashboard
 
 El acceso privado usa src/dashboard.ts, src/page.ts y src/metrics.ts. /health y / siguen públicos. Los datos de GitHub se sincronizan por GraphQL con la misma credencial y se guardan en SQLite. Los pedidos manuales se encolan en la misma tabla releases, sin endpoints para forzar un merge. Probar autenticación, filtros, origen y confirmación sin crear releases de producción de prueba. El secreto local no debe publicarse.
+
+## OAuth y ampliación a cuatro proyectos
+
+El panel usa GitHub OAuth con PKCE, sin permisos sobre repos y con ID numérico permitido. La credencial del worker es independiente. No guardar secretos en el repo. Ver README para la configuración. Los PRs de CI son Nihongo #258, Asaichi #319, Spoty #265 y Brave #224. Confirmar los merges en develop y consultar BATCH_REPOS y RELEASE_REPOS en Dokploy para ver la habilitación efectiva. Los PRs antiguos contra main se dejan intactos. Verificar la primera publicación nocturna en los logs, en particular el cambio de workflows en main. No ampliar permisos automáticamente.
