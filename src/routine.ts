@@ -37,7 +37,10 @@ export async function dispatch(
     );
     if (!res.ok) throw Error("Routine HTTP " + res.status);
     const session = (await res.json()).claude_code_session_id;
-    if (typeof session !== "string" || !/^(?:session|cse)_[\w-]+$/.test(session))
+    if (
+      typeof session !== "string" ||
+      !/^(?:session|cse)_[\w-]+$/.test(session)
+    )
       throw Error("Missing session ID");
     q.finish(repo, num, sha, "running", session);
     return session;

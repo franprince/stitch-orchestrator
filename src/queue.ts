@@ -2,8 +2,8 @@ import { Database } from "bun:sqlite";
 
 export const targets = {
   "nihongo-renshuu": "develop",
-  "asaichi-coffee": "main",
-  "spoty-stats": "main",
+  "asaichi-coffee": "develop",
+  "spoty-stats": "develop",
   "brave-video-downloader": "develop",
 } as const;
 export type Repo = keyof typeof targets;

@@ -4,7 +4,10 @@
   "type": "module",
   "scripts": {
     "sync": "bun src/main.ts sync",
-    "start": "bun src/main.ts serve",
+    "start": "bun src/service.ts serve",
+    "inspect": "bun src/main.ts serve",
+    "release": "bun src/service.ts release",
+    "status": "bun src/service.ts status",
     "review": "bun src/main.ts review",
     "test": "bun test"
   }
