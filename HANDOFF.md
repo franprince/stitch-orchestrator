@@ -1,0 +1,14 @@
+# Handoff · 17 de diciembre de 2026
+
+## Pedido vigente
+
+Completar la verificación HTTPS de stitch.franprince.dev y agregar un dashboard privado para PRs abiertos, revisados, rechazados y modificados, con release manual desde la misma cola que usa el proceso nocturno. No exponer secretos, nombres de repos privados ni acciones en la página pública. Actualizar este documento al entregar.
+
+## Estado inicial antes del dashboard
+
+- Repo privado franprince/stitch-orchestrator, clon local /home/fran/Documentos/repos/stitch-orchestrator. La rama de despliegue es develop, aunque GitHub tiene otra rama predeterminada. Último commit de la página de estado 5cef2ba. Se pidió despliegue y alta de dominio HTTPS, falta verificarlo. Hay 21 tests.
+- En Dokploy, proyecto Stitch Orchestrator, app stitch-worker, una réplica, puerto interno 3180, volumen /var/lib/stitch, SQLite queue.sqlite. Auto deploy apagado. Preservar las variables existentes y el volumen en cada actualización. No imprimir valores de .env ni incluirlos en Docker o git. El token fine-grained vence el 17 de marzo de 2027. Se configuró para cinco repos, el worker solo procesa cuatro.
+- El archivo src/service.ts ejecuta un ciclo cada dos minutos. src/worker.ts agrupa PRs stitch/ contra develop, recibe una rama claude/stitch-ID, valida sesión y archivos y exige CI antes del squash. src/releases.ts usa 23:00 de Argentina y crea release/* desde develop a main, exige CI, integra y monitorea el SHA de producción. El usuario aprobó la automatización. El comando bun run release REPO VERSION se ejecuta en el contenedor. La base local es independiente.
+- BATCH_REPOS incluye solo nihongo-renshuu. RELEASE_REPOS incluye nihongo-renshuu y asaichi-coffee. Spoty tiene CI desactivado, Brave no tiene main ni CI, Asaichi solo valida PRs a main. No cambiar en bloque los PRs previos de Spoty sin autorización explícita. No debilitar las protecciones. No habilitar auto-merge del propio orquestador. Stitch Loop OAuth sigue opcional y sin credenciales.
+- Piloto #255 cerrado por cambio de SHA original. El primer lote del VPS abrió #256 en Nihongo. Revisar estado en vivo. Los estados hold y failed no equivalen a rechazos. No inferir correcciones solo por el SHA del squash. La tabla jobs representa una vista parcial de candidatos y batches contiene JSON de los lotes. Consultar GitHub para tener recuentos fieles y aclarar el alcance temporal. No inventar datos históricos.
+- Para publicar, probar con bun test, subir develop sin forzar, desplegar en Dokploy, verificar logs y HTTPS. Mantener las peticiones de release autenticadas y protegidas contra CSRF. No iniciar una release real solo para probar el formulario.
