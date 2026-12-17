@@ -1,3 +1,4 @@
+import { statusResponse } from "./health";
 import { feedback } from "./stitch";
 import { mkdirSync } from "node:fs";
 import { Queue, targets, type Repo } from "./queue";
@@ -43,6 +44,12 @@ if (cmd === "release") {
     })),
   );
 } else if (cmd === "serve") {
+  let lastTick = 0;
+  Bun.serve({
+    hostname: "0.0.0.0",
+    port: 3180,
+    fetch: (req) => statusResponse(req, lastTick),
+  });
   console.log(
     "Batches",
     batches.join(","),
@@ -64,6 +71,7 @@ if (cmd === "release") {
             .map((x) => x.repo),
         );
         await worker.tick(batches.filter((r) => !publishing.has(r)));
+        lastTick = Date.now();
         console.log("Worker tick complete");
         const token = process.env.STITCH_ACCESS_TOKEN;
         if (token)

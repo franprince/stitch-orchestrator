@@ -5,4 +5,5 @@ RUN mkdir -p /var/lib/stitch && chown bun:bun /var/lib/stitch
 COPY --chown=bun:bun package.json ./
 COPY --chown=bun:bun src ./src
 USER bun
+EXPOSE 3180
 CMD ["bun","src/service.ts","serve"]

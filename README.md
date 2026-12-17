@@ -1,6 +1,6 @@
 # Stitch Orchestrator
 
-Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, sin servidor HTTP en producción. Cada dos minutos comprueba un lote o busca trabajo. Procesa PRs abiertos no draft de ramas stitch/ del mismo repo hacia develop. No cambia la base de PRs anteriores.
+Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado público en https://stitch.franprince.dev y /health (puerto 3180, solo lectura). Cada dos minutos comprueba un lote o busca trabajo. Procesa PRs abiertos no draft de ramas stitch/ del mismo repo hacia develop. No cambia la base de PRs anteriores.
 
 ## Operación
 
