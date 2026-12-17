@@ -1,0 +1,11 @@
+{
+  "name": "stitch-orchestrator",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync": "bun src/main.ts sync",
+    "start": "bun src/main.ts serve",
+    "review": "bun src/main.ts review",
+    "test": "bun test"
+  }
+}
