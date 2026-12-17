@@ -1,0 +1,151 @@
+import type { Database } from "bun:sqlite";
+import type { Repo } from "./queue";
+import type { Batch } from "./worker";
+
+const query = `query PRs($repo:String!,$after:String){
+ repository(owner:"franprince",name:$repo){
+ pullRequests(first:50,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){
+ pageInfo{hasNextPage endCursor}
+ nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
+ commits{totalCount} reviews(first:1,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount}
+ labels(first:30){nodes{name}}}
+ }}}`;
+export type Row = {
+  repo: Repo;
+  num: number;
+  title: string;
+  sha: string;
+  base: string;
+  updated: string;
+  state: string;
+  draft: boolean;
+  reviewed: boolean;
+  modified: boolean;
+  rejected: boolean;
+};
+export function summarize(p: any, repo: Repo, prev?: Row): Row {
+  const rejected =
+    p.reviewDecision === "CHANGES_REQUESTED" ||
+    p.labels.nodes.some((x: any) =>
+      /^(rejected|rechazado|stitch:rejected)$/i.test(x.name),
+    );
+  return {
+    repo,
+    num: p.number,
+    title: p.title,
+    sha: p.headRefOid,
+    base: p.baseRefName,
+    updated: p.updatedAt,
+    state: p.state,
+    draft: p.isDraft,
+    reviewed:
+      p.reviews.totalCount > 0 ||
+      p.reviewDecision === "CHANGES_REQUESTED" ||
+      p.reviewDecision === "APPROVED",
+    modified:
+      p.commits.totalCount > 1 ||
+      (!!prev && (prev.modified || prev.sha !== p.headRefOid)),
+    rejected,
+  };
+}
+export function classify(rows: Row[], history: Batch[]) {
+  const batches = new Map<string, Batch>();
+  for (const b of history)
+    for (const i of b.items) {
+      const key = b.repo + ":" + i.pr + ":" + i.head_sha;
+      if (!batches.has(key)) batches.set(key, b);
+    }
+  return rows.map((r) => {
+    const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
+    return {
+      ...r,
+      reviewed: r.reviewed || !!b?.head,
+      integrated: b?.state === "done" || r.state === "MERGED",
+      batch: b?.pr,
+      batchState: b?.state,
+    };
+  });
+}
+export class Metrics {
+  constructor(public db: Database) {
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT)",
+    );
+  }
+  stamps() {
+    return this.db
+      .query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched")
+      .all();
+  }
+  rows() {
+    return this.db
+      .query<{ data: string }, []>("SELECT data FROM metrics")
+      .all()
+      .map((x) => JSON.parse(x.data) as Row)
+      .sort((a, b) => b.updated.localeCompare(a.updated));
+  }
+  async sync(repo: Repo, request: typeof fetch = fetch) {
+    const prev = this.stamps().find((x) => x.repo === repo)?.stamp;
+    const start = new Date().toISOString();
+    let after: string | null = null;
+    const pending: any[] = [];
+    do {
+      const res = await request("https://api.github.com/graphql", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + process.env.GITHUB_TOKEN,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ query, variables: { repo, after } }),
+        redirect: "error",
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) throw Error("GitHub metrics " + res.status);
+      const json = await res.json();
+      if (json.errors?.length) throw Error("GraphQL metrics unavailable");
+      const { nodes, pageInfo } = json.data.repository.pullRequests;
+      pending.push(
+        ...nodes.filter(
+          (p: any) =>
+            !p.isCrossRepository && p.headRefName.startsWith("stitch/"),
+        ),
+      );
+      after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+      if (
+        prev &&
+        nodes.length &&
+        Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000
+      )
+        break;
+    } while (after);
+    const old = this.db.prepare(
+      "SELECT data FROM metrics WHERE repo=? AND num=?",
+    );
+    this.db.transaction(() => {
+      for (const p of pending) {
+        const existing = old.get(repo, p.number) as { data: string } | null;
+        const row = summarize(
+          p,
+          repo,
+          existing ? JSON.parse(existing.data) : undefined,
+        );
+        this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+          repo,
+          p.number,
+          JSON.stringify(row),
+        ]);
+      }
+      this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
+    })();
+    console.log("Dashboard sync", repo, pending.length);
+  }
+  async poll(repos: Repo[]) {
+    for (const r of repos)
+      try {
+        await this.sync(r);
+      } catch {
+        console.error("Dashboard sync failed", r);
+      }
+    setTimeout(() => void this.poll(repos), 300000);
+  }
+}

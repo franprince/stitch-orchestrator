@@ -1,3 +1,4 @@
+import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
 import { feedback } from "./stitch";
 import { mkdirSync } from "node:fs";
@@ -45,10 +46,23 @@ if (cmd === "release") {
   );
 } else if (cmd === "serve") {
   let lastTick = 0;
+  const panel = new Dashboard(
+    worker,
+    releases,
+    enabled,
+    releaseRepos,
+    process.env.DASHBOARD_HASH || "",
+  );
+  if (process.env.GITHUB_TOKEN && panel.passwordHash)
+    void panel.metrics.poll(enabled);
   Bun.serve({
+    maxRequestBodySize: 4096,
     hostname: "0.0.0.0",
     port: 3180,
-    fetch: (req) => statusResponse(req, lastTick),
+    fetch: (req) =>
+      new URL(req.url).pathname.startsWith("/dashboard")
+        ? panel.handle(req)
+        : statusResponse(req, lastTick),
   });
   console.log(
     "Batches",

@@ -52,7 +52,7 @@ p{margin:0;color:#a7b8c9;line-height:1.6}hr{border:0;border-top:1px solid #2b3a4
 <header><svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.6" aria-hidden="true"><path d="M7 10v12m18-12v1c0 10-18 0-18 10"/><circle cx="7" cy="6" r="4"/><circle cx="25" cy="6" r="4"/><circle cx="7" cy="26" r="4"/></svg>Stitch Orchestrator</header>
 <section><h1><i></i>${state}</h1><p>Estado del proceso que coordina las revisiones y las releases.</p><hr>
 <p>Último ciclo completado · Buenos Aires</p><time>${timestamp}</time></section>
-<footer><span>Actualización cada minuto</span><a href="/health">Estado en JSON</a></footer>
+<footer><span>Actualización cada minuto</span><a href="/dashboard">Panel privado</a><a href="/health">Estado en JSON</a></footer>
 </main></body></html>`,
     { headers: { ...headers, "Content-Type": "text/html; charset=utf-8" } },
   );

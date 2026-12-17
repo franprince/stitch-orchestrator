@@ -34,3 +34,9 @@ Después del merge correlaciona el SHA con los workflows de main. Nihongo requie
 Configurar STITCH_ACCESS_TOKEN OAuth de Google y el ID de workspace por repo con sufijo _STITCH_WORKSPACE. El token requiere cloud-platform y renovación externa. El servicio busca tareas por URL de PR y publica un contexto de integración con identificadores y enlaces, sin diffs. No cambia el nivel de autonomía de Google. Revisar la tabla feedback ante fallos de entrega. No se reintentan automáticamente envíos ambiguos.
 
 https://stitch.google.com/loop/docs/api-reference
+
+## Panel privado
+
+https://stitch.franprince.dev/dashboard requiere una contraseña aleatoria de alta entropía. El VPS recibe solo DASHBOARD_HASH (SHA-256 hexadecimal del valor sin salto de línea). Para rotar, generar otra clave aleatoria de 32 bytes y reemplazar el hash en Dokploy. El reinicio invalida las sesiones. La cookie es privada, Secure y HttpOnly y vence a las 12 horas. Los POST validan el origen exacto y las acciones requieren CSRF de sesión.
+
+El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los dirigidos a main que no procesa el worker. Cada tarjeta filtra la lista. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
