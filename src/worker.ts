@@ -17,17 +17,7 @@ export type Batch = {
   previous_pr?: number;
   message?: string;
 };
-export const checks: Record<Repo, string[]> = {
-  "nihongo-renshuu": ["Verify"],
-  "spoty-stats": ["verify"],
-  "asaichi-coffee": [
-    "Verify",
-    "Integration tests",
-    "Security audit",
-    "Container image",
-  ],
-  "brave-video-downloader": [],
-};
+import { checks, actionsGate } from "./ci";
 const active = ["awaiting", "checking", "merging", "closing"];
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 const name = (repo: Repo) => "franprince/" + repo;
@@ -312,11 +302,14 @@ export class Worker {
       return this.save(b, "hold", "Candidate or inputs stale");
     if (Date.now() - b.started > 7200000)
       return this.save(b, "hold", "CI timeout");
-    const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
-    if (runs.total_count > 100) return this.save(b, "hold", "Too many checks");
-    const verdict = status(b.repo, runs.check_runs);
-    if (verdict === "failed") {
+    let verdict;
+    if (b.repo === "nihongo-renshuu") {
+      const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
+      if (runs.total_count > 100)
+        return this.save(b, "hold", "Too many checks");
+      verdict = status(b.repo, runs.check_runs);
       if (
+        verdict === "failed" &&
         !runs.check_runs.some(
           (x: any) =>
             x.app?.id === 15368 &&
@@ -325,6 +318,15 @@ export class Worker {
         )
       )
         return this.save(b, "hold", "External or infrastructure failure");
+    } else {
+      verdict = await actionsGate(
+        { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
+        api,
+      );
+      if (verdict === "blocked")
+        return this.save(b, "hold", "Required CI unavailable");
+    }
+    if (verdict === "failed") {
       if (b.attempt >= 2) return this.save(b, "hold", "CI failed twice");
       this.save(b, "superseded");
       await this.launch(

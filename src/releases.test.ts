@@ -1,0 +1,191 @@
+import { expect, test } from "bun:test";
+import { Queue } from "./queue";
+import { Releases, nightly, monitor, gate } from "./releases";
+const repo = "nihongo-renshuu";
+const date = new Date("2026-12-18T02:00:00Z");
+const x = {
+  repo,
+  version: "nightly-2026-12-17",
+  state: "checking",
+  start: date.getTime(),
+  sha: "dev",
+  merge: "merged",
+} as const;
+const run = {
+  id: 12,
+  created_at: date.toISOString(),
+  head_sha: "dev",
+  head_branch: "release/" + x.version,
+  event: "pull_request",
+  status: "completed",
+  conclusion: "success",
+  path: ".github/workflows/ci.yml",
+};
+test("nightly belongs to local day, only once, never when unchanged", async () => {
+  expect(nightly(new Date(+date - 1000))).toBeNull();
+  expect(nightly(date)).toBe(x.version);
+  expect(nightly(new Date(+date + 3600000))).toBeNull();
+  const db = new Queue().db;
+  const scheduler = new Releases(db, () => async (path, method) => {
+    if (method) throw Error("unexpected write");
+    return path.startsWith("branches/")
+      ? { commit: { sha: "same" } }
+      : { ahead_by: 0 };
+  });
+  await scheduler.tick([repo], date);
+  await new Releases(db).tick([repo], date);
+  expect(scheduler.list().map((x) => x.state)).toEqual(["skipped"]);
+});
+test("manual override queues immediately and uses the same CI gate", async () => {
+  const writes: any[] = [];
+  const now = new Date(+date - 600000);
+  const r = new Releases(new Queue().db, () => async (path, method, body) => {
+    if (method) writes.push([path, body]);
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path.endsWith("main") ? "base" : "dev" } };
+    if (path.startsWith("compare")) return { ahead_by: 1, behind_by: 0 };
+    if (path.startsWith("actions/workflows")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: "dev" } };
+    if (path === "pulls") return { number: 42 };
+    if (path === "pulls/42")
+      return {
+        state: "open",
+        base: { ref: "main", sha: "base" },
+        head: {
+          sha: "dev",
+          repo: { full_name: "franprince/" + repo },
+          ref: "release/manual-1",
+        },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path.startsWith("actions/runs?"))
+      return { workflow_runs: [{ ...run, head_branch: "release/manual-1" }] };
+    if (path.includes("/jobs?"))
+      return {
+        jobs: [{ name: "Verify", head_sha: "dev", conclusion: "success" }],
+      };
+    if (path.endsWith("/merge")) return { merged: true, sha: "merged" };
+    return [];
+  });
+  expect(r.enqueue(repo, "manual-1", now)).toBeTrue();
+  expect(r.enqueue(repo, "manual-2", now)).toBeFalse();
+  await r.tick([repo], now);
+  await r.tick([repo], now);
+  expect(writes[0][1]).toEqual({
+    ref: "refs/heads/release/manual-1",
+    sha: "dev",
+  });
+  expect(writes[1][1]).toMatchObject({
+    head: "release/manual-1",
+    base: "main",
+  });
+  expect(writes[2]).toEqual([
+    "pulls/42/merge",
+    { sha: "dev", merge_method: "merge" },
+  ]);
+  expect(r.list()[0].state).toBe("monitoring");
+});
+test("ignore unrelated CI; failed, skipped and absent jobs never pass", async () => {
+  for (const patch of [
+    { head_branch: "develop" },
+    { event: "push" },
+    { head_sha: "other" },
+    { path: "oops" },
+  ])
+    expect(
+      await gate(x, async () => ({ workflow_runs: [{ ...run, ...patch }] })),
+    ).toBe("waiting");
+  expect(
+    await gate(x, async () => ({
+      workflow_runs: [{ ...run, conclusion: "failure" }],
+    })),
+  ).toBe("failed");
+  expect(
+    await gate(x, async () => ({
+      workflow_runs: [run],
+      jobs: [{ name: "Verify", head_sha: "dev", conclusion: "skipped" }],
+    })),
+  ).toBe("blocked");
+});
+test("production follows semantic release and verifies Vercel, not preview", async () => {
+  const api = async (path: string) => {
+    if (path.startsWith("actions"))
+      return {
+        workflow_runs: ["ci.yml", "release.yml"].map((file) => ({
+          event: "push",
+          head_branch: "main",
+          head_sha: "merged",
+          path: ".github/workflows/" + file,
+          conclusion: "success",
+        })),
+      };
+    if (path === "commits/main")
+      return {
+        sha: "tagged",
+        parents: [{ sha: "merged" }],
+        commit: { message: "chore(release): 1.0" },
+      };
+    if (path === "commits/tagged/status") return { statuses: [] };
+    if (path.startsWith("deployments?"))
+      return [{ sha: "tagged", environment: "Production", id: 5 }];
+    if (path === "deployments/5/statuses")
+      return [{ state: "success", creator: { login: "vercel[bot]" } }];
+    throw Error(path);
+  };
+  expect(await monitor(x, api)).toBe("done");
+  expect(
+    await monitor(x, async (p) => (p.includes("deployments?") ? [] : api(p))),
+  ).toBe("monitoring");
+  expect(
+    await monitor(x, async (p) =>
+      p.endsWith("/status")
+        ? { statuses: [{ context: "Vercel", state: "failure" }] }
+        : api(p),
+    ),
+  ).toBe("failed");
+});
+test("Asaichi needs a successful main smoke run on the merge SHA", async () => {
+  const run = {
+    event: "push",
+    head_branch: "main",
+    head_sha: "merged",
+    conclusion: "success",
+  };
+  for (const [conclusion, expected] of [
+    ["success", "done"],
+    ["skipped", "monitoring"],
+    ["failure", "failed"],
+  ]) {
+    expect(
+      await monitor({ ...x, repo: "asaichi-coffee" }, async () => ({
+        workflow_runs: [
+          { ...run, path: ".github/workflows/checks.yml" },
+          {
+            ...run,
+            path: ".github/workflows/post-deploy-smoke.yml",
+            conclusion,
+          },
+        ],
+      })),
+    ).toBe(expected);
+  }
+});
+test("a concurrent change to main blocks the release before merge", async () => {
+  const scheduler = new Releases(new Queue().db, () => async (path, method) => {
+    if (method) throw Error("unexpected mutation");
+    return {
+      base: { ref: "main", sha: "new" },
+      head: {
+        repo: { full_name: "franprince/" + repo },
+        sha: "dev",
+        ref: "release/" + x.version,
+      },
+      state: "open",
+    };
+  });
+  scheduler.enqueue(repo, x.version, date);
+  const candidate = { ...x, main: "old", pr: 10 };
+  await scheduler.step(candidate, date.getTime());
+  expect(scheduler.list()[0].state).toBe("blocked");
+});

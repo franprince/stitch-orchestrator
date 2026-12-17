@@ -8,7 +8,6 @@ import {
   allowed,
   type Batch,
 } from "./worker";
-import { release } from "./github";
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
   repo,
@@ -113,20 +112,6 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
   await w.step(b);
   expect(b.state).toBe("done");
   expect(calls).toEqual(["pulls/3/merge", "pulls/1"]);
-});
-test("release originates at develop and stops at an open PR", async () => {
-  const calls: object[] = [];
-  await release(repo, "v1.0", async (path, method, data) => {
-    if (method) calls.push(data!);
-    return {
-      commit: { sha: "dev" },
-      ahead_by: 2,
-      behind_by: 0,
-      object: { sha: "dev" },
-    };
-  });
-  expect(calls[0]).toEqual({ ref: "refs/heads/release/v1.0", sha: "dev" });
-  expect(calls[1]).toMatchObject({ base: "main", head: "release/v1.0" });
 });
 
 import { feedback } from "./stitch";

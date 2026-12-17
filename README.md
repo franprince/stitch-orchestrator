@@ -5,13 +5,29 @@ Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, sin servidor HTTP 
 ## Operación
 
 - Ejecutar bun test y bun start. Con ENABLED_REPOS vacío o sin GITHUB_TOKEN el servicio permanece en pausa. Usar bun run status para ver los lotes. No ejecutar dos workers sobre el mismo conjunto de repos.
-- Configurar ENABLED_REPOS como lista separada por comas sin espacios. Habilitar solo repos con CI en PRs hacia develop. Nihongo requiere Verify de GitHub Actions. Asaichi requiere cuatro checks. Spoty requiere verify. Brave queda excluido hasta disponer de checks.
-- Usar un token fine-grained exclusivo de los cuatro repos con Contents y Pull requests de lectura y escritura, Checks de lectura y Metadata. No habilitar administración ni permisos de workflows. El worker no crea ni modifica workflows. Mantener los tokens fuera del control de versiones.
+- Configurar ENABLED_REPOS como lista separada por comas sin espacios. BATCH_REPOS selecciona los que tienen CI para develop. RELEASE_REPOS habilita la publicación por separado. Nihongo requiere Verify de GitHub Actions. Asaichi requiere cuatro checks. Spoty requiere verify. Brave queda excluido hasta disponer de checks.
+- Usar un token fine-grained limitado a los proyectos autorizados con Contents y Pull requests de lectura y escritura, Actions y Metadata de lectura. No habilitar administración ni permisos de workflows. El worker no crea ni modifica workflows. Mantener los tokens fuera del control de versiones.
 - Por repo configurar el prefijo en mayúsculas sustituyendo guiones por guiones bajos, seguido de _ROUTINE_ID y _ROUTINE_TOKEN. Las Routines de Claude reciben mode=batch, id, repository, base, base_sha, items con pr y head_sha, attempt y previous_pr si corresponde. Devuelven una rama claude/stitch-<id> con un solo commit sobre base_sha. Asunto Stitch-Result: <id> ok o blocked y trailer Claude-Session. La comprobación del trailer es de correlación, no una firma.
 - Lotes de dos PRs sin archivos compartidos. Un PR puede ir solo tras una hora. Se excluyen rutas sensibles según la lista de src/worker.ts. El resultado debe tocar el mismo conjunto de archivos. Claude revisa y corrige, el CI ejecuta los tests. Un fallo del check esperado admite una reconstrucción. Hasta seis lotes iniciales por ventana móvil de 24 horas, contando también los reintentos ya iniciados. El último lote puede requerir un intento adicional.
 - Solo se integra en develop con SHA comprobado, check requerido exitoso, estado clean y sin revisiones que pidan cambios. Se vuelven a comprobar las fuentes antes del squash y antes de cerrar cada PR original. GitHub no ofrece una transacción atómica para esas operaciones. Un lote hold requiere inspección. Un PR de integración pendiente bloquea nuevos lotes del mismo repo. Los PRs reemplazados se conservan para diagnóstico.
-- Para producción ejecutar bun run release REPO VERSION con la credencial configurada. Crea release/VERSION exactamente desde develop y abre un PR hacia main. Nunca integra en main. Sincronizar main en develop antes si falta historial. Esta política solo gobierna al worker. Configurar rulesets adicionales para otros autores.
 - La CLI bun run sync y bun run review conserva el piloto individual sin escritura de ramas. No usar simultáneamente con el worker.
+
+## Releases de producción
+
+El worker consulta la hora de Buenos Aires cada dos minutos. Desde las 23:00 hasta antes de medianoche intenta encolar una release por día y repo, con identificador persistente nightly-AAAA-MM-DD. Sin cambios nuevos la omite. No duplica releases en curso ni reemplaza un PR de release abierto.
+
+En la terminal del contenedor stitch-worker en Dokploy, dentro de /app, podés adelantar una release con una versión única.
+
+```sh
+bun run release nihongo-renshuu manual-20261217-1
+bun run status
+```
+
+El comando agrega una solicitud a la misma SQLite que usa el proceso activo. Ejecutarlo en otro equipo no activa el worker remoto. No evita los checks. Para pausar publicaciones configurar RELEASE_REPOS vacío y redesplegar.
+
+El worker crea release/VERSION desde el SHA de develop. Si hay commits exclusivos de main los incorpora en esa rama antes de abrir el PR contra main. Exige un workflow de PR de esa rama y SHA, jobs esperados exitosos, merge limpio, sin cambios solicitados ni movimiento de las ramas. Conserva la historia mediante merge commit. Esta política aplica al worker, no a terceros.
+
+Después del merge correlaciona el SHA con los workflows de main. Nihongo requiere CI, Release y un deployment Production exitoso de Vercel, incluyendo el commit de semantic-release si lo hay. Asaichi requiere Store checks y Post-deploy smoke. Los resultados aparecen en los logs de Dokploy y bun run status. A las tres horas del inicio pasa a blocked si no se confirmó. No hay rollback automático. Ante fallo inspeccionar el PR, los logs y el deploy antes de resolverlo. No habilitar Spoty o Brave sin su CI y monitor de producción.
 
 ## Stitch Loop opcional
 
