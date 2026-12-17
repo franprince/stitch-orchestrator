@@ -69,3 +69,18 @@ test("ambiguous delivery blocks duplicate review", async () => {
   expect(q.list()[0].state).toBe("unknown");
   expect(() => q.claim(repo, 1, sha)).toThrow();
 });
+
+test("accepts Claude cloud cse IDs and records the run", async () => {
+  const q = new Queue();
+  q.replace(repo, [p]);
+  const mock = (async () =>
+    Response.json({
+      type: "routine_fire",
+      claude_code_session_id: "cse_123",
+      claude_code_session_url: "https://claude.ai/code/cse_123",
+    })) as typeof fetch;
+  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe(
+    "cse_123",
+  );
+  expect(q.list()[0]).toMatchObject({ state: "running", session: "cse_123" });
+});

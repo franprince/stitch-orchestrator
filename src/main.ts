@@ -106,7 +106,7 @@ if (action === "sync") {
       process.env[prefix + "_ROUTINE_ID"] || "",
       process.env[prefix + "_ROUTINE_TOKEN"] || "",
     );
-    console.log("https://claude.ai/code/session/" + session);
+    console.log("https://claude.ai/code/" + session);
   } else throw Error("Expected --fire or --done");
 } else
   throw Error(
