@@ -17,6 +17,14 @@ import {
 import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
 import { github, type API } from "./github";
 import { randomBytes } from "node:crypto";
+import { fromGitHub } from "./review-patch";
+import {
+  reviewMode,
+  reviewPR,
+  type PrimaryReview,
+  type ReviewCall,
+} from "./primary-review";
+import { runCLI } from "./review-cli";
 
 import {
   eligible,
@@ -41,6 +49,7 @@ export type Batch = {
   base_sha: string;
   items: Item[];
   review?: ReturnType<typeof classifyReview>;
+  primaryReviews?: PrimaryReview[];
   reviewVerdict?: "ok" | "blocked";
   attempt: number;
   started: number;
@@ -155,6 +164,7 @@ export class Worker {
     public client: (r: Repo) => API = github,
     public request: typeof fetch = fetch,
     private env: Record<string, string | undefined> = process.env,
+    private cli: ReviewCall = runCLI,
   ) {
     this.controls = new ReviewControls(q.db);
     this.requests = new ReviewRequests(q.db);
@@ -506,6 +516,62 @@ export class Worker {
     );
   }
 
+  // CLI decisions apply to individual immutable PRs. A positive review is
+  // never a substitute for the integrator's correlated commit or the CI gate.
+  private async reviewSources(b: Batch) {
+    const api = this.client(b.repo);
+    const reviews = b.primaryReviews!;
+    const stopped = () =>
+      this.controls.stopped(b.repo) || this.controls.read().paused;
+    try {
+      for (const item of b.items) {
+        const source = await fromGitHub(api, b.repo, b.base_sha, item);
+        const review = await reviewPR(
+          source,
+          (model, input) => {
+            if (stopped()) throw Error("paused");
+            return this.cli(model, input);
+          },
+          b.attempt,
+        );
+        reviews.push(review);
+        this.save(b, "awaiting");
+      }
+      const blocked = reviews.filter((r) => r.verdict === "blocked");
+      if (blocked.length) {
+        b.reviewVerdict = "blocked";
+        this.save(
+          b,
+          "hold",
+          "Opus confirmó el bloqueo de " +
+            blocked.map((r) => "#" + r.pr).join(", ") +
+            ".",
+        );
+        return false;
+      }
+      if (reviews.some((r) => r.verdict !== "ok")) {
+        this.save(b, "hold", "Revisión pendiente de comprobación manual.");
+        return false;
+      }
+      if (!(await this.fresh(b, api))) {
+        this.save(b, "hold", "Inputs changed");
+        return false;
+      }
+      if (stopped()) throw Error("paused");
+      return true;
+    } catch {
+      // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
+      this.save(
+        b,
+        "hold",
+        stopped()
+          ? "Revisión interrumpida por una pausa."
+          : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
+      );
+      return false;
+    }
+  }
+
   async launch(plan: Plan, previous_pr?: number) {
     if (this.controls.stopped(plan.repo)) return;
     const b: Batch = {
@@ -538,8 +604,13 @@ export class Worker {
       throw error;
     }
     const { id, token } = credentials;
+    if (
+      reviewMode(b.repo, this.env) === "codex" &&
+      !b.items.some(inspectionOnly)
+    )
+      b.primaryReviews = [];
     console.log(
-      "Review",
+      b.primaryReviews ? "CLI review · integration routine" : "Review",
       b.repo,
       b.id,
       b.review.model,
@@ -566,6 +637,7 @@ export class Worker {
         this.save(b, "awaiting");
       })
       .immediate();
+    if (b.primaryReviews && !(await this.reviewSources(b))) return;
     const text = JSON.stringify({
       mode: "batch",
       repository: name(b.repo),
@@ -575,6 +647,18 @@ export class Worker {
       items: b.items.map(({ pr, head_sha }) => ({ pr, head_sha })),
       attempt: b.attempt,
       previous_pr,
+      ...(b.primaryReviews
+        ? {
+            primary_review: b.primaryReviews.map((r) => ({
+              pr: r.pr,
+              reviewer: r.reviewer,
+              validated_by_opus: !!r.validation,
+              verdict: r.verdict,
+            })),
+            integration:
+              "Revisión primaria completada. Preparar el commit de integración con las verificaciones habituales. Mantener el protocolo de resultado y bloquear si la integración no es segura.",
+          }
+        : {}),
       ...(b.isolatedFrom || b.manual
         ? {
             recovery:
@@ -720,8 +804,21 @@ export class Worker {
                 (b.proof.kind ?? "manual") +
                 ")"
               : "") +
+            (b.primaryReviews
+              ? "\nRevisión · " +
+                b.primaryReviews
+                  .map(
+                    (r) =>
+                      "#" +
+                      r.pr +
+                      " " +
+                      r.reviewer +
+                      (r.validation ? " + Opus" : ""),
+                  )
+                  .join(", ")
+              : "") +
             (b.review
-              ? "\nReview · " +
+              ? (b.primaryReviews ? "\nIntegración · " : "\nReview · ") +
                 b.review.model +
                 " · " +
                 (b.review.reasons.join(", ") || "standard")

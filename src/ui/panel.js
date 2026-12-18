@@ -55,7 +55,7 @@ const categories = [
   ["rejected", "Rechazados", "reject", "pink"],
 ];
 const stages = {
-  awaiting: ["En revisión", "purple", "Esperando el resultado de Claude."],
+  awaiting: ["En revisión", "purple", "Esperando el resultado de la revisión o el commit de integración."],
   checking: [
     "Validando CI",
     "blue",
@@ -79,8 +79,14 @@ const stages = {
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex" };
 const reviewReasons = {
+  style: "Estilos",
+  wording: "Textos",
+  mechanical: "Cambio mecánico",
+  concurrent: "Cambios en develop",
+  code: "Código o pruebas",
+  "external-resource": "Recursos externos",
   backend: "Código de backend",
   "ci-retry": "Reintento de CI",
   "isolated-recovery": "Recuperación individual",
@@ -100,6 +106,7 @@ const levels = {
   unknown: ["Sin clasificar", "muted"],
 };
 const verdicts = {
+  manual: ["Manual", "orange", "help"],
   ok: ["Aprobado", "green", "check"],
   blocked: ["Bloqueado", "pink", "reject"],
   pending: ["En revisión", "purple", "clock"],
@@ -117,17 +124,31 @@ function classification(item) {
   }
   return chip;
 }
-function modelLabel(batch) {
-  const name = reviewModels[batch?.review?.model];
+function modelName(batch, item) {
+  if (!batch?.cli) return reviewModels[batch?.review?.model];
+  if (item) return reviewModels[item.primary?.model];
+  const models = new Set(batch.items.map(i => i.primary?.model).filter(Boolean));
+  return models.size > 1 ? "Mixto" : reviewModels[[...models][0]] || "CLI";
+}
+function cliDescription(primary) {
+  const validation = { confirm: "Opus confirmó", dismiss: "Opus descartó", uncertain: "Opus pidió revisión manual" };
+  return [reviewModels[primary.model], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
+}
+function modelLabel(batch, item) {
+  const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
-  label.title = "Rutina de Claude " + name + " · " + selection(batch.review);
+  label.title = batch.cli ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
   return label;
 }
-function verdictLabel(batch) {
-  const [label, color, symbol] = verdicts[batch?.verdict || "unknown"];
+function verdictKey(batch, item) {
+  if (batch?.cli && item) return item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown");
+  return batch?.verdict || "unknown";
+}
+function verdictLabel(batch, item) {
+  const [label, color, symbol] = verdicts[verdictKey(batch, item)];
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = "Veredicto de Claude para el lote";
+  result.title = item?.primary ? cliDescription(item.primary) : "Veredicto del lote";
   return result;
 }
 function githubReview(r) {
@@ -378,7 +399,7 @@ function prRow(r) {
   if (r.modified) state.append(span("flag orange", "Modificado"));
   if (r.rejected) state.append(span("flag pink", "Rechazado"));
   const item = itemFor(b, r);
-  const review = div("pr-review", classification(item), modelLabel(b), verdictLabel(b));
+  const review = div("pr-review", classification(item), modelLabel(b, item), verdictLabel(b, item));
   if (r.githubReviewed || r.rejected || r.reviewDecision) {
     const signal = span("github-review", "GitHub · " + githubReview(r));
     info.append(signal);
@@ -415,8 +436,8 @@ function matchesReview(b, item) {
   const model = $("model").value,
     verdict = $("verdict").value,
     level = $("level").value;
-  if (model && (b?.review?.model || "unknown") !== model) return false;
-  if (verdict && (b?.verdict || "unknown") !== verdict) return false;
+  if (model && ((b?.cli ? item?.primary?.model : b?.review?.model) || "unknown") !== model) return false;
+  if (verdict && verdictKey(b,item) !== verdict) return false;
   return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
 }
 function batchMatches(b, query) {
@@ -432,7 +453,7 @@ function batchMatches(b, query) {
   const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
   for (const i of b.items) {
     const r = byPR.get(key(b.repo, i.pr));
-    terms.push("#" + i.pr, i.sha, r?.sha === i.sha ? r.title : "");
+    terms.push("#" + i.pr, i.sha, i.primary?.model, r?.sha === i.sha ? r.title : "");
   }
   return terms.join(" ").toLowerCase().includes(query);
 }
@@ -477,7 +498,7 @@ function emptyList(groups, filtered, unassigned, otherCount) {
         "empty-route flex",
         "PRs",
         icon("arrow"),
-        "Claude",
+        "Revisión",
         icon("arrow"),
         "CI",
         icon("arrow"),
@@ -639,6 +660,7 @@ function batchDetail(b) {
         item.sha.slice(0, 7) + " · " + item.files + (item.files === 1 ? " archivo" : " archivos"),
       ),
     );
+    if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
     if (item.classification)
       info.append(
         span("input-reasons", item.classification.lines + " líneas · " + selection(item.classification)),
@@ -754,7 +776,7 @@ function confirmReview(r) {
     "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
-    el("p", "", "Claude revisará este PR por separado. El envío consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop."),
+    el("p", "", "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop."),
     ...(!data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
     feedback,
     div("dialog-actions flex", cancel, send),
@@ -771,9 +793,10 @@ function prDetail(r) {
       ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
       [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
       ...(detail ? [["Criterio del PR", selection(detail)]] : []),
-      ["Modelo del lote", modelLabel(batch)],
+      ["Revisor principal", modelLabel(batch, item)],
+      ...(item?.primary ? [["Revisión por CLI", cliDescription(item.primary)]] : []),
       ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
-      ["Veredicto de Claude", verdictLabel(batch)],
+      ["Veredicto del lote", verdictLabel(batch)],
       ["Revisión de GitHub", githubReview(r)],
       ...(r.modified ? [["Cambios", "Modificado"]] : []),
       ["Destino", r.base],
@@ -1029,7 +1052,7 @@ function healthDetail() {
     ] : []),
     ...(data.quota ? [
       el("h3", "", "Límites de revisión"),
-      el("p", "", "Cupo local del orquestador. Cada sesión de Claude cuenta, incluidos los reintentos."),
+      el("p", "", "El cupo cuenta intentos de lote, incluidos los reintentos. Cada lote puede usar varias llamadas por CLI."),
       ...(data.quota.nextAt ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))] : []),
       reviewControls(),
     ] : []),

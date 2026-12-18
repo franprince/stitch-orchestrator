@@ -128,9 +128,17 @@ async function assess(
       status: "skipped",
       reason: "Esta revisión ya se integró.",
     };
+  // A sibling's confirmed blocker must neither requeue the blocked SHA
+  // nor strand a separately approved PR in the same batch.
+  const approvedSibling =
+    !b.session &&
+    b.primaryReviews?.some((r) => r.verdict !== "ok") &&
+    b.primaryReviews.some(
+      (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
+    );
   if (
     prior.some((x) => x.isolatedFrom) ||
-    (same && !recoverable(b)) ||
+    (same && !approvedSibling && !recoverable(b)) ||
     (!same && prior.length)
   )
     return {
