@@ -1,3 +1,4 @@
+import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
 import {
   classifyReview,
@@ -320,15 +321,51 @@ export class Worker {
       if (!b.session)
         return this.save(b, "hold", "Claude no confirmó el ID de sesión.");
       const error = resultError(b, c, b.proof?.path);
-      if (error) return this.save(b, "hold", error);
+      if (error) {
+        const returned = new Set(c.files?.map((f: any) => f.filename));
+        const missing = b.items
+          .flatMap((i) => i.paths)
+          .filter((path) => !returned.has(path));
+        if (
+          b.proof ||
+          missing.length !== 1 ||
+          !allowed(missing[0], b.repo) ||
+          resultError(b, c, missing[0])
+        )
+          return this.save(b, "hold", error);
+        const proof = await proveTest(b, missing[0], api);
+        if (!proof)
+          return this.save(
+            b,
+            "hold",
+            error + " · No se pudo demostrar equivalencia con develop.",
+          );
+        b.proof = proof;
+        console.log("Verified equivalent test", b.id, proof.kind, proof.path);
+      }
       if (b.proof && !(await verifyTest(b, b.proof, api)))
         return this.save(
           b,
           "hold",
           "Cambió el test cuya equivalencia se había verificado.",
         );
-      if (!(await this.fresh(b, api)))
+      if (!(await this.fresh(b, api))) {
+        if (b.proof?.kind && !b.recoveredFrom && b.attempt === 1) {
+          const base_sha = (await api("branches/develop")).commit.sha;
+          const updated = { ...b, base_sha };
+          if (
+            base_sha !== b.base_sha &&
+            (await this.fresh(updated, api)) &&
+            (await verifyTest(updated, b.proof, api))
+          )
+            return this.save(
+              b,
+              "requeued",
+              "Test equivalente verificado. Develop avanzó durante la revisión y el lote volverá a revisarse una vez.",
+            );
+        }
         return this.save(b, "hold", "Inputs changed");
+      }
       b.head = c.sha;
       const existing = await api(
         "pulls?state=all&head=franprince:" + branch(b),
@@ -344,6 +381,13 @@ export class Worker {
           body:
             "Stitch batch " +
             b.id +
+            (b.proof
+              ? "\nTest equivalente en develop · " +
+                b.proof.path +
+                " (" +
+                (b.proof.kind ?? "manual") +
+                ")"
+              : "") +
             (b.review
               ? "\nReview · " +
                 b.review.model +

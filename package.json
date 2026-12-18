@@ -11,5 +11,8 @@
     "status": "bun src/service.ts status",
     "review": "bun src/main.ts review",
     "test": "bun test"
+  },
+  "dependencies": {
+    "typescript": "5.9.3"
   }
 }

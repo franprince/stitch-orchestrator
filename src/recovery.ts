@@ -3,7 +3,12 @@ import type { API } from "./github";
 
 // An operator may attest a single reviewed pair of test blobs. Never infer
 // equivalence from Claude's message, filenames, or the fact that CI passed.
-export type TestProof = { path: string; source: string; base: string };
+export type TestProof = {
+  path: string;
+  source: string;
+  base: string;
+  kind?: "identical" | "reset-rename";
+};
 export async function verifyTest(b: Batch, proof: TestProof, api: API) {
   const { path, source, base } = proof;
   const owners = b.items.filter((i) => i.paths.includes(path));

@@ -30,3 +30,7 @@ Los cuatro PRs de CI se integraron en develop con checks exitosos. Spoty pasó c
 La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa por intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
 
 `bun run preview` permite probar el panel con ejemplos locales. El servidor de producción conserva OAuth, origen y CSRF. La actualización de datos de `/dashboard/data` requiere sesión. Se verificaron las interacciones en Chromium con datos de ejemplo, sin crear releases reales. El despliegue de stitch-worker desde develop reinicia el proceso e invalida las sesiones anteriores.
+
+## Prevención de la pausa de cbce499
+
+El lote original de Nihongo se reencoló con los dos blobs comprobados y se retiró RECHECK_BATCH de Dokploy. Los lotes futuros comprueban automáticamente la equivalencia limitada de un test según README.md y src/equivalence.ts. Se reprodujo la comparación con el commit 46eee84852cf85e55a7ef8059d31299a4e0b0db0 y su padre. No confundir la validación del resultado con un merge exitoso. Buscar el nuevo ID del lote en el panel cuando haya cupo de revisión.
