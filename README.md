@@ -50,7 +50,7 @@ El worker aplica las mismas reglas a los lotes históricos y nuevos en los proye
 
 - **Recuperación en cola.** Cada PR apto se revisa por separado con Opus, sobre la versión actual de `develop` y con el SHA vigente del PR. Se priorizan los PRs que no cambiaron y se omite la espera para agruparlos. Se respetan el turno del proyecto, las pausas, los límites de sesiones y las releases activas.
 - **Inspección manual.** Las rutas protegidas, los renombres y los cambios de datos o de backend de gran tamaño quedan fuera de la integración automática. En Nihongo, `src/components/game/session-progress.tsx` muestra el avance del ejercicio y está permitido exclusivamente en ese proyecto. Los archivos de autenticación siguen excluidos.
-- **En espera automática.** El worker comprueba periódicamente los requisitos pendientes. Si se demora la respuesta de Claude, espera la misma sesión. Ante un problema externo de CI o una revisión pendiente vuelve a consultar el PR de integración original. Una sesión de resultado incierto no se reenvía a ciegas. Los cambios solicitados, una rama ajena o un resultado inválido impiden el merge.
+- **En espera automática.** Si Opus ya bloqueó un PR individual, el worker espera que cambie el commit del PR o de `develop` antes de gastar otra sesión en la misma revisión. Se puede pedir **Nueva revisión** para repetirla manualmente. Si se demora la respuesta de Claude, espera la misma sesión. Ante un problema externo de CI o una revisión pendiente vuelve a consultar el PR de integración original. Una sesión de resultado incierto no se reenvía a ciegas. Los cambios solicitados, una rama ajena o un resultado inválido impiden el merge.
 - **Reemplazado.** Los PRs enviados individualmente conservan el enlace a su lote de origen. Cada revisión admite una sola recuperación automática por repositorio, número y SHA, además de la corrección habitual por CI. Si vuelve a fallar, se espera un nuevo commit o una revisión manual de un fallo conocido. Un PR cerrado o ya integrado se omite. Los originales solo se cierran tras confirmar el merge del candidato y comprobar que siguen en la revisión esperada.
 
 La reserva queda en la misma transacción de SQLite que el lote nuevo, antes de contactar con Claude. Para seguirla en Dokploy buscar `Recovery` y el número del PR. Para probar el flujo sin servicios externos ejecutar `bun --no-env-file test src/auto-recovery.test.ts`.
@@ -107,7 +107,7 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 
 ### Cómo leer el flujo
 
-- En **Resumen**, el **Mapa de lotes** muestra una fila por intento. Los contadores de arriba permiten ver PRs abiertos, PRs sin lote o lotes en pausa. Las líneas unen los PRs originales con la revisión, el PR de integración y el squash en `develop`.
+- En **Resumen**, el **Mapa de lotes** muestra cada PR de cada proyecto una sola vez, en su lote más reciente. Si parte de un lote pasó a otros intentos, la fila indica cuántos PRs siguen allí. Al abrirla se ve el lote completo. Para ver intentos anteriores, buscá el código del lote, elegí **Filtros → Estado del lote → Reemplazado** o abrí el detalle del PR. Todas las sesiones siguen contando para el cupo.
 - Abrí una fila para ampliar el mapa. Elegí un PR para seguir su recorrido y ver el commit y el criterio de revisión. Tocá el mismo PR para volver al criterio del lote. El detalle incluye las pausas y vínculos a los reintentos. Al cerrar volvés a la misma lista con sus filtros. Los números de PR de la vista compacta abren GitHub.
 - La **clasificación** se calcula por PR. El borde punteado indica una estimación con los metadatos de GitHub. Al iniciar una revisión se registra la clasificación con el diff del worker. En lotes históricos se reconstruye si se guardaron los datos necesarios.
 - Los filtros de **revisor principal** y **veredicto** usan la decisión individual si hay revisión por CLI. En los demás lotes usan la rutina y su resultado. En el detalle podés ver si intervino Opus. Un bloqueo confirmado cuenta como revisión. El CI, las pausas y las decisiones de GitHub se muestran por separado.
@@ -124,6 +124,14 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecutá `bun run preview`. Usa datos de ejemplo en memoria, sin OAuth, sin consultas a GitHub y sin iniciar el worker. Las releases se simulan hasta que se cierra el proceso. La demo queda fuera de la imagen de producción.
 
 ## Modelo de revisión por lote
+
+### Piloto de Codex Cloud y Claude por GitHub
+
+La opción por proyecto `NIHONGO_RENSHUU_REVIEW_MODE=github` usa la API de GitHub y rutinas remotas de Claude. El servidor no necesita las CLI. La opción queda desactivada por defecto. Para comprobar qué haría sin publicar nada, ejecutá en local `bun --no-env-file run review:cloud nihongo-renshuu 274 271`. El diagnóstico solo hace GET a GitHub y requiere `gh` autenticado en tu equipo.
+
+El worker solo escribe `@codex review` cuando el clasificador elige Codex y todavía falta una review del bot para ese SHA. Haiku revisa los cambios simples. Los comentarios de revisión existentes de Codex también se tienen en cuenta en PRs asignados a Haiku. Opus comprueba las propuestas de bloqueo. El panel distingue el revisor principal, el resultado de GitHub y la integración.
+
+Consultá la [configuración y el protocolo de las rutinas](tools/cloud-review.md) antes de activarlo. Es importante desactivar las revisiones automáticas de Codex en GitHub para que los eventos del repositorio no disparen revisiones adicionales.
 
 ### Opción por proyecto con Codex CLI
 
