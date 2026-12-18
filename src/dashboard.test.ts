@@ -414,6 +414,46 @@ test("existing installations get five PRs per batch without resetting saved cont
   expect(panel.snapshot("token").quota).toMatchObject({
     ...saved,
     batchSize: 5,
+    parallelBatches: 4,
+    busySeconds: 30,
+    idleSeconds: 120,
+    singleMinutes: 60,
+  });
+});
+test("worker and Loops settings save together, reject partial or stale edits and survive restart", async () => {
+  const { panel, send, login } = setup();
+  const boot = () => new Loops(
+    panel.worker.q.db, [repo], new StitchLoops("test", () => "", () => false), () => false,
+  );
+  panel.loops = boot();
+  let wakes = 0;
+  panel.loops.wake = () => { wakes++; };
+  await login();
+  const state = async () => (await send("/data")).json();
+  const before = await state();
+  const form = {
+    csrf: before.csrf, revision: "0", action: "save", limit: "100", batchSize: "7",
+    parallelBatches: "2", busySeconds: "45", idleSeconds: "90", singleMinutes: "0",
+    loopRevision: "0", loopLimit: "8",
+  };
+  for (const invalid of [
+    { parallelBatches: "0" }, { parallelBatches: "5" }, { busySeconds: "14" },
+    { busySeconds: "91" }, { idleSeconds: "241" }, { singleMinutes: "-1" },
+    { singleMinutes: "1.5" }, { idleSeconds: "2e2" }, { loopLimit: "21" },
+  ]) {
+    expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
+  }
+  for (const key of ["revision", "loopRevision"])
+    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain("stale");
+  expect((await state()).quota).toEqual(before.quota);
+  expect((await state()).loopCapacity).toEqual(before.loopCapacity);
+  expect(wakes).toBe(0);
+  expect((await send("/worker", form)).status).toBe(303);
+  expect(wakes).toBe(1);
+  expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
+  expect((await state()).loopCapacity).toMatchObject({ revision: 1, limit: 8, active: 0, pending: 0 });
+  expect(new Worker(panel.worker.q).controls.read()).toMatchObject({
+    revision: 1, parallelBatches: 2, busySeconds: 45, idleSeconds: 90, singleMinutes: 0, batchSize: 7, limit: 100,
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {

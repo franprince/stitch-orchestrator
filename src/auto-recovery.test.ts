@@ -275,6 +275,53 @@ function checkingBatch(conclusion: "failure" | "success") {
   return fixture;
 }
 
+test("an unrelated active batch permits a manual review, recovery or CI retry but never a duplicate", async () => {
+  const other = "spoty-stats";
+  for (const mode of ["manual", "recovery", "retry"]) {
+    const { worker, calls, source, original, writes } =
+      mode === "retry" ? checkingBatch("failure") : sandbox();
+    if (mode === "retry") await worker.tick([repo]);
+    else {
+      source(254, "a", ["src/server/stats.ts"]);
+      if (mode === "manual")
+        worker.requests.enqueue({ repo, num: 254, sha: hash("a") });
+      else original([254]);
+    }
+    worker.save(
+      {
+        id: "other",
+        repo: other,
+        state: "awaiting",
+        items: [],
+        attempt: 1,
+        started: Date.now(),
+        base_sha: hash("d"),
+      },
+      "awaiting",
+    );
+    const projects = [repo, other];
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=0&limit=12&parallelBatches=1"),
+      projects,
+    );
+    await worker.tick(projects);
+    expect(calls).toHaveLength(0);
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=1&limit=12&parallelBatches=2"),
+      projects,
+    );
+    await worker.tick(projects);
+    await worker.tick(projects);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].items[0].pr).toBe(254);
+    expect(calls[0].attempt).toBe(mode === "retry" ? 2 : 1);
+    expect(worker.budget(projects).activeRepos.sort()).toEqual(
+      [...projects].sort(),
+    );
+    expect(writes).toEqual([]);
+  }
+});
+
 test("a failed integration requests one correction and rejects a resubmitted patch", async () => {
   const { worker, calls, writes } = checkingBatch("failure");
   await worker.tick([repo]);

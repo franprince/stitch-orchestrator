@@ -305,10 +305,11 @@ function updatePressed() {
 }
 
 function batchRule() {
-  const size = data.quota.batchSize;
-  return size === 1
-    ? "Stitch revisa un PR por lote después de una hora desde su creación."
-    : "Stitch agrupa hasta " + size + " PRs sin archivos en común. Un PR puede ir solo después de una hora.";
+  const { batchSize, singleMinutes } = data.quota;
+  const size = batchSize === 1 ? "Se revisa un PR por lote."
+    : "Se agrupan hasta " + batchSize + " PRs sin archivos en común.";
+  return size + (singleMinutes ? " Un PR solo espera " + singleMinutes + " min desde su creación."
+    : " Un PR puede ir solo desde su creación.");
 }
 function otherPRs(batch, pr) {
   return batch.items.filter((i) => i.pr !== pr).map((i) => "#" + i.pr).join(", ");
@@ -1145,37 +1146,75 @@ function pauseControls() {
   };
   return form;
 }
+function settingsGroup(label, summary, ...content) {
+  return el("details", "settings-group",
+    el("summary", "flex", span("", label), span("muted", summary), icon("down")), ...content);
+}
 function reviewControls() {
-  const { limit, caps, counts, used, paused, revision, batchSize, maxBatchSize } = data.quota;
+  const { limit, caps, counts, used, paused, revision, ranges, activeRepos, nextAt } = data.quota;
+  const loops = data.loopCapacity;
   const form = el("form", "review-controls");
   form.method = "post";
-  form.action = "/dashboard/worker";
-  for (const [name, value] of [["csrf", data.csrf], ["revision", revision]]) {
-    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+  form.action = "/dashboard/worker" + location.hash;
+  const hidden = (name, value) => form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+  hidden("csrf", data.csrf);
+  hidden("revision", revision);
+  const setting = (name, title, unit, detail) => {
+    const [min, max] = ranges[name] || [1, 20];
+    const value = name === "loopLimit" ? loops.limit : data.quota[name];
+    const input = name === "batchSize" || name === "parallelBatches" ? el("select")
+      : Object.assign(el("input"), { type: "number", min, max, step: 1, inputMode: "numeric" });
+    if (input.tagName === "SELECT")
+      for (let i = min; i <= max; i++) input.add(new Option(String(i), String(i)));
+    Object.assign(input, { name, value, required: true });
+    input.setAttribute("aria-label", title);
+    const description = el("small", "", detail);
+    description.id = "hint-" + name;
+    input.setAttribute("aria-describedby", description.id);
+    return el("label", "setting", span("", title),
+      div("setting-value flex", input, ...(unit ? [span("", unit)] : [])), description);
+  };
+  const capacity = div("settings-grid");
+  if (loops) {
+    hidden("loopRevision", loops.revision);
+    capacity.append(setting("loopLimit", "Tareas simultáneas de Stitch", "", loops.active + " en curso · " + loops.pending + " en cola"));
   }
+  capacity.append(
+    setting("parallelBatches", "Lotes simultáneos", "", activeRepos.length + " en curso · 1 por repo"),
+    setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
+  );
+  form.append(
+    el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
+    capacity,
+    el("p", "settings-note", loops
+      ? "Stitch inicia tareas de la cola local. El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa."
+      : "El worker revisa un lote por proyecto. Bajar los límites deja terminar el trabajo en curso."),
+    el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
+    div("settings-grid",
+      setting("busySeconds", "Con trabajo", "s", "Entre ciclos del worker"),
+      setting("idleSeconds", "En reposo", "s", "Entre búsquedas"),
+      setting("singleMinutes", "PR individual", "min", "Desde su creación · 0 sin espera"),
+    ),
+  );
+  const quota = settingsGroup("Cupo de revisiones", used + " de " + limit + " en 24 h",
+    div("limit-heading", span("", "Proyecto"), span("", "Usadas"), span("", "Límite")));
   const row = (label, name, value, count, required) => {
     const input = Object.assign(el("input"), {
       type: "number", name, value, required, min: required ? 1 : 0,
       max: 9999, step: 1, inputMode: "numeric", placeholder: "Auto",
     });
     input.setAttribute("aria-label", label);
-    form.append(el("label", "", span("", label), span("muted", String(count)), input));
+    quota.append(el("label", "", span("", label), span("muted", String(count)), input));
     return input;
   };
-  const size = el("select");
-  size.name = "batchSize";
-  for (let n = 1; n <= maxBatchSize; n++) size.add(new Option(String(n), String(n)));
-  size.value = String(batchSize);
-  form.append(
-    el("label", "batch-size", span("", "Máximo de PRs por lote"), size),
-    el("p", "batch-hint", "Se aplica a los lotes nuevos de todos los proyectos. Con dos o más PRs compatibles, el worker puede enviar el lote sin esperar a completarlo."),
-    div("limit-heading", span("", "Sesiones en 24 h"), span("", "Usadas"), span("", "Límite")),
-  );
   const global = row("Límite global", "limit", limit, used, true);
   for (const [repo, count] of Object.entries(counts)) row(repo, "cap." + repo, caps[repo] ?? "", count, false);
   const hint = el("p", "limit-hint");
   hint.setAttribute("aria-live", "polite");
   const calculate = () => {
+    const { busySeconds, idleSeconds } = form.elements;
+    idleSeconds.setCustomValidity(idleSeconds.valueAsNumber < busySeconds.valueAsNumber
+      ? "La espera en reposo debe ser igual o mayor que la espera con trabajo." : "");
     const left = global.valueAsNumber - used;
     hint.classList.toggle("orange", !(left > 0));
     hint.textContent = !global.validity.valid ? "Elegí un límite entero entre 1 y 9999."
@@ -1184,49 +1223,44 @@ function reviewControls() {
   };
   form.oninput = calculate;
   calculate();
+  quota.append(hint, el("p", "settings-note", "Cada intento de lote consume una sesión. Auto reparte el cupo entre proyectos. Usá 0 para pausar las revisiones nuevas de un proyecto."));
+  if (nextAt) quota.append(el("p", "orange", "Próximo cupo · " + date(nextAt)));
   const submit = (value, label, primary = false) =>
     Object.assign(el("button", primary ? "btn primary" : "btn", label), {
       type: "submit", name: "action", value, formNoValidate: value === "pause",
     });
-  const actions = div("dialog-actions flex", submit("save", "Guardar"), submit("resume", "Guardar y reanudar", true));
-  if (!paused) actions.append(submit("pause", "Pausar reviews"));
-  if (stopped("*")) {
-    actions.querySelector('[value="resume"]').disabled = true;
-    actions.querySelector('[value="resume"]').title = "Primero reanudá el orquestador";
-  }
-  form.append(hint, actions, el("p", "", "Auto reparte el cupo entre los proyectos. Un 0 pausa ese repo. La pausa frena nuevas revisiones y conserva los lotes en curso y las releases."));
+  const actions = div("dialog-actions flex", submit("save", "Guardar cambios", !paused));
+  if (paused) {
+    const resume = submit("resume", "Guardar y reanudar", true);
+    if (stopped("*")) {
+      resume.disabled = true;
+      resume.title = "Primero reanudá el orquestador";
+    }
+    actions.append(resume);
+  } else actions.append(submit("pause", "Pausar revisiones"));
+  form.append(quota, actions);
   return form;
 }
 function healthDetail() {
+  const sync = settingsGroup("Sincronización con GitHub", "Cada 5 min",
+    fields(...data.prRepos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
+    el("p", "settings-note", "El panel consulta los datos guardados cada minuto."));
+  const pauses = settingsGroup("Pausa completa", data.stopped.length ? "En pausa · " + data.stopped.length : "Sin pausas",
+    el("p", "settings-note", "Frena revisiones, sincronización, merges, releases y envíos a Stitch. Las operaciones ya enviadas pueden terminar."),
+    pauseControls());
+  if (stopped("*")) pauses.append(el("p", "orange", "Pausa global activa. Al reanudar se conservan las pausas individuales."));
   showDetail(
-    "Estado del servicio",
-    fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
-    ...(data.selectors?.length ? [div("selector-entry", button("text-link", "Selector de modelos", selectorDetail, "Selector de modelos", icon("down")))] : []),
-    ...(data.stopped ? [
-      button("text-link", "Editar límites de revisión", () => {
-        $("detail").querySelector(".review-controls [name=batchSize]").focus();
-      }, "Editar límites de revisión", icon("down")),
-      el("h3", "", "Pausa completa"),
-      el("p", "", "Frena sincronización, revisiones, merges, releases y avisos a Stitch. Las operaciones ya enviadas pueden terminar."),
-      pauseControls(),
-      ...(stopped("*") ? [el("p", "orange", "Pausa global activa. Al reanudar se conservan las pausas individuales.")] : []),
-    ] : []),
-    ...(data.quota ? [
-      el("h3", "", "Límites de revisión"),
-      el("p", "", "El cupo cuenta intentos de lote, incluidos los reintentos. Cada lote puede requerir varias revisiones."),
-      ...(data.quota.nextAt ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))] : []),
-      reviewControls(),
-    ] : []),
+    "Configuración del orquestador",
+    div("settings-status flex",
+      span($("worker").matches(".offline, .limited") ? "orange" : "green", $("worker-label").textContent),
+      span("muted", "Último ciclo · " + date(data.worker.updated)),
+      ...(data.selectors?.length ? [button("text-link", "Selector de modelos", selectorDetail, "Selector de modelos", icon("next"))] : [])),
+    reviewControls(),
+    pauses,
     ...(Object.keys(data.onboarding || {}).length ? [
       el("h3", "", "Alta de proyectos"), fields(...Object.entries(data.onboarding)),
     ] : []),
-    el("h3", "", "Sincronización con GitHub"),
-    fields(...data.prRepos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
-    el(
-      "p",
-      "",
-      "El worker espera dos minutos entre ciclos. Los PRs se sincronizan cada cinco minutos. Este panel consulta los datos guardados cada minuto.",
-    ),
+    sync,
   );
 }
 function showStatus(choices) {
@@ -1253,7 +1287,7 @@ function showStatus(choices) {
       : "Sin ciclos";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0);
-  $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
+  $("worker").title = "Configuración del orquestador · Último ciclo · " + date(updated);
 }
 function display() {
   $("batch-rule").textContent = batchRule();
@@ -1461,7 +1495,7 @@ document.addEventListener("keydown", (event) => {
 const workerResult = new URLSearchParams(location.search).get("worker");
 if (workerResult) {
   const messages = {
-    save: "Límites guardados. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
+    save: "Configuración guardada. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
     resume: "Revisiones reanudadas. " + (data.quota.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
     pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
     start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",

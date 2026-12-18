@@ -459,12 +459,9 @@ const server = Bun.serve({
           await loops.tick();
           return Response.json({ result, csrf, board: loops.view() });
         }
-        const result = panel.worker.controls.change(
-          fields,
-          repos,
-          panel.scopes,
-        );
-        if (result === "start") await loops.tick();
+        const result = panel.changeWorker(fields);
+        if (result === "invalid") return new Response("Límites inválidos", { status: 400 });
+        if (result === "start" || result === "save" || result === "resume") await loops.tick();
         return Response.redirect(origin + "/dashboard?worker=" + result, 303);
       }
       const repo = form.get("repo") as Repo;
