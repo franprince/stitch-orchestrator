@@ -5,6 +5,7 @@ import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
 import { GitHubLogin } from "./oauth";
 import { classify, batchSummaries } from "./metrics";
+import { reviewTarget } from "./review-requests";
 import { quota } from "./quota";
 import { publicStatus } from "./health";
 
@@ -312,11 +313,46 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     .flatMap((r) => baselineRecent.filter((x) => x.repo === r).slice(0, 12))
     .sort((a, b) => b.start - a.start);
   const baselineHistory = worker.all().filter((b) => enabled.has(b.repo));
+  const { paused, caps } = worker.controls.read();
+  const baselineRows = classify(
+    panel.metrics.rows().filter((r) => enabled.has(r.repo)),
+    baselineHistory,
+  ).map((row) => {
+    let reviewAction:
+      | { status: string; error?: string | null }
+      | undefined;
+    if (
+      row.state === "OPEN" &&
+      !row.integrated &&
+      !row.draft &&
+      !row.rejected &&
+      row.base === "develop" &&
+      enabledRepos.includes(row.repo)
+    ) {
+      const target = reviewTarget(baselineHistory, row);
+      if (target) {
+        const request = worker.requests.get(row);
+        const recovery = target.parent?.recovery?.find((i) => i.pr === row.num);
+        if (
+          request?.error === null ||
+          (recovery?.status === "queued" && recovery.sha === row.sha)
+        ) {
+          reviewAction = { status: "queued" };
+        } else if (
+          paused ||
+          worker.controls.stopped(row.repo) ||
+          caps[row.repo] === 0
+        ) {
+          reviewAction = { status: "paused" };
+        } else {
+          reviewAction = { status: "ready", error: request?.error };
+        }
+      }
+    }
+    return { ...row, reviewAction };
+  });
   const baselineSnapshot = {
-    rows: classify(
-      panel.metrics.rows().filter((r) => enabled.has(r.repo)),
-      baselineHistory,
-    ),
+    rows: baselineRows,
     batches: batchSummaries(baselineHistory),
     batchRepos: enabledRepos,
     quota: quota(
@@ -328,7 +364,8 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     ),
     stopped: worker.controls
       .stops()
-      .filter((s) => s === "*" || enabled.has(s)),
+      .filter((s) => s === "*" || panel.scopes.includes(s)),
+    loopRepos: panel.loops?.repos ?? [],
     onboarding: panel.onboarding,
     stamps: panel.metrics.stamps().filter((r) => enabled.has(r.repo)),
     worker: publicStatus(panel.lastTick),
