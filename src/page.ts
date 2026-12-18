@@ -190,7 +190,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
     </li>
     <li>${icon("workflow")}<strong>Revisión e integración</strong>
-      <p>Si el proyecto usa la CLI, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Stitch valida el resultado y comprueba los commits de origen antes de abrir el PR de integración.</p>
+      <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Stitch valida el resultado y comprueba los commits de origen antes de abrir el PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
       <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
@@ -201,7 +201,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </ol>
   <h3>Clasificación y veredicto</h3>
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
-  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En proyectos con revisión por CLI, Codex revisa cada PR y Haiku se ocupa de cambios simples. Opus valida las propuestas de bloqueo. Si falta evidencia, el lote espera una revisión manual.</p>
+  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. La revisión individual asigna cambios simples a Haiku y el resto a Codex. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. Podés filtrar esos PRs por estado.</p>
   <p><strong>Nueva revisión</strong> encola el commit seleccionado para revisarlo por separado. El envío respeta las pausas, el cupo y los controles de integración.</p>
