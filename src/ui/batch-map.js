@@ -66,7 +66,7 @@ function batchMap(b) {
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
   const sources = div("map-sources");
   const wires = join(b.items.length);
-  const verdict = Object.hasOwn(verdicts, b.verdict) ? b.verdict : "unknown";
+  const verdict = verdictKey(b);
   const diagram = div(
     "map-track",
     sources,
@@ -142,7 +142,7 @@ function batchMap(b) {
     sources.append(control);
   });
   describe(-1);
-  const state = stages[b.state]?.[0] || b.state;
+  const state = batchStage(b)[0];
   diagram.setAttribute("role", "group");
   diagram.setAttribute("aria-label", "PRs de origen, revisión, CI y destino");
   const tone = b.state === "hold" ? "paused" : active.includes(b.state) ? "live" : "past";
