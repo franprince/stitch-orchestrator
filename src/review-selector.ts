@@ -34,12 +34,13 @@ export function independentRoutine(repo: string, role: Role, env: Env) {
 }
 
 const configuredKey = (repo: string, env: Env) =>
+  env.OPENAI_API_KEY?.trim() ||
   env[repo.toUpperCase().replaceAll("-", "_") + "_ASTRA_API_KEY"]?.trim();
 
-// Never infer permission to use a metered API from a global OpenAI key.
+const missingKey = "Falta configurar OPENAI_API_KEY en el servidor.";
 export function astraKey(repo: string, env: Env) {
   const key = configuredKey(repo, env);
-  if (!key) throw Error("Falta la clave de Astra del proyecto");
+  if (!key) throw Error(missingKey);
   return key;
 }
 function available(
@@ -70,6 +71,16 @@ export class ReviewSelectors {
     db.exec(
       "CREATE TABLE IF NOT EXISTS review_selectors(repo TEXT,mode TEXT,revision INTEGER NOT NULL,settings TEXT NOT NULL,PRIMARY KEY(repo,mode))",
     );
+  }
+  astraUnavailable(repo: string) {
+    if (!configuredKey(repo, this.env)) return missingKey;
+    if (!this.configured(repo) || !available(repo, this.env, "opus"))
+      return "Revisá el modo del proyecto y la rutina de integración de Opus.";
+    if (
+      reviewMode(repo, this.env) === "github" &&
+      !available(repo, this.env, "opus-validation")
+    )
+      return "Falta la rutina independiente de validación de Opus.";
   }
   // A misconfigured project must not take down the other projects' controls.
   configured(repo: string) {

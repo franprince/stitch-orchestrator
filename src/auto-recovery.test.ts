@@ -4,6 +4,7 @@ import { Queue, fullName } from "./queue";
 import { batchSummaries } from "./metrics";
 import { blockedReview } from "./review-report";
 import { reviewTarget } from "./review-requests";
+import { classifyReview } from "./review-model";
 const repo = "nihongo-renshuu";
 const hash = (letter: string) => letter.repeat(40);
 function sandbox(r = repo) {
@@ -547,6 +548,80 @@ test("Nihongo #270 can enter a batch without exposing other session files", asyn
     "src/components/game/sessions/token.ts",
   ])
     expect(allowed(file, repo)).toBeFalse();
+});
+test("Spoty listening history and Asaichi UI tests can be planned without permitting auth, admin or checkout logic", async () => {
+  for (const [project, number, files, protectedFiles] of [
+    [
+      "spoty-stats",
+      297,
+      [
+        "src/components/explore/Sessions.tsx",
+        "src/components/explore/sessions.css",
+      ],
+      [
+        "src/server/session.ts",
+        "src/components/explore/SessionStore.tsx",
+        "src/server/auth/request.ts",
+      ],
+    ],
+    [
+      "spoty-stats",
+      299,
+      [
+        "src/server/explore/sessions.ts",
+        "tests/server/explore-sessions.test.ts",
+      ],
+      [
+        "src/server/auth/sessions.ts",
+        "src/server/explore/sessions-store.ts",
+        "src/server/sessions.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      348,
+      [
+        "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
+        "apps/frontend/src/features/subscription/formatPrice.ts",
+      ],
+      [
+        "apps/frontend/src/CheckoutPerformance.tsx",
+        "apps/backend/src/__tests__/CheckoutPerformance.test.tsx",
+        "src/checkout/payment.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      325,
+      [
+        "apps/frontend/src/features/operations/AdminPage.test.tsx",
+        "apps/frontend/src/features/operations/ProductsPanel.tsx",
+      ],
+      [
+        "apps/frontend/src/features/operations/AdminPage.tsx",
+        "apps/backend/src/AdminPage.test.tsx",
+        "src/admin/users.ts",
+      ],
+    ],
+  ] as const) {
+    const { worker, source } = sandbox(project);
+    for (const [i, path] of protectedFiles.entries())
+      source(number + i + 1, "a", [files[0], path]);
+    const pr = source(number, "b", [...files]);
+    pr.created_at = new Date(Date.now() - 7200000).toISOString();
+    const plan = await worker.plan(project);
+    expect(plan?.items.map((i) => i.pr)).toEqual([number]);
+    if (number === 299)
+      expect(classifyReview(plan!.items, 1)).toMatchObject({
+        model: "opus",
+        reasons: ["backend"],
+      });
+    expect(allowed(files[0], project)).toBeTrue();
+    expect(allowed(files[0], repo)).toBeFalse();
+    expect(allowed(files[0])).toBeFalse();
+    for (const path of protectedFiles)
+      expect(allowed(path, project)).toBeFalse();
+  }
 });
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";

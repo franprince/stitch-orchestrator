@@ -120,8 +120,10 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
             p.additions + p.deletions,
             p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
               filename: f?.path,
+              status: f?.changeType?.toLowerCase(),
               previous_filename: f?.changeType === "RENAMED",
             })) ?? [],
+            { pr: p.number, head_sha: p.headRefOid, metadataOnly: true },
           )
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
@@ -221,6 +223,11 @@ export function batchSummaries(history: Batch[]) {
         : undefined,
     previous_pr: batch.previous_pr,
     manual: batch.manual,
+    astra:
+      batch.astra &&
+      (batch.astra.interrupted
+        ? "manual"
+        : (batch.astra.proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
@@ -280,9 +287,14 @@ function primarySummary(batch: Batch, pr: number) {
 }
 export class Metrics {
   constructor(public db: Database) {
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT)",
-    );
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
+      CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
+        ON metrics(repo, json_extract(data, '$.updated') DESC);
+      CREATE INDEX IF NOT EXISTS idx_metrics_updated
+        ON metrics(json_extract(data, '$.updated') DESC);
+      CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
+    `);
   }
   stamps() {
     return this.db
@@ -296,11 +308,37 @@ export class Metrics {
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
   }
+  rowsForRepos(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    if (unique.length === 1) {
+      return this.db
+        .query<{ data: string }, [string]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_updated
+           WHERE repo = ?
+           ORDER BY json_extract(data, '$.updated') DESC`,
+        )
+        .all(unique[0])
+        .map((x) => JSON.parse(x.data) as Row);
+    }
+    const qs = unique.map(() => "?").join(",");
+    return this.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM metrics INDEXED BY idx_metrics_updated
+         WHERE repo IN (${qs})
+         ORDER BY json_extract(data, '$.updated') DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Row);
+  }
   markMerged(row: Row) {
+    this.markClosed(row, "MERGED");
+  }
+  markClosed(row: Row, state: "CLOSED" | "MERGED" = "CLOSED") {
     this.db.run(
-      `UPDATE metrics SET data=json_set(data,'$.state','MERGED','$.updated',?)
+      `UPDATE metrics SET data=json_set(data,'$.state',?,'$.updated',?)
        WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
-      [new Date().toISOString(), row.repo, row.num, row.sha],
+      [state, new Date().toISOString(), row.repo, row.num, row.sha],
     );
   }
   async sync(

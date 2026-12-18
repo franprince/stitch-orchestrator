@@ -61,14 +61,36 @@ export type EligibilityInput = {
   source: EligibilitySource;
 };
 
+// Exact paths whose names overlap protected prefixes. Keep the repository
+// and path together so neither a new sibling nor a different app inherits it.
+const pathExceptions = new Map([
+  [
+    "nihongo-renshuu",
+    [
+      "src/components/game/session-progress.tsx",
+      "src/components/game/session-summary-card.tsx",
+    ],
+  ],
+  [
+    "spoty-stats",
+    [
+      "src/components/explore/Sessions.tsx",
+      "src/components/explore/sessions.css",
+      // Groups listening events by time gap. Backend review still applies.
+      "src/server/explore/sessions.ts",
+    ],
+  ],
+  [
+    "asaichi-coffee",
+    [
+      "apps/frontend/src/features/operations/AdminPage.test.tsx",
+      "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
+    ],
+  ],
+]);
+
 export function reviewable(path: string, repo?: Repo) {
-  // Both exact paths render Nihongo practice results or progress.
-  if (
-    repo === "nihongo-renshuu" &&
-    (path === "src/components/game/session-progress.tsx" ||
-      path === "src/components/game/session-summary-card.tsx")
-  )
-    return true;
+  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
   if (backendPath(path) && !repo) return false;
   if (
     /database|backup|restore/i.test(path) &&
