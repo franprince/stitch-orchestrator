@@ -125,6 +125,8 @@ async function run(
         ],
       };
     if (p.startsWith("git/blobs/")) return p.endsWith(a.sha) ? a : z;
+    if (p.startsWith("contents/.github/workflows/"))
+      return blob("on: pull_request");
     if (p.startsWith("contents/")) return { type: "file", sha: f.sha };
     if (p === "branches/develop")
       return { commit: { sha: opts.move ? "new" : "old" } };
