@@ -4,13 +4,15 @@ import { codexBot, codexSummary } from "./github-review";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
+import { sourceScope, type SourceScope } from "./candidate";
+import { maxSourceFiles } from "./batch-limits";
 
 const query = (openOnly: boolean) => `query PRs($repo:String!,$after:String){
  repository(owner:"franprince",name:$repo){
  pullRequests(first:50,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
- additions deletions mergeable files(first:30){totalCount nodes{path changeType}}
+ additions deletions mergeable files(first:${maxSourceFiles}){totalCount nodes{path changeType}}
  commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
  labels(first:30){nodes{name}}}
@@ -24,6 +26,7 @@ export type Row = {
   updated: string;
   state: string;
   draft: boolean;
+  scope?: SourceScope;
   conflict?: boolean;
   reviewed: boolean;
   codexReview?:
@@ -79,6 +82,18 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
+    scope:
+      p.state === "OPEN"
+        ? sourceScope(
+            repo,
+            p.files?.totalCount,
+            p.additions + p.deletions,
+            p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
+              filename: f?.path,
+              previous_filename: f?.changeType === "RENAMED",
+            })) ?? [],
+          )
+        : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
     reviewDecision: p.reviewDecision,

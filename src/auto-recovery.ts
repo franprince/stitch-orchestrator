@@ -15,6 +15,23 @@ export type Resolution = {
 
 export const held = (b: Batch) =>
   ["hold", "recovering", "waiting"].includes(b.state);
+
+// A held source reserves its PR number across revisions until reconciled.
+// History is newest first. A sibling may already have a separate attempt.
+export function reservations(history: Batch[], repo: string) {
+  const reserved = new Map<number, Batch>();
+  for (const batch of history) {
+    if (batch.repo !== repo || !held(batch)) continue;
+    for (const { pr } of batch.items) {
+      if (reserved.has(pr)) continue;
+      const released = batch.recovery?.some(
+        (r) => r.pr === pr && (r.status === "skipped" || r.status === "sent"),
+      );
+      if (!released) reserved.set(pr, batch);
+    }
+  }
+  return reserved;
+}
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export function recoveryState(rows: Resolution[]) {

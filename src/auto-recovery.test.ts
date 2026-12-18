@@ -524,6 +524,30 @@ test("retry a superseded CI attempt with a new practice UI revision but never re
   expect(calls[0].items).toEqual([{ pr: 250, head_sha: hash("b") }]);
   expect(calls[0].previous_pr).toBeUndefined();
 });
+test("Nihongo #270 can enter a batch without exposing other session files", async () => {
+  const path = "src/components/game/session-summary-card.tsx";
+  const { worker, source } = sandbox();
+  const pr = source(270, "a", [path, "src/hooks/use-game-focus-handoff.ts"]);
+  pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  Object.assign(pr, { mergeable: false, mergeable_state: "dirty" });
+  expect((await worker.plan(repo))?.items).toMatchObject([
+    { pr: 270, conflict: true },
+  ]);
+  for (const other of [
+    "spoty-stats",
+    "asaichi-coffee",
+    "brave-video-downloader",
+    undefined,
+  ])
+    expect(allowed(path, other)).toBeFalse();
+  for (const file of [
+    "src/server/session-summary-card.tsx",
+    "src/components/game/session-summary-card.ts",
+    "src/components/game/session-secret.tsx",
+    "src/components/game/sessions/token.ts",
+  ])
+    expect(allowed(file, repo)).toBeFalse();
+});
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";
   const { worker, source, original, calls } = sandbox(r);
