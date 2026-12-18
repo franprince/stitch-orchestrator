@@ -69,6 +69,8 @@ function sandbox(r = repo) {
     if (path.startsWith("pulls?"))
       return [...prs.values()].filter((p) => p.state === "open");
     if (path === "branches/develop") return { commit: base };
+    if (path.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (path.startsWith("actions/runs?"))
       return { total_count: runs.length, workflow_runs: runs };
     if (path.startsWith("git/matching-refs/")) return [];

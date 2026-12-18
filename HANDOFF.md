@@ -1,5 +1,11 @@
 # Handoff · 18 de diciembre de 2026
 
+## Merge de lotes individuales
+
+Los cambios de CI para `develop` son Nihongo #290, Spoty #292, Asaichi #333 y Brave #229. El worker detecta el workflow por el SHA de la base. Si admite `stitch-ci`, valida el árbol que se integraría y usa el PR original. Solo agrega un commit cuando necesita aplicar ajustes. Los lotes múltiples y los PRs de integración ya abiertos conservan su flujo.
+
+En el panel, **PR original** identifica esta ruta. Si hay una corrección, el detalle enlaza el nuevo SHA. En SQLite, `direct` conserva el resultado de Claude, la rama, el árbol y los datos de la solicitud de CI. Dejá al worker gestionar la etiqueta y los reintentos. Para probar sin publicar, ejecutá `bun --no-env-file test src/original-pr.test.ts`.
+
 ## Concurrencia y tiempos de espera
 
 **Worker** y **Loops → Configuración** comparten el formulario de límites. Una sola réplica puede avanzar hasta cuatro lotes en proyectos distintos. El límite de Loops se ajustó a cinco tareas en producción desde el panel. Se conservan los límites y pausas de SQLite. En los logs de Dokploy, `Worker tick complete` incluye `activeRepos`, `parallelBatches`, `busySeconds`, `idleSeconds` y `singleMinutes`. Los valores iniciales y rangos figuran en README.md. Para verificar los turnos, pausas, recuperaciones y guardado conjunto, ejecutá `bun --no-env-file test src/scheduling.test.ts src/auto-recovery.test.ts src/dashboard.test.ts src/loops.test.ts`.

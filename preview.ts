@@ -134,9 +134,9 @@ function batch(
       index,
       first + i,
       started - i * minute,
-      state === "done" ? "CLOSED" : "OPEN",
+      state === "done" ? (count === 1 ? "MERGED" : "CLOSED") : "OPEN",
       false,
-      i === 1,
+      i === 1 || (count === 1 && state === "done"),
     ),
   );
   const b: Batch = {
@@ -152,6 +152,12 @@ function batch(
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
   };
+  if (count === 1 && state === "done") {
+    b.pr = first;
+    b.direct = { branch: "stitch/demo-" + first, tree: sha(repo + "tree"), result: b.head! };
+    b.head = items[0].head_sha;
+    items[0].head_sha = sha(repo + first + "original");
+  }
   if (first === 216) {
     delete b.pr;
     delete b.head;
@@ -237,6 +243,7 @@ batch(1, 308, 2400, "done");
 batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
+batch(3, 223, 45, "done", 1);
 batch(0, 252, 12, "checking", 5);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 

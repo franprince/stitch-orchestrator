@@ -97,15 +97,19 @@ export function classify(rows: Row[], history: Batch[]) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
-      const key = b.repo + ":" + i.pr + ":" + i.head_sha;
-      if (!batches.has(key)) batches.set(key, b);
+      const revisions =
+        b.direct && b.head ? [i.head_sha, b.head] : [i.head_sha];
+      for (const sha of revisions) {
+        const key = b.repo + ":" + i.pr + ":" + sha;
+        if (!batches.has(key)) batches.set(key, b);
+      }
     }
   return rows.map((r) => {
     const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
     // Deferred CLI reviews are pinned to the repair commit. Report the
     // validated batch result, never an individual vote for a different SHA.
     const verdict =
-      b?.primaryReviews && !b.reviewFix
+      b?.primaryReviews && !b.reviewFix && !(b.direct && b.head === r.sha)
         ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
             ?.verdict
         : b && reviewVerdict(b);
@@ -137,6 +141,7 @@ export function batchSummaries(history: Batch[]) {
     state: batch.state,
     attempt: batch.attempt,
     pr: batch.pr,
+    originalBranch: batch.direct?.branch,
     inspected:
       batch.state === "hold" &&
       !batch.pr &&
@@ -167,6 +172,8 @@ export function batchSummaries(history: Batch[]) {
       return {
         pr: item.pr,
         sha: item.head_sha,
+        finalSha:
+          batch.direct && batch.head !== item.head_sha ? batch.head : undefined,
         files: item.paths.length,
         classification,
         failedRun: batch.sourceFailures?.find(

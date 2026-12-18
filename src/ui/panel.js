@@ -85,6 +85,10 @@ function fixingCI(batch) {
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
 }
 function batchStage(batch) {
+  if (batch.originalBranch && batch.state === "checking")
+    return ["Validando CI", "blue", "Los checks y el merge se verifican en el PR original."];
+  if (batch.originalBranch && batch.state === "closing")
+    return ["Confirmando merge", "blue", "Esperando la confirmación del merge del PR original en develop."];
   if (fixingCI(batch))
     return ["Corrigiendo CI", "orange", "Opus está preparando una corrección. El nuevo commit debe pasar el CI de integración."];
   return stages[batch.state] || [batch.state, "muted"];
@@ -196,7 +200,8 @@ function githubReview(r) {
   if (r.codexReview && !r.githubReviewed) return "Sin review formal";
   return r.githubReviewed ? "Revisado sin decisión registrada" : "Sin revisión registrada";
 }
-const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && i.sha === r.sha) : r);
+const matchesRevision = (i, sha) => i.sha === sha || (i.finalSha && i.finalSha === sha);
+const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r);
 const releaseStates = {
   done: ["Desplegada", "green"],
   blocked: ["Bloqueada", "orange"],
@@ -331,7 +336,7 @@ function join(count) {
 }
 function sourceLabel(batch, item) {
   const row = byPR.get(key(batch.repo, item.pr));
-  const changed = row && row.sha !== item.sha;
+  const changed = row && !matchesRevision(item, row.sha);
   return { changed, label: changed ? "Versión anterior" : row?.title || item.sha.slice(0, 7) };
 }
 function source(batch, item) {
@@ -379,7 +384,7 @@ function pipeline(batch) {
   const { pr } = batch;
   const claude = div("node claude", modelLabel(batch), verdictLabel(batch));
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
-  if (pr) integration.title = "Abrir PR de integración #" + pr;
+  if (pr) integration.title = (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
   const destination = div("node branch " + merge, icon("branch"), "develop");
   return div(
@@ -458,7 +463,7 @@ function prRow(r) {
       "Ver lote " + b.id.slice(0, 7),
       () => batchDetail(b),
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
-      span("", (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
+      span("", b.originalBranch ? "Individual · PR original" : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
   }
   const group = div("pr-assignment", association);
@@ -501,7 +506,7 @@ function batchMatches(b, query) {
   const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
   for (const i of b.items) {
     const r = byPR.get(key(b.repo, i.pr));
-    terms.push("#" + i.pr, i.sha, i.primary?.model, r?.sha === i.sha ? r.title : "");
+    terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
   }
   return terms.join(" ").toLowerCase().includes(query);
 }
@@ -699,7 +704,7 @@ function batchDetail(b) {
   }
   for (const item of b.items) {
     const r = byPR.get(key(b.repo, item.pr));
-    const current = r && r.sha === item.sha;
+    const current = r && matchesRevision(item, r.sha);
     const sourceName = "#" + item.pr + (current ? " · " + r.title : "");
     const info = div(
       "input-pr",
@@ -711,6 +716,11 @@ function batchDetail(b) {
       ),
     );
     if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
+    if (item.finalSha) {
+      const fix = link(b.repo, item.pr, "Corrección para CI · " + item.finalSha.slice(0, 7), icon("external"));
+      fix.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + item.finalSha;
+      info.append(fix);
+    }
     if (item.failedRun) {
       const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
       run.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
@@ -750,11 +760,11 @@ function batchDetail(b) {
     "integration",
     el("h3", "", "Integración"),
     fields(
-      ["PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
+      [b.originalBranch ? "PR original" : "PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
       ["Destino", "develop · squash"],
       ["Inicio", date(b.started)],
       ["Intento", b.attempt + " de 2"],
-      ["Rama", "claude/stitch-" + b.id],
+      ["Rama", b.originalBranch || "claude/stitch-" + b.id],
       ...(b.review
         ? [
             [
@@ -771,8 +781,9 @@ function batchDetail(b) {
     ),
   );
   content.push(div("map-details", originals, integration));
-  const previous = b.previous_pr && data.batches.find((a) => a.repo === b.repo && a.pr === b.previous_pr);
-  const next = b.pr && data.batches.find((a) => a.repo === b.repo && a.previous_pr === b.pr);
+  const index = data.batches.findIndex((a) => a.id === b.id);
+  const previous = b.previous_pr && data.batches.find((a, i) => i > index && a.repo === b.repo && a.pr === b.previous_pr);
+  const next = b.pr && data.batches.findLast((a, i) => i < index && a.repo === b.repo && a.previous_pr === b.pr);
   const parent = byBatch.get(b.isolatedFrom);
   if (parent) content.push(batchLink(parent, "Lote de origen"));
   if (previous) content.push(batchLink(previous, "Intento anterior"));
@@ -994,7 +1005,7 @@ function prDetail(r) {
       content.push(
         batchLink(
           b,
-          b.id === r.batchId ? "Lote" : item.sha !== r.sha ? "Versión anterior" : "Intento anterior",
+          b.id === r.batchId ? "Lote" : !matchesRevision(item, r.sha) ? "Versión anterior" : "Intento anterior",
         ),
       );
   }
