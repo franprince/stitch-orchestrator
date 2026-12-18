@@ -1,0 +1,217 @@
+// Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
+import { classifyReview } from "./src/review-model";
+import { targets, Queue, type Repo } from "./src/queue";
+import { Worker, type Batch } from "./src/worker";
+import { Dashboard } from "./src/dashboard";
+import { Releases } from "./src/releases";
+import { GitHubLogin } from "./src/oauth";
+import { dashboardPage, loginPage } from "./src/page";
+import { statusResponse } from "./src/health";
+import { assetPolicy } from "./src/ui/frame";
+
+const repos = Object.keys(targets) as Repo[];
+const queue = new Queue();
+const panel = new Dashboard(
+  new Worker(queue),
+  new Releases(queue.db),
+  repos,
+  repos,
+  new GitHubLogin({ client: "", key: "", owner: "" }),
+);
+const now = Date.now(),
+  minute = 60000,
+  day = 1440 * minute;
+const sha = (id: string) =>
+  new Bun.CryptoHasher("sha1").update(id).digest("hex");
+const titles = [
+  [
+    "Mejorar repaso de kanji",
+    "Ajustar tarjetas de vocabulario",
+    "Añadir filtro por nivel",
+    "Pulir navegación de lecciones",
+  ],
+  [
+    "Rediseñar menú de temporada",
+    "Optimizar carrito móvil",
+    "Ajustar vista de productos",
+    "Actualizar guía de molienda",
+  ],
+  [
+    "Gráfico de géneros favoritos",
+    "Mejorar lista de artistas",
+    "Filtros de actividad",
+    "Nueva vista de álbumes",
+  ],
+  [
+    "Indicador de descarga",
+    "Ordenar formatos de video",
+    "Ajustes de calidad",
+    "Validar nombres de archivo",
+  ],
+];
+function addPR(
+  index: number,
+  num: number,
+  stamp: number,
+  state: string,
+  reviewed: boolean,
+  modified = false,
+  rejected = false,
+  base = "develop",
+) {
+  const repo = repos[index],
+    revision = sha(repo + num);
+  queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    num,
+    JSON.stringify({
+      repo,
+      num,
+      sha: revision,
+      title: titles[index][num % 4],
+      updated: new Date(stamp).toISOString(),
+      state,
+      base,
+      reviewed,
+      rejected,
+      modified,
+      draft: false,
+    }),
+  ]);
+  return {
+    pr: num,
+    head_sha: revision,
+    paths: ["src/demo-" + num + ".ts"],
+    lines: index === 1 ? 231 : 85,
+  };
+}
+function batch(
+  index: number,
+  first: number,
+  age: number,
+  state: string,
+  single = false,
+) {
+  const repo = repos[index],
+    started = now - age * minute;
+  const items = [first, first + 1]
+    .slice(0, single ? 1 : 2)
+    .map((num, i) =>
+      addPR(
+        index,
+        num,
+        started - i * minute,
+        state === "done" ? "CLOSED" : "OPEN",
+        true,
+        i === 1,
+      ),
+    );
+  const b: Batch = {
+    id: sha(repo + first + "batch").slice(0, 32),
+    repo,
+    items,
+    base_sha: sha(repo),
+    attempt: 1,
+    started,
+    state,
+    pr: first + 2,
+    head: sha(repo + first + "head"),
+    review: age < 1440 ? classifyReview(items, 1) : undefined,
+    message: state === "hold" ? "Review required" : "",
+  };
+  queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+}
+for (let i = 0; i < repos.length; i++) {
+  queue.db.run("INSERT INTO fetched VALUES(?,?)", [
+    repos[i],
+    new Date(now - 2 * minute).toISOString(),
+  ]);
+  const version =
+    "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
+  queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repos[i],
+    version,
+    JSON.stringify({
+      repo: repos[i],
+      version,
+      state: i === 2 ? "skipped" : "done",
+      start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
+      pr: i === 2 ? undefined : 210 + i,
+    }),
+  ]);
+}
+const samples = [
+  [1, 3, 2, 6, 3, 2, 4, 1, 3, 1, 5, 2, 3, 4],
+  [3, 6, 4, 8, 5, 6, 3, 5, 8, 5, 4, 6, 4, 2],
+  [2, 2, 4, 1, 3, 1, 2, 4, 2, 1, 3, 1, 2, 0],
+  [0, 1, 0, 2, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0],
+];
+let n = 1;
+for (let d = 0; d < 14; d++) {
+  const [open, reviewed, modified, rejected] = samples.map((s) => s[d]);
+  for (let i = 0; i < open + reviewed; i++, n++)
+    addPR(
+      n % 4,
+      n,
+      now - (13 - d) * day,
+      i < open ? "OPEN" : "CLOSED",
+      i >= open,
+      i < modified,
+      i >= open && i < open + rejected,
+      n % 5 ? "develop" : "main",
+    );
+}
+batch(2, 240, 5640, "done");
+batch(0, 244, 4130, "done");
+batch(1, 308, 2400, "done");
+batch(3, 216, 1140, "done");
+batch(2, 260, 325, "hold", true);
+batch(1, 316, 96, "done");
+batch(0, 252, 12, "checking");
+
+const csrf = crypto.randomUUID();
+const server = Bun.serve({
+  port: 3181,
+  hostname: "127.0.0.1",
+  async fetch(req) {
+    const { pathname, origin } = new URL(req.url);
+    panel.lastTick = Date.now() - minute;
+    if (!pathname.startsWith("/dashboard"))
+      return statusResponse(req, panel.lastTick);
+    if (req.method === "POST") {
+      if (req.headers.get("origin") !== origin)
+        return new Response(null, { status: 403 });
+      const form = await req.formData();
+      if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
+      if (pathname === "/dashboard/logout")
+        return Response.redirect(origin + "/dashboard/signed-out", 303);
+      const repo = form.get("repo") as Repo;
+      if (
+        pathname !== "/dashboard/release" ||
+        !repos.includes(repo) ||
+        form.get("confirm") !== repo
+      )
+        return new Response(null, { status: 400 });
+      const ok = panel.releases.enqueue(repo, "demo-" + Date.now());
+      return Response.redirect(
+        origin + "/dashboard?release=" + (ok ? "queued" : "busy"),
+        303,
+      );
+    }
+    const data = panel.snapshot(csrf);
+    if (pathname === "/dashboard/data") return Response.json(data);
+    const nonce = crypto.randomUUID();
+    const html =
+      pathname === "/dashboard/signed-out"
+        ? loginPage(false)
+        : dashboardPage(data, nonce, true);
+    return new Response(html, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": `default-src 'none'; ${assetPolicy} connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      },
+    });
+  },
+});
+console.log("Vista previa con datos de ejemplo en " + server.url + "dashboard");

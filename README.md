@@ -41,6 +41,15 @@ https://stitch.franprince.dev/dashboard usa OAuth de GitHub sin solicitar permis
 
 El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los dirigidos a main que no procesa el worker. Cada tarjeta filtra la lista. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
 
+### Cómo leer el flujo
+
+- En **Resumen**, seguí las líneas desde los PRs originales hasta la revisión de Claude, el PR de integración y el squash en `develop`. Cada fila representa un intento. Abrí la fila para ver los commits, el modelo elegido cuando está registrado, la causa de una pausa o el vínculo al reintento. Los números de PR abren GitHub.
+- En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático. En **Pull requests**, la columna Agrupación indica el otro PR y el PR de integración. Tocá una métrica para filtrar. Las curvas agrupan los PRs actuales por su última actualización durante 14 días en Buenos Aires.
+- En **Releases** se ven la última solicitud y el historial de hasta 12 solicitudes por proyecto. La publicación de `develop` a `main` tiene su propio PR y sus propios controles.
+- El panel consulta la copia local cada minuto mediante `GET /dashboard/data`, con la misma sesión privada. El indicador del worker permite comprobar por separado la hora del último ciclo y la última sincronización de GitHub de cada proyecto.
+
+Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecutá `bun run preview`. Usa datos de ejemplo en memoria, sin OAuth, sin consultas a GitHub y sin iniciar el worker. Las releases se simulan hasta que se cierra el proceso. La demo queda fuera de la imagen de producción.
+
 ## Modelo de revisión por lote
 
 El worker clasifica localmente los lotes elegibles, sin enviar diffs a otra API. Usa Sonnet 5.5 por defecto. Selecciona Opus 5.5 si el lote suma al menos 400 líneas agregadas y eliminadas u 8 archivos, hay un conflicto informado por GitHub, un archivo eliminado o sin parche, cambios en el helper, background de la extensión o rutas de estado compartido definidas en src/review-model.ts. La reconstrucción tras fallo de CI usa Opus. No cambia los filtros de elegibilidad ni el piloto individual.

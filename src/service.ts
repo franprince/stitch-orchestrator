@@ -46,7 +46,6 @@ if (cmd === "release") {
     })),
   );
 } else if (cmd === "serve") {
-  let lastTick = 0;
   const panel = new Dashboard(
     worker,
     releases,
@@ -57,6 +56,7 @@ if (cmd === "release") {
       key: process.env.GITHUB_CLIENT_SECRET || "",
       owner: process.env.DASHBOARD_OWNER_ID || "",
     }),
+    batches,
   );
   if (process.env.GITHUB_TOKEN && panel.login.ready)
     void panel.metrics.poll(enabled);
@@ -67,7 +67,7 @@ if (cmd === "release") {
     fetch: (req) =>
       new URL(req.url).pathname.startsWith("/dashboard")
         ? panel.handle(req)
-        : statusResponse(req, lastTick),
+        : statusResponse(req, panel.lastTick),
   });
   console.log(
     "Batches",
@@ -90,7 +90,7 @@ if (cmd === "release") {
             .map((x) => x.repo),
         );
         await worker.tick(batches.filter((r) => !publishing.has(r)));
-        lastTick = Date.now();
+        panel.lastTick = Date.now();
         console.log("Worker tick complete");
         const token = process.env.STITCH_ACCESS_TOKEN;
         if (token)

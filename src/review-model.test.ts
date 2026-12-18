@@ -38,7 +38,7 @@ for (const repo of Object.keys(targets) as Repo[])
         env[key + "ID"] = "trig_" + m;
         env[key + "TOKEN"] = "private_" + m;
       }
-      const calls: string[] = [];
+      const calls: ReturnType<typeof classifyReview>["model"][] = [];
       const request = (async (url: string, opts: RequestInit) => {
         const model = url.includes("/trig_opus/fire") ? "opus" : "sonnet";
         expect(new Headers(opts.headers).get("Authorization")).toBe(

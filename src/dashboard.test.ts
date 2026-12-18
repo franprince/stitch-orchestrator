@@ -136,10 +136,164 @@ test("PR titles never break out of the script", async () => {
           },
         },
       },
-    })) as typeof fetch);
+    })) as unknown as typeof fetch);
   await login();
   const page = await (await send("")).text();
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   expect(() => new Function(code)).not.toThrow();
+});
+
+test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
+  const { panel, send, login } = setup();
+  const unauthenticated = await send("/data");
+  expect(unauthenticated.status).toBe(401);
+  expect(await unauthenticated.text()).toBe("");
+  panel.lastTick = Date.now();
+  const { db } = panel.worker.q;
+  const inputs = [
+    { pr: 42, head_sha: "original", paths: ["src/test.ts"] },
+    { pr: 43, head_sha: "other", paths: ["src/other.ts"] },
+  ];
+  const first = {
+    repo,
+    id: "first",
+    attempt: 1,
+    base_sha: "base",
+    items: inputs,
+    started: 1,
+    pr: 44,
+    head: "result",
+    state: "superseded",
+    session: "cse_private",
+  } as const;
+  panel.worker.save(first, "superseded");
+  panel.worker.save(
+    {
+      repo,
+      id: "second",
+      attempt: 2,
+      previous_pr: 44,
+      items: inputs,
+      base_sha: "base",
+      started: 2,
+      state: "awaiting",
+      review: { model: "opus", reasons: ["ci-retry"], lines: 145, files: 2 },
+    },
+    "awaiting",
+  );
+  panel.worker.save(
+    { ...first, id: "inactive", repo: "asaichi-coffee" },
+    "hold",
+  );
+  for (const [project, num, sha] of [
+    [repo, 42, "original"],
+    [repo, 43, "new-head"],
+    ["spoty-stats", 42, "original"],
+    ["asaichi-coffee", 42, "original"],
+  ] as const) {
+    const row = {
+      repo: project,
+      num,
+      sha,
+      updated: "2026-12-11T04:00:00Z",
+      state: "OPEN",
+      reviewed: false,
+    };
+    db.run("INSERT INTO metrics VALUES (?,?,?)", [
+      project,
+      num,
+      JSON.stringify(row),
+    ]);
+  }
+  await login();
+  const res = await send("/data");
+  expect(res.headers.get("cache-control")).toContain("no-store");
+  expect(res.headers.get("content-type")).toContain("application/json");
+  const snapshot = await res.json();
+  expect(snapshot.worker.healthy).toBeTrue();
+  expect(snapshot.batches.map((b: any) => b.id)).toEqual(["second", "first"]);
+  expect(snapshot.batches[0]).toMatchObject({
+    previous_pr: 44,
+    attempt: 2,
+    state: "awaiting",
+    review: { model: "opus", reasons: ["ci-retry"], lines: 145, files: 2 },
+    items: [
+      { pr: 42, sha: "original", files: 1 },
+      { pr: 43, sha: "other", files: 1 },
+    ],
+  });
+  expect(snapshot.batches[0].pr).toBeUndefined();
+  expect(snapshot.batches[1].review).toBeUndefined();
+  expect(snapshot.rows.length).toBe(3);
+  expect(snapshot.rows.filter((r: any) => r.batchId)).toEqual([
+    expect.objectContaining({
+      repo,
+      num: 42,
+      batchId: "second",
+      batchState: "awaiting",
+      reviewed: false,
+    }),
+  ]);
+  for (const value of [
+    "src/test.ts",
+    "cse_private",
+    "inactive",
+    "asaichi-coffee",
+  ])
+    expect(JSON.stringify(snapshot)).not.toContain(value);
+  expect((await send("/logout", { csrf: snapshot.csrf })).status).toBe(303);
+  expect((await send("/data")).status).toBe(401);
+});
+
+test("a hold is not a PR rejection and releases are capped per project", async () => {
+  const { panel } = setup();
+  const { db } = panel.worker.q;
+  panel.worker.save(
+    {
+      repo,
+      id: "paused",
+      attempt: 1,
+      base_sha: "base",
+      started: 1,
+      state: "hold",
+      items: [{ pr: 1, head_sha: "sha", paths: [] }],
+    },
+    "hold",
+    "No result after 1h",
+  );
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    1,
+    JSON.stringify({
+      repo,
+      num: 1,
+      sha: "sha",
+      state: "OPEN",
+      reviewed: false,
+      rejected: false,
+    }),
+  ]);
+  for (let i = 0; i < 15; i++) {
+    const project = i === 0 ? "spoty-stats" : repo;
+    db.run("INSERT INTO releases VALUES(?,?,?)", [
+      project,
+      String(i),
+      JSON.stringify({
+        repo: project,
+        version: String(i),
+        start: i,
+        state: "done",
+      }),
+    ]);
+  }
+  const data = panel.snapshot("token");
+  expect(data.rows[0]).toMatchObject({
+    batchId: "paused",
+    integrated: false,
+    rejected: false,
+  });
+  expect(data.batches[0].message).toBe("No result after 1h");
+  expect(data.releases).toHaveLength(13);
+  expect(data.releases.at(-1)?.repo).toBe("spoty-stats");
 });

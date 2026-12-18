@@ -45,7 +45,7 @@ test("one session across repos, including after closing the active PR", async ()
   q.replace(repo, [p]);
   q.replace("spoty-stats", [p]);
   const mock = (async () =>
-    Response.json({ claude_code_session_id: "session_123" })) as typeof fetch;
+    Response.json({ claude_code_session_id: "session_123" })) as unknown as typeof fetch;
   expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe(
     "session_123",
   );
@@ -61,7 +61,7 @@ test("ambiguous delivery blocks duplicate review", async () => {
   q.replace(repo, [p]);
   const mock = (async () => {
     throw Error("timeout");
-  }) as typeof fetch;
+  }) as unknown as typeof fetch;
   await expect(
     dispatch(q, repo, 1, sha, "trig_test", "mock", mock),
   ).rejects.toThrow();
@@ -78,7 +78,7 @@ test("accepts Claude cloud cse IDs and records the run", async () => {
       type: "routine_fire",
       claude_code_session_id: "cse_123",
       claude_code_session_url: "https://claude.ai/code/cse_123",
-    })) as typeof fetch;
+    })) as unknown as typeof fetch;
   expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe(
     "cse_123",
   );

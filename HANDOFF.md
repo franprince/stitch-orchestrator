@@ -24,3 +24,9 @@ El panel usa GitHub OAuth con PKCE, sin permisos sobre repos y con ID numérico 
 ## Verificación del 17 de diciembre
 
 Los cuatro PRs de CI se integraron en develop con checks exitosos. Spoty pasó con Bun 1.4.5 y el contexto Docker aislado incluye build-id.sh. Verificado el acceso real con la identidad de GitHub del propietario. Asaichi y Spoty tienen autoDeploy desde main. El smoke de Asaichi verifica disponibilidad pero puede responder la versión anterior. La primera release sigue pendiente de comprobación. El PR de Stitch #248 de Nihongo fue cerrado tras integrar #257. No clasificar cierres de este tipo como rechazos. El envío a Stitch está inactivo sin OAuth de Google y workspaces. La API documentada permite contextos y tareas, sin una operación para ejecutar a demanda un loop existente.
+
+## Panel de control por lotes
+
+La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa por intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
+
+`bun run preview` permite probar el panel con ejemplos locales. El servidor de producción conserva OAuth, origen y CSRF. La actualización de datos de `/dashboard/data` requiere sesión. Se verificaron las interacciones en Chromium con datos de ejemplo, sin crear releases reales. El despliegue de stitch-worker desde develop reinicia el proceso e invalida las sesiones anteriores.

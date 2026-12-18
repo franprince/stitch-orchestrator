@@ -31,3 +31,30 @@ test("no public queue or writes", async () => {
     ).text(),
   ).toContain("En actividad");
 });
+
+test("only the public illustration and font are served outside the dashboard", async () => {
+  const get = (path: string, method = "GET") =>
+    statusResponse(
+      new Request("https://example.org" + path, { method }),
+      Date.now(),
+    );
+  for (const [file, type] of [
+    ["observatory.png", "image/png"],
+    ["inter.woff2", "font/woff2"],
+  ]) {
+    const res = get("/assets/" + file);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain(type);
+    expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
+    expect(get("/assets/" + file, "POST").status).toBe(405);
+  }
+  for (const path of [
+    "/assets/panel.js",
+    "/assets/../src/metrics.ts",
+    "/assets/.env",
+  ])
+    expect(get(path).status).toBe(404);
+  const html = await get("/").text();
+  expect(html).not.toContain("nihongo-renshuu");
+  expect(html).not.toContain("<script");
+});

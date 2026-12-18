@@ -1,6 +1,8 @@
 *
 !src/
 !src/*.ts
+!src/ui/
+!src/ui/**
 src/*.test.ts
 !Dockerfile
 !package.json

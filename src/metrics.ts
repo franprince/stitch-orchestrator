@@ -61,10 +61,31 @@ export function classify(rows: Row[], history: Batch[]) {
       ...r,
       reviewed: r.reviewed || !!b?.head,
       integrated: b?.state === "done" || r.state === "MERGED",
+      batchId: b?.id,
       batch: b?.pr,
       batchState: b?.state,
     };
   });
+}
+// Batches can predate metrics sync, or have no integration PR yet. Keep the
+// original revisions visible without sending file paths or Claude session IDs.
+export function batchSummaries(history: Batch[]) {
+  return history.map((batch) => ({
+    id: batch.id,
+    repo: batch.repo,
+    started: batch.started,
+    state: batch.state,
+    attempt: batch.attempt,
+    pr: batch.pr,
+    previous_pr: batch.previous_pr,
+    message: batch.message,
+    review: batch.review,
+    items: batch.items.map(({ pr, head_sha, paths }) => ({
+      pr,
+      sha: head_sha,
+      files: paths.length,
+    })),
+  }));
 }
 export class Metrics {
   constructor(public db: Database) {
@@ -90,7 +111,7 @@ export class Metrics {
     let after: string | null = null;
     const pending: any[] = [];
     do {
-      const res = await request("https://api.github.com/graphql", {
+      const res: Response = await request("https://api.github.com/graphql", {
         method: "POST",
         headers: {
           Authorization: "Bearer " + process.env.GITHUB_TOKEN,

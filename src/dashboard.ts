@@ -1,6 +1,8 @@
+import { publicStatus } from "./health";
+import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
-import { Metrics, classify } from "./metrics";
+import { Metrics, classify, batchSummaries } from "./metrics";
 import { dashboardPage, loginPage } from "./page";
 import type { Releases } from "./releases";
 import type { Worker } from "./worker";
@@ -11,6 +13,7 @@ const random = () => randomBytes(32).toString("hex");
 const cookie = "__Host-stitch";
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
+  lastTick = 0;
   metrics: Metrics;
   constructor(
     public worker: Worker,
@@ -18,8 +21,32 @@ export class Dashboard {
     public repos: Repo[],
     public publish: Repo[],
     public login: GitHubLogin,
+    public batchRepos: Repo[] = repos,
   ) {
     this.metrics = new Metrics(worker.q.db);
+  }
+  snapshot(csrf: string) {
+    const enabled = new Set<string>(this.repos);
+    const recent = this.releases.list().filter((r) => enabled.has(r.repo));
+    // A busy project should not hide another project's most recent release.
+    const releases = this.repos
+      .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
+      .sort((a, b) => b.start - a.start);
+    const history = this.worker.all().filter((b) => enabled.has(b.repo));
+    return {
+      rows: classify(
+        this.metrics.rows().filter((r) => enabled.has(r.repo)),
+        history,
+      ),
+      batches: batchSummaries(history),
+      batchRepos: this.batchRepos,
+      stamps: this.metrics.stamps().filter((r) => enabled.has(r.repo)),
+      worker: publicStatus(this.lastTick),
+      repos: this.repos,
+      publish: this.publish,
+      releases,
+      csrf,
+    };
   }
   async handle(req: Request) {
     const u = new URL(req.url),
@@ -34,9 +61,7 @@ export class Dashboard {
     const nonce = random();
     headers.set(
       "Content-Security-Policy",
-      "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-" +
-        nonce +
-        "'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      `default-src 'none'; ${assetPolicy} connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     );
     const respond = (body: string, status = 200) =>
       new Response(body, { headers, status });
@@ -53,16 +78,18 @@ export class Dashboard {
         .get("cookie")
         ?.match(/(?:^|;\s*)__Host-stitch=([a-f0-9]{64})(?:;|$)/)?.[1] || "";
     const session = this.sessions.get(sid);
-    if (req.method === "GET" && path === "/dashboard") {
-      if (!session) return respond(loginPage(false));
-      const data = {
-        rows: classify(this.metrics.rows(), this.worker.all()),
-        stamps: this.metrics.stamps(),
-        repos: this.repos,
-        publish: this.publish,
-        releases: this.releases.list().slice(0, 12),
-        csrf: session.csrf,
-      };
+    if (
+      req.method === "GET" &&
+      (path === "/dashboard" || path === "/dashboard/data")
+    ) {
+      const refresh = path === "/dashboard/data";
+      if (!session)
+        return refresh ? respond("", 401) : respond(loginPage(false));
+      const data = this.snapshot(session.csrf);
+      if (refresh) {
+        headers.set("Content-Type", "application/json; charset=utf-8");
+        return Response.json(data, { headers });
+      }
       return respond(dashboardPage(data, nonce));
     }
     if (req.method === "GET" && path === "/dashboard/login") {
