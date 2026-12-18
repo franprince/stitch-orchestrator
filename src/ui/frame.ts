@@ -2,7 +2,7 @@ import { mark } from "./art";
 import { readFileSync } from "node:fs";
 
 export const uiText = (
-  file: "common.css" | "panel.css" | "panel.js" | "batch-map.css" | "batch-map.js" | "loops.css" | "loops.js" | "selector.js",
+  file: "common.css" | "panel.css" | "panel.js" | "batch-map.css" | "batch-map.js" | "loops.css" | "loops.js" | "selector.js" | "processing.js" | "processing.css" | "resolution.js" | "conflicts.js",
 ) =>
   readFileSync(import.meta.dir + "/" + file, "utf8");
 const common = uiText("common.css");
