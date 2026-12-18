@@ -2,11 +2,13 @@ import { publicStatus } from "./health";
 import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
-import { Metrics, classify, batchSummaries } from "./metrics";
+import { Metrics, classify, batchSummaries, type Row } from "./metrics";
 import { processingFor } from "./processing";
 import { preliminaryWith } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import { BlockResolutions } from "./block-resolution";
+import { ConflictFixes } from "./conflict-fixes";
+import { oid } from "./review-patch";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, loginPage } from "./page";
@@ -30,6 +32,7 @@ export class Dashboard {
   metrics: Metrics;
   private resolutions: BlockResolutions;
   readonly codex: OrchestratorReviews;
+  readonly conflicts: ConflictFixes;
   constructor(
     public worker: Worker,
     public releases: Releases,
@@ -41,10 +44,12 @@ export class Dashboard {
     this.metrics = new Metrics(worker.q.db);
     this.resolutions = new BlockResolutions(worker, this.metrics);
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
+    this.conflicts = new ConflictFixes(worker);
   }
-  private reviewRows(history: Batch[], repos: Repo[]) {
-    const rows = this.metrics.rowsForRepos(repos);
-    const planning = this.worker.eligibility(new Set<string>(repos));
+  private reviewRows(history: Batch[], rows: Row[]) {
+    const planning = rows.length
+      ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
+      : undefined;
     const controls = this.worker.controls;
     const { paused, caps } = controls.read();
     const action = (row: ReturnType<typeof classify>[number]) => {
@@ -81,16 +86,62 @@ export class Dashboard {
         row.reviewDecision !== "CHANGES_REQUESTED" &&
         !paused &&
         !controls.stopped(ownRepo);
+      const reviewAction = active ? action(row) : undefined;
+      const canFix =
+        active &&
+        row.conflict &&
+        row.scope?.status === "ok" &&
+        !paused &&
+        !controls.stopped(row.repo) &&
+        row.reviewDecision !== "CHANGES_REQUESTED" &&
+        (row.repo === ownRepo || reviewAction?.status === "ready");
+      const conflictFix = canFix
+        ? {
+            ...this.conflicts.status(row),
+            models: this.worker.conflictModels.options(row.repo),
+          }
+        : undefined;
+      const updating =
+        conflictFix &&
+        ["applying", "applied", "unknown"].includes(conflictFix.result);
       return {
         ...row,
+        conflictFix,
         resolution:
-          this.batchRepos.includes(row.repo) && row.repo !== ownRepo
+          !updating &&
+          this.batchRepos.includes(row.repo) &&
+          row.repo !== ownRepo
             ? this.resolutions.action(history, row)
             : undefined,
-        reviewAction: active ? action(row) : undefined,
+        reviewAction: updating ? undefined : reviewAction,
         canMerge,
       };
     });
+  }
+  fixConflict(form: URLSearchParams, authorized: () => boolean) {
+    const repo = form.get("repo") ?? "";
+    const num = form.get("pr") ?? "";
+    const sha = form.get("sha") ?? "";
+    if (
+      !this.scopes.includes(repo) ||
+      (repo !== ownRepo && !this.batchRepos.includes(repo)) ||
+      !/^[1-9]\d*$/.test(num) ||
+      !Number.isSafeInteger(Number(num)) ||
+      !oid.test(sha)
+    )
+      return { result: "invalid" };
+    const target = { repo, num: Number(num), sha };
+    const ready = () => {
+      if (!authorized() || !this.scopes.includes(repo)) return false;
+      const history = this.worker.listForRepos([repo]);
+      return this.reviewRows(
+        history,
+        this.metrics.pullRows(repo, target.num),
+      ).some(
+        (row) => row.num === target.num && row.sha === sha && row.conflictFix,
+      );
+    };
+    return this.conflicts.change(target, form, ready);
   }
   private reviewInput(form: URLSearchParams) {
     const repo = form.get("repo") ?? "";
@@ -111,9 +162,10 @@ export class Dashboard {
     const input = this.reviewInput(form);
     if (!input) return "invalid";
     const { repo, num, sha } = input;
-    const row = this.reviewRows(this.worker.listForRepos([repo]), [repo]).find(
-      (r) => r.repo === repo && r.num === num && r.sha === sha,
-    );
+    const row = this.reviewRows(
+      this.worker.listForRepos([repo]),
+      this.metrics.pullRows(repo, num),
+    ).find((r) => r.repo === repo && r.num === num && r.sha === sha);
     if (
       row?.reviewAction?.status !== "ready" ||
       (row.batchId ?? "") !== (form.get("batch") ?? "")
@@ -126,10 +178,10 @@ export class Dashboard {
     if (!input) return "invalid";
     const { repo, num, sha } = input;
     const history = this.worker.listForRepos([repo]);
-    const row = classify(this.metrics.rowsForRepos([repo]), history).find(
+    const row = this.reviewRows(history, this.metrics.pullRows(repo, num)).find(
       (r) => r.repo === repo && r.num === num && r.sha === sha,
     );
-    if (!row) return "stale";
+    if (!row?.resolution) return "stale";
     return this.resolutions.resolve(history, row, form, authorized);
   }
   async orchestratorAction(
@@ -149,9 +201,10 @@ export class Dashboard {
       !/^[a-f0-9]{40}$/.test(sha)
     )
       return { result: "invalid" };
-    const row = this.reviewRows([], [ownRepo]).find(
-      (r) => r.num === Number(num) && r.sha === sha,
-    );
+    const row = this.reviewRows(
+      [],
+      this.metrics.pullRows(ownRepo, Number(num)),
+    ).find((r) => r.num === Number(num) && r.sha === sha);
     if (action === "merge") {
       if (!row?.canMerge) return { result: "stale" };
       const response = await this.codex.merge(row.num, sha, authorized);
@@ -215,14 +268,16 @@ export class Dashboard {
     });
     return {
       prRepos,
-      rows: this.reviewRows(history, prRepos).map((row) => {
-        const { scope, ...view } = row;
-        return {
-          ...view,
-          processing: processing(row),
-          preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-        };
-      }),
+      rows: this.reviewRows(history, this.metrics.rowsForRepos(prRepos)).map(
+        (row) => {
+          const { scope, ...view } = row;
+          return {
+            ...view,
+            processing: processing(row),
+            preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+          };
+        },
+      ),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
       selectors,
@@ -344,6 +399,18 @@ export class Dashboard {
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
       form.get("csrf") === session.csrf;
+    if (path === "/dashboard/conflicts") {
+      const response = this.fixConflict(
+        form,
+        () =>
+          this.sessions.get(sid) === session && session.expires > Date.now(),
+      );
+      if (response.result === "invalid") return respond("", 400);
+      if (response.result === "stale") return respond("", 409);
+      if (form.get("action") !== "status") session.csrf = random();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json({ ...response, csrf: session.csrf }, { headers });
+    }
     if (
       path === "/dashboard/codex-review" ||
       path === "/dashboard/orchestrator-merge"

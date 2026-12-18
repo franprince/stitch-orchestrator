@@ -19,6 +19,7 @@ const queue = new Queue();
 const previewEnv: Record<string, string> = {
   NIHONGO_RENSHUU_REVIEW_MODE: "github",
   OPENAI_API_KEY: "fixture",
+  ANTHROPIC_API_KEY: "fixture",
 };
 for (const repo of repos) {
   for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
@@ -94,7 +95,7 @@ function addPR(
 ) {
   const repo = loopRepos[index],
     revision = sha(repo + num),
-    conflict = num === 216 || num === 264 || num === 270;
+    conflict = num === 216 || num === 264 || num === 270 || num === 207;
   const filename =
     num === 270
       ? "src/components/game/session-summary-card.tsx"
@@ -314,6 +315,46 @@ addPR(0, 273, now - 6 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
 addPR(loopRepos.indexOf(ownRepo), 206, now - 2 * minute, "OPEN", false, true);
+addPR(loopRepos.indexOf(ownRepo), 207, now - minute, "OPEN", false);
+panel.conflicts.client = () => async () => {
+  throw Error("Preview only");
+};
+panel.conflicts.prepare = async (_, target, family) => ({
+  branch: "stitch/demo-" + target.num,
+  base: sha("preview-develop"),
+  baseTree: sha("preview-tree"),
+  model: {
+    haiku: "claude-haiku-5-5",
+    opus: "claude-opus-5-5",
+    sonnet: "claude-sonnet-5-5",
+    astra: "gpt-6.3-astra",
+    luna: "gpt-6-luna",
+    terra: "gpt-6.1-terra",
+    fable: "claude-fable-5-2",
+  }[family],
+  changes: [],
+  blocks: [
+    {
+      id: 1,
+      path: "src/ui.ts",
+      before: "export function render() {\n",
+      pr: "  return panel({ contrast: 'high' });\n",
+      ancestor: "  return panel({});\n",
+      develop: "  return panel({ size: 'compact' });\n",
+      text: "  return panel({ contrast: 'high', size: 'compact' });\n",
+      after: "}",
+    },
+  ],
+});
+panel.conflicts.apply = async (_, target) => {
+  const commit = sha(target.sha + "resolved");
+  queue.db.run(
+    `UPDATE metrics SET data=json_set(data,'$.sha',?,'$.modified',json('true'),'$.conflict',json('false'))
+      WHERE repo=? AND num=?`,
+    [commit, target.repo, target.num],
+  );
+  return commit;
+};
 panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
 panel.codex.client =
   (num) =>
@@ -479,12 +520,27 @@ const server = Bun.serve({
           "/dashboard/selector",
           "/dashboard/review",
           "/dashboard/resolve",
+          "/dashboard/conflicts",
           "/dashboard/codex-review",
           "/dashboard/orchestrator-merge",
         ].includes(pathname)
       ) {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
+        if (pathname === "/dashboard/conflicts") {
+          const result = panel.fixConflict(fields, () => true);
+          return Response.json(
+            { ...result, csrf },
+            {
+              status:
+                result.result === "invalid"
+                  ? 400
+                  : result.result === "stale"
+                    ? 409
+                    : 200,
+            },
+          );
+        }
         if (pathname === "/dashboard/selector") {
           const change = panel.worker.selectors.change(
             fields,
