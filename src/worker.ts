@@ -1,3 +1,4 @@
+import { verifyTest, type TestProof } from "./recovery";
 import {
   classifyReview,
   reviewCredentials,
@@ -22,6 +23,8 @@ export type Batch = {
   head?: string;
   previous_pr?: number;
   message?: string;
+  proof?: TestProof;
+  recoveredFrom?: string;
 };
 import { checks, actionsGate } from "./ci";
 const active = ["awaiting", "checking", "merging", "closing"];
@@ -52,30 +55,41 @@ export function allowed(path: string, repo?: Repo) {
     )
   );
 }
-export function validResult(b: Batch, c: any) {
+export function resultError(b: Batch, c: any, verifiedPath?: string) {
   const paths = new Set(b.items.flatMap((i) => i.paths));
-  return (
-    (!b.session ||
-      c.commit.message
-        .split("\n")
-        .includes(
-          "Claude-Session: https://claude.ai/code/" +
-            b.session.replace(/^cse_/, "session_"),
-        )) &&
-    c.parents?.length === 1 &&
-    c.parents[0].sha === b.base_sha &&
-    c.commit.message.split("\n")[0] === "Stitch-Result: " + b.id + " ok" &&
-    c.files?.length === paths.size &&
-    paths.size > 0 &&
-    c.files.every(
-      (f: any) =>
-        paths.has(f.filename) &&
-        allowed(f.filename, b.repo) &&
-        !f.previous_filename &&
-        typeof f.patch === "string",
-    ) &&
-    c.stats.total <= 2500
-  );
+  const lines = c.commit.message.split("\n");
+  if (
+    b.session &&
+    !lines.includes(
+      "Claude-Session: https://claude.ai/code/" +
+        b.session.replace(/^cse_/, "session_"),
+    )
+  )
+    return "La sesión de Claude no coincide.";
+  if (c.parents?.length !== 1 || c.parents[0].sha !== b.base_sha)
+    return "El commit no parte de la base esperada.";
+  if (lines[0] === "Stitch-Result: " + b.id + " blocked")
+    return "Claude bloqueó el lote durante la revisión.";
+  if (lines[0] !== "Stitch-Result: " + b.id + " ok")
+    return "El identificador o el resultado del lote no coincide.";
+  if (!c.files?.length) return "El resultado no incluye cambios.";
+  for (const f of c.files) {
+    if (
+      !paths.delete(f.filename) ||
+      !allowed(f.filename, b.repo) ||
+      f.previous_filename
+    )
+      return "Archivo inesperado o renombrado en el resultado.";
+    if (typeof f.patch !== "string")
+      return "Parche incompleto en " + f.filename;
+  }
+  if (verifiedPath) paths.delete(verifiedPath);
+  if (paths.size) return "Faltan archivos del lote · " + [...paths].join(", ");
+  if (!(c.stats?.total <= 2500))
+    return "Tamaño del cambio inválido o superior a 2500 líneas.";
+}
+export function validResult(b: Batch, c: any) {
+  return !resultError(b, c);
 }
 export function status(repo: Repo, runs: any[]) {
   const required = checks[repo];
@@ -213,7 +227,10 @@ export class Worker {
     };
   }
   async launch(
-    plan: Pick<Batch, "repo" | "base_sha" | "items">,
+    plan: Pick<
+      Batch,
+      "repo" | "base_sha" | "items" | "proof" | "recoveredFrom"
+    >,
     previous_pr?: number,
   ) {
     const b: Batch = {
@@ -235,7 +252,21 @@ export class Worker {
       b.review.files,
       b.review.reasons.join(",") || "standard",
     );
-    this.save(b, "awaiting");
+    this.q.db.transaction(() => {
+      if (b.recoveredFrom && !previous_pr) {
+        const prior = this.all().find((x) => x.id === b.recoveredFrom);
+        if (prior?.state !== "requeued")
+          throw Error("Recovery already claimed");
+        this.save(
+          prior,
+          "superseded",
+          "Test equivalente verificado. Nuevo lote " +
+            b.id.slice(0, 7) +
+            " sobre develop actualizado.",
+        );
+      }
+      this.save(b, "awaiting");
+    })();
     const text = JSON.stringify({
       mode: "batch",
       repository: name(b.repo),
@@ -286,8 +317,16 @@ export class Worker {
         return;
       }
       const c = await api("commits/" + ref.object.sha);
-      if (!b.session || !validResult(b, c))
-        return this.save(b, "hold", "Blocked or unexpected result");
+      if (!b.session)
+        return this.save(b, "hold", "Claude no confirmó el ID de sesión.");
+      const error = resultError(b, c, b.proof?.path);
+      if (error) return this.save(b, "hold", error);
+      if (b.proof && !(await verifyTest(b, b.proof, api)))
+        return this.save(
+          b,
+          "hold",
+          "Cambió el test cuya equivalencia se había verificado.",
+        );
       if (!(await this.fresh(b, api)))
         return this.save(b, "hold", "Inputs changed");
       b.head = c.sha;
@@ -371,7 +410,13 @@ export class Worker {
       }
       this.save(b, "superseded");
       await this.launch(
-        { repo: b.repo, base_sha: b.base_sha, items: b.items },
+        {
+          repo: b.repo,
+          base_sha: b.base_sha,
+          items: b.items,
+          proof: b.proof,
+          recoveredFrom: b.recoveredFrom,
+        },
         b.pr,
       );
       return;
@@ -398,6 +443,37 @@ export class Worker {
     if (m.merged) this.save(b, "closing");
     else this.save(b, "hold", "Merge declined");
   }
+  async recover(b: Batch, proof: TestProof) {
+    const api = this.client(b.repo);
+    if (
+      b.state !== "hold" ||
+      b.pr ||
+      !b.session ||
+      b.attempt !== 1 ||
+      (b.message !== "Blocked or unexpected result" &&
+        !b.message?.startsWith("Faltan archivos del lote")) ||
+      !allowed(proof.path, b.repo)
+    )
+      return;
+    const original = await api("commits/" + branch(b));
+    if (
+      original.files?.some((f: any) => f.filename === proof.path) ||
+      resultError(b, original, proof.path) ||
+      !(await verifyTest(b, proof, api))
+    )
+      return;
+    for (const i of b.items) {
+      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha)) return;
+    }
+    b.proof = proof;
+    this.save(
+      b,
+      "requeued",
+      "El test " +
+        proof.path +
+        " ya contenía el cambio. Se verificó su equivalencia. Pendiente de revisión sobre develop actualizado.",
+    );
+  }
   async tick(enabled: Repo[]) {
     const history = this.all();
     const current = history.find((b) => active.includes(b.state));
@@ -405,8 +481,70 @@ export class Worker {
       if (enabled.includes(current.repo)) await this.step(current);
       return;
     }
+    const config = this.env.RECHECK_BATCH?.split(":");
+    if (config?.length === 4) {
+      const [id, path, source, base] = config;
+      const old = history.find((b) => b.id === id && enabled.includes(b.repo));
+      if (
+        old?.state === "hold" &&
+        !history
+          .slice(0, history.indexOf(old))
+          .some(
+            (other) =>
+              other.repo === old.repo &&
+              other.items.some((i) => old.items.some((j) => i.pr === j.pr)),
+          )
+      ) {
+        try {
+          await this.recover(old, { path, source, base });
+        } catch {
+          console.warn("Cannot verify recovery", old.id);
+        }
+      }
+    }
     if (history.filter((b) => Date.now() - b.started < 86400000).length >= 6)
       return;
+    for (const b of history) {
+      if (b.state !== "requeued" || !b.proof || !enabled.includes(b.repo))
+        continue;
+      const api = this.client(b.repo);
+      const base_sha = (await api("branches/develop")).commit.sha;
+      const updated = { ...b, base_sha };
+      if (
+        !(await this.fresh(updated, api)) ||
+        !(await verifyTest(updated, b.proof, api))
+      ) {
+        this.save(
+          b,
+          "hold",
+          "Cambió un PR o el test revisado. Se requiere otra inspección.",
+        );
+        continue;
+      }
+      const open = await api("pulls?state=open&base=develop&per_page=100");
+      if (
+        open.length >= 100 ||
+        open.some(
+          (p: any) =>
+            p.head.ref.startsWith("claude/stitch-") &&
+            !history.some(
+              (x) =>
+                x.repo === b.repo &&
+                x.pr === p.number &&
+                x.state === "superseded",
+            ),
+        )
+      )
+        continue;
+      await this.launch({
+        repo: b.repo,
+        base_sha,
+        items: b.items,
+        proof: b.proof,
+        recoveredFrom: b.id,
+      });
+      return;
+    }
     const last = history[0]?.repo;
     const pivot = enabled.indexOf(last) + 1;
     for (const r of [...enabled.slice(pivot), ...enabled.slice(0, pivot)]) {

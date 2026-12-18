@@ -72,7 +72,8 @@ const stages = {
     "El lote se integró en develop. La publicación en main se verifica por separado.",
   ],
   hold: ["En pausa", "orange", "El lote requiere inspección."],
-  superseded: ["Reemplazado", "muted", "El primer intento no pasó CI. Se conserva para diagnóstico."],
+  requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
+  superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
 const reviewModels = { sonnet: "Sonnet", opus: "Opus" };
 const reviewReasons = {
@@ -249,7 +250,7 @@ function pipeline(batch) {
   const { state, pr } = batch;
   const validated = ["merging", "closing", "done"].includes(state);
   const merged = ["closing", "done"].includes(state);
-  const review = pr ? "complete" : state === "hold" ? "stopped" : "current";
+  const review = state === "requeued" || state === "superseded" && !pr ? "waiting" : pr ? "complete" : state === "hold" ? "stopped" : "current";
   const ci = !pr
     ? "waiting"
     : validated

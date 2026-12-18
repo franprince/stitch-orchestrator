@@ -45,6 +45,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <select id="stage">
               <option value="">Todos</option><option value="active">En curso</option>
               <option value="hold">En pausa</option><option value="done">Integrado</option>
+              <option value="requeued">En cola</option>
               <option value="superseded">Reemplazado</option>
             </select>
           </label>

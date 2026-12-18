@@ -1,0 +1,124 @@
+import { expect, test } from "bun:test";
+import { Worker, type Batch, resultError } from "./worker";
+import { Queue } from "./queue";
+import { verifyTest } from "./recovery";
+const repo = "nihongo-renshuu";
+const proof = {
+  path: "src/theme.test.tsx",
+  source: "a".repeat(40),
+  base: "b".repeat(40),
+};
+function setup() {
+  const b: Batch = {
+    id: "abc",
+    attempt: 1,
+    base_sha: "old",
+    started: Date.now(),
+    repo,
+    session: "cse_one",
+    state: "hold",
+    items: [
+      {
+        pr: 1,
+        paths: ["src/main.ts", proof.path],
+        head_sha: "source",
+        lines: 709,
+      },
+    ],
+  };
+  const original = {
+    commit: {
+      message:
+        "Stitch-Result: abc ok\nClaude-Session: https://claude.ai/code/session_one",
+    },
+    parents: [{ sha: "old" }],
+    stats: { total: 709 },
+    files: [{ filename: "src/main.ts", patch: "+" }],
+  };
+  const state = { base: proof.base, head: "source", requests: 0 };
+  const api = async (path: string) => {
+    if (path.startsWith("commits/")) return original;
+    if (path.startsWith("contents/"))
+      return {
+        type: "file",
+        sha: path.endsWith("source") ? proof.source : state.base,
+      };
+    if (path === "branches/develop") return { commit: { sha: "new" } };
+    if (path === "pulls/1")
+      return {
+        state: "open",
+        base: { ref: "develop" },
+        head: {
+          ref: "stitch/a",
+          sha: state.head,
+          repo: { full_name: "franprince/" + repo },
+        },
+      };
+    if (path.startsWith("pulls?")) return [];
+    throw Error(path);
+  };
+  const w = new Worker(
+    new Queue(),
+    () => api,
+    (async () => {
+      state.requests++;
+      return Response.json({ claude_code_session_id: "cse_two" });
+    }) as unknown as typeof fetch,
+    {
+      RECHECK_BATCH: ["abc", proof.path, proof.source, proof.base].join(":"),
+      NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_x",
+      NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "mock",
+    },
+  );
+  w.save(b, "hold", "Blocked or unexpected result");
+  return { w, b, state, original, api };
+}
+test("one recovery, new base, original history and no duplicate dispatch", async () => {
+  const { w, b, state, original } = setup();
+  expect(resultError(b, original)).toContain(proof.path);
+  await w.tick([repo]);
+  const [next, old] = w.all();
+  expect(old.state).toBe("superseded");
+  expect(next).toMatchObject({
+    base_sha: "new",
+    recoveredFrom: b.id,
+    proof,
+    review: { model: "opus" },
+  });
+  expect(state.requests).toBe(1);
+  await expect(w.launch(next)).rejects.toThrow("already claimed");
+  expect(state.requests).toBe(1);
+});
+test("recovery keeps cap and stops on changed test or source", async () => {
+  for (const change of ["head", "base"] as const) {
+    const { w, state, b } = setup();
+    await w.recover(b, proof);
+    expect(b.state).toBe("requeued");
+    state[change] = "changed";
+    w.plan = async () => undefined;
+    await w.tick([repo]);
+    expect(w.all()[0].state).toBe("hold");
+    expect(state.requests).toBe(0);
+  }
+  const { w, b, state } = setup();
+  for (let i = 0; i < 5; i++)
+    w.save({ ...b, id: "other" + i, items: [] }, "done");
+  await w.tick([repo]);
+  expect(state.requests).toBe(0);
+  expect(w.all().at(-1)?.state).toBe("requeued");
+});
+test("no waiver for missing production code, wrong session or explicit block", async () => {
+  const { w, b, original, api } = setup();
+  expect(
+    await verifyTest(b, { ...proof, path: "src/main.ts" }, api),
+  ).toBeFalse();
+  original.commit.message = original.commit.message.replace(
+    "abc ok",
+    "abc blocked",
+  );
+  await w.recover(b, proof);
+  expect(b.state).toBe("hold");
+  expect(resultError(b, original)).toContain("bloqueó");
+  b.session = "cse_wrong";
+  expect(resultError(b, original)).toContain("sesión");
+});
