@@ -3,15 +3,16 @@ import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
 import { Metrics, classify, batchSummaries } from "./metrics";
+import { processingFor } from "./processing";
 import { preliminaryWith } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, loginPage } from "./page";
-import type { Releases } from "./releases";
+import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
-import type { Loops } from "./loops";
+import { validLoopLimit, type Loops } from "./loops";
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
@@ -45,6 +46,8 @@ export class Dashboard {
     const action = (row: ReturnType<typeof classify>[number]) => {
       if (row.repo === ownRepo) return this.codex.action(row);
       if (!this.batchRepos.includes(row.repo)) return;
+      if (row.scope?.status === "sensitive" || row.scope?.status === "waiting")
+        return;
       const target = reviewTarget(history, row);
       if (!target) return;
       const request = this.worker.requests.get(row);
@@ -133,6 +136,30 @@ export class Dashboard {
     if (row?.reviewAction?.status !== "ready") return { result: "stale" };
     return this.codex.send(row.num, sha, authorized);
   }
+  changeWorker(form: URLSearchParams) {
+    const { worker, loops } = this;
+    const action = form.get("action");
+    const raw = action === "save" || action === "resume" ? form.get("loopLimit") : null;
+    let loopChanged = false;
+    const result = worker.q.db.transaction(() => {
+      const settings = loops?.settings();
+      if (raw !== null) {
+        if (!settings || !validLoopLimit(raw)) return "invalid";
+        if (form.get("loopRevision") !== String(settings.revision)) return "stale";
+      }
+      const result = worker.controls.change(form, this.batchRepos, this.scopes);
+      if (result === "invalid" || result === "stale") return result;
+      if (loops && settings && raw !== null && Number(raw) !== settings.limit) {
+        loops.saveLimit(Number(raw), settings.revision);
+        loopChanged = true;
+      }
+      return result;
+    }).immediate();
+    if (result === "resume" || result === "start" ||
+        (result === "save" && form.has("busySeconds"))) this.wake();
+    if (result === "start" || loopChanged) loops?.wake();
+    return result;
+  }
   snapshot(csrf: string) {
     // GitHub also syncs Loop projects outside the worker's allowlist.
     const prRepos = this.scopes;
@@ -147,20 +174,35 @@ export class Dashboard {
       .filter((repo) => this.worker.selectors.configured(repo))
       .map((repo) => this.worker.selectors.view(repo));
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
+    const quota = this.worker.budget(this.batchRepos);
+    const stopped = this.worker.controls
+      .stops()
+      .filter((s) => s === "*" || prRepos.includes(s));
+    const processing = processingFor({
+      history,
+      batchRepos: this.batchRepos,
+      quota,
+      stopped,
+      worker: this.worker,
+      publishing: recent.filter(publishing).map((r) => r.repo),
+    });
     return {
       prRepos,
-      rows: this.reviewRows(history, prRepos).map((row) => ({
-        ...row,
-        preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-      })),
+      rows: this.reviewRows(history, prRepos).map((row) => {
+        const { scope, ...view } = row;
+        return {
+          ...view,
+          processing: processing(row),
+          preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+        };
+      }),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
       selectors,
-      quota: this.worker.budget(this.batchRepos),
-      stopped: this.worker.controls
-        .stops()
-        .filter((s) => s === "*" || prRepos.includes(s)),
+      quota,
+      stopped,
       loopRepos: this.loops?.repos ?? [],
+      loopCapacity: this.loops?.capacity(),
       onboarding: this.onboarding,
       stamps: this.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
       worker: publicStatus(this.lastTick),
@@ -329,16 +371,10 @@ export class Dashboard {
       return Response.json({ ...change, csrf: session.csrf }, { headers });
     }
     if (path === "/dashboard/worker") {
-      const result = this.worker.controls.change(
-        form,
-        this.batchRepos,
-        this.scopes,
-      );
+      const result = this.changeWorker(form);
       if (result === "invalid") return respond("Límites inválidos", 400);
       if (result === "stale") return redirect("/dashboard?worker=stale");
       session.csrf = random();
-      if (result === "resume" || result === "start") this.wake();
-      if (result === "start") this.loops?.wake();
       return redirect("/dashboard?worker=" + result);
     }
     if (path !== "/dashboard/release") return respond("", 404);

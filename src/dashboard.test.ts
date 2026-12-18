@@ -49,6 +49,19 @@ function setup(owner = "42", env?: Record<string, string>) {
   }
   return { panel, send, login };
 }
+function setupWithLoops(repos: string[]) {
+  const app = setup();
+  const { panel } = app;
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    repos,
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  return app;
+}
 test("private data and manual releases require authentication, same origin and CSRF", async () => {
   const { panel, send, login } = setup();
   expect(await (await send("")).text()).not.toContain(repo);
@@ -229,6 +242,71 @@ test("PR titles never break out of the script", async () => {
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   expect(() => new Function(code)).not.toThrow();
+});
+
+// Run the served script on #releases, retaining the option values and row text.
+function renderReleases(html: string) {
+  const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  class Element {
+    constructor(_label = "", public value = "") {}
+    hidden = false;
+    disabled = false;
+    onchange!: () => void;
+    children: (Element | string)[] = [];
+    classList = { toggle() {} };
+    setAttribute() {}
+    querySelector() {
+      return new Element();
+    }
+    append(...nodes: (Element | string)[]) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes: Element[]) {
+      this.children = nodes;
+      // A select defaults to the first option when its options are replaced.
+      this.value = nodes[0]?.value ?? "";
+    }
+    toString(): string {
+      return this.children.join(" ");
+    }
+  }
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const document = {
+    getElementById: get,
+    querySelectorAll: () => [],
+    createElement: () => new Element(),
+    createElementNS: () => new Element(),
+    addEventListener() {},
+  };
+  const run = new Function("document", "window", "location", "Option", "setInterval", code);
+  run(document, {}, { hash: "#releases" }, Element, () => {});
+  const values = (id: string) =>
+    get(id).children.map((o) => typeof o === "string" ? o : o.value);
+  return { get, values };
+}
+
+test("Releases keeps Loop projects visible and selectable without enabling publication", async () => {
+  const { login, send } = setupWithLoops([repo, ownRepo]);
+  await login();
+  const { get, values } = renderReleases(await (await send("")).text());
+  const choices = ["", repo, "spoty-stats", ownRepo];
+  expect(values("repo")).toEqual(choices);
+  expect(values("target")).toEqual([repo]);
+  expect(get("projects").children).toHaveLength(3);
+  expect(String(get("projects"))).toContain(ownRepo);
+  get("repo").value = ownRepo;
+  get("repo").onchange();
+  expect(values("repo")).toEqual(choices);
+  expect(get("repo").value).toBe(ownRepo);
+  expect(get("publication").hidden).toBeFalse();
+  expect(get("projects").children).toHaveLength(1);
+  expect(String(get("projects"))).toContain(ownRepo);
+  expect(String(get("projects"))).toContain("Releases desactivadas");
+  expect(get("new").disabled).toBeTrue();
 });
 
 test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
@@ -414,6 +492,46 @@ test("existing installations get five PRs per batch without resetting saved cont
   expect(panel.snapshot("token").quota).toMatchObject({
     ...saved,
     batchSize: 5,
+    parallelBatches: 4,
+    busySeconds: 30,
+    idleSeconds: 120,
+    singleMinutes: 60,
+  });
+});
+test("worker and Loops settings save together, reject partial or stale edits and survive restart", async () => {
+  const { panel, send, login } = setup();
+  const boot = () => new Loops(
+    panel.worker.q.db, [repo], new StitchLoops("test", () => "", () => false), () => false,
+  );
+  panel.loops = boot();
+  let wakes = 0;
+  panel.loops.wake = () => { wakes++; };
+  await login();
+  const state = async () => (await send("/data")).json();
+  const before = await state();
+  const form = {
+    csrf: before.csrf, revision: "0", action: "save", limit: "100", batchSize: "7",
+    parallelBatches: "2", busySeconds: "45", idleSeconds: "90", singleMinutes: "0",
+    loopRevision: "0", loopLimit: "8",
+  };
+  for (const invalid of [
+    { parallelBatches: "0" }, { parallelBatches: "5" }, { busySeconds: "14" },
+    { busySeconds: "91" }, { idleSeconds: "241" }, { singleMinutes: "-1" },
+    { singleMinutes: "1.5" }, { idleSeconds: "2e2" }, { loopLimit: "21" },
+  ]) {
+    expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
+  }
+  for (const key of ["revision", "loopRevision"])
+    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain("stale");
+  expect((await state()).quota).toEqual(before.quota);
+  expect((await state()).loopCapacity).toEqual(before.loopCapacity);
+  expect(wakes).toBe(0);
+  expect((await send("/worker", form)).status).toBe(303);
+  expect(wakes).toBe(1);
+  expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
+  expect((await state()).loopCapacity).toMatchObject({ revision: 1, limit: 8, active: 0, pending: 0 });
+  expect(new Worker(panel.worker.q).controls.read()).toMatchObject({
+    revision: 1, parallelBatches: 2, busySeconds: 45, idleSeconds: 90, singleMinutes: 0, batchSize: 7, limit: 100,
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
@@ -582,15 +700,7 @@ test("dashboard markup unifies unassigned toggle, decouples sort from filters, a
 });
 
 test("requesting Codex never queues integration or authorizes a merge", async () => {
-  const { panel, send, login } = setup();
-  const stopped = () => false;
-  panel.loops = new Loops(
-    panel.worker.q.db,
-    [repo, ownRepo],
-    new StitchLoops("test", () => "", stopped),
-    stopped,
-    panel.metrics,
-  );
+  const { panel, send, login } = setupWithLoops([repo, ownRepo]);
   const sha = "a".repeat(40);
   const pr = {
     number: 32,
@@ -693,15 +803,7 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
 });
 
 test("merging from the panel requires a separate owner confirmation for the reviewed revision", async () => {
-  const { panel, send, login } = setup();
-  const stopped = () => false;
-  panel.loops = new Loops(
-    panel.worker.q.db,
-    [ownRepo],
-    new StitchLoops("test", () => "", stopped),
-    stopped,
-    panel.metrics,
-  );
+  const { panel, send, login } = setupWithLoops([ownRepo]);
   const sha = "a".repeat(40);
   const bot = "chatgpt-codex-connector";
   const body =
