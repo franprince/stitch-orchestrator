@@ -141,7 +141,7 @@ export class Worker {
   ) {
     this.controls = new ReviewControls(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
-    q.db.exec(
+    q.db.run(
       "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
     );
   }

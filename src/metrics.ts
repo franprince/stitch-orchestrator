@@ -127,7 +127,7 @@ export function batchSummaries(history: Batch[]) {
 }
 export class Metrics {
   constructor(public db: Database) {
-    db.exec(
+    db.run(
       "CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT)",
     );
   }

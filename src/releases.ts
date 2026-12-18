@@ -136,10 +136,10 @@ export class Releases {
   ) {
     this.controls = new ReviewControls(db);
     this.client = (r) => this.controls.guard(r, client(r));
-    db.exec(
+    db.run(
       "CREATE TABLE IF NOT EXISTS releases(repo TEXT,version TEXT,data TEXT,PRIMARY KEY(repo,version))",
     );
-    db.exec(
+    db.run(
       "CREATE TABLE IF NOT EXISTS release_notes(repo TEXT,version TEXT,base TEXT,head TEXT,notes TEXT NOT NULL,PRIMARY KEY(repo,version))",
     );
   }
