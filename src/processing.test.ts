@@ -253,7 +253,17 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   expect(status(267)?.reason).toContain("versión anterior");
   expect(status(267)?.reason).not.toContain("Claude");
   worker.requests.enqueue({ repo, num: 10, sha: sha(10) });
-  expect(status(10)?.reason).toContain("en cola");
+  expect(status(10)?.reason).toContain("compartir lote");
+  save(10, "recovering", {
+    session: "cse_previous",
+    reviewVerdict: "ok",
+    message: "Inputs changed",
+    recovery: [{ pr: 10, sha: sha(10), status: "queued", reason: "En cola." }],
+  });
+  expect(status(10)?.reason).toContain("compartir lote");
+  await sync([pr(11, undefined, { additions: 1400 })]);
+  worker.requests.enqueue({ repo, num: 11, sha: sha(11) });
+  expect(status(11)?.reason).toContain("individual");
 });
 
 test("live pauses, review budgets and releases explain delays without hiding an active review", async () => {

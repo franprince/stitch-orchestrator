@@ -88,7 +88,7 @@ const stages = {
     "El lote se integró en develop. La publicación en main se verifica por separado.",
   ],
   hold: ["En pausa", "orange", "Consultá el motivo de la pausa en cada PR."],
-  recovering: ["Recuperación en cola", "blue", "El worker revisará por separado cada PR apto sobre el develop actual."],
+  recovering: ["Recuperación en cola", "blue", "El worker volverá a revisar los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles."],
   observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
   discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],
   waiting: ["En espera automática", "muted", "El worker volverá a comprobar las condiciones sin duplicar la revisión."],
@@ -127,6 +127,7 @@ const reviewReasons = {
   "ci-retry": "Reintento de CI",
   "source-ci-failure": "Falló el CI del PR de origen",
   "isolated-recovery": "Recuperación individual",
+  "grouped-recovery": "Recuperación en lote",
   conflict: "Conflicto de merge",
   "incomplete-diff": "Diff incompleto o archivo eliminado",
   "large-diff": "400 o más líneas",
@@ -187,7 +188,7 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
-  label.title = batch?.astra ? "Resolución con Astra · integración con Opus" : !batch ? "Review de Codex en GitHub para este commit" : batch.cli || batch.cloud ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
+  label.title = batch?.astra ? mapReason(batch) : !batch ? "Review de Codex en GitHub para este commit" : batch.cli || batch.cloud ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
   return label;
 }
 function verdictKey(batch, item) {
@@ -441,7 +442,7 @@ function batchRow(b) {
   const full = byBatch.get(b.id);
   const suffix = full.items.length !== b.items.length
     ? " · " + b.items.length + " de " + full.items.length + " PRs"
-    : b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom ? " · Recuperación" : "";
+    : b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom || b.items.some((i) => i.parentBatch) ? " · Recuperación" : "";
   const more = button(
     "quiet more",
     "Ampliar mapa · " + number + " de " + b.repo,
@@ -623,7 +624,8 @@ function prRow(r) {
   if (b || r.canMerge || !r.reviewAction) group.append(association);
   if (r.conflictFix) group.append(conflictAction(r));
   if (r.resolution) group.append(resolutionAction(r));
-  else if (r.reviewAction) group.append(reviewAction(r));
+  if (r.reviewAction && (!r.resolution || (r.resolution.reassess === "inspection" && r.reviewAction.status === "ready")))
+    group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
   const row = div(
@@ -935,6 +937,8 @@ function batchDetail(b) {
         ),
       );
     else if (r.batchId !== b.id) info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
+    const origin = byBatch.get(item.parentBatch);
+    if (origin) info.append(batchLink(origin, "Lote de origen de #" + item.pr));
     const recovery = b.recovery?.find((x) => x.pr === item.pr);
     if (recovery) {
       const labels = { queued: "En cola", sensitive: "Inspección manual", waiting: "En espera", sent: "Reasignado", skipped: "Sin pendientes", observing: "En observación", discarded: "Descartado" };
@@ -1177,7 +1181,7 @@ function confirmReview(r) {
     ...(r.reviewAction.previous ? [el("p", "", "El commit cambió desde el pedido anterior. Esta solicitud revisará la nueva versión. ", previousRequest(r))] : []),
     el("p", "", codex
       ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
-      : "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop."),
+      : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop."),
     ...(!codex && !data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
     feedback,
     div("dialog-actions flex", cancel, send),

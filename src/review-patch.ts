@@ -1,6 +1,11 @@
-import { allowed, type Item } from "./candidate";
+import { allowed, reviewable, type Item } from "./candidate";
 import type { API } from "./github";
-import { classifyReview, defaults, primaryTier } from "./review-model";
+import {
+  classifyReview,
+  defaults,
+  inspectionOnly,
+  primaryTier,
+} from "./review-model";
 import { maxBatchFiles, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import { matchesUIEdit } from "./reviewed-ui";
 
@@ -233,7 +238,12 @@ function pairKind(
     return "style";
 }
 
-export function route(source: Source, attempt = 1, selector = defaults) {
+export function route(
+  source: Source,
+  attempt = 1,
+  selector = defaults,
+  inspection = false,
+) {
   const { repo, base_sha, item, files, concurrent } = source;
   const { paths, head_sha, pr } = item;
   if (
@@ -252,10 +262,13 @@ export function route(source: Source, attempt = 1, selector = defaults) {
     files.reduce((sum, f) => sum + f.additions + f.deletions, 0) !== item.lines
   )
     throw Error("Alcance o tamaño de revisión inválido");
+  // Only an explicit second opinion may include the same backend paths
+  // already reviewable by Opus under the mandatory inspection gate.
+  const inScope = inspection && inspectionOnly(item) ? reviewable : allowed;
   for (const f of [...files, ...concurrent]) {
     if (
       !paths.includes(f.filename) ||
-      (!allowed(f.filename, repo) &&
+      (!inScope(f.filename, repo) &&
         (concurrent.includes(f) || !matchesUIEdit(repo, item, f))) ||
       f.previous_filename ||
       !Number.isSafeInteger(f.additions) ||
