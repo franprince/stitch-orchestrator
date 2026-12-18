@@ -1330,9 +1330,13 @@ function reviewControls() {
   form.append(quota, actions);
   return form;
 }
+function syncDetail(repo) {
+  const stamp = data.stamps.find((s) => s.repo === repo)?.stamp;
+  return (stopped(repo) ? "En pausa · " : "") + date(stamp);
+}
 function healthDetail() {
   const sync = settingsGroup("Sincronización con GitHub", "Cada 5 min",
-    fields(...data.prRepos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
+    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
     el("p", "settings-note", "El panel consulta los datos guardados cada minuto."));
   const pauses = settingsGroup("Pausa completa", data.stopped.length ? "En pausa · " + data.stopped.length : "Sin pausas",
     el("p", "settings-note", "Frena revisiones, sincronización, merges, releases y envíos a Stitch. Las operaciones ya enviadas pueden terminar."),
@@ -1353,17 +1357,25 @@ function healthDetail() {
   );
 }
 function showStatus(repos) {
-  const stamps = data.stamps.filter((s) => repos.includes(s.repo));
-  const n = repos.length;
+  // Full pauses freeze the saved snapshot. Review limits do not stop imports.
+  const syncing = repos.filter((repo) => !stopped(repo));
+  const paused = repos.length - syncing.length;
+  const stamps = data.stamps.filter((s) => syncing.includes(s.repo));
   const last = stamps.map((s) => s.stamp).sort()[0];
-  $("stamp").textContent = !n
-    ? "Sin proyectos habilitados"
-    : stamps.length < n
-      ? "Sincronización parcial · " + stamps.length + "/" + n
+  const partial = stamps.length < syncing.length;
+  let label;
+  if (!repos.length) label = "Sin proyectos habilitados";
+  else if (!syncing.length) label = "Sincronización en pausa";
+  else {
+    label = partial
+      ? "Sincronización parcial · " + stamps.length + "/" + syncing.length
       : "Sincronizado " + ago(last);
-  const stale = !last || stamps.length < n || Date.now() - Date.parse(last) > 900000;
+    if (paused) label += " · " + paused + " en pausa";
+  }
+  $("stamp").textContent = label;
+  const stale = partial || (!!last && Date.now() - Date.parse(last) > 900000);
   $("refresh").classList.toggle("stale-sync", stale);
-  $("refresh").title = "Actualizar panel · Última sincronización · " + date(last);
+  $("refresh").title = ["Actualizar panel", ...repos.map((repo) => repo + " · " + syncDetail(repo))].join("\n");
   const { healthy, updated } = data.worker;
   $("worker-label").textContent = healthy
     ? stopped("*") ? "Pausa global"
