@@ -24,7 +24,7 @@ export async function notifyPolicy(
 ) {
   if (!workspace || !token) return "pending";
   if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
-  db.exec(
+  db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
   const key = [repo, workspace, 3];

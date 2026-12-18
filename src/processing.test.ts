@@ -75,6 +75,14 @@ function fixture() {
   return { panel, worker, pr, sync, save, row, status };
 }
 
+test("an approved result waiting for GitHub reports validation, not another review", async () => {
+  const { pr, sync, save, status } = fixture();
+  await sync([pr(23)]);
+  const message = "Esperando que GitHub actualice el merge de prueba.";
+  save(23, "awaiting", { reviewVerdict: "ok", message });
+  expect(status(23)).toEqual({ status: "active", reason: message });
+});
+
 test("private snapshot explains the current revision separately from GitHub state and review verdict", async () => {
   const { pr, sync, save, row, status, panel } = fixture();
   await sync([
@@ -293,7 +301,17 @@ test("the dashboard explains the planner's actual skips without another GitHub r
     checks++;
     if (path.startsWith("pulls?"))
       return integration
-        ? [...pulls, { number: 90, head: { ref: "claude/stitch-blocking" } }]
+        ? [
+            ...pulls,
+            {
+              number: 90,
+              base: { ref: "develop" },
+              head: {
+                ref: "claude/stitch-blocking",
+                repo: { full_name: fullName(repo) },
+              },
+            },
+          ]
         : pulls;
     if (path.startsWith("actions/runs?"))
       return {
