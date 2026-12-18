@@ -1,8 +1,17 @@
 import type { API } from "./github";
 import { maxBatchLines } from "./batch-limits";
+import {
+  allowed,
+  evaluateEligibility,
+  maxCandidateFiles,
+  reviewable,
+  type EligibilityStatus,
+} from "./eligibility";
 import { fullName as name, type Repo } from "./queue";
-import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
+import type { ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
+
+export { allowed, reviewable };
 
 export type Item = ReviewInput & {
   pr: number;
@@ -19,43 +28,14 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.sha === sha
   );
 }
-export function reviewable(path: string, repo?: Repo) {
-  // This component renders a practice progress bar, not a login session.
-  if (
-    repo === "nihongo-renshuu" &&
-    path === "src/components/game/session-progress.tsx"
-  )
-    return true;
-  if (backendPath(path) && !repo) return false;
-  if (
-    /database|backup|restore/i.test(path) &&
-    !/^src\/server\/(database|importer\/backup)\.ts$/.test(path)
-  )
-    return false;
-  if (
-    (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
-    repo !== "brave-video-downloader"
-  )
-    return false;
-  return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
-      path,
-    ) &&
-    !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
-      path,
-    )
-  );
-}
-export function allowed(path: string, repo?: Repo) {
-  return reviewable(path, repo) && !/database|backup|restore/i.test(path);
-}
 
 type Inspection =
-  | { item: Item & { lines: number } }
+  | { item: Item & { lines: number }; eligibility?: never }
   | {
       item?: never;
       status: "sensitive" | "waiting" | "skipped";
       reason: string;
+      eligibility?: EligibilityStatus;
     };
 // New work and recovered work must pass the same scope and size checks.
 // Recovery reads the latest revision instead of trusting the old job record.
@@ -80,7 +60,7 @@ export async function inspectSource(
   if (
     !Number.isSafeInteger(p.changed_files) ||
     p.changed_files < 1 ||
-    p.changed_files > 30 ||
+    p.changed_files > maxCandidateFiles ||
     !Number.isSafeInteger(lines) ||
     lines < 0 ||
     lines > maxBatchLines
@@ -88,31 +68,53 @@ export async function inspectSource(
     return {
       status: "waiting",
       reason: "El cambio excede los límites de revisión.",
+      eligibility: evaluateEligibility({
+        repo: r,
+        fileCount: p.changed_files,
+        lines,
+        complete: false,
+        source: "worker",
+      }),
     };
   const files = await api("pulls/" + pr + "/files?per_page=100");
-  if (!Array.isArray(files) || files.length !== p.changed_files)
+  if (
+    !Array.isArray(files) ||
+    files.length !== p.changed_files ||
+    files.some((f) => typeof f.filename !== "string")
+  )
     return {
       status: "waiting",
       reason: "El listado de archivos está incompleto.",
+      eligibility: {
+        status: "waiting",
+        reason: "incomplete-files",
+        source: "worker",
+      },
     };
-  if (
-    files.some(
-      (f) =>
-        typeof f.filename !== "string" ||
-        !reviewable(f.filename, r) ||
-        f.previous_filename,
-    )
-  )
+  const eligibility = evaluateEligibility({
+    repo: r,
+    fileCount: p.changed_files,
+    lines,
+    files: files.map((f) => ({
+      path: f.filename,
+      renamed: Boolean(f.previous_filename),
+    })),
+    complete: true,
+    source: "worker",
+  });
+  if (eligibility.status === "excluded") {
+    const sensitive =
+      eligibility.reasons.includes("restricted-paths") ||
+      eligibility.reasons.includes("renamed-files");
     return {
-      status: "sensitive",
-      reason: "Hay rutas protegidas o renombradas.",
+      status: sensitive ? "sensitive" : "waiting",
+      reason: sensitive
+        ? "Hay rutas protegidas o renombradas."
+        : "El cambio excede el límite de líneas.",
+      eligibility,
     };
+  }
   const paths: string[] = files.map((f) => f.filename);
-  if (lines > 1250 && !paths.some(backendPath))
-    return {
-      status: "waiting",
-      reason: "El cambio excede el límite de líneas.",
-    };
   return {
     item: {
       pr,

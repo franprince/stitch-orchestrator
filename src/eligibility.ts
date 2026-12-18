@@ -1,0 +1,146 @@
+import { maxBatchLines } from "./batch-limits";
+import type { Repo } from "./queue";
+import { backendPath } from "./review-model";
+
+export const maxCandidateFiles = 30;
+export const maxNonBackendLines = 1250;
+
+export type EligibilityReason =
+  | "too-many-files"
+  | "too-many-lines"
+  | "too-many-non-backend-lines"
+  | "renamed-files"
+  | "restricted-paths";
+
+export type WaitReason =
+  | "integrating"
+  | "solo-wait"
+  | "file-overlap"
+  | "batch-capacity"
+  | "reserved"
+  | "incomplete-files";
+
+export type EligibilitySource = "preliminary" | "worker";
+
+export type EligibilityStatus =
+  | {
+      status: "excluded";
+      reasons: EligibilityReason[];
+      files?: number;
+      lines?: number;
+      restricted?: number;
+      renamed?: number;
+      source: EligibilitySource;
+    }
+  | {
+      status: "waiting";
+      reason: WaitReason;
+      until?: number;
+      source: EligibilitySource;
+    }
+  | {
+      status: "eligible";
+      source: EligibilitySource;
+    };
+
+export type EligibilityFile = {
+  path: string;
+  renamed?: boolean;
+};
+
+export type EligibilityInput = {
+  repo: Repo;
+  fileCount: number;
+  lines: number;
+  files?: EligibilityFile[];
+  complete?: boolean;
+  source: EligibilitySource;
+};
+
+export function reviewable(path: string, repo?: Repo) {
+  // This component renders a practice progress bar, not a login session.
+  if (
+    repo === "nihongo-renshuu" &&
+    path === "src/components/game/session-progress.tsx"
+  )
+    return true;
+  if (backendPath(path) && !repo) return false;
+  if (
+    /database|backup|restore/i.test(path) &&
+    !/^src\/server\/(database|importer\/backup)\.ts$/.test(path)
+  )
+    return false;
+  if (
+    (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
+    repo !== "brave-video-downloader"
+  )
+    return false;
+  return (
+    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
+      path,
+    ) &&
+    !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
+      path,
+    )
+  );
+}
+
+export function allowed(path: string, repo?: Repo) {
+  return reviewable(path, repo) && !/database|backup|restore/i.test(path);
+}
+
+export function evaluateEligibility(input: EligibilityInput): EligibilityStatus {
+  const { repo, fileCount, lines, files, complete = false, source } = input;
+  const reasons: EligibilityReason[] = [];
+  const validCount = Number.isSafeInteger(fileCount) && fileCount >= 1;
+  const validLines = Number.isSafeInteger(lines) && lines >= 0;
+
+  if (Number.isSafeInteger(fileCount) && fileCount > maxCandidateFiles) {
+    reasons.push("too-many-files");
+  }
+  if (Number.isSafeInteger(lines) && lines > maxBatchLines) {
+    reasons.push("too-many-lines");
+  }
+
+  let restricted = 0;
+  let renamed = 0;
+  let hasBackend = false;
+
+  if (files?.length) {
+    for (const file of files) {
+      if (!reviewable(file.path, repo)) restricted++;
+      if (file.renamed) renamed++;
+      if (backendPath(file.path)) hasBackend = true;
+    }
+    if (restricted > 0) reasons.push("restricted-paths");
+    if (renamed > 0) reasons.push("renamed-files");
+    if (
+      complete &&
+      validLines &&
+      lines > maxNonBackendLines &&
+      lines <= maxBatchLines &&
+      !hasBackend
+    ) {
+      reasons.push("too-many-non-backend-lines");
+    }
+  }
+
+  if (reasons.length) {
+    const result: Extract<EligibilityStatus, { status: "excluded" }> = {
+      status: "excluded",
+      reasons,
+      source,
+    };
+    if (Number.isSafeInteger(fileCount) && fileCount >= 0) result.files = fileCount;
+    if (validLines) result.lines = lines;
+    if (restricted > 0) result.restricted = restricted;
+    if (renamed > 0) result.renamed = renamed;
+    return result;
+  }
+
+  if (!validCount || !validLines || !complete || !files?.length) {
+    return { status: "waiting", reason: "incomplete-files", source };
+  }
+
+  return { status: "eligible", source };
+}

@@ -35,10 +35,12 @@ export class Dashboard {
       .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
+    const planning = this.worker.eligibility(enabled);
     return {
       rows: classify(
         this.metrics.rows().filter((r) => enabled.has(r.repo)),
         history,
+        planning,
       ),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,

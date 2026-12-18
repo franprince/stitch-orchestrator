@@ -1,4 +1,5 @@
 import { classifyPR, reviewVerdict } from "./review-report";
+import { evaluateEligibility, type EligibilityStatus } from "./eligibility";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
@@ -23,6 +24,7 @@ export type Row = {
   draft: boolean;
   reviewed: boolean;
   preliminary?: ReturnType<typeof classifyPR>;
+  eligibility?: EligibilityStatus;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   modified: boolean;
   rejected: boolean;
@@ -45,6 +47,34 @@ function preliminary(p: any) {
   });
 }
 
+function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefined {
+  const fileCount = p.files?.totalCount;
+  const lines =
+    typeof p.additions === "number" && typeof p.deletions === "number"
+      ? p.additions + p.deletions
+      : NaN;
+  if (!Number.isSafeInteger(fileCount) || !Number.isSafeInteger(lines)) return;
+  const rawNodes: any[] | undefined = Array.isArray(p.files?.nodes)
+    ? p.files.nodes
+    : undefined;
+  const validNodes = rawNodes?.filter((f) => typeof f?.path === "string");
+  const complete =
+    !!validNodes &&
+    validNodes.length === fileCount &&
+    validNodes.length === rawNodes?.length;
+  return evaluateEligibility({
+    repo,
+    fileCount,
+    lines,
+    files: validNodes?.map((f) => ({
+      path: f.path,
+      renamed: f.changeType === "RENAMED",
+    })),
+    complete,
+    source: "preliminary",
+  });
+}
+
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const rejected =
     p.reviewDecision === "CHANGES_REQUESTED" ||
@@ -61,6 +91,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     state: p.state,
     draft: p.isDraft,
     preliminary: preliminary(p),
+    eligibility: preliminaryEligibility(p, repo),
     reviewDecision: p.reviewDecision,
     reviewed:
       p.reviews.totalCount > 0 ||
@@ -72,7 +103,11 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     rejected,
   };
 }
-export function classify(rows: Row[], history: Batch[]) {
+export function classify(
+  rows: Row[],
+  history: Batch[],
+  planning?: Map<string, EligibilityStatus>,
+) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
@@ -80,11 +115,31 @@ export function classify(rows: Row[], history: Batch[]) {
       if (!batches.has(key)) batches.set(key, b);
     }
   return rows.map((r) => {
-    const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
+    const key = r.repo + ":" + r.num + ":" + r.sha;
+    const b = batches.get(key);
     const verdict = b && reviewVerdict(b);
+    let eligibility: EligibilityStatus | undefined;
+    if (!b && r.state === "OPEN" && !r.draft && r.base === "develop") {
+      const workerStatus = planning?.get(key);
+      // An open integration PR short-circuits Worker.plan() before per-PR
+      // inspection; never mask a permanent GraphQL exclusion behind it.
+      if (
+        workerStatus &&
+        !(
+          workerStatus.status === "waiting" &&
+          workerStatus.reason === "integrating" &&
+          r.eligibility?.status === "excluded"
+        )
+      ) {
+        eligibility = workerStatus;
+      } else {
+        eligibility = r.eligibility;
+      }
+    }
     return {
       ...r,
       preliminary: b ? undefined : r.preliminary,
+      eligibility,
       githubReviewed: r.reviewed,
       reviewed: r.reviewed || verdict === "ok" || verdict === "blocked",
       integrated: b?.state === "done" || r.state === "MERGED",

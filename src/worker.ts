@@ -21,6 +21,7 @@ import {
   changesRequested,
   type Item,
 } from "./candidate";
+import type { EligibilityStatus } from "./eligibility";
 import {
   held,
   integrationReady,
@@ -142,8 +143,51 @@ export class Worker {
     this.controls = new ReviewControls(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.exec(
-      "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);" +
+        "CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));",
     );
+  }
+  recordEligibility(
+    repo: Repo,
+    num: number,
+    sha: string,
+    status: EligibilityStatus,
+    preserveExcluded = false,
+  ) {
+    if (preserveExcluded) {
+      const existing = this.q.db
+        .query<{ data: string }, [string, number, string]>(
+          "SELECT data FROM pr_eligibility WHERE repo=? AND num=? AND sha=?",
+        )
+        .get(repo, num, sha);
+      if (existing) {
+        const parsed = JSON.parse(existing.data) as EligibilityStatus;
+        if (parsed.status === "excluded") return;
+      }
+    }
+    this.q.db.run("INSERT OR REPLACE INTO pr_eligibility VALUES(?,?,?,?,?)", [
+      repo,
+      num,
+      sha,
+      JSON.stringify(status),
+      Date.now(),
+    ]);
+  }
+  eligibility(enabled?: Set<string>) {
+    const map = new Map<string, EligibilityStatus>();
+    const rows = this.q.db
+      .query<{ repo: string; num: number; sha: string; data: string }, []>(
+        "SELECT repo, num, sha, data FROM pr_eligibility",
+      )
+      .all();
+    for (const row of rows) {
+      if (enabled && !enabled.has(row.repo)) continue;
+      map.set(
+        row.repo + ":" + row.num + ":" + row.sha,
+        JSON.parse(row.data) as EligibilityStatus,
+      );
+    }
+    return map;
   }
   all() {
     return this.q.db
@@ -289,7 +333,20 @@ export class Worker {
       items: Item[] = [];
     const { rows, integrating } = await this.openPRs(r, api);
     this.q.replace(r, rows);
-    if (integrating) return;
+    const activeQueued = this.q
+      .list()
+      .filter((j) => j.repo === r && j.state === "queued" && !j.draft);
+    if (integrating) {
+      for (const j of activeQueued)
+        this.recordEligibility(
+          r,
+          j.num,
+          j.sha,
+          { status: "waiting", reason: "integrating", source: "worker" },
+          true,
+        );
+      return;
+    }
     // A new SHA normally creates a queued job. Keep it out of ordinary
     // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = new Set(
@@ -307,15 +364,17 @@ export class Worker {
             .map((i) => i.pr),
         ),
     );
-    const jobs = this.q
-      .list()
-      .filter(
-        (j) =>
-          j.repo === r &&
-          j.state === "queued" &&
-          !j.draft &&
-          !reserved.has(j.num),
+    const jobs = activeQueued.filter((j) => {
+      if (!reserved.has(j.num)) return true;
+      this.recordEligibility(
+        r,
+        j.num,
+        j.sha,
+        { status: "waiting", reason: "reserved", source: "worker" },
+        true,
       );
+      return false;
+    });
     const { batchSize } = this.controls.read();
     const seen = new Set<string>();
     let lines = 0;
@@ -324,29 +383,66 @@ export class Worker {
     const end = start + maxBatchSize;
     this.offset.set(r, end < jobs.length ? end : 0);
     for (const j of jobs.slice(start, end)) {
-      const { item } = await inspectSource(api, r, j.num, j.sha);
-      if (
-        !item ||
-        lines + item.lines > maxBatchLines ||
-        seen.size + item.paths.length > maxBatchFiles ||
-        item.paths.some((path) => seen.has(path))
-      )
+      const inspected = await inspectSource(api, r, j.num, j.sha);
+      const { item } = inspected;
+      if (!item) {
+        if (inspected.eligibility)
+          this.recordEligibility(r, j.num, j.sha, inspected.eligibility);
         continue;
+      }
+      if (item.paths.some((path) => seen.has(path))) {
+        this.recordEligibility(r, j.num, j.sha, {
+          status: "waiting",
+          reason: "file-overlap",
+          source: "worker",
+        });
+        continue;
+      }
+      if (
+        lines + item.lines > maxBatchLines ||
+        seen.size + item.paths.length > maxBatchFiles
+      ) {
+        this.recordEligibility(r, j.num, j.sha, {
+          status: "waiting",
+          reason: "batch-capacity",
+          source: "worker",
+        });
+        continue;
+      }
       const individual = inspectionOnly(item);
-      if (individual && items.length) continue;
+      if (individual && items.length) {
+        this.recordEligibility(r, j.num, j.sha, {
+          status: "waiting",
+          reason: "batch-capacity",
+          source: "worker",
+        });
+        continue;
+      }
       item.paths.forEach((path) => seen.add(path));
       lines += item.lines;
       items.push(item);
       if (items.length >= batchSize || individual) break;
     }
-    if (
-      !items.length ||
-      (items.length === 1 &&
-        Date.now() -
-          Date.parse(rows.find((p) => p.number === items[0].pr)!.created_at) <
-          3600000)
-    )
-      return;
+    if (!items.length) return;
+    if (items.length === 1) {
+      const created = Date.parse(
+        rows.find((p) => p.number === items[0].pr)!.created_at,
+      );
+      if (Date.now() - created < 3600000) {
+        this.recordEligibility(r, items[0].pr, items[0].head_sha, {
+          status: "waiting",
+          reason: "solo-wait",
+          until: created + 3600000,
+          source: "worker",
+        });
+        return;
+      }
+    }
+    for (const item of items)
+      this.recordEligibility(r, item.pr, item.head_sha, {
+        status: "eligible",
+        source: "worker",
+      });
     this.offset.set(r, 0);
     return {
       repo: r,
