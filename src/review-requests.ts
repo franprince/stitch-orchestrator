@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import type { Repo } from "./queue";
 import type { Batch } from "./worker";
 import { held, recoverable } from "./auto-recovery";
+import { includesRevision } from "./candidate";
 
 export type ReviewRequest = { repo: Repo; num: number; sha: string };
 
@@ -14,13 +15,7 @@ export function reviewTarget(
   const prior = history.filter(
     (b) => b.repo === repo && b.items.some((i) => i.pr === num),
   );
-  if (
-    prior.some(
-      (b) =>
-        b.state === "done" &&
-        b.items.some((i) => i.pr === num && i.head_sha === sha),
-    )
-  )
+  if (prior.some((b) => b.state === "done" && includesRevision(b, num, sha)))
     return;
   const last = prior[0];
   if (!last || last.state === "done") return { parent: undefined };

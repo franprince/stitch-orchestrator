@@ -926,11 +926,17 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       setAttribute(k: string, v: string) {
         this.attributes[k] = v;
       },
+      removeAttribute(k: string) {
+        delete this.attributes[k];
+      },
       getAttribute(k: string) {
         return this.attributes[k];
       },
       hasAttribute(k: string) {
         return k in this.attributes;
+      },
+      get lastElementChild() {
+        return this.children[this.children.length - 1];
       },
       append(...items: any[]) {
         this.children.push(...items);

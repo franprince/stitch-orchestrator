@@ -1,9 +1,13 @@
-import { maxBatchLines } from "./batch-limits";
+import {
+  maxAutoMergeLines,
+  maxBatchLines,
+  maxSourceFiles,
+} from "./batch-limits";
 import type { Repo } from "./queue";
 import { backendPath } from "./review-model";
 
-export const maxCandidateFiles = 30;
-export const maxNonBackendLines = 1250;
+export const maxCandidateFiles = maxSourceFiles;
+export const maxNonBackendLines = maxAutoMergeLines;
 
 export type EligibilityReason =
   | "too-many-files"
@@ -58,10 +62,11 @@ export type EligibilityInput = {
 };
 
 export function reviewable(path: string, repo?: Repo) {
-  // This component renders a practice progress bar, not a login session.
+  // Both exact paths render Nihongo practice results or progress.
   if (
     repo === "nihongo-renshuu" &&
-    path === "src/components/game/session-progress.tsx"
+    (path === "src/components/game/session-progress.tsx" ||
+      path === "src/components/game/session-summary-card.tsx")
   )
     return true;
   if (backendPath(path) && !repo) return false;

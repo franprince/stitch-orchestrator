@@ -1,5 +1,6 @@
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
 import { blockedReview, classifyPR } from "./src/review-report";
+import { sourceScope } from "./src/candidate";
 import { classifyReview } from "./src/review-model";
 import { targets, Queue, type Repo } from "./src/queue";
 import { Worker, type Batch } from "./src/worker";
@@ -83,7 +84,14 @@ function addPR(
 ) {
   const repo = loopRepos[index],
     revision = sha(repo + num),
-    conflict = num === 216 || num === 264;
+    conflict = num === 216 || num === 264 || num === 270;
+  const filename =
+    num === 270
+      ? "src/components/game/session-summary-card.tsx"
+      : num === 271
+        ? "scripts/check.ts"
+        : "src/ui.ts";
+  const lines = num === 273 ? 1350 : num % 3 ? 81 : 408;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
     num,
@@ -98,9 +106,10 @@ function addPR(
       reviewed,
       codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
+      scope: sourceScope(repo, 1, lines, [{ filename }]),
       preliminary: classifyPR({
-        paths: ["src/ui.ts"],
-        lines: num % 3 ? 81 : 408,
+        paths: [filename],
+        lines,
         conflict,
       }),
       eligibility,
@@ -136,9 +145,9 @@ function batch(
       index,
       first + i,
       started - i * minute,
-      state === "done" ? "CLOSED" : "OPEN",
+      state === "done" ? (count === 1 ? "MERGED" : "CLOSED") : "OPEN",
       false,
-      i === 1,
+      i === 1 || (count === 1 && state === "done"),
     ),
   );
   const b: Batch = {
@@ -154,6 +163,12 @@ function batch(
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
   };
+  if (count === 1 && state === "done") {
+    b.pr = first;
+    b.direct = { branch: "stitch/demo-" + first, tree: sha(repo + "tree"), result: b.head! };
+    b.head = items[0].head_sha;
+    items[0].head_sha = sha(repo + first + "original");
+  }
   if (first === 216) {
     delete b.pr;
     delete b.head;
@@ -271,8 +286,12 @@ batch(1, 308, 2400, "done");
 batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
+batch(3, 223, 45, "done", 1);
 batch(0, 252, 12, "checking", 5);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
+addPR(0, 270, now - 3 * minute, "OPEN", false);
+addPR(0, 271, now - 4 * minute, "OPEN", false);
+addPR(0, 273, now - 6 * minute, "OPEN", false);
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
