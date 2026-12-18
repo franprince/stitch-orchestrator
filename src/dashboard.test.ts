@@ -762,6 +762,73 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
 
+test("OAuth login state is stateless across >1000 requests and rejects tampered or expired cookies", async () => {
+  const { panel, send, login } = setup();
+  for (let i = 0; i < 1005; i++) {
+    const res = await panel.handle(new Request(origin + "/dashboard/login"));
+    expect(res.status).toBe(303);
+  }
+  const loginRes = await panel.handle(new Request(origin + "/dashboard/login"));
+  expect(loginRes.status).toBe(303);
+  const setCookie = loginRes.headers.getSetCookie()[0];
+  expect(setCookie).toContain(
+    "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
+  );
+  const cookiePair = setCookie.split(";")[0];
+  expect(cookiePair.length).toBeLessThan(512);
+  const state = new URL(loginRes.headers.get("location")!).searchParams.get(
+    "state",
+  )!;
+  const [, token] = cookiePair.split("=");
+  const [iv, ct, tag] = token.split(".");
+  const flip = (s: string) => (s[0] === "A" ? "B" : "A") + s.slice(1);
+  for (const badCookie of [
+    `__Host-stitch-oauth=${iv}.${flip(ct)}.${tag}`,
+    `__Host-stitch-oauth=${iv}.${ct}.${flip(tag)}`,
+    `__Host-stitch-oauth=${flip(iv)}.${ct}.${tag}`,
+    "__Host-stitch-oauth=not-a-valid-token",
+    "",
+  ]) {
+    const badRes = await panel.handle(
+      new Request(origin + "/dashboard/callback?code=test&state=" + state, {
+        headers: badCookie ? { cookie: badCookie } : {},
+      }),
+    );
+    expect(badRes.status).toBe(403);
+    expect(badRes.headers.getSetCookie()[0]).toContain(
+      "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+  }
+  const mismatch = await panel.handle(
+    new Request(origin + "/dashboard/callback?code=test&state=wrong", {
+      headers: { cookie: cookiePair },
+    }),
+  );
+  expect(mismatch.status).toBe(403);
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 600001;
+    const expired = await panel.handle(
+      new Request(origin + "/dashboard/callback?code=test&state=" + state, {
+        headers: { cookie: cookiePair },
+      }),
+    );
+    expect(expired.status).toBe(403);
+    expect(expired.headers.getSetCookie()[0]).toContain(
+      "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+  } finally {
+    Date.now = realNow;
+  }
+  const auth = await login();
+  expect(auth.status).toBe(303);
+  expect(auth.headers.get("location")).toBe("/dashboard");
+  expect(auth.headers.getSetCookie()[0]).toContain(
+    "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+  );
+  expect((await send("/data")).status).toBe(200);
+});
+
 test("snapshot serializes structured batch, release, and onboarding reasons", () => {
   const { panel } = setup();
   panel.worker.save(

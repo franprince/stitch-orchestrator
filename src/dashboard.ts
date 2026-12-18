@@ -377,13 +377,8 @@ export class Dashboard {
       headers.set("Referrer-Policy", "same-origin");
       return respond(dashboardPage(data, nonce));
     }
-    if (req.method === "GET" && path === "/dashboard/login") {
-      try {
-        return redirect(this.login.begin(headers));
-      } catch {
-        return respond(loginPage(true), 429);
-      }
-    }
+    if (req.method === "GET" && path === "/dashboard/login")
+      return redirect(this.login.begin(headers));
     if (req.method === "GET" && path === "/dashboard/callback") {
       headers.set(
         "Set-Cookie",
