@@ -4,6 +4,7 @@ import { sourceScope } from "./src/candidate";
 import { classifyReview } from "./src/review-model";
 import { fullName, targets, Queue, type Repo } from "./src/queue";
 import { Worker, type Batch } from "./src/worker";
+import { pcWait } from "./src/pc-ci";
 import { Dashboard } from "./src/dashboard";
 import { Releases } from "./src/releases";
 import { GitHubLogin } from "./src/oauth";
@@ -187,6 +188,19 @@ function batch(
     b.head = items[0].head_sha;
     items[0].head_sha = sha(repo + first + "original");
   }
+  if (state === "awaiting") {
+    delete b.pr;
+    delete b.head;
+  }
+  if (state === "waiting") {
+    b.pr = first;
+    b.head = items[0].head_sha;
+    b.reviewVerdict = "ok";
+    b.session = "fixture";
+    b.pc = { run: 1, attempt: 1, checkIds: [1] };
+    b.direct = { branch: "stitch/demo", tree: sha(repo + "tree"), result: b.head, ci: { start: started, after: 0 } };
+    b.message = pcWait;
+  }
   if (first === 216 || state === "recovering") {
     delete b.pr;
     delete b.head;
@@ -334,7 +348,9 @@ batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(3, 223, 45, "done", 1);
+batch(3, 230, 23, "awaiting", 1);
 batch(0, 252, 12, "checking", 5);
+batch(1, 332, 12, "waiting", 1);
 batch(2, 286, 7, "recovering", 1);
 batch(0, 272, 61, "hold", 1);
 addPR(2, 287, now - 3 * minute, "OPEN", false);

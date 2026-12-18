@@ -322,6 +322,10 @@ export class Worker {
   // Last planning pass only. Never persist diagnostics as job state or use
   // them to decide whether to launch a review.
   private notes = new Map<Repo, Map<string, PlanNote & { at: number }>>();
+  private planning = new Set<Repo>();
+  isPlanning(repo: Repo) {
+    return this.planning.has(repo);
+  }
   private note(
     repo: Repo,
     note: PlanNote,
@@ -337,9 +341,11 @@ export class Worker {
       at: Date.now(),
     });
   }
-  planningNote({ repo, num, sha }: ReviewRequest): PlanNote | undefined {
-    const notes = this.notes.get(repo);
-    const note = notes?.get(num + ":" + sha) ?? notes?.get("*");
+  planningNote(source: ReviewRequest | Repo): PlanNote | undefined {
+    const project = typeof source === "string";
+    const notes = this.notes.get(project ? source : source.repo);
+    const key = project ? "*" : source.num + ":" + source.sha;
+    const note = notes?.get(key) ?? notes?.get("*");
     if (
       !note ||
       Date.now() - note.at > 5 * 60_000 ||
@@ -877,6 +883,14 @@ export class Worker {
       );
       return false;
     });
+    // The dashboard imports GitHub separately. Its latest snapshot can
+    // still include eligible revisions absent from the worker's queue.
+    if (!priority && !jobs.length && !this.notes.get(r)?.size)
+      this.note(r, {
+        status: "eligible",
+        reason:
+          "En el último ciclo no había PRs disponibles en la cola automática. El panel sincroniza GitHub cada 5 min.",
+      });
     const { batchSize, singleMinutes } = this.controls.read();
     // A run of ineligible early PRs must not starve the rest of a large backlog.
     const start = (this.offset.get(r) ?? 0) % Math.max(jobs.length, 1);
@@ -2603,7 +2617,14 @@ export class Worker {
           (repo) => this.hasSlot(repo, budget) && budget.order.includes(repo),
         );
       const results = await Promise.allSettled(
-        group.map((repo) => this.dispatch(repo, participants)),
+        group.map(async (repo) => {
+          this.planning.add(repo);
+          try {
+            await this.dispatch(repo, participants);
+          } finally {
+            this.planning.delete(repo);
+          }
+        }),
       );
       budget = this.budget(participants);
       results.forEach((result, i) => {
@@ -2628,25 +2649,33 @@ export class Worker {
     if (errors.length) throw errors[0];
   }
 
+  // A PC check frees the global slot but protects this project's develop
+  // tip for up to two hours. The dashboard uses the same pause-aware clock.
+  projectCIWait(r: Repo, history = this.findWaiting([r])) {
+    const now = Date.now();
+    for (const b of history) {
+      if (
+        b.repo !== r ||
+        b.state !== "waiting" ||
+        b.message !== pcWait ||
+        !b.pc ||
+        !b.direct?.ci
+      )
+        continue;
+      const remaining =
+        7200000 - this.controls.elapsed(r, b.direct.ci.start, now);
+      if (remaining > 0 && !this.hasNewerBatchForPRs(b))
+        return {
+          batchId: b.id,
+          pr: b.pr ?? b.items[0]?.pr,
+          until: now + remaining,
+        };
+    }
+  }
+
   private async dispatch(r: Repo, participants: Repo[]) {
     this.notes.delete(r);
-    // Fallback releases the global slot, but another review in this repo
-    // would target the same develop tip. Bound the wait if the PC is offline.
-    const fallback = this.findWaiting([r]).find(
-      (b) =>
-        b.message === pcWait &&
-        b.pc &&
-        b.direct?.ci &&
-        this.controls.elapsed(r, b.direct.ci.start) < 7200000 &&
-        !this.hasNewerBatchForPRs(b),
-    );
-    if (fallback) {
-      this.note(r, {
-        status: "eligible",
-        reason: `Se espera el CI del PR #${fallback.pr} antes de revisar otro lote.`,
-      });
-      return;
-    }
+    if (this.projectCIWait(r)) return;
     const pending = this.findPending(r);
     if (pending?.state === "retryQueued" && pending.pr)
       return await this.step(pending, true, participants);
