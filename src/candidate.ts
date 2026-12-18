@@ -3,12 +3,20 @@ import { maxBatchLines } from "./batch-limits";
 import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
+import type { Batch } from "./worker";
 
 export type Item = ReviewInput & {
   pr: number;
   head_sha: string;
+  branch?: string;
   classification?: ReturnType<typeof classifyPR>;
 };
+export function includesRevision(b: Batch, pr: number, sha: string) {
+  return (
+    (b.direct !== undefined && b.pr === pr && b.head === sha) ||
+    b.items.some((i) => i.pr === pr && i.head_sha === sha)
+  );
+}
 export function eligible(p: any, r: Repo, sha: string) {
   return (
     p.state === "open" &&
@@ -117,6 +125,7 @@ export async function inspectSource(
     item: {
       pr,
       head_sha: sha,
+      branch: p.head.ref,
       paths,
       lines,
       conflict: p.mergeable === false || p.mergeable_state === "dirty",

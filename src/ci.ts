@@ -1,6 +1,7 @@
 import { fullName, type Repo } from "./queue";
 import type { API } from "./github";
 import type { Item } from "./candidate";
+import type { Patch } from "./review-patch";
 export const checks: Record<Repo, string[]> = {
   "nihongo-renshuu": ["Verify"],
   "spoty-stats": ["verify"],
@@ -70,30 +71,55 @@ export function repairRequest(
 
 // A new commit SHA alone says nothing about a repair. A squash onto a newer
 // develop can also shift the hunk offsets and change surrounding context.
-type FilePatch = { filename: string; patch?: string };
-function edits(file?: FilePatch) {
-  return file?.patch
-    ?.split("\n")
-    .filter((s) => /^[+-]/.test(s))
-    .join("\n");
+function edits(file?: Patch) {
+  if (!file?.patch) return;
+  const lines = file.patch.split("\n").filter((s) => /^[+-]/.test(s));
+  const added = lines.filter((s) => s.startsWith("+")).length;
+  return {
+    text: lines.join("\n"),
+    complete:
+      added === file.additions && lines.length - added === file.deletions,
+  };
 }
-export async function changedSinceFailure(
+export type Comparison = { changed: string[]; unknown: string[] };
+export type Corrections = {
+  sources: Map<number, Comparison>;
+  previous?: Comparison;
+};
+
+export async function compareEdits(
   api: API,
   base: string,
-  failed: string,
+  head: string,
   paths: string[],
-  result: FilePatch[],
+  result: Patch[],
 ) {
-  const diff = await api("compare/" + base + "..." + failed + "?per_page=1");
+  const diff = await api("compare/" + base + "..." + head + "?per_page=1");
   if (diff.base_commit?.sha !== base || !Array.isArray(diff.files))
-    return false;
-  return paths.some((path) => {
-    const before = edits(
-      diff.files.find((f: FilePatch) => f.filename === path),
-    );
-    const after = edits(result.find((f) => f.filename === path));
-    return !!before && !!after && before !== after;
-  });
+    return { changed: [], unknown: paths, differentLines: false };
+  const changed: string[] = [],
+    unknown: string[] = [];
+  let differentLines = false;
+  for (const path of paths) {
+    const original = diff.files.find((f: Patch) => f.filename === path);
+    const candidate = result.find((f) => f.filename === path);
+    const before = edits(original),
+      after = edits(candidate);
+    if (!before?.text || !after?.text) {
+      unknown.push(path);
+      continue;
+    }
+    // Preserve the CI gate's line comparison. For the description only,
+    // distinguish file operations and avoid claims about truncated patches.
+    if (before.text !== after.text) differentLines = true;
+    if (!before.complete || !after.complete) unknown.push(path);
+    else if (
+      before.text !== after.text ||
+      original.status !== candidate?.status
+    )
+      changed.push(path);
+  }
+  return { changed, unknown, differentLines };
 }
 
 // Stitch branches normally skip CI. A real run on the pinned source can
@@ -120,10 +146,44 @@ export async function sourceCI(
   return { pr, head_sha, run_id: run.id, run_attempt: attempt };
 }
 
-export async function actionsGate(x: RunTarget & { start: number }, api: API) {
+// A skipped run for this same SHA is normal before the worker requests CI.
+// An old successful run (including a rerun of it) cannot approve a new attempt.
+export async function runCursor(x: RunTarget & { pr: number }, api: API) {
+  const run = await latestRun(x, api);
+  if (!run) return 0;
+  if (run === "blocked" || !Number.isSafeInteger(run.id) || run.id < 1)
+    return "blocked";
+  if (run.status !== "completed") return "waiting";
+  if (run.conclusion === "failure") return "failed";
+  if (!["success", "skipped"].includes(run.conclusion)) return "blocked";
+  return run.id as number;
+}
+
+export async function actionsGate(
+  x: RunTarget & {
+    start: number;
+    original?: { pr: number; base: string; after: number };
+  },
+  api: API,
+) {
   const run = await latestRun(x, api);
   if (run === "blocked") return "blocked";
   if (!run || run.status !== "completed") return "waiting";
+  if (x.original) {
+    const { pr, base, after } = x.original;
+    if (!Number.isSafeInteger(run.id) || run.id <= after) return "waiting";
+    if (
+      run.head_repository?.full_name !== fullName(x.repo) ||
+      !run.pull_requests?.some(
+        (p: any) =>
+          p.number === pr &&
+          p.base?.ref === "develop" &&
+          p.base.sha === base &&
+          p.head?.sha === x.sha,
+      )
+    )
+      return "blocked";
+  }
   if (run.conclusion === "failure") return "failed";
   if (run.conclusion !== "success") return "blocked";
   const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
