@@ -1,7 +1,7 @@
 // The map can contain previous attempts. Only act on the current displayed revision.
-function batchSources(batches, query) {
+function batchSources(batches, filters) {
   return batches.flatMap((b) => b.items
-    .filter((item) => query === undefined || batchMatches({ ...b, items: [item] }, query))
+    .filter((item) => filters === undefined || batchMatches({ ...b, items: [item] }, filters))
     .map((item) => byPR.get(key(b.repo, item.pr)))
     .filter((r) => r?.batchId === b.id));
 }
