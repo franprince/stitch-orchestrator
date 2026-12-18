@@ -692,12 +692,20 @@ export function batchDetailData(
       }
     }
   }
+  const itemParents: Record<string, BatchLinkStub> = {};
+  for (const item of target.items) {
+    if (item.parentBatch && !itemParents[item.parentBatch]) {
+      const stub = linkStub(byBatch.get(item.parentBatch));
+      if (stub) itemParents[item.parentBatch] = stub;
+    }
+  }
   return {
     batch,
     ...(parent ? { parent } : {}),
     ...(previous ? { previous } : {}),
     ...(next ? { next } : {}),
     recoveryNext,
+    itemParents,
   };
 }
 

@@ -893,6 +893,7 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
         head_sha: "9999999999999999999999999999999999999999",
         paths: ["src/server/b.ts"],
         lines: 120,
+        queuedReview: { parent: "batch-parent" },
         classification: { level: "backend" as const, reasons: ["backend"], lines: 120, files: 2 },
       },
     ],
@@ -1107,6 +1108,10 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
 
   const isolatedDetail = await (await send("/batch?id=batch-isolated")).json();
   expect(isolatedDetail.parent).toEqual({ id: "batch-parent" });
+  expect(isolatedDetail.itemParents["batch-parent"]).toEqual({
+    id: "batch-parent",
+  });
+  expect(isolatedDetail.batch.items[0].parentBatch).toBe("batch-parent");
   expect(isolatedDetail.batch.items[0].conflict).toBeTrue();
   expect(isolatedDetail.batch.items[0].prRow?.num).toBe(102);
 

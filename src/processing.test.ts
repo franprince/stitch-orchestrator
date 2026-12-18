@@ -5,6 +5,7 @@ import { GitHubLogin } from "./oauth";
 import { Queue, fullName } from "./queue";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
+import { pcWait } from "./pc-ci";
 import { Worker, type Batch } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -81,6 +82,28 @@ test("an approved result waiting for GitHub reports validation, not another revi
   expect(status(23)).toEqual({ status: "active", reason: message });
 });
 
+test("an approved PC retry stays active on the exact head until the fallback ends", async () => {
+  const { pr, sync, save, status, panel } = fixture();
+  await sync([pr(344)]);
+  const fields = {
+    pr: 344,
+    head: sha(344),
+    session: "session",
+    reviewVerdict: "ok" as const,
+    pc: { run: 1, attempt: 1, checkIds: [3] },
+    message: pcWait,
+  };
+  save(344, "waiting", fields);
+  expect(status(344)).toMatchObject({
+    status: "active",
+    reason: expect.stringContaining("PC"),
+  });
+  expect(panel.snapshot("csrf").batches[0].waitingOnPC).toBeTrue();
+  save(344, "waiting", { ...fields, message: "CI timeout" });
+  expect(status(344)?.status).toBe("blocked");
+  expect(panel.snapshot("csrf").batches[0].waitingOnPC).toBeUndefined();
+});
+
 test("private snapshot explains the current revision separately from GitHub state and review verdict", async () => {
   const { pr, sync, save, row, status, panel } = fixture();
   await sync([
@@ -106,7 +129,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     reason: expect.stringContaining("manual"),
   });
   expect(status(271)).toMatchObject({
-    status: "blocked",
+    status: "manual",
     reason: expect.stringContaining("scripts"),
   });
   expect(row(271).reviewAction).toBeUndefined();
@@ -119,7 +142,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     status: "closed",
     reason: expect.stringContaining("sin integrar"),
   });
-  expect(status(273)?.reason).toMatch(/1350.*1250/);
+  expect(status(273)?.status).toBe("eligible");
   expect(status(274)).toBeUndefined();
   expect(status(275)?.reason).toMatch(/borrador/i);
   expect(status(276)?.reason).toMatch(/main.*develop/);
@@ -228,7 +251,17 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   expect(status(267)?.reason).toContain("versión anterior");
   expect(status(267)?.reason).not.toContain("Claude");
   worker.requests.enqueue({ repo, num: 10, sha: sha(10) });
-  expect(status(10)?.reason).toContain("en cola");
+  expect(status(10)?.reason).toContain("compartir lote");
+  save(10, "recovering", {
+    session: "cse_previous",
+    reviewVerdict: "ok",
+    message: "Inputs changed",
+    recovery: [{ pr: 10, sha: sha(10), status: "queued", reason: "En cola." }],
+  });
+  expect(status(10)?.reason).toContain("compartir lote");
+  await sync([pr(11, undefined, { additions: 1400 })]);
+  worker.requests.enqueue({ repo, num: 11, sha: sha(11) });
+  expect(status(11)?.reason).toContain("individual");
 });
 
 test("live pauses, review budgets and releases explain delays without hiding an active review", async () => {
