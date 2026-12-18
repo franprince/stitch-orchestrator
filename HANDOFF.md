@@ -1,5 +1,11 @@
 # Handoff · 18 de diciembre de 2026
 
+## Resolución de conflictos desde el panel
+
+En **Pull requests → Con conflictos**, **Resolver conflictos** permite elegir Haiku, Opus, Sonnet, Astra, Luna, Terra o Fable. La versión se resuelve al pedir la propuesta. Configurá `ANTHROPIC_API_KEY` y `OPENAI_API_KEY` en el servidor para habilitar ambos proveedores. La imagen incluye Git para combinar archivos sin ejecutar código del PR. Ver [Resolver conflictos con develop](README.md#resolver-conflictos-con-develop).
+
+El POST privado `/dashboard/conflicts` separa la propuesta de la confirmación de escritura sobre `stitch/`. Si cambia la base o la punta, pedí una propuesta nueva. No se reenvían escrituras inciertas. El orquestador sigue fuera de los lotes y las releases. Para probar sin enviar código a proveedores, ejecutá `bun --no-env-file test src/conflict-model.test.ts src/conflict-merge.test.ts src/dashboard.test.ts` o usá #207 de `bun run preview`.
+
 ## Merge de lotes individuales
 
 Los cambios de CI para `develop` son Nihongo #290, Spoty #292, Asaichi #333 y Brave #229. El worker detecta el workflow por el SHA de la base. Si admite `stitch-ci`, valida el árbol que se integraría y usa el PR original. Solo agrega un commit cuando necesita aplicar ajustes. Los lotes múltiples y los PRs de integración ya abiertos conservan su flujo.

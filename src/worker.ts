@@ -26,6 +26,7 @@ import {
 } from "./integration-notes";
 import { astraKey, ReviewSelectors } from "./review-selector";
 import { reviewAstra } from "./astra-review";
+import { ConflictModels } from "./conflict-model";
 import { blockedReview, classifyPR, rejectionLabel } from "./review-report";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
@@ -212,6 +213,7 @@ export function status(repo: Repo, runs: any[]) {
 export class Worker {
   readonly controls: ReviewControls;
   readonly selectors: ReviewSelectors;
+  readonly conflictModels: ConflictModels;
   readonly requests: ReviewRequests;
   private running?: Promise<void>;
 
@@ -288,6 +290,7 @@ export class Worker {
   ) {
     this.controls = new ReviewControls(q.db);
     this.selectors = new ReviewSelectors(q.db, env);
+    this.conflictModels = new ConflictModels(env, request);
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.exec(`

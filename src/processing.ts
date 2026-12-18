@@ -15,6 +15,7 @@ type Pull = Row & {
   batchId?: string;
   reviewAction?: { status: string; error?: string | null };
   resolution?: { status: string };
+  conflictFix?: { result: string };
   canMerge: boolean;
 };
 type Context = {
@@ -171,6 +172,30 @@ export function processingFor({
         reason: "Se cerró sin integrar. Quedó fuera de la cola.",
       };
     const { repo, scope } = row;
+    switch (row.conflictFix?.result) {
+      case "preparing":
+        return {
+          status: "active",
+          reason: "Preparando una propuesta para resolver los conflictos.",
+        };
+      case "proposed":
+        return manual(
+          "Revisá la propuesta antes de actualizar la rama del PR.",
+        );
+      case "applying":
+        return {
+          status: "active",
+          reason: "Aplicando la solución a la rama del PR.",
+        };
+      case "applied":
+        return manual(
+          "Rama actualizada. El nuevo commit aparecerá en la próxima sincronización.",
+        );
+      case "unknown":
+        return manual(
+          "Actualización sin confirmar. Revisá la rama del PR en GitHub.",
+        );
+    }
     if (repo === ownRepo)
       return manualReview(
         row,
