@@ -8,6 +8,8 @@ En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, 
 
 ## Conflictos y revisiones manuales
 
+**Mergear** requiere una confirmación independiente del propietario por `POST /dashboard/orchestrator-merge`. El panel vuelve a comprobar en GitHub el resultado de Codex sobre el SHA exacto y las condiciones de merge de la rama `stitch/` hacia `develop`. Solo entonces solicita un merge con ese SHA. Una respuesta incierta requiere verificar el estado en la siguiente sincronización. No hay reintentos automáticos ni se habilita el repo en el worker. Probar con el PR simulado #206 de `bun run preview`.
+
 En `stitch-orchestrator`, **Pedir a Codex** pasa por el POST autenticado `/dashboard/codex-review`. Se comprueba el PR y se reserva su número y SHA en `orchestrator_reviews` antes de publicar `@codex review`. Un recibo sin `comment_id` indica un envío en curso o sin confirmar. No reenviar automáticamente. La sincronización de GitHub recoge el resultado. Este flujo queda fuera de la cola de integración, del cupo de lotes y de las releases.
 
 En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** solicita una revisión individual sobre el SHA mostrado. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.

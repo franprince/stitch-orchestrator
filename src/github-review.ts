@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { codexCommand, type API } from "./github";
 import type { Item } from "./candidate";
+import { defaults } from "./review-model";
 import { prepareReview } from "./primary-review";
 import { oid } from "./review-patch";
 import type { Source } from "./review-patch";
@@ -133,8 +134,9 @@ export function githubPlan(
   source: Source,
   feedback: Awaited<ReturnType<typeof githubFeedback>>,
   attempt = 1,
+  selector = defaults,
 ) {
-  const { model, reasons, sha256 } = prepareReview(source, attempt);
+  const { model, reasons, sha256 } = prepareReview(source, attempt, selector);
   const item = source.item;
   if (
     feedback.requested ||

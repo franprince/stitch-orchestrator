@@ -8,18 +8,26 @@ import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
 import {
   checks,
   actionsGate,
-  changedSinceFailure,
+  compareEdits,
   repairRequest,
   sourceCI,
+  type Corrections,
   type SourceFailure,
 } from "./ci";
+import {
+  integrationBody,
+  noteInstruction,
+  type Proposal,
+} from "./integration-notes";
+import { ReviewSelectors } from "./review-selector";
 import { blockedReview, classifyPR, rejectionLabel } from "./review-report";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
 import {
   backendPath,
   inspectionOnly,
-  classifyReview,
+  integrationReview,
+  type Selector,
   reviewCredentials,
 } from "./review-model";
 import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
@@ -64,7 +72,8 @@ export type Batch = {
   repo: Repo;
   base_sha: string;
   items: Item[];
-  review?: ReturnType<typeof classifyReview>;
+  review?: ReturnType<typeof integrationReview>;
+  selector?: Selector;
   primaryReviews?: PrimaryReview[];
   cloud?: CloudState;
   reviewFix?: boolean;
@@ -135,9 +144,6 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
   if (!(c.stats?.total <= maxBatchLines))
     return `Tamaño del cambio inválido o superior a ${maxBatchLines} líneas.`;
 }
-export function validResult(b: Batch, c: any) {
-  return !resultError(b, c);
-}
 export function status(repo: Repo, runs: any[]) {
   const required = checks[repo];
   if (!required.length) return "hold";
@@ -168,6 +174,7 @@ export function status(repo: Repo, runs: any[]) {
 }
 export class Worker {
   readonly controls: ReviewControls;
+  readonly selectors: ReviewSelectors;
   readonly requests: ReviewRequests;
   budget(repos: Repo[]) {
     return quota(
@@ -186,6 +193,7 @@ export class Worker {
     private cli: ReviewCall = runCLI,
   ) {
     this.controls = new ReviewControls(q.db);
+    this.selectors = new ReviewSelectors(q.db, env);
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.exec(
@@ -605,7 +613,7 @@ export class Worker {
           )
             throw Error("Revisión interrumpida");
           if (inputs === "waiting") throw superseded;
-          if (this.needsFix(b, inputs)) {
+          if (this.needsFix(b, inputs.failures)) {
             this.queueSourceFix(b, checkpoint);
             throw superseded;
           }
@@ -638,6 +646,7 @@ export class Worker {
               return this.cli(model, input);
             },
             fix ? 2 : b.attempt,
+            b.selector,
           );
           reviews.push(review);
           this.save(b, "awaiting");
@@ -668,7 +677,7 @@ export class Worker {
         if (fix) checkpoint("hold", sourceCIWaiting);
         return false;
       }
-      if (inputs !== "waiting" && this.needsFix(b, inputs)) {
+      if (inputs !== "waiting" && this.needsFix(b, inputs.failures)) {
         this.queueSourceFix(b, checkpoint);
         return false;
       }
@@ -695,11 +704,13 @@ export class Worker {
 
   async launch(plan: Plan, previous_pr?: number) {
     if (this.controls.stopped(plan.repo)) return;
+    const { settings: selector } = this.selectors.read(plan.repo);
     const b: Batch = {
       ...plan,
+      selector,
       items: plan.items.map((item) => ({
         ...item,
-        classification: classifyPR(item),
+        classification: classifyPR(item, selector),
       })),
       attempt: previous_pr ? 2 : 1,
       previous_pr,
@@ -707,16 +718,8 @@ export class Worker {
       started: Date.now(),
       state: "awaiting",
     };
-    b.review = classifyReview(b.items, b.attempt);
+    b.review = integrationReview(b, selector);
     const fix = b.sourceFailures?.length || previous_pr;
-    if (b.sourceFailures?.length) {
-      b.review.model = "opus";
-      b.review.reasons.push("source-ci-failure");
-    }
-    if (b.isolatedFrom) {
-      b.review.model = "opus";
-      b.review.reasons.push("isolated-recovery");
-    }
     const request =
       b.manual && !previous_pr && !b.recoveredFrom
         ? { repo: b.repo, num: b.items[0].pr, sha: b.items[0].head_sha }
@@ -785,6 +788,7 @@ export class Worker {
       attempt: b.attempt,
       previous_pr: b.previous_pr,
       ci_fix: repairRequest(b.repo, b.sourceFailures, b.previous_pr),
+      integration_notes: noteInstruction,
       ...(b.primaryReviews && !b.reviewFix
         ? {
             primary_review: b.primaryReviews.map((r) => ({
@@ -836,7 +840,11 @@ export class Worker {
     b: Batch,
     api: API,
     checkCI = true,
-  ): Promise<"stale" | "waiting" | SourceFailure[]> {
+  ): Promise<
+    | "stale"
+    | "waiting"
+    | { failures: SourceFailure[]; sources: Map<number, Proposal> }
+  > {
     if ((await api("branches/develop")).commit.sha !== b.base_sha)
       return "stale";
     if (b.isolatedFrom) {
@@ -846,9 +854,11 @@ export class Worker {
       if (!parent || !(await integrationReady(api, parent))) return "stale";
     }
     const failures: SourceFailure[] = [];
+    const sources = new Map<number, Proposal>();
     for (const i of b.items) {
       const source = await api("pulls/" + i.pr);
       if (!eligible(source, b.repo, i.head_sha)) return "stale";
+      sources.set(i.pr, { title: source.title, body: source.body });
       if ((b.cloud || b.manual) && source.labels?.some(rejectionLabel))
         return "stale";
       if ((b.isolatedFrom || b.manual) && (await changesRequested(api, i.pr)))
@@ -860,7 +870,7 @@ export class Worker {
     }
     if (b.cloud?.phase === "integration" && !(await reviewsUnchanged(b, api)))
       return "stale";
-    return failures;
+    return { failures, sources };
   }
   // A repair is tested on the candidate. The source branch still points to
   // the failing SHA. Only the particular run attempt sent to Opus is covered.
@@ -884,26 +894,29 @@ export class Worker {
       return save("hold", "CI failed twice");
     save("retryQueued", "Falló el CI de origen. Corrección con Opus en cola.");
   }
-  private async hasCorrection(b: Batch, api: API, files: Patch[]) {
-    const changed = (sha: string, paths: string[]) =>
-      changedSinceFailure(api, b.base_sha, sha, paths, files);
+  private async verifyCorrections(b: Batch, api: API, files: Patch[]) {
+    const corrections: Corrections = { sources: new Map() };
+    const compare = (sha: string, paths: string[]) =>
+      compareEdits(api, b.base_sha, sha, paths, files);
     for (const failure of b.sourceFailures ?? []) {
       const item = b.items.find(
         (i) => i.pr === failure.pr && i.head_sha === failure.head_sha,
       );
-      if (!item || !(await changed(item.head_sha, item.paths))) return false;
+      if (!item) return;
+      const diff = await compare(item.head_sha, item.paths);
+      if (!diff.differentLines) return;
+      corrections.sources.set(item.pr, diff);
     }
-    if (!b.previous_pr) return true;
+    if (!b.previous_pr) return corrections;
     const prior = this.all().find(
       (p) => p.repo === b.repo && p.pr === b.previous_pr,
     );
-    return (
-      !!prior?.head &&
-      changed(
-        prior.head,
-        b.items.flatMap((i) => i.paths),
-      )
+    if (!prior?.head) return;
+    const previous = await compare(
+      prior.head,
+      b.items.flatMap((i) => i.paths),
     );
+    if (previous.differentLines) return { ...corrections, previous };
   }
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
     if (this.controls.stopped(b.repo)) return;
@@ -965,9 +978,10 @@ export class Worker {
         );
       const inputs = await this.inputs(b, api);
       if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
-      if (inputs !== "stale" && this.needsFix(b, inputs))
+      if (inputs !== "stale" && this.needsFix(b, inputs.failures))
         return this.queueSourceFix(b);
-      if (!(await this.hasCorrection(b, api, c.files)))
+      const corrections = await this.verifyCorrections(b, api, c.files);
+      if (!corrections)
         return this.save(
           b,
           "hold",
@@ -1019,37 +1033,7 @@ export class Worker {
           title:
             "feat: integrate Stitch " +
             b.items.map((i) => "#" + i.pr).join(", "),
-          body:
-            "Stitch batch " +
-            b.id +
-            (b.proof
-              ? "\nTest equivalente en develop · " +
-                b.proof.path +
-                " (" +
-                (b.proof.kind ?? "manual") +
-                ")"
-              : "") +
-            (b.primaryReviews
-              ? "\nRevisión · " +
-                b.primaryReviews
-                  .map(
-                    (r) =>
-                      "#" +
-                      r.pr +
-                      " " +
-                      r.reviewer +
-                      (r.validation ? " + Opus" : ""),
-                  )
-                  .join(", ")
-              : "") +
-            (b.review
-              ? (b.primaryReviews ? "\nIntegración · " : "\nReview · ") +
-                b.review.model +
-                " · " +
-                (b.review.reasons.join(", ") || "standard")
-              : "") +
-            "\n\n" +
-            b.items.map((i) => "#" + i.pr + " " + i.head_sha).join("\n"),
+          body: await integrationBody(b, c, inputs.sources, corrections, api),
         }));
       b.pr = pr.number;
       return this.save(b, "checking");
@@ -1090,7 +1074,7 @@ export class Worker {
     )
       return this.save(b, "hold", "CI timeout");
     let verdict;
-    if (this.needsFix(b, inputs)) {
+    if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
     } else if (b.repo === "nihongo-renshuu") {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
@@ -1140,7 +1124,7 @@ export class Worker {
           recoveredFrom: b.recoveredFrom,
           isolatedFrom: b.isolatedFrom,
           manual: b.manual,
-          sourceFailures: inputs.length ? inputs : undefined,
+          sourceFailures: inputs.failures.length ? inputs.failures : undefined,
         },
         b.pr,
       );
@@ -1164,7 +1148,7 @@ export class Worker {
     const latest = await this.inputs(b, api);
     if (latest === "stale") return this.save(b, "hold", "Inputs changed");
     if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
-    if (this.needsFix(b, latest))
+    if (this.needsFix(b, latest.failures))
       return this.save(
         b,
         "retryQueued",
@@ -1356,7 +1340,7 @@ export class Worker {
           );
           continue;
         }
-        if (b.state === "retryQueued" && !inputs.length && b.session) {
+        if (b.state === "retryQueued" && !inputs.failures.length && b.session) {
           // A successful rerun while queued lets the original correlated
           // result go through all the same checks again without a new session.
           this.save(b, "awaiting");
@@ -1375,7 +1359,7 @@ export class Worker {
           base_sha,
           items: b.items,
           proof: b.proof,
-          sourceFailures: inputs.length ? inputs : undefined,
+          sourceFailures: inputs.failures.length ? inputs.failures : undefined,
           recoveredFrom: b.id,
           isolatedFrom: b.isolatedFrom,
           manual: b.manual,
