@@ -15,7 +15,7 @@ import {
 import { mkdirSync } from "node:fs";
 import { Queue, targets, builtins, type Repo } from "./queue";
 import { Worker } from "./worker";
-import { Releases } from "./releases";
+import { Releases, publishing } from "./releases";
 const [cmd, repo, version] = Bun.argv.slice(2);
 const dir = process.env.DATA_DIR || "./data";
 mkdirSync(dir, { recursive: true });
@@ -141,9 +141,7 @@ if (cmd === "release") {
     setTimeout(reconcileBases, 300000);
   }
   async function sendFeedback() {
-    for (const b of worker
-      .all()
-      .filter((b) => b.state === "done" && enabled.includes(b.repo))) {
+    for (const b of worker.findPendingFeedback(enabled)) {
       try {
         if (stopped(b.repo)) continue;
         await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () =>
@@ -202,7 +200,7 @@ if (cmd === "release") {
         console.log("Paused: credentials or enabled repositories missing");
       } else {
         await releases.tick(releaseRepos);
-        const current = releases.list();
+        const current = releases.listActive();
         const releasePending = current.some(
           (x) =>
             [
@@ -215,15 +213,11 @@ if (cmd === "release") {
             releaseRepos.includes(x.repo) &&
             !stopped(x.repo),
         );
-        const publishing = new Set(
-          current
-            .filter((x) =>
-              ["creating", "checking", "merging"].includes(x.state),
-            )
-            .map((x) => x.repo),
+        const publishingRepos = new Set(
+          current.filter(publishing).map((x) => x.repo),
         );
         await worker.tick(
-          batches.filter((r) => !publishing.has(r)),
+          batches.filter((r) => !publishingRepos.has(r)),
           batches,
         );
         panel.lastTick = Date.now();
