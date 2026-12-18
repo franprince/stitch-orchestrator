@@ -529,3 +529,101 @@ test("OAuth login state is stateless across >1000 requests and rejects tampered 
   expect((await send("/data")).status).toBe(200);
 });
 
+test("only a same-origin owner can queue Loop tasks or update settings, including the Loop-only project", async () => {
+  const { panel, send, login } = setup();
+  const { Loops } = await import("./loops");
+  const { ownRepo } = await import("./loop-api");
+  const example = {
+    id: "option",
+    key: "key",
+    insights: ["i"],
+    title: "private solution",
+    goals: ["g"],
+    updated: 1,
+    summary: "example",
+    problem: "problem",
+  };
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "private-workspace",
+        goals: [{ id: "g", title: "goal" }],
+        solutions: [example],
+        tasks: [],
+      }),
+      check: async () => true,
+      start: async () => {
+        throw Error("Must not start from the HTTP handler");
+      },
+    },
+    (r) => panel.worker.controls.stopped(r),
+    panel.metrics,
+  );
+  await panel.loops.tick();
+  expect((await send("/loops")).status).toBe(401);
+  await login();
+  const snapshot = await (await send("/data")).json();
+  expect(snapshot.repos).not.toContain(ownRepo);
+  expect(snapshot.publish).not.toContain(ownRepo);
+  expect(snapshot.loopRepos).toEqual([ownRepo]);
+  expect(JSON.stringify(snapshot)).not.toContain("private solution");
+  const resp = await send("/loops");
+  expect(resp.headers.get("cache-control")).toContain("no-store");
+  const text = await resp.text();
+  expect(text).toContain("private solution");
+  expect(text).not.toContain("private-workspace");
+  const form = {
+    csrf: snapshot.csrf,
+    revision: "0",
+    action: "start",
+    pick: "key",
+    confirm: "1",
+  };
+  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(
+    403,
+  );
+  expect((await send("/loops", { ...form, csrf: "bad" })).status).toBe(403);
+  expect((await send("/loops", { ...form, confirm: "0" })).status).toBe(400);
+  expect(
+    (await send("/loops", { ...form, pick: "other-workspace" })).status,
+  ).toBe(409);
+  const response = await (await send("/loops", form)).json();
+  expect(response.result).toBe("queued");
+  expect(response.board.projects[0].tasks[0].state).toBe("PENDING");
+  expect((await send("/loops", form)).status).toBe(403);
+  const settings = {
+    csrf: response.csrf,
+    action: "settings",
+    confirm: "settings",
+    revision: "0",
+    limit: "2",
+  };
+  expect((await send("/loops", { ...settings, limit: "0" })).status).toBe(400);
+  const updated = await (await send("/loops", settings)).json();
+  expect(updated.board.limit).toBe(2);
+  expect(
+    (await send("/loops", { ...settings, csrf: updated.csrf })).status,
+  ).toBe(409);
+  expect(
+    (
+      await send("/release", {
+        csrf: updated.csrf,
+        repo: ownRepo,
+        confirm: ownRepo,
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await send("/worker", {
+        csrf: updated.csrf,
+        action: "stop",
+        scope: ownRepo,
+        revision: "0",
+      })
+    ).status,
+  ).toBe(303);
+  expect(panel.loops.view().projects[0].paused).toBeTrue();
+});
