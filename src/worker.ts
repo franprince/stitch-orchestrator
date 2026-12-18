@@ -1,4 +1,5 @@
 import { quota, ReviewControls } from "./quota";
+import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
 import { blockedReview, classifyPR } from "./review-report";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
@@ -87,8 +88,8 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
   }
   if (verifiedPath) paths.delete(verifiedPath);
   if (paths.size) return "Faltan archivos del lote · " + [...paths].join(", ");
-  if (!(c.stats?.total <= 2500))
-    return "Tamaño del cambio inválido o superior a 2500 líneas.";
+  if (!(c.stats?.total <= maxBatchLines))
+    return `Tamaño del cambio inválido o superior a ${maxBatchLines} líneas.`;
 }
 export function validResult(b: Batch, c: any) {
   return !resultError(b, c);
@@ -290,7 +291,7 @@ export class Worker {
     this.q.replace(r, rows);
     if (integrating) return;
     // A new SHA normally creates a queued job. Keep it out of ordinary
-    // pairing while its prior batch is being recovered or awaiting a guard.
+    // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = new Set(
       this.all()
         .filter((b) => b.repo === r && held(b))
@@ -315,17 +316,28 @@ export class Worker {
           !j.draft &&
           !reserved.has(j.num),
       );
+    const { batchSize } = this.controls.read();
     const seen = new Set<string>();
+    let lines = 0;
     // A run of ineligible early PRs must not starve the rest of a large backlog.
     const start = (this.offset.get(r) ?? 0) % Math.max(jobs.length, 1);
-    this.offset.set(r, start + 15 < jobs.length ? start + 15 : 0);
-    for (const j of jobs.slice(start, start + 15)) {
+    const end = start + maxBatchSize;
+    this.offset.set(r, end < jobs.length ? end : 0);
+    for (const j of jobs.slice(start, end)) {
       const { item } = await inspectSource(api, r, j.num, j.sha);
-      if (!item || item.paths.some((path) => seen.has(path))) continue;
-      if (inspectionOnly(item) && items.length) continue;
-      item.paths.forEach((s: string) => seen.add(s));
+      if (
+        !item ||
+        lines + item.lines > maxBatchLines ||
+        seen.size + item.paths.length > maxBatchFiles ||
+        item.paths.some((path) => seen.has(path))
+      )
+        continue;
+      const individual = inspectionOnly(item);
+      if (individual && items.length) continue;
+      item.paths.forEach((path) => seen.add(path));
+      lines += item.lines;
       items.push(item);
-      if (items.length === 2 || inspectionOnly(item)) break;
+      if (items.length >= batchSize || individual) break;
     }
     if (
       !items.length ||
@@ -888,7 +900,9 @@ export class Worker {
         if (!pending?.proof) {
           const plan = (await this.isolatedPlan(r)) ?? (await this.plan(r));
           if (!plan) continue;
-          if (!this.budget(participants).order.includes(r)) return;
+          const latest = this.budget(participants);
+          if (!latest.order.includes(r) || plan.items.length > latest.batchSize)
+            return;
           await this.launch(plan);
           return;
         }

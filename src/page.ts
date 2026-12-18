@@ -143,7 +143,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>Cada fila une los PRs de un intento. Abrí la fila para ampliar el mapa y elegí un PR para seguir su recorrido. Los números de PR en la lista abren GitHub.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
-      <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. Agrupa dos PRs sin archivos en común. Después de una hora, uno puede ir solo. Omite borradores y cambios fuera de los límites permitidos.</p>
+      <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
     </li>
     <li>${icon("workflow")}<strong>Revisión de Claude</strong>
       <p>El orquestador elige Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Claude revisa el lote y prepara un commit. Stitch valida el resultado y verifica que los commits originales no hayan cambiado antes de abrir el PR de integración.</p>
@@ -157,7 +157,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </ol>
   <h3>Clasificación y veredicto</h3>
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
-  <p>El modelo corresponde a la rutina de Claude elegida para el lote completo. Dos PRs estándar pueden ir a Opus por su tamaño combinado o por un reintento. La rutina no informa la versión exacta ejecutada.</p>
+  <p>El modelo corresponde a la rutina de Claude elegida para el lote completo. Varios PRs estándar pueden ir a Opus por su tamaño combinado o por un reintento. La rutina no informa la versión exacta ejecutada.</p>
   <p>El veredicto se comparte entre los PRs de ese intento. Solo un bloqueo explícito de Claude aparece como «Bloqueado». El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <h3>Cómo se cuentan los PRs</h3>
   <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. Un PR puede aparecer en varias categorías.</p>

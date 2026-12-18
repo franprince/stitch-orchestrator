@@ -30,6 +30,7 @@ const titles = [
     "Ajustar tarjetas de vocabulario",
     "Añadir filtro por nivel",
     "Pulir navegación de lecciones",
+    "Ajustar el audio de los ejercicios",
   ],
   [
     "Rediseñar menú de temporada",
@@ -69,7 +70,7 @@ function addPR(
       repo,
       num,
       sha: revision,
-      title: titles[index][num % 4],
+      title: titles[index][num % titles[index].length],
       updated: new Date(stamp).toISOString(),
       state,
       base,
@@ -100,22 +101,20 @@ function batch(
   first: number,
   age: number,
   state: string,
-  single = false,
+  count = 2,
 ) {
   const repo = repos[index],
     started = now - age * minute;
-  const items = [first, first + 1]
-    .slice(0, single ? 1 : 2)
-    .map((num, i) =>
-      addPR(
-        index,
-        num,
-        started - i * minute,
-        state === "done" ? "CLOSED" : "OPEN",
-        false,
-        i === 1,
-      ),
-    );
+  const items = Array.from({ length: count }, (_, i) =>
+    addPR(
+      index,
+      first + i,
+      started - i * minute,
+      state === "done" ? "CLOSED" : "OPEN",
+      false,
+      i === 1,
+    ),
+  );
   const b: Batch = {
     id: sha(repo + first + "batch").slice(0, 32),
     repo,
@@ -124,7 +123,7 @@ function batch(
     attempt: 1,
     started,
     state,
-    pr: first + 2,
+    pr: first + count,
     head: sha(repo + first + "head"),
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
@@ -210,9 +209,9 @@ batch(2, 240, 5640, "done");
 batch(0, 244, 4130, "done");
 batch(1, 308, 2400, "done");
 batch(3, 216, 1140, "hold");
-batch(2, 260, 325, "hold", true);
+batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
-batch(0, 252, 12, "checking");
+batch(0, 252, 12, "checking", 5);
 
 const csrf = crypto.randomUUID();
 const server = Bun.serve({

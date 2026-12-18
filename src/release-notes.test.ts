@@ -69,6 +69,29 @@ test("Stitch sources are attributed once to the batch, with explicit notes and i
   expect(body).toContain("/pull/248) mediante [#257]");
   expect(body).not.toContain("{{");
 });
+test("release notes attribute all five PRs only when every recorded SHA matches", async () => {
+  const numbers = [248, 249, 250, 251, 252];
+  const body = [
+    "Stitch batch " + id,
+    "",
+    ...numbers.map((n) => "#" + n + " " + source(n).head.sha),
+  ].join("\n");
+  async function notes(text: string) {
+    return buildNotes(
+      x,
+      async (path) =>
+        path === "pulls/257"
+          ? { ...batch, body: text }
+          : source(Number(path.split("/")[1])),
+      merged,
+    );
+  }
+  const full = await notes(body);
+  expect(full.changes.map((c) => c.pr)).toEqual(numbers);
+  expect(full.changes.every((c) => c.batch === 257)).toBeTrue();
+  const stale = await notes(body.slice(0, -1) + "f");
+  expect(stale.changes.map((c) => c.pr)).toEqual([257]);
+});
 test("stale or untrusted references do not attribute an unrelated change", async () => {
   for (const replacement of [
     { ...batch, merged: false },

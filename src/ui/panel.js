@@ -241,37 +241,28 @@ function updatePressed() {
     btn.setAttribute("aria-pressed", String(btn.dataset.filter === category));
 }
 
-// The SVG join is drawn once for the recorded inputs, even if a newer SHA
-// has appeared in GitHub or the integration PR hasn't been opened yet.
+function batchRule() {
+  const size = data.quota.batchSize;
+  return size === 1
+    ? "Stitch revisa un PR por lote después de una hora desde su creación."
+    : "Stitch agrupa hasta " + size + " PRs sin archivos en común. Un PR puede ir solo después de una hora.";
+}
+function otherPRs(batch, pr) {
+  return batch.items.filter((i) => i.pr !== pr).map((i) => "#" + i.pr).join(", ");
+}
+
+// Both maps align one path with the center of each recorded source row.
 function join(count) {
   const edge = svg("svg", {
-    viewBox: "0 0 54 72",
+    viewBox: "0 0 100 100",
     preserveAspectRatio: "none",
     class: "join",
     "aria-hidden": true,
   });
-  const d = count === 1 ? "M0 36H54" : "M0 17H9C27 17 19 36 37 36H54M0 55H9C27 55 19 36 37 36";
-  edge.append(svg("path", { d, fill: "none", stroke: "currentColor", "stroke-width": 1.7 }));
-  if (count > 1) edge.append(svg("circle", { cx: 34, cy: 36, r: 3.4, fill: "currentColor" }));
-  return edge;
-}
-function mobileJoin(count) {
-  const edge = svg("svg", {
-    viewBox: "0 0 100 22",
-    preserveAspectRatio: "none",
-    class: "mobile-join",
-    "aria-hidden": true,
-  });
-  const pair = count > 1 ? "M75 0 V5 Q75 11 73 11 H23" : "";
-  edge.append(
-    svg("path", {
-      d: "M25 0 V5 Q25 11 23 11 H18 Q15 11 15 17 V22" + pair,
-      fill: "none",
-      stroke: "currentColor",
-      "stroke-width": 1.6,
-      "vector-effect": "non-scaling-stroke",
-    }),
-  );
+  for (let i = 0; i < count; i++) {
+    const y = (i + 0.5) * 100 / count;
+    edge.append(svg("path", { d: `M0 ${y}H16C53 ${y} 47 50 84 50H100` }));
+  }
   return edge;
 }
 function sourceLabel(batch, item) {
@@ -329,7 +320,7 @@ function pipeline(batch) {
     "pipeline",
     div("sources", ...batch.items.map((item) => source(batch, item))),
     join(batch.items.length),
-    mobileJoin(batch.items.length),
+    span("mobile-join"),
     claude,
     span("edge " + ci),
     check,
@@ -387,13 +378,13 @@ function prRow(r) {
   }
   let association = span("muted", reason(r));
   if (b) {
-    const pair = b.items.find((i) => i.pr !== r.num);
+    const others = otherPRs(b, r.num);
     association = button(
       "association",
       "Ver lote " + b.id.slice(0, 7),
       () => batchDetail(b),
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
-      span("", (pair ? "Con #" + pair.pr : "Individual") + (b.pr ? " → #" + b.pr : "")),
+      span("", (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
   }
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
@@ -717,7 +708,7 @@ function prDetail(r) {
           : !data.batchRepos.includes(r.repo)
             ? "El procesamiento de lotes está desactivado para este proyecto."
             : r.state === "OPEN"
-              ? "Stitch puede agrupar dos PRs compatibles o procesar uno solo después de una hora."
+              ? batchRule()
               : "";
     content.push(el("p", "", "No hay lote asociado a este SHA. " + why));
   }
@@ -881,7 +872,7 @@ function pauseControls() {
   return form;
 }
 function reviewControls() {
-  const { limit, caps, counts, used, paused, revision } = data.quota;
+  const { limit, caps, counts, used, paused, revision, batchSize, maxBatchSize } = data.quota;
   const form = el("form", "review-controls");
   form.method = "post";
   form.action = "/dashboard/worker";
@@ -897,7 +888,15 @@ function reviewControls() {
     form.append(el("label", "", span("", label), span("muted", String(count)), input));
     return input;
   };
-  form.append(div("limit-heading", span("", "Últimas 24 h"), span("", "Usadas"), span("", "Límite")));
+  const size = el("select");
+  size.name = "batchSize";
+  for (let n = 1; n <= maxBatchSize; n++) size.add(new Option(String(n), String(n)));
+  size.value = String(batchSize);
+  form.append(
+    el("label", "batch-size", span("", "Máximo de PRs por lote"), size),
+    el("p", "batch-hint", "Se aplica a los lotes nuevos de todos los proyectos. Con dos o más PRs compatibles, el worker puede enviar el lote sin esperar a completarlo."),
+    div("limit-heading", span("", "Sesiones en 24 h"), span("", "Usadas"), span("", "Límite")),
+  );
   const global = row("Límite global", "limit", limit, used, true);
   for (const [repo, count] of Object.entries(counts)) row(repo, "cap." + repo, caps[repo] ?? "", count, false);
   const hint = el("p", "limit-hint");
@@ -930,7 +929,7 @@ function healthDetail() {
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
     ...(data.stopped ? [
       button("text-link", "Editar límites de revisión", () => {
-        $("detail").querySelector(".review-controls input[name=limit]").focus();
+        $("detail").querySelector(".review-controls [name=batchSize]").focus();
       }, "Editar límites de revisión", icon("down")),
       el("h3", "", "Pausa completa"),
       el("p", "", "Frena sincronización, revisiones, merges, releases y avisos a Stitch. Las operaciones ya enviadas pueden terminar."),
@@ -982,6 +981,7 @@ function showStatus() {
   $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
 function display() {
+  $("batch-rule").textContent = batchRule();
   byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
   const releases = location.hash === "#releases";

@@ -1,4 +1,5 @@
 import type { API } from "./github";
+import { maxBatchLines } from "./batch-limits";
 import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
@@ -50,7 +51,7 @@ export function allowed(path: string, repo?: Repo) {
 }
 
 type Inspection =
-  | { item: Item }
+  | { item: Item & { lines: number } }
   | {
       item?: never;
       status: "sensitive" | "waiting" | "skipped";
@@ -82,7 +83,7 @@ export async function inspectSource(
     p.changed_files > 30 ||
     !Number.isSafeInteger(lines) ||
     lines < 0 ||
-    lines > 2500
+    lines > maxBatchLines
   )
     return {
       status: "waiting",

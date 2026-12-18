@@ -1,5 +1,9 @@
 # Handoff · 18 de diciembre de 2026
 
+## Máximo de PRs por lote · 18 de diciembre
+
+El valor inicial es 5. Se cambia desde Worker → Límites de revisión → Máximo de PRs por lote. El campo `batchSize` de `review_controls` admite de 1 a 15. Si falta en una instalación anterior, el worker toma 5 sin modificar el cupo ni las pausas. Verificar `batchSize` en el registro `Worker tick complete` de Dokploy. El mapa y las notas de release conservan todos los PRs de cada lote aunque después baje el máximo.
+
 ## Recuperación de lotes · 18 de diciembre
 
 - La recuperación automática se aplica a los lotes históricos. En SQLite, `recovery` guarda el estado por PR dentro del lote original e `isolatedFrom` identifica su origen en el nuevo intento. No restablecer los jobs ni disparar sesiones manualmente. Ver en el panel la resolución y el enlace por PR.

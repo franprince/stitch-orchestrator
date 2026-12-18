@@ -213,9 +213,161 @@ test("large backlogs paginate and advance past an ineligible window", async () =
       : list[n - 1];
   });
   expect(await w.plan(repo)).toBeUndefined();
-  expect((await w.plan(repo))?.items.map((i) => i.pr)).toEqual([16, 17]);
+  expect((await w.plan(repo))?.items.map((i) => i.pr)).toEqual([
+    16, 17, 18, 19, 20,
+  ]);
   list[101].head.ref = "claude/stitch-active";
   expect(await w.plan(repo)).toBeUndefined();
+});
+function batchQueue(count: number) {
+  const repo = repos[0];
+  const pulls = Array.from({ length: count }, (_, i) => ({
+    number: i + 1,
+    state: "open",
+    title: "PR " + (i + 1),
+    created_at: new Date(now - 60000).toISOString(),
+    draft: false,
+    changed_files: 1,
+    additions: 80,
+    deletions: 0,
+    base: { ref: "develop" },
+    head: {
+      ref: "stitch/" + i,
+      sha: (i + 1).toString(16).padStart(40, "0"),
+      repo: { full_name: fullName(repo) },
+    },
+    paths: ["src/" + (i + 1) + ".ts"],
+  }));
+  const calls: { items: { pr: number; head_sha: string }[] }[] = [];
+  const worker = new Worker(
+    new Queue(),
+    () => async (path) => {
+      if (path.startsWith("pulls?")) return pulls;
+      if (path === "branches/develop") return { commit: { sha: "base" } };
+      const p = pulls[Number(path.split("/")[1]) - 1];
+      return path.includes("/files?")
+        ? p.paths.map((filename) => ({ filename, patch: "+" }))
+        : p;
+    },
+    (async (_: string, options: RequestInit) => {
+      calls.push(JSON.parse(JSON.parse(String(options.body)).text));
+      return Response.json({ claude_code_session_id: "cse_test" });
+    }) as unknown as typeof fetch,
+    {
+      NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_test",
+      NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "mock",
+    },
+  );
+  function configure(size: number) {
+    const form = new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "6",
+      batchSize: String(size),
+    });
+    expect(worker.controls.change(form, [repo])).toBe("save");
+  }
+  return { worker, repo, pulls, calls, configure };
+}
+test("a single session covers five compatible PRs and leaves the rest queued", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(8);
+  pulls[2].paths = pulls[1].paths;
+  pulls[4].paths = ["src/server/database.ts"];
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items).toEqual(
+    [1, 2, 4, 6, 7].map((pr) => ({ pr, head_sha: pulls[pr - 1].head.sha })),
+  );
+  expect(worker.all()[0].review).toMatchObject({
+    model: "opus",
+    files: 5,
+    lines: 400,
+  });
+  expect(worker.budget([repo]).used).toBe(1);
+  expect(
+    worker.q
+      .list()
+      .filter((j) => j.state === "queued")
+      .map((j) => j.num),
+  ).toEqual([3, 5, 8]);
+});
+test("the configured maximum applies to new batches without waiting to fill them", async () => {
+  const { worker, repo, pulls, configure } = batchQueue(4);
+  const plan = async () => (await worker.plan(repo))?.items.map((i) => i.pr);
+  expect(await plan()).toEqual([1, 2, 3, 4]);
+  configure(3);
+  expect(await plan()).toEqual([1, 2, 3]);
+  configure(1);
+  expect(await plan()).toBeUndefined();
+  pulls[0].created_at = new Date(now - 3600001).toISOString();
+  expect(await plan()).toEqual([1]);
+  configure(5);
+  pulls.splice(2);
+  expect(await plan()).toEqual([1, 2]);
+});
+test("oversized combinations skip only the PR that does not fit", async () => {
+  const { worker, repo, pulls } = batchQueue(5);
+  pulls[0].additions = 1250;
+  pulls[1].additions = 1100;
+  pulls[2].additions = 150;
+  pulls[2].deletions = 1;
+  pulls[3].additions = 150;
+  expect((await worker.plan(repo))?.items.map((i) => i.pr)).toEqual([1, 2, 4]);
+});
+test("the largest setting respects the file budget for one result commit", async () => {
+  const { worker, repo, pulls, configure } = batchQueue(16);
+  configure(15);
+  expect((await worker.plan(repo))?.items).toHaveLength(15);
+  for (const p of pulls) {
+    p.changed_files = 30;
+    p.paths = Array.from({ length: 30 }, (_, i) => `src/${p.number}/${i}.ts`);
+  }
+  const plan = await worker.plan(repo);
+  expect(plan?.items).toHaveLength(10);
+  expect(plan?.items.flatMap((i) => i.paths)).toHaveLength(300);
+});
+test("lowering the size leaves every original SHA on the existing CI retry", async () => {
+  const { worker, repo, pulls, calls, configure } = batchQueue(5);
+  await worker.tick([repo]);
+  const [original] = worker.all();
+  worker.save({ ...original, pr: 100, head: "result" }, "retryQueued");
+  const api = worker.client(repo);
+  worker.client = () => async (path) => {
+    if (path === "pulls/100")
+      return {
+        ...pulls[0],
+        number: 100,
+        head: {
+          ...pulls[0].head,
+          ref: "claude/stitch-" + original.id,
+          sha: "result",
+        },
+      };
+    if (path.includes("check-runs"))
+      return {
+        check_runs: [
+          { app: { id: 15368 }, name: "Verify", conclusion: "failure" },
+        ],
+      };
+    return api(path);
+  };
+  configure(2);
+  await worker.tick([repo]);
+  expect(calls[1].items).toEqual(calls[0].items);
+  expect(worker.all()[0].attempt).toBe(2);
+  expect(worker.budget([repo]).used).toBe(2);
+});
+test("a lower maximum during planning prevents a stale dispatch", async () => {
+  const { worker, repo, calls, configure } = batchQueue(5);
+  const plan = worker.plan.bind(worker);
+  worker.plan = async (r) => {
+    const batch = await plan(r);
+    configure(2);
+    return batch;
+  };
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(worker.all()).toEqual([]);
 });
 test("raising the budget wakes Spoty, lowering it keeps history, pausing during planning prevents dispatch", async () => {
   const w = new Worker(new Queue());

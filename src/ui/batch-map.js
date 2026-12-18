@@ -1,29 +1,12 @@
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
-function mapWires(pair, mobile) {
-  const wires = svg("svg", {
-    class: mobile ? "map-mobile" : "map-desktop",
-    viewBox: mobile ? "0 0 300 44" : "0 0 100 160",
-    preserveAspectRatio: "none",
-    "aria-hidden": true,
-  });
-  const paths = mobile
-    ? ["M75 0V8Q75 19 61 19H60Q50 19 50 29V44", "M225 0V8Q225 19 211 19H60Q50 19 50 29V44"]
-    : ["M0 40H27C54 40 46 80 72 80H100", "M0 120H27C54 120 46 80 72 80H100"];
-  const single = mobile ? "M50 0V44" : "M0 80H100";
-  for (const d of pair ? paths : [single]) wires.append(svg("path", { d }));
-  return wires;
-}
-
 function mapReason(b) {
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
-  const standardPair = b.items.length === 2 && b.items.every((i) => i.classification?.level === "standard");
-  if (standardPair && reasons.length === 1) {
-    if (reasons[0] === "large-diff")
-      return "Los dos PRs son estándar. Juntos alcanzan el umbral de 400 líneas para Opus.";
-    if (reasons[0] === "many-files")
-      return "Los dos PRs son estándar. Juntos alcanzan el umbral de 8 archivos para Opus.";
+  if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
+    const thresholds = { "large-diff": "400 líneas", "many-files": "8 archivos" };
+    if (reasons.length && reasons.every((r) => Object.hasOwn(thresholds, r)))
+      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + " para pasar a Opus.";
   }
   if (!reasons.length && model === "sonnet")
     return "Stitch eligió Sonnet porque el lote cumple los criterios de revisión estándar.";
@@ -62,12 +45,12 @@ function batchMap(b) {
             : "Pendiente";
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
   const sources = div("map-sources");
-  const pair = b.items.length > 1;
+  const wires = join(b.items.length);
   const diagram = div(
-    "map-track" + (pair ? "" : " single"),
+    "map-track",
     sources,
-    mapWires(pair, false),
-    mapWires(pair, true),
+    wires,
+    span("mobile-join"),
     div(
       "map-nodes",
       mapNode(
@@ -84,8 +67,11 @@ function batchMap(b) {
   const note = div("map-note");
   note.setAttribute("aria-live", "polite");
   function highlight(index) {
-    if (index < 0) delete diagram.dataset.arm;
-    else diagram.dataset.arm = index;
+    diagram.classList.toggle("following", index >= 0);
+    for (let i = 0; i < sources.children.length; i++) {
+      wires.children[i].classList.toggle("highlight", i === index);
+      sources.children[i].classList.toggle("highlight", i === index);
+    }
   }
   let selected = -1;
   function describe(index) {
@@ -99,13 +85,13 @@ function batchMap(b) {
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }
-    const partner = b.items.find((i) => i !== item);
+    const others = otherPRs(b, item.pr);
     note.replaceChildren(
       link(b.repo, item.pr, "#" + item.pr, icon("external")),
       span(
         "",
         [
-          partner ? "Comparte lote con #" + partner.pr : "Revisión individual",
+          others ? "Comparte lote con " + others : "Revisión individual",
           item.classification ? selection(item.classification) : "Sin clasificar",
           item.sha.slice(0, 7),
         ].join(" · "),

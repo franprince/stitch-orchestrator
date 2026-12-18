@@ -148,7 +148,7 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .batch-id { font-variant-numeric: tabular-nums }
 .more .icon { width: 17px; height: 17px }
 .pipeline { display: grid; align-items: center; grid-template-columns: var(--rail) }
-.sources { display: grid; gap: 4px; min-width: 0 }
+.sources { display: grid; gap: 4px; padding-block: 2px; min-width: 0 }
 .source {
   gap: 7px; height: 34px; padding: 0 10px; border: 1px solid #343447; background: #1c1d2b; color: var(--soft);
   font-size: 12.5px; border-radius: 8px; min-width: 0;
@@ -160,7 +160,8 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .source strong { font-size: 12px; color: #c1aaff; font-weight: 600; letter-spacing: 0 }
 .source.stale .truncate { color: var(--orange) }
 .truncate { text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
-.join { width: 100%; height: 72px; color: #9274d4; overflow: visible }
+.join { width: 100%; height: 0; min-height: 100%; color: #9274d4; overflow: visible; fill: none; stroke: currentColor; stroke-width: 1.7 }
+.join path { vector-effect: non-scaling-stroke }
 .node {
   height: 36px; padding: 0 9px; display: flex; align-items: center; justify-content: center; gap: 7px;
   border-radius: 9px; border: 1px solid #37384b; background: #1d1e2c; font-size: 12.5px; font-weight: 550;
@@ -288,6 +289,9 @@ dialog a .icon { width: 16px }
 .review-controls label { border-top: 1px solid var(--line) }
 .review-controls span:first-child { overflow-wrap: anywhere; text-align: left }
 .review-controls label:first-of-type { color: var(--text); font-weight: 650 }
+.review-controls .batch-size { grid-template-columns: minmax(0, 1fr) 79px; border-top: 0 }
+.batch-size select { height: 35px; font-size: 16px; text-align: center }
+.review-controls .batch-hint { margin: 0 0 12px; font-size: 12px; color: var(--muted) }
 .review-controls input { width: 100%; min-width: 0; height: 35px; padding: 0 6px; border: 1px solid #434357;
   background: var(--inset); border-radius: 7px; text-align: center; font-size: 16px; color: var(--text) }
 .review-controls input::placeholder { color: var(--muted); font-size: 13px }
@@ -468,12 +472,23 @@ dialog .orange { color: var(--orange) }
   .batch-row .project-info strong { font-size: 13px }
   .more { width: 22px }
   .pipeline { grid-template-columns: 31% 5% 28% 5% 31% }
-  .sources { grid-column: 1/-1; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 7px }
-  .source { height: auto; align-content: start; gap: 4px 6px; padding: 9px; display: grid; grid-template-columns: 15px auto }
-  .source .level { grid-column: 1/-1; margin: 0; justify-self: start; align-self: end }
-  .source .truncate { grid-column: 1/-1; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 12px; overflow-wrap: anywhere; line-height: 1.4 }
+  .pipeline { --thread: #9274d4 }
+  .sources, .map-sources {
+    grid-column: 1/-1; grid-template-columns: minmax(0,1fr); padding: 0 0 0 16px; position: relative;
+  }
+  .sources::before, .map-sources::before {
+    content: ""; position: absolute; left: 0; top: var(--half-row, 17px); bottom: 0; border-left: 2px solid var(--thread);
+  }
+  .source { position: relative }
+  .source::before, .map-pr::before {
+    content: ""; position: absolute; top: calc(50% - 1px); right: 100%; width: 17px; border-top: 2px solid var(--thread);
+  }
   .join { display: none }
-  .mobile-join { grid-column: 1/-1; height: 21px; display: block; width: 100%; color: #9274d4 }
+  .mobile-join {
+    grid-column: 1/-1; display: block; position: relative; width: 15.5%; height: 12px; margin-bottom: 12px;
+    color: var(--thread); border: solid currentColor; border-width: 0 0 2px 2px; border-bottom-left-radius: 10px;
+  }
+  .mobile-join::after { content: ""; position: absolute; right: -1px; top: 100%; height: 14px; border-right: 2px solid currentColor }
   .node { font-size: 12px; gap: 5px; height: 34px }
   .node.claude { gap: 2px; height: 47px }
   .claude .verdict { font-size: 10px; gap: 3px }

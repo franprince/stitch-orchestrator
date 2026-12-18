@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { maxBatchSize } from "./batch-limits";
 import { checks, workflows } from "./ci";
 import type { API } from "./github";
 import { fullName, slug, type Repo } from "./queue";
@@ -155,7 +156,7 @@ async function explain(repo: Repo, entry: Entry, api: API): Promise<Change[]> {
   )
     return [change(sha, pr.title, number, pr.body)];
   const sources = [...pr.body.matchAll(/^#(\d+) ([a-f0-9]{40})\r?$/gm)];
-  if (!sources.length || sources.length > 2)
+  if (!sources.length || sources.length > maxBatchSize)
     return [change(sha, pr.title, number)];
   const children: Change[] = [];
   for (const [, num, head] of sources) {

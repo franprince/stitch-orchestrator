@@ -1,14 +1,22 @@
 import type { API } from "./github";
 import type { Repo } from "./queue";
 import type { Database } from "bun:sqlite";
+import { maxBatchSize } from "./batch-limits";
 const windowMs = 86_400_000;
 export type Controls = {
   limit: number;
+  batchSize: number;
   caps: Record<Repo, number>;
   paused: boolean;
   revision: number;
 };
-const defaults: Controls = { limit: 6, caps: {}, paused: false, revision: 0 };
+const defaults: Controls = {
+  limit: 6,
+  batchSize: 5,
+  caps: {},
+  paused: false,
+  revision: 0,
+};
 
 export class ReviewControls {
   constructor(private db: Database) {
@@ -28,7 +36,8 @@ export class ReviewControls {
         "SELECT data FROM review_controls WHERE id=1",
       )
       .get()!;
-    return JSON.parse(row.data);
+    // Older installations already have quotas and pauses in this record.
+    return { batchSize: defaults.batchSize, ...JSON.parse(row.data) };
   }
   stops() {
     return this.db
@@ -104,6 +113,12 @@ export class ReviewControls {
           const limit = form.get("limit") ?? "";
           if (!/^[1-9]\d{0,3}$/.test(limit)) return "invalid";
           current.limit = Number(limit);
+          const size = form.get("batchSize");
+          if (size !== null) {
+            if (!/^[1-9]\d*$/.test(size) || Number(size) > maxBatchSize)
+              return "invalid";
+            current.batchSize = Number(size);
+          }
           for (const k of form.keys())
             if (k.startsWith("cap.") && !repos.includes(k.slice(4)))
               return "invalid";
@@ -169,6 +184,8 @@ export function quota(
     .sort((a, b) => counts[a] - counts[b] || last(a) - last(b));
   return {
     limit,
+    batchSize: settings.batchSize,
+    maxBatchSize,
     caps,
     paused,
     revision,

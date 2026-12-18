@@ -300,6 +300,17 @@ test("a hold is not a PR rejection and releases are capped per project", async (
   expect(data.releases).toHaveLength(13);
   expect(data.releases.at(-1)?.repo).toBe("spoty-stats");
 });
+test("existing installations get five PRs per batch without resetting saved controls", () => {
+  const { panel } = setup();
+  const saved = { limit: 100, caps: { [repo]: 12 }, paused: true, revision: 7 };
+  panel.worker.q.db.run("UPDATE review_controls SET data=? WHERE id=1", [
+    JSON.stringify(saved),
+  ]);
+  expect(panel.snapshot("token").quota).toMatchObject({
+    ...saved,
+    batchSize: 5,
+  });
+});
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
   const { panel, send, login } = setup();
   const state = async () => await (await send("/data")).json();
@@ -310,13 +321,21 @@ test("only the owner can persist limits, resume immediately or pause without tou
   const save = {
     action: "resume",
     limit: "100",
+    batchSize: "3",
     revision: "0",
     "cap.spoty-stats": "0",
     ["cap." + repo]: "15",
   };
   expect((await send("/worker", save)).status).toBe(403);
   await login();
-  const { csrf } = await state();
+  const { csrf, quota } = await state();
+  expect(quota.batchSize).toBe(5);
+  for (const batchSize of ["0", "-1", "16", "1.5", "1e1", "", "NaN"]) {
+    expect((await send("/worker", { ...save, csrf, batchSize })).status).toBe(
+      400,
+    );
+  }
+  expect((await state()).quota).toEqual(quota);
   expect(
     (await send("/worker", { ...save, csrf }, "https://example.org")).status,
   ).toBe(403);
@@ -337,6 +356,7 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect(updated.quota).toMatchObject({
     revision: 1,
     limit: 100,
+    batchSize: 3,
     paused: false,
     order: [repo],
     caps: { [repo]: 15, "spoty-stats": 0 },
@@ -371,6 +391,7 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect(edited.quota.paused).toBeTrue();
   expect(edited.quota.caps).toEqual({ [repo]: 15 });
   expect(edited.quota.limit).toBe(90);
+  expect(edited.quota.batchSize).toBe(3);
   expect(wake).toBe(1);
   expect(panel.releases.list()).toEqual([]);
 });
