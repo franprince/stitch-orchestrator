@@ -17,6 +17,23 @@ export const workflows: Partial<Record<Repo, string>> = {
   "asaichi-coffee": "checks.yml",
   "spoty-stats": "deployment-persistence.yml",
 };
+export async function jobsSucceeded(
+  api: API,
+  runId: number,
+  sha: string | undefined,
+  expected: string[],
+) {
+  const jobs = await api("actions/runs/" + runId + "/jobs?per_page=100");
+  return (
+    expected.length > 0 &&
+    expected.every((name) =>
+      jobs.jobs.some(
+        (j: any) =>
+          j.name === name && j.conclusion === "success" && j.head_sha === sha,
+      ),
+    )
+  );
+}
 export async function actionsGate(
   x: { repo: Repo; sha?: string; start: number; branch: string },
   api: API,
@@ -37,14 +54,7 @@ export async function actionsGate(
   if (!run || run.status !== "completed") return "waiting";
   if (run.conclusion === "failure") return "failed";
   if (run.conclusion !== "success") return "blocked";
-  const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
-  return checks[x.repo].length &&
-    checks[x.repo].every((name) =>
-      jobs.jobs.some(
-        (j: any) =>
-          j.name === name && j.conclusion === "success" && j.head_sha === x.sha,
-      ),
-    )
+  return (await jobsSucceeded(api, run.id, x.sha, checks[x.repo]))
     ? "green"
     : "blocked";
 }
