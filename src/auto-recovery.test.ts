@@ -116,6 +116,120 @@ function sandbox(r = repo) {
   };
 }
 
+test("a previously isolated approval stranded before CI gets one review per new base", async () => {
+  for (const guard of [
+    "new",
+    "same",
+    "blocked",
+    "session",
+    "rejected",
+    "changes",
+    "pending",
+    "already tried",
+  ]) {
+    const s = sandbox();
+    const p = s.source(23, "a");
+    const b = s.original([23]);
+    b.isolatedFrom = "prior";
+    b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
+    if (guard === "session") delete b.session;
+    if (guard === "same") s.base.sha = b.base_sha;
+    if (guard === "rejected")
+      Object.assign(p, { labels: [{ name: "rejected" }] });
+    if (guard === "changes") s.changes.add(23);
+    if (guard === "pending") {
+      b.pr = 23;
+      b.head = p.head.sha;
+      b.direct = {
+        branch: p.head.ref,
+        result: hash("f"),
+        tree: hash("d"),
+        ci: { after: 5, start: Date.now(), pending: true },
+      };
+    }
+    if (guard === "already tried") {
+      s.worker.save({ ...b, base_sha: s.base.sha }, "superseded");
+      b.id = "newer";
+    }
+    s.worker.save(b, "hold", "Inputs changed");
+    await s.boot().tick([repo]);
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "new" ? 1 : 0);
+    if (guard === "new")
+      expect(s.calls[0]).toMatchObject({
+        base_sha: s.base.sha,
+        items: [{ pr: 23, head_sha: p.head.sha }],
+      });
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a mismatched session is discarded and replaced at most once with an independent review", async () => {
+  const s = sandbox();
+  s.source(23, "a");
+  const reason = "La sesión de Claude no coincide.";
+  s.original([23], "wrong", reason);
+  await s.boot().tick([repo]);
+  const next = s.worker.all()[0];
+  expect(next.id).not.toBe("wrong");
+  expect(next.session).toBe("cse_new");
+  expect(next.head).toBeUndefined();
+  expect(next.reviewVerdict).toBeUndefined();
+  s.worker.save(next, "hold", reason);
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.writes).toEqual([]);
+});
+
+test("isolating a failed batch does not consume the one retry for a missing session", async () => {
+  for (const guard of [
+    "fresh",
+    "already retried",
+    "no session",
+    "late",
+    "rejected",
+    "pending CI",
+  ]) {
+    const s = sandbox();
+    s.source(267, "a");
+    const reason = "La sesión de Claude no coincide.";
+    const first = s.original([267], "group");
+    s.worker.save(
+      first,
+      "superseded",
+      guard === "already retried"
+        ? reason
+        : "Archivo inesperado o renombrado en el resultado.",
+    );
+    const b = s.original([267], "individual");
+    b.isolatedFrom = first.id;
+    if (guard === "no session") delete b.session;
+    if (guard === "rejected") s.changes.add(267);
+    if (guard === "pending CI") b.previous_pr = 300;
+    s.worker.save(
+      b,
+      "hold",
+      guard === "late"
+        ? "La sesión del resultado tardío no coincide. Revisar manualmente."
+        : reason,
+    );
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "fresh" ? 1 : 0);
+    if (guard === "fresh") {
+      const next = s.worker.all()[0];
+      expect(next.isolatedFrom).toBe(b.id);
+      expect(next.session).toBe("cse_new");
+      expect(next.reviewVerdict).toBeUndefined();
+      expect(next.head).toBeUndefined();
+      s.worker.save(next, "hold", reason);
+      s.base.sha = hash("d");
+      await s.boot().tick([repo]);
+      expect(s.calls).toHaveLength(1);
+    }
+    expect(s.writes).toEqual([]);
+  }
+});
+
 const failedRun = {
   id: 50182275271,
   run_attempt: 1,
@@ -342,6 +456,65 @@ test("a failed integration requests one correction and rejects a resubmitted pat
   expect(repair.message).toContain("parche");
   expect(repair.pr).toBeUndefined();
   expect(writes).toEqual([]);
+});
+
+test("replacing a missing session preserves the verified failed integration and its repair gate", async () => {
+  for (const guard of [
+    "retry",
+    "edited",
+    "requested",
+    "closed",
+    "rejected",
+    "new head",
+    "unrelated",
+    "second mismatch",
+  ]) {
+    const { worker, boot, prs, calls, writes, base, changes, source } =
+      checkingBatch("failure");
+    await worker.tick([repo]);
+    await worker.tick([repo]);
+    const [repair, prior] = worker.all();
+    const reason = "La sesión de Claude no coincide.";
+    worker.save(repair, "hold", reason);
+    base.sha = hash("b");
+    const p = prs.get(277);
+    if (guard === "edited") p.head.sha = hash("9");
+    if (guard === "closed") p.state = "closed";
+    if (guard === "requested") changes.add(277);
+    if (guard === "rejected") p.labels = [{ name: "rejected" }];
+    if (guard === "unrelated") {
+      prior.items[0].pr = 212;
+      worker.save(prior, "superseded");
+    }
+    if (guard === "new head") source(254, "b");
+    await boot().tick([repo]);
+    if (guard === "retry" || guard === "second mismatch") {
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        attempt: 2,
+        previous_pr: 277,
+        ci_fix: { source_failures: [] },
+        base_sha: base.sha,
+      });
+      const [next, old] = worker.all();
+      expect(next.isolatedFrom).toBe(repair.id);
+      expect(old.recovery?.[0].status).toBe("sent");
+      if (guard === "retry") {
+        returnedCommit(worker, next, "@@ -1 +1 @@\n-old\n+broken", hash("f"));
+        await worker.step(next);
+        expect(next.message).toContain("parche");
+        expect(next.pr).toBeUndefined();
+      } else {
+        worker.save(next, "hold", reason);
+        await boot().tick([repo]);
+        expect(calls).toHaveLength(2);
+      }
+    } else if (guard === "new head") {
+      expect(calls[1].previous_pr).toBeUndefined();
+      expect(calls[1].items[0].head_sha).toBe(hash("b"));
+    } else expect(calls).toHaveLength(1);
+    expect(writes).toEqual([]);
+  }
 });
 
 test("a late source failure stops a positive result before it opens an integration PR, even after restart", async () => {

@@ -8,6 +8,7 @@ import {
 import type { Batch } from "./worker";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";
+export const mismatchedSession = "La sesión de Claude no coincide.";
 export const rejectionLabel = (label: { name: string }) =>
   /^(rejected|rechazado|stitch:rejected)$/i.test(label.name);
 

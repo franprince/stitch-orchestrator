@@ -52,7 +52,7 @@ function mapNode(kind, phase, name, symbol, caption) {
 function batchMap(b) {
   const { ci, merge } = progress(b);
   const ciStatus = {
-    current: "Validando CI",
+    current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
     waiting: "Sin abrir",
     stopped: b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
