@@ -307,6 +307,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   }
 
   // Verify byte-identical Dashboard.snapshot() against baseline full-scan implementation.
+  const prRepos = panel.scopes;
   const enabled = new Set<string>(enabledRepos);
   const baselineRecent = releases.list().filter((r) => enabled.has(r.repo));
   const baselineReleases = enabledRepos
@@ -315,7 +316,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   const baselineHistory = worker.all().filter((b) => enabled.has(b.repo));
   const { paused, caps } = worker.controls.read();
   const baselineRows = classify(
-    panel.metrics.rows().filter((r) => enabled.has(r.repo)),
+    panel.metrics.rows().filter((r) => prRepos.includes(r.repo)),
     baselineHistory,
   ).map((row) => {
     let reviewAction:
@@ -352,6 +353,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     return { ...row, reviewAction };
   });
   const baselineSnapshot = {
+    prRepos,
     rows: baselineRows,
     batches: batchSummaries(baselineHistory),
     batchRepos: enabledRepos,
@@ -364,10 +366,10 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     ),
     stopped: worker.controls
       .stops()
-      .filter((s) => s === "*" || panel.scopes.includes(s)),
+      .filter((s) => s === "*" || prRepos.includes(s)),
     loopRepos: panel.loops?.repos ?? [],
     onboarding: panel.onboarding,
-    stamps: panel.metrics.stamps().filter((r) => enabled.has(r.repo)),
+    stamps: panel.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
     worker: publicStatus(panel.lastTick),
     repos: enabledRepos,
     publish: ["nihongo-renshuu"],
