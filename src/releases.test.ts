@@ -341,3 +341,65 @@ test("a moving candidate blocks publication after preparing the description", as
     message: "Branches moved while preparing notes",
   });
 });
+test("external fork release/ PRs and 100+ fork PRs do not block release creation, while same-repo release/ PRs still do", async () => {
+  const forkPage1 = Array.from({ length: 100 }, (_, i) => ({
+    number: 1000 + i,
+    state: "open",
+    base: { ref: "main" },
+    head: {
+      ref: "release/fork-" + i,
+      sha: "b".repeat(40),
+      repo: { full_name: "external-user/" + repo },
+    },
+  }));
+  const deletedFork = {
+    number: 2000,
+    state: "open",
+    base: { ref: "main" },
+    head: {
+      ref: "release/deleted-fork",
+      sha: "c".repeat(40),
+      repo: null,
+    },
+  };
+  const makeClient =
+    (page2: any[]) => async (path: string, method?: string) => {
+      if (path.startsWith("branches/"))
+        return { commit: { sha: path === "branches/main" ? base : dev } };
+      if (path.startsWith("compare/")) return range;
+      if (path === "pulls?base=main&state=open&per_page=100&page=1")
+        return forkPage1;
+      if (path === "pulls?base=main&state=open&per_page=100&page=2")
+        return page2;
+      if (path.startsWith("actions/workflows/")) return { state: "active" };
+      if (path === "git/refs" && method === "POST")
+        return { object: { sha: dev } };
+      if (path === "pulls" && method === "POST") return { number: 77 };
+      return [];
+    };
+
+  const allowed = new Releases(new Queue().db, () => makeClient([deletedFork]));
+  allowed.enqueue(repo, "manual-fork-ok", date);
+  await allowed.step(allowed.list()[0], date.getTime());
+  expect(allowed.list()[0]).toMatchObject({ state: "checking", pr: 77 });
+
+  const sameRepoRelease = {
+    number: 2001,
+    state: "open",
+    base: { ref: "main" },
+    head: {
+      ref: "release/existing",
+      sha: "e".repeat(40),
+      repo: { full_name: "franprince/" + repo },
+    },
+  };
+  const blocked = new Releases(new Queue().db, () =>
+    makeClient([deletedFork, sameRepoRelease]),
+  );
+  blocked.enqueue(repo, "manual-same-repo", date);
+  await blocked.step(blocked.list()[0], date.getTime());
+  expect(blocked.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Open release",
+  });
+});
