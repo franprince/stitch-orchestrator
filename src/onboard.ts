@@ -65,6 +65,15 @@ const singleGuard =
 const verifyName =
   "${{ startsWith(github.head_ref, 'stitch/') && github.event.label.name != 'stitch-ci' && 'Await integration' || 'Verify' }}";
 
+const pcGuard = singleGuard.replace(
+  "github.event.label.name == 'stitch-ci'",
+  "(github.event.label.name == 'stitch-ci' || (github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true && github.actor == github.repository_owner))",
+);
+const pcVerifyName = verifyName.replace(
+  "!= 'stitch-ci'",
+  "!= 'stitch-ci' && github.event.label.name != 'stitch-ci-pc'",
+);
+
 // Accept the explicit PR guards used in the projects, never evaluate Actions expressions.
 export function inspectWorkflow(text: string, required?: string[]) {
   const config = Bun.YAML.parse(text) as any;
@@ -114,14 +123,16 @@ export function inspectWorkflow(text: string, required?: string[]) {
       continue;
     if (
       labeled
-        ? cond !== singleGuard
+        ? cond !== singleGuard && cond !== pcGuard
         : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(
             cond,
           )
     )
       throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
     names.push(
-      labeled && job.name === verifyName ? "Verify" : (job.name ?? id),
+      labeled && job.name === (cond === pcGuard ? pcVerifyName : verifyName)
+        ? "Verify"
+        : (job.name ?? id),
     );
   }
   if (required?.some((job) => !names.includes(job)))
