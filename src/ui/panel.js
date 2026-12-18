@@ -72,7 +72,9 @@ const stages = {
     "green",
     "El lote se integró en develop. La publicación en main se verifica por separado.",
   ],
-  hold: ["En pausa", "orange", "El lote requiere inspección."],
+  hold: ["En pausa", "orange", "Consultá el motivo de la pausa en cada PR."],
+  recovering: ["Recuperación en cola", "blue", "El worker revisará por separado cada PR apto sobre el develop actual."],
+  waiting: ["En espera automática", "muted", "El worker volverá a comprobar las condiciones sin duplicar la revisión."],
   retryQueued: ["Corrección en cola", "blue", "El CI falló. Opus retomará el lote cuando haya cupo."],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
@@ -81,6 +83,7 @@ const reviewModels = { sonnet: "Sonnet", opus: "Opus" };
 const reviewReasons = {
   backend: "Código de backend",
   "ci-retry": "Reintento de CI",
+  "isolated-recovery": "Recuperación individual",
   conflict: "Conflicto de merge",
   "incomplete-diff": "Diff incompleto o archivo eliminado",
   "large-diff": "400 o más líneas",
@@ -308,7 +311,7 @@ function progress(batch) {
       ? "complete"
       : state === "superseded"
         ? "replaced"
-        : state === "hold" || state === "retryQueued"
+        : ["hold", "waiting", "retryQueued", "recovering"].includes(state)
           ? "stopped"
           : "current";
   const merge = merged ? "complete" : state === "merging" ? "current" : "waiting";
@@ -347,7 +350,7 @@ function batchRow(b) {
   more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "batch-row",
-    project(b.repo, span("batch-id", number, b.attempt > 1 ? " · Reintento" : "")),
+    project(b.repo, span("batch-id", number, b.attempt > 1 ? " · Reintento" : b.isolatedFrom ? " · Recuperación" : "")),
     pipeline(b),
     div("outcome", badge(state), time(b.started)),
     more,
@@ -586,7 +589,12 @@ function batchDetail(b) {
     result.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + b.inspected;
     content.splice(2, 0, result);
   }
-  if (b.message) content.splice(2, 0, el("p", "orange", b.message));
+  if (b.message) {
+    const cause = b.message === "Blocked or unexpected result"
+      ? "El resultado original quedó bloqueado o fuera del alcance del lote."
+      : b.message;
+    content.splice(2, 0, el("p", b.recovery ? "muted" : "orange", cause));
+  }
   if (active.includes(b.state) && !data.batchRepos.includes(b.repo)) {
     content.splice(
       2,
@@ -622,6 +630,15 @@ function batchDetail(b) {
         ),
       );
     else if (r.batchId !== b.id) info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
+    const recovery = b.recovery?.find((x) => x.pr === item.pr);
+    if (recovery) {
+      const labels = { queued: "En cola", sensitive: "Inspección manual", waiting: "En espera", sent: "Reasignado", skipped: "Sin pendientes" };
+      const version = recovery.sha && recovery.sha !== item.sha ? " · " + recovery.sha.slice(0, 7) : "";
+      info.append(el("p", recovery.status === "sensitive" ? "orange" : "muted",
+        labels[recovery.status] + version + " · " + recovery.reason));
+      const next = byBatch.get(recovery.next);
+      if (next) info.append(batchLink(next, "Ver intento de #" + item.pr));
+    }
     originals.append(info);
   }
   const integration = div(
@@ -651,6 +668,8 @@ function batchDetail(b) {
   content.push(div("map-details", originals, integration));
   const previous = b.previous_pr && data.batches.find((a) => a.repo === b.repo && a.pr === b.previous_pr);
   const next = b.pr && data.batches.find((a) => a.repo === b.repo && a.previous_pr === b.pr);
+  const parent = byBatch.get(b.isolatedFrom);
+  if (parent) content.push(batchLink(parent, "Lote de origen"));
   if (previous) content.push(batchLink(previous, "Intento anterior"));
   else if (b.previous_pr)
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));

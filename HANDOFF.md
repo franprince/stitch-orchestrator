@@ -1,5 +1,11 @@
 # Handoff · 18 de diciembre de 2026
 
+## Recuperación de lotes · 18 de diciembre
+
+- La recuperación automática se aplica a los lotes históricos. En SQLite, `recovery` guarda el estado por PR dentro del lote original e `isolatedFrom` identifica su origen en el nuevo intento. No restablecer los jobs ni disparar sesiones manualmente. Ver en el panel la resolución y el enlace por PR.
+- Se evaluaron los lotes de Nihongo bcea18b (#240 y #242) y 3f877f9 (#250) para revisión separada. El resultado anterior del #250 añadió un archivo fuera del alcance. Se mantiene la validación de archivos y se admite el componente de progreso de la práctica solo en Nihongo. Spoty #255 requiere inspección por database.ts y backup.ts.
+- El despliegue usa la misma base persistente. Consultar en los logs de Dokploy las líneas Recovery, el consumo de cupo y los resultados del CI. Los controles globales y por proyecto mantienen sus pausas.
+
 ## Notas de release · 18 de diciembre
 
 - Se actualizaron y verificaron las descripciones de los PRs nightly-2026-12-17 de Nihongo #275, Spoty #266, Asaichi #320 y Brave #225. Los resúmenes de esas cuatro publicaciones se redactaron en español. Las próximas se generan desde los metadatos de GitHub y conservan el idioma de origen. No se crean tags adicionales.

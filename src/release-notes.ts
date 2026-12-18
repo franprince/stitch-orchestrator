@@ -232,7 +232,7 @@ export async function buildNotes(
   let cursor: string | undefined = dev;
   while (cursor && seen.has(cursor)) {
     if (spine.length >= seen.size) throw Error("Invalid commit graph");
-    const c = seen.get(cursor)!;
+    const c: { entry: Entry; parent?: string } = seen.get(cursor)!;
     spine.push(c.entry);
     cursor = c.parent;
   }

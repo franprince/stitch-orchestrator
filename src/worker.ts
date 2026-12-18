@@ -7,17 +7,28 @@ import {
   inspectionOnly,
   classifyReview,
   reviewCredentials,
-  type ReviewInput,
 } from "./review-model";
 import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
 import { github, type API } from "./github";
 import { randomBytes } from "node:crypto";
 
-type Item = ReviewInput & {
-  pr: number;
-  head_sha: string;
-  classification?: ReturnType<typeof classifyPR>;
-};
+import {
+  eligible,
+  reviewable,
+  allowed,
+  inspectSource,
+  changesRequested,
+  type Item,
+} from "./candidate";
+import {
+  held,
+  integrationReady,
+  resolveBatch,
+  recoveryState,
+  recheckExisting,
+  type Resolution,
+} from "./auto-recovery";
+export { allowed, eligible } from "./candidate";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -35,44 +46,13 @@ export type Batch = {
   message?: string;
   proof?: TestProof;
   recoveredFrom?: string;
+  isolatedFrom?: string;
+  recovery?: Resolution[];
+  recoveryChecked?: number;
 };
 import { checks, actionsGate } from "./ci";
 const active = ["awaiting", "checking", "merging", "closing"];
 const branch = (b: Batch) => "claude/stitch-" + b.id;
-export function eligible(p: any, r: Repo, sha: string) {
-  return (
-    p.state === "open" &&
-    !p.draft &&
-    p.base.ref === "develop" &&
-    p.head.repo?.full_name === name(r) &&
-    p.head.ref.startsWith("stitch/") &&
-    p.head.sha === sha
-  );
-}
-function reviewable(path: string, repo?: Repo) {
-  if (backendPath(path) && !repo) return false;
-  if (
-    /database|backup|restore/i.test(path) &&
-    !/^src\/server\/(database|importer\/backup)\.ts$/.test(path)
-  )
-    return false;
-  if (
-    (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
-    repo !== "brave-video-downloader"
-  )
-    return false;
-  return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
-      path,
-    ) &&
-    !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
-      path,
-    )
-  );
-}
-export function allowed(path: string, repo?: Repo) {
-  return reviewable(path, repo) && !/database|backup|restore/i.test(path);
-}
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
   if (
     b.items.some((i) => i.paths.some(backendPath)) &&
@@ -173,6 +153,10 @@ export class Worker {
       .map((x) => JSON.parse(x.data) as Batch);
   }
   save(b: Batch, state: string, msg = "") {
+    if (b.state === "waiting" && state !== "waiting") {
+      delete b.recovery;
+      delete b.recoveryChecked;
+    }
     b.state = state;
     b.message = msg;
     this.q.db.transaction(() => {
@@ -188,7 +172,93 @@ export class Worker {
     })();
     console.log(b.repo, b.id, state, b.pr || "", msg);
   }
-  private async openPRs(r: Repo, api: API) {
+  // Only update the historical record. Saving old job states here would
+  // overwrite a sibling's newer session, particularly after a restart.
+  private recordRecovery(b: Batch, rows: Resolution[]) {
+    const original = JSON.stringify(b);
+    const state = recoveryState(rows);
+    const next = { ...b, state, recovery: rows, recoveryChecked: Date.now() };
+    const result = this.q.db.run(
+      "UPDATE batches SET data=? WHERE id=? AND data=?",
+      [JSON.stringify(next), b.id, original],
+    );
+    if (!result.changes) throw Error("Recovery already claimed");
+    if (JSON.stringify(b.recovery) !== JSON.stringify(rows))
+      console.log(
+        "Recovery",
+        b.repo,
+        b.id,
+        state,
+        rows
+          .map(
+            (i) =>
+              "#" +
+              i.pr +
+              " " +
+              i.status +
+              (i.sha ? " " + i.sha.slice(0, 7) : ""),
+          )
+          .join(", "),
+      );
+  }
+
+  private async reconcileHolds(enabled: Repo[]) {
+    const history = this.all();
+    for (const b of history) {
+      if (
+        !enabled.includes(b.repo) ||
+        !held(b) ||
+        !b.items.length ||
+        this.controls.stopped(b.repo)
+      )
+        continue;
+      if (b.recoveryChecked && Date.now() - b.recoveryChecked < 5 * 60000)
+        continue;
+      try {
+        if (recheckExisting(b)) {
+          // A historical check must never write over a later attempt.
+          const newer = history.slice(0, history.indexOf(b));
+          if (
+            newer.some(
+              (x) =>
+                x.repo === b.repo &&
+                x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
+            )
+          ) {
+            const rows = await resolveBatch(this.client(b.repo), b, history);
+            if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
+            continue;
+          }
+          // Wait on the original candidate, with a fresh check before any merge.
+          // Do not manufacture another PR to get past a missing check or review.
+          if (b.state !== "waiting") {
+            this.recordRecovery(
+              b,
+              b.items.map((i) => ({
+                pr: i.pr,
+                status: "waiting",
+                reason: b.pr
+                  ? "Se volverán a comprobar los controles del PR de integración."
+                  : "Se espera el resultado de la sesión original.",
+              })),
+            );
+          }
+          continue;
+        }
+        const rows = await resolveBatch(this.client(b.repo), b, history);
+        if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
+      } catch (error) {
+        console.warn(
+          "Recovery pending",
+          b.repo,
+          b.id,
+          error instanceof Error ? error.message : "read error",
+        );
+      }
+    }
+  }
+
+  private async openPRs(r: Repo, api: API, ignore?: number) {
     const replaced = new Set(
       this.all()
         .filter((b) => b.repo === r && b.state === "superseded")
@@ -202,7 +272,9 @@ export class Worker {
       if (
         page.some(
           (p: any) =>
-            p.head.ref.startsWith("claude/stitch-") && !replaced.has(p.number),
+            p.head.ref.startsWith("claude/stitch-") &&
+            p.number !== ignore &&
+            !replaced.has(p.number),
         )
       )
         integrating = true;
@@ -217,49 +289,41 @@ export class Worker {
     const { rows, integrating } = await this.openPRs(r, api);
     this.q.replace(r, rows);
     if (integrating) return;
+    // A new SHA normally creates a queued job. Keep it out of ordinary
+    // pairing while its prior batch is being recovered or awaiting a guard.
+    const reserved = new Set(
+      this.all()
+        .filter((b) => b.repo === r && held(b))
+        .flatMap((b) =>
+          b.items
+            .filter(
+              (i) =>
+                !b.recovery?.some(
+                  (x) =>
+                    x.pr === i.pr && ["skipped", "sent"].includes(x.status),
+                ),
+            )
+            .map((i) => i.pr),
+        ),
+    );
     const jobs = this.q
       .list()
-      .filter((j) => j.repo === r && j.state === "queued" && !j.draft);
+      .filter(
+        (j) =>
+          j.repo === r &&
+          j.state === "queued" &&
+          !j.draft &&
+          !reserved.has(j.num),
+      );
     const seen = new Set<string>();
     // A run of ineligible early PRs must not starve the rest of a large backlog.
     const start = (this.offset.get(r) ?? 0) % Math.max(jobs.length, 1);
     this.offset.set(r, start + 15 < jobs.length ? start + 15 : 0);
     for (const j of jobs.slice(start, start + 15)) {
-      let p = await api("pulls/" + j.num);
-      if (
-        !eligible(p, r, j.sha) ||
-        !p.changed_files ||
-        p.changed_files > 30 ||
-        !Number.isSafeInteger(p.additions + p.deletions) ||
-        p.additions + p.deletions < 0 ||
-        p.additions + p.deletions > 2500
-      )
-        continue;
-      const files = await api("pulls/" + j.num + "/files?per_page=100");
-      if (
-        files.length !== p.changed_files ||
-        files.some(
-          (f: any) =>
-            !reviewable(f.filename, r) ||
-            f.previous_filename ||
-            seen.has(f.filename),
-        )
-      )
-        continue;
-      const paths = files.map((f: any) => f.filename);
-      const item: Item = {
-        pr: j.num,
-        head_sha: j.sha,
-        paths,
-        lines: p.additions + p.deletions,
-        conflict: p.mergeable === false || p.mergeable_state === "dirty",
-        incomplete: files.some(
-          (f: any) => typeof f.patch !== "string" || f.status === "removed",
-        ),
-      };
-      if (item.lines! > 1250 && !paths.some(backendPath)) continue;
+      const { item } = await inspectSource(api, r, j.num, j.sha);
+      if (!item || item.paths.some((path) => seen.has(path))) continue;
       if (inspectionOnly(item) && items.length) continue;
-      paths.forEach((s: string) => seen.add(s));
+      item.paths.forEach((s: string) => seen.add(s));
       items.push(item);
       if (items.length === 2 || inspectionOnly(item)) break;
     }
@@ -278,10 +342,53 @@ export class Worker {
       items,
     };
   }
+  private async isolatedPlan(r: Repo) {
+    const history = this.all();
+    const api = this.client(r);
+    // Prefer the unaffected sibling of a mixed batch, then the oldest recovery.
+    const queue = history
+      .filter((b) => b.repo === r && b.state === "recovering")
+      .flatMap((b) =>
+        (b.recovery ?? [])
+          .filter((row) => row.status === "queued")
+          .map((row) => ({
+            b,
+            row,
+            changed: b.items.find((i) => i.pr === row.pr)?.head_sha !== row.sha,
+          })),
+      )
+      .sort(
+        (a, b) =>
+          Number(a.changed) - Number(b.changed) || a.b.started - b.b.started,
+      );
+    for (const { b, row } of queue) {
+      if (!row.sha || !(await integrationReady(api, b))) continue;
+      const { rows, integrating } = await this.openPRs(r, api, b.pr);
+      this.q.replace(r, rows);
+      if (
+        integrating ||
+        !rows.some(
+          (p) => p.number === row.pr && p.head.sha === row.sha && !p.draft,
+        )
+      )
+        continue;
+      const { item } = await inspectSource(api, r, row.pr, row.sha);
+      if (
+        !item ||
+        inspectionOnly(item) ||
+        (await changesRequested(api, item.pr))
+      )
+        continue;
+      const base_sha = (await api("branches/develop")).commit.sha;
+      if (!eligible(await api("pulls/" + item.pr), r, item.head_sha)) continue;
+      return { repo: r, base_sha, items: [item], isolatedFrom: b.id };
+    }
+  }
+
   async launch(
     plan: Pick<
       Batch,
-      "repo" | "base_sha" | "items" | "proof" | "recoveredFrom"
+      "repo" | "base_sha" | "items" | "proof" | "recoveredFrom" | "isolatedFrom"
     >,
     previous_pr?: number,
   ) {
@@ -299,6 +406,10 @@ export class Worker {
       state: "awaiting",
     };
     b.review = classifyReview(b.items, b.attempt);
+    if (b.isolatedFrom) {
+      b.review.model = "opus";
+      b.review.reasons.push("isolated-recovery");
+    }
     const { id, token } = reviewCredentials(b.repo, b.review.model, this.env);
     console.log(
       "Review",
@@ -309,21 +420,62 @@ export class Worker {
       b.review.files,
       b.review.reasons.join(",") || "standard",
     );
-    this.q.db.transaction(() => {
-      if (b.recoveredFrom && !previous_pr) {
-        const prior = this.all().find((x) => x.id === b.recoveredFrom);
-        if (prior?.state !== "requeued")
-          throw Error("Recovery already claimed");
-        this.save(
-          prior,
-          "superseded",
-          "Test equivalente verificado. Nuevo lote " +
-            b.id.slice(0, 7) +
-            " sobre develop actualizado.",
-        );
-      }
-      this.save(b, "awaiting");
-    })();
+    this.q.db
+      .transaction(() => {
+        if (b.isolatedFrom && !previous_pr) {
+          const history = this.all();
+          const parent = history.find(
+            (x) => x.repo === b.repo && x.id === b.isolatedFrom,
+          );
+          const item = b.items[0];
+          const row = parent?.recovery?.find((x) => x.pr === item.pr);
+          if (
+            parent?.state !== "recovering" ||
+            b.items.length !== 1 ||
+            history.some(
+              (x) => active.includes(x.state) && !this.controls.stopped(x.repo),
+            ) ||
+            row?.status !== "queued" ||
+            row.sha !== item.head_sha ||
+            history.some(
+              (x) =>
+                x.repo === b.repo &&
+                x.isolatedFrom &&
+                x.items.some(
+                  (i) => i.pr === item.pr && i.head_sha === item.head_sha,
+                ),
+            )
+          )
+            throw Error("Recovery already claimed");
+          this.recordRecovery(
+            parent,
+            parent.recovery!.map((x) =>
+              x === row
+                ? {
+                    ...x,
+                    status: "sent",
+                    next: b.id,
+                    reason: "Revisión individual iniciada.",
+                  }
+                : x,
+            ),
+          );
+        }
+        if (b.recoveredFrom && !previous_pr) {
+          const prior = this.all().find((x) => x.id === b.recoveredFrom);
+          if (prior?.state !== "requeued")
+            throw Error("Recovery already claimed");
+          this.save(
+            prior,
+            "superseded",
+            "Test equivalente verificado. Nuevo lote " +
+              b.id.slice(0, 7) +
+              " sobre develop actualizado.",
+          );
+        }
+        this.save(b, "awaiting");
+      })
+      .immediate();
     const text = JSON.stringify({
       mode: "batch",
       repository: name(b.repo),
@@ -333,6 +485,12 @@ export class Worker {
       items: b.items.map(({ pr, head_sha }) => ({ pr, head_sha })),
       attempt: b.attempt,
       previous_pr,
+      ...(b.isolatedFrom
+        ? {
+            recovery:
+              "Revisar este PR por separado sobre el base_sha indicado. Resolver conflictos dentro de los archivos del PR. No agregar archivos ni reutilizar resultados anteriores. Si no es posible, devolver blocked.",
+          }
+        : {}),
     });
     const res = await this.request(
       "https://api.anthropic.com/v1/claude_code/routines/" + id + "/fire",
@@ -358,9 +516,17 @@ export class Worker {
   }
   async fresh(b: Batch, api: API) {
     if ((await api("branches/develop")).commit.sha !== b.base_sha) return false;
-    for (const i of b.items)
+    if (b.isolatedFrom) {
+      const parent = this.all().find(
+        (x) => x.repo === b.repo && x.id === b.isolatedFrom,
+      );
+      if (!parent || !(await integrationReady(api, parent))) return false;
+    }
+    for (const i of b.items) {
       if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
         return false;
+      if (b.isolatedFrom && (await changesRequested(api, i.pr))) return false;
+    }
     return true;
   }
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
@@ -501,6 +667,7 @@ export class Worker {
       return this.save(b, "hold", "Candidate or inputs stale");
     if (
       b.state !== "retryQueued" &&
+      b.state !== "waiting" &&
       this.controls.elapsed(b.repo, b.started) > 7200000
     )
       return this.save(b, "hold", "CI timeout");
@@ -549,6 +716,7 @@ export class Worker {
           items: b.items,
           proof: b.proof,
           recoveredFrom: b.recoveredFrom,
+          isolatedFrom: b.isolatedFrom,
         },
         b.pr,
       );
@@ -567,11 +735,7 @@ export class Worker {
         );
       return;
     }
-    const reviews = await api("pulls/" + b.pr + "/reviews?per_page=100");
-    if (
-      reviews.length >= 100 ||
-      reviews.some((x: any) => x.state === "CHANGES_REQUESTED")
-    )
+    if (await changesRequested(api, b.pr!))
       return this.save(b, "hold", "Review required");
     if (!(await this.fresh(b, api)))
       return this.save(b, "hold", "Inputs changed");
@@ -624,6 +788,7 @@ export class Worker {
     );
     if (current) {
       if (enabled.includes(current.repo)) await this.step(current, false);
+      await this.reconcileHolds(enabled);
       return;
     }
     const config = this.env.RECHECK_BATCH?.split(":");
@@ -647,6 +812,65 @@ export class Worker {
         }
       }
     }
+    await this.reconcileHolds(enabled);
+    const updatedHistory = this.all();
+    const waiting = updatedHistory.filter(
+      (b, index) =>
+        b.state === "waiting" &&
+        enabled.includes(b.repo) &&
+        recheckExisting(b) &&
+        !updatedHistory
+          .slice(0, index)
+          .some(
+            (x) =>
+              x.repo === b.repo &&
+              x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
+          ) &&
+        Date.now() - (b.recoveryChecked ?? 0) >= 5 * 60000,
+    );
+    if (waiting.length) {
+      const b = waiting.sort(
+        (a, b) => (a.recoveryChecked ?? 0) - (b.recoveryChecked ?? 0),
+      )[0];
+      b.recoveryChecked = Date.now();
+      this.save(b, "waiting", b.message);
+      try {
+        if (!b.pr) {
+          const api = this.client(b.repo);
+          let changed = false;
+          for (const i of b.items) {
+            if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
+              changed = true;
+          }
+          if (changed) {
+            this.save(b, "hold", "Inputs changed");
+          } else {
+            const refs = await api("git/matching-refs/heads/" + branch(b));
+            if (refs.some((x: any) => x.ref === "refs/heads/" + branch(b))) {
+              // Read the late result through the same session and scope gates.
+              delete b.recovery;
+              delete b.recoveryChecked;
+              b.state = "awaiting";
+              await this.step(b, false, participants);
+            }
+          }
+        } else await this.step(b, false, participants);
+      } catch (error) {
+        console.warn(
+          "Integration check deferred",
+          b.repo,
+          b.id,
+          error instanceof Error ? error.message : "check error",
+        );
+      }
+      if (
+        this.all().some(
+          (x) => active.includes(x.state) && !this.controls.stopped(x.repo),
+        )
+      )
+        return;
+      if (b.state === "hold") await this.reconcileHolds(enabled);
+    }
     const budget = this.budget(participants);
     for (const r of budget.order) {
       if (
@@ -662,7 +886,7 @@ export class Worker {
         if (pending?.state === "retryQueued")
           return await this.step(pending, true, participants);
         if (!pending?.proof) {
-          const plan = await this.plan(r);
+          const plan = (await this.isolatedPlan(r)) ?? (await this.plan(r));
           if (!plan) continue;
           if (!this.budget(participants).order.includes(r)) return;
           await this.launch(plan);

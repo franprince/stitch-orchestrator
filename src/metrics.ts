@@ -112,6 +112,8 @@ export function batchSummaries(history: Batch[]) {
         ? batch.head
         : undefined,
     previous_pr: batch.previous_pr,
+    isolatedFrom: batch.isolatedFrom,
+    recovery: batch.recovery,
     message: batch.message,
     review: batch.review,
     verdict: reviewVerdict(batch),

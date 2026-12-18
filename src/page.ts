@@ -44,7 +44,9 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
           <label id="batch-filter">Estado del lote
             <select id="stage">
               <option value="">Todos</option><option value="active">En curso</option>
-              <option value="hold">En pausa</option><option value="done">Integrado</option>
+              <option value="hold">Inspección manual</option><option value="done">Integrado</option>
+              <option value="recovering">Recuperación en cola</option>
+              <option value="waiting">En espera automática</option>
               <option value="requeued">En cola</option>
               <option value="retryQueued">Corrección en cola</option>
               <option value="superseded">Reemplazado</option>
@@ -147,7 +149,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>El orquestador elige Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Claude revisa el lote y prepara un commit. Stitch valida el resultado y verifica que los commits originales no hayan cambiado antes de abrir el PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Una pausa requiere inspección.</p>
+      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Las revisiones repetidas esperan un nuevo commit y los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Cada día a las 23:00 de Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>

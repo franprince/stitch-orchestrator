@@ -44,7 +44,7 @@ function batchMap(b) {
   const ciStatus = {
     current: "Validando CI",
     waiting: "Sin abrir",
-    stopped: b.state === "retryQueued" ? "CI fallido" : "En pausa",
+    stopped: b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
     replaced: "Reemplazado",
   };
@@ -55,6 +55,8 @@ function batchMap(b) {
         ? "Integrando"
         : b.state === "hold"
           ? "En pausa"
+          : b.state === "waiting" ? "En espera"
+          : b.state === "recovering" ? "En cola"
           : b.state === "superseded"
             ? "Sin integrar"
             : "Pendiente";

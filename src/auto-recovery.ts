@@ -1,0 +1,197 @@
+import { changesRequested, inspectSource } from "./candidate";
+import type { API } from "./github";
+import { fullName } from "./queue";
+import { inspectionOnly } from "./review-model";
+import { blockedReview } from "./review-report";
+import type { Batch } from "./worker";
+
+export type Resolution = {
+  pr: number;
+  sha?: string;
+  status: "queued" | "sensitive" | "waiting" | "skipped" | "sent";
+  reason: string;
+  next?: string;
+};
+
+export const held = (b: Batch) =>
+  ["hold", "recovering", "waiting"].includes(b.state);
+export function recoveryState(rows: Resolution[]) {
+  if (rows.some((i) => i.status === "queued")) return "recovering";
+  if (rows.some((i) => i.status === "sensitive")) return "hold";
+  if (rows.some((i) => i.status === "waiting")) return "waiting";
+  return "superseded";
+}
+
+// An infrastructure error or requested changes must be resolved on the same
+// integration PR. A fresh PR would sidestep the original checks or reviewers.
+export function recheckExisting(b: Batch) {
+  if (!b.pr && b.session && b.message === "No result after 1h") return true;
+  return (
+    !!b.pr &&
+    [
+      "CI timeout",
+      "Too many checks",
+      "External or infrastructure failure",
+      "Required CI unavailable",
+      "Review required",
+      "Missing Opus routine",
+      "Merge declined",
+      "Cambió el estado del CI durante la espera. Revisar el PR.",
+    ].includes(b.message ?? "")
+  );
+}
+function canReplace(b: Batch) {
+  return (
+    !b.pr ||
+    ["CI failed twice", "Candidate or inputs stale", "Inputs changed"].includes(
+      b.message ?? "",
+    )
+  );
+}
+export async function integrationReady(api: API, b: Batch) {
+  if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
+    return false;
+  if (!b.pr) return true;
+  if (!canReplace(b) || !b.head) return false;
+  const p = await api("pulls/" + b.pr);
+  return (
+    p.number === b.pr &&
+    p.state === "open" &&
+    !p.draft &&
+    p.merged === false &&
+    p.base?.ref === "develop" &&
+    p.head?.repo?.full_name === fullName(b.repo) &&
+    p.head.ref === "claude/stitch-" + b.id &&
+    p.head.sha === b.head &&
+    !(await changesRequested(api, b.pr))
+  );
+}
+
+// Retry known validation failures using only current source PRs. Never replay
+// a timeout with an unknown dispatch outcome or accept a mismatched result.
+function recoverable(b: Batch) {
+  const m = b.message ?? "";
+  return (
+    [
+      blockedReview,
+      "Blocked or unexpected result",
+      "CI failed twice",
+      "Candidate or inputs stale",
+      "Inputs changed",
+      "Archivo inesperado o renombrado en el resultado.",
+      "El resultado no incluye cambios.",
+      "El commit no parte de la base esperada.",
+      "Tamaño del cambio inválido o superior a 2500 líneas.",
+      "Cambió el test cuya equivalencia se había verificado.",
+      "Cambió un PR o el test revisado. Se requiere otra inspección.",
+    ].includes(m) ||
+    m.startsWith("Faltan archivos del lote") ||
+    m.startsWith("Parche incompleto en ")
+  );
+}
+
+async function assess(
+  api: API,
+  b: Batch,
+  history: Batch[],
+  pr: number,
+): Promise<Resolution> {
+  const original = b.items.find((i) => i.pr === pr)!;
+  const source = await inspectSource(api, b.repo, pr);
+  const item = source.item;
+  if (!item) return { pr, status: source.status, reason: source.reason };
+  const sha = item.head_sha;
+  const same = original.head_sha === sha;
+  if (
+    inspectionOnly(item) ||
+    (same &&
+      ((inspectionOnly(original) && original.lines !== undefined) ||
+        (b.items.length === 1 &&
+          (b.message?.includes("Requiere inspección") ||
+            b.message === "Se requiere inspección del backend."))))
+  )
+    return {
+      pr,
+      sha,
+      status: "sensitive",
+      reason: "Cambio de datos o backend de gran tamaño. Requiere inspección.",
+    };
+  const prior = history.filter(
+    (x) =>
+      x.repo === b.repo &&
+      x.items.some((i) => i.pr === pr && i.head_sha === sha),
+  );
+  if (prior.some((x) => x.state === "done"))
+    return {
+      pr,
+      sha,
+      status: "skipped",
+      reason: "Esta revisión ya se integró.",
+    };
+  if (
+    prior.some((x) => x.isolatedFrom) ||
+    (same && !recoverable(b)) ||
+    (!same && prior.length)
+  )
+    return {
+      pr,
+      sha,
+      status: "waiting",
+      reason:
+        "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+    };
+  if (await changesRequested(api, pr))
+    return {
+      pr,
+      sha,
+      status: "waiting",
+      reason: "GitHub registra cambios solicitados.",
+    };
+  return {
+    pr,
+    sha,
+    status: "queued",
+    reason: same
+      ? "Revisión individual sobre develop actualizado."
+      : "Se revisará individualmente el nuevo commit.",
+  };
+}
+
+export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
+  const rows: Resolution[] = [];
+  // Newest batch wins per source, even when only one sibling has advanced.
+  const newer = history.slice(
+    0,
+    history.findIndex((x) => x.id === b.id),
+  );
+  const ready = await integrationReady(api, b);
+  for (const { pr } of b.items) {
+    const previous = b.recovery?.find((x) => x.pr === pr);
+    if (previous?.status === "sent" || previous?.status === "skipped") {
+      rows.push(previous);
+      continue;
+    }
+    const next = newer.find(
+      (x) => x.repo === b.repo && x.items.some((i) => i.pr === pr),
+    );
+    if (next) {
+      rows.push({
+        pr,
+        status: "skipped",
+        reason: "Ya existe un intento posterior.",
+        next: next.id,
+      });
+      continue;
+    }
+    if (!ready) {
+      rows.push({
+        pr,
+        status: "waiting",
+        reason: "La integración original no se puede reemplazar.",
+      });
+      continue;
+    }
+    rows.push(await assess(api, b, history, pr));
+  }
+  return rows;
+}
