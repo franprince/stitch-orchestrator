@@ -55,7 +55,7 @@ const categories = [
   ["rejected", "Rechazados", "reject", "pink"],
 ];
 const stages = {
-  awaiting: ["En revisión", "purple", "Esperando el resultado de Claude."],
+  awaiting: ["En revisión", "purple", "Esperando el resultado de la revisión o el commit de integración."],
   checking: [
     "Validando CI",
     "blue",
@@ -79,8 +79,14 @@ const stages = {
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex" };
 const reviewReasons = {
+  style: "Estilos",
+  wording: "Textos",
+  mechanical: "Cambio mecánico",
+  concurrent: "Cambios en develop",
+  code: "Código o pruebas",
+  "external-resource": "Recursos externos",
   backend: "Código de backend",
   "ci-retry": "Reintento de CI",
   "isolated-recovery": "Recuperación individual",
@@ -100,6 +106,7 @@ const levels = {
   unknown: ["Sin clasificar", "muted"],
 };
 const verdicts = {
+  manual: ["Manual", "orange", "help"],
   ok: ["Aprobado", "green", "check"],
   blocked: ["Bloqueado", "pink", "reject"],
   pending: ["En revisión", "purple", "clock"],
@@ -117,17 +124,31 @@ function classification(item) {
   }
   return chip;
 }
-function modelLabel(batch) {
-  const name = reviewModels[batch?.review?.model];
+function modelName(batch, item) {
+  if (!batch?.cli) return reviewModels[batch?.review?.model];
+  if (item) return reviewModels[item.primary?.model];
+  const models = new Set(batch.items.map(i => i.primary?.model).filter(Boolean));
+  return models.size > 1 ? "Mixto" : reviewModels[[...models][0]] || "CLI";
+}
+function cliDescription(primary) {
+  const validation = { confirm: "Opus confirmó", dismiss: "Opus descartó", uncertain: "Opus pidió revisión manual" };
+  return [reviewModels[primary.model], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
+}
+function modelLabel(batch, item) {
+  const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
-  label.title = "Rutina de Claude " + name + " · " + selection(batch.review);
+  label.title = batch.cli ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
   return label;
 }
-function verdictLabel(batch) {
-  const [label, color, symbol] = verdicts[batch?.verdict || "unknown"];
+function verdictKey(batch, item) {
+  if (batch?.cli && item) return item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown");
+  return batch?.verdict || "unknown";
+}
+function verdictLabel(batch, item) {
+  const [label, color, symbol] = verdicts[verdictKey(batch, item)];
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = "Veredicto de Claude para el lote";
+  result.title = item?.primary ? cliDescription(item.primary) : "Veredicto del lote";
   return result;
 }
 function githubReview(r) {
@@ -154,6 +175,7 @@ const key = (repo, num) => repo + "/" + num;
 const openPR = (r) => r.state === "OPEN" && !r.integrated;
 const matches = (r, category) => !category || (category === "open" ? openPR(r) : r[category]);
 const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
+const readOnly = (repo) => !!repo && !data.repos.includes(repo);
 const integratedHash = "#prs-integrados";
 const section = (hash = location.hash) => hash === integratedHash ? "#prs" : hash;
 const titleFor = () =>
@@ -162,7 +184,7 @@ const overview = () => !["#prs", "#releases", "#loops"].includes(section());
 let page = 0;
 let category = "";
 let loose = false;
-let byPR, byBatch, prSearch, batchSearch;
+let byPR, byBatch, currentBatches, prSearch, batchSearch;
 let searchTimer = null;
 function clearSearchTimer() {
   clearTimeout(searchTimer);
@@ -348,17 +370,21 @@ function pipeline(batch) {
 function batchRow(b) {
   const state = stages[b.state] || [b.state, "muted"];
   const number = "Lote " + b.id.slice(0, 7);
+  const full = byBatch.get(b.id);
+  const suffix = full.items.length !== b.items.length
+    ? " · " + b.items.length + " de " + full.items.length + " PRs"
+    : b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom ? " · Recuperación" : "";
   const more = button(
     "quiet more",
     "Ampliar mapa · " + number + " de " + b.repo,
-    () => batchDetail(b),
+    () => batchDetail(full),
     icon("next"),
   );
   more.title = "Ampliar mapa y ver detalle";
   more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "batch-row",
-    project(b.repo, span("batch-id", number, b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom ? " · Recuperación" : "")),
+    project(b.repo, span("batch-id", number, suffix)),
     pipeline(b),
     div("outcome", badge(state), time(b.started)),
     more,
@@ -375,6 +401,7 @@ function prState(r) {
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
 function reason(r) {
+  if (readOnly(r.repo)) return "Solo lectura";
   if (r.base !== "develop") return "Destino " + r.base;
   if (r.draft) return "Borrador";
   if (!data.batchRepos.includes(r.repo)) return "Lotes desactivados";
@@ -390,7 +417,7 @@ function prRow(r) {
   if (r.modified) state.append(span("flag orange", "Modificado"));
   if (r.rejected) state.append(span("flag pink", "Rechazado"));
   const item = itemFor(b, r);
-  const review = div("pr-review", classification(item), modelLabel(b), verdictLabel(b));
+  const review = div("pr-review", classification(item), modelLabel(b, item), verdictLabel(b, item));
   if (r.githubReviewed || r.rejected || r.reviewDecision) {
     const signal = span("github-review", "GitHub · " + githubReview(r));
     info.append(signal);
@@ -424,8 +451,8 @@ function prRow(r) {
   return row;
 }
 function matchesReview(b, item, filters) {
-  if (filters.model && (b?.review?.model || "unknown") !== filters.model) return false;
-  if (filters.verdict && (b?.verdict || "unknown") !== filters.verdict) return false;
+  if (filters.model && ((b?.cli ? item?.primary?.model : b?.review?.model) || "unknown") !== filters.model) return false;
+  if (filters.verdict && verdictKey(b, item) !== filters.verdict) return false;
   return !filters.level || (item?.classification?.level || item?.preliminary?.level || "unknown") === filters.level;
 }
 function batchMatches(b, filters) {
@@ -437,7 +464,7 @@ function batchMatches(b, filters) {
   if (filters.prNumber !== null) {
     return b.pr === filters.prNumber || b.previous_pr === filters.prNumber || b.items.some((i) => i.pr === filters.prNumber);
   }
-  return (batchSearch.get(b.id) || "").includes(filters.query);
+  return (batchSearch.get(b) || "").includes(filters.query);
 }
 function prMatches(r, filters) {
   const batch = byBatch.get(r.batchId);
@@ -474,7 +501,7 @@ function emptyList(groups, filtered, unassigned, otherCount) {
         "empty-route flex",
         "PRs",
         icon("arrow"),
-        "Claude",
+        "Revisión",
         icon("arrow"),
         "CI",
         icon("arrow"),
@@ -514,7 +541,7 @@ function renderSummary(rows, unassigned, filters) {
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
   $("unassigned").setAttribute("aria-pressed", String(loose));
 
-  const batches = filters.repo ? data.batches.filter((b) => b.repo === filters.repo) : data.batches;
+  const batches = filters.repo ? currentBatches.filter((b) => b.repo === filters.repo) : currentBatches;
   for (const [id, stage, singular, plural] of [
     ["on-hold", "hold", "lote en pausa", "lotes en pausa"],
     ["integrated-batches", "done", "lote integrado", "lotes integrados"],
@@ -568,8 +595,10 @@ function displayList() {
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
+  const history = filters.stage === "superseded" ||
+    (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
-    ? data.batches.filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
+    ? (history ? data.batches : currentBatches).filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
   const results = overview() ? filtered : prList(filtered, integrated);
   if (filters.order) results.reverse();
@@ -650,6 +679,7 @@ function batchDetail(b) {
         item.sha.slice(0, 7) + " · " + item.files + (item.files === 1 ? " archivo" : " archivos"),
       ),
     );
+    if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
     if (item.classification)
       info.append(
         span("input-reasons", item.classification.lines + " líneas · " + selection(item.classification)),
@@ -765,7 +795,7 @@ function confirmReview(r) {
     "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
-    el("p", "", "Claude revisará este PR por separado. El envío consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop."),
+    el("p", "", "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop."),
     ...(!data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
     feedback,
     div("dialog-actions flex", cancel, send),
@@ -782,9 +812,10 @@ function prDetail(r) {
       ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
       [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
       ...(detail ? [["Criterio del PR", selection(detail)]] : []),
-      ["Modelo del lote", modelLabel(batch)],
+      ["Revisor principal", modelLabel(batch, item)],
+      ...(item?.primary ? [["Revisión por CLI", cliDescription(item.primary)]] : []),
       ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
-      ["Veredicto de Claude", verdictLabel(batch)],
+      ["Veredicto del lote", verdictLabel(batch)],
       ["Revisión de GitHub", githubReview(r)],
       ...(r.modified ? [["Cambios", "Modificado"]] : []),
       ["Destino", r.base],
@@ -793,7 +824,9 @@ function prDetail(r) {
     ),
   ];
   if (r.reviewAction) content.push(reviewAction(r));
-  if (!r.batchId) {
+  if (readOnly(r.repo)) {
+    content.push(el("p", "", "Proyecto de solo lectura. Podés consultar sus PRs y abrirlos en GitHub. El worker no los revisa ni los integra."));
+  } else if (!r.batchId) {
     if (r.preliminary)
       content.push(
         el(
@@ -956,9 +989,9 @@ function pauseControls() {
   }
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
   form.append(action);
-  for (const repo of new Set(["*", ...data.repos, ...data.loopRepos])) {
+  for (const repo of ["*", ...data.prRepos]) {
     const paused = data.stopped.includes(repo);
-    const title = repo === "*" ? "Orquestador completo" : repo + (data.repos.includes(repo) ? "" : " · Loops");
+    const title = repo === "*" ? "Orquestador completo" : repo + (readOnly(repo) ? " · Loops y PRs" : "");
     const text = paused ? "Reanudar" : "Pausar";
     const control = Object.assign(el("button", "btn", text), {
       type: "submit", name: "scope", value: repo,
@@ -1040,7 +1073,7 @@ function healthDetail() {
     ] : []),
     ...(data.quota ? [
       el("h3", "", "Límites de revisión"),
-      el("p", "", "Cupo local del orquestador. Cada sesión de Claude cuenta, incluidos los reintentos."),
+      el("p", "", "El cupo cuenta intentos de lote, incluidos los reintentos. Cada lote puede usar varias llamadas por CLI."),
       ...(data.quota.nextAt ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))] : []),
       reviewControls(),
     ] : []),
@@ -1048,7 +1081,7 @@ function healthDetail() {
       el("h3", "", "Alta de proyectos"), fields(...Object.entries(data.onboarding)),
     ] : []),
     el("h3", "", "Sincronización con GitHub"),
-    fields(...data.repos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
+    fields(...data.prRepos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
     el(
       "p",
       "",
@@ -1056,9 +1089,11 @@ function healthDetail() {
     ),
   );
 }
-function showStatus() {
-  const stamps = data.stamps.filter(selectedRepo);
-  const n = $("repo").value ? 1 : data.repos.length;
+const repoChoices = () =>
+  location.hash === "#loops" ? data.loopRepos : location.hash === "#releases" ? data.repos : data.prRepos;
+function showStatus(choices = repoChoices()) {
+  const stamps = data.stamps.filter((s) => choices.includes(s.repo) && selectedRepo(s));
+  const n = $("repo").value ? 1 : choices.length;
   const last = stamps.map((s) => s.stamp).sort()[0];
   $("stamp").textContent = !n
     ? "Sin proyectos habilitados"
@@ -1086,25 +1121,27 @@ function display() {
   $("batch-rule").textContent = batchRule();
   byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
+  currentBatches = latestBatches(data.batches);
   prSearch = new Map(
     data.rows.map((r) => [
       key(r.repo, r.num),
       [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch].join(" ").toLowerCase(),
     ]),
   );
-  batchSearch = new Map(
-    data.batches.map((b) => {
-      const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
-      for (const i of b.items) {
-        const r = byPR.get(key(b.repo, i.pr));
-        terms.push("#" + i.pr, i.sha, r?.sha === i.sha ? r.title : "");
-      }
-      return [b.id, terms.join(" ").toLowerCase()];
-    }),
-  );
+  const indexBatch = (b) => {
+    const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
+    for (const i of b.items) {
+      const r = byPR.get(key(b.repo, i.pr));
+      terms.push("#" + i.pr, i.sha, i.primary?.model, r?.sha === i.sha ? r.title : "");
+    }
+    return terms.join(" ").toLowerCase();
+  };
+  batchSearch = new Map();
+  for (const b of data.batches) batchSearch.set(b, indexBatch(b));
+  for (const b of currentBatches) if (!batchSearch.has(b)) batchSearch.set(b, indexBatch(b));
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
-  const choices = loops ? data.loopRepos : data.repos;
+  const choices = repoChoices();
   const previous = $("repo").value;
   $("repo").replaceChildren(new Option("Todos los proyectos", ""), ...choices.map(r => new Option(r, r)));
   if (choices.includes(previous)) $("repo").value = previous;
@@ -1119,8 +1156,8 @@ function display() {
   $("loop-panel").hidden = $("loop-settings").hidden = !loops;
   $("new").hidden = loops;
   $("metrics").hidden = section() !== "#prs";
-  $("publication").hidden = section() === "#prs" || loops;
   const repo = $("repo").value;
+  $("publication").hidden = section() === "#prs" || loops || readOnly(repo);
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
   const target = $("target").value;
@@ -1128,7 +1165,7 @@ function display() {
   if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
   $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
-  showStatus();
+  showStatus(choices);
   if (loops) {
     loopPanel.display();
   } else if (!releases) {
