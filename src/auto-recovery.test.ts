@@ -189,6 +189,7 @@ function returnedCommit(
   failed = hash("a"),
 ) {
   const api = worker.client(repo);
+  const descriptions: string[] = [];
   worker.client = () => async (path, method, data) => {
     if (path.startsWith("git/matching-refs/"))
       return [
@@ -204,20 +205,29 @@ function returnedCommit(
             " ok\nClaude-Session: https://claude.ai/code/session_new",
         },
         parents: [{ sha: b.base_sha }],
-        files: [{ filename: "src/app.ts", patch }],
+        files: [{ filename: "src/app.ts", patch, additions: 1, deletions: 1 }],
         stats: { total: 15 },
       };
     if (path.startsWith("compare/" + b.base_sha + "..." + failed))
       return {
         base_commit: { sha: b.base_sha },
         files: [
-          { filename: "src/app.ts", patch: "@@ -1 +1 @@\n-old\n+broken" },
+          {
+            filename: "src/app.ts",
+            patch: "@@ -1 +1 @@\n-old\n+broken",
+            additions: 1,
+            deletions: 1,
+          },
         ],
       };
     if (path.startsWith("pulls?state=all")) return [];
-    if (path === "pulls" && method === "POST") return { number: 277 };
+    if (path === "pulls" && method === "POST") {
+      descriptions.push((data as { body: string }).body);
+      return { number: 277 };
+    }
     return api(path, method, data);
   };
+  return descriptions;
 }
 
 function checkingBatch(conclusion: "failure" | "success") {
@@ -309,15 +319,20 @@ test("an unchanged repair cannot open a PR and a corrected one must still pass C
     runs.push(failedRun);
     await worker.tick([repo]);
     const [b] = worker.all();
-    returnedCommit(
+    const descriptions = returnedCommit(
       worker,
       b,
       "@@ -2 +2 @@\n-old\n+" + (changed ? "fixed" : "broken"),
     );
     await worker.step(b);
     expect(calls).toHaveLength(1);
+    expect(calls[0].integration_notes).toContain("Stitch-Note:");
     expect(b.state).toBe(changed ? "checking" : "hold");
     expect(b.pr).toBe(changed ? 277 : undefined);
+    if (changed) {
+      expect(descriptions[0]).toContain("/actions/runs/50182275271/attempts/1");
+      expect(descriptions[0]).toContain("Se ajustó el parche original");
+    } else expect(descriptions).toEqual([]);
     if (!changed) expect(b.reviewVerdict).not.toBe("ok");
   }
 });
