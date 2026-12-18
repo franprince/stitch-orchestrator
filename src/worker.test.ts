@@ -419,3 +419,167 @@ test("paginate reviews past 100 external entries and fail closed on cap overflow
   expect(apiErr.isMerged()).toBeFalse();
 });
 
+test("plan caps concurrent API calls at 5, preserves deterministic order and file conflict exclusions", async () => {
+  let inFlight = 0,
+    maxInFlight = 0;
+  const fetched: string[] = [];
+  const list = Array.from({ length: 15 }, (_, i) => ({
+    number: i + 1,
+    state: "open",
+    title: "PR " + (i + 1),
+    created_at: "2026-01-01T00:00:00Z",
+    draft: false,
+    changed_files: 1,
+    additions: 10,
+    deletions: 0,
+    base: { ref: "develop" },
+    head: {
+      ref: "stitch/" + (i + 1),
+      sha: (i + 1).toString(16).padStart(40, "0"),
+      repo: { full_name: "franprince/" + repo },
+    },
+  }));
+  // PR 2 conflicts with PR 1 on src/shared.ts; PR 4 conflicts with PR 3;
+  // PR 6..8 are valid so chunk 2 completes the 5-PR batch and chunk 3 is skipped.
+  const filesByPr = (n: number) => {
+    if (n === 1 || n === 2) return [{ filename: "src/shared.ts", patch: "+" }];
+    if (n === 3 || n === 4) return [{ filename: "src/other.ts", patch: "+" }];
+    return [{ filename: `src/f${n}.ts`, patch: "+" }];
+  };
+  const w = new Worker(new Queue(), () => async (path) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    fetched.push(path);
+    // Reverse delay within each chunk so higher-numbered PRs finish first,
+    // verifying that selection still follows original queue order.
+    const n = Number(path.split("/")[1]) || 0;
+    await Bun.sleep(Math.max(1, 10 - (n % 5) * 2));
+    inFlight--;
+    if (path.startsWith("pulls?")) return list;
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    if (path.includes("/files?")) return filesByPr(n);
+    return list[n - 1];
+  });
+  const plan = await w.plan(repo);
+  expect(maxInFlight).toBe(5);
+  expect(plan?.items.map((i) => i.pr)).toEqual([1, 3, 5, 6, 7]);
+  // Chunk 3 (PRs 11..15) must never be fetched once chunk 2 fills batchSize=5.
+  expect(fetched.some((p) => /^pulls\/1[1-5]/.test(p))).toBeFalse();
+});
+test("plan rotates offset across ineligible windows and skips /files when metadata fails", async () => {
+  const fetched: string[] = [];
+  const list = Array.from({ length: 20 }, (_, i) => ({
+    number: i + 1,
+    state: "open",
+    title: "PR " + (i + 1),
+    created_at: "2026-01-01T00:00:00Z",
+    draft: false,
+    changed_files: i < 15 ? 50 : 1,
+    additions: 10,
+    deletions: 0,
+    base: { ref: "develop" },
+    head: {
+      ref: "stitch/" + (i + 1),
+      sha: (i + 1).toString(16).padStart(40, "0"),
+      repo: { full_name: "franprince/" + repo },
+    },
+  }));
+  const w = new Worker(new Queue(), () => async (path) => {
+    fetched.push(path);
+    if (path.startsWith("pulls?")) return list;
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    const n = Number(path.split("/")[1]);
+    return path.includes("/files?")
+      ? [{ filename: `src/f${n}.ts`, patch: "+" }]
+      : list[n - 1];
+  });
+  expect(await w.plan(repo)).toBeUndefined();
+  expect(fetched.some((p) => p.includes("/files?"))).toBeFalse();
+  const second = await w.plan(repo);
+  expect(second?.items.map((i) => i.pr)).toEqual([16, 17, 18, 19, 20]);
+});
+test("plan aborts between chunks when ReviewControls pauses the repository", async () => {
+  const fetched: string[] = [];
+  const list = Array.from({ length: 10 }, (_, i) => ({
+    number: i + 1,
+    state: "open",
+    title: "PR " + (i + 1),
+    created_at: "2026-01-01T00:00:00Z",
+    draft: false,
+    changed_files: 50,
+    additions: 10,
+    deletions: 0,
+    base: { ref: "develop" },
+    head: {
+      ref: "stitch/" + (i + 1),
+      sha: (i + 1).toString(16).padStart(40, "0"),
+      repo: { full_name: "franprince/" + repo },
+    },
+  }));
+  const w = new Worker(new Queue(), () => async (path) => {
+    fetched.push(path);
+    if (path.startsWith("pulls?")) return list;
+    const n = Number(path.split("/")[1]);
+    if (n === 5) {
+      w.controls.change(
+        new URLSearchParams({
+          action: "stop",
+          scope: repo,
+          revision: String(w.controls.read().revision),
+        }),
+        [repo],
+      );
+    }
+    return list[n - 1];
+  });
+  await expect(w.plan(repo)).rejects.toThrow("pausa");
+  expect(fetched.some((p) => /^pulls\/([6-9]|10)/.test(p))).toBeFalse();
+});
+test("plan ignores chunk rejections after batch completion but propagates earlier failures", async () => {
+  const makeList = () =>
+    Array.from({ length: 5 }, (_, i) => ({
+      number: i + 1,
+      state: "open",
+      title: "PR " + (i + 1),
+      created_at: "2026-01-01T00:00:00Z",
+      draft: false,
+      changed_files: 1,
+      additions: 10,
+      deletions: 0,
+      base: { ref: "develop" },
+      head: {
+        ref: "stitch/" + (i + 1),
+        sha: (i + 1).toString(16).padStart(40, "0"),
+        repo: { full_name: "franprince/" + repo },
+      },
+    }));
+  const list = makeList();
+  let failPr = 4;
+  const w = new Worker(new Queue(), () => async (path) => {
+    if (path.startsWith("pulls?")) return list;
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    const n = Number(path.split("/")[1]);
+    if (n === failPr) throw Error("transient failure on #" + n);
+    return path.includes("/files?")
+      ? [{ filename: `src/f${n}.ts`, patch: "+" }]
+      : list[n - 1];
+  });
+  // Configure batchSize=2 so PRs 1 & 2 complete the batch before PR 4's rejection.
+  w.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(w.controls.read().revision),
+      limit: "6",
+      batchSize: "2",
+    }),
+    [repo],
+  );
+  const ok = await w.plan(repo);
+  expect(ok?.items.map((i) => i.pr)).toEqual([1, 2]);
+  // Failure on PR 2 (before batch completion) must propagate.
+  failPr = 2;
+  await expect(w.plan(repo)).rejects.toThrow("transient failure on #2");
+});

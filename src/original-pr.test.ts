@@ -79,6 +79,9 @@ function sandbox(adjust = false) {
     proposed: "adjusted",
     applied: "original",
     mergedHead: source,
+    mergedBase: base,
+    ancestor: true,
+    result: sha("e"),
   };
   const writes: string[] = [],
     calls: any[] = [],
@@ -113,6 +116,8 @@ function sandbox(adjust = false) {
     if (method) writes.push(method + " " + path);
     if (path === "branches/develop") return { commit: { sha: config.base } };
     if (path === "pulls/23") return structuredClone(pr);
+    if (path === "pulls?state=open&base=develop&per_page=100&page=1")
+      return [pr];
     if (path === "pulls/23/files?per_page=100") return [file(config.applied)];
     if (path.startsWith("pulls/23/reviews?"))
       return config.changes
@@ -130,7 +135,7 @@ function sandbox(adjust = false) {
       return [
         {
           ref: "refs/heads/claude/stitch-" + current.id,
-          object: { sha: sha("e") },
+          object: { sha: config.result },
         },
       ];
     if (path === "commits/" + sha("e"))
@@ -153,8 +158,14 @@ function sandbox(adjust = false) {
     if (path === "git/commits/" + pr.merge_commit_sha)
       return {
         sha: pr.merge_commit_sha,
-        parents: [{ sha: base }, { sha: config.mergedHead }],
+        parents: [{ sha: config.mergedBase }, { sha: config.mergedHead }],
         tree: { sha: config.merge },
+      };
+    if (path === "compare/" + sha("1") + "..." + base + "?per_page=1")
+      return {
+        base_commit: { sha: sha("1") },
+        merge_base_commit: { sha: config.ancestor ? sha("1") : sha("9") },
+        status: config.ancestor ? "ahead" : "diverged",
       };
     if (path === "compare/" + base + "..." + pr.head.sha + "?per_page=1")
       return {
@@ -304,6 +315,130 @@ test("equal merge trees keep the original SHA and require fresh, successful CI o
     "POST issues/23/labels",
     "PUT pulls/23/merge",
   ]);
+});
+
+test("a stale PR base can catch up without losing the review or changing the source", async () => {
+  const s = sandbox();
+  s.pr.base.sha = s.config.mergedBase = sha("1");
+  expect(await s.step()).toMatchObject({
+    state: "awaiting",
+    reviewVerdict: "ok",
+    head: sha("e"),
+  });
+  s.pr.base.sha = s.config.mergedBase = base;
+  expect(await s.step()).toMatchObject({ state: "checking", head: source });
+  expect(s.writes).toEqual([]);
+  expect(s.calls).toEqual([]);
+});
+
+test("persistent lag refreshes the PR with the reviewed tree and waits for a new test merge and CI", async () => {
+  const s = sandbox();
+  s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
+  await s.step();
+  expect(s.writes).toEqual([]);
+  expect(await s.step()).toMatchObject({ state: "checking", head: corrected });
+  expect(s.commits).toMatchObject([{ tree, parents: [source, base] }]);
+  expect((await s.step()).state).toBe("checking");
+  expect(s.writes).toEqual([
+    "POST git/commits",
+    "PATCH git/refs/heads/" + branch,
+  ]);
+  s.pr.base.sha = base;
+  await s.step();
+  expect(s.writes).toHaveLength(2);
+  s.config.mergedBase = base;
+  await s.step();
+  expect(s.writes.at(-1)).toBe("POST issues/23/labels");
+  s.runs.push(s.run(42));
+  expect((await s.step()).state).toBe("closing");
+  expect((await s.step()).state).toBe("done");
+  expect(s.calls).toEqual([]);
+});
+
+test("stale metadata cannot authorize changes after drift or failed verification", async () => {
+  for (const issue of [
+    "base",
+    "source",
+    "ref",
+    "review",
+    "ancestor",
+    "parent",
+    "label",
+  ]) {
+    const s = sandbox();
+    s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
+    await s.step();
+    if (issue === "base") s.config.base = sha("9");
+    if (issue === "source") s.pr.head.sha = sha("9");
+    if (issue === "ref") s.config.result = sha("9");
+    if (issue === "review") s.config.changes = true;
+    if (issue === "ancestor") s.config.ancestor = false;
+    if (issue === "parent") s.config.mergedHead = sha("9");
+    if (issue === "label") s.pr.labels.push({ name: "rejected" });
+    await s.step();
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a held approved result resumes once across restarts even at quota, only on its reviewed base", async () => {
+  for (const guard of [
+    "ok",
+    "lagging",
+    "expired",
+    "pending",
+    "base",
+    "newer",
+    "paused",
+    "ref",
+    "source",
+    "blocked",
+  ]) {
+    const s = sandbox();
+    const w = s.boot();
+    const b = s.latest();
+    b.head = sha("e");
+    b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
+    if (guard === "expired") b.started -= 7200001;
+    if (guard === "lagging")
+      s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
+    if (guard === "pending") w.requests.enqueue({ repo, num: 23, sha: source });
+    b.recovery = [{ pr: 23, sha: source, status: "waiting", reason: "old" }];
+    b.recoveryChecked = Date.now();
+    w.save(b, "waiting", "Inputs changed");
+    w.controls.change(new URLSearchParams("action=save&revision=0&limit=1"), [
+      repo,
+    ]);
+    if (guard === "base") s.config.base = sha("9");
+    if (guard === "source") s.pr.head.sha = sha("9");
+    if (guard === "ref") s.config.result = sha("9");
+    if (guard === "paused")
+      w.controls.change(
+        new URLSearchParams("action=stop&revision=1&scope=" + repo),
+        [repo],
+      );
+    if (guard === "newer") w.save({ ...b, id: "next" }, "done");
+    await w.tick([repo]);
+    await s.boot().tick([repo]);
+    if (guard === "lagging") {
+      expect(s.latest()).toMatchObject({ state: "awaiting", head: b.head });
+      await s.boot().tick([repo]);
+      expect(s.commits).toHaveLength(1);
+    }
+    const result = s.boot().findById(b.id)!;
+    if (guard === "ok" || guard === "lagging") {
+      expect(result).toMatchObject({
+        state: "checking",
+        pr: 23,
+        started: b.started,
+      });
+      expect(result.recovery).toBeUndefined();
+    } else {
+      expect(result.state).toBe("waiting");
+      expect(s.writes).toEqual([]);
+    }
+    expect(s.calls).toEqual([]);
+    expect(w.budget([repo]).remaining).toBe(0);
+  }
 });
 
 test("an invalid label guard pauses the attempt before writing a branch or opening another PR", async () => {

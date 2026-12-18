@@ -197,6 +197,20 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .resolution-options .resolution-option:last-child :is(strong,.icon), .btn.discard { color: var(--pink) }
 .resolution-panel .dialog-actions { flex-wrap: wrap }
 .resolution-panel > a { overflow-wrap: anywhere }
+#detail:has(.conflict-preview) { width: min(760px, 100% - 28px) }
+.conflict-preview .fields { margin-bottom: 14px }
+.conflict-block { margin-top: 18px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden }
+.conflict-block > strong { display: block; padding: 10px 14px; font-size: 13px; background: #20212e }
+.conflict-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.conflict-sides > div + div { border-left: 1px solid var(--border) }
+.conflict-block section { background: #142826; color: var(--green) }
+.conflict-block :is(section, .conflict-sides > div, details) { padding: 12px 14px; font-size: 12px }
+.conflict-block details { border-top: 1px solid var(--border); color: var(--muted) }
+.conflict-block pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 0; font: 12px/1.6 monospace; tab-size: 2 }
+@media(max-width: 590px) {
+  .conflict-sides { grid-template-columns: minmax(0, 1fr) }
+  .conflict-sides > div + div { border-left: none; border-top: 1px solid var(--border) }
+}
 dialog .review-action + .review-action { margin-left: 14px }
 .claude:has(.purple) { border-color: #6f58a7; background: #28203f }
 .level { font-size: 11px; line-height: 1.55; font-weight: 530; white-space: nowrap; flex: none; color: var(--accent) }
@@ -237,10 +251,9 @@ dialog .merge-action { margin-top: 16px }
 .review-action .icon { width: 14px; height: 14px }
 .review-action.queued { color: var(--blue) }
 dialog .review-action { margin-top: 16px }
-.association { display: grid; gap: 4px; justify-items: start; text-align: left; font-size: 12px }
+.association { display: grid; gap: 4px; justify-items: start; text-align: left; font-size: 12px; color: var(--muted) }
 .pr-review { display: grid; grid-template-columns: 1fr .92fr 1.13fr; gap: 8px; justify-items: start; align-items: center; font-size: 12px }
 .association .icon { width: 15px; height: 15px }
-.association { color: var(--muted) }
 .association .flex { color: var(--purple); font-weight: 550; gap: 6px; font-size: 13px }
 .association:hover span { color: var(--text) }
 .pagination { padding: 14px var(--pad); border-top: 1px solid var(--line); justify-content: space-between; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums }
@@ -425,10 +438,9 @@ dialog .orange { color: var(--orange) }
   .batch-row .project-info strong { font-size: 14px }
   .batch-row .project-icon { width: 32px; height: 32px }
   .outcome { display: flex; flex-direction: row-reverse; align-items: center; gap: 13px }
-  .pr-row { grid-template-columns: minmax(0,1fr) 116px 145px 90px 24px }
+  .pr-row { grid-template-columns: minmax(0,1fr) 116px 145px 90px 24px; row-gap: 8px }
   .pr-row .pr-review { display: flex; grid-area: 2 / 1 / auto / -1; gap: 16px; margin-left: 45px }
   .pr-row.columns .pr-review { display: none }
-  .pr-row { row-gap: 8px }
 }
 @media (max-width: 1080px) {
   .search kbd { display: none }
@@ -473,7 +485,6 @@ dialog .orange { color: var(--orange) }
   .tools { gap: 6px }
   .tools summary { padding: 0 9px }
   .search { width: 168px; gap: 6px }
-  .search kbd { display: none }
   #worker { font-size: 12px }
   .account .quiet { display: none }
   .actions .btn { padding: 0 11px; font-size: 13px }
@@ -490,7 +501,6 @@ dialog .orange { color: var(--orange) }
   :root { --gap: 14px; --pad: 16px }
   .top .wrap { flex-wrap: wrap; height: auto; gap: 0; padding-top: 13px }
   .account .demo, .account .quiet { display: inline-flex }
-  .account .demo { font-size: 9px }
   #worker::after { display: none }
   nav { order: 1; height: 49px; width: 100%; justify-content: space-between; gap: 8px; padding-inline: 2px; margin-top: 5px }
   nav a { gap: 6px }
@@ -618,7 +628,7 @@ dialog .orange { color: var(--orange) }
   dialog h2 { font-size: 20px }
 }
 @media (max-width: 412px) {
-  .tools summary span, .account .quiet, .ci a .icon { display: none }
+  .tools summary span, .ci a .icon { display: none }
   .toolbar { gap: 9px }
   .toolbar h2 { font-size: 15px }
   .switch button { padding-inline: 6px }
