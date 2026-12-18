@@ -91,9 +91,6 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
   if (!(c.stats?.total <= maxBatchLines))
     return `Tamaño del cambio inválido o superior a ${maxBatchLines} líneas.`;
 }
-export function validResult(b: Batch, c: any) {
-  return !resultError(b, c);
-}
 export function status(repo: Repo, runs: any[]) {
   const required = checks[repo];
   if (!required.length) return "hold";

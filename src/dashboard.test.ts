@@ -234,7 +234,6 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       repo,
       num: 42,
       batchId: "second",
-      batchState: "awaiting",
       reviewed: false,
     }),
   ]);

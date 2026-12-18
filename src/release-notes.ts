@@ -305,7 +305,7 @@ function fold(label: string, lines: string[]) {
     "\n\n</details>"
   );
 }
-export function renderNotes(x: Candidate, n: Notes, overview = "") {
+export function renderNotes(x: Candidate, n: Notes) {
   const url = "https://github.com/" + fullName(x.repo);
   const commit = (s: string) =>
     "[" + s.slice(0, 8) + "](" + url + "/commit/" + s + ")";
@@ -383,7 +383,7 @@ export function renderNotes(x: Candidate, n: Notes, overview = "") {
       : "") +
     "\n\n" +
     topics.join(" · ");
-  const summary = (overview || auto) + "\n\n**" + n.stats + "**";
+  const summary = auto + "\n\n**" + n.stats + "**";
   const compact =
     "El detalle completo supera el espacio de esta descripción. [Ver los commits y archivos en GitHub](" +
     comparison +

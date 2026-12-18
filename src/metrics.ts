@@ -12,7 +12,7 @@ const query = `query PRs($repo:String!,$after:String){
  commits{totalCount} reviews(first:1,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount}
  labels(first:30){nodes{name}}}
  }}}`;
-export type Row = {
+type Row = {
   repo: Repo;
   num: number;
   title: string;
@@ -90,7 +90,6 @@ export function classify(rows: Row[], history: Batch[]) {
       integrated: b?.state === "done" || r.state === "MERGED",
       batchId: b?.id,
       batch: b?.pr,
-      batchState: b?.state,
     };
   });
 }
