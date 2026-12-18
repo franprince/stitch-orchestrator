@@ -2,12 +2,14 @@ import { projects } from "./art";
 
 // Reuse the same stroke icons in the HTML and in rows created on the client.
 const paths = {
+  loops: "M12 12C9 7 7.5 6 5.5 6a6 6 0 0 0 0 12C10 18 14 6 18.5 6a6 6 0 0 1 0 12C16.5 18 15 17 12 12Z",
+  play: "M6 4l14 8-14 8z",
+  warning: "M12 3 1.8 21h20.4L12 3Zm0 6v5m0 3h.01",
   dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   stitch: "M2 7h4c6 0 6 10 12 10h4M2 17h4c6 0 6-10 12-10h4",
   workflow:
     "M3 3h5v5H3zm0 13h5v5H3zm13-7h5v6h-5zM8 5h1c5 0 1 7 7 7M8 19h1c5 0 1-7 7-7",
   info: "M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0ZM12 11v5m0-9h.01",
-  tick: "m4 12 5 5L20 6",
   pause: "M9 6v12m6-12v12",
   merge:
     "M6 8v8m0-8a2.5 2.5 0 1 0 0-5 2.5 2.5 0 1 0 0 5Zm0 8a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5ZM18 16a2.5 2.5 0 1 0 0 5 2.5 2.5 0 1 0 0-5Zm0 0C18 10 7 14 7 8",
@@ -33,7 +35,6 @@ const paths = {
   search: "M18 10.5a7.5 7.5 0 1 0-15 0 7.5 7.5 0 1 0 15 0ZM16 16l5 5",
   filters:
     "M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 0-5 0 2.5 2.5 0 1 0 5 0Zm7 10a2.5 2.5 0 1 0-5 0 2.5 2.5 0 1 0 5 0Z",
-  sort: "M12 3v17m-6-6 6 6 6-6",
   close: "M6 6l12 12M18 6 6 18",
   branch:
     "M6 3v12m0 0a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm12-6a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 0c0 7-9 3-9 9",

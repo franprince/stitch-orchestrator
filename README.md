@@ -1,16 +1,58 @@
 # Stitch Orchestrator
 
-Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado público en https://stitch.franprince.dev y /health (puerto 3180, solo lectura). Cada dos minutos comprueba un lote o busca trabajo. Procesa PRs abiertos no draft de ramas stitch/ del mismo repo hacia develop. Stitch usa develop para crear y dirigir los PRs. Como respaldo, el worker revisa cada cinco minutos los PRs abiertos de stitch/ a main en los proyectos con lotes activos y cambia su base a develop. También redirige borradores, pero espera a que estén listos para revisarlos. Deja fuera forks, ramas de release y otras ramas.
+Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado público en https://stitch.franprince.dev y /health (puerto 3180, solo lectura). Por defecto procesa hasta cuatro proyectos en paralelo, con un lote activo por proyecto. Espera 30 segundos entre ciclos con trabajo y dos minutos en reposo. Procesa PRs abiertos no draft de ramas stitch/ del mismo repo hacia develop. Stitch usa develop para crear y dirigir los PRs. Como respaldo, el worker revisa cada cinco minutos los PRs abiertos de stitch/ a main en los proyectos con lotes activos y cambia su base a develop. También redirige borradores, pero espera a que estén listos para revisarlos. Deja fuera forks, ramas de release y otras ramas.
 
 ## Operación
 
 - Ejecutar bun install --frozen-lockfile, bun test y bun start. Con ENABLED_REPOS vacío o sin GITHUB_TOKEN el servicio permanece en pausa. Usar bun run status para ver los lotes. No ejecutar dos workers sobre el mismo conjunto de repos.
-- Configurar ENABLED_REPOS como lista separada por comas sin espacios. BATCH_REPOS selecciona los que tienen CI para develop. RELEASE_REPOS habilita la publicación por separado. Nihongo requiere Verify de GitHub Actions. Asaichi requiere cuatro checks. Spoty requiere verify. Brave requiere Koma tests. En los cuatro proyectos se omiten los jobs de PR para ramas stitch/.
+- Configurar ENABLED_REPOS como lista separada por comas sin espacios. BATCH_REPOS selecciona los que tienen CI para develop. RELEASE_REPOS habilita la publicación por separado. Nihongo requiere Verify de GitHub Actions. Asaichi requiere cuatro checks. Spoty requiere verify. Brave requiere Koma tests. Los PRs de ramas stitch/ esperan la revisión para ejecutar esos jobs.
 - Usar un token fine-grained limitado a los proyectos autorizados con Contents y Pull requests de lectura y escritura, Actions y Metadata de lectura. No habilitar administración ni permisos de workflows. El worker no crea ni modifica workflows. Mantener los tokens fuera del control de versiones.
 - Por repo configurar el prefijo en mayúsculas sustituyendo guiones por guiones bajos, seguido de _ROUTINE_ID y _ROUTINE_TOKEN. Las Routines de Claude reciben mode=batch, id, repository, base, base_sha, items con pr y head_sha, attempt y previous_pr si corresponde. Devuelven una rama claude/stitch-<id> con un solo commit sobre base_sha. Asunto Stitch-Result: <id> ok o blocked y trailer Claude-Session. La comprobación del trailer es de correlación, no una firma.
-- El worker agrupa por defecto hasta cinco PRs sin archivos compartidos. Un PR puede ir solo tras una hora. Se excluyen rutas sensibles según la lista de src/candidate.ts. El resultado debe tocar el mismo conjunto de archivos salvo la excepción verificada de un test equivalente descrita abajo. Claude revisa y corrige, el CI ejecuta los tests. Un fallo del check esperado admite una reconstrucción. El cupo global abarca una ventana móvil de 24 horas e incluye los reintentos y las recuperaciones. El panel privado muestra uso y próximo cupo en Estado del servicio. El límite es local y no mide el crédito disponible en Claude Max.
+- El worker agrupa por defecto hasta cinco PRs sin archivos compartidos. Por defecto, un PR puede ir solo tras una hora. Se excluyen rutas sensibles según la lista de src/candidate.ts. El resultado debe tocar el mismo conjunto de archivos salvo la excepción verificada de un test equivalente descrita abajo. Claude revisa y corrige, el CI ejecuta los tests. Un fallo del check esperado admite una reconstrucción. El cupo global abarca una ventana móvil de 24 horas e incluye los reintentos y las recuperaciones. El panel privado muestra uso y próximo cupo en **Worker → Cupo de revisiones**. El límite es local y no mide el crédito disponible en Claude Max.
 - Solo se integra en develop con SHA comprobado, check requerido exitoso, estado clean y sin revisiones que pidan cambios. Se vuelven a comprobar las fuentes antes del squash y antes de cerrar cada PR original. GitHub no ofrece una transacción atómica para esas operaciones. La recuperación automática separa los PRs de un lote en pausa. Un PR de integración pendiente bloquea nuevos lotes del mismo repo salvo cuando se verifica que corresponde al intento que se está reemplazando. Los PRs reemplazados se conservan para diagnóstico.
 - La CLI bun run sync y bun run review conserva el piloto individual sin escritura de ramas. No usar simultáneamente con el worker.
+
+## Merge del PR original
+
+En un lote de un solo PR, el worker sigue validando la sesión de Claude, el commit sobre `develop`, los archivos y las revisiones. Si el proyecto admite CI por etiqueta y todavía no hay un PR de integración para ese intento, hace squash del **PR original**. GitHub lo marca como integrado. Se conservan su título, su descripción y la conversación.
+
+- Si el [merge de prueba de GitHub](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) sobre la base revisada tiene el mismo árbol Git que el resultado de Claude, el PR conserva su commit.
+- Si GitHub muestra una base anterior pero `develop` sigue en el commit revisado, el lote pasa a **Validando base**. El worker vuelve a comprobarlo en el siguiente ciclo. Si el desfase persiste y puede verificar la ascendencia y los dos padres del merge de prueba, sincroniza el PR con un commit que contiene el árbol aprobado y tiene como padres el commit original y la base revisada. Antes de solicitar CI exige un merge de prueba actualizado. Si cambió el PR o avanzó `develop`, la aprobación anterior no habilita el merge.
+- Un intento individual en espera por `Inputs changed` que conserva el resultado aprobado puede retomar la validación una vez dentro del plazo de dos horas. Se comprueban el último intento, la sesión, el resultado, el PR y la base. Se conserva el consumo original del cupo.
+- Si hay ajustes o un conflicto resuelto, se agrega un commit con el árbol aprobado. Su primer padre es el SHA original. Si la rama quedó atrás, se incorpora la base revisada como segundo padre. La actualización de la rama es [fast-forward](https://docs.github.com/en/rest/git/refs#update-a-reference). Un cambio concurrente obliga a volver a comprobar el PR.
+- Antes del merge, el worker comprueba el árbol resultante, la base, el SHA final, las revisiones, los checks y el estado limpio. Una etiqueta de rechazo, el auto-merge externo o una inspección obligatoria impiden la integración directa. El mapa muestra la rama original y enlaza la corrección cuando la hay.
+- Los lotes de varios PRs, los que ya abrieron un PR de integración y los proyectos con el workflow anterior siguen usando el PR de integración. El orquestador conserva su propio flujo manual.
+
+### Activación por proyecto
+
+Incorporá en `develop` el [parche de CI del proyecto](tools/single-pr-ci/) y desplegá el worker. Los parches se aplican desde la raíz del proyecto con `git apply /ruta/al/orquestador/tools/single-pr-ci/PROYECTO.patch`. El worker detecta la configuración en el SHA de la base de cada lote. El token del worker conserva sus permisos y el worker nunca modifica workflows.
+
+Para proyectos nuevos, agregá `types: [opened, synchronize, reopened, labeled]` al evento `pull_request` y usá esta condición en cada job de PR.
+
+```yaml
+if: >-
+  ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
+  && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
+  && github.event.pull_request.head.repo.full_name == github.repository) }}
+```
+
+El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para disparar el [evento de GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). La etiqueta por sí sola nunca autoriza un merge. Hace falta una ejecución nueva del workflow previsto para ese PR, base, rama y SHA, con todos los jobs obligatorios exitosos. El reintento de Opus usa el SHA que falló y vuelve a aplicar la etiqueta tras publicar la corrección. Para probar el flujo sin servicios externos ejecutá `bun --no-env-file test src/original-pr.test.ts`.
+
+## CI de respaldo en la PC
+
+Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos, las releases y los PRs sin revisión quedan fuera del respaldo.
+
+## Corrección de CI
+
+El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de iniciar la integración y antes del merge.
+
+Si el fallo ya existe al armar el lote, Opus recibe el PR por separado sin esperar el plazo de agrupación. Si aparece después, el lote pasa a **Corrección en cola** y conserva los SHA y los límites de sesiones. El pedido de corrección mantiene `mode=batch` y añade `ci_fix` con la instrucción y los PRs, SHA, ejecuciones, intentos y enlaces afectados en `source_failures`. Para corregir el CI de una integración también se conserva `previous_pr`. Los logs no se incluyen en el pedido.
+
+La corrección debe cambiar el parche dentro del alcance original. Si la solución exige otros archivos, la rutina debe devolver `blocked`. Un cambio de SHA o de numeración de líneas por sí solo no cuenta como corrección. Solo se da por atendido el intento de CI de origen enviado a Opus. Un nuevo fallo frena la integración otra vez. Siempre se exige CI exitoso sobre el candidato.
+
+En modo `codex`, la CLI revisa el parche corregido. En modo `github`, un fallo de CI también interrumpe la espera de una revisión remota. Después de comprobar la corrección de Opus, el worker exige las revisiones del SHA de cada PR original antes de publicar la corrección o abrir el PR de integración.
+
+El panel muestra **Corrigiendo CI** mientras trabaja Opus. El detalle del lote enlaza la ejecución de origen. **Revisión OK** indica el veredicto de código. El resultado de CI figura en el paso de integración.
 
 ## Alta de un proyecto
 
@@ -18,17 +60,39 @@ El alta se inicia al incluir un nuevo repo de franprince en ENABLED_REPOS y BATC
 
 1. Incorporar el repo al alcance de la credencial de GitHub. Configurar sus dos rutinas de Claude Code y su workspace de Loop. Por ejemplo, para mi-proyecto se usan MI_PROYECTO_ROUTINE_ID, MI_PROYECTO_ROUTINE_TOKEN, MI_PROYECTO_OPUS_ROUTINE_ID, MI_PROYECTO_OPUS_ROUTINE_TOKEN y MI_PROYECTO_STITCH_WORKSPACE.
 2. En Stitch Loop, elegir Context → Code → menú del repo → Edit base branch → develop. La selección fija tanto el punto de partida de las tareas como el destino de sus PRs. Si queda en blanco, Loop hereda la rama predeterminada de GitHub. El alta publica además un contexto con las reglas de integración una vez por versión y espacio.
-3. El worker comprueba propietario, estado, main y workflows antes de cambiar GitHub. Se espera un workflow activo ci.yml con el job Verify. Para elegir otro usar MI_PROYECTO_CI_WORKFLOW y MI_PROYECTO_CI_JOBS con nombres separados por comas. La validación conservadora exige pull_request con branches que incluya develop y la condición `if: ${{ !startsWith(github.head_ref, 'stitch/') }}` en los jobs de PR. Separar los jobs exclusivos de push. Proteger también los eventos push de ramas de trabajo y limitar producción a main en el proveedor.
+3. El worker comprueba propietario, estado, main y workflows antes de cambiar GitHub. Se espera un workflow activo ci.yml con el job Verify. Para elegir otro usar MI_PROYECTO_CI_WORKFLOW y MI_PROYECTO_CI_JOBS con nombres separados por comas. La validación exige pull_request con branches que incluya develop y la condición de [CI por etiqueta](#activación-por-proyecto) o la anterior `if: ${{ !startsWith(github.head_ref, 'stitch/') }}` en los jobs de PR. Separar los jobs exclusivos de push. Proteger también los eventos push de ramas de trabajo y limitar producción a main en el proveedor.
 4. Si falta develop se crea a partir de main, sin reescribir ramas existentes. El alta comprueba que develop sea predeterminada e intenta fijarla si aún es main. Si GitHub requiere permisos de administración ejecutar localmente `bun run onboard franprince/mi-proyecto` con gh autenticado y los mismos ajustes de CI. El comando valida, configura la rama y migra los PRs. El token de administración local queda fuera del VPS. La verificación se repite cada diez minutos hasta completarse.
-5. Revisar Estado del servicio → Alta de proyectos. El worker redirige los PRs existentes por páginas, valida origen y SHA antes de cambiarlos y solo admite lotes con ambas rutinas configuradas. Los proyectos nuevos comparten el cupo automáticamente. Las releases requieren implementar el monitor de producción en src/releases.ts y habilitar el proyecto explícitamente. El alta por sí sola no despliega a producción.
+5. Revisar Worker → Alta de proyectos. El worker redirige los PRs existentes por páginas, valida origen y SHA antes de cambiarlos y solo admite lotes con ambas rutinas configuradas. Los proyectos nuevos comparten el cupo automáticamente. Las releases requieren implementar el monitor de producción en src/releases.ts y habilitar el proyecto explícitamente. El alta por sí sola no despliega a producción.
+
+### Verificar las rutinas de integración
+
+Al dar de alta o renombrar un proyecto, revisá **Repository** e **Instructions** en las dos rutinas de integración de Claude (Sonnet y Opus). Seleccioná únicamente el nombre actual de GitHub. Para Brave, el worker conserva la clave `brave-video-downloader` y envía `franprince/video-downloader-plugin`. Las rutinas independientes de revisión y validación usan [otro protocolo](tools/cloud-review.md).
+
+El primer comando genera las instrucciones con el nombre canónico y el máximo de PRs que admite el worker. El segundo compara el repositorio seleccionado en Claude y una copia del texto de **Instructions** con esos valores. Ignora diferencias de espacios y saltos de línea. Ambos comandos son locales y no disparan sesiones.
+
+```sh
+bun --no-env-file tools/batch-routine.ts brave-video-downloader
+bun --no-env-file tools/batch-routine.ts brave-video-downloader --check franprince/video-downloader-plugin < instrucciones.txt
+```
 
 ## Límites y pausa
 
-En **Worker → Límites de revisión → Máximo de PRs por lote**, elegí de 1 a 15 y pulsá **Guardar**. El valor inicial es 5, también en instalaciones anteriores. El ajuste se guarda en SQLite y rige para los lotes nuevos de todos los proyectos sin reiniciar el worker. Los lotes en curso y sus reintentos conservan los PRs originales. Cada intento consume una sesión, independientemente de cuántos PRs incluya.
+Abrí **Worker** en la barra superior o **Loops → Configuración**. Ambas opciones abren el mismo panel. **Guardar cambios** aplica los valores sin reiniciar el worker y respeta las pausas. El servidor guarda los controles en una sola transacción de SQLite. Si otra pestaña los cambió, revisá los valores actuales antes de guardar otra vez.
 
-En el panel privado, abrir el indicador del worker y buscar Límites de revisión. El límite global se guarda en la tabla review_controls de SQLite. La instalación nueva comienza con seis sesiones en 24 horas hasta que el propietario fije un valor. Se puede cambiar sin reiniciar. Cada proyecto puede tener un máximo adicional. Un campo vacío mantiene el reparto automático y un cero detiene las revisiones nuevas de ese proyecto.
+| Ajuste | Inicial | Rango | Alcance |
+| --- | --- | --- | --- |
+| Tareas simultáneas de Stitch | 5 | 1–20 | Envíos desde la cola local de Loops para todos los proyectos con conexión |
+| Lotes simultáneos | 4 | 1–4 | Un lote activo por proyecto hasta completar el límite global |
+| Máximo de PRs por lote | 5 | 1–15 | PRs compatibles en una revisión nueva |
+| Con trabajo | 30 s | 15–120 s | Espera entre ciclos cuando hay lotes activos, trabajo pendiente con turno o releases en curso |
+| En reposo | 120 s | 30–240 s | Espera entre ciclos cuando no hay trabajo. Debe ser igual o mayor que el intervalo con trabajo |
+| PR individual | 60 min | 0–120 min | Desde la creación del PR. El valor 0 elimina la espera de agrupación |
 
-Guardar mantiene el estado actual. Pausar frena nuevas sesiones sin cambiar límites, interrumpir lotes activos ni detener releases. Guardar y reanudar aplica los valores y solicita un ciclo inmediato. Si el worker ya está ocupado, el ciclo espera a que termine. Conserva el historial y permite despachar las recuperaciones aptas cuando les toca el turno. Un cupo agotado requiere aumentar el límite o esperar a que venzan las sesiones. El panel muestra el cupo local, independiente del consumo de Claude Max.
+Los límites guardados, incluidos los de Loops, se conservan al actualizar. Los valores iniciales se aplican solo cuando falta un ajuste. Al bajar el paralelismo se dejan terminar las tareas y lotes activos. Los lotes en revisión, CI, merge o cierre reservan turno y sus reintentos conservan los PRs originales. La pausa completa de un proyecto libera su turno y conserva el lote y el cupo consumido. Los ciclos del worker no se superponen. La sincronización del panel con GitHub y la consulta de Loops tienen sus propios intervalos.
+
+En **Cupo de revisiones** se guarda el límite de intentos en una ventana móvil de 24 horas. Una instalación nueva comienza con seis sesiones. Cada intento consume una sesión, independientemente de cuántos PRs incluya. El campo por proyecto admite un máximo adicional. Vacío conserva el reparto automático y cero frena las revisiones nuevas de ese proyecto.
+
+**Pausar revisiones** frena nuevas sesiones sin cambiar los límites ni interrumpir lotes activos o releases. **Guardar y reanudar** aplica los valores y solicita un ciclo inmediato. Si el worker está ocupado, el ciclo espera a que termine. Un cupo agotado requiere aumentar el límite o esperar a que venzan las sesiones. El panel muestra el cupo local, independiente del consumo de Claude Max.
 
 ### Pausa completa
 
@@ -38,26 +102,52 @@ Al reanudar, el worker comprueba los pendientes y conserva las demás pausas, in
 
 ## Selección de lotes
 
-El worker examina hasta 15 candidatos por proyecto en cada pasada. Suma los PRs compatibles hasta el máximo configurado y omite los que comparten archivos o harían que el lote supere las 2500 líneas agregadas y eliminadas o los 300 archivos. Los PRs omitidos por esos motivos quedan para otros lotes. Con dos o más PRs puede iniciar la revisión sin esperar a completar el lote. Si queda uno solo, espera a que se cumpla una hora desde la creación del PR, incluso con el máximo en 1.
+El worker examina hasta 15 candidatos por proyecto en cada pasada. Suma los PRs compatibles hasta el máximo configurado y omite los que comparten archivos o harían que el lote supere las 2500 líneas agregadas y eliminadas o los 300 archivos. Los PRs omitidos por esos motivos quedan para otros lotes. Con dos o más PRs puede iniciar la revisión sin esperar a completar el lote. Si queda uno solo, espera el plazo configurado para **PR individual** desde la creación del PR, incluso con el máximo en 1.
 
 Se atiende primero al proyecto con menos sesiones en las últimas 24 horas. Los empates se resuelven dando prioridad al que lleva más tiempo sin revisión. Cada proyecto activo conserva un primer turno. Los turnos adicionales se distribuyen por el mismo criterio. Si un proyecto no tiene PRs aptos puede quedar un turno reservado. Un fallo de CI queda en Corrección en cola hasta que tenga turno, con comprobación de las entradas antes de reintentar. Un lote activo sigue procesando su resultado aunque se agote el cupo.
 
 Los cambios de backend pasan por Opus, incluso con diffs pequeños. Se mantienen exclusiones de autenticación, pagos, migraciones, secretos, infraestructura y otras rutas sensibles. Los PRs con src/server/database.ts, src/server/importer/backup.ts o más de 1250 líneas de backend en el conjunto de cambios se revisan de forma individual hasta 2500 líneas. Tras validar su resultado, quedan en pausa para inspección con enlace al commit. Los originales siguen abiertos y el worker no hace el merge. El resto mantiene las verificaciones habituales.
+
+### Descripción del PR de integración
+
+Al abrir un PR hacia `develop`, el worker usa la [plantilla de integración](src/integration-template.md). Cada propuesta enlaza el PR y el commit revisado. El recuento de archivos y líneas corresponde al candidato final. La descripción también identifica a los revisores, los controles de CI exigidos y los intentos anteriores por fallos de CI. Los PRs ya abiertos conservan su descripción.
+
+Para indicar **qué se ajustó y por qué**, el worker compara las líneas añadidas y eliminadas de cada propuesta con las del candidato, usando los SHA del lote. Un cambio de numeración o de contexto por sí solo no cuenta como ajuste. Una comparación incompleta se marca como no verificable. En un reintento se distingue lo que cambió frente al candidato fallido de lo que cambió frente al original. Si se omitió un test equivalente, se indica la ruta y el motivo.
+
+La rutina recibe `integration_notes` en el pedido habitual. Para un resultado `ok` puede incluir en el cuerpo del commit una línea por PR, sin modificar el asunto ni el trailer de sesión.
+
+```text
+Stitch-Note: {"pr":274,"summary":"Comprueba el contador de palabras.","change":"Actualicé el texto esperado en la prueba.","reason":"El contador ya usa el singular para una palabra."}
+```
+
+Si no hubo ajustes, `change` y `reason` quedan vacíos. Cuando falta el resumen se usa el contexto disponible del PR original. Si una rutina anterior solo describe una corrección general, se presenta como explicación del lote. Si falta el motivo se indica expresamente. Estas notas no intervienen en la aprobación ni en el merge.
+
+Podés editar el texto y el orden de `{{scope}}`, `{{comparison}}`, `{{base}}`, `{{head}}`, `{{proposals}}`, `{{adjustments}}`, `{{validation}}` y `{{files}}`. El worker conserva fuera de la plantilla el identificador del lote y los SHA que usan las notas de release. Si el cuerpo supera 60 000 bytes, compacta el detalle y mantiene el enlace a la comparación completa. Para verificar la plantilla ejecutá `bun --no-env-file test src/integration-notes.test.ts`.
 
 ### Recuperación automática de lotes
 
 El worker aplica las mismas reglas a los lotes históricos y nuevos en los proyectos activos. Al encontrar un bloqueo de Claude, una revisión fuera del alcance, cambios de origen o un segundo fallo de CI, vuelve a consultar en GitHub cada PR de origen. Conserva el intento, su veredicto y sus SHA. La ficha del lote en el panel muestra el motivo y enlaza cada nueva revisión.
 
 - **Recuperación en cola.** Cada PR apto se revisa por separado con Opus, sobre la versión actual de `develop` y con el SHA vigente del PR. Se priorizan los PRs que no cambiaron y se omite la espera para agruparlos. Se respetan el turno del proyecto, las pausas, los límites de sesiones y las releases activas.
-- **Inspección manual.** Las rutas protegidas, los renombres y los cambios de datos o de backend de gran tamaño quedan fuera de la integración automática. En Nihongo, `src/components/game/session-progress.tsx` muestra el avance del ejercicio y está permitido exclusivamente en ese proyecto. Los archivos de autenticación siguen excluidos.
-- **En espera automática.** El worker comprueba periódicamente los requisitos pendientes. Si se demora la respuesta de Claude, espera la misma sesión. Ante un problema externo de CI o una revisión pendiente vuelve a consultar el PR de integración original. Una sesión de resultado incierto no se reenvía a ciegas. Los cambios solicitados, una rama ajena o un resultado inválido impiden el merge.
-- **Reemplazado.** Los PRs enviados individualmente conservan el enlace a su lote de origen. Cada revisión admite una sola recuperación individual por repositorio, número y SHA, además de la corrección habitual por CI. Si vuelve a fallar, se espera un nuevo commit. Un PR cerrado o ya integrado se omite. Los originales solo se cierran tras confirmar el merge del candidato y comprobar que siguen en la revisión esperada.
+- **Inspección manual.** Las rutas protegidas, los renombres y los cambios de datos o de backend de gran tamaño quedan fuera de la integración automática. Solo en Nihongo se admiten dos componentes de práctica de la carpeta `src/components/game/`, `session-progress.tsx` y `session-summary-card.tsx`. Los archivos de autenticación siguen excluidos.
+- **Coincidencias por nombre.** El worker reconoce las sesiones de escucha de Spoty en `src/components/explore/Sessions.tsx`, `src/components/explore/sessions.css` y `src/server/explore/sessions.ts`. El cálculo del servidor conserva la revisión de backend con Opus. En Asaichi se admiten los tests de interfaz `apps/frontend/src/features/operations/AdminPage.test.tsx` y `apps/frontend/src/__tests__/CheckoutPerformance.test.tsx`. Cada permiso se limita al proyecto y la ruta indicados. Los demás archivos del PR pasan por los controles habituales.
+- **Cambios puntuales de Asaichi.** La documentación de las indicaciones de entrega de #326 y el desplazamiento de pestañas de #332 se verifican contra [los objetos Git revisados](src/reviewed-ui.ts). El panel identifica el PR y su commit. El worker comprueba el contenido del archivo tanto en la base como en la propuesta y el resultado. Si cambia alguno, la excepción deja de valer. Las revisiones y el CI siguen siendo obligatorios.
+- **En espera automática.** Si Opus ya bloqueó un PR individual, el worker espera que cambie el commit del PR o de `develop` antes de gastar otra sesión en la misma revisión. Se puede pedir **Nueva revisión** para repetirla manualmente. Si se demora la respuesta de Claude, espera la misma sesión. Ante un problema externo de CI o una revisión pendiente vuelve a consultar el PR de integración original. Una sesión de resultado incierto no se reenvía a ciegas. Los cambios solicitados, una rama ajena o un resultado inválido impiden el merge.
+- **Reemplazado.** Los PRs enviados individualmente conservan el enlace a su lote de origen. Cada revisión admite una sola recuperación automática por repositorio, número y SHA, además de la corrección habitual por CI. Si vuelve a fallar, se espera un nuevo commit o una revisión manual de un fallo conocido. Un PR cerrado o ya integrado se omite. La recuperación automática solo cierra los originales tras confirmar el merge del candidato y comprobar que siguen en la revisión esperada.
 
 La reserva queda en la misma transacción de SQLite que el lote nuevo, antes de contactar con Claude. Para seguirla en Dokploy buscar `Recovery` y el número del PR. Para probar el flujo sin servicios externos ejecutar `bun --no-env-file test src/auto-recovery.test.ts`.
 
+### Resolver un bloqueo
+
+En **Resumen → Mapa de lotes**, pulsá **Resolver** debajo de **Bloqueado**. Si hay varios PRs, elegí **Resolver bloqueo** junto al que quieras tratar. También podés hacerlo desde **Pull requests**. La decisión afecta solo al PR seleccionado y está disponible mientras la recuperación automática siga pendiente.
+
+- **Usar Astra** pide una revisión y una propuesta de corrección para el commit mostrado. El worker usa `OPENAI_API_KEY` del servidor. El panel pide autorización para enviar los diffs a la API de OpenAI con facturación separada. El worker valida el commit y la base, respeta turnos y cupos, y entrega la propuesta a Opus para su verificación e integración. Siguen vigentes los controles del proyecto y el CI. El selector de los próximos lotes queda intacto.
+- **Pasar a observación** mantiene el PR abierto y detiene la recuperación, incluso si llegan commits nuevos. Para reanudarlo, elegí **Filtros → Estado del lote → En observación** y pulsá **Retomar**. El worker vuelve a comprobar el PR actual.
+- **Descartar** requiere confirmar **Cerrar PR en GitHub**. Stitch comprueba el PR y su commit, y solicita el cierre sin merge. Si no puede verificar el resultado, deja el PR en observación. Comprobá su estado en GitHub antes de retomarlo.
+
 ## Releases de producción
 
-El worker consulta la hora de Buenos Aires cada dos minutos. Desde las 23:00 hasta antes de medianoche intenta encolar una release por día y repo, con identificador persistente nightly-AAAA-MM-DD. Sin cambios nuevos la omite. No duplica releases en curso ni reemplaza un PR de release abierto.
+El worker consulta la hora de Buenos Aires en cada ciclo. Desde las 23:00 hasta antes de medianoche intenta encolar una release por día y repo, con identificador persistente nightly-AAAA-MM-DD. Sin cambios nuevos la omite. No duplica releases en curso ni reemplaza un PR de release abierto.
 
 En la terminal del contenedor stitch-worker en Dokploy, dentro de /app, podés adelantar una release con una versión única.
 
@@ -87,27 +177,112 @@ Guardar STITCH_ACCESS_TOKEN en Environment de stitch-worker en Dokploy y el ID d
 
 https://stitch.google.com/loop/docs/api-reference
 
+### Loops del panel privado
+
+Abrí [Loops](https://stitch.franprince.dev/dashboard#loops) y seleccioná un proyecto o un objetivo. El catálogo de loops incluye los proyectos habilitados con workspace y al propio `stitch-orchestrator`. Para este último se busca una única coincidencia por repositorio en Google, o se usa `STITCH_ORCHESTRATOR_STITCH_WORKSPACE` si ya está configurado. El panel consulta GitHub para el historial de Loops y las listas de PRs.
+
+- **Pendientes** agrupa las soluciones por sugerencia activa. Se puede elegir una alternativa al confirmar. Seleccionar todas incluye los resultados filtrados, hasta 50 por operación. Los inicios son manuales y consumen cupo de Stitch. El worker no selecciona propuestas futuras ni modifica la autonomía en Google.
+- **En curso** incluye solicitudes locales y tareas de Google. Se puede quitar una solicitud mientras espera en la cola local. Configuración permite elegir de 1 a 20 tareas simultáneas entre todos los proyectos. El valor inicial es 5. Las tareas bloqueadas, en espera de respuesta, en cola de Stitch y los envíos sin confirmar ocupan turno. El límite controla nuevos envíos del panel y es independiente de las sesiones de Claude. Las pausas completas también detienen la consulta y los envíos del proyecto.
+- **Historial** muestra resultados y enlaces a PRs. El botón Archivar previsualiza hasta 50 tareas de la selección actual. Solo se admiten tareas cerradas o canceladas sin PR, o tareas finalizadas cuyo único PR aparece cerrado o integrado en la sincronización de GitHub de los últimos 15 minutos. Una tarea completada puede tener un PR todavía abierto. En Archivadas podés restaurarlas. Si se reabre el PR, cambia el estado de la tarea o falta información fiable, vuelve a mostrarse. El archivo es local y conserva los registros que evitan duplicados.
+
+El panel consulta `GET /dashboard/loops` con sesión y cambia la cola, el límite y el archivo por `POST` con origen y CSRF. SQLite conserva `loop_orders`, `loop_settings` y `loop_archive`. El proceso consulta Google al arrancar y cada cinco minutos, o cada minuto con trabajo pendiente. Enviar un pedido adelanta la consulta. Antes del envío valida el repositorio, la rama `develop`, la versión de la solución y las tareas de la sugerencia. Registra la reserva antes del POST. Ante un resultado incierto consulta las tareas en ciclos posteriores sin repetir el POST.
+
+La API v2alpha acepta `POST /workspaces/{workspace}/tasks` con `{"assessment":"ID_CORTO"}`. La ruta completa del assessment devolvió HTTP 400 en la prueba. Los campos de asociación de la tarea pueden venir como IDs o como nombres de recurso. Se comprueban solución, sugerencia y loop. Para probar sin servicios externos usá `bun --no-env-file test src/loops.test.ts src/dashboard.test.ts` y `bun run preview`.
+
 ## Panel privado
 
 https://stitch.franprince.dev/dashboard usa OAuth de GitHub sin solicitar permisos sobre repositorios. Registrar https://stitch.franprince.dev/dashboard/callback y configurar GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET y DASHBOARD_OWNER_ID con el ID numérico de GitHub del único usuario admitido. La aplicación comprueba el ID y descarta el token de acceso. El reinicio invalida las sesiones. La cookie es privada, Secure y HttpOnly y vence a las 12 horas. Los POST validan el origen exacto y las acciones requieren CSRF de sesión.
 
-El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los que esperan un cambio de base a develop. Las tarjetas de Pull requests filtran la lista. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
+El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los que esperan un cambio de base a develop. Las tarjetas de Pull requests filtran ambas listas. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
 
 ### Cómo leer el flujo
 
-- En **Resumen**, el **Mapa de lotes** muestra una fila por intento. Los contadores de arriba permiten ver PRs abiertos, PRs sin lote o lotes en pausa. Las líneas unen los PRs originales con la revisión de Claude, el PR de integración y el squash en `develop`.
+- **Resumen**, **Loops**, **Pull requests** y **Releases** comparten el filtro de proyectos. La selección se conserva al cambiar de pestaña y al actualizar los datos. Si el proyecto elegido carece de workspace, Loops lo indica.
+- En **Resumen**, el **Mapa de lotes** muestra cada PR de cada proyecto una sola vez, en su lote más reciente. Si parte de un lote pasó a otros intentos, la fila indica cuántos PRs siguen allí. Al abrirla se ve el lote completo. Para ver intentos anteriores, buscá el código del lote, elegí **Filtros → Estado del lote → Reemplazado** o abrí el detalle del PR. Todas las sesiones siguen contando para el cupo.
 - Abrí una fila para ampliar el mapa. Elegí un PR para seguir su recorrido y ver el commit y el criterio de revisión. Tocá el mismo PR para volver al criterio del lote. El detalle incluye las pausas y vínculos a los reintentos. Al cerrar volvés a la misma lista con sus filtros. Los números de PR de la vista compacta abren GitHub.
 - La **clasificación** se calcula por PR. El borde punteado indica una estimación con los metadatos de GitHub. Al iniciar una revisión se registra la clasificación con el diff del worker. En lotes históricos se reconstruye si se guardaron los datos necesarios.
-- El **modelo** corresponde a la rutina elegida para el lote y el **veredicto** al resultado de Claude en ese intento. Varios PRs estándar pueden ir juntos a Opus por el tamaño combinado. Un bloqueo explícito cuenta como revisión. Un fallo de CI, una pausa o una decisión de GitHub se muestran por separado. Podés filtrar por los tres datos y abrir el detalle para ver los motivos.
-- En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático. En **Pull requests**, la columna Agrupación indica los demás PRs del lote y el PR de integración. Tocá una métrica para filtrar. Las curvas agrupan los PRs actuales por su última actualización durante 14 días en Buenos Aires.
-- En **Releases** se ven la última solicitud y el historial de hasta 12 solicitudes por proyecto. La publicación de `develop` a `main` tiene su propio PR y sus propios controles.
+- Los filtros de **revisor principal** y **veredicto** usan la decisión individual si hay revisión por GitHub o CLI. En los demás lotes usan la rutina y su resultado. En el detalle podés ver si intervino Opus. Un bloqueo confirmado cuenta como revisión. El CI, las pausas y las decisiones de GitHub se muestran por separado.
+- En **Resumen**, los contadores de **PRs sin integrar** abren la lista filtrada por procesamiento. Se muestra el número de lotes activos y el máximo global. Cada proyecto puede ocupar un turno a la vez.
+- En **Pull requests → Sin integrar**, elegí **Elegibles**, **En curso**, **Bloqueados**, **Manuales** o **Cerrados**. La columna **Procesamiento** explica la situación de cada versión y qué falta para que avance. Un PR elegible puede esperar un lugar libre, un lote compatible o el plazo para revisarlo solo. Un PR manual requiere intervención para integrarlo.
+- Combiná el estado de procesamiento con el proyecto, los filtros y la búsqueda por motivo, por ejemplo `scripts` o `1250`. Usá `#270` para buscar un número exacto. La clasificación usa la última sincronización de GitHub y los controles del worker. El worker vuelve a comprobar el commit, los archivos y el CI antes del envío.
+- En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático.
+- **Pull requests** abre **Sin integrar**, que incluye los PRs cerrados sin merge. **Integrados** reúne los PRs que GitHub marca como integrados y los que se integraron por lote con el mismo SHA. También podés abrir esta lista desde el contador de PRs integrados de **Resumen**.
+- Con Loops habilitado, elegí `stitch-orchestrator` en **Pull requests** o **Resumen → Sin lote**. En la fila o el detalle del PR, elegí **Pedir a Codex**, comprobá el commit y confirmá con **Pedir revisión**. Se publica `@codex review` en GitHub y se usa el cupo de Codex. El pedido deja el PR abierto, sin crear lotes, ramas ni releases.
+- La revisión del orquestador requiere un PR abierto de `stitch/` del mismo repo hacia `develop`, sin borrador, rechazo ni auto-merge activo. Admite conflictos. Se respetan las pausas y se vuelve a verificar la punta antes del comentario. **Ver solicitud** abre el comentario enviado. El resultado del bot para el mismo SHA aparece en la siguiente sincronización. Si cambia el commit, **Anterior** conserva el enlace al pedido previo y podés pedir otra revisión para la nueva versión. Si el envío queda sin confirmar, revisá GitHub antes de intervenir. El panel no repite el pedido para ese SHA.
+- Para integrar un PR de `stitch-orchestrator` desde el panel, buscá **Sin hallazgos** o **Aprobado** debajo del título del PR. Podés usar **Filtros → Veredicto → Revisión OK**. Elegí **Mergear** en la fila o el detalle, verificá el PR y el commit y pulsá **Confirmar merge**. El panel comprueba de nuevo el veredicto de Codex para ese SHA y exige que GitHub permita el merge sin conflictos ni controles pendientes. Si GitHub confirma la integración en `develop` con un commit de merge, el PR pasa a **Integrados**. La operación es manual, sin reintentos automáticos ni despliegue.
+- **Filtros → Estado del PR → Con conflictos** muestra los PRs abiertos para los que GitHub informó un conflicto con la base en la última sincronización. También está disponible en **Sin lote**. El estado puede cambiar con la base aunque el SHA del PR siga igual. La clasificación y el veredicto del lote conservan los datos de ese intento.
+- **Nueva revisión** permite revisar un PR por separado desde la lista o el detalle del PR o lote. Verificá el commit y elegí **Encolar revisión**. El pedido queda en SQLite y despierta al worker. Omite el plazo de agrupación automática. Respeta pausas, turnos, cupos y releases en curso. Cada envío consume una sesión y puede terminar en una integración en `develop` si pasa los controles habituales.
+- El botón se habilita para PRs abiertos de proyectos con lotes activos, sin rechazo ni borrador y con destino `develop`. Se oculta si los datos de GitHub indican que el cambio está fuera del alcance permitido. Permite repetir un fallo recuperable, incluso después de la recuperación automática. No duplica revisiones pendientes ni reemplaza sesiones inciertas o inspecciones obligatorias. Antes de enviar, el worker vuelve a validar el PR y el SHA solicitados en GitHub. Si cambió el commit, el pedido no se traslada al nuevo.
+- La columna **Lote y acciones** indica los demás PRs del lote y el PR de integración. La búsqueda y los filtros comunes se conservan al cambiar de lista. Cada contador muestra las coincidencias de su lista. Las curvas agrupan los PRs actuales por su última actualización durante 14 días en Buenos Aires.
+- En **Releases** se ven la última solicitud y el historial de hasta 12 solicitudes por proyecto. Con Loops habilitado, `stitch-orchestrator` aparece con las releases desactivadas. **Crear release** solo permite elegir proyectos de `RELEASE_REPOS` que estén activos. La publicación de `develop` a `main` tiene su propio PR y sus propios controles.
 - El panel consulta la copia local cada minuto mediante `GET /dashboard/data`, con la misma sesión privada. El indicador del worker permite comprobar por separado la hora del último ciclo y la última sincronización de GitHub de cada proyecto.
 
 Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecutá `bun run preview`. Usa datos de ejemplo en memoria, sin OAuth, sin consultas a GitHub y sin iniciar el worker. Las releases se simulan hasta que se cierra el proceso. La demo queda fuera de la imagen de producción.
 
+### Resolver conflictos con develop
+
+En **Pull requests → Filtros → Estado del PR → Con conflictos**, abrí **Resolver conflictos** en la fila o en el detalle. La acción admite PRs de `stitch/` del mismo proyecto hacia `develop`, incluido el propio orquestador. Se respetan las pausas, los archivos protegidos, las inspecciones y las revisiones pendientes del worker.
+
+1. Elegí el modelo y autorizá el envío y la facturación por API. **Generar propuesta** consulta el catálogo del proveedor en ese momento y elige la versión estable más alta disponible de la familia. Si falla la consulta o la respuesta corresponde a otro modelo, se detiene el pedido.
+2. Revisá los dos lados de cada conflicto, la propuesta, el modelo usado y los commits. Podés cerrar el diálogo y volver desde **Ver propuesta**. La propuesta se guarda en memoria durante 15 minutos desde el pedido y se pierde al reiniciar el servidor. **Descartar propuesta** permite elegir otro modelo.
+3. **Aplicar al PR** agrega un commit a la rama de origen con el SHA actual del PR y el de `develop` como padres. El panel vuelve a verificar el PR, ambas puntas y el contenido del candidato antes de actualizar la rama sin forzar. Si la actualización queda sin confirmar, revisá GitHub. El nuevo SHA requiere las revisiones y los controles habituales. El merge del orquestador sigue siendo manual.
+
+| Familias | Clave del servidor | Catálogo |
+| --- | --- | --- |
+| Haiku, Opus, Sonnet, Fable | `ANTHROPIC_API_KEY` | [Modelos de Anthropic](https://platform.claude.com/docs/en/api/models/list) |
+| Astra, Luna, Terra | `OPENAI_API_KEY` | [Modelos de OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) |
+
+Para Astra también sirve la clave específica del proyecto si falta la global. Las claves habilitan las opciones de cada proveedor. El acceso efectivo depende de la cuenta. La facturación es independiente de las suscripciones y del cupo de sesiones de los lotes. El selector de revisiones del proyecto conserva sus valores.
+
+El servidor necesita Git y permiso de escritura de contenido en la rama del PR. La imagen Docker incluye Git. Se usan árboles y archivos de GitHub identificados por SHA. `git merge-file` combina los cambios compatibles en un directorio temporal. El modelo recibe las rutas, los bloques en conflicto y hasta 12 líneas de contexto por lado. Solo puede proponer reemplazos para esos bloques. Los conflictos de borrado contra edición, rutas renombradas, binarios, archivos en conflicto de más de 128 KiB y comparaciones incompletas quedan para resolución manual.
+
+En `bun run preview`, probá #207 del orquestador o #264 de Spoty. La propuesta y la actualización son simuladas.
+
 ## Modelo de revisión por lote
 
-El worker clasifica localmente los lotes elegibles, sin enviar diffs a otra API. Usa Sonnet 5.5 por defecto. Selecciona Opus 5.5 si hay cambios de backend, si el lote suma al menos 400 líneas agregadas y eliminadas u 8 archivos, hay un conflicto informado por GitHub, un archivo eliminado o sin parche, cambios en el helper, background de la extensión o rutas de estado compartido definidas en src/review-model.ts. La reconstrucción tras fallo de CI usa Opus. El piloto individual se configura por separado.
+### Piloto de Codex Cloud y Claude por GitHub
+
+Para revisar el propio orquestador se usa el comando manual de Codex en GitHub. Requiere la integración de Codex en el repo y permiso del token para comentar en sus PRs. El merge manual requiere además permiso para integrar en `develop`. Ninguna de las dos acciones necesita las rutinas de Claude ni la configuración de lotes que se describe a continuación. Mantené `stitch-orchestrator` fuera de `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS`.
+
+La opción por proyecto `NIHONGO_RENSHUU_REVIEW_MODE=github` usa la API de GitHub y rutinas remotas de Claude. El servidor no necesita las CLI. La opción queda desactivada por defecto. Para comprobar la política predeterminada sin publicar nada, ejecutá en local `bun --no-env-file run review:cloud nihongo-renshuu 274 271`. El diagnóstico solo hace GET a GitHub y requiere `gh` autenticado en tu equipo.
+
+El worker solo escribe `@codex review` cuando el clasificador elige Codex y todavía falta una review del bot para ese SHA. Por defecto Haiku revisa los cambios simples. También se tienen en cuenta los comentarios existentes de Codex para ese SHA cuando se selecciona otro revisor. Opus comprueba las propuestas de bloqueo. El panel distingue el revisor principal, el resultado de GitHub y la integración.
+
+Consultá la [configuración y el protocolo de las rutinas](tools/cloud-review.md) antes de activarlo. Es importante desactivar las revisiones automáticas de Codex en GitHub para que los eventos del repositorio no disparen revisiones adicionales.
+
+### Selector de modelos
+
+En **Worker → Selector de modelos**, elegí el proyecto. Cada modo de revisión del proyecto conserva sus propios ajustes en SQLite. **Guardar** afecta los próximos lotes y no cambia el modo activo. Cada intento guarda una copia de su configuración sin secretos. Si otro operador guardó cambios mientras editabas, actualizá el panel antes de volver a guardar.
+
+| Decisión | Valor inicial | Criterio |
+| --- | --- | --- |
+| PR simple | Haiku | Solo estilos, textos o cambios mecánicos reconocidos en el parche |
+| PR estándar | Codex | Lógica o pruebas sin indicadores de complejidad |
+| PR complejo | Codex | Umbral de tamaño, cambios concurrentes en las mismas rutas, conflictos, backend, estado compartido, recursos externos u otros riesgos del clasificador |
+| Lote estándar | Sonnet | El conjunto de PRs queda debajo de ambos umbrales y sin riesgos de integración |
+| Lote complejo | Opus | El conjunto alcanza algún umbral o presenta riesgos de integración |
+
+Los umbrales iniciales son 400 líneas sumando altas y bajas, u 8 archivos. Se aplican al PR individual y al lote por separado. Se mantienen los límites de elegibilidad. Opus siempre valida los bloqueos y realiza la integración de backend, recuperación individual y correcciones de CI. Un fallo de CI puede requerir una corrección antes de la revisión. En modo `routine` solo se edita la selección del lote.
+
+**Simular lotes** vuelve a calcular la integración de hasta 20 intentos recientes del proyecto con los ajustes del formulario. Muestra cuántos habrían usado cada modelo, cuántos cambiarían y cuántos requieren Opus. No reevalúa parches, envía solicitudes ni cambia el historial. **Restaurar predeterminados** edita el formulario y requiere guardar para aplicar.
+
+En modo `github`, cada revisor Claude necesita una rutina independiente de integración y validación. Usá el [protocolo de revisión](tools/cloud-review.md) con el rol fijo `haiku-review`, `sonnet-review` u `opus-review` y el modelo correspondiente. Los pares para Nihongo llevan los prefijos `NIHONGO_RENSHUU_HAIKU_REVIEW_ROUTINE_`, `NIHONGO_RENSHUU_SONNET_REVIEW_ROUTINE_` y `NIHONGO_RENSHUU_OPUS_REVIEW_ROUTINE_`, seguidos de `ID` y `TOKEN`. Para mantener compatibilidad, la rutina de validación recibe la propuesta en el campo histórico `haiku` y el modelo de origen en `primary_model`. Si falta un revisor seleccionado se interrumpe la revisión sin cambiar de proveedor.
+
+**Codex Cloud** usa [la integración de GitHub](https://learn.chatgpt.com/docs/third-party/github). El comando de revisión no especifica un modelo. Para elegir [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) en el servidor, configurá `OPENAI_API_KEY` en el entorno de `stitch-worker`, elegí Astra en el nivel deseado y aceptá la facturación por API al guardar. Si la clave del servidor está ausente o vacía, se conserva la compatibilidad con la variable específica del repositorio, por ejemplo `NIHONGO_RENSHUU_ASTRA_API_KEY`. Esta vía envía a la Responses API los parches de las rutas afectadas, los cambios concurrentes, el nombre del proyecto, el número de PR y los SHA. Se usa `store: false` sin herramientas. La prueba local por suscripción usa la CLI en tu equipo y no necesita esa clave.
+
+### Opción por proyecto con Codex CLI
+
+Para ensayar en local sin iniciar el servicio, usá [review:local](tools/README.md). La opción del worker se configura por proyecto mediante el prefijo de sus rutinas. Si falta la variable o vale `routine`, sigue vigente la selección habitual. Por ejemplo, `NIHONGO_RENSHUU_REVIEW_MODE=codex` habilitaría la revisión individual para Nihongo en el worker. Un valor desconocido impide el envío.
+
+1. El worker compara los SHA exactos del PR y de la base. Incluye los cambios de `develop` en los archivos afectados. Cada PR se revisa por separado, incluso en un lote mixto.
+2. Codex CLI usa la sesión de ChatGPT. Por defecto, los cambios simples reconocidos en el parche se asignan a Haiku. Si cualquiera propone bloquear, Opus recibe el mismo diff y el motivo. Solo una confirmación produce un bloqueo de revisión primaria. Un descarte explícito deja continuar al PR. Una duda, un parche inválido o un error impiden iniciar la integración. El historial conserva los resultados por SHA.
+3. Con todos los PRs aprobados, se vuelven a comprobar la base y las puntas. La rutina de Claude sigue preparando el commit y puede detener una integración insegura. Siguen vigentes la correlación de sesión, la validación del commit, el CI y los controles de merge. Las revisiones de backend sujetas a inspección obligatoria permanecen en su ruta de Opus.
+
+El modo del worker requiere ambas CLI instaladas y autenticadas en la cuenta que ejecuta el servicio, además de las rutinas de integración. La imagen Docker actual no incluye esas CLI. Una reserva del cupo local sigue cubriendo un intento de lote. Cada revisión individual, validación e integración consume cuota de su proveedor. La prueba local se limita a las dos primeras etapas.
+
+### Rutinas de integración
+
+El worker clasifica localmente los lotes elegibles. Con los ajustes iniciales usa Sonnet 5.5 y selecciona Opus 5.5 si hay cambios de backend, si el lote suma al menos 400 líneas agregadas y eliminadas u 8 archivos, hay un conflicto informado por GitHub, un archivo eliminado o sin parche, cambios en el helper, background de la extensión o rutas de estado compartido definidas en src/review-model.ts. La reconstrucción tras fallo de CI usa Opus. El piloto individual se configura por separado.
 
 Cada repo usa su rutina original _ROUTINE_ID y _ROUTINE_TOKEN para Sonnet y una segunda rutina _OPUS_ROUTINE_ID y _OPUS_ROUTINE_TOKEN para Opus. Ambas deben tener el mismo protocolo de lote y estar limitadas al repo correspondiente. El modelo se fija en Claude Code. Si falta el par seleccionado no se envía la revisión a otro modelo. El campo review de cada nuevo lote registra la selección y los motivos, reflejados en los logs y el PR de integración. No acredita el modelo ejecutado si se cambia la configuración externa.
 

@@ -3,14 +3,17 @@ import { Queue } from "./queue";
 import { Worker } from "./worker";
 import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
+import { Loops } from "./loops";
+import { ownRepo, StitchLoops } from "./loop-api";
 import { summarize, classify } from "./metrics";
+import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 import { GitHubLogin } from "./oauth";
-function setup(owner = "42") {
+function setup(owner = "42", env?: Record<string, string>) {
   const q = new Queue();
   const panel = new Dashboard(
-    new Worker(q),
+    new Worker(q, undefined, undefined, env),
     new Releases(q.db),
     [repo, "spoty-stats"],
     [repo],
@@ -45,6 +48,19 @@ function setup(owner = "42") {
     return send("/callback?code=test&state=" + url.searchParams.get("state"));
   }
   return { panel, send, login };
+}
+function setupWithLoops(repos: string[]) {
+  const app = setup();
+  const { panel } = app;
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    repos,
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  return app;
 }
 test("private data and manual releases require authentication, same origin and CSRF", async () => {
   const { panel, send, login } = setup();
@@ -82,6 +98,87 @@ test("private data and manual releases require authentication, same origin and C
   expect((await send("/release", data)).status).toBe(403);
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
+test("only an authenticated owner can queue one review of the displayed commit", async () => {
+  const { panel, send, login } = setup();
+  const sha = "a".repeat(40);
+  const row = {
+    repo,
+    num: 24,
+    sha,
+    state: "OPEN",
+    base: "develop",
+    updated: "2026-12-18",
+    draft: false,
+    conflict: true,
+    rejected: false,
+  };
+  const save = (fields = {}) =>
+    panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      row.num,
+      JSON.stringify({ ...row, ...fields }),
+    ]);
+  save();
+  const form = { repo, pr: "24", sha, csrf: "", batch: "" };
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  expect((await send("/review", form)).status).toBe(403);
+  await login();
+  form.csrf = (await (await send("/data")).json()).csrf;
+  expect((await send("/review", form, "null")).status).toBe(403);
+  expect((await send("/review", { ...form, csrf: "bad" })).status).toBe(403);
+  panel.batchRepos = [repo];
+  for (const invalid of [
+    { pr: "0" },
+    { pr: "24.0" },
+    { sha: "a" },
+    { repo: "spoty-stats" },
+  ])
+    expect((await send("/review", { ...form, ...invalid })).status).toBe(400);
+  for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }, { batch: "old" }])
+    expect((await send("/review", { ...form, ...stale })).status).toBe(409);
+  for (const fields of [
+    { draft: true },
+    { state: "CLOSED" },
+    { state: "MERGED" },
+    { base: "main" },
+    { rejected: true },
+  ]) {
+    save(fields);
+    expect((await send("/review", form)).status).toBe(409);
+  }
+  save();
+  const change = (s: string) =>
+    panel.worker.controls.change(new URLSearchParams(s), [repo]);
+  change("action=pause&revision=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=resume&revision=1&limit=6&cap." + repo + "=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=save&revision=2&limit=6&cap." + repo + "=");
+  change("action=stop&scope=" + repo + "&revision=3");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=start&scope=" + repo + "&revision=4");
+  expect(wakes).toBe(0);
+  expect(panel.worker.requests.pending(repo)).toEqual([]);
+  const response = await send("/review", form);
+  expect(response.headers.get("content-type")).toContain("application/json");
+  const { csrf, result } = await response.json();
+  expect(result).toBe("queued");
+  expect((await send("/review", form)).status).toBe(403);
+  expect((await send("/review", { ...form, csrf })).status).toBe(409);
+  expect(wakes).toBe(1);
+  expect(panel.worker.all()).toEqual([]);
+  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([
+    { repo, num: 24, sha },
+  ]);
+  expect(panel.snapshot(csrf).rows[0]).toMatchObject({
+    conflict: true,
+    reviewAction: { status: "queued" },
+  });
+});
+
 test("updated refs, reviews and rejected PRs use independent signals", () => {
   const p = {
     headRefOid: "123",
@@ -145,6 +242,93 @@ test("PR titles never break out of the script", async () => {
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   expect(() => new Function(code)).not.toThrow();
+});
+
+// Run the served script on #releases, retaining the option values and row text.
+function renderReleases(html: string) {
+  const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  class Element {
+    constructor(_label = "", public value = "") {}
+    hidden = false;
+    disabled = false;
+    onchange!: () => void;
+    children: (Element | string)[] = [];
+    classList = { toggle() {} };
+    setAttribute() {}
+    querySelector() {
+      return new Element();
+    }
+    append(...nodes: (Element | string)[]) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes: Element[]) {
+      this.children = nodes;
+      // A select defaults to the first option when its options are replaced.
+      this.value = nodes[0]?.value ?? "";
+    }
+    toString(): string {
+      return this.children.join(" ");
+    }
+  }
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const document = {
+    getElementById: get,
+    querySelectorAll: () => [],
+    createElement: () => new Element(),
+    createElementNS: () => new Element(),
+    addEventListener() {},
+  };
+  const run = new Function("document", "window", "location", "Option", "setInterval", code);
+  run(document, {}, { hash: "#releases" }, Element, () => {});
+  const values = (id: string) =>
+    get(id).children.map((o) => typeof o === "string" ? o : o.value);
+  return { get, values };
+}
+
+test("Releases keeps Loop projects visible and selectable without enabling publication", async () => {
+  const { login, send } = setupWithLoops([repo, ownRepo]);
+  await login();
+  const { get, values } = renderReleases(await (await send("")).text());
+  const choices = ["", repo, "spoty-stats", ownRepo];
+  expect(values("repo")).toEqual(choices);
+  expect(values("target")).toEqual([repo]);
+  expect(get("projects").children).toHaveLength(3);
+  expect(String(get("projects"))).toContain(ownRepo);
+  get("repo").value = ownRepo;
+  get("repo").onchange();
+  expect(values("repo")).toEqual(choices);
+  expect(get("repo").value).toBe(ownRepo);
+  expect(get("publication").hidden).toBeFalse();
+  expect(get("projects").children).toHaveLength(1);
+  expect(String(get("projects"))).toContain(ownRepo);
+  expect(String(get("projects"))).toContain("Releases desactivadas");
+  expect(get("new").disabled).toBeTrue();
+});
+
+test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
+  const latestBatches = new Function(
+    uiText("batch-map.js") + "\nreturn latestBatches;",
+  )();
+  const one = { pr: 226, sha: "one" };
+  const two = { pr: 227, sha: "two" };
+  const history = [
+    { repo, id: "manual", items: [one] },
+    { repo, id: "recovery", items: [one] },
+    { repo, id: "group", items: [one, two] },
+    { repo: "spoty-stats", id: "other", items: [one] },
+    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
+  ];
+  expect(latestBatches(history)).toEqual([
+    history[0],
+    { ...history[2], items: [two] },
+    history[3],
+  ]);
+  expect(history[2].items).toEqual([one, two]);
+  expect(history).toHaveLength(5);
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
@@ -234,7 +418,6 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       repo,
       num: 42,
       batchId: "second",
-      batchState: "awaiting",
       reviewed: false,
     }),
   ]);
@@ -309,6 +492,46 @@ test("existing installations get five PRs per batch without resetting saved cont
   expect(panel.snapshot("token").quota).toMatchObject({
     ...saved,
     batchSize: 5,
+    parallelBatches: 4,
+    busySeconds: 30,
+    idleSeconds: 120,
+    singleMinutes: 60,
+  });
+});
+test("worker and Loops settings save together, reject partial or stale edits and survive restart", async () => {
+  const { panel, send, login } = setup();
+  const boot = () => new Loops(
+    panel.worker.q.db, [repo], new StitchLoops("test", () => "", () => false), () => false,
+  );
+  panel.loops = boot();
+  let wakes = 0;
+  panel.loops.wake = () => { wakes++; };
+  await login();
+  const state = async () => (await send("/data")).json();
+  const before = await state();
+  const form = {
+    csrf: before.csrf, revision: "0", action: "save", limit: "100", batchSize: "7",
+    parallelBatches: "2", busySeconds: "45", idleSeconds: "90", singleMinutes: "0",
+    loopRevision: "0", loopLimit: "8",
+  };
+  for (const invalid of [
+    { parallelBatches: "0" }, { parallelBatches: "5" }, { busySeconds: "14" },
+    { busySeconds: "91" }, { idleSeconds: "241" }, { singleMinutes: "-1" },
+    { singleMinutes: "1.5" }, { idleSeconds: "2e2" }, { loopLimit: "21" },
+  ]) {
+    expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
+  }
+  for (const key of ["revision", "loopRevision"])
+    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain("stale");
+  expect((await state()).quota).toEqual(before.quota);
+  expect((await state()).loopCapacity).toEqual(before.loopCapacity);
+  expect(wakes).toBe(0);
+  expect((await send("/worker", form)).status).toBe(303);
+  expect(wakes).toBe(1);
+  expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
+  expect((await state()).loopCapacity).toMatchObject({ revision: 1, limit: 8, active: 0, pending: 0 });
+  expect(new Worker(panel.worker.q).controls.read()).toMatchObject({
+    revision: 1, parallelBatches: 2, busySeconds: 45, idleSeconds: 90, singleMinutes: 0, batchSize: 7, limit: 100,
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
@@ -460,4 +683,594 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(r.headers.get("cache-control")).toContain("no-store");
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
+});
+
+test("requesting Codex never queues integration or authorizes a merge", async () => {
+  const { panel, send, login } = setupWithLoops([repo, ownRepo]);
+  const sha = "a".repeat(40);
+  const pr = {
+    number: 32,
+    title: "Improve project filters",
+    headRefName: "stitch/filters",
+    headRefOid: sha,
+    baseRefName: "develop",
+    updatedAt: "2026-12-18T04:00:00Z",
+    state: "OPEN",
+    labels: { nodes: [] },
+    reviews: { totalCount: 0 },
+    commits: { totalCount: 1 },
+  };
+  const pullRequests = {
+    nodes: [
+      pr,
+      { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" },
+    ],
+    pageInfo: { hasNextPage: false },
+  };
+  const request = async () =>
+    Response.json({ data: { repository: { pullRequests } } });
+  for (const project of [ownRepo, "inactive"])
+    await panel.metrics.sync(project, request as unknown as typeof fetch);
+
+  expect(await (await send("")).text()).not.toContain(pr.title);
+  await login();
+  const data = await (await send("/data")).json();
+  expect(data.rows).toMatchObject([
+    { repo: ownRepo, num: 32, integrated: false },
+    { repo: ownRepo, num: 25, integrated: true },
+  ]);
+  expect(data.rows[0].reviewAction).toEqual({ kind: "codex", status: "ready" });
+  expect(data.rows[1].reviewAction).toBeUndefined();
+  expect(data.prRepos).toEqual([repo, "spoty-stats", ownRepo]);
+  expect(data.stamps).toMatchObject([{ repo: ownRepo }]);
+  expect(data.batchRepos).not.toContain(ownRepo);
+  expect(data.publish).not.toContain(ownRepo);
+  expect(await (await send("")).text()).toContain(pr.title);
+  const review = { csrf: data.csrf, repo: ownRepo, pr: "32", sha, batch: "" };
+  expect((await send("/review", review)).status).toBe(400);
+  const path = "/codex-review";
+  expect((await setup().send(path, review)).status).toBe(403);
+  expect((await send(path, review, "null")).status).toBe(403);
+  expect((await send(path, { ...review, csrf: "bad" })).status).toBe(403);
+  for (const bad of [{ repo }, { pr: "0" }, { sha: "abc" }, { batch: "id" }])
+    expect((await send(path, { ...review, ...bad })).status).toBe(400);
+  for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }])
+    expect((await send(path, { ...review, ...stale })).status).toBe(409);
+
+  const controls = panel.worker.controls;
+  const change = (s: string) =>
+    controls.change(new URLSearchParams(s), panel.batchRepos, panel.scopes);
+  change("action=pause&revision=0");
+  expect((await send(path, review)).status).toBe(409);
+  change("action=resume&revision=1&limit=6");
+  change("action=stop&scope=" + ownRepo + "&revision=2");
+  expect((await send(path, review)).status).toBe(409);
+  change("action=start&scope=" + ownRepo + "&revision=3");
+
+  let wakes = 0;
+  panel.wake = () => wakes++;
+  const writes: unknown[] = [];
+  panel.codex.client =
+    () =>
+    async (route, method = "GET", body) => {
+      if (method === "POST") {
+        writes.push([route, body]);
+        return { id: 765, body: "@codex review" };
+      }
+      if (route === "pulls/32")
+        return {
+          number: 32,
+          state: "open",
+          draft: false,
+          labels: [],
+          base: { ref: "develop" },
+          head: {
+            ref: "stitch/filters",
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      return [];
+    };
+  const result = await (await send(path, review)).json();
+  expect(result).toMatchObject({ result: "sent", commentId: 765 });
+  expect((await send(path, review)).status).toBe(403);
+  expect((await send(path, { ...review, csrf: result.csrf })).status).toBe(409);
+  expect(writes).toEqual([["issues/32/comments", { body: "@codex review" }]]);
+  expect(panel.snapshot("").rows[0]).toMatchObject({
+    integrated: false,
+    reviewed: false,
+    reviewAction: { kind: "codex", status: "sent", commentId: 765 },
+  });
+  expect(wakes).toBe(0);
+  expect(panel.worker.requests.pending(ownRepo)).toEqual([]);
+  expect(panel.worker.all()).toEqual([]);
+  expect(panel.releases.list()).toEqual([]);
+});
+
+test("merging from the panel requires a separate owner confirmation for the reviewed revision", async () => {
+  const { panel, send, login } = setupWithLoops([ownRepo]);
+  const sha = "a".repeat(40);
+  const bot = "chatgpt-codex-connector";
+  const body =
+    "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+    JSON.stringify({
+      code_review: {
+        status: "completed",
+        commit_sha: sha,
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      },
+    }) +
+    " -->";
+  const pr = {
+    number: 5,
+    title: "Remove dead symbols",
+    headRefName: "stitch/cleanup",
+    headRefOid: sha,
+    baseRefName: "develop",
+    state: "OPEN",
+    isDraft: false,
+    updatedAt: new Date().toISOString(),
+    labels: { nodes: [] },
+    reviews: { totalCount: 0 },
+    commits: { totalCount: 2 },
+    comments: { nodes: [{ author: { login: bot, __typename: "Bot" }, body }] },
+  };
+  const sync = () =>
+    panel.metrics.sync(ownRepo, (async () =>
+      Response.json({
+        data: {
+          repository: {
+            pullRequests: {
+              nodes: [pr],
+              pageInfo: { hasNextPage: false },
+            },
+          },
+        },
+      })) as unknown as typeof fetch);
+  const writes: unknown[] = [];
+  panel.codex.client =
+    () =>
+    async (route, method = "GET") => {
+      if (method !== "GET") throw Error("Unexpected write");
+      if (route === "issues/5/comments?per_page=100")
+        return [{ id: 1, user: { login: bot + "[bot]", type: "Bot" }, body }];
+      if (route === "pulls/5")
+        return {
+          number: 5,
+          state: "open",
+          draft: false,
+          merged: false,
+          labels: [],
+          base: { ref: "develop" },
+          mergeable: true,
+          mergeable_state: "clean",
+          head: {
+            ref: pr.headRefName,
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      return [];
+    };
+  panel.codex.mergePull = async (num, head) => {
+    writes.push([num, head]);
+    return { merged: true, sha: "b".repeat(40) };
+  };
+  let wakes = 0;
+  panel.wake = () => wakes++;
+  await sync();
+  await login();
+  const { csrf, rows } = await (await send("/data")).json();
+  expect(rows[0]).toMatchObject({
+    canMerge: true,
+    codexReview: "CLEAN",
+    githubReviewed: false,
+    integrated: false,
+  });
+  const path = "/orchestrator-merge";
+  const form = {
+    csrf,
+    repo: ownRepo,
+    pr: "5",
+    sha,
+    confirm: "develop",
+    batch: "",
+  };
+  expect((await setup().send(path, form)).status).toBe(403);
+  expect((await send(path, form, "null")).status).toBe(403);
+  expect((await send(path, { ...form, csrf: "bad" })).status).toBe(403);
+  for (const bad of [
+    { repo },
+    { pr: "0" },
+    { sha: "a" },
+    { confirm: "" },
+    { confirm: "main" },
+    { batch: "id" },
+  ])
+    expect((await send(path, { ...form, ...bad })).status).toBe(400);
+  expect((await send("/codex-review", form)).status).toBe(409);
+  expect((await send(path, { ...form, sha: "f".repeat(40) })).status).toBe(409);
+  const clean = panel.metrics.rows()[0];
+  for (const change of [
+    { codexReview: "FINDINGS" },
+    { codexReview: "RUNNING" },
+    { codexReview: "COMMENTED" },
+    { codexReview: "UNKNOWN" },
+    { codexReview: undefined },
+    { reviewDecision: "REVIEW_REQUIRED" },
+    { draft: true },
+    { state: "CLOSED" },
+    { conflict: true },
+    { rejected: true },
+    { base: "main" },
+  ]) {
+    panel.metrics.db.run("UPDATE metrics SET data=?", [
+      JSON.stringify({ ...clean, ...change }),
+    ]);
+    expect(panel.snapshot("").rows[0].canMerge).toBeFalsy();
+    expect((await send(path, form)).status).toBe(409);
+  }
+  await sync();
+  expect(writes).toEqual([]);
+  const result = await (await send(path, form)).json();
+  expect(result.result).toBe("merged");
+  expect(result.csrf).not.toBe(csrf);
+  expect((await send(path, form)).status).toBe(403);
+  expect((await send(path, { ...form, csrf: result.csrf })).status).toBe(409);
+  // An overlapping metrics poll can return a stale OPEN snapshot after the PUT.
+  await sync();
+  expect(panel.snapshot("").rows[0]).toMatchObject({
+    state: "MERGED",
+    integrated: true,
+  });
+  expect(writes).toEqual([[5, sha]]);
+  expect(wakes).toBe(0);
+  expect(panel.worker.all()).toEqual([]);
+  expect(panel.releases.list()).toEqual([]);
+});
+
+test("only a same-origin owner can queue Loop tasks or update settings, including the orchestrator", async () => {
+  const { panel, send, login } = setup();
+  const example = {
+    id: "option",
+    key: "key",
+    insights: ["i"],
+    title: "private solution",
+    goals: ["g"],
+    updated: 1,
+    summary: "example",
+    problem: "problem",
+  };
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "private-workspace",
+        goals: [{ id: "g", title: "goal" }],
+        solutions: [example],
+        tasks: [],
+      }),
+      check: async () => true,
+      start: async () => {
+        throw Error("Must not start from the HTTP handler");
+      },
+    },
+    (r) => panel.worker.controls.stopped(r),
+    panel.metrics,
+  );
+  await panel.loops.tick();
+  expect((await send("/loops")).status).toBe(401);
+  await login();
+  const snapshot = await (await send("/data")).json();
+  expect(snapshot.repos).not.toContain(ownRepo);
+  expect(snapshot.publish).not.toContain(ownRepo);
+  expect(snapshot.loopRepos).toEqual([ownRepo]);
+  expect(JSON.stringify(snapshot)).not.toContain("private solution");
+  const resp = await send("/loops");
+  expect(resp.headers.get("cache-control")).toContain("no-store");
+  const text = await resp.text();
+  expect(text).toContain("private solution");
+  expect(text).not.toContain("private-workspace");
+  const form = {
+    csrf: snapshot.csrf,
+    revision: "0",
+    action: "start",
+    pick: "key",
+    confirm: "1",
+  };
+  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(
+    403,
+  );
+  expect((await send("/loops", { ...form, csrf: "bad" })).status).toBe(403);
+  expect((await send("/loops", { ...form, confirm: "0" })).status).toBe(400);
+  expect(
+    (await send("/loops", { ...form, pick: "other-workspace" })).status,
+  ).toBe(409);
+  const response = await (await send("/loops", form)).json();
+  expect(response.result).toBe("queued");
+  expect(response.board.projects[0].tasks[0].state).toBe("PENDING");
+  expect((await send("/loops", form)).status).toBe(403);
+  const settings = {
+    csrf: response.csrf,
+    action: "settings",
+    confirm: "settings",
+    revision: "0",
+    limit: "2",
+  };
+  expect((await send("/loops", { ...settings, limit: "0" })).status).toBe(400);
+  const updated = await (await send("/loops", settings)).json();
+  expect(updated.board.limit).toBe(2);
+  expect(
+    (await send("/loops", { ...settings, csrf: updated.csrf })).status,
+  ).toBe(409);
+  expect(
+    (
+      await send("/release", {
+        csrf: updated.csrf,
+        repo: ownRepo,
+        confirm: ownRepo,
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await send("/worker", {
+        csrf: updated.csrf,
+        action: "stop",
+        scope: ownRepo,
+        revision: "0",
+      })
+    ).status,
+  ).toBe(303);
+  expect(panel.loops.view().projects[0].paused).toBeTrue();
+});
+
+test("changing a selector requires login, same origin, current CSRF and revision; preview is read-only", async () => {
+  const env: Record<string, string> = {
+    NIHONGO_RENSHUU_REVIEW_MODE: "github",
+    NIHONGO_RENSHUU_ASTRA_API_KEY: "private-project-key",
+  };
+  for (const role of ["", "OPUS_", "OPUS_VALIDATION_", "HAIKU_REVIEW_"]) {
+    const key = "NIHONGO_RENSHUU_" + role + "ROUTINE_";
+    env[key + "ID"] = "trig_private_" + role;
+    env[key + "TOKEN"] = "private-routine";
+  }
+  const { login, send } = setup("42", env);
+  const form = {
+    action: "preview",
+    repo,
+    mode: "github",
+    simple: "haiku",
+    standard: "codex",
+    complex: "astra",
+    metered: "yes",
+    standardBatch: "sonnet",
+    complexBatch: "opus",
+    revision: "0",
+    lines: "250",
+    files: "7",
+    csrf: "",
+  };
+  expect((await send("/selector", form)).status).toBe(403);
+  await login();
+  const snapshot = async () => await (await send("/data")).json();
+  const data = await snapshot();
+  expect(JSON.stringify(data)).not.toContain("private");
+  expect(data.selectors[0].models).toContain("astra");
+  expect((await send("/selector", form)).status).toBe(403);
+  form.csrf = data.csrf;
+  expect((await send("/selector", form, "https://other.invalid")).status).toBe(
+    403,
+  );
+  expect((await send("/selector", { ...form, repo: ownRepo })).status).toBe(
+    400,
+  );
+  expect((await (await send("/selector", form)).json()).result).toBe("preview");
+  expect((await snapshot()).selectors[0].revision).toBe(0);
+  form.action = "save";
+  const result = await (await send("/selector", form)).json();
+  expect(result.selector.settings).toMatchObject({
+    complex: "astra",
+    lines: 250,
+    files: 7,
+  });
+  expect(JSON.stringify(result)).not.toContain("private");
+  expect((await send("/selector", form)).status).toBe(403);
+  form.csrf = result.csrf;
+  expect((await send("/selector", form)).status).toBe(409);
+  expect((await snapshot()).selectors[1].settings.lines).toBe(400);
+});
+
+test("a broken review mode cannot prevent access to the other selectors", () => {
+  const { panel } = setup("42", { NIHONGO_RENSHUU_REVIEW_MODE: "invalid" });
+  expect(panel.snapshot("csrf").selectors.map((s) => s.repo)).toEqual(["spoty-stats"]);
+  expect(() => panel.worker.selectors.read(repo)).toThrow();
+});
+
+test("conflict proposals need owner consent, a current eligible PR and a separate one-time approval", async () => {
+  const { panel, send, login } = setup("42", {
+    OPENAI_API_KEY: "private-key",
+  });
+  const sha = "a".repeat(40);
+  const row = {
+    repo,
+    num: 24,
+    sha,
+    state: "OPEN",
+    base: "develop",
+    conflict: true,
+    scope: { status: "ok" },
+    updated: "2026-12-18",
+    draft: false,
+    rejected: false,
+  };
+  const save = (changes = {}) =>
+    panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      row.num,
+      JSON.stringify({ ...row, ...changes }),
+    ]);
+  save();
+  const form = {
+    repo,
+    pr: "24",
+    sha,
+    csrf: "",
+    action: "propose",
+    model: "terra",
+    metered: "yes",
+  };
+  const request = (fields = {}) => send("/conflicts", { ...form, ...fields });
+  expect((await request()).status).toBe(403);
+  await login();
+  const data = await (await send("/data")).json();
+  expect(JSON.stringify(data)).not.toContain("private-key");
+  expect(
+    data.rows[0].conflictFix.models
+      .filter((m: any) => m.available)
+      .map((m: any) => m.family),
+  ).toEqual(["astra", "luna", "terra"]);
+  form.csrf = data.csrf;
+  expect((await send("/conflicts", form, "null")).status).toBe(403);
+  expect((await request({ csrf: "bad" })).status).toBe(403);
+  for (const fields of [
+    { repo: ownRepo },
+    { pr: "24.0" },
+    { sha: "bad" },
+    { metered: "" },
+    { model: "codex" },
+    { model: "gpt-6.1-terra" },
+    { action: "merge" },
+  ])
+    expect((await request(fields)).status).toBe(400);
+  for (const fields of [
+    { sha: "b".repeat(40) },
+    { model: "fable" },
+    { pr: "25" },
+  ])
+    expect((await request(fields)).status).toBe(409);
+  for (const changes of [
+    { draft: true },
+    { state: "MERGED" },
+    { rejected: true },
+    { conflict: false },
+    { base: "main" },
+    { scope: { status: "sensitive" } },
+    { scope: { status: "inspection" } },
+  ]) {
+    save(changes);
+    expect((await request()).status).toBe(409);
+  }
+  save();
+  let sends = 0,
+    applies = 0;
+  panel.conflicts.client = () => async () => {
+    throw Error("unexpected request");
+  };
+  panel.conflicts.prepare = async (_, target, family) => {
+    sends++;
+    expect(target).toEqual({ repo, num: 24, sha });
+    expect(family).toBe("terra");
+    return {
+      branch: "stitch/demo",
+      base: "b".repeat(40),
+      baseTree: "c".repeat(40),
+      model: "gpt-6.1-terra",
+      changes: [],
+      blocks: [
+        {
+          id: 1,
+          path: "src/test.ts",
+          pr: "A",
+          ancestor: "B",
+          develop: "C",
+          before: "",
+          after: "",
+          text: "private code",
+        },
+      ],
+    };
+  };
+  panel.conflicts.apply = async (_, target, proposal) => {
+    applies++;
+    expect(target.sha).toBe(sha);
+    expect(proposal.blocks[0].text).toBe("private code");
+    return "d".repeat(40);
+  };
+  const started = await (await request()).json();
+  expect(started.result).toBe("preparing");
+  expect((await request()).status).toBe(403);
+  form.csrf = started.csrf;
+  expect((await request()).status).toBe(409);
+  expect(sends).toBe(1);
+  const status = () => request({ action: "status" }).then((r) => r.json());
+  const proposal = await status();
+  expect(proposal).toMatchObject({
+    result: "proposed",
+    model: "gpt-6.1-terra",
+  });
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
+    "propuesta",
+  );
+  expect(JSON.stringify(await (await send("/data")).json())).not.toContain(
+    "private code",
+  );
+  expect(applies).toBe(0);
+  const apply = { action: "apply", id: proposal.id, confirm: "branch" };
+  expect((await request({ ...apply, confirm: "" })).status).toBe(400);
+  expect((await request({ ...apply, id: "wrong" })).status).toBe(409);
+  save({ conflict: false });
+  expect((await request(apply)).status).toBe(409);
+  save();
+  panel.worker.controls.change(new URLSearchParams("action=pause&revision=0"), [
+    repo,
+  ]);
+  expect((await request(apply)).status).toBe(409);
+  panel.worker.controls.change(
+    new URLSearchParams("action=resume&revision=1&limit=6"),
+    [repo],
+  );
+  expect(applies).toBe(0);
+  const applying = await (await request(apply)).json();
+  expect(applying.result).toBe("applying");
+  form.csrf = applying.csrf;
+  expect((await status()).result).toBe("applied");
+  expect(panel.snapshot("csrf").rows[0].reviewAction).toBeUndefined();
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
+    "Rama actualizada",
+  );
+  expect((await request(apply)).status).toBe(409);
+  expect(applies).toBe(1);
+  expect(panel.worker.requests.pending(repo)).toEqual([]);
+  expect(panel.worker.all()).toEqual([]);
+});
+
+test("the orchestrator can resolve conflicts while remaining outside automated batches and manual merge", () => {
+  const { panel } = setupWithLoops([ownRepo]);
+  const row = {
+    repo: ownRepo,
+    num: 55,
+    sha: "b".repeat(40),
+    state: "OPEN",
+    base: "develop",
+    conflict: true,
+    scope: { status: "ok" },
+    draft: false,
+    rejected: false,
+    codexReview: "CLEAN",
+  };
+  panel.worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    ownRepo,
+    row.num,
+    JSON.stringify(row),
+  ]);
+  expect(panel.snapshot("csrf").rows[0]).toMatchObject({
+    conflictFix: { result: "ready" },
+    canMerge: false,
+  });
+  expect(panel.batchRepos).not.toContain(ownRepo);
+  expect(panel.publish).not.toContain(ownRepo);
 });
