@@ -342,7 +342,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     .stops()
     .filter((s) => s === "*" || prRepos.includes(s));
   const baselineResolutions = new BlockResolutions(worker, panel.metrics);
-  const baselineProcessing = processingFor({
+  const { processing: baselineProcessing, turns } = processingFor({
     history: baselineHistory,
     batchRepos: enabledRepos,
     quota: baselineQuota,
@@ -417,6 +417,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   const baselineSnapshot = {
     prRepos,
     rows: baselineRows,
+    turns: turns(baselineRows),
     batches: batchSummaries(baselineHistory),
     batchRepos: enabledRepos,
     selectors: baselineSelectors,

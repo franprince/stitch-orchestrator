@@ -104,8 +104,11 @@ function fixingCI(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
-  if (batch.waitingOnPC)
-    return ["CI en la PC", "blue", "La PC comprueba el bloqueo de GitHub y el worker espera los checks del commit aprobado."];
+  if (batch.waitingOnPC) {
+    const wait = data.turns?.find((t) => t.status === "pc" && t.batchId === batch.id);
+    return ["CI en la PC", "blue", "El CI de respaldo no ocupa un turno global. " +
+      (wait ? wait.reason : "El worker espera los checks del commit aprobado.")];
+  }
   if (batch.state === "awaiting" && batch.verdict === "ok")
     return ["Validando base", "blue", "La revisión terminó. El worker comprueba la base y el resultado antes de solicitar CI."];
   if (batch.originalBranch && batch.state === "checking")
@@ -932,13 +935,14 @@ function displayList() {
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
-  const history = ["superseded", "discarded"].includes(filters.stage) ||
+  const history = ["active", "superseded", "discarded"].includes(filters.stage) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
     ? (history ? data.batches : currentBatches).filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
   const list = overview() ? filtered : prList(filtered, integrated, filters);
   $("processing").hidden = integrated;
+  $("batch-capacity").hidden = !groups || !data.turns?.length;
   if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
   const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
   if (filters.order) results.reverse();
@@ -1483,6 +1487,27 @@ function confirmRepo() {
   $("submit").disabled = !!busy || !repo;
 }
 const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
+function onboardingInfo(entry) {
+  if (entry && typeof entry === "object") {
+    if (entry.status === "ok") {
+      return {
+        content: formatOnboarding(entry),
+        error: !entry.routinesReady || entry.policyDelivery !== "sent",
+      };
+    }
+    if (entry.status === "error") {
+      return { content: formatOnboarding(entry), error: true };
+    }
+    return { content: String(entry.message ?? ""), error: !!entry.error };
+  }
+  const message = String(entry ?? "");
+  const ok = message.startsWith("Lotes activos · ") && message.endsWith(" · Stitch informado");
+  return { content: formatOnboarding(entry), error: !!message && !ok };
+}
+function onboardingEntries() {
+  return Object.entries(data.onboarding || {}).map(([repo, entry]) => [repo, onboardingInfo(entry)]);
+}
+const hasOnboardingAlert = () => onboardingEntries().some(([, info]) => info.error);
 function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
@@ -1496,20 +1521,66 @@ function pauseControls() {
   const form = workerForm("pause-controls");
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
   form.append(action);
+  const closeConfirmations = () => {
+    for (const box of form.querySelectorAll(".pause-confirm")) box.hidden = true;
+    for (const btn of form.querySelectorAll(".pause-trigger")) btn.hidden = false;
+  };
   for (const repo of ["*", ...data.prRepos]) {
     const paused = data.stopped.includes(repo);
-    const title = repo === "*" ? "Orquestador completo" : repo + (outsideWorker(repo) ? " · Loops y PRs" : "");
-    const text = paused ? "Reanudar" : "Pausar";
-    const control = Object.assign(el("button", "btn", text), {
-      type: "submit", name: "scope", value: repo,
-      disabled: repo !== "*" && stopped("*"),
-    });
-    control.setAttribute("aria-label", text + " " + title);
-    form.append(div("flex", span("", title), control));
+    const loopOnly = repo !== "*" && outsideWorker(repo);
+    const title = repo === "*" ? "Orquestador completo" : repo + (loopOnly ? " · Loops y PRs" : "");
+    const disabled = repo !== "*" && stopped("*");
+    const row = div(repo === "*" ? "pause-item pause-global" : "pause-item");
+    const labelWrap = div("pause-scope flex", span("pause-title", title));
+    if (paused) labelWrap.append(span("pause-badge", "En pausa"));
+    const header = div("pause-row flex", labelWrap);
+    if (paused) {
+      const resume = Object.assign(el("button", "btn resume", "Reanudar"), {
+        type: "submit", name: "scope", value: repo, disabled,
+      });
+      resume.setAttribute("aria-label", "Reanudar " + title);
+      header.append(resume);
+      row.append(header);
+    } else {
+      const trigger = Object.assign(el("button", "btn pause-trigger", "Pausar"), {
+        type: "button", disabled,
+      });
+      trigger.setAttribute("aria-label", "Pausar " + title);
+      const summary = repo === "*"
+        ? "¿Pausar todo el orquestador? Se detendrán sincronización, revisiones, merges, releases y avisos a Stitch."
+        : loopOnly
+          ? "¿Pausar " + title + "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
+          : "¿Pausar " + repo + "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
+      const cancel = Object.assign(el("button", "btn", "Cancelar"), { type: "button" });
+      const confirm = Object.assign(el("button", "btn warn", "Confirmar pausa"), {
+        type: "submit", name: "scope", value: repo,
+      });
+      confirm.setAttribute("aria-label", "Confirmar pausa de " + title);
+      const confirmBox = div(
+        "pause-confirm",
+        el("p", "", summary),
+        div("pause-confirm-actions flex", cancel, confirm),
+      );
+      confirmBox.hidden = true;
+      trigger.onclick = () => {
+        closeConfirmations();
+        trigger.hidden = true;
+        confirmBox.hidden = false;
+        confirm.focus();
+      };
+      cancel.onclick = () => {
+        confirmBox.hidden = true;
+        trigger.hidden = false;
+        trigger.focus();
+      };
+      header.append(trigger);
+      row.append(header, confirmBox);
+    }
+    form.append(row);
   }
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!event.submitter) return;
+    if (!event.submitter || !event.submitter.value) return;
     action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
     void submitMutation(form, event.submitter, "worker");
   };
@@ -1623,31 +1694,121 @@ function syncDetail(repo) {
   return (stopped(repo) ? "En pausa · " : "") + date(stamp);
 }
 function healthDetail(feedback = null) {
+  const activeTab = $("detail").open
+    ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
+    : null;
   const status = feedback
     ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
     : [];
-  const sync = settingsGroup("Sincronización con GitHub", "Cada 5 min",
-    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
-    el("p", "settings-note", "El panel consulta los datos guardados cada minuto."));
-  const pauses = settingsGroup("Pausa completa", data.stopped.length ? "En pausa · " + data.stopped.length : "Sin pausas",
-    el("p", "settings-note", "Frena revisiones, sincronización, merges, releases y envíos a Stitch. Las operaciones ya enviadas pueden terminar."),
-    pauseControls());
-  if (stopped("*")) pauses.append(el("p", "orange", "Pausa global activa. Al reanudar se conservan las pausas individuales."));
-  showDetail(
-    "Configuración del orquestador",
-    ...status,
-    div("settings-status flex",
-      span($("worker").matches(".offline, .limited") ? "orange" : "green", $("worker-label").textContent),
-      span("muted", "Último ciclo · " + date(data.worker.updated)),
-      ...(data.selectors?.length ? [button("text-link", "Selector de modelos", selectorDetail, "Selector de modelos", icon("next"))] : [])),
-    reviewControls(),
-    pauses,
-    ...(Object.keys(data.onboarding || {}).length ? [
+  const onboarding = onboardingEntries();
+  const alert = onboarding.some(([, info]) => info.error);
+  const statusPanel = [
+    fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.selectors?.length
+      ? [div("settings-status flex", button("text-link", "Selector de modelos", selectorDetail, "Selector de modelos", icon("next")))]
+      : []),
+    ...(onboarding.length ? [
       el("h3", "", "Alta de proyectos"),
-      fields(...Object.entries(data.onboarding).map(([repo, entry]) => [repo, formatOnboarding(entry)])),
+      fields(...onboarding.map(([repo, info]) => [
+        repo,
+        info.error && typeof info.content === "string" ? span("orange", info.content) : info.content,
+      ])),
     ] : []),
-    sync,
-  );
+    el("h3", "", "Sincronización con GitHub"),
+    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
+    el(
+      "p",
+      "",
+      "Los PRs se sincronizan cada cinco minutos. Este panel consulta los datos guardados cada minuto.",
+    ),
+  ];
+  const limitsPanel = data.quota
+    ? [
+        ...(data.quota.nextAt ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))] : []),
+        reviewControls(),
+      ]
+    : [el("p", "", "No hay datos de cupo disponibles.")];
+  const pausePanel = data.stopped
+    ? [
+        el("p", "", "Frena sincronización, revisiones, merges, releases y avisos a Stitch. Las operaciones ya enviadas pueden terminar."),
+        ...(stopped("*") ? [el("p", "orange", "Pausa global activa. Al reanudar se conservan las pausas individuales.")] : []),
+        pauseControls(),
+      ]
+    : [el("p", "", "No hay controles de pausa disponibles.")];
+  const tabs = [
+    { id: "status", label: "Estado", alert, content: statusPanel },
+    { id: "limits", label: "Límites", alert: false, content: limitsPanel },
+    { id: "pause", label: "Pausa", alert: false, content: pausePanel },
+  ];
+  const initial = activeTab && tabs.some((tab) => tab.id === activeTab)
+    ? activeTab
+    : !data.worker.healthy
+      ? "status"
+      : data.stopped?.length
+        ? "pause"
+        : data.quota?.paused || data.quota?.remaining === 0
+          ? "limits"
+          : "status";
+  const tablist = div("service-tabs");
+  tablist.setAttribute("role", "tablist");
+  tablist.setAttribute("aria-label", "Secciones del estado del servicio");
+  const buttons = [];
+  const panels = new Map();
+  const selectTab = (id, moveFocus = false) => {
+    for (const btn of buttons) {
+      const activeTab = btn.dataset.tab === id;
+      btn.setAttribute("aria-selected", String(activeTab));
+      btn.tabIndex = activeTab ? 0 : -1;
+      if (activeTab && moveFocus) btn.focus();
+    }
+    for (const [panelId, panel] of panels) panel.hidden = panelId !== id;
+    if (id !== "pause") {
+      const pauseRoot = panels.get("pause");
+      for (const box of pauseRoot.querySelectorAll(".pause-confirm")) box.hidden = true;
+      for (const btn of pauseRoot.querySelectorAll(".pause-trigger")) btn.hidden = false;
+    }
+  };
+  for (const tab of tabs) {
+    const btn = el("button", "service-tab", span("", tab.label));
+    btn.type = "button";
+    btn.id = "service-tab-" + tab.id;
+    btn.dataset.tab = tab.id;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-controls", "service-panel-" + tab.id);
+    if (tab.alert) {
+      const dot = span("tab-dot");
+      dot.setAttribute("aria-label", "Alerta de alta");
+      btn.append(dot);
+    }
+    btn.onclick = () => selectTab(tab.id);
+    buttons.push(btn);
+    tablist.append(btn);
+    const panel = div("service-panel", ...tab.content);
+    panel.id = "service-panel-" + tab.id;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", btn.id);
+    panels.set(tab.id, panel);
+  }
+  tablist.onkeydown = (event) => {
+    const index = buttons.indexOf(event.target.closest('[role="tab"]'));
+    if (index < 0) return;
+    let next = -1;
+    if (event.key === "ArrowRight") next = (index + 1) % buttons.length;
+    else if (event.key === "ArrowLeft") next = (index - 1 + buttons.length) % buttons.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = buttons.length - 1;
+    else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectTab(buttons[index].dataset.tab);
+      return;
+    }
+    if (next >= 0) {
+      event.preventDefault();
+      selectTab(buttons[next].dataset.tab, true);
+    }
+  };
+  selectTab(initial);
+  showDetail("Estado del servicio", ...status, div("service-status", tablist, ...panels.values()));
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos);
 function showStatus(repos = visibleRepos()) {
@@ -1671,18 +1832,20 @@ function showStatus(repos = visibleRepos()) {
   $("refresh").classList.toggle("stale-sync", stale);
   $("refresh").title = ["Actualizar panel", ...repos.map((repo) => repo + " · " + syncDetail(repo))].join("\n");
   const { healthy, updated } = data.worker;
+  const onboardingAlert = hasOnboardingAlert();
   $("worker-label").textContent = healthy
     ? stopped("*") ? "Pausa global"
       : data.stopped?.length ? "Pausa parcial"
       : data.quota?.paused ? "Revisiones en pausa"
       : data.quota?.remaining === 0 ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+      : onboardingAlert ? "Alerta de alta"
       : "Worker activo"
     : updated
       ? "Sin actividad reciente"
       : "Sin ciclos";
   $("worker").classList.toggle("offline", !healthy);
-  $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0);
-  $("worker").title = "Configuración del orquestador · Último ciclo · " + date(updated);
+  $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0 || onboardingAlert);
+  $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
 function display() {
   $("batch-rule").textContent = batchRule();
@@ -1731,6 +1894,7 @@ function display() {
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
+    if (overview() && data.turns?.length) renderTurns();
     displayList();
   }
   if (!$("publication").hidden) showReleases(visible);
@@ -2033,6 +2197,8 @@ if (releaseResult) {
   notice(feedback.message, feedback.bad);
 }
 if (workerResult || releaseResult) history.replaceState(null, "", "/dashboard" + location.hash);
+// Keep the global explanation visible without pushing the entire map off a phone screen.
+if (window.matchMedia?.("(max-width: 700px)").matches) $("batch-capacity").open = false;
 display();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {
