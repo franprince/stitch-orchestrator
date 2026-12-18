@@ -3,8 +3,8 @@ import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
-const css = uiText("panel.css") + uiText("batch-map.css");
-const client = uiText("batch-map.js") + uiText("panel.js");
+const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css");
+const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -19,9 +19,41 @@ export function loginPage(error: boolean) {
 
 const navigation = `<nav aria-label="Panel">
   <a href="#resumen">${icon("dashboard")}Resumen</a>
+  <a href="#loops">${icon("loops")}Loops</a>
   <a href="#prs">${icon("pull")}Pull requests</a>
   <a href="#releases">${icon("rocket")}Releases</a>
 </nav>`;
+
+const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
+  <aside class="card">
+    <div class="loop-overview">
+      <h2>Loops por proyecto</h2>
+      <p id="loop-capacity"></p>
+    </div>
+    <div id="loop-groups"></div>
+    <select id="loop-select" aria-label="Loop"></select>
+  </aside>
+  <section class="card loop-work">
+    <div class="toolbar flex">
+      <div class="switch flex" id="loop-tabs" aria-label="Estado de las tareas"></div>
+      <label class="search flex">${icon("search")}
+        <input type="search" id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" autocomplete="off">
+      </label>
+    </div>
+    <div id="loop-alerts" role="status"></div>
+    <div id="loop-history" class="flex" hidden></div>
+    <div id="loop-selection" class="flex" hidden></div>
+    <div id="loop-list" aria-live="polite"></div>
+    <footer class="pagination flex">
+      <span id="loop-count"></span>
+      <div class="flex">
+        <button class="btn" id="loop-prev" aria-label="Página anterior de loops">${icon("prev")}</button>
+        <span id="loop-page"></span>
+        <button class="btn" id="loop-next" aria-label="Página siguiente de loops">${icon("next")}</button>
+      </div>
+    </footer>
+  </section>
+</section>`;
 
 const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
@@ -32,6 +64,10 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div class="switch flex" id="modes">
       <button id="groups">Lotes</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
+    </div>
+    <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
+      <button id="unmerged">Sin integrar <span id="unmerged-count"></span></button>
+      <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
     <div class="flex tools">
       <label class="search flex">${icon("search")}
@@ -56,8 +92,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label>Estado del PR
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
-                <option value="draft">Borrador</option><option value="merged">Integrado</option>
-                <option value="closed">Cerrado</option>
+                <option value="conflict">Con conflictos</option>
+                <option value="draft">Borrador</option><option value="closed">Cerrado</option>
               </select>
             </label>
             <label>Revisión
@@ -73,21 +109,24 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
           <div id="review-filters">
             <label>Clasificación del PR
               <select id="level">
-                <option value="">Todas</option><option value="standard">Estándar</option>
+                <option value="">Todas</option><option value="simple">Simple</option><option value="standard">Estándar</option>
                 <option value="complex">Complejo</option><option value="backend">Backend</option>
                 <option value="unknown">Sin clasificar</option>
               </select>
             </label>
-            <label>Modelo de Claude
+            <label>Revisor principal
               <select id="model">
                 <option value="">Todos</option><option value="sonnet">Sonnet</option>
+                <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
                 <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
-            <label>Veredicto de Claude
+            <label>Veredicto
               <select id="verdict">
-                <option value="">Todos</option><option value="ok">Aprobado</option>
+                <option value="">Todos</option><option value="ok">Revisión OK</option>
                 <option value="blocked">Bloqueado</option><option value="pending">En revisión</option>
+                <option value="failed">CI fallido</option><option value="fixing">En corrección</option>
+                <option value="manual">Revisión manual</option>
                 <option value="unknown">Sin veredicto</option>
               </select>
             </label>
@@ -140,16 +179,16 @@ const close = `<button class="quiet dismiss" type="button" aria-label="Cerrar">$
 const help = `<dialog id="help" aria-labelledby="guide">
   ${close}
   <h2 id="guide">Cómo funciona Stitch</h2>
-  <p>Cada fila une los PRs de un intento. Abrí la fila para ampliar el mapa y elegí un PR para seguir su recorrido. Los números de PR en la lista abren GitHub.</p>
+  <p>El mapa muestra cada PR en su último lote. Abrí la fila para ver el lote completo. Para consultar intentos anteriores, buscá el código del lote o filtrá por <strong>Reemplazado</strong>. Los números de PR en la lista abren GitHub.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
       <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
     </li>
-    <li>${icon("workflow")}<strong>Revisión de Claude</strong>
-      <p>El orquestador elige Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Claude revisa el lote y prepara un commit. Stitch valida el resultado y verifica que los commits originales no hayan cambiado antes de abrir el PR de integración.</p>
+    <li>${icon("workflow")}<strong>Revisión e integración</strong>
+      <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Stitch valida el resultado y comprueba los commits de origen antes de abrir el PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Las revisiones repetidas esperan un nuevo commit y los cambios sensibles requieren inspección.</p>
+      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Cada día a las 23:00 de Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
@@ -157,12 +196,16 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </ol>
   <h3>Clasificación y veredicto</h3>
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
-  <p>El modelo corresponde a la rutina de Claude elegida para el lote completo. Varios PRs estándar pueden ir a Opus por su tamaño combinado o por un reintento. La rutina no informa la versión exacta ejecutada.</p>
-  <p>El veredicto se comparte entre los PRs de ese intento. Solo un bloqueo explícito de Claude aparece como «Bloqueado». El CI, la revisión de GitHub y el merge se muestran aparte.</p>
+  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En Estado del servicio → Selector de modelos podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
+  <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
+  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. Podés filtrar esos PRs por estado.</p>
+  <p><strong>Nueva revisión</strong> encola el commit seleccionado para revisarlo por separado. El envío respeta las pausas, el cupo y los controles de integración.</p>
+  <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>
-  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. Un PR puede aparecer en varias categorías.</p>
+  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
+  <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>
   <dl class="guide">
-    <dt>Abiertos</dt><dd>Abiertos en GitHub, incluidos los borradores.</dd>
+    <dt>Abiertos</dt><dd>Abiertos en GitHub y sin integrar, incluidos los borradores.</dd>
     <dt>Revisados</dt><dd>Con revisión en GitHub o resultado de lote validado.</dd>
     <dt>Modificados</dt><dd>Con varios commits o un cambio de SHA observado.</dd>
     <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>
@@ -221,9 +264,11 @@ export function dashboardPage(
         <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
       </label>
       <button class="btn primary" id="new">${icon("plus")}Crear release</button>
+      <button class="btn" id="loop-settings" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>
+  ${loops}
   ${flow}
   ${releases}
   <footer class="bottom flex">
