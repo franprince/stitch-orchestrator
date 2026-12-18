@@ -2,23 +2,10 @@ import { fullName, type Repo } from "./queue";
 import type { API } from "./github";
 import type { Item } from "./candidate";
 import type { Patch } from "./review-patch";
-export const checks: Record<Repo, string[]> = {
-  "nihongo-renshuu": ["Verify"],
-  "spoty-stats": ["verify"],
-  "asaichi-coffee": [
-    "Verify",
-    "Integration tests",
-    "Security audit",
-    "Container image",
-  ],
-  "brave-video-downloader": ["Koma tests"],
-};
-export const workflows: Partial<Record<Repo, string>> = {
-  "nihongo-renshuu": "ci.yml",
-  "brave-video-downloader": "ci.yml",
-  "asaichi-coffee": "checks.yml",
-  "spoty-stats": "deployment-persistence.yml",
-};
+import { checks, workflows } from "./ci-config";
+import { unstarted } from "./pc-ci";
+export { checks, workflows };
+
 type RunTarget = { repo: Repo; sha?: string; branch: string };
 export type PreviousPC = {
   base: string;
@@ -191,6 +178,35 @@ async function obsoletePC(
   );
 }
 
+// Before requesting CI, a hosted job that never started is not evidence
+// of a broken patch. Its run ID is only a cursor. The reviewed candidate
+// still needs new checks, and only the PC can confirm billing and dispatch.
+async function retryableSourceRun(
+  api: API,
+  repo: Repo,
+  pr: number,
+  run: any,
+  previous?: PreviousPC,
+) {
+  // An existing PC reservation pins the attempt. Never extend it to a
+  // newer failure just because it happens to be on the same commit.
+  if (previous) return obsoletePC(api, repo, pr, run, previous);
+  if (
+    run.conclusion !== "failure" ||
+    !run.head_branch?.startsWith("stitch/") ||
+    run.actor?.login !== fullName(repo).split("/")[0] ||
+    !run.pull_requests?.some(
+      (p: any) =>
+        p.number === pr &&
+        p.head?.sha === run.head_sha &&
+        p.base?.ref === "develop" &&
+        /^[a-f0-9]{40}$/.test(p.base.sha),
+    )
+  )
+    return false;
+  return !!(await unstarted(api, repo, run.head_sha, run));
+}
+
 // Stitch branches normally skip CI. A real run on the pinned source can
 // predate this batch by hours, including before a change to the workflow.
 export async function sourceCI(
@@ -203,7 +219,7 @@ export async function sourceCI(
   const run = await latestRun({ repo, pr, sha: head_sha, branch }, api);
   if (!run) return;
   if (run === "blocked") return "waiting";
-  if (await obsoletePC(api, repo, pr, run, previous)) return;
+  if (await retryableSourceRun(api, repo, pr, run, previous)) return;
   if (run.status !== "completed") return "waiting";
   if (run.conclusion === "success" || run.conclusion === "skipped") return;
   const attempt = run.run_attempt ?? 1;
@@ -229,7 +245,7 @@ export async function runCursor(
   if (!run) return 0;
   if (run === "blocked" || !Number.isSafeInteger(run.id) || run.id < 1)
     return "blocked";
-  if (await obsoletePC(api, x.repo, x.pr, run, previous))
+  if (await retryableSourceRun(api, x.repo, x.pr, run, previous))
     return run.id as number;
   if (run.status !== "completed") return "waiting";
   if (run.conclusion === "failure") return "failed";
