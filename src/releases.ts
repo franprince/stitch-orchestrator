@@ -138,7 +138,7 @@ export class Releases {
   ) {
     this.controls = new ReviewControls(db);
     this.client = (r) => this.controls.guard(r, client(r));
-    db.exec(`
+    db.run(`
       CREATE TABLE IF NOT EXISTS releases(repo TEXT,version TEXT,data TEXT,PRIMARY KEY(repo,version));
       CREATE INDEX IF NOT EXISTS idx_releases_active
         ON releases(repo)

@@ -8,12 +8,17 @@ function latestBatches(history) {
       const key = batch.repo + "/" + pr;
       if (seen.has(key)) return false;
       seen.add(key);
-      return true;
+      // A discarded source must not expose its previous attempt again.
+      return !discardedSource(batch, pr);
     });
     if (items.length)
       rows.push(items.length === batch.items.length ? batch : { ...batch, items });
   }
   return rows;
+}
+
+function discardedSource(batch, pr) {
+  return batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded");
 }
 
 // The expanded map shares the compact row's state and exact source revisions.

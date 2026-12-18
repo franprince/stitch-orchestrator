@@ -36,6 +36,12 @@ Los pasos administrativos en Dokploy quedan como propuesta manual para el manten
 4. Actualizar la referencia de imagen de `stitch-worker` en Dokploy al tag del SHA verificado o al digest inmutable `@sha256:<DIGEST>` y ejecutar el despliegue manual.
 5. Preservar en cada actualización las variables de entorno existentes, una sola réplica, el puerto interno `3180` y el volumen persistente `/var/lib/stitch` (`queue.sqlite`). Confirmar luego el `HEALTHCHECK` en verde, `Worker tick complete` en logs y HTTPS en `https://stitch.franprince.dev`.
 
+## Desbloqueo en lote desde el panel
+
+En **Resumen** y **Pull requests**, **Desbloquear en lote** prioriza los conflictos con `develop`. Permite aprobar varias propuestas y elegir por PR entre resolución con Astra y Opus o cierre explícito de un bloqueo de revisión. Los descartados se conservan en **Cerrados** y en el historial de lotes. Ver [Desbloquear en lote](README.md#desbloquear-en-lote).
+
+El cliente usa los POST privados existentes en serie con el CSRF de cada respuesta. Solo repite consultas de estado. El cierre del diálogo detiene los envíos pendientes. Probar con `bun --no-env-file test src/unblock.test.ts src/block-resolution.test.ts src/dashboard.test.ts` o `bun run preview`. En la demo, Brave #216 tiene conflicto y bloqueo de revisión, y #217 y Spoty #286 permiten probar la corrección y el cierre.
+
 ## Resolución de conflictos desde el panel
 
 En **Pull requests → Con conflictos**, **Resolver conflictos** permite elegir Haiku, Opus, Sonnet, Astra, Luna, Terra o Fable. La versión se resuelve al pedir la propuesta. Configurá `ANTHROPIC_API_KEY` y `OPENAI_API_KEY` en el servidor para habilitar ambos proveedores. La imagen incluye Git para combinar archivos sin ejecutar código del PR. Ver [Resolver conflictos con develop](README.md#resolver-conflictos-con-develop).
