@@ -80,6 +80,15 @@ const stages = {
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
 const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex" };
+function fixingCI(batch) {
+  return batch?.state === "awaiting" &&
+    (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
+}
+function batchStage(batch) {
+  if (fixingCI(batch))
+    return ["Corrigiendo CI", "orange", "Opus está preparando una corrección. El nuevo commit debe pasar el CI de integración."];
+  return stages[batch.state] || [batch.state, "muted"];
+}
 const reviewReasons = {
   style: "Estilos",
   wording: "Textos",
@@ -89,6 +98,7 @@ const reviewReasons = {
   "external-resource": "Recursos externos",
   backend: "Código de backend",
   "ci-retry": "Reintento de CI",
+  "source-ci-failure": "Falló el CI del PR de origen",
   "isolated-recovery": "Recuperación individual",
   conflict: "Conflicto de merge",
   "incomplete-diff": "Diff incompleto o archivo eliminado",
@@ -106,8 +116,10 @@ const levels = {
   unknown: ["Sin clasificar", "muted"],
 };
 const verdicts = {
+  fixing: ["En corrección", "orange", "refresh"],
+  failed: ["CI fallido", "pink", "warning"],
   manual: ["Manual", "orange", "help"],
-  ok: ["Aprobado", "green", "check"],
+  ok: ["Revisión OK", "blue", "check"],
   blocked: ["Bloqueado", "pink", "reject"],
   pending: ["En revisión", "purple", "clock"],
   unknown: ["Sin veredicto", "muted", "help"],
@@ -125,6 +137,7 @@ function classification(item) {
   return chip;
 }
 function modelName(batch, item) {
+  if (fixingCI(batch)) return reviewModels.opus;
   if (!batch && item?.codexReview) return reviewModels.codex;
   if (!batch?.cli && !batch?.cloud) return reviewModels[batch?.review?.model];
   if (item) return reviewModels[item.primary?.model];
@@ -143,13 +156,15 @@ function modelLabel(batch, item) {
   return label;
 }
 function verdictKey(batch, item) {
+  if (fixingCI(batch)) return "fixing";
+  if (batch?.state === "retryQueued" || batch?.message === "CI failed twice") return "failed";
   if ((batch?.cli || batch?.cloud) && item) return item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown");
   return batch?.verdict || "unknown";
 }
 function verdictLabel(batch, item) {
   const [label, color, symbol] = verdicts[verdictKey(batch, item)];
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = item?.primary ? cliDescription(item.primary) : "Veredicto del lote";
+  result.title = item?.primary ? cliDescription(item.primary) : "Revisión de código. El CI se valida por separado.";
   return result;
 }
 const codexStates = {
@@ -362,7 +377,7 @@ function pipeline(batch) {
   );
 }
 function batchRow(b) {
-  const state = stages[b.state] || [b.state, "muted"];
+  const state = batchStage(b);
   const number = "Lote " + b.id.slice(0, 7);
   const full = byBatch.get(b.id);
   const suffix = full.items.length !== b.items.length
@@ -448,7 +463,7 @@ function matchesReview(b, item) {
   const model = $("model").value,
     verdict = $("verdict").value,
     level = $("level").value;
-  const reviewer = !b && item?.codexReview ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
+  const reviewer = fixingCI(b) ? "opus" : !b && item?.codexReview ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
   if (model && (reviewer || "unknown") !== model) return false;
   if (verdict && verdictKey(b,item) !== verdict) return false;
   return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
@@ -642,7 +657,7 @@ function fields(...entries) {
   return list;
 }
 function batchDetail(b) {
-  const content = [batchMap(b), el("p", "", stages[b.state]?.[2] || "")];
+  const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
   if (b.inspected) {
     const result = link(b.repo, "", "Ver commit revisado", icon("external"));
@@ -676,6 +691,11 @@ function batchDetail(b) {
       ),
     );
     if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
+    if (item.failedRun) {
+      const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
+      run.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
+      info.append(run);
+    }
     if (item.classification)
       info.append(
         span("input-reasons", item.classification.lines + " líneas · " + selection(item.classification)),

@@ -123,8 +123,9 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </label>
             <label>Veredicto
               <select id="verdict">
-                <option value="">Todos</option><option value="ok">Aprobado</option>
+                <option value="">Todos</option><option value="ok">Revisión OK</option>
                 <option value="blocked">Bloqueado</option><option value="pending">En revisión</option>
+                <option value="failed">CI fallido</option><option value="fixing">En corrección</option>
                 <option value="manual">Revisión manual</option>
                 <option value="unknown">Sin veredicto</option>
               </select>

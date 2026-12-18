@@ -12,6 +12,18 @@ Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado públic
 - Solo se integra en develop con SHA comprobado, check requerido exitoso, estado clean y sin revisiones que pidan cambios. Se vuelven a comprobar las fuentes antes del squash y antes de cerrar cada PR original. GitHub no ofrece una transacción atómica para esas operaciones. La recuperación automática separa los PRs de un lote en pausa. Un PR de integración pendiente bloquea nuevos lotes del mismo repo salvo cuando se verifica que corresponde al intento que se está reemplazando. Los PRs reemplazados se conservan para diagnóstico.
 - La CLI bun run sync y bun run review conserva el piloto individual sin escritura de ramas. No usar simultáneamente con el worker.
 
+## Corrección de CI
+
+El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de abrir el PR de integración y antes del merge.
+
+Si el fallo ya existe al armar el lote, Opus recibe el PR por separado sin esperar una hora. Si aparece después, el lote pasa a **Corrección en cola** y conserva los SHA y los límites de sesiones. El pedido de corrección mantiene `mode=batch` y añade `ci_fix` con la instrucción y los PRs, SHA, ejecuciones, intentos y enlaces afectados en `source_failures`. Para corregir el CI de una integración también se conserva `previous_pr`. Los logs no se incluyen en el pedido.
+
+La corrección debe cambiar el parche dentro del alcance original. Si la solución exige otros archivos, la rutina debe devolver `blocked`. Un cambio de SHA o de numeración de líneas por sí solo no cuenta como corrección. Solo se da por atendido el intento de CI de origen enviado a Opus. Un nuevo fallo frena la integración otra vez. Siempre se exige CI exitoso sobre el candidato.
+
+En modo `codex`, la CLI revisa el parche corregido. En modo `github`, un fallo de CI también interrumpe la espera de una revisión remota. Después de comprobar la corrección de Opus, el worker exige las revisiones del SHA de cada PR original antes de abrir el PR de integración.
+
+El panel muestra **Corrigiendo CI** mientras trabaja Opus. El detalle del lote enlaza la ejecución de origen. **Revisión OK** indica el veredicto de código. El resultado de CI figura en el paso de integración.
+
 ## Alta de un proyecto
 
 El alta se inicia al incluir un nuevo repo de franprince en ENABLED_REPOS y BATCH_REPOS de stitch-worker en Dokploy y redesplegar. Si se omite BATCH_REPOS se usa ENABLED_REPOS. Un BATCH_REPOS vacío pausa el procesamiento. Dar acceso al token por sí solo no habilita el repo. Los nombres admiten minúsculas, números y guiones. Se aceptan también franprince/nombre y la URL de GitHub. El propio orquestador queda excluido. Para Brave se conserva la clave brave-video-downloader en SQLite y Dokploy y se usa video-downloader-plugin en GitHub.
