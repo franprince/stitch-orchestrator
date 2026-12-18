@@ -43,7 +43,7 @@ export class Dashboard {
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
   }
   private reviewRows(history: Batch[], repos: Repo[]) {
-    const rows = this.metrics.rows().filter((r) => repos.includes(r.repo));
+    const rows = this.metrics.rowsForRepos(repos);
     const controls = this.worker.controls;
     const { paused, caps } = controls.read();
     const action = (row: ReturnType<typeof classify>[number]) => {
@@ -110,7 +110,7 @@ export class Dashboard {
     const input = this.reviewInput(form);
     if (!input) return "invalid";
     const { repo, num, sha } = input;
-    const row = this.reviewRows(this.worker.all(), [repo]).find(
+    const row = this.reviewRows(this.worker.listForRepos([repo]), [repo]).find(
       (r) => r.repo === repo && r.num === num && r.sha === sha,
     );
     if (
@@ -124,8 +124,8 @@ export class Dashboard {
     const input = this.reviewInput(form);
     if (!input) return "invalid";
     const { repo, num, sha } = input;
-    const history = this.worker.all();
-    const row = classify(this.metrics.rows(), history).find(
+    const history = this.worker.listForRepos([repo]);
+    const row = classify(this.metrics.rowsForRepos([repo]), history).find(
       (r) => r.repo === repo && r.num === num && r.sha === sha,
     );
     if (!row) return "stale";
@@ -188,10 +188,9 @@ export class Dashboard {
     // GitHub also syncs Loop projects outside the worker's allowlist.
     const prRepos = this.scopes;
     const enabled = new Set<string>(this.repos);
-    const recent = this.releases.list().filter((r) => enabled.has(r.repo));
     // A busy project should not hide another project's most recent release.
-    const releases = this.repos
-      .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
+    const releases = this.releases
+      .listRecentPerRepo(this.repos, 12)
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
     const selectors = this.batchRepos
@@ -208,7 +207,10 @@ export class Dashboard {
       quota,
       stopped,
       worker: this.worker,
-      publishing: recent.filter(publishing).map((r) => r.repo),
+      publishing: this.releases
+        .listActive(this.repos)
+        .filter(publishing)
+        .map((r) => r.repo),
     });
     return {
       prRepos,
