@@ -58,6 +58,17 @@ El alta se inicia al incluir un nuevo repo de franprince en ENABLED_REPOS y BATC
 4. Si falta develop se crea a partir de main, sin reescribir ramas existentes. El alta comprueba que develop sea predeterminada e intenta fijarla si aún es main. Si GitHub requiere permisos de administración ejecutar localmente `bun run onboard franprince/mi-proyecto` con gh autenticado y los mismos ajustes de CI. El comando valida, configura la rama y migra los PRs. El token de administración local queda fuera del VPS. La verificación se repite cada diez minutos hasta completarse.
 5. Revisar Worker → Alta de proyectos. El worker redirige los PRs existentes por páginas, valida origen y SHA antes de cambiarlos y solo admite lotes con ambas rutinas configuradas. Los proyectos nuevos comparten el cupo automáticamente. Las releases requieren implementar el monitor de producción en src/releases.ts y habilitar el proyecto explícitamente. El alta por sí sola no despliega a producción.
 
+### Verificar las rutinas de integración
+
+Al dar de alta o renombrar un proyecto, revisá **Repository** e **Instructions** en las dos rutinas de integración de Claude (Sonnet y Opus). Seleccioná únicamente el nombre actual de GitHub. Para Brave, el worker conserva la clave `brave-video-downloader` y envía `franprince/video-downloader-plugin`. Las rutinas independientes de revisión y validación usan [otro protocolo](tools/cloud-review.md).
+
+El primer comando genera las instrucciones con el nombre canónico y el máximo de PRs que admite el worker. El segundo compara el repositorio seleccionado en Claude y una copia del texto de **Instructions** con esos valores. Ignora diferencias de espacios y saltos de línea. Ambos comandos son locales y no disparan sesiones.
+
+```sh
+bun --no-env-file tools/batch-routine.ts brave-video-downloader
+bun --no-env-file tools/batch-routine.ts brave-video-downloader --check franprince/video-downloader-plugin < instrucciones.txt
+```
+
 ## Límites y pausa
 
 Abrí **Worker** en la barra superior o **Loops → Configuración**. Ambas opciones abren el mismo panel. **Guardar cambios** aplica los valores sin reiniciar el worker y respeta las pausas. El servidor guarda los controles en una sola transacción de SQLite. Si otra pestaña los cambió, revisá los valores actuales antes de guardar otra vez.
@@ -113,10 +124,20 @@ El worker aplica las mismas reglas a los lotes históricos y nuevos en los proye
 
 - **Recuperación en cola.** Cada PR apto se revisa por separado con Opus, sobre la versión actual de `develop` y con el SHA vigente del PR. Se priorizan los PRs que no cambiaron y se omite la espera para agruparlos. Se respetan el turno del proyecto, las pausas, los límites de sesiones y las releases activas.
 - **Inspección manual.** Las rutas protegidas, los renombres y los cambios de datos o de backend de gran tamaño quedan fuera de la integración automática. Solo en Nihongo se admiten dos componentes de práctica de la carpeta `src/components/game/`, `session-progress.tsx` y `session-summary-card.tsx`. Los archivos de autenticación siguen excluidos.
+- **Coincidencias por nombre.** El worker reconoce las sesiones de escucha de Spoty en `src/components/explore/Sessions.tsx`, `src/components/explore/sessions.css` y `src/server/explore/sessions.ts`. El cálculo del servidor conserva la revisión de backend con Opus. En Asaichi se admiten los tests de interfaz `apps/frontend/src/features/operations/AdminPage.test.tsx` y `apps/frontend/src/__tests__/CheckoutPerformance.test.tsx`. Cada permiso se limita al proyecto y la ruta indicados. Los demás archivos del PR pasan por los controles habituales.
+- **Cambios puntuales de Asaichi.** La documentación de las indicaciones de entrega de #326 y el desplazamiento de pestañas de #332 se verifican contra [los objetos Git revisados](src/reviewed-ui.ts). El panel identifica el PR y su commit. El worker comprueba el contenido del archivo tanto en la base como en la propuesta y el resultado. Si cambia alguno, la excepción deja de valer. Las revisiones y el CI siguen siendo obligatorios.
 - **En espera automática.** Si Opus ya bloqueó un PR individual, el worker espera que cambie el commit del PR o de `develop` antes de gastar otra sesión en la misma revisión. Se puede pedir **Nueva revisión** para repetirla manualmente. Si se demora la respuesta de Claude, espera la misma sesión. Ante un problema externo de CI o una revisión pendiente vuelve a consultar el PR de integración original. Una sesión de resultado incierto no se reenvía a ciegas. Los cambios solicitados, una rama ajena o un resultado inválido impiden el merge.
-- **Reemplazado.** Los PRs enviados individualmente conservan el enlace a su lote de origen. Cada revisión admite una sola recuperación automática por repositorio, número y SHA, además de la corrección habitual por CI. Si vuelve a fallar, se espera un nuevo commit o una revisión manual de un fallo conocido. Un PR cerrado o ya integrado se omite. Los originales solo se cierran tras confirmar el merge del candidato y comprobar que siguen en la revisión esperada.
+- **Reemplazado.** Los PRs enviados individualmente conservan el enlace a su lote de origen. Cada revisión admite una sola recuperación automática por repositorio, número y SHA, además de la corrección habitual por CI. Si vuelve a fallar, se espera un nuevo commit o una revisión manual de un fallo conocido. Un PR cerrado o ya integrado se omite. La recuperación automática solo cierra los originales tras confirmar el merge del candidato y comprobar que siguen en la revisión esperada.
 
 La reserva queda en la misma transacción de SQLite que el lote nuevo, antes de contactar con Claude. Para seguirla en Dokploy buscar `Recovery` y el número del PR. Para probar el flujo sin servicios externos ejecutar `bun --no-env-file test src/auto-recovery.test.ts`.
+
+### Resolver un bloqueo
+
+En **Resumen → Mapa de lotes**, pulsá **Resolver** debajo de **Bloqueado**. Si hay varios PRs, elegí **Resolver bloqueo** junto al que quieras tratar. También podés hacerlo desde **Pull requests**. La decisión afecta solo al PR seleccionado y está disponible mientras la recuperación automática siga pendiente.
+
+- **Usar Astra** pide una revisión y una propuesta de corrección para el commit mostrado. El worker usa `OPENAI_API_KEY` del servidor. El panel pide autorización para enviar los diffs a la API de OpenAI con facturación separada. El worker valida el commit y la base, respeta turnos y cupos, y entrega la propuesta a Opus para su verificación e integración. Siguen vigentes los controles del proyecto y el CI. El selector de los próximos lotes queda intacto.
+- **Pasar a observación** mantiene el PR abierto y detiene la recuperación, incluso si llegan commits nuevos. Para reanudarlo, elegí **Filtros → Estado del lote → En observación** y pulsá **Retomar**. El worker vuelve a comprobar el PR actual.
+- **Descartar** requiere confirmar **Cerrar PR en GitHub**. Stitch comprueba el PR y su commit, y solicita el cierre sin merge. Si no puede verificar el resultado, deja el PR en observación. Comprobá su estado en GitHub antes de retomarlo.
 
 ## Releases de producción
 
@@ -192,6 +213,25 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 
 Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecutá `bun run preview`. Usa datos de ejemplo en memoria, sin OAuth, sin consultas a GitHub y sin iniciar el worker. Las releases se simulan hasta que se cierra el proceso. La demo queda fuera de la imagen de producción.
 
+### Resolver conflictos con develop
+
+En **Pull requests → Filtros → Estado del PR → Con conflictos**, abrí **Resolver conflictos** en la fila o en el detalle. La acción admite PRs de `stitch/` del mismo proyecto hacia `develop`, incluido el propio orquestador. Se respetan las pausas, los archivos protegidos, las inspecciones y las revisiones pendientes del worker.
+
+1. Elegí el modelo y autorizá el envío y la facturación por API. **Generar propuesta** consulta el catálogo del proveedor en ese momento y elige la versión estable más alta disponible de la familia. Si falla la consulta o la respuesta corresponde a otro modelo, se detiene el pedido.
+2. Revisá los dos lados de cada conflicto, la propuesta, el modelo usado y los commits. Podés cerrar el diálogo y volver desde **Ver propuesta**. La propuesta se guarda en memoria durante 15 minutos desde el pedido y se pierde al reiniciar el servidor. **Descartar propuesta** permite elegir otro modelo.
+3. **Aplicar al PR** agrega un commit a la rama de origen con el SHA actual del PR y el de `develop` como padres. El panel vuelve a verificar el PR, ambas puntas y el contenido del candidato antes de actualizar la rama sin forzar. Si la actualización queda sin confirmar, revisá GitHub. El nuevo SHA requiere las revisiones y los controles habituales. El merge del orquestador sigue siendo manual.
+
+| Familias | Clave del servidor | Catálogo |
+| --- | --- | --- |
+| Haiku, Opus, Sonnet, Fable | `ANTHROPIC_API_KEY` | [Modelos de Anthropic](https://platform.claude.com/docs/en/api/models/list) |
+| Astra, Luna, Terra | `OPENAI_API_KEY` | [Modelos de OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) |
+
+Para Astra también sirve la clave específica del proyecto si falta la global. Las claves habilitan las opciones de cada proveedor. El acceso efectivo depende de la cuenta. La facturación es independiente de las suscripciones y del cupo de sesiones de los lotes. El selector de revisiones del proyecto conserva sus valores.
+
+El servidor necesita Git y permiso de escritura de contenido en la rama del PR. La imagen Docker incluye Git. Se usan árboles y archivos de GitHub identificados por SHA. `git merge-file` combina los cambios compatibles en un directorio temporal. El modelo recibe las rutas, los bloques en conflicto y hasta 12 líneas de contexto por lado. Solo puede proponer reemplazos para esos bloques. Los conflictos de borrado contra edición, rutas renombradas, binarios, archivos en conflicto de más de 128 KiB y comparaciones incompletas quedan para resolución manual.
+
+En `bun run preview`, probá #207 del orquestador o #264 de Spoty. La propuesta y la actualización son simuladas.
+
 ## Modelo de revisión por lote
 
 ### Piloto de Codex Cloud y Claude por GitHub
@@ -222,7 +262,7 @@ Los umbrales iniciales son 400 líneas sumando altas y bajas, u 8 archivos. Se a
 
 En modo `github`, cada revisor Claude necesita una rutina independiente de integración y validación. Usá el [protocolo de revisión](tools/cloud-review.md) con el rol fijo `haiku-review`, `sonnet-review` u `opus-review` y el modelo correspondiente. Los pares para Nihongo llevan los prefijos `NIHONGO_RENSHUU_HAIKU_REVIEW_ROUTINE_`, `NIHONGO_RENSHUU_SONNET_REVIEW_ROUTINE_` y `NIHONGO_RENSHUU_OPUS_REVIEW_ROUTINE_`, seguidos de `ID` y `TOKEN`. Para mantener compatibilidad, la rutina de validación recibe la propuesta en el campo histórico `haiku` y el modelo de origen en `primary_model`. Si falta un revisor seleccionado se interrumpe la revisión sin cambiar de proveedor.
 
-**Codex Cloud** usa [la integración de GitHub](https://learn.chatgpt.com/docs/third-party/github). El comando de revisión no especifica un modelo. Para elegir [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) en el servidor, configurá únicamente en el entorno del proyecto una clave como `NIHONGO_RENSHUU_ASTRA_API_KEY`, elegí Astra en el nivel deseado y aceptá la facturación por API al guardar. La clave global de OpenAI se ignora. Esta vía envía a la Responses API los parches de las rutas afectadas, los cambios concurrentes, el nombre del proyecto, el número de PR y los SHA. Se usa `store: false` sin herramientas. La prueba local por suscripción usa la CLI en tu equipo y no necesita esa clave.
+**Codex Cloud** usa [la integración de GitHub](https://learn.chatgpt.com/docs/third-party/github). El comando de revisión no especifica un modelo. Para elegir [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) en el servidor, configurá `OPENAI_API_KEY` en el entorno de `stitch-worker`, elegí Astra en el nivel deseado y aceptá la facturación por API al guardar. Si la clave del servidor está ausente o vacía, se conserva la compatibilidad con la variable específica del repositorio, por ejemplo `NIHONGO_RENSHUU_ASTRA_API_KEY`. Esta vía envía a la Responses API los parches de las rutas afectadas, los cambios concurrentes, el nombre del proyecto, el número de PR y los SHA. Se usa `store: false` sin herramientas. La prueba local por suscripción usa la CLI en tu equipo y no necesita esa clave.
 
 ### Opción por proyecto con Codex CLI
 
