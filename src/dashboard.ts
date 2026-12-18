@@ -15,6 +15,7 @@ import { dashboardPage, loginPage } from "./page";
 import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
+import type { OnboardingStatus } from "./reasons";
 import { validLoopLimit, type Loops } from "./loops";
 
 const origin = "https://stitch.franprince.dev";
@@ -24,7 +25,7 @@ export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
   wake = () => {};
-  onboarding: Record<string, string> = {};
+  onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   get scopes() {
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
@@ -88,12 +89,12 @@ export class Dashboard {
         this.batchRepos.includes(row.repo) && row.repo !== ownRepo
           ? this.resolutions.action(history, row)
           : undefined;
-      // An individually confirmed finding can block a plain retry while
-      // still allowing a conflict fix. Keep pending recoveries exclusive.
+      // Both confirmed and inconclusive votes can block a plain retry.
+      // Resolve a conflict first, unless a recovery is already pending.
       const blockedConflict =
         row.conflict &&
         !reviewAction &&
-        resolution?.status === "blocked" &&
+        (resolution?.status === "blocked" || resolution?.status === "manual") &&
         caps[row.repo] !== 0 &&
         !history.find((b) => b.id === resolution.batch)?.recovery?.some(
           (i) => i.pr === row.num && i.status === "queued",
@@ -118,7 +119,10 @@ export class Dashboard {
       return {
         ...row,
         conflictFix,
-        resolution: updating ? undefined : resolution,
+        resolution:
+          updating || (row.conflict && resolution?.status === "manual")
+            ? undefined
+            : resolution,
         reviewAction: updating ? undefined : reviewAction,
         canMerge,
       };
@@ -264,7 +268,7 @@ export class Dashboard {
     const stopped = this.worker.controls
       .stops()
       .filter((s) => s === "*" || prRepos.includes(s));
-    const processing = processingFor({
+    const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
       quota,
@@ -275,18 +279,20 @@ export class Dashboard {
         .filter(publishing)
         .map((r) => r.repo),
     });
+    const rows = this.reviewRows(history, this.metrics.rowsForRepos(prRepos)).map(
+      (row) => {
+        const { scope, ...view } = row;
+        return {
+          ...view,
+          processing: processing(row),
+          preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+        };
+      },
+    );
     return {
       prRepos,
-      rows: this.reviewRows(history, this.metrics.rowsForRepos(prRepos)).map(
-        (row) => {
-          const { scope, ...view } = row;
-          return {
-            ...view,
-            processing: processing(row),
-            preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-          };
-        },
-      ),
+      rows,
+      turns: turns(rows),
       batches: batchSummaries(history).map((batch, i) => ({
         ...batch,
         retryHead:

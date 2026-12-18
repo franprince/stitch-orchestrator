@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { collect, Queue, type Pull } from "./queue";
-import { dispatch } from "./routine";
+import { dispatch, fireRoutine } from "./routine";
 
 const repo = "nihongo-renshuu";
 const sha = "a".repeat(40);
@@ -83,4 +83,89 @@ test("accepts Claude cloud cse IDs and records the run", async () => {
     "cse_123",
   );
   expect(q.list()[0]).toMatchObject({ state: "running", session: "cse_123" });
+});
+
+test("fireRoutine sends Anthropic beta headers and validates hyphenated IDs", async () => {
+  let seenUrl = "";
+  let seenInit: RequestInit | undefined;
+  const mock = (async (url: string, init?: RequestInit) => {
+    seenUrl = url;
+    seenInit = init;
+    return Response.json({ claude_code_session_id: "cse_abc-123" });
+  }) as unknown as typeof fetch;
+
+  expect(
+    await fireRoutine("trig_my-routine", "tok", '{"ok":true}', mock),
+  ).toBe("cse_abc-123");
+  expect(seenUrl).toBe(
+    "https://api.anthropic.com/v1/claude_code/routines/trig_my-routine/fire",
+  );
+  expect(seenInit?.method).toBe("POST");
+  expect(seenInit?.redirect).toBe("error");
+  expect(seenInit?.signal).toBeInstanceOf(AbortSignal);
+  const headers = new Headers(seenInit?.headers);
+  expect(headers.get("Authorization")).toBe("Bearer tok");
+  expect(headers.get("anthropic-version")).toBe("2023-06-01");
+  expect(headers.get("anthropic-beta")).toBe(
+    "experimental-cc-routine-2026-04-01",
+  );
+  expect(headers.get("content-type")).toBe("application/json");
+  expect(seenInit?.body).toBe(JSON.stringify({ text: '{"ok":true}' }));
+});
+
+test("fireRoutine returns undefined on missing or invalid session ID and throws on HTTP error", async () => {
+  const missing = (async () =>
+    Response.json({ type: "routine_fire" })) as unknown as typeof fetch;
+  expect(
+    await fireRoutine("trig_my-routine", "tok", "payload", missing),
+  ).toBeUndefined();
+
+  const invalid = (async () =>
+    Response.json({ claude_code_session_id: "bad_123" })) as unknown as typeof fetch;
+  expect(
+    await fireRoutine("trig_my-routine", "tok", "payload", invalid),
+  ).toBeUndefined();
+
+  const failing = (async () =>
+    new Response("fail", { status: 502 })) as unknown as typeof fetch;
+  await expect(
+    fireRoutine("trig_my-routine", "tok", "payload", failing),
+  ).rejects.toThrow("Routine HTTP 502");
+});
+
+test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentials before claim, and marks missing session unknown", async () => {
+  const q = new Queue();
+  q.replace(repo, [p]);
+
+  let called = false;
+  const unexpected = (async () => {
+    called = true;
+    return Response.json({ claude_code_session_id: "session_1" });
+  }) as unknown as typeof fetch;
+  await expect(
+    dispatch(q, repo, 1, sha, "bad_id", "tok", unexpected),
+  ).rejects.toThrow("Missing routine credentials");
+  expect(called).toBe(false);
+  expect(q.list()[0].state).toBe("queued");
+
+  const hyphenMock = (async () =>
+    Response.json({
+      claude_code_session_id: "session_run-42",
+    })) as unknown as typeof fetch;
+  expect(
+    await dispatch(q, repo, 1, sha, "trig_sonnet-v2", "tok", hyphenMock),
+  ).toBe("session_run-42");
+  expect(q.list()[0]).toMatchObject({
+    state: "running",
+    session: "session_run-42",
+  });
+
+  const q2 = new Queue();
+  q2.replace(repo, [p]);
+  const missingMock = (async () =>
+    Response.json({})) as unknown as typeof fetch;
+  await expect(
+    dispatch(q2, repo, 1, sha, "trig_sonnet-v2", "tok", missingMock),
+  ).rejects.toThrow("Missing session ID");
+  expect(q2.list()[0].state).toBe("unknown");
 });
