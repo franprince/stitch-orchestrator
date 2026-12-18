@@ -1,0 +1,136 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { github, githubCli } from "./github";
+
+const originalToken = process.env.GITHUB_TOKEN;
+const spies: Array<{ mockRestore(): void }> = [];
+
+afterEach(() => {
+  while (spies.length) spies.pop()!.mockRestore();
+  if (originalToken === undefined) delete process.env.GITHUB_TOKEN;
+  else process.env.GITHUB_TOKEN = originalToken;
+});
+
+function mockSpawn(stdout: string, exitCode = 0) {
+  const calls: Array<{ args: string[]; opts: any }> = [];
+  const spy = spyOn(Bun, "spawn").mockImplementation(((
+    args: string[],
+    opts: any,
+  ) => {
+    calls.push({ args, opts });
+    const stream = new ReadableStream({
+      start(controller) {
+        if (stdout) controller.enqueue(new TextEncoder().encode(stdout));
+        controller.close();
+      },
+    });
+    return {
+      stdout: stream,
+      exited: Promise.resolve(exitCode),
+    } as any;
+  }) as any);
+  spies.push(spy);
+  return calls;
+}
+
+test("github and githubCli reject unknown repos and prototype keys", () => {
+  for (const invalid of ["unknown-repo", "constructor", "toString"]) {
+    expect(() => github(invalid)).toThrow("Unknown repo");
+    expect(() => githubCli(invalid)).toThrow("Unknown repo");
+  }
+});
+
+test("github requires GITHUB_TOKEN, maps fullName, sends JSON bodies, handles 204 and throws on HTTP errors", async () => {
+  delete process.env.GITHUB_TOKEN;
+  const api = github("brave-video-downloader");
+  await expect(api("pulls")).rejects.toThrow("Missing GITHUB_TOKEN");
+
+  process.env.GITHUB_TOKEN = "ghp_test_token";
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  let nextResponse = () => Response.json({ ok: true });
+  const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
+    url: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    return nextResponse();
+  }) as typeof fetch);
+  spies.push(fetchSpy);
+
+  expect(await api("")).toEqual({ ok: true });
+  expect(calls[0].url).toBe(
+    "https://api.github.com/repos/franprince/video-downloader-plugin",
+  );
+  expect(calls[0].init.method).toBe("GET");
+  expect(calls[0].init.redirect).toBe("error");
+  expect(calls[0].init.body).toBeUndefined();
+  expect((calls[0].init.headers as Record<string, string>).Authorization).toBe(
+    "Bearer ghp_test_token",
+  );
+
+  nextResponse = () => Response.json({ base: { ref: "develop" } });
+  expect(await api("pulls/12", "PATCH", { base: "develop" })).toEqual({
+    base: { ref: "develop" },
+  });
+  expect(calls[1].url).toBe(
+    "https://api.github.com/repos/franprince/video-downloader-plugin/pulls/12",
+  );
+  expect(calls[1].init.method).toBe("PATCH");
+  expect(calls[1].init.body).toBe(JSON.stringify({ base: "develop" }));
+
+  nextResponse = () => new Response(null, { status: 204 });
+  expect(await api("git/refs/heads/tmp", "DELETE")).toBeNull();
+
+  nextResponse = () => new Response("nope", { status: 403 });
+  await expect(api("pulls?state=open&page=1")).rejects.toThrow(
+    "GET pulls HTTP 403",
+  );
+});
+
+test("githubCli maps fullName, pipes JSON body only when present, handles empty stdout and throws on failure", async () => {
+  const api = githubCli("brave-video-downloader");
+
+  const getCalls = mockSpawn('[{"number":7}]');
+  expect(await api("pulls?state=open")).toEqual([{ number: 7 }]);
+  expect(getCalls).toHaveLength(1);
+  expect(getCalls[0].args).toEqual([
+    "gh",
+    "api",
+    "--method",
+    "GET",
+    "repos/franprince/video-downloader-plugin/pulls?state=open",
+  ]);
+  expect(getCalls[0].opts.stdin).toBe("ignore");
+  expect(getCalls[0].opts.stdout).toBe("pipe");
+  expect(getCalls[0].opts.stderr).toBe("inherit");
+  spies.pop()!.mockRestore();
+
+  const patchCalls = mockSpawn('{"default_branch":"develop"}');
+  expect(await api("", "PATCH", { default_branch: "develop" })).toEqual({
+    default_branch: "develop",
+  });
+  expect(patchCalls).toHaveLength(1);
+  expect(patchCalls[0].args).toEqual([
+    "gh",
+    "api",
+    "--method",
+    "PATCH",
+    "repos/franprince/video-downloader-plugin",
+    "--input",
+    "-",
+  ]);
+  expect(patchCalls[0].opts.stdin).toBeInstanceOf(Blob);
+  expect(await (patchCalls[0].opts.stdin as Blob).text()).toBe(
+    JSON.stringify({ default_branch: "develop" }),
+  );
+  expect(patchCalls[0].opts.stderr).toBe("inherit");
+  spies.pop()!.mockRestore();
+
+  mockSpawn("  \n");
+  expect(await api("git/refs/heads/tmp", "DELETE")).toBeNull();
+  spies.pop()!.mockRestore();
+
+  mockSpawn("", 1);
+  await expect(api("pulls?state=open&page=2")).rejects.toThrow(
+    "GET pulls gh api failed",
+  );
+});
