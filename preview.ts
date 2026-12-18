@@ -15,8 +15,19 @@ import { ownRepo, type Board } from "./src/loop-api";
 const repos = Object.keys(targets) as Repo[];
 const loopRepos = [...repos, ownRepo];
 const queue = new Queue();
+const previewEnv: Record<string, string> = {
+  NIHONGO_RENSHUU_REVIEW_MODE: "github",
+};
+for (const repo of repos) {
+  for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
+    const key =
+      repo.toUpperCase().replaceAll("-", "_") + "_" + routine + "ROUTINE_";
+    previewEnv[key + "ID"] = "trig_preview_" + routine;
+    previewEnv[key + "TOKEN"] = "fixture";
+  }
+}
 const panel = new Dashboard(
-  new Worker(queue),
+  new Worker(queue, undefined, undefined, previewEnv),
   new Releases(queue.db),
   repos,
   repos,
@@ -84,6 +95,7 @@ function addPR(
       state,
       base,
       reviewed,
+      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
       preliminary: classifyPR({
         paths: ["src/ui.ts"],
@@ -122,9 +134,9 @@ function batch(
       index,
       first + i,
       started - i * minute,
-      state === "done" ? "CLOSED" : "OPEN",
+      state === "done" ? (count === 1 ? "MERGED" : "CLOSED") : "OPEN",
       false,
-      i === 1,
+      i === 1 || (count === 1 && state === "done"),
     ),
   );
   const b: Batch = {
@@ -140,6 +152,12 @@ function batch(
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
   };
+  if (count === 1 && state === "done") {
+    b.pr = first;
+    b.direct = { branch: "stitch/demo-" + first, tree: sha(repo + "tree"), result: b.head! };
+    b.head = items[0].head_sha;
+    items[0].head_sha = sha(repo + first + "original");
+  }
   if (first === 216) {
     delete b.pr;
     delete b.head;
@@ -225,20 +243,44 @@ batch(1, 308, 2400, "done");
 batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
+batch(3, 223, 45, "done", 1);
 batch(0, 252, 12, "checking", 5);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
+addPR(loopRepos.indexOf(ownRepo), 206, now - 2 * minute, "OPEN", false, true);
+panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
 panel.codex.client =
   (num) =>
   async (path, method = "GET") => {
     if (method === "POST") return { id: 1, body: "@codex review" };
+    if (num === 206 && path === "issues/206/comments?per_page=100") {
+      const code_review = {
+        status: "completed",
+        commit_sha: sha(ownRepo + num),
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      };
+      return [
+        {
+          id: 2,
+          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+          body:
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+            JSON.stringify({ code_review }) +
+            " -->",
+        },
+      ];
+    }
     if (path !== "pulls/" + num) return [];
     return {
       number: num,
       state: "open",
       draft: false,
+      merged: false,
+      mergeable: true,
+      mergeable_state: "clean",
       labels: [],
       base: { ref: "develop" },
       head: {
@@ -370,17 +412,44 @@ const server = Bun.serve({
         [
           "/dashboard/loops",
           "/dashboard/worker",
+          "/dashboard/selector",
           "/dashboard/review",
           "/dashboard/codex-review",
+          "/dashboard/orchestrator-merge",
         ].includes(pathname)
       ) {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
-        if (pathname === "/dashboard/codex-review") {
-          const result = await panel.requestCodexReview(fields, () => true);
+        if (pathname === "/dashboard/selector") {
+          const change = panel.worker.selectors.change(
+            fields,
+            repos,
+            panel.worker.all(),
+          );
+          return Response.json(
+            { ...change, csrf },
+            {
+              status:
+                change.result === "invalid"
+                  ? 400
+                  : change.result === "stale"
+                    ? 409
+                    : 200,
+            },
+          );
+        }
+        if (
+          pathname === "/dashboard/codex-review" ||
+          pathname === "/dashboard/orchestrator-merge"
+        ) {
+          const result = await panel.orchestratorAction(
+            pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
+            fields,
+            () => true,
+          );
           return Response.json(
             { ...result, csrf },
-            { status: result.result === "sent" ? 200 : 409 },
+            { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
           );
         }
         if (pathname === "/dashboard/review") {
@@ -397,12 +466,9 @@ const server = Bun.serve({
           await loops.tick();
           return Response.json({ result, csrf, board: loops.view() });
         }
-        const result = panel.worker.controls.change(
-          fields,
-          repos,
-          panel.scopes,
-        );
-        if (result === "start") await loops.tick();
+        const result = panel.changeWorker(fields);
+        if (result === "invalid") return new Response("Límites inválidos", { status: 400 });
+        if (result === "start" || result === "save" || result === "resume") await loops.tick();
         return Response.redirect(origin + "/dashboard?worker=" + result, 303);
       }
       const repo = form.get("repo") as Repo;

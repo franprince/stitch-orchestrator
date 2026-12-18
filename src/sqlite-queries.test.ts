@@ -5,6 +5,8 @@ import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
 import { GitHubLogin } from "./oauth";
 import { classify, batchSummaries } from "./metrics";
+import { preliminaryWith } from "./review-report";
+import { ownRepo } from "./loop-api";
 import { reviewTarget } from "./review-requests";
 import { quota } from "./quota";
 import { publicStatus } from "./health";
@@ -314,22 +316,27 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     .flatMap((r) => baselineRecent.filter((x) => x.repo === r).slice(0, 12))
     .sort((a, b) => b.start - a.start);
   const baselineHistory = worker.all().filter((b) => enabled.has(b.repo));
+  const baselineSelectors = enabledRepos
+    .filter((repo) => worker.selectors.configured(repo))
+    .map((repo) => worker.selectors.view(repo));
+  const baselineLimits = new Map(
+    baselineSelectors.map((s) => [s.repo, s.settings]),
+  );
   const { paused, caps } = worker.controls.read();
   const baselineRows = classify(
     panel.metrics.rows().filter((r) => prRepos.includes(r.repo)),
     baselineHistory,
   ).map((row) => {
-    let reviewAction:
-      | { status: string; error?: string | null }
-      | undefined;
-    if (
+    const activeRow =
       row.state === "OPEN" &&
       !row.integrated &&
       !row.draft &&
       !row.rejected &&
-      row.base === "develop" &&
-      enabledRepos.includes(row.repo)
-    ) {
+      row.base === "develop";
+    let reviewAction:
+      | { status: string; error?: string | null }
+      | undefined;
+    if (activeRow && enabledRepos.includes(row.repo)) {
       const target = reviewTarget(baselineHistory, row);
       if (target) {
         const request = worker.requests.get(row);
@@ -350,24 +357,46 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
         }
       }
     }
-    return { ...row, reviewAction };
+    const canMerge =
+      activeRow &&
+      row.repo === ownRepo &&
+      !row.conflict &&
+      (row.codexReview === "CLEAN" || row.codexReview === "APPROVED") &&
+      row.reviewDecision !== "REVIEW_REQUIRED" &&
+      row.reviewDecision !== "CHANGES_REQUESTED" &&
+      !paused &&
+      !worker.controls.stopped(ownRepo);
+    return {
+      ...row,
+      reviewAction,
+      canMerge,
+      preliminary: preliminaryWith(row.preliminary, baselineLimits.get(row.repo)),
+    };
   });
+  const allBatches = worker.all();
   const baselineSnapshot = {
     prRepos,
     rows: baselineRows,
     batches: batchSummaries(baselineHistory),
     batchRepos: enabledRepos,
-    quota: quota(
-      worker.all(),
-      enabledRepos,
-      now,
-      worker.controls.read(),
-      worker.controls.stops(),
-    ),
+    selectors: baselineSelectors,
+    quota: {
+      ...quota(
+        allBatches,
+        enabledRepos,
+        now,
+        worker.controls.read(),
+        worker.controls.stops(),
+      ),
+      activeRepos: allBatches
+        .filter((b) => ["awaiting", "checking", "merging", "closing"].includes(b.state))
+        .map((b) => b.repo),
+    },
     stopped: worker.controls
       .stops()
       .filter((s) => s === "*" || prRepos.includes(s)),
     loopRepos: panel.loops?.repos ?? [],
+    loopCapacity: panel.loops?.capacity(),
     onboarding: panel.onboarding,
     stamps: panel.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
     worker: publicStatus(panel.lastTick),

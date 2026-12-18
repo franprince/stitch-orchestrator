@@ -3,16 +3,30 @@ import type { Repo } from "./queue";
 import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
 const windowMs = 86_400_000;
-type Controls = {
+const scheduleDefaults = {
+  batchSize: 5,
+  parallelBatches: 4,
+  busySeconds: 30,
+  idleSeconds: 120,
+  singleMinutes: 60,
+};
+type Setting = keyof typeof scheduleDefaults;
+const ranges: Record<Setting, [number, number]> = {
+  batchSize: [1, maxBatchSize],
+  parallelBatches: [1, 4],
+  busySeconds: [15, 120],
+  idleSeconds: [30, 240],
+  singleMinutes: [0, 120],
+};
+type Controls = typeof scheduleDefaults & {
   limit: number;
-  batchSize: number;
   caps: Record<Repo, number>;
   paused: boolean;
   revision: number;
 };
 const defaults: Controls = {
   limit: 6,
-  batchSize: 5,
+  ...scheduleDefaults,
   caps: {},
   paused: false,
   revision: 0,
@@ -37,7 +51,7 @@ export class ReviewControls {
       )
       .get()!;
     // Older installations already have quotas and pauses in this record.
-    return { batchSize: defaults.batchSize, ...JSON.parse(row.data) };
+    return { ...scheduleDefaults, ...JSON.parse(row.data) };
   }
   stops() {
     return this.db
@@ -113,12 +127,19 @@ export class ReviewControls {
           const limit = form.get("limit") ?? "";
           if (!/^[1-9]\d{0,3}$/.test(limit)) return "invalid";
           current.limit = Number(limit);
-          const size = form.get("batchSize");
-          if (size !== null) {
-            if (!/^[1-9]\d*$/.test(size) || Number(size) > maxBatchSize)
+          for (const key of Object.keys(ranges) as Setting[]) {
+            const raw = form.get(key);
+            if (raw === null) continue;
+            const [min, max] = ranges[key];
+            if (
+              !/^(0|[1-9]\d*)$/.test(raw) ||
+              Number(raw) < min ||
+              Number(raw) > max
+            )
               return "invalid";
-            current.batchSize = Number(size);
+            current[key] = Number(raw);
           }
+          if (current.busySeconds > current.idleSeconds) return "invalid";
           for (const k of form.keys())
             if (k.startsWith("cap.") && !repos.includes(k.slice(4)))
               return "invalid";
@@ -185,6 +206,11 @@ export function quota(
   return {
     limit,
     batchSize: settings.batchSize,
+    parallelBatches: settings.parallelBatches,
+    busySeconds: settings.busySeconds,
+    idleSeconds: settings.idleSeconds,
+    singleMinutes: settings.singleMinutes,
+    ranges,
     maxBatchSize,
     caps,
     paused,
