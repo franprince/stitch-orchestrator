@@ -375,7 +375,7 @@ function createLoopPanel() {
     $("refresh").classList.toggle("stale-sync", !!error || projects.some((p) => p.error));
     const queued = board.projects.reduce((n, p) => n + p.tasks.filter(t => t.state === "PENDING").length, 0);
     data.loopCapacity = { limit: board.limit, revision: board.revision, active: board.active, pending: queued };
-    $("loop-capacity").textContent = board.active + " de " + board.limit + " en curso · " + queued + " en cola local";
+    $("loop-capacity").textContent = board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
     catalog(projects);
     const alerts = projects
       .filter((p) => p.paused || p.error)

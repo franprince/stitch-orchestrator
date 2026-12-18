@@ -1183,12 +1183,12 @@ function reviewControls() {
     setting("parallelBatches", "Lotes simultáneos", "", activeRepos.length + " en curso · 1 por repo"),
     setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
   );
+  const capacityNote = el("p", "settings-note");
+  capacityNote.setAttribute("aria-live", "polite");
   form.append(
     el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
     capacity,
-    el("p", "settings-note", loops
-      ? "Stitch inicia tareas de la cola local. El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa."
-      : "El worker revisa un lote por proyecto. Bajar los límites deja terminar el trabajo en curso."),
+    capacityNote,
     el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
     div("settings-grid",
       setting("busySeconds", "Con trabajo", "s", "Entre ciclos del worker"),
@@ -1212,7 +1212,14 @@ function reviewControls() {
   const hint = el("p", "limit-hint");
   hint.setAttribute("aria-live", "polite");
   const calculate = () => {
-    const { busySeconds, idleSeconds } = form.elements;
+    const { busySeconds, idleSeconds, loopLimit } = form.elements;
+    const waiting = loops && loopLimit.validity.valid ? loops.active - loopLimit.valueAsNumber + 1 : 0;
+    const note = waiting > 0
+      ? "Con este límite, la cola local espera a que " +
+        (waiting === 1 ? "termine una tarea" : "terminen " + waiting + " tareas") + " de Stitch."
+      : loops ? "El límite de Stitch regula los nuevos envíos de la cola local." : "";
+    capacityNote.textContent = (note ? note + " " : "") +
+      "El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(idleSeconds.valueAsNumber < busySeconds.valueAsNumber
       ? "La espera en reposo debe ser igual o mayor que la espera con trabajo." : "");
     const left = global.valueAsNumber - used;
