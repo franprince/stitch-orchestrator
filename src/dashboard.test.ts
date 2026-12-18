@@ -461,3 +461,18 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
+
+test("dashboard markup unifies unassigned toggle, decouples sort from filters, and renders chip container", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).not.toContain('id="unassigned"');
+  expect(html).toContain('id="loose"');
+  expect(html).toContain('id="search-clear"');
+  expect(html).toContain('id="filter-chips"');
+  const orderIdx = html.indexOf('id="order"');
+  const filtersIdx = html.indexOf('id="filters"');
+  expect(orderIdx).toBeGreaterThan(-1);
+  expect(filtersIdx).toBeGreaterThan(orderIdx);
+});
+
