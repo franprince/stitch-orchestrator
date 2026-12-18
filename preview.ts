@@ -13,6 +13,7 @@ import { Loops } from "./src/loops";
 import { ownRepo, type Board } from "./src/loop-api";
 
 const repos = Object.keys(targets) as Repo[];
+const loopRepos = [...repos, ownRepo];
 const queue = new Queue();
 const panel = new Dashboard(
   new Worker(queue),
@@ -52,6 +53,11 @@ const titles = [
     "Ajustes de calidad",
     "Validar nombres de archivo",
   ],
+  [
+    "Ajustar el contraste del panel",
+    "Reducir consultas de historial",
+    "Verificar la rama de integración",
+  ],
 ];
 function addPR(
   index: number,
@@ -63,7 +69,7 @@ function addPR(
   rejected = false,
   base = "develop",
 ) {
-  const repo = repos[index],
+  const repo = loopRepos[index],
     revision = sha(repo + num),
     conflict = num === 216 || num === 264;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
@@ -144,11 +150,13 @@ function batch(
   }
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
-for (let i = 0; i < repos.length; i++) {
+for (const repo of loopRepos) {
   queue.db.run("INSERT INTO fetched VALUES(?,?)", [
-    repos[i],
+    repo,
     new Date(now - 2 * minute).toISOString(),
   ]);
+}
+for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
   const releaseState = i === 1 ? "blocked" : i === 2 ? "skipped" : i === 3 ? "failed" : "done";
@@ -242,7 +250,8 @@ panel.onboarding["pending-project"] = {
   errorCode: "invalid_workspace_id",
 };
 
-const loopRepos = [...repos, ownRepo];
+addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
+addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
 const fixtures = new Map<string, Board>();
 const examples = [
   [
@@ -311,13 +320,7 @@ for (const [i, repo] of loopRepos.entries()) {
       updated: now - (i + n + 1) * day,
       state: i === 2 && n === 0 ? "FAILED" : "COMPLETED",
       pr: 200 + i + n,
-      title:
-        titles[i]?.[n] ||
-        [
-          "Ajustar el contraste del panel",
-          "Reducir consultas de historial",
-          "Verificar la rama de integración",
-        ][n],
+      title: titles[i][n],
     })),
   });
 }

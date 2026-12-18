@@ -34,8 +34,8 @@ export class Dashboard {
   ) {
     this.metrics = new Metrics(worker.q.db);
   }
-  private reviewRows(history: Batch[]) {
-    const rows = this.metrics.rows().filter((r) => this.repos.includes(r.repo));
+  private reviewRows(history: Batch[], repos: Repo[]) {
+    const rows = this.metrics.rows().filter((r) => repos.includes(r.repo));
     const controls = this.worker.controls;
     const { paused, caps } = controls.read();
     const action = (row: ReturnType<typeof classify>[number]) => {
@@ -78,7 +78,7 @@ export class Dashboard {
       !/^[a-f0-9]{40}$/.test(sha)
     )
       return "invalid";
-    const row = this.reviewRows(this.worker.all()).find(
+    const row = this.reviewRows(this.worker.all(), [repo]).find(
       (r) => r.repo === repo && r.num === Number(num) && r.sha === sha,
     );
     if (
@@ -89,6 +89,8 @@ export class Dashboard {
     return this.worker.requests.enqueue(row) ? "queued" : "stale";
   }
   snapshot(csrf: string) {
+    // GitHub also syncs read-only Loop projects outside the worker's allowlist.
+    const prRepos = this.scopes;
     const enabled = new Set<string>(this.repos);
     const recent = this.releases.list().filter((r) => enabled.has(r.repo));
     // A busy project should not hide another project's most recent release.
@@ -97,16 +99,17 @@ export class Dashboard {
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
     return {
-      rows: this.reviewRows(history),
+      prRepos,
+      rows: this.reviewRows(history, prRepos),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
       quota: this.worker.budget(this.batchRepos),
       stopped: this.worker.controls
         .stops()
-        .filter((s) => s === "*" || this.scopes.includes(s)),
+        .filter((s) => s === "*" || prRepos.includes(s)),
       loopRepos: this.loops?.repos ?? [],
       onboarding: this.onboarding,
-      stamps: this.metrics.stamps().filter((r) => enabled.has(r.repo)),
+      stamps: this.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
       worker: publicStatus(this.lastTick),
       repos: this.repos,
       publish: this.publish,

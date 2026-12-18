@@ -22,6 +22,8 @@ export function classifyPR(item: ReviewInput) {
 // verified recovery is evidence of OK. A hold by itself says nothing about it.
 export function reviewVerdict(batch: Batch) {
   if (batch.reviewVerdict) return batch.reviewVerdict;
+  if (batch.primaryReviews?.some((r) => r.verdict === "manual"))
+    return "manual";
   if (batch.reason?.code === "review_blocked") return "blocked";
   if (!batch.reason && batch.message === blockedReview) return "blocked";
   if (batch.head || batch.state === "requeued") return "ok";
