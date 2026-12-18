@@ -3,7 +3,10 @@ import { Queue } from "./queue";
 import { Worker } from "./worker";
 import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
+import { Loops } from "./loops";
+import { ownRepo, StitchLoops } from "./loop-api";
 import { summarize, classify } from "./metrics";
+import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 import { GitHubLogin } from "./oauth";
@@ -234,6 +237,28 @@ test("PR titles never break out of the script", async () => {
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   expect(() => new Function(code)).not.toThrow();
+});
+
+test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
+  const latestBatches = new Function(
+    uiText("batch-map.js") + "\nreturn latestBatches;",
+  )();
+  const one = { pr: 226, sha: "one" };
+  const two = { pr: 227, sha: "two" };
+  const history = [
+    { repo, id: "manual", items: [one] },
+    { repo, id: "recovery", items: [one] },
+    { repo, id: "group", items: [one, two] },
+    { repo: "spoty-stats", id: "other", items: [one] },
+    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
+  ];
+  expect(latestBatches(history)).toEqual([
+    history[0],
+    { ...history[2], items: [two] },
+    history[3],
+  ]);
+  expect(history[2].items).toEqual([one, two]);
+  expect(history).toHaveLength(5);
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
@@ -719,10 +744,61 @@ test("JSON fetch mutations return snapshots, preserve session CSRF, report confl
   ).toBe(401);
 });
 
-test("only a same-origin owner can queue Loop tasks or update settings, including the Loop-only project", async () => {
+test("the private PR list includes the orchestrator without enabling reviews or releases", async () => {
   const { panel, send, login } = setup();
-  const { Loops } = await import("./loops");
-  const { ownRepo } = await import("./loop-api");
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  const sha = "a".repeat(40);
+  const pr = {
+    number: 32,
+    title: "Improve project filters",
+    headRefName: "stitch/filters",
+    headRefOid: sha,
+    baseRefName: "develop",
+    updatedAt: "2026-12-18T04:00:00Z",
+    state: "OPEN",
+    labels: { nodes: [] },
+    reviews: { totalCount: 0 },
+    commits: { totalCount: 1 },
+  };
+  const pullRequests = {
+    nodes: [
+      pr,
+      { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" },
+    ],
+    pageInfo: { hasNextPage: false },
+  };
+  const request = async () =>
+    Response.json({ data: { repository: { pullRequests } } });
+  for (const project of [ownRepo, "inactive"])
+    await panel.metrics.sync(project, request as unknown as typeof fetch);
+
+  expect(await (await send("")).text()).not.toContain(pr.title);
+  await login();
+  const data = await (await send("/data")).json();
+  expect(data.rows).toMatchObject([
+    { repo: ownRepo, num: 32, integrated: false },
+    { repo: ownRepo, num: 25, integrated: true },
+  ]);
+  expect(data.rows[0].reviewAction).toBeUndefined();
+  expect(data.prRepos).toEqual([repo, "spoty-stats", ownRepo]);
+  expect(data.stamps).toMatchObject([{ repo: ownRepo }]);
+  expect(data.batchRepos).not.toContain(ownRepo);
+  expect(data.publish).not.toContain(ownRepo);
+  expect(await (await send("")).text()).toContain(pr.title);
+  const review = { csrf: data.csrf, repo: ownRepo, pr: "32", sha };
+  expect((await send("/review", review)).status).toBe(400);
+  expect(panel.worker.requests.pending(ownRepo)).toEqual([]);
+});
+
+test("only a same-origin owner can queue Loop tasks or update settings, including the orchestrator", async () => {
+  const { panel, send, login } = setup();
   const example = {
     id: "option",
     key: "key",
