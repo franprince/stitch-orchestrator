@@ -1,5 +1,11 @@
 # Handoff · 18 de diciembre de 2026
 
+## Rama predeterminada y protección de develop · 18 de diciembre
+
+- `develop` es tanto la rama predeterminada de `franprince/stitch-orchestrator` como la rama de despliegue manual de `stitch-worker` en Dokploy. Todo cambio al orquestador se integra en `develop` mediante pull request antes de desplegar manualmente en Dokploy, manteniendo `Auto deploy` apagado, las variables existentes y el volumen `/var/lib/stitch`.
+- No habilitar auto-merge en `franprince/stitch-orchestrator` ni otorgar permisos `Administration` o `Workflows` al token fine-grained del VPS. No se implementa promoción `develop` → `main` para el propio orquestador.
+- Los pasos administrativos pendientes (cambiar `default_branch` de `codex/stitch-queue` a `develop`, confirmar cero dependencias y retirar `codex/stitch-queue`, crear el Repository Ruleset activo sobre `~DEFAULT_BRANCH` sin `required_status_checks` hasta que exista CI en `.github/workflows/`) están documentados como propuesta ejecutable fuera del VPS en `docs/develop-branch-protection-proposal.md`.
+
 ## Máximo de PRs por lote · 18 de diciembre
 
 El valor inicial es 5. Se cambia desde Worker → Límites de revisión → Máximo de PRs por lote. El campo `batchSize` de `review_controls` admite de 1 a 15. Si falta en una instalación anterior, el worker toma 5 sin modificar el cupo ni las pausas. Verificar `batchSize` en el registro `Worker tick complete` de Dokploy. El mapa y las notas de release conservan todos los PRs de cada lote aunque después baje el máximo.
@@ -30,12 +36,12 @@ Completar la verificación HTTPS de stitch.franprince.dev y agregar un dashboard
 
 ## Estado inicial antes del dashboard
 
-- Repo privado franprince/stitch-orchestrator, clon local /home/fran/Documentos/repos/stitch-orchestrator. La rama de despliegue es develop, aunque GitHub tiene otra rama predeterminada. Último commit de la página de estado 5cef2ba. Se pidió despliegue y alta de dominio HTTPS, falta verificarlo. Hay 21 tests.
+- Repo privado franprince/stitch-orchestrator, clon local /home/fran/Documentos/repos/stitch-orchestrator. La rama predeterminada y de despliegue es develop. Último commit de la página de estado 5cef2ba. Se pidió despliegue y alta de dominio HTTPS, falta verificarlo. Hay 21 tests.
 - En Dokploy, proyecto Stitch Orchestrator, app stitch-worker, una réplica, puerto interno 3180, volumen /var/lib/stitch, SQLite queue.sqlite. Auto deploy apagado. Preservar las variables existentes y el volumen en cada actualización. No imprimir valores de .env ni incluirlos en Docker o git. El token fine-grained vence el 17 de marzo de 2027. Se configuró para cinco repos, el worker solo procesa cuatro.
 - El archivo src/service.ts ejecuta un ciclo cada dos minutos. src/worker.ts agrupa PRs stitch/ contra develop, recibe una rama claude/stitch-ID, valida sesión y archivos y exige CI antes del squash. src/releases.ts usa 23:00 de Argentina y crea release/* desde develop a main, exige CI, integra y monitorea el SHA de producción. El usuario aprobó la automatización. El comando bun run release REPO VERSION se ejecuta en el contenedor. La base local es independiente.
 - BATCH_REPOS incluye solo nihongo-renshuu. RELEASE_REPOS incluye nihongo-renshuu y asaichi-coffee. Spoty tiene CI desactivado, Brave no tiene main ni CI, Asaichi solo valida PRs a main. No cambiar en bloque los PRs previos de Spoty sin autorización explícita. No debilitar las protecciones. No habilitar auto-merge del propio orquestador. Stitch Loop OAuth sigue opcional y sin credenciales.
 - Piloto #255 cerrado por cambio de SHA original. El primer lote del VPS abrió #256 en Nihongo. Revisar estado en vivo. Los estados hold y failed no equivalen a rechazos. No inferir correcciones solo por el SHA del squash. La tabla jobs representa una vista parcial de candidatos y batches contiene JSON de los lotes. Consultar GitHub para tener recuentos fieles y aclarar el alcance temporal. No inventar datos históricos.
-- Para publicar, probar con bun test, subir develop sin forzar, desplegar en Dokploy, verificar logs y HTTPS. Mantener las peticiones de release autenticadas y protegidas contra CSRF. No iniciar una release real solo para probar el formulario.
+- Para publicar, probar con bun test, integrar los cambios en develop mediante pull request (sin push directo ni force-push), desplegar manualmente en Dokploy, verificar logs y HTTPS. Mantener las peticiones de release autenticadas y protegidas contra CSRF. No iniciar una release real solo para probar el formulario.
 
 ## Actualización del dashboard
 
@@ -53,7 +59,7 @@ Los cuatro PRs de CI se integraron en develop con checks exitosos. Spoty pasó c
 
 La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa por intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
 
-`bun run preview` permite probar el panel con ejemplos locales. El servidor de producción conserva OAuth, origen y CSRF. La actualización de datos de `/dashboard/data` requiere sesión. Se verificaron las interacciones en Chromium con datos de ejemplo, sin crear releases reales. El despliegue de stitch-worker desde develop reinicia el proceso e invalida las sesiones anteriores.
+`bun run preview` permite probar el panel con ejemplos locales. El servidor de producción conserva OAuth, origen y CSRF. La actualización de datos de `/dashboard/data` requiere sesión. Se verificaron las interacciones en Chromium con datos de ejemplo, sin crear releases reales. Tras integrar los cambios en develop mediante pull request, el despliegue manual de stitch-worker desde develop reinicia el proceso e invalida las sesiones anteriores.
 
 ## Prevención de la pausa de cbce499
 
