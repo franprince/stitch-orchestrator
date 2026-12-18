@@ -25,7 +25,9 @@ export type ProcessingCounts = {
   manual: number;
   closed: number;
 };
-export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number];
+export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
+  retryHead?: string;
+};
 export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   title?: string;
   currentSha?: string;
