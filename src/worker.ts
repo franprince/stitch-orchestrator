@@ -1700,16 +1700,24 @@ export class Worker {
     } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
     } else if (b.repo !== "nihongo-renshuu" || b.retryAfter) {
+      if (!b.pr) return this.save(b, "hold", "Required CI unavailable");
       verdict = await actionsGate(
-        {
-          repo: b.repo,
-          sha: b.head,
-          start: b.started,
-          branch: branch(b),
-          original: b.retryAfter
-            ? { pr: b.pr!, base: b.base_sha, after: b.retryAfter }
-            : undefined,
-        },
+        b.retryAfter
+          ? {
+              repo: b.repo,
+              sha: b.head,
+              start: b.started,
+              branch: branch(b),
+              original: { pr: b.pr, base: b.base_sha, after: b.retryAfter },
+            }
+          : {
+              repo: b.repo,
+              sha: b.head,
+              start: b.started,
+              branch: branch(b),
+              pr: b.pr,
+              base: "develop",
+            },
         api,
       );
     }

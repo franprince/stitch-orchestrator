@@ -44,8 +44,12 @@ type Release = {
 const terminal = ["done", "skipped", "failed", "blocked"];
 export const publishing = (release: Release) =>
   ["creating", "checking", "merging"].includes(release.state);
-export function gate(x: Release, api: API) {
-  return actionsGate({ ...x, branch: "release/" + x.version }, api);
+export async function gate(x: Release, api: API) {
+  if (!x.pr) return "blocked";
+  return actionsGate(
+    { ...x, pr: x.pr, base: "main", branch: "release/" + x.version },
+    api,
+  );
 }
 export async function monitor(x: Release, api: API) {
   const merged = x.merge!;
