@@ -90,6 +90,7 @@ import {
   changesRequested,
   type Item,
 } from "./candidate";
+import type { EligibilityStatus } from "./eligibility";
 import { matchesUIEdit, unchangedUIBase } from "./reviewed-ui";
 import {
   baseChangedDuringCI,
@@ -168,17 +169,35 @@ type PlanNote = {
 };
 type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
 
-function batchExclusion(items: Item[], item: Item) {
+function batchExclusion(
+  items: Item[],
+  item: Item,
+):
+  | { reason: string; waitReason: "file-overlap" | "batch-capacity" }
+  | undefined {
   if (!items.length) return;
   const paths = new Set(items.flatMap((i) => i.paths));
   if (items.reduce((n, i) => n + i.lines!, item.lines!) > maxBatchLines)
-    return `Con este PR el lote superaría las ${maxBatchLines} líneas.`;
+    return {
+      reason: `Con este PR el lote superaría las ${maxBatchLines} líneas.`,
+      waitReason: "batch-capacity",
+    };
   if (paths.size + item.paths.length > maxBatchFiles)
-    return `Con este PR el lote superaría los ${maxBatchFiles} archivos.`;
+    return {
+      reason: `Con este PR el lote superaría los ${maxBatchFiles} archivos.`,
+      waitReason: "batch-capacity",
+    };
   if (item.paths.some((path) => paths.has(path)))
-    return "Comparte archivos con otro PR del lote. Espera un lote separado.";
+    return {
+      reason:
+        "Comparte archivos con otro PR del lote. Espera un lote separado.",
+      waitReason: "file-overlap",
+    };
   if (inspectionOnly(item) || largeChange(item))
-    return "Este cambio necesita una revisión individual.";
+    return {
+      reason: "Este cambio necesita una revisión individual.",
+      waitReason: "batch-capacity",
+    };
 }
 const active = ["awaiting", "checking", "merging", "closing"];
 const activeSql = "'awaiting','checking','merging','closing'";
@@ -387,6 +406,7 @@ export class Worker {
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));
       CREATE INDEX IF NOT EXISTS idx_batches_repo_state
         ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
       CREATE INDEX IF NOT EXISTS idx_batches_started
@@ -397,6 +417,48 @@ export class Worker {
         ON batches(json_extract(data, '$.state'), json_extract(data, '$.repo'))
         WHERE json_extract(data, '$.state') IN (${activePendingSql});
     `);
+  }
+  recordEligibility(
+    repo: Repo,
+    num: number,
+    sha: string,
+    status: EligibilityStatus,
+    preserveExcluded = false,
+  ) {
+    if (preserveExcluded) {
+      const existing = this.q.db
+        .query<{ data: string }, [string, number, string]>(
+          "SELECT data FROM pr_eligibility WHERE repo=? AND num=? AND sha=?",
+        )
+        .get(repo, num, sha);
+      if (existing) {
+        const parsed = JSON.parse(existing.data) as EligibilityStatus;
+        if (parsed.status === "excluded") return;
+      }
+    }
+    this.q.db.run("INSERT OR REPLACE INTO pr_eligibility VALUES(?,?,?,?,?)", [
+      repo,
+      num,
+      sha,
+      JSON.stringify(status),
+      Date.now(),
+    ]);
+  }
+  eligibility(enabled?: Set<string>) {
+    const map = new Map<string, EligibilityStatus>();
+    const rows = this.q.db
+      .query<{ repo: string; num: number; sha: string; data: string }, []>(
+        "SELECT repo, num, sha, data FROM pr_eligibility",
+      )
+      .all();
+    for (const row of rows) {
+      if (enabled && !enabled.has(row.repo)) continue;
+      map.set(
+        row.repo + ":" + row.num + ":" + row.sha,
+        JSON.parse(row.data) as EligibilityStatus,
+      );
+    }
+    return map;
   }
   all() {
     return this.q.db
@@ -780,7 +842,19 @@ export class Worker {
     const api = this.client(r);
     const { rows, integrating } = await this.openPRs(r, api);
     this.q.replace(r, rows);
-    if (integrating()) return;
+    if (integrating()) {
+      for (const j of this.q
+        .list()
+        .filter((j) => j.repo === r && j.state === "queued" && !j.draft))
+        this.recordEligibility(
+          r,
+          j.num,
+          j.sha,
+          { status: "waiting", reason: "integrating", source: "worker" },
+          true,
+        );
+      return;
+    }
     return this.fillPlan(r, api, rows);
   }
 
@@ -796,16 +870,19 @@ export class Worker {
     // A new SHA normally creates a queued job. Keep it out of ordinary
     // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = reservations(this.findHeld([r]), r);
-    const jobs = this.q
-      .list()
-      .filter(
-        (j) =>
-          j.repo === r &&
-          j.state === "queued" &&
-          !j.draft &&
-          !excluded.has(j.num) &&
-          !reserved.has(j.num),
+    const jobs = this.q.list().filter((j) => {
+      if (j.repo !== r || j.state !== "queued" || j.draft || excluded.has(j.num))
+        return false;
+      if (!reserved.has(j.num)) return true;
+      this.recordEligibility(
+        r,
+        j.num,
+        j.sha,
+        { status: "waiting", reason: "reserved", source: "worker" },
+        true,
       );
+      return false;
+    });
     // The dashboard imports GitHub separately. Its latest snapshot can
     // still include eligible revisions absent from the worker's queue.
     if (!priority && !jobs.length && !this.notes.get(r)?.size)
@@ -850,6 +927,8 @@ export class Worker {
         const { j, source, failure } = result.value;
         if ("reason" in source) {
           this.note(r, { status: "blocked", reason: source.reason }, j);
+          if (source.eligibility)
+            this.recordEligibility(r, j.num, j.sha, source.eligibility);
           continue;
         }
         const { item } = source;
@@ -869,7 +948,12 @@ export class Worker {
         const individual = inspectionOnly(item) || largeChange(item);
         const skip = batchExclusion(items, item);
         if (skip) {
-          this.note(r, { status: "eligible", reason: skip }, j);
+          this.note(r, { status: "eligible", reason: skip.reason }, j);
+          this.recordEligibility(r, j.num, j.sha, {
+            status: "waiting",
+            reason: skip.waitReason,
+            source: "worker",
+          });
           continue;
         }
         if (priority) {
@@ -911,9 +995,20 @@ export class Worker {
           },
           { num: pull.number, sha: pull.head.sha },
         );
+        this.recordEligibility(r, items[0].pr, items[0].head_sha, {
+          status: "waiting",
+          reason: "solo-wait",
+          until,
+          source: "worker",
+        });
         return;
       }
     }
+    for (const item of items)
+      this.recordEligibility(r, item.pr, item.head_sha, {
+        status: "eligible",
+        source: "worker",
+      });
     this.offset.set(r, 0);
     return (
       priority ?? {
@@ -1126,7 +1221,7 @@ export class Worker {
       }
       const skip = batchExclusion(items, item);
       if (skip) {
-        this.note(r, { status: "eligible", reason: skip }, request);
+        this.note(r, { status: "eligible", reason: skip.reason }, request);
         continue;
       }
       first ??= plan;

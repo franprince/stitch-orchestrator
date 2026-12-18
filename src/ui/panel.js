@@ -721,6 +721,130 @@ function prState(r) {
   if (r.conflict) return ["Con conflictos", "orange", "conflict"];
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
+const exclusionLabels = {
+  "restricted-paths": "Ruta restringida",
+  "too-many-files": "Más de 299 archivos",
+  "too-many-lines": "Más de 2500 líneas",
+  "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
+  "renamed-files": "Archivo renombrado",
+};
+function exclusionSummary(e) {
+  const primary = e.reasons?.[0];
+  const base = exclusionLabels[primary] || "Excluido de lotes";
+  let detail = "";
+  if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
+  else if (
+    (primary === "too-many-lines" || primary === "too-many-non-backend-lines") &&
+    e.lines
+  )
+    detail = e.lines + " líneas";
+  else if (primary === "restricted-paths" && e.restricted > 1)
+    detail = e.restricted + " archivos";
+  else if (primary === "renamed-files" && e.renamed > 1)
+    detail = e.renamed + " archivos";
+  const extra = e.reasons?.length > 1 ? "+" + (e.reasons.length - 1) + " más" : "";
+  return [base, detail, extra].filter(Boolean).join(" · ");
+}
+function exclusionDetail(code, e) {
+  if (code === "restricted-paths") {
+    return e.restricted > 1
+      ? "Modifica " + e.restricted + " rutas restringidas o fuera de los directorios permitidos para agrupación automática."
+      : "Toca una ruta restringida o fuera de los directorios permitidos para agrupación automática.";
+  }
+  if (code === "too-many-files")
+    return "Supera el máximo de 299 archivos modificados" + (e.files ? " (" + e.files + " archivos)." : ".");
+  if (code === "too-many-lines")
+    return "Supera el máximo de 2500 líneas modificadas" + (e.lines ? " (" + e.lines + " líneas)." : ".");
+  if (code === "too-many-non-backend-lines")
+    return (
+      "Supera el máximo de 1250 líneas para cambios sin código de backend" +
+      (e.lines ? " (" + e.lines + " líneas)." : ".")
+    );
+  if (code === "renamed-files") {
+    return e.renamed > 1
+      ? "Incluye " + e.renamed + " archivos renombrados, que no se agrupan automáticamente."
+      : "Incluye un archivo renombrado, que no se agrupa automáticamente.";
+  }
+  return "No cumple las reglas de agrupación automática.";
+}
+function waitSummary(e) {
+  if (e.status === "eligible") return "Apto · próximo ciclo";
+  if (e.reason === "solo-wait") {
+    const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
+    return left > 0 ? "Espera de 1 h · faltan " + left + " min" : "Listo para el próximo ciclo";
+  }
+  if (e.reason === "integrating") return "Lote en integración";
+  if (e.reason === "file-overlap") return "Comparte archivos con otro PR";
+  if (e.reason === "batch-capacity") return "Sin espacio en el lote actual";
+  if (e.reason === "reserved") return "En recuperación de lote previo";
+  if (e.reason === "incomplete-files") return "Archivos pendientes de validar";
+  return "En espera";
+}
+function waitDetail(e) {
+  if (e.status === "eligible")
+    return "Este PR es apto para agrupación automática. " + batchRule();
+  if (e.reason === "solo-wait") {
+    const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
+    return left > 0
+      ? "Este PR es apto para agrupación. Está en espera de 1 h (faltan " +
+          left +
+          " min) por si aparece otro PR compatible antes de revisarlo solo."
+      : "Este PR ya cumplió la espera de 1 h y puede entrar en el próximo ciclo.";
+  }
+  if (e.reason === "integrating")
+    return "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.";
+  if (e.reason === "file-overlap")
+    return "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.";
+  if (e.reason === "batch-capacity")
+    return "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.";
+  if (e.reason === "reserved")
+    return "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.";
+  if (e.reason === "incomplete-files")
+    return "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.";
+  return batchRule();
+}
+function eligibilityKind(r) {
+  if (
+    r.batchId ||
+    outsideWorker(r.repo) ||
+    r.state !== "OPEN" ||
+    r.draft ||
+    r.base !== "develop" ||
+    !data.batchRepos.includes(r.repo) ||
+    !r.eligibility
+  )
+    return "";
+  if (r.eligibility.status === "excluded") return "excluded";
+  if (r.eligibility.status === "waiting" || r.eligibility.status === "eligible") return "waiting";
+  return "";
+}
+function reason(r) {
+  if (r.integrated) return span("muted", "En " + r.base);
+  if (outsideWorker(r.repo)) return span("muted", "Merge manual");
+  if (r.base !== "develop") return span("muted", "Destino " + r.base);
+  if (r.draft) return span("muted", "Borrador");
+  if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
+  if (r.state !== "OPEN") return span("muted", "Sin asociación");
+  if (r.eligibility?.status === "excluded") {
+    const cell = div(
+      "eligibility-cell",
+      badge(["Revisión manual", "orange"]),
+      span("eligibility-note", exclusionSummary(r.eligibility)),
+    );
+    cell.title = r.eligibility.reasons.map((c) => exclusionDetail(c, r.eligibility)).join(" ");
+    return cell;
+  }
+  if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
+    const cell = div(
+      "eligibility-cell",
+      badge(["Esperando lote", "blue"]),
+      span("eligibility-note", waitSummary(r.eligibility)),
+    );
+    cell.title = waitDetail(r.eligibility);
+    return cell;
+  }
+  return span("muted", "Sin lote");
+}
 function prRow(r) {
   const b = byBatch.get(r.batchId);
   const title = link(r.repo, r.num, r.title);
@@ -740,7 +864,7 @@ function prRow(r) {
     review.className = "pr-review-inline flex";
     info.append(review);
   }
-  let association = r.canMerge ? mergeAction(r) : span("muted", r.integrated ? "En " + r.base : "Sin lote");
+  let association = r.canMerge ? mergeAction(r) : reason(r);
   if (b) {
     const others = otherPRs(b, r.num);
     association = button(
@@ -804,6 +928,7 @@ function prMatches(r, filters) {
   if (filters.state === "open" || filters.state === "draft") {
     if (!openPR(r) || !!r.draft !== (filters.state === "draft")) return false;
   } else if (filters.state && prState(r)[2] !== filters.state) return false;
+  if (filters.eligibility && eligibilityKind(r) !== filters.eligibility) return false;
   if (filters.review === "pending" ? r.reviewed || r.rejected : filters.review && !r[filters.review]) return false;
   if (!filters.query) return true;
   if (filters.prNumber !== null) {
@@ -857,7 +982,7 @@ function emptyList(groups, filtered, unassigned, otherCount) {
   }
   return box;
 }
-const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
+const filterKeys = ["stage", "state", "eligibility", "base", "review", "level", "model", "verdict", "order"];
 function resetFilters() {
   clearSearchTimer();
   category = "";
@@ -906,6 +1031,7 @@ function displayList() {
     repo: $("repo").value,
     stage: $("stage").value,
     state: $("state").value,
+    eligibility: $("eligibility").value,
     review: $("review").value,
     base: $("base").value,
     level: $("level").value,
@@ -929,7 +1055,9 @@ function displayList() {
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
   $("state").parentElement.hidden = integrated;
   $("state").querySelector('[value="closed"]').hidden = loose;
-  const labels = filterKeys.filter((id) => filters[id]).map((id) => $(id).selectedOptions[0].text);
+  const labels = filterKeys
+    .filter((id) => filters[id])
+    .map((id) => (id === "eligibility" ? "Elegibilidad: " : "") + $(id).selectedOptions[0].text);
   if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
   if (processingFilter) labels.push(processingStates[processingFilter][1]);
   $("filter-bar").hidden = !labels.length;
@@ -1317,12 +1445,23 @@ function prDetail(r) {
   const batch = byBatch.get(r.batchId);
   const item = itemFor(batch, r);
   const detail = item?.classification ?? r.preliminary;
+  const kind = eligibilityKind(r);
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
     fields(
       ["Estado", badge(prState(r))],
       ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
+      ...(kind
+        ? [[
+            "Elegibilidad",
+            badge(
+              r.eligibility.status === "excluded"
+                ? ["Revisión manual", "orange"]
+                : ["Esperando lote", "blue"],
+            ),
+          ]]
+        : []),
       [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
       ...(detail ? [["Criterio del PR", selection(detail)]] : []),
       ["Revisor principal", modelLabel(batch, item)],
@@ -1355,7 +1494,42 @@ function prDetail(r) {
           "Stitch estima la clasificación a partir de los archivos y cambios que informa GitHub. El worker la confirma al revisar el diff completo.",
         ),
       );
-    if (r.processing?.status === "eligible") content.push(el("p", "", batchRule()));
+    if (r.base !== "develop") {
+      content.push(el("p", "", "No hay lote asociado a este SHA. Stitch solo agrupa PRs que apuntan a develop."));
+    } else if (r.draft) {
+      content.push(el("p", "", "No hay lote asociado a este SHA. Stitch omite los borradores."));
+    } else if (!data.batchRepos.includes(r.repo)) {
+      content.push(
+        el("p", "", "No hay lote asociado a este SHA. El procesamiento de lotes está desactivado para este proyecto."),
+      );
+    } else if (r.state !== "OPEN") {
+      content.push(el("p", "", "No hay lote asociado a este SHA."));
+    } else if (r.eligibility?.status === "excluded") {
+      const blockers = el(
+        "ul",
+        "eligibility-blockers",
+        ...r.eligibility.reasons.map((code) => el("li", "", exclusionDetail(code, r.eligibility))),
+      );
+      content.push(
+        el(
+          "p",
+          "orange",
+          "Este PR está excluido de la agrupación automática y requiere revisión manual en GitHub.",
+        ),
+        blockers,
+        el(
+          "p",
+          "muted",
+          r.eligibility.source === "preliminary"
+            ? "Evaluación preliminar con datos de GitHub. Stitch no incluirá este PR en un lote automático."
+            : "Confirmado por el worker para este SHA. Stitch no incluirá este PR en un lote automático.",
+        ),
+      );
+    } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
+      content.push(el("p", "", "No hay lote asociado a este SHA. " + waitDetail(r.eligibility)));
+    } else if (!r.processing || r.processing.status === "eligible") {
+      content.push(el("p", "", "No hay lote asociado a este SHA. " + batchRule()));
+    }
   }
   for (const b of data.batches) {
     if (b.repo !== r.repo) continue;

@@ -48,6 +48,9 @@ export class Dashboard {
     this.conflicts = new ConflictFixes(worker);
   }
   private reviewRows(history: Batch[], rows: Row[]) {
+    const planning = rows.length
+      ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
+      : undefined;
     const controls = this.worker.controls;
     const { paused, caps } = controls.read();
     const action = (row: ReturnType<typeof classify>[number]) => {
@@ -68,7 +71,7 @@ export class Dashboard {
         return { status: "paused" };
       return { status: "ready", error: request?.error };
     };
-    return classify(rows, history).map((row) => {
+    return classify(rows, history, planning).map((row) => {
       const active =
         row.state === "OPEN" &&
         !row.integrated &&

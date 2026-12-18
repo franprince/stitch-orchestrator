@@ -762,6 +762,379 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
 
+test("metrics sync computes preliminary eligibility without storing raw paths and snapshot prefers matching worker status", async () => {
+  const { panel } = setup();
+  const sha = (ch: string) => ch.repeat(40);
+  const mkNode = (
+    number: number,
+    oid: string,
+    files: { path: string; changeType: string }[],
+    totalCount: number,
+    additions: number,
+    deletions = 0,
+  ) => ({
+    number,
+    title: "PR #" + number,
+    state: "OPEN",
+    updatedAt: "2026-12-17T10:00:00Z",
+    headRefName: "stitch/pr-" + number,
+    headRefOid: oid,
+    baseRefName: "develop",
+    reviewDecision: null,
+    isDraft: false,
+    isCrossRepository: false,
+    additions,
+    deletions,
+    mergeable: "MERGEABLE",
+    files: { totalCount, nodes: files },
+    commits: { totalCount: 1 },
+    reviews: { totalCount: 0 },
+    labels: { nodes: [] },
+  });
+
+  await panel.metrics.sync(repo, (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              mkNode(101, sha("a"), [{ path: "package.json", changeType: "MODIFIED" }], 1, 10),
+              mkNode(102, sha("b"), [{ path: ".github/workflows/ci.yml", changeType: "MODIFIED" }], 1, 12),
+              mkNode(103, sha("c"), [{ path: "src/migrations/001.sql", changeType: "ADDED" }], 1, 20),
+              mkNode(104, sha("d"), [{ path: "src/a.ts", changeType: "MODIFIED" }], 305, 200),
+              mkNode(105, sha("e"), [{ path: "src/b.ts", changeType: "RENAMED" }], 1, 30),
+              mkNode(106, sha("f"), [{ path: "src/clean.ts", changeType: "MODIFIED" }], 1, 40),
+            ],
+          },
+        },
+      },
+    })) as unknown as typeof fetch);
+
+  // Worker records authoritative solo-wait for #106 on current SHA,
+  // integrating wait for #101 (must not mask permanent GraphQL exclusion),
+  // and stale worker status for #105 on an old SHA (must fall back to preliminary).
+  panel.worker.recordEligibility(repo, 106, sha("f"), {
+    status: "waiting",
+    reason: "solo-wait",
+    until: Date.now() + 20 * 60000,
+    source: "worker",
+  });
+  panel.worker.recordEligibility(repo, 101, sha("a"), {
+    status: "waiting",
+    reason: "integrating",
+    source: "worker",
+  });
+  panel.worker.recordEligibility(repo, 105, sha("0"), {
+    status: "waiting",
+    reason: "file-overlap",
+    source: "worker",
+  });
+
+  const snap = panel.snapshot("tok");
+  const byNum = new Map(snap.rows.map((r) => [r.num, r]));
+  expect(byNum.get(101)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "preliminary",
+  });
+  expect(byNum.get(102)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "preliminary",
+  });
+  expect(byNum.get(103)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "preliminary",
+  });
+  expect(byNum.get(104)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-files"],
+    files: 305,
+    source: "preliminary",
+  });
+  expect(byNum.get(105)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["renamed-files"],
+    source: "preliminary",
+  });
+  expect(byNum.get(106)?.eligibility).toMatchObject({
+    status: "waiting",
+    reason: "solo-wait",
+    source: "worker",
+  });
+
+  // Data minimization: raw file paths must never be persisted in metrics or served in snapshot.
+  const rawMetrics = panel.worker.q.db
+    .query<{ data: string }, []>("SELECT data FROM metrics")
+    .all()
+    .map((x) => x.data)
+    .join("\n");
+  const serialized = JSON.stringify(snap) + "\n" + rawMetrics;
+  for (const path of [
+    "package.json",
+    ".github/workflows/ci.yml",
+    "src/migrations/001.sql",
+    "src/clean.ts",
+  ]) {
+    expect(serialized).not.toContain(path);
+  }
+});
+
+test("dashboard UI renders eligibility badges, blocker details without 1h wait text, and eligibility filter", async () => {
+  const { panel, send, login } = setup();
+  const db = panel.worker.q.db;
+  const rows = [
+    {
+      repo,
+      num: 201,
+      title: "Touches restricted file",
+      sha: "a".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:00:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "excluded",
+        reasons: ["restricted-paths"],
+        files: 1,
+        lines: 20,
+        restricted: 1,
+        source: "preliminary",
+      },
+    },
+    {
+      repo,
+      num: 202,
+      title: "Too large and renamed",
+      sha: "b".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:01:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "excluded",
+        reasons: [
+          "too-many-files",
+          "too-many-lines",
+          "too-many-non-backend-lines",
+          "renamed-files",
+        ],
+        files: 305,
+        lines: 2700,
+        renamed: 2,
+        source: "worker",
+      },
+    },
+    {
+      repo,
+      num: 203,
+      title: "Waiting solo PR",
+      sha: "c".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:02:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "waiting",
+        reason: "solo-wait",
+        until: Date.now() + 25 * 60000,
+        source: "worker",
+      },
+    },
+    {
+      repo,
+      num: 204,
+      title: "Blocked by integration PR",
+      sha: "d".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:03:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "waiting",
+        reason: "integrating",
+        source: "worker",
+      },
+    },
+  ];
+  for (const r of rows) {
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [repo, r.num, JSON.stringify(r)]);
+  }
+  await login();
+  const page = await (await send("")).text();
+  expect(page).toContain('id="eligibility"');
+  expect(page).toContain('value="excluded">Revisión manual</option>');
+  expect(page).toContain('value="waiting">Esperando lote</option>');
+
+  // Execute the panel script against a minimal DOM harness to verify rendering branches.
+  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const makeNode = (tag: string): any => {
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      children: [],
+      dataset: {},
+      attributes: {},
+      value: "",
+      hidden: false,
+      open: false,
+      disabled: false,
+      title: "",
+      selectedOptions: [{ text: "" }],
+      parentElement: { hidden: false },
+      classList: {
+        toggle: () => {},
+        add: () => {},
+      },
+      setAttribute(k: string, v: string) {
+        this.attributes[k] = v;
+      },
+      removeAttribute(k: string) {
+        delete this.attributes[k];
+      },
+      getAttribute(k: string) {
+        return this.attributes[k];
+      },
+      hasAttribute(k: string) {
+        return k in this.attributes;
+      },
+      get lastElementChild() {
+        return this.children[this.children.length - 1];
+      },
+      append(...items: any[]) {
+        this.children.push(...items);
+      },
+      replaceChildren(...items: any[]) {
+        this.children = [...items];
+      },
+      querySelector: () => makeNode("div"),
+      querySelectorAll: () => [],
+      add() {},
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+      get textContent(): string {
+        return this.children
+          .map((c: any) => (typeof c === "string" || typeof c === "number" ? String(c) : c.textContent))
+          .join(" ");
+      },
+      set textContent(v: string) {
+        this.children = [v];
+      },
+    };
+    return node;
+  };
+  const elements = new Map<string, any>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) elements.set(id, makeNode("div"));
+    return elements.get(id);
+  };
+  getEl("unblock").append(makeNode("span"));
+  const doc: any = {
+    hidden: false,
+    activeElement: { isConnected: true },
+    getElementById: getEl,
+    createElement: (tag: string) => makeNode(tag),
+    createElementNS: (_ns: string, tag: string) => makeNode(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+  const fn = new Function(
+    "document",
+    "window",
+    "location",
+    "history",
+    "Option",
+    "setInterval",
+    "setTimeout",
+    "clearTimeout",
+    code + "\nreturn { reason, prDetail, prMatches, displayList, data, $ };",
+  );
+  const api = fn(
+    doc,
+    { scrollTo: () => {} },
+    { hash: "", search: "", replace: () => {}, reload: () => {} },
+    { replaceState: () => {} },
+    function Option(text: string, value: string) {
+      return { text, value };
+    },
+    () => 0,
+    () => 0,
+    () => {},
+  );
+  const snapRows = api.data.rows;
+  const r201 = snapRows.find((r: any) => r.num === 201);
+  const r202 = snapRows.find((r: any) => r.num === 202);
+  const r203 = snapRows.find((r: any) => r.num === 203);
+  const r204 = snapRows.find((r: any) => r.num === 204);
+
+  expect(api.reason(r201).textContent).toContain("Revisión manual");
+  expect(api.reason(r201).textContent).toContain("Ruta restringida");
+  expect(api.reason(r202).textContent).toContain("Revisión manual");
+  expect(api.reason(r202).textContent).toContain("Más de 299 archivos · 305 archivos");
+  expect(api.reason(r203).textContent).toContain("Esperando lote");
+  expect(api.reason(r203).textContent).toContain("Espera de 1 h");
+  expect(api.reason(r204).textContent).toContain("Esperando lote");
+  expect(api.reason(r204).textContent).toContain("Lote en integración");
+
+  // Detail dialog for excluded PRs must list blockers and NEVER show the 1h batching message
+  api.prDetail(r201);
+  const detail201 = getEl("detail-content").textContent;
+  expect(detail201).toContain("Revisión manual");
+  expect(detail201).toContain("ruta restringida");
+  expect(detail201).not.toContain("después de una hora");
+
+  api.prDetail(r202);
+  const detail202 = getEl("detail-content").textContent;
+  expect(detail202).toContain("299 archivos");
+  expect(detail202).toContain("2500 líneas");
+  expect(detail202).toContain("1250 líneas");
+  expect(detail202).toContain("renombrados");
+  expect(detail202).not.toContain("después de una hora");
+
+  // Detail dialog for waiting PRs displays accurate wait states
+  api.prDetail(r203);
+  expect(getEl("detail-content").textContent).toContain("espera de 1 h");
+  api.prDetail(r204);
+  expect(getEl("detail-content").textContent).toContain("PR de integración abierto");
+
+  // Eligibility filter isolates excluded vs waiting PRs
+  const excludedFilters = { eligibility: "excluded", query: "", prNumber: null };
+  expect(api.prMatches(r201, excludedFilters)).toBeTrue();
+  expect(api.prMatches(r202, excludedFilters)).toBeTrue();
+  expect(api.prMatches(r203, excludedFilters)).toBeFalse();
+  expect(api.prMatches(r204, excludedFilters)).toBeFalse();
+
+  const waitingFilters = { eligibility: "waiting", query: "", prNumber: null };
+  expect(api.prMatches(r201, waitingFilters)).toBeFalse();
+  expect(api.prMatches(r203, waitingFilters)).toBeTrue();
+  expect(api.prMatches(r204, waitingFilters)).toBeTrue();
+
+  // Verify hoisted eligibility filter and active filter label via displayList()
+  getEl("eligibility").value = "excluded";
+  getEl("eligibility").selectedOptions = [{ text: "Revisión manual" }];
+  api.displayList();
+  expect(getEl("filter-label").textContent).toContain("Elegibilidad: Revisión manual");
+});
+
 test("snapshot serializes structured batch, release, and onboarding reasons", () => {
   const { panel } = setup();
   panel.worker.save(
