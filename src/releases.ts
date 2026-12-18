@@ -42,6 +42,8 @@ type Release = {
   message?: string;
 };
 const terminal = ["done", "skipped", "failed", "blocked"];
+export const publishing = (release: Release) =>
+  ["creating", "checking", "merging"].includes(release.state);
 export function gate(x: Release, api: API) {
   return actionsGate({ ...x, branch: "release/" + x.version }, api);
 }

@@ -6,17 +6,19 @@ import { Metrics, classify, batchSummaries } from "./metrics";
 import {
   batchDetailData,
   computeCharts,
+  computeProcessingCounts,
   computeSummary,
   prDetailData,
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { processingFor } from "./processing";
 import { preliminaryWith } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, loginPage } from "./page";
-import type { Releases } from "./releases";
+import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
 import { validLoopLimit, type Loops } from "./loops";
@@ -53,6 +55,8 @@ export class Dashboard {
     const action = (row: ReturnType<typeof classify>[number]) => {
       if (row.repo === ownRepo) return this.codex.action(row);
       if (!this.batchRepos.includes(row.repo)) return;
+      if (row.scope?.status === "sensitive" || row.scope?.status === "waiting")
+        return;
       const target = reviewTarget(history, row);
       if (!target) return;
       const request = this.worker.requests.get(row);
@@ -183,21 +187,46 @@ export class Dashboard {
     const enabled = new Set<string>(this.repos);
     const allBatches = this.worker.all();
     const history = allBatches.filter((b) => enabled.has(b.repo));
+    const recent = this.releases.list().filter((r) => enabled.has(r.repo));
     const selectors = this.batchRepos
       .filter((repo) => this.worker.selectors.configured(repo))
       .map((repo) => this.worker.selectors.view(repo));
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
-    const rows = this.reviewRows(history, prRepos).map((row) => ({
-      ...row,
-      preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-    }));
+    const quota = this.worker.budget(this.batchRepos, allBatches);
+    const stopped = this.worker.controls
+      .stops()
+      .filter((s) => s === "*" || prRepos.includes(s));
+    const processing = processingFor({
+      history,
+      batchRepos: this.batchRepos,
+      quota,
+      stopped,
+      worker: this.worker,
+      publishing: recent.filter(publishing).map((r) => r.repo),
+    });
+    const rows = this.reviewRows(history, prRepos).map((row) => {
+      const { scope, ...view } = row;
+      return {
+        ...view,
+        processing: processing(row),
+        preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+      };
+    });
     const batches = batchSummaries(history);
-    return { prRepos, enabled, allBatches, selectors, rows, batches };
+    return {
+      prRepos,
+      enabled,
+      recent,
+      quota,
+      stopped,
+      selectors,
+      rows,
+      batches,
+    };
   }
   snapshot(csrf: string) {
-    const { prRepos, enabled, allBatches, selectors, rows, batches } =
+    const { prRepos, enabled, recent, quota, stopped, selectors, rows, batches } =
       this.loadState();
-    const recent = this.releases.list().filter((r) => enabled.has(r.repo));
     // A busy project should not hide another project's most recent release.
     const releases = this.repos
       .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
@@ -226,13 +255,12 @@ export class Dashboard {
       currentBatches: currentBatches.items,
       currentBatchesTotal: currentBatches.total,
       summary: computeSummary(prRepos, rows, batches),
+      processingCounts: computeProcessingCounts(prRepos, rows),
       charts: computeCharts(prRepos, rows),
       batchRepos: this.batchRepos,
       selectors,
-      quota: this.worker.budget(this.batchRepos, allBatches),
-      stopped: this.worker.controls
-        .stops()
-        .filter((s) => s === "*" || prRepos.includes(s)),
+      quota,
+      stopped,
       loopRepos: this.loops?.repos ?? [],
       loopCapacity: this.loops?.capacity(),
       onboarding: this.onboarding,
