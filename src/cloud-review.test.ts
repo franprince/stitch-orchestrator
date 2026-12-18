@@ -4,6 +4,7 @@ import { Queue, fullName } from "./queue";
 import type { API } from "./github";
 import { batchSummaries, summarize, classify } from "./metrics";
 import { previewCloud } from "../tools/review-cloud";
+import { defaults } from "./review-model";
 import { githubFeedback } from "./github-review";
 
 const repo = "nihongo-renshuu",
@@ -29,7 +30,7 @@ function sandbox(items = [code]) {
     env[prefix + "ID"] = "trig_" + role + "test";
     env[prefix + "TOKEN"] = "private";
   }
-  const signals = { stale: false, failure: false };
+  const signals = { stale: false, failure: false, red: false };
   const reviews: any[] = [],
     comments: any[] = [],
     issues: any[] = [],
@@ -44,6 +45,23 @@ function sandbox(items = [code]) {
     }
     if (p === "branches/develop")
       return { commit: { sha: signals.stale ? "7".repeat(40) : base_sha } };
+    if (p.startsWith("actions/runs?"))
+      return {
+        workflow_runs: signals.red
+          ? [
+              {
+                id: 1234,
+                head_sha: code.head_sha,
+                head_branch: "stitch/test",
+                path: ".github/workflows/ci.yml",
+                event: "pull_request",
+                status: "completed",
+                conclusion: "failure",
+              },
+            ]
+          : [],
+      };
+    if (p.startsWith("pulls?state=all")) return [];
     if (/^issues\/\d+\/comments\?per_page=100$/.test(p)) return issues;
     if (p.startsWith("git/matching-refs/heads/")) {
       const ref = p.slice("git/matching-refs/".length);
@@ -95,7 +113,36 @@ function sandbox(items = [code]) {
       };
     throw Error("Unexpected read " + p);
   };
+  const astra: { requests: any[]; verdict: string } = {
+    requests: [],
+    verdict: "ok",
+  };
   const request = (async (url: string, args: RequestInit) => {
+    if (url === "https://api.openai.com/v1/responses") {
+      astra.requests.push(JSON.parse(String(args.body)));
+      expect(new Headers(args.headers).get("Authorization")).toBe(
+        "Bearer private-astra",
+      );
+      expect(args.redirect).toBe("error");
+      if (astra.verdict === "timeout") throw Error("timeout");
+      const text = JSON.stringify({
+        verdict: astra.verdict,
+        path: code.paths[0],
+        reason: "private finding",
+      });
+      return Response.json({
+        status: "completed",
+        model: "gpt-6.3-astra",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text }],
+          },
+        ],
+      });
+    }
     const text = JSON.parse(JSON.parse(String(args.body)).text);
     const session = "session_r" + calls.length;
     calls.push({ ...text, url, session });
@@ -160,6 +207,7 @@ function sandbox(items = [code]) {
       });
   }
   return {
+    astra,
     worker,
     boot,
     api,
@@ -170,6 +218,7 @@ function sandbox(items = [code]) {
     issues,
     posts,
     calls,
+    results,
     answer,
     submit,
     current,
@@ -177,6 +226,63 @@ function sandbox(items = [code]) {
     poll: () => boot().tick([repo]),
   };
 }
+
+test("a failed run interrupts even a pending cloud review", async () => {
+  const s = sandbox();
+  await s.start();
+  expect(s.posts).toHaveLength(1);
+  s.signals.red = true;
+  await s.poll();
+  expect(s.current().state).toBe("retryQueued");
+  expect(s.current().reviewVerdict).toBeUndefined();
+  expect(s.calls).toHaveLength(0);
+  expect(s.posts).toHaveLength(1);
+});
+
+test("cloud mode sends red CI straight to Opus and still gates the repair on GitHub review", async () => {
+  const s = sandbox();
+  s.signals.red = true;
+  const failure = {
+    pr: code.pr,
+    head_sha: code.head_sha,
+    run_id: 1234,
+    run_attempt: 1,
+  };
+  await s.worker.launch({
+    repo,
+    base_sha,
+    items: [code],
+    sourceFailures: [failure],
+  });
+  expect(s.posts).toHaveLength(0);
+  expect(s.calls[0].url).toContain("trig_OPUS_test");
+  expect(s.calls[0].ci_fix.source_failures[0]).toMatchObject(failure);
+  expect(s.calls[0].primary_review).toBeUndefined();
+  const { id, session } = s.current();
+  s.results.set("heads/claude/stitch-" + id, {
+    sha: "d".repeat(40),
+    parents: [{ sha: base_sha }],
+    stats: { total: 2 },
+    files: [{ filename: code.paths[0], patch: "@@ -1 +1 @@\n-x\n+fixed" }],
+    commit: {
+      message:
+        "Stitch-Result: " +
+        id +
+        " ok\nClaude-Session: https://claude.ai/code/" +
+        session,
+    },
+  });
+  await s.poll();
+  expect(s.current().reviewVerdict).toBeUndefined();
+  expect(s.posts.map((p) => p.p)).toEqual(["issues/2/comments"]);
+  s.submit();
+  await s.poll();
+  expect(s.current().state).toBe("checking");
+  expect(s.posts.map((p) => p.p)).toEqual(["issues/2/comments", "pulls"]);
+  expect(s.calls).toHaveLength(1);
+  s.submit("CHANGES_REQUESTED");
+  expect(await s.worker.fresh(s.current(), s.api)).toBeFalse();
+});
 
 // The v1 summary is edited in place. The separate receipt and reactions
 // are intentionally absent from the clean fixture.
@@ -565,4 +671,114 @@ test("a missing or unconfirmed GitHub response never becomes an approval", async
     expect(s.posts).toHaveLength(1);
     expect(s.calls).toEqual([]);
   }
+});
+
+function selectModels(
+  s: ReturnType<typeof sandbox>,
+  options: Record<string, string>,
+) {
+  const form = new URLSearchParams({
+    repo,
+    mode: "github",
+    action: "save",
+    revision: String(s.worker.selectors.read(repo).revision),
+    ...defaults,
+    lines: "400",
+    files: "8",
+    ...options,
+  });
+  expect(s.worker.selectors.change(form, [repo]).result).toBe("saved");
+}
+
+test("routing is fixed for an active job even across a settings change and restart", async () => {
+  const s = sandbox();
+  selectModels(s, { standard: "haiku", standardBatch: "opus" });
+  await s.start();
+  expect(s.calls[0].mode).toBe("haiku-review");
+  selectModels(s, { standard: "codex" });
+  s.answer("ok");
+  await s.poll();
+  expect(s.calls[1].url).toContain("/trig_OPUS_test/");
+  expect(s.current().primaryReviews?.[0].reviewer).toBe("haiku");
+  expect(s.posts).toHaveLength(0);
+});
+test("custom complex threshold selects Astra without a Codex mention and passes a finding to Opus", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  s.astra.verdict = "block";
+  selectModels(s, { lines: "2", complex: "astra", metered: "yes" });
+  await s.start();
+  expect(s.astra.requests[0]).toMatchObject({
+    model: "gpt-6.3-astra",
+    store: false,
+    tools: [],
+  });
+  expect(JSON.parse(s.astra.requests[0].input)).toMatchObject({
+    repo,
+    head_sha: code.head_sha,
+    base_sha,
+  });
+  expect(s.calls[0].mode).toBe("opus-validation");
+  expect(s.calls[0].haiku.reason).toContain("gpt-6.3-astra");
+  expect(s.posts).toHaveLength(0);
+  s.answer("confirm");
+  await s.poll();
+  expect(s.current().reviewVerdict).toBe("blocked");
+  expect(s.astra.requests).toHaveLength(1);
+  const summary = batchSummaries([s.current()]);
+  expect(summary[0].items[0].primary).toMatchObject({
+    model: "astra",
+    tier: "complex",
+    validation: "confirm",
+  });
+  expect(JSON.stringify(summary)).not.toContain("private");
+  expect(JSON.stringify(s.current())).not.toContain("private-astra");
+});
+test("Astra preflight and ambiguous submission never fall back or double charge", async () => {
+  for (const missing of [true, false]) {
+    const s = sandbox();
+    s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+    selectModels(s, { standard: "astra", metered: "yes" });
+    if (missing) delete s.env.NIHONGO_RENSHUU_ASTRA_API_KEY;
+    s.astra.verdict = "timeout";
+    await s.start();
+    expect(s.current().state).toBe("hold");
+    await s.poll();
+    expect(s.current().state).toBe("waiting");
+    expect(s.astra.requests).toHaveLength(missing ? 0 : 1);
+    expect(s.posts).toHaveLength(0);
+    expect(s.calls).toHaveLength(0);
+  }
+});
+test("explicit Sonnet review uses its own routine and existing Codex findings still go to Opus", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_SONNET_REVIEW_ROUTINE_ID = "trig_sonnetreview";
+  s.env.NIHONGO_RENSHUU_SONNET_REVIEW_ROUTINE_TOKEN = "private-sonnet";
+  selectModels(s, { standard: "sonnet" });
+  await s.start();
+  expect(s.calls[0].mode).toBe("sonnet-review");
+  s.answer("ok");
+  s.submit("COMMENTED", code);
+  await s.poll();
+  expect(s.calls[1].mode).toBe("opus-validation");
+  expect(s.calls[1].codex_comments).toHaveLength(1);
+  expect(s.posts).toHaveLength(0);
+});
+
+test("a clean Astra response enters ordinary integration without a second review", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  await s.start();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.posts).toHaveLength(0);
+  expect(s.calls.map((call) => call.mode)).toEqual(["batch"]);
+  expect(s.calls[0].primary_review[0]).toMatchObject({
+    reviewer: "astra",
+    verdict: "ok",
+    validated_by_opus: false,
+  });
+  expect(await s.worker.fresh(s.current(), s.api)).toBeTrue();
+  s.submit("COMMENTED");
+  expect(await s.worker.fresh(s.current(), s.api)).toBeFalse();
 });

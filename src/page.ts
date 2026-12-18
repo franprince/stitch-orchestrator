@@ -4,7 +4,7 @@ import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
 const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css");
-const client = uiText("batch-map.js") + uiText("loops.js") + uiText("panel.js");
+const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -109,7 +109,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
           <div id="review-filters">
             <label>Clasificación del PR
               <select id="level">
-                <option value="">Todas</option><option value="standard">Estándar</option>
+                <option value="">Todas</option><option value="simple">Simple</option><option value="standard">Estándar</option>
                 <option value="complex">Complejo</option><option value="backend">Backend</option>
                 <option value="unknown">Sin clasificar</option>
               </select>
@@ -117,14 +117,15 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label>Revisor principal
               <select id="model">
                 <option value="">Todos</option><option value="sonnet">Sonnet</option>
-                <option value="codex">Codex</option><option value="haiku">Haiku</option>
+                <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
                 <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
             <label>Veredicto
               <select id="verdict">
-                <option value="">Todos</option><option value="ok">Aprobado</option>
+                <option value="">Todos</option><option value="ok">Revisión OK</option>
                 <option value="blocked">Bloqueado</option><option value="pending">En revisión</option>
+                <option value="failed">CI fallido</option><option value="fixing">En corrección</option>
                 <option value="manual">Revisión manual</option>
                 <option value="unknown">Sin veredicto</option>
               </select>
@@ -195,10 +196,11 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </ol>
   <h3>Clasificación y veredicto</h3>
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
-  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. La revisión individual asigna cambios simples a Haiku y el resto a Codex. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
+  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En Estado del servicio → Selector de modelos podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. Podés filtrar esos PRs por estado.</p>
   <p><strong>Nueva revisión</strong> encola el commit seleccionado para revisarlo por separado. El envío respeta las pausas, el cupo y los controles de integración.</p>
+  <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>
   <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
   <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>

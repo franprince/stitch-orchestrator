@@ -79,11 +79,15 @@ if (cmd === "release") {
   if (token && panel.login.ready && enabled.length) {
     const projects = [...new Set([...enabled.filter(workspace), ownRepo])];
     panel.loops = new Loops(
-      worker.q.db, projects, new StitchLoops(token, workspace, stopped), stopped, panel.metrics,
+      worker.q.db,
+      projects,
+      new StitchLoops(token, workspace, stopped),
+      stopped,
+      panel.metrics,
     );
     panel.loops.poll();
   }
-  // Background work is independent from the two-minute release/CI cycle.
+  // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
     for (const r of additions) {
@@ -160,7 +164,7 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
-    // The additional Loop project is read-only in GitHub. It is never a batch target.
+    // The orchestrator accepts explicit Codex mentions only, never batches.
     void panel.metrics.poll(panel.scopes, stopped);
     void releases.loadHistory(releaseRepos);
   }
@@ -192,14 +196,27 @@ if (cmd === "release") {
   };
   async function run() {
     running = true;
+    let delay = 120_000;
     try {
       if (!process.env.GITHUB_TOKEN || !enabled.length) {
         console.log("Paused: credentials or enabled repositories missing");
       } else {
         await releases.tick(releaseRepos);
+        const current = releases.list();
+        const releasePending = current.some(
+          (x) =>
+            [
+              "queued",
+              "creating",
+              "checking",
+              "merging",
+              "monitoring",
+            ].includes(x.state) &&
+            releaseRepos.includes(x.repo) &&
+            !stopped(x.repo),
+        );
         const publishing = new Set(
-          releases
-            .list()
+          current
             .filter((x) =>
               ["creating", "checking", "merging"].includes(x.state),
             )
@@ -210,16 +227,18 @@ if (cmd === "release") {
           batches,
         );
         panel.lastTick = Date.now();
+        const budget = worker.budget(batches);
+        delay = worker.delayMs(batches, releasePending, budget);
         console.log(
           "Worker tick complete",
-          JSON.stringify(worker.budget(batches)),
+          JSON.stringify({ ...budget, nextDelayMs: requestedWake ? 0 : delay }),
         );
       }
     } catch (e) {
       console.error(e instanceof Error ? e.message : "worker error");
     } finally {
       running = false;
-      timer = setTimeout(run, requestedWake ? 0 : 120000);
+      timer = setTimeout(run, requestedWake ? 0 : delay);
       requestedWake = false;
     }
   }

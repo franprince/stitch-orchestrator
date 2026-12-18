@@ -1,6 +1,6 @@
 import { allowed, type Item } from "./candidate";
 import type { API } from "./github";
-import { classifyReview } from "./review-model";
+import { classifyReview, defaults, primaryTier } from "./review-model";
 import { maxBatchLines } from "./batch-limits";
 
 export type Patch = {
@@ -19,6 +19,29 @@ export type Source = {
   concurrent: Patch[];
 };
 export const oid = /^[a-f0-9]{40}$/;
+
+// The worker already verified the parent, session and scope of this commit.
+// Partition the actual repair by source PR for the configured CLI reviewers.
+export function correctedSource(
+  repo: string,
+  base_sha: string,
+  item: Item,
+  commit: { sha: string; files: Patch[] },
+): Source {
+  const files = commit.files.filter((f) => item.paths.includes(f.filename));
+  return {
+    repo,
+    base_sha,
+    item: {
+      ...item,
+      head_sha: commit.sha,
+      paths: files.map((f) => f.filename),
+      lines: files.reduce((n, f) => n + f.additions + f.deletions, 0),
+    },
+    files,
+    concurrent: [],
+  };
+}
 
 // Each CLI sees the proposal and changes on the target branch to the same
 // paths. Never use a moving branch name, title or PR description as evidence.
@@ -208,7 +231,7 @@ function pairKind(
     return "style";
 }
 
-export function route(source: Source, attempt = 1) {
+export function route(source: Source, attempt = 1, selector = defaults) {
   const { repo, base_sha, item, files, concurrent } = source;
   const { paths, head_sha, pr } = item;
   if (
@@ -243,7 +266,7 @@ export function route(source: Source, attempt = 1) {
   if (Buffer.byteLength(JSON.stringify(source)) > 300_000)
     throw Error("Diff demasiado grande para la CLI");
   for (const f of concurrent) hunkChanges(f);
-  const reasons = classifyReview([item], attempt).reasons;
+  const reasons = classifyReview([item], attempt, selector).reasons;
   if (concurrent.length) reasons.push("concurrent");
   const kinds = new Set<Simple>();
   for (const file of files) {
@@ -284,7 +307,6 @@ export function route(source: Source, attempt = 1) {
       }
     }
   }
-  return reasons.length
-    ? { model: "codex" as const, reasons: [...new Set(reasons)] }
-    : { model: "haiku" as const, reasons: [...kinds] };
+  const criteria = reasons.length ? [...new Set(reasons)] : [...kinds];
+  return { model: selector[primaryTier(criteria)], reasons: criteria };
 }
