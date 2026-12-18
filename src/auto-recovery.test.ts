@@ -4,6 +4,7 @@ import { Queue, fullName } from "./queue";
 import { batchSummaries } from "./metrics";
 import { blockedReview } from "./review-report";
 import { reviewTarget } from "./review-requests";
+import { classifyReview } from "./review-model";
 const repo = "nihongo-renshuu";
 const hash = (letter: string) => letter.repeat(40);
 function sandbox(r = repo) {
@@ -69,6 +70,8 @@ function sandbox(r = repo) {
     if (path.startsWith("pulls?"))
       return [...prs.values()].filter((p) => p.state === "open");
     if (path === "branches/develop") return { commit: base };
+    if (path.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (path.startsWith("actions/runs?"))
       return { total_count: runs.length, workflow_runs: runs };
     if (path.startsWith("git/matching-refs/")) return [];
@@ -112,6 +115,226 @@ function sandbox(r = repo) {
     base,
   };
 }
+
+test("compatible stale approvals share a fresh review after develop moves", async () => {
+  const s = sandbox();
+  for (const [pr, letter] of [
+    [329, "a"],
+    [335, "b"],
+  ] as const) {
+    s.source(pr, letter, ["src/" + pr + ".tsx"]);
+    const parent = s.original([pr], "old-" + pr);
+    parent.reviewVerdict = "ok";
+    s.worker.save(parent, "hold", "Inputs changed");
+  }
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].items.map((i: any) => i.pr).sort()).toEqual([329, 335]);
+  expect(s.calls[0].base_sha).toBe(s.base.sha);
+  expect(s.calls[0].recovery).toBeUndefined();
+  const [group, ...parents] = s.worker.all();
+  expect(group.review?.model).toBe("opus");
+  const summary = batchSummaries([group])[0];
+  for (const parent of parents) {
+    expect(
+      summary.items.find((i) => i.pr === parent.items[0].pr)?.parentBatch,
+    ).toBe(parent.id);
+    expect(parent.state).toBe("superseded");
+    expect(parent.recovery?.[0]).toMatchObject({
+      status: "sent",
+      next: group.id,
+    });
+  }
+  const restarted = s.boot();
+  await restarted.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(restarted.budget([repo]).used).toBe(3);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeTrue();
+  s.changes.add(335);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeFalse();
+});
+
+test("manual requests, a base refresh and new work fill one compatible batch", async () => {
+  const s = sandbox();
+  for (const [pr, letter, path] of [
+    [1, "a", "app"],
+    [2, "b", "app"],
+    [3, "c", "other"],
+    [4, "d", "retry"],
+    [5, "e", "fresh"],
+    [6, "f", "later"],
+  ] as const) {
+    const p = s.source(pr, letter, ["src/server/" + path + ".ts"]);
+    if (pr <= 3) s.worker.requests.enqueue({ repo, num: pr, sha: p.head.sha });
+  }
+  const parent = s.original([4]);
+  parent.reviewVerdict = "ok";
+  s.worker.save(parent, "hold", "Inputs changed");
+  s.worker.controls.change(
+    new URLSearchParams("action=save&limit=10&revision=0&batchSize=4"),
+    [repo],
+  );
+  const w = s.boot();
+  await w.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 3, 4, 5]);
+  expect(s.calls[0].recovery).toBeUndefined();
+  expect(w.requests.pending(repo).map((r) => r.num)).toEqual([2]);
+  expect(w.findById(parent.id)?.recovery?.[0].next).toBe(w.all()[0].id);
+  expect(s.q.list().find((j) => j.num === 6)?.state).toBe("queued");
+  expect(s.writes).toEqual([]);
+});
+
+test("a queued review skips oversized, conflicting and failed siblings without claiming them", async () => {
+  const s = sandbox();
+  for (const num of [1, 2, 3, 254, 5]) {
+    const p = s.source(num, num === 254 ? "a" : String(num), [
+      "src/server/" + num + ".ts",
+    ]);
+    if (num === 2) p.additions = 1300;
+    if (num === 3) Object.assign(p, { mergeable: false });
+    s.worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  s.runs.push(failedRun);
+  await s.worker.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 5]);
+  expect(s.worker.requests.pending(repo).map((r) => r.num)).toEqual([
+    2, 3, 254,
+  ]);
+  expect(s.calls[0].ci_fix).toBeUndefined();
+  expect(s.worker.budget([repo]).used).toBe(1);
+});
+
+test("claiming queued reviews is atomic if a later request changes during planning", async () => {
+  const { worker, calls, source } = sandbox();
+  for (const num of [1, 2]) {
+    const p = source(num, String(num), ["src/server/" + num + ".ts"]);
+    worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  const [first, second] = worker.requests.pending(repo);
+  const launch = worker.launch.bind(worker);
+  worker.launch = async (plan) => {
+    worker.requests.reject(second, "changed");
+    await launch(plan);
+  };
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(worker.requests.pending(repo)).toEqual([first]);
+  expect(worker.budget([repo]).used).toBe(0);
+});
+
+test("a previously isolated approval stranded before CI gets one review per new base", async () => {
+  for (const guard of [
+    "new",
+    "same",
+    "blocked",
+    "session",
+    "rejected",
+    "changes",
+    "pending",
+    "already tried",
+  ]) {
+    const s = sandbox();
+    const p = s.source(23, "a");
+    const b = s.original([23]);
+    b.isolatedFrom = "prior";
+    b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
+    if (guard === "session") delete b.session;
+    if (guard === "same") s.base.sha = b.base_sha;
+    if (guard === "rejected")
+      Object.assign(p, { labels: [{ name: "rejected" }] });
+    if (guard === "changes") s.changes.add(23);
+    if (guard === "pending") {
+      b.pr = 23;
+      b.head = p.head.sha;
+      b.direct = {
+        branch: p.head.ref,
+        result: hash("f"),
+        tree: hash("d"),
+        ci: { after: 5, start: Date.now(), pending: true },
+      };
+    }
+    if (guard === "already tried") {
+      s.worker.save({ ...b, base_sha: s.base.sha }, "superseded");
+      b.id = "newer";
+    }
+    s.worker.save(b, "hold", "Inputs changed");
+    await s.boot().tick([repo]);
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "new" ? 1 : 0);
+    if (guard === "new")
+      expect(s.calls[0]).toMatchObject({
+        base_sha: s.base.sha,
+        items: [{ pr: 23, head_sha: p.head.sha }],
+      });
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a mismatched session is discarded and replaced at most once with an independent review", async () => {
+  const s = sandbox();
+  s.source(23, "a");
+  const reason = "La sesión de Claude no coincide.";
+  s.original([23], "wrong", reason);
+  await s.boot().tick([repo]);
+  const next = s.worker.all()[0];
+  expect(next.id).not.toBe("wrong");
+  expect(next.session).toBe("cse_new");
+  expect(next.head).toBeUndefined();
+  expect(next.reviewVerdict).toBeUndefined();
+  s.worker.save(next, "hold", reason);
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.writes).toEqual([]);
+});
+
+test("isolating a failed batch does not consume the one retry for a missing session", async () => {
+  for (const guard of [
+    "fresh",
+    "already retried",
+    "no session",
+    "late",
+    "rejected",
+    "pending CI",
+  ]) {
+    const s = sandbox();
+    s.source(267, "a");
+    const reason = "La sesión de Claude no coincide.";
+    const first = s.original([267], "group");
+    s.worker.save(
+      first,
+      "superseded",
+      guard === "already retried"
+        ? reason
+        : "Archivo inesperado o renombrado en el resultado.",
+    );
+    const b = s.original([267], "individual");
+    b.isolatedFrom = first.id;
+    if (guard === "no session") delete b.session;
+    if (guard === "rejected") s.changes.add(267);
+    if (guard === "pending CI") b.previous_pr = 300;
+    s.worker.save(
+      b,
+      "hold",
+      guard === "late"
+        ? "La sesión del resultado tardío no coincide. Revisar manualmente."
+        : reason,
+    );
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "fresh" ? 1 : 0);
+    if (guard === "fresh") {
+      const next = s.worker.all()[0];
+      expect(next.isolatedFrom).toBe(b.id);
+      expect(next.session).toBe("cse_new");
+      expect(next.reviewVerdict).toBeUndefined();
+      expect(next.head).toBeUndefined();
+      s.worker.save(next, "hold", reason);
+      s.base.sha = hash("d");
+      await s.boot().tick([repo]);
+      expect(s.calls).toHaveLength(1);
+    }
+    expect(s.writes).toEqual([]);
+  }
+});
 
 const failedRun = {
   id: 50182275271,
@@ -189,6 +412,7 @@ function returnedCommit(
   failed = hash("a"),
 ) {
   const api = worker.client(repo);
+  const descriptions: string[] = [];
   worker.client = () => async (path, method, data) => {
     if (path.startsWith("git/matching-refs/"))
       return [
@@ -204,20 +428,29 @@ function returnedCommit(
             " ok\nClaude-Session: https://claude.ai/code/session_new",
         },
         parents: [{ sha: b.base_sha }],
-        files: [{ filename: "src/app.ts", patch }],
+        files: [{ filename: "src/app.ts", patch, additions: 1, deletions: 1 }],
         stats: { total: 15 },
       };
     if (path.startsWith("compare/" + b.base_sha + "..." + failed))
       return {
         base_commit: { sha: b.base_sha },
         files: [
-          { filename: "src/app.ts", patch: "@@ -1 +1 @@\n-old\n+broken" },
+          {
+            filename: "src/app.ts",
+            patch: "@@ -1 +1 @@\n-old\n+broken",
+            additions: 1,
+            deletions: 1,
+          },
         ],
       };
     if (path.startsWith("pulls?state=all")) return [];
-    if (path === "pulls" && method === "POST") return { number: 277 };
+    if (path === "pulls" && method === "POST") {
+      descriptions.push((data as { body: string }).body);
+      return { number: 277 };
+    }
     return api(path, method, data);
   };
+  return descriptions;
 }
 
 function checkingBatch(conclusion: "failure" | "success") {
@@ -265,6 +498,53 @@ function checkingBatch(conclusion: "failure" | "success") {
   return fixture;
 }
 
+test("an unrelated active batch permits a manual review, recovery or CI retry but never a duplicate", async () => {
+  const other = "spoty-stats";
+  for (const mode of ["manual", "recovery", "retry"]) {
+    const { worker, calls, source, original, writes } =
+      mode === "retry" ? checkingBatch("failure") : sandbox();
+    if (mode === "retry") await worker.tick([repo]);
+    else {
+      source(254, "a", ["src/server/stats.ts"]);
+      if (mode === "manual")
+        worker.requests.enqueue({ repo, num: 254, sha: hash("a") });
+      else original([254]);
+    }
+    worker.save(
+      {
+        id: "other",
+        repo: other,
+        state: "awaiting",
+        items: [],
+        attempt: 1,
+        started: Date.now(),
+        base_sha: hash("d"),
+      },
+      "awaiting",
+    );
+    const projects = [repo, other];
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=0&limit=12&parallelBatches=1"),
+      projects,
+    );
+    await worker.tick(projects);
+    expect(calls).toHaveLength(0);
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=1&limit=12&parallelBatches=2"),
+      projects,
+    );
+    await worker.tick(projects);
+    await worker.tick(projects);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].items[0].pr).toBe(254);
+    expect(calls[0].attempt).toBe(mode === "retry" ? 2 : 1);
+    expect(worker.budget(projects).activeRepos.sort()).toEqual(
+      [...projects].sort(),
+    );
+    expect(writes).toEqual([]);
+  }
+});
+
 test("a failed integration requests one correction and rejects a resubmitted patch", async () => {
   const { worker, calls, writes } = checkingBatch("failure");
   await worker.tick([repo]);
@@ -282,6 +562,65 @@ test("a failed integration requests one correction and rejects a resubmitted pat
   expect(repair.message).toContain("parche");
   expect(repair.pr).toBeUndefined();
   expect(writes).toEqual([]);
+});
+
+test("replacing a missing session preserves the verified failed integration and its repair gate", async () => {
+  for (const guard of [
+    "retry",
+    "edited",
+    "requested",
+    "closed",
+    "rejected",
+    "new head",
+    "unrelated",
+    "second mismatch",
+  ]) {
+    const { worker, boot, prs, calls, writes, base, changes, source } =
+      checkingBatch("failure");
+    await worker.tick([repo]);
+    await worker.tick([repo]);
+    const [repair, prior] = worker.all();
+    const reason = "La sesión de Claude no coincide.";
+    worker.save(repair, "hold", reason);
+    base.sha = hash("b");
+    const p = prs.get(277);
+    if (guard === "edited") p.head.sha = hash("9");
+    if (guard === "closed") p.state = "closed";
+    if (guard === "requested") changes.add(277);
+    if (guard === "rejected") p.labels = [{ name: "rejected" }];
+    if (guard === "unrelated") {
+      prior.items[0].pr = 212;
+      worker.save(prior, "superseded");
+    }
+    if (guard === "new head") source(254, "b");
+    await boot().tick([repo]);
+    if (guard === "retry" || guard === "second mismatch") {
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        attempt: 2,
+        previous_pr: 277,
+        ci_fix: { source_failures: [] },
+        base_sha: base.sha,
+      });
+      const [next, old] = worker.all();
+      expect(next.isolatedFrom).toBe(repair.id);
+      expect(old.recovery?.[0].status).toBe("sent");
+      if (guard === "retry") {
+        returnedCommit(worker, next, "@@ -1 +1 @@\n-old\n+broken", hash("f"));
+        await worker.step(next);
+        expect(next.message).toContain("parche");
+        expect(next.pr).toBeUndefined();
+      } else {
+        worker.save(next, "hold", reason);
+        await boot().tick([repo]);
+        expect(calls).toHaveLength(2);
+      }
+    } else if (guard === "new head") {
+      expect(calls[1].previous_pr).toBeUndefined();
+      expect(calls[1].items[0].head_sha).toBe(hash("b"));
+    } else expect(calls).toHaveLength(1);
+    expect(writes).toEqual([]);
+  }
 });
 
 test("a late source failure stops a positive result before it opens an integration PR, even after restart", async () => {
@@ -309,15 +648,20 @@ test("an unchanged repair cannot open a PR and a corrected one must still pass C
     runs.push(failedRun);
     await worker.tick([repo]);
     const [b] = worker.all();
-    returnedCommit(
+    const descriptions = returnedCommit(
       worker,
       b,
       "@@ -2 +2 @@\n-old\n+" + (changed ? "fixed" : "broken"),
     );
     await worker.step(b);
     expect(calls).toHaveLength(1);
+    expect(calls[0].integration_notes).toContain("Stitch-Note:");
     expect(b.state).toBe(changed ? "checking" : "hold");
     expect(b.pr).toBe(changed ? 277 : undefined);
+    if (changed) {
+      expect(descriptions[0]).toContain("/actions/runs/50182275271/attempts/1");
+      expect(descriptions[0]).toContain("Se ajustó el parche original");
+    } else expect(descriptions).toEqual([]);
     if (!changed) expect(b.reviewVerdict).not.toBe("ok");
   }
 });
@@ -459,6 +803,104 @@ test("retry a superseded CI attempt with a new practice UI revision but never re
   expect(calls).toHaveLength(1);
   expect(calls[0].items).toEqual([{ pr: 250, head_sha: hash("b") }]);
   expect(calls[0].previous_pr).toBeUndefined();
+});
+test("Nihongo #270 can enter a batch without exposing other session files", async () => {
+  const path = "src/components/game/session-summary-card.tsx";
+  const { worker, source } = sandbox();
+  const pr = source(270, "a", [path, "src/hooks/use-game-focus-handoff.ts"]);
+  pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  Object.assign(pr, { mergeable: false, mergeable_state: "dirty" });
+  expect((await worker.plan(repo))?.items).toMatchObject([
+    { pr: 270, conflict: true },
+  ]);
+  for (const other of [
+    "spoty-stats",
+    "asaichi-coffee",
+    "brave-video-downloader",
+    undefined,
+  ])
+    expect(allowed(path, other)).toBeFalse();
+  for (const file of [
+    "src/server/session-summary-card.tsx",
+    "src/components/game/session-summary-card.ts",
+    "src/components/game/session-secret.tsx",
+    "src/components/game/sessions/token.ts",
+  ])
+    expect(allowed(file, repo)).toBeFalse();
+});
+test("Spoty listening history and Asaichi UI tests can be planned without permitting auth, admin or checkout logic", async () => {
+  for (const [project, number, files, protectedFiles] of [
+    [
+      "spoty-stats",
+      297,
+      [
+        "src/components/explore/Sessions.tsx",
+        "src/components/explore/sessions.css",
+      ],
+      [
+        "src/server/session.ts",
+        "src/components/explore/SessionStore.tsx",
+        "src/server/auth/request.ts",
+      ],
+    ],
+    [
+      "spoty-stats",
+      299,
+      [
+        "src/server/explore/sessions.ts",
+        "tests/server/explore-sessions.test.ts",
+      ],
+      [
+        "src/server/auth/sessions.ts",
+        "src/server/explore/sessions-store.ts",
+        "src/server/sessions.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      348,
+      [
+        "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
+        "apps/frontend/src/features/subscription/formatPrice.ts",
+      ],
+      [
+        "apps/frontend/src/CheckoutPerformance.tsx",
+        "apps/backend/src/__tests__/CheckoutPerformance.test.tsx",
+        "src/checkout/payment.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      325,
+      [
+        "apps/frontend/src/features/operations/AdminPage.test.tsx",
+        "apps/frontend/src/features/operations/ProductsPanel.tsx",
+      ],
+      [
+        "apps/frontend/src/features/operations/AdminPage.tsx",
+        "apps/backend/src/AdminPage.test.tsx",
+        "src/admin/users.ts",
+      ],
+    ],
+  ] as const) {
+    const { worker, source } = sandbox(project);
+    for (const [i, path] of protectedFiles.entries())
+      source(number + i + 1, "a", [files[0], path]);
+    const pr = source(number, "b", [...files]);
+    pr.created_at = new Date(Date.now() - 7200000).toISOString();
+    const plan = await worker.plan(project);
+    expect(plan?.items.map((i) => i.pr)).toEqual([number]);
+    if (number === 299)
+      expect(classifyReview(plan!.items, 1)).toMatchObject({
+        model: "opus",
+        reasons: ["backend"],
+      });
+    expect(allowed(files[0], project)).toBeTrue();
+    expect(allowed(files[0], repo)).toBeFalse();
+    expect(allowed(files[0])).toBeFalse();
+    for (const path of protectedFiles)
+      expect(allowed(path, project)).toBeFalse();
+  }
 });
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";

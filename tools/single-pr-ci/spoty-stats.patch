@@ -1,0 +1,14 @@
+--- a/.github/workflows/deployment-persistence.yml
++++ b/.github/workflows/deployment-persistence.yml
+@@ -5,2 +5,3 @@
+     branches: [develop, main]
++    types: [opened, synchronize, reopened, labeled]
+   push:
+@@ -17,3 +18,6 @@
+   verify:
+-    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
++    if: >-
++      ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
++      && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
++      && github.event.pull_request.head.repo.full_name == github.repository) }}
+     runs-on: ubuntu-latest

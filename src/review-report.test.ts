@@ -50,7 +50,10 @@ test("standard PRs can share an Opus batch without inheriting each other's crite
   expect(JSON.stringify(report)).not.toContain(batch.session!);
 });
 test("a backend PR and its standard partner keep distinct classes on retry", () => {
-  const items = [item, { ...item, pr: 48, lines: 18, paths: ["src/server/routes.ts"] }];
+  const items = [
+    item,
+    { ...item, pr: 48, lines: 18, paths: ["src/server/routes.ts"] },
+  ];
   const [report] = batchSummaries([
     { ...batch, items, attempt: 2, review: classifyReview(items, 2) },
   ]);
@@ -73,6 +76,41 @@ test("unbatched classification uses complete GitHub metadata and stays prelimina
       ?.level,
   ).toBe("complex");
   expect(classify([row], [batch])[0].preliminary).toBeUndefined();
+});
+test("GitHub sync records the worker's scope decision without retaining file names", () => {
+  const scope = (path: string, lines = 1, changeType = "MODIFIED") => {
+    const row = summarize(
+      {
+        ...pr,
+        additions: lines,
+        deletions: 0,
+        files: { totalCount: 1, nodes: [{ path, changeType }] },
+      },
+      batch.repo,
+    );
+    expect(JSON.stringify(row)).not.toContain(path);
+    return row.scope;
+  };
+  expect(scope("src/components/game/session-summary-card.tsx")?.status).toBe(
+    "ok",
+  );
+  expect(scope("src/server/auth/validate.ts")?.reason).toContain(
+    "autenticación",
+  );
+  expect(scope("scripts/check-fonts.ts")?.reason).toContain("scripts");
+  expect(scope("src/ui.ts", 10, "RENAMED")?.reason).toContain("renombrado");
+  expect(scope("src/ui.ts", 1350)?.status).toBe("ok");
+  expect(scope("src/server/db.ts", 1350)?.status).toBe("inspection");
+  expect(scope("src/server/importer/backup.ts")?.status).toBe("inspection");
+  expect(scope("src/server/db.ts", 2501)?.reason).toContain("2500");
+  expect(
+    summarize({ ...pr, files: { totalCount: 300, nodes: [] } }, batch.repo)
+      .scope?.reason,
+  ).toMatch(/300.*299/);
+  expect(
+    summarize({ ...pr, files: { totalCount: 2, nodes: [] } }, batch.repo).scope
+      ?.reason,
+  ).toContain("incompleto");
 });
 test("a current conflict is independent of file metadata, batch classification and verdict", () => {
   const conflict = { ...pr, files: undefined, mergeable: "CONFLICTING" };

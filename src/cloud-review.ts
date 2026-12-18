@@ -2,8 +2,9 @@ import { randomBytes } from "node:crypto";
 import type { API } from "./github";
 import type { Batch } from "./worker";
 import { fullName } from "./queue";
-import { reviewCredentials } from "./review-model";
-import { decision, type PrimaryReview } from "./primary-review";
+import { independentRoutine, astraKey } from "./review-selector";
+import { reviewAstra } from "./astra-review";
+import { decision, prepareReview, type PrimaryReview } from "./primary-review";
 import { fromGitHub, oid } from "./review-patch";
 import {
   githubFeedback,
@@ -36,24 +37,10 @@ type Context = {
   beforeSend: () => Promise<void>;
 };
 
-function credentials(
-  repo: string,
-  role: "haiku-review" | "opus-validation",
-  env: Settings,
-) {
-  const selected = reviewCredentials(repo, role, env);
-  const prefix = repo.toUpperCase().replaceAll("-", "_");
-  for (const [key, id] of Object.entries(env)) {
-    if (
-      key.startsWith(prefix + "_") &&
-      key.endsWith("_ROUTINE_ID") &&
-      key !==
-        prefix + "_" + role.replace("-", "_").toUpperCase() + "_ROUTINE_ID" &&
-      id === selected.id
-    )
-      throw Error("La rutina de revisión debe ser independiente");
-  }
-  return selected;
+function routineRole(model: Job["reviewer"]) {
+  if (model === "haiku" || model === "sonnet" || model === "opus")
+    return `${model}-review` as const;
+  throw Error("Modelo sin rutina de revisión");
 }
 
 async function fire(
@@ -62,10 +49,11 @@ async function fire(
   job: Job,
   validation: boolean,
 ): Promise<Task> {
-  const role = validation ? "opus-validation" : "haiku-review";
-  const config = credentials(b.repo, role, ctx.env);
+  const model = job.reviewer;
+  const role = validation ? ("opus-validation" as const) : routineRole(model);
+  const config = independentRoutine(b.repo, role, ctx.env);
   const id = randomBytes(16).toString("hex");
-  // The routine reads the pinned diff from GitHub. A Haiku proposal is
+  // The routine reads the pinned diff from GitHub. A primary proposal is
   // untrusted evidence, never a field that controls where to publish.
   const text = JSON.stringify({
     mode: role,
@@ -80,9 +68,17 @@ async function fire(
       ? {
           codex_reviews: job.feedback.ids,
           codex_comments: job.feedback.comments,
+          primary_model: job.primary?.model,
           haiku:
-            job.reviewer === "haiku" && job.primary?.verdict === "block"
-              ? { path: job.primary.path, reason: job.primary.reason }
+            job.reviewer !== "codex" && job.primary?.verdict === "block"
+              ? // Existing Opus routines read proposals from the legacy haiku field.
+                {
+                  path: job.primary.path,
+                  reason:
+                    job.reviewer === "haiku"
+                      ? job.primary.reason
+                      : "[" + job.primary.model + "] " + job.primary.reason,
+                }
               : undefined,
         }
       : {}),
@@ -174,6 +170,27 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
           ? "GitHub · resumen de Codex " + job.feedback.summary.id
           : "GitHub · reviews " + job.feedback.ids.join(", "),
       };
+    } else if (job.reviewer === "astra") {
+      const key = astraKey(b.repo, ctx.env);
+      // Re-read pinned commits instead of persisting source text in SQLite.
+      const source = await fromGitHub(ctx.api, b.repo, b.base_sha, item);
+      const plan = prepareReview(source, b.attempt, b.selector);
+      if (plan.sha256 !== job.sha256 || plan.model !== "astra")
+        throw Error("Cambió la revisión de Astra");
+      if (b.astra) {
+        if (b.astra.sha256 !== plan.sha256 || !b.astra.proposal)
+          throw Error("Cambió la propuesta de Astra");
+        job.primary = b.astra.proposal;
+      } else {
+        await send(ctx, b, async () => {
+          job.primary = await reviewAstra(
+            ctx.request,
+            key,
+            plan.evidence,
+            item.paths,
+          );
+        });
+      }
     } else {
       if (!job.task) {
         await send(ctx, b, async () => {
@@ -184,7 +201,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
       const reply = await result(ctx.api, b, job, job.task);
       if (!reply) return;
       job.primary = {
-        model: "haiku",
+        model: job.reviewer,
         durationMs: reply.durationMs,
         ...decision(
           reply.body,
@@ -195,9 +212,9 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
     }
     ctx.save();
   }
-  // An existing Codex finding still counts even when Haiku was selected.
-  // Preserve Haiku's result while a concurrent GitHub review is running.
-  if (job.reviewer === "haiku" && !job.validating) {
+  // An existing Codex finding still counts for any primary reviewer.
+  // Preserve the primary result while a concurrent GitHub review is running.
+  if (job.reviewer !== "codex" && !job.validating) {
     job.feedback = await githubFeedback(ctx.api, item);
     if (job.feedback.verdict === "pending") return;
   }
@@ -207,10 +224,25 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
   )
     throw Error("Revisión fuera de alcance");
   const { primary, feedback, pr, head_sha, reviewer, reasons, sha256 } = job;
+  if (!primary) throw Error("Revisión primaria incompleta");
+  // A Codex COMMENTED review without inline findings can leave the original
+  // vote inconclusive. On explicit reassessment, send its review IDs to Opus
+  // for a separate decision. Unknown summaries still require inspection.
+  const validateComment =
+    b.astra?.reassess === "manual" &&
+    primary.verdict === "ok" &&
+    feedback.verdict === "uncertain" &&
+    feedback.ids.length > 0 &&
+    feedback.summary?.state !== "UNKNOWN";
   const uncertain =
-    primary.verdict === "uncertain" || feedback.verdict === "uncertain";
+    primary.verdict === "uncertain" ||
+    (feedback.verdict === "uncertain" && !validateComment);
   let validation: PrimaryReview["validation"];
-  if (primary.verdict === "block" || feedback.verdict === "block") {
+  if (
+    primary.verdict === "block" ||
+    feedback.verdict === "block" ||
+    validateComment
+  ) {
     if (!job.validating) {
       await send(ctx, b, async () => {
         job.validating = await fire(ctx, b, job, true);
@@ -258,12 +290,15 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     for (const item of b.items) {
       const source = await fromGitHub(ctx.api, b.repo, b.base_sha, item);
       const feedback = await githubFeedback(ctx.api, item);
-      jobs.push(githubPlan(source, feedback, b.attempt));
+      jobs.push(githubPlan(source, feedback, b.attempt, b.selector));
     }
     // Preflight every route before notifying even the first PR.
-    credentials(b.repo, "opus-validation", ctx.env);
-    if (jobs.some((j) => j.reviewer === "haiku"))
-      credentials(b.repo, "haiku-review", ctx.env);
+    independentRoutine(b.repo, "opus-validation", ctx.env);
+    for (const { reviewer } of jobs) {
+      if (reviewer === "astra") astraKey(b.repo, ctx.env);
+      else if (reviewer !== "codex")
+        independentRoutine(b.repo, routineRole(reviewer), ctx.env);
+    }
     b.cloud.jobs = jobs;
     ctx.save();
   }
@@ -297,6 +332,16 @@ export async function reviewsUnchanged(b: Batch, api: API) {
     const current = await githubFeedback(api, item);
     if (current.requested || current.digest !== job.feedback.digest)
       return false;
+    // Keep the primary vote pinned to its input and also check new feedback
+    // on the correction now visible on the same PR.
+    if (b.direct && b.head && b.head !== item.head_sha) {
+      const final = await githubFeedback(api, {
+        pr: item.pr,
+        head_sha: b.head,
+      });
+      if (final.requested || (final.verdict && final.verdict !== "ok"))
+        return false;
+    }
   }
   return true;
 }

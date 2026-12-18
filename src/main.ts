@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { collect, Queue, targets, type Repo } from "./queue";
 import { github, githubCli } from "./github";
+import { reviewCredentials } from "./review-model";
 import { dispatch } from "./routine";
 
 const dir = process.env.DATA_DIR || "./data";
@@ -82,15 +83,8 @@ if (action === "sync") {
     q.finish(repo, num, sha, "done");
   } else if (flag === "--fire") {
     await sync(repo);
-    const prefix = repo.toUpperCase().replaceAll("-", "_");
-    const session = await dispatch(
-      q,
-      repo,
-      num,
-      sha,
-      process.env[prefix + "_ROUTINE_ID"] || "",
-      process.env[prefix + "_ROUTINE_TOKEN"] || "",
-    );
+    const { id, token } = reviewCredentials(repo, "sonnet", process.env);
+    const session = await dispatch(q, repo, num, sha, id, token);
     console.log("https://claude.ai/code/" + session);
   } else throw Error("Expected --fire or --done");
 } else

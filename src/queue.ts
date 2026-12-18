@@ -20,7 +20,7 @@ export type Pull = {
   base: { ref: string };
   head: { ref: string; sha: string; repo: { full_name: string } | null };
 };
-export type Job = {
+type Job = {
   repo: Repo;
   num: number;
   sha: string;
@@ -61,7 +61,7 @@ export class Queue {
   db: Database;
   constructor(path = ":memory:") {
     this.db = new Database(path);
-    this.db.exec(`
+    this.db.run(`
       PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS jobs(
