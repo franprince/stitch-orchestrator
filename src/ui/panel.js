@@ -175,6 +175,7 @@ const key = (repo, num) => repo + "/" + num;
 const openPR = (r) => r.state === "OPEN" && !r.integrated;
 const matches = (r, category) => !category || (category === "open" ? openPR(r) : r[category]);
 const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
+const readOnly = (repo) => !!repo && !data.repos.includes(repo);
 const integratedHash = "#prs-integrados";
 const section = (hash = location.hash) => hash === integratedHash ? "#prs" : hash;
 const titleFor = () =>
@@ -384,6 +385,7 @@ function prState(r) {
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
 function reason(r) {
+  if (readOnly(r.repo)) return "Solo lectura";
   if (r.base !== "develop") return "Destino " + r.base;
   if (r.draft) return "Borrador";
   if (!data.batchRepos.includes(r.repo)) return "Lotes desactivados";
@@ -805,7 +807,9 @@ function prDetail(r) {
     ),
   ];
   if (r.reviewAction) content.push(reviewAction(r));
-  if (!r.batchId) {
+  if (readOnly(r.repo)) {
+    content.push(el("p", "", "Proyecto de solo lectura. Podés consultar sus PRs y abrirlos en GitHub. El worker no los revisa ni los integra."));
+  } else if (!r.batchId) {
     if (r.preliminary)
       content.push(
         el(
@@ -968,9 +972,9 @@ function pauseControls() {
   }
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
   form.append(action);
-  for (const repo of new Set(["*", ...data.repos, ...data.loopRepos])) {
+  for (const repo of ["*", ...data.prRepos]) {
     const paused = data.stopped.includes(repo);
-    const title = repo === "*" ? "Orquestador completo" : repo + (data.repos.includes(repo) ? "" : " · Loops");
+    const title = repo === "*" ? "Orquestador completo" : repo + (readOnly(repo) ? " · Loops y PRs" : "");
     const text = paused ? "Reanudar" : "Pausar";
     const control = Object.assign(el("button", "btn", text), {
       type: "submit", name: "scope", value: repo,
@@ -1060,7 +1064,7 @@ function healthDetail() {
       el("h3", "", "Alta de proyectos"), fields(...Object.entries(data.onboarding)),
     ] : []),
     el("h3", "", "Sincronización con GitHub"),
-    fields(...data.repos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
+    fields(...data.prRepos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
     el(
       "p",
       "",
@@ -1068,9 +1072,9 @@ function healthDetail() {
     ),
   );
 }
-function showStatus() {
-  const stamps = data.stamps.filter(selectedRepo);
-  const n = $("repo").value ? 1 : data.repos.length;
+function showStatus(choices) {
+  const stamps = data.stamps.filter((s) => choices.includes(s.repo) && selectedRepo(s));
+  const n = $("repo").value ? 1 : choices.length;
   const last = stamps.map((s) => s.stamp).sort()[0];
   $("stamp").textContent = !n
     ? "Sin proyectos habilitados"
@@ -1100,7 +1104,7 @@ function display() {
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
-  const choices = loops ? data.loopRepos : data.repos;
+  const choices = loops ? data.loopRepos : releases ? data.repos : data.prRepos;
   const previous = $("repo").value;
   $("repo").replaceChildren(new Option("Todos los proyectos", ""), ...choices.map(r => new Option(r, r)));
   if (choices.includes(previous)) $("repo").value = previous;
@@ -1115,8 +1119,8 @@ function display() {
   $("loop-panel").hidden = $("loop-settings").hidden = !loops;
   $("new").hidden = loops;
   $("metrics").hidden = section() !== "#prs";
-  $("publication").hidden = section() === "#prs" || loops;
   const repo = $("repo").value;
+  $("publication").hidden = section() === "#prs" || loops || readOnly(repo);
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
   const target = $("target").value;
@@ -1124,7 +1128,7 @@ function display() {
   if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
   $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
-  showStatus();
+  showStatus(choices);
   if (loops) {
     loopPanel.display();
   } else if (!releases) {
