@@ -19,13 +19,15 @@ import {
   noteInstruction,
   type Proposal,
 } from "./integration-notes";
+import { ReviewSelectors } from "./review-selector";
 import { blockedReview, classifyPR, rejectionLabel } from "./review-report";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
 import {
   backendPath,
   inspectionOnly,
-  classifyReview,
+  integrationReview,
+  type Selector,
   reviewCredentials,
 } from "./review-model";
 import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
@@ -70,7 +72,8 @@ export type Batch = {
   repo: Repo;
   base_sha: string;
   items: Item[];
-  review?: ReturnType<typeof classifyReview>;
+  review?: ReturnType<typeof integrationReview>;
+  selector?: Selector;
   primaryReviews?: PrimaryReview[];
   cloud?: CloudState;
   reviewFix?: boolean;
@@ -171,6 +174,7 @@ export function status(repo: Repo, runs: any[]) {
 }
 export class Worker {
   readonly controls: ReviewControls;
+  readonly selectors: ReviewSelectors;
   readonly requests: ReviewRequests;
   budget(repos: Repo[]) {
     return quota(
@@ -189,6 +193,7 @@ export class Worker {
     private cli: ReviewCall = runCLI,
   ) {
     this.controls = new ReviewControls(q.db);
+    this.selectors = new ReviewSelectors(q.db, env);
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.exec(
@@ -641,6 +646,7 @@ export class Worker {
               return this.cli(model, input);
             },
             fix ? 2 : b.attempt,
+            b.selector,
           );
           reviews.push(review);
           this.save(b, "awaiting");
@@ -698,11 +704,13 @@ export class Worker {
 
   async launch(plan: Plan, previous_pr?: number) {
     if (this.controls.stopped(plan.repo)) return;
+    const { settings: selector } = this.selectors.read(plan.repo);
     const b: Batch = {
       ...plan,
+      selector,
       items: plan.items.map((item) => ({
         ...item,
-        classification: classifyPR(item),
+        classification: classifyPR(item, selector),
       })),
       attempt: previous_pr ? 2 : 1,
       previous_pr,
@@ -710,16 +718,8 @@ export class Worker {
       started: Date.now(),
       state: "awaiting",
     };
-    b.review = classifyReview(b.items, b.attempt);
+    b.review = integrationReview(b, selector);
     const fix = b.sourceFailures?.length || previous_pr;
-    if (b.sourceFailures?.length) {
-      b.review.model = "opus";
-      b.review.reasons.push("source-ci-failure");
-    }
-    if (b.isolatedFrom) {
-      b.review.model = "opus";
-      b.review.reasons.push("isolated-recovery");
-    }
     const request =
       b.manual && !previous_pr && !b.recoveredFrom
         ? { repo: b.repo, num: b.items[0].pr, sha: b.items[0].head_sha }

@@ -79,7 +79,7 @@ const stages = {
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra" };
 function fixingCI(batch) {
   return batch?.state === "awaiting" &&
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
@@ -107,9 +107,15 @@ const reviewReasons = {
   "shared-state-or-native": "Estado compartido o código nativo",
 };
 function selection(review) {
-  return review.reasons.map((k) => reviewReasons[k] || k).join(" · ") || "Revisión estándar";
+  const labels = { ...reviewReasons };
+  if (review.thresholds) {
+    labels["large-diff"] = review.thresholds.lines + " o más líneas";
+    labels["many-files"] = review.thresholds.files + " o más archivos";
+  }
+  return review.reasons.map((k) => labels[k] || k).join(" · ") || "Revisión estándar";
 }
 const levels = {
+  simple: ["Simple", "blue"],
   standard: ["Estándar", "blue"],
   complex: ["Complejo", "purple"],
   backend: ["Backend", "orange"],
@@ -147,7 +153,7 @@ function modelName(batch, item) {
 }
 function cliDescription(primary) {
   const validation = { pending: "Esperando a Opus", confirm: "Opus confirmó", dismiss: "Opus descartó", uncertain: "Opus pidió revisión manual" };
-  return [reviewModels[primary.model], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
+  return [reviewModels[primary.model], levels[primary.tier]?.[0], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
 }
 function modelLabel(batch, item) {
   const name = modelName(batch, item);
@@ -1127,6 +1133,7 @@ function healthDetail() {
   showDetail(
     "Estado del servicio",
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.selectors?.length ? [div("selector-entry", button("text-link", "Selector de modelos", selectorDetail, "Selector de modelos", icon("down")))] : []),
     ...(data.stopped ? [
       button("text-link", "Editar límites de revisión", () => {
         $("detail").querySelector(".review-controls [name=batchSize]").focus();

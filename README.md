@@ -138,7 +138,7 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 - En **Resumen**, el **Mapa de lotes** muestra cada PR de cada proyecto una sola vez, en su lote más reciente. Si parte de un lote pasó a otros intentos, la fila indica cuántos PRs siguen allí. Al abrirla se ve el lote completo. Para ver intentos anteriores, buscá el código del lote, elegí **Filtros → Estado del lote → Reemplazado** o abrí el detalle del PR. Todas las sesiones siguen contando para el cupo.
 - Abrí una fila para ampliar el mapa. Elegí un PR para seguir su recorrido y ver el commit y el criterio de revisión. Tocá el mismo PR para volver al criterio del lote. El detalle incluye las pausas y vínculos a los reintentos. Al cerrar volvés a la misma lista con sus filtros. Los números de PR de la vista compacta abren GitHub.
 - La **clasificación** se calcula por PR. El borde punteado indica una estimación con los metadatos de GitHub. Al iniciar una revisión se registra la clasificación con el diff del worker. En lotes históricos se reconstruye si se guardaron los datos necesarios.
-- Los filtros de **revisor principal** y **veredicto** usan la decisión individual si hay revisión por CLI. En los demás lotes usan la rutina y su resultado. En el detalle podés ver si intervino Opus. Un bloqueo confirmado cuenta como revisión. El CI, las pausas y las decisiones de GitHub se muestran por separado.
+- Los filtros de **revisor principal** y **veredicto** usan la decisión individual si hay revisión por GitHub o CLI. En los demás lotes usan la rutina y su resultado. En el detalle podés ver si intervino Opus. Un bloqueo confirmado cuenta como revisión. El CI, las pausas y las decisiones de GitHub se muestran por separado.
 - En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático.
 - **Pull requests** abre **Sin integrar**, que incluye los PRs cerrados sin merge. **Integrados** reúne los PRs que GitHub marca como integrados y los que se integraron por lote con el mismo SHA. También podés abrir esta lista desde el contador de PRs integrados de **Resumen**.
 - Con Loops habilitado, elegí `stitch-orchestrator` en **Pull requests** o **Resumen → Sin lote**. En la fila o el detalle del PR, elegí **Pedir a Codex**, comprobá el commit y confirmá con **Pedir revisión**. Se publica `@codex review` en GitHub y se usa el cupo de Codex. El merge es manual. Estos pedidos no crean lotes, ramas ni releases, y el worker nunca cierra el PR.
@@ -158,25 +158,45 @@ Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecut�
 
 Para el propio orquestador se usa únicamente el comando manual de Codex en GitHub. Requiere la integración de Codex en el repo y permiso del token para comentar en sus PRs. El botón no necesita las rutinas de Claude ni la configuración de lotes que se describe a continuación. Mantené `stitch-orchestrator` fuera de `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS`.
 
-La opción por proyecto `NIHONGO_RENSHUU_REVIEW_MODE=github` usa la API de GitHub y rutinas remotas de Claude. El servidor no necesita las CLI. La opción queda desactivada por defecto. Para comprobar qué haría sin publicar nada, ejecutá en local `bun --no-env-file run review:cloud nihongo-renshuu 274 271`. El diagnóstico solo hace GET a GitHub y requiere `gh` autenticado en tu equipo.
+La opción por proyecto `NIHONGO_RENSHUU_REVIEW_MODE=github` usa la API de GitHub y rutinas remotas de Claude. El servidor no necesita las CLI. La opción queda desactivada por defecto. Para comprobar la política predeterminada sin publicar nada, ejecutá en local `bun --no-env-file run review:cloud nihongo-renshuu 274 271`. El diagnóstico solo hace GET a GitHub y requiere `gh` autenticado en tu equipo.
 
-El worker solo escribe `@codex review` cuando el clasificador elige Codex y todavía falta una review del bot para ese SHA. Haiku revisa los cambios simples. Los comentarios de revisión existentes de Codex también se tienen en cuenta en PRs asignados a Haiku. Opus comprueba las propuestas de bloqueo. El panel distingue el revisor principal, el resultado de GitHub y la integración.
+El worker solo escribe `@codex review` cuando el clasificador elige Codex y todavía falta una review del bot para ese SHA. Por defecto Haiku revisa los cambios simples. También se tienen en cuenta los comentarios existentes de Codex para ese SHA cuando se selecciona otro revisor. Opus comprueba las propuestas de bloqueo. El panel distingue el revisor principal, el resultado de GitHub y la integración.
 
 Consultá la [configuración y el protocolo de las rutinas](tools/cloud-review.md) antes de activarlo. Es importante desactivar las revisiones automáticas de Codex en GitHub para que los eventos del repositorio no disparen revisiones adicionales.
+
+### Selector de modelos
+
+En **Estado del servicio → Selector de modelos**, elegí el proyecto. Cada modo de revisión del proyecto conserva sus propios ajustes en SQLite. **Guardar** afecta los próximos lotes y no cambia el modo activo. Cada intento guarda una copia de su configuración sin secretos. Si otro operador guardó cambios mientras editabas, actualizá el panel antes de volver a guardar.
+
+| Decisión | Valor inicial | Criterio |
+| --- | --- | --- |
+| PR simple | Haiku | Solo estilos, textos o cambios mecánicos reconocidos en el parche |
+| PR estándar | Codex | Lógica o pruebas sin indicadores de complejidad |
+| PR complejo | Codex | Umbral de tamaño, cambios concurrentes en las mismas rutas, conflictos, backend, estado compartido, recursos externos u otros riesgos del clasificador |
+| Lote estándar | Sonnet | El conjunto de PRs queda debajo de ambos umbrales y sin riesgos de integración |
+| Lote complejo | Opus | El conjunto alcanza algún umbral o presenta riesgos de integración |
+
+Los umbrales iniciales son 400 líneas sumando altas y bajas, u 8 archivos. Se aplican al PR individual y al lote por separado. Se mantienen los límites de elegibilidad. Opus siempre valida los bloqueos y realiza la integración de backend, recuperación individual y correcciones de CI. Un fallo de CI puede requerir una corrección antes de la revisión. En modo `routine` solo se edita la selección del lote.
+
+**Simular lotes** vuelve a calcular la integración de hasta 20 intentos recientes del proyecto con los ajustes del formulario. Muestra cuántos habrían usado cada modelo, cuántos cambiarían y cuántos requieren Opus. No reevalúa parches, envía solicitudes ni cambia el historial. **Restaurar predeterminados** edita el formulario y requiere guardar para aplicar.
+
+En modo `github`, cada revisor Claude necesita una rutina independiente de integración y validación. Usá el [protocolo de revisión](tools/cloud-review.md) con el rol fijo `haiku-review`, `sonnet-review` u `opus-review` y el modelo correspondiente. Los pares para Nihongo llevan los prefijos `NIHONGO_RENSHUU_HAIKU_REVIEW_ROUTINE_`, `NIHONGO_RENSHUU_SONNET_REVIEW_ROUTINE_` y `NIHONGO_RENSHUU_OPUS_REVIEW_ROUTINE_`, seguidos de `ID` y `TOKEN`. Para mantener compatibilidad, la rutina de validación recibe la propuesta en el campo histórico `haiku` y el modelo de origen en `primary_model`. Si falta un revisor seleccionado se interrumpe la revisión sin cambiar de proveedor.
+
+**Codex Cloud** usa [la integración de GitHub](https://learn.chatgpt.com/docs/third-party/github). El comando de revisión no especifica un modelo. Para elegir [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) en el servidor, configurá únicamente en el entorno del proyecto una clave como `NIHONGO_RENSHUU_ASTRA_API_KEY`, elegí Astra en el nivel deseado y aceptá la facturación por API al guardar. La clave global de OpenAI se ignora. Esta vía envía a la Responses API los parches de las rutas afectadas, los cambios concurrentes, el nombre del proyecto, el número de PR y los SHA. Se usa `store: false` sin herramientas. La prueba local por suscripción usa la CLI en tu equipo y no necesita esa clave.
 
 ### Opción por proyecto con Codex CLI
 
 Para ensayar en local sin iniciar el servicio, usá [review:local](tools/README.md). La opción del worker se configura por proyecto mediante el prefijo de sus rutinas. Si falta la variable o vale `routine`, sigue vigente la selección habitual. Por ejemplo, `NIHONGO_RENSHUU_REVIEW_MODE=codex` habilitaría la revisión individual para Nihongo en el worker. Un valor desconocido impide el envío.
 
 1. El worker compara los SHA exactos del PR y de la base. Incluye los cambios de `develop` en los archivos afectados. Cada PR se revisa por separado, incluso en un lote mixto.
-2. Codex CLI usa la sesión de ChatGPT. Los cambios simples reconocidos en el parche se asignan a Haiku. Si cualquiera propone bloquear, Opus recibe el mismo diff y el motivo. Solo una confirmación produce un bloqueo de revisión primaria. Un descarte explícito deja continuar al PR. Una duda, un parche inválido o un error impiden iniciar la integración. El historial conserva los resultados por SHA.
+2. Codex CLI usa la sesión de ChatGPT. Por defecto, los cambios simples reconocidos en el parche se asignan a Haiku. Si cualquiera propone bloquear, Opus recibe el mismo diff y el motivo. Solo una confirmación produce un bloqueo de revisión primaria. Un descarte explícito deja continuar al PR. Una duda, un parche inválido o un error impiden iniciar la integración. El historial conserva los resultados por SHA.
 3. Con todos los PRs aprobados, se vuelven a comprobar la base y las puntas. La rutina de Claude sigue preparando el commit y puede detener una integración insegura. Siguen vigentes la correlación de sesión, la validación del commit, el CI y los controles de merge. Las revisiones de backend sujetas a inspección obligatoria permanecen en su ruta de Opus.
 
 El modo del worker requiere ambas CLI instaladas y autenticadas en la cuenta que ejecuta el servicio, además de las rutinas de integración. La imagen Docker actual no incluye esas CLI. Una reserva del cupo local sigue cubriendo un intento de lote. Cada revisión individual, validación e integración consume cuota de su proveedor. La prueba local se limita a las dos primeras etapas.
 
 ### Rutinas de integración
 
-El worker clasifica localmente los lotes elegibles, sin enviar diffs a otra API. Usa Sonnet 5.5 por defecto. Selecciona Opus 5.5 si hay cambios de backend, si el lote suma al menos 400 líneas agregadas y eliminadas u 8 archivos, hay un conflicto informado por GitHub, un archivo eliminado o sin parche, cambios en el helper, background de la extensión o rutas de estado compartido definidas en src/review-model.ts. La reconstrucción tras fallo de CI usa Opus. El piloto individual se configura por separado.
+El worker clasifica localmente los lotes elegibles. Con los ajustes iniciales usa Sonnet 5.5 y selecciona Opus 5.5 si hay cambios de backend, si el lote suma al menos 400 líneas agregadas y eliminadas u 8 archivos, hay un conflicto informado por GitHub, un archivo eliminado o sin parche, cambios en el helper, background de la extensión o rutas de estado compartido definidas en src/review-model.ts. La reconstrucción tras fallo de CI usa Opus. El piloto individual se configura por separado.
 
 Cada repo usa su rutina original _ROUTINE_ID y _ROUTINE_TOKEN para Sonnet y una segunda rutina _OPUS_ROUTINE_ID y _OPUS_ROUTINE_TOKEN para Opus. Ambas deben tener el mismo protocolo de lote y estar limitadas al repo correspondiente. El modelo se fija en Claude Code. Si falta el par seleccionado no se envía la revisión a otro modelo. El campo review de cada nuevo lote registra la selección y los motivos, reflejados en los logs y el PR de integración. No acredita el modelo ejecutado si se cambia la configuración externa.
 
