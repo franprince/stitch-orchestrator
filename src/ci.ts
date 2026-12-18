@@ -1,4 +1,4 @@
-import type { Repo } from "./queue";
+import { fullName, type Repo } from "./queue";
 import type { API } from "./github";
 export const checks: Record<Repo, string[]> = {
   "nihongo-renshuu": ["Verify"],
@@ -18,7 +18,14 @@ export const workflows: Partial<Record<Repo, string>> = {
   "spoty-stats": "deployment-persistence.yml",
 };
 export async function actionsGate(
-  x: { repo: Repo; sha?: string; start: number; branch: string },
+  x: {
+    repo: Repo;
+    sha?: string;
+    start: number;
+    branch: string;
+    pr: number;
+    base: string;
+  },
   api: API,
 ) {
   const list = await api(
@@ -30,6 +37,14 @@ export async function actionsGate(
       r.event === "pull_request" &&
       r.head_sha === x.sha &&
       r.head_branch === x.branch &&
+      r.head_repository?.full_name === fullName(x.repo) &&
+      Array.isArray(r.pull_requests) &&
+      r.pull_requests.some(
+        (p: any) =>
+          p?.number === x.pr &&
+          p?.base?.ref === x.base &&
+          p?.head?.ref === x.branch,
+      ) &&
       r.path === ".github/workflows/" + workflows[x.repo] &&
       Date.parse(r.created_at) >= x.start - 60000,
   );

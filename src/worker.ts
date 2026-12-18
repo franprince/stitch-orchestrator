@@ -700,8 +700,16 @@ export class Worker {
       )
         return this.save(b, "hold", "External or infrastructure failure");
     } else {
+      if (!b.pr) return this.save(b, "hold", "Required CI unavailable");
       verdict = await actionsGate(
-        { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
+        {
+          repo: b.repo,
+          sha: b.head,
+          start: b.started,
+          branch: branch(b),
+          pr: b.pr,
+          base: "develop",
+        },
         api,
       );
       if (verdict === "blocked")
