@@ -323,21 +323,36 @@ export class Worker {
     const start = (this.offset.get(r) ?? 0) % Math.max(jobs.length, 1);
     const end = start + maxBatchSize;
     this.offset.set(r, end < jobs.length ? end : 0);
-    for (const j of jobs.slice(start, end)) {
-      const { item } = await inspectSource(api, r, j.num, j.sha);
-      if (
-        !item ||
-        lines + item.lines > maxBatchLines ||
-        seen.size + item.paths.length > maxBatchFiles ||
-        item.paths.some((path) => seen.has(path))
-      )
-        continue;
-      const individual = inspectionOnly(item);
-      if (individual && items.length) continue;
-      item.paths.forEach((path) => seen.add(path));
-      lines += item.lines;
-      items.push(item);
-      if (items.length >= batchSize || individual) break;
+    const candidates = jobs.slice(start, end);
+    const chunkSize = 5;
+    let done = false;
+    for (let i = 0; i < candidates.length && !done; i += chunkSize) {
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      const chunk = candidates.slice(i, i + chunkSize);
+      const settled = await Promise.allSettled(
+        chunk.map((j) => inspectSource(api, r, j.num, j.sha)),
+      );
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+        const { item } = result.value;
+        if (
+          !item ||
+          lines + item.lines > maxBatchLines ||
+          seen.size + item.paths.length > maxBatchFiles ||
+          item.paths.some((path) => seen.has(path))
+        )
+          continue;
+        const individual = inspectionOnly(item);
+        if (individual && items.length) continue;
+        item.paths.forEach((path) => seen.add(path));
+        lines += item.lines;
+        items.push(item);
+        if (items.length >= batchSize || individual) {
+          done = true;
+          break;
+        }
+      }
     }
     if (
       !items.length ||
