@@ -276,7 +276,14 @@ export class Dashboard {
           };
         },
       ),
-      batches: batchSummaries(history),
+      batches: batchSummaries(history).map((batch, i) => ({
+        ...batch,
+        retryHead:
+          this.batchRepos.includes(batch.repo) &&
+          this.worker.canRetryCI(history[i])
+            ? history[i].head
+            : undefined,
+      })),
       batchRepos: this.batchRepos,
       selectors,
       quota,
@@ -397,6 +404,23 @@ export class Dashboard {
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
       form.get("csrf") === session.csrf;
+    if (path === "/dashboard/retry-ci") {
+      const batch = form.get("batch") ?? "";
+      const head = form.get("head") ?? "";
+      if (!batch || !oid.test(head)) return respond("", 400);
+      const result = await this.worker.retryCI(
+        batch,
+        head,
+        this.batchRepos.filter((r) => this.repos.includes(r)),
+        authorized,
+      );
+      if (result === "stale") return respond("", 409);
+      if (result === "unavailable") return respond("", 502);
+      session.csrf = random();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      this.wake();
+      return Response.json({ result, csrf: session.csrf }, { headers });
+    }
     if (path === "/dashboard/conflicts") {
       const response = this.fixConflict(
         form,

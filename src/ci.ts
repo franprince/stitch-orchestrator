@@ -20,7 +20,7 @@ export const workflows: Partial<Record<Repo, string>> = {
   "spoty-stats": "deployment-persistence.yml",
 };
 type RunTarget = { repo: Repo; sha?: string; branch: string };
-async function latestRun(
+export async function latestRun(
   x: RunTarget & { start?: number; pr?: number },
   api: API,
 ) {
