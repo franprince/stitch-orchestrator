@@ -12,6 +12,13 @@ import { ownRepo } from "./loop-api";
 import { reviewTarget } from "./review-requests";
 import { quota } from "./quota";
 import { publicStatus } from "./health";
+import {
+  computeCharts,
+  computeProcessingCounts,
+  computeSummary,
+  queryBatches,
+  queryPRs,
+} from "./dashboard-query";
 
 const repos = [
   "nihongo-renshuu",
@@ -414,11 +421,53 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
       preliminary: preliminaryWith(row.preliminary, baselineLimits.get(row.repo)),
     };
   });
+  const baselineBatches = batchSummaries(baselineHistory);
+  const baselineInitialBatches = queryBatches(
+    baselineBatches,
+    baselineRows,
+    new URLSearchParams(),
+  );
+  const baselineCurrentBatches = queryBatches(
+    baselineBatches,
+    baselineRows,
+    new URLSearchParams({ latest: "1" }),
+  );
+  const baselineInitialPRs = queryPRs(
+    baselineRows,
+    baselineBatches,
+    new URLSearchParams({ integrated: "0" }),
+    new Set<string>(enabledRepos),
+  );
+  const baselineTurns = turns(baselineRows);
+  const baselineIncludedBatchIds = new Set([
+    ...baselineInitialBatches.items.map((b) => b.id),
+    ...baselineCurrentBatches.items.map((b) => b.id),
+  ]);
+  const baselineBatchById = new Map(baselineBatches.map((b) => [b.id, b]));
+  const baselineTurnBatches: Record<string, (typeof baselineBatches)[number]> = {};
+  for (const turn of baselineTurns) {
+    if (turn.batchId && !baselineIncludedBatchIds.has(turn.batchId)) {
+      const b = baselineBatchById.get(turn.batchId);
+      if (b) baselineTurnBatches[turn.batchId] = b;
+    }
+  }
   const baselineSnapshot = {
     prRepos,
-    rows: baselineRows,
-    turns: turns(baselineRows),
-    batches: batchSummaries(baselineHistory),
+    rows: baselineInitialPRs.items,
+    rowsTotal: baselineInitialPRs.total,
+    unmergedTotal: baselineInitialPRs.unmergedTotal,
+    integratedTotal: baselineInitialPRs.integratedTotal,
+    prBatches: baselineInitialPRs.batches,
+    turns: baselineTurns,
+    turnBatches: baselineTurnBatches,
+    batches: baselineInitialBatches.items,
+    batchesTotal: baselineInitialBatches.total,
+    currentBatches: baselineCurrentBatches.items,
+    currentBatchesTotal: baselineCurrentBatches.total,
+    unblockTargets: baselineCurrentBatches.unblockTargets,
+    summary: computeSummary(prRepos, baselineRows, baselineBatches),
+    processingCounts: computeProcessingCounts(prRepos, baselineRows),
+    charts: computeCharts(prRepos, baselineRows),
     batchRepos: enabledRepos,
     selectors: baselineSelectors,
     quota: baselineQuota,
