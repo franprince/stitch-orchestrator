@@ -1,5 +1,21 @@
 # Handoff · 18 de diciembre de 2026
 
+## Mapa de lotes y revisiones repetidas
+
+El mapa muestra cada PR en su último lote por proyecto. El detalle conserva todos los integrantes originales y el filtro **Reemplazado** permite consultar los intentos previos. Si Opus ya bloqueó un PR individual, la primera recuperación automática espera un cambio en el PR o en `develop`. **Nueva revisión** sigue disponible tras corregir la causa del bloqueo.
+
+En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. La rutina de Opus todavía exigía `franprince/brave-video-downloader` y rechazó el nombre actual `franprince/video-downloader-plugin`. Corregir la validación de la rutina antes de repetir las revisiones.
+
+## Conflictos y revisiones manuales
+
+En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** solicita una revisión individual sobre el SHA mostrado. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.
+
+## Loops del panel · 18 de diciembre
+
+Se verificó la creación de una tarea con el ID corto de una solución y se comprobó su asociación en Google. La prueba abrió el PR #1 a develop. Se iniciaron las otras 33 sugerencias del orquestador, una tarea por sugerencia. El inventario posterior confirmó 34 asociaciones distintas. No reenviar esas solicitudes. La selección de nuevas propuestas desde el panel es manual.
+
+El quinto proyecto, `stitch-orchestrator`, aparece en Loops y en las listas de PRs de solo lectura. El filtro de Resumen y Pull requests, las filas y las fechas de sincronización usan `prRepos`, que corresponde a los mismos proyectos de `panel.scopes` que se consultan en GitHub. Mantenerlo fuera de ENABLED_REPOS, BATCH_REPOS y RELEASE_REPOS. La tabla loop_orders conserva los pedidos incluso si un envío quedó sin confirmar. Consultar Google antes de intervenir. El archivo de tareas es reversible y solo afecta al panel. Ver Loops del panel privado en README.md.
+
 ## Máximo de PRs por lote · 18 de diciembre
 
 El valor inicial es 5. Se cambia desde Worker → Límites de revisión → Máximo de PRs por lote. El campo `batchSize` de `review_controls` admite de 1 a 15. Si falta en una instalación anterior, el worker toma 5 sin modificar el cupo ni las pausas. Verificar `batchSize` en el registro `Worker tick complete` de Dokploy. El mapa y las notas de release conservan todos los PRs de cada lote aunque después baje el máximo.
@@ -51,7 +67,9 @@ Los cuatro PRs de CI se integraron en develop con checks exitosos. Spoty pasó c
 
 ## Panel de control por lotes
 
-La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa por intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
+La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa los PRs por su último intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
+
+Pull requests separa **Sin integrar** (`#prs`) de **Integrados** (`#prs-integrados`) antes de paginar. El contador de PRs integrados de Resumen abre la segunda lista. Ambas usan `integrated` de `src/metrics.ts`, que identifica el merge en GitHub o un lote terminado para la misma revisión. Un cierre por sí solo queda en Sin integrar.
 
 `bun run preview` permite probar el panel con ejemplos locales. El servidor de producción conserva OAuth, origen y CSRF. La actualización de datos de `/dashboard/data` requiere sesión. Se verificaron las interacciones en Chromium con datos de ejemplo, sin crear releases reales. El despliegue de stitch-worker desde develop reinicia el proceso e invalida las sesiones anteriores.
 

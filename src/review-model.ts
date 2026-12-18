@@ -43,12 +43,13 @@ export function classifyReview(items: ReviewInput[], attempt: number) {
 
 export function reviewCredentials(
   repo: Repo,
-  model: "sonnet" | "opus",
+  model: "sonnet" | "opus" | "haiku-review" | "opus-validation",
   env: Record<string, string | undefined>,
 ) {
   const prefix =
     repo.toUpperCase().replaceAll("-", "_") +
-    (model === "opus" ? "_OPUS_ROUTINE_" : "_ROUTINE_");
+    (model === "sonnet" ? "" : "_" + model.toUpperCase().replaceAll("-", "_")) +
+    "_ROUTINE_";
   const id = env[prefix + "ID"],
     token = env[prefix + "TOKEN"];
   if (!isTriggerId(id) || !token)
