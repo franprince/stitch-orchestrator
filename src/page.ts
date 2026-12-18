@@ -33,6 +33,10 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="groups">Lotes</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
+    <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
+      <button id="unmerged">Sin integrar <span id="unmerged-count"></span></button>
+      <button id="integrated">Integrados <span id="integrated-count"></span></button>
+    </div>
     <div class="flex tools">
       <label class="search flex">${icon("search")}
         <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote o proyecto" aria-keyshortcuts="/" autocomplete="off">
@@ -56,8 +60,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label>Estado del PR
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
-                <option value="draft">Borrador</option><option value="merged">Integrado</option>
-                <option value="closed">Cerrado</option>
+                <option value="draft">Borrador</option><option value="closed">Cerrado</option>
               </select>
             </label>
             <label>Revisión
@@ -160,9 +163,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>El modelo corresponde a la rutina de Claude elegida para el lote completo. Varios PRs estándar pueden ir a Opus por su tamaño combinado o por un reintento. La rutina no informa la versión exacta ejecutada.</p>
   <p>El veredicto se comparte entre los PRs de ese intento. Solo un bloqueo explícito de Claude aparece como «Bloqueado». El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <h3>Cómo se cuentan los PRs</h3>
-  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. Un PR puede aparecer en varias categorías.</p>
+  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
+  <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>
   <dl class="guide">
-    <dt>Abiertos</dt><dd>Abiertos en GitHub, incluidos los borradores.</dd>
+    <dt>Abiertos</dt><dd>Abiertos en GitHub y sin integrar, incluidos los borradores.</dd>
     <dt>Revisados</dt><dd>Con revisión en GitHub o resultado de lote validado.</dd>
     <dt>Modificados</dt><dd>Con varios commits o un cambio de SHA observado.</dd>
     <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>

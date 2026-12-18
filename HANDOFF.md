@@ -53,6 +53,8 @@ Los cuatro PRs de CI se integraron en develop con checks exitosos. Spoty pasó c
 
 La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa por intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
 
+Pull requests separa **Sin integrar** (`#prs`) de **Integrados** (`#prs-integrados`) antes de paginar. El contador de PRs integrados de Resumen abre la segunda lista. Ambas usan `integrated` de `src/metrics.ts`, que identifica el merge en GitHub o un lote terminado para la misma revisión. Un cierre por sí solo queda en Sin integrar.
+
 `bun run preview` permite probar el panel con ejemplos locales. El servidor de producción conserva OAuth, origen y CSRF. La actualización de datos de `/dashboard/data` requiere sesión. Se verificaron las interacciones en Chromium con datos de ejemplo, sin crear releases reales. El despliegue de stitch-worker desde develop reinicia el proceso e invalida las sesiones anteriores.
 
 ## Prevención de la pausa de cbce499

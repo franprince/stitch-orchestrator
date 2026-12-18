@@ -99,7 +99,8 @@ h1 { font-size: 31px; letter-spacing: -.047em }
 .switch button { border-radius: 6px; padding: 0 13px; height: 100%; font-weight: 530; white-space: nowrap }
 .switch button:hover { color: var(--text) }
 .switch [aria-pressed=true] { color: var(--text); background: #303143; box-shadow: 0 1px 3px #0004 }
-#loose-count { font-size: 11px; font-weight: 560; padding: 1px 5px; margin-left: 3px; border-radius: 5px; background: #ffffff0e }
+#loose-count, #pr-lists span { font-size: 11px; font-weight: 560; font-variant-numeric: tabular-nums; padding: 1px 5px; margin-left: 3px; border-radius: 5px; background: #ffffff0e }
+#integrated[aria-pressed=true] span { color: var(--green) }
 .tools { margin-left: auto }
 .search { width: clamp(180px,17vw,238px); gap: 8px; padding: 0 10px }
 .search .icon { width: 16px; height: 16px }
@@ -530,7 +531,9 @@ dialog .orange { color: var(--orange) }
   .toolbar .quiet { width: 23px }
   .switch { height: 32px; padding: 2px; font-size: 12px }
   .switch button { padding: 0 8px }
-  #loose-count { margin-left: 0; font-size: 10px; padding: 1px 4px }
+  #loose-count, #pr-lists span { margin-left: 0; font-size: 10px; padding: 1px 4px }
+  #pr-lists { width: 100% }
+  #pr-lists button { flex: 1 }
   .search, .tools summary { font-size: 12.5px }
   .search input { font-size: 16px }
   .search input::placeholder { font-size: 13px }
