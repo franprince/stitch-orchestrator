@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { maxBatchSize } from "./batch-limits";
 import { checks, workflows } from "./ci";
 import type { API } from "./github";
+import { description, fold, markdown, plain } from "./pr-markdown";
 import { fullName, slug, type Repo } from "./queue";
 
 const template = readFileSync(import.meta.dir + "/release-template.md", "utf8");
@@ -47,24 +48,6 @@ export type Notes = {
   highlights: string[];
 };
 
-function plain(value: string) {
-  return value
-    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-// Treat titles and prose as data. Do not activate mentions, links, issue
-// closing keywords or markup from a PR when publishing another PR.
-function markdown(value: string) {
-  return plain(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/([\\`*_{}\[\]()!|~])/g, "\\$1")
-    .replace(/#/g, "&#35;")
-    .replace(/@/g, "&#64;")
-    .replace(/(https?):\/\//gi, "$1&#58;//");
-}
 const section = (title: string) => {
   if (/^(feat|feature|add)\b/i.test(title)) return "Funcionalidades";
   if (/^(fix|bugfix|revert)\b/i.test(title)) return "Correcciones";
@@ -75,36 +58,6 @@ const section = (title: string) => {
   if (/^(refactor|chore|merge)\b/i.test(title)) return "Mantenimiento";
   return "Otros cambios";
 };
-
-function description(body?: string | null) {
-  if (!body) return;
-  const text = body.replace(/<!--[^]*?-->/g, "").replace(/\r/g, "");
-  const paragraph = text
-    .split(
-      /^#{1,4}[ \t]+(?:release notes|notas de (?:la )?(?:release|versión))[ \t]*$/im,
-    )[1]
-    ?.split(/^#{1,4}\s/m)[0];
-  if (paragraph?.trim()) return plain(paragraph);
-  // Label proposal summaries as context. Review may have changed the design.
-  const context = text
-    .split(/^#{1,4}[ \t]+(?:summary|resumen)[ \t]*$/im)[1]
-    ?.trim()
-    .split(/\n\n|\n#|\n\`\`\`/)[0];
-  if (!context || /^\s*[#<\[\x60]/.test(context)) return;
-  const excerpt = plain(
-    context
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      .replace(/[\x60*]/g, "")
-      .replace(/^- /, ""),
-  );
-  if (!excerpt) return;
-  return (
-    "Contexto del PR original · " +
-    (excerpt.length > 480
-      ? excerpt.slice(0, 475).replace(/\s+\S*$/, "") + "…"
-      : excerpt)
-  );
-}
 
 function change(
   sha: string,
@@ -296,15 +249,6 @@ const actions: Record<string, string> = {
   removed: "Baja",
   copied: "Copia",
 };
-function fold(label: string, lines: string[]) {
-  return (
-    "<details>\n<summary>" +
-    label +
-    "</summary>\n\n" +
-    lines.join("\n") +
-    "\n\n</details>"
-  );
-}
 export function renderNotes(x: Candidate, n: Notes) {
   const url = "https://github.com/" + fullName(x.repo);
   const commit = (s: string) =>
