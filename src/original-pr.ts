@@ -13,13 +13,15 @@ export type OriginalPR = {
   ci?: { after: number; start: number; pending?: boolean };
 };
 
-export function originalOpen(b: Batch, p: any, sha: string) {
+// PR identity is independent of whether GitHub has refreshed its base SHA.
+// CI and merge must additionally require the exact reviewed base.
+export function originalSource(b: Batch, p: any, sha: string) {
   return (
     b.items.length === 1 &&
     b.items[0].pr === p.number &&
     eligible(p, b.repo, sha) &&
     (!b.items[0].branch || b.items[0].branch === p.head.ref) &&
-    p.base.sha === b.base_sha &&
+    oid.test(p.base.sha) &&
     p.merged === false &&
     !p.auto_merge &&
     !p.labels?.some(rejectionLabel) &&
@@ -27,16 +29,20 @@ export function originalOpen(b: Batch, p: any, sha: string) {
   );
 }
 
+export function originalOpen(b: Batch, p: any, sha: string) {
+  return originalSource(b, p, sha) && p.base.sha === b.base_sha;
+}
+
 // Compare the actual trees, including modes and deletions. Comparing the
 // source tip to the routine's commit would misclassify changes in develop.
-async function mergeTree(api: API, b: Batch, p: any) {
+async function mergeTree(api: API, p: any, base: string) {
   if (p.mergeable === false && p.mergeable_state === "dirty") return "conflict";
   if (p.mergeable !== true || !oid.test(p.merge_commit_sha)) return "waiting";
   const m = await api("git/commits/" + p.merge_commit_sha);
   if (
     m.sha !== p.merge_commit_sha ||
     m.parents?.length !== 2 ||
-    m.parents[0].sha !== b.base_sha ||
+    m.parents[0].sha !== base ||
     m.parents[1].sha !== p.head.sha ||
     !oid.test(m.tree?.sha)
   )
@@ -50,18 +56,39 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   const tree = result.commit.tree?.sha;
   if (p.auto_merge || p.labels?.some(rejectionLabel)) return "Review required";
   if (
-    !originalOpen(b, p, item.head_sha) ||
+    !originalSource(b, p, item.head_sha) ||
     ![tree, item.head_sha, b.base_sha, result.sha].every((sha) => oid.test(sha))
   )
     return "Inputs changed";
   if (await changesRequested(api, item.pr)) return "Review required";
-  const current = await mergeTree(api, b, p);
-  if (current === "waiting") return "waiting";
+  // GitHub sometimes keeps the PR and its test merge on the previous
+  // develop tip. Give it a cycle to refresh before synchronizing the PR.
+  const lagging = p.base.sha !== b.base_sha;
+  if (lagging) {
+    if ((await api("branches/develop")).commit.sha !== b.base_sha)
+      return "Inputs changed";
+    if (b.pendingBase !== p.base.sha)
+      return { waitingForBase: p.base.sha as string };
+    const history = await api(
+      "compare/" + p.base.sha + "..." + b.base_sha + "?per_page=1",
+    );
+    if (
+      history.status !== "ahead" ||
+      history.base_commit?.sha !== p.base.sha ||
+      history.merge_base_commit?.sha !== p.base.sha
+    )
+      return "Inputs changed";
+  }
+  // A stale test merge can establish which inputs GitHub saw, never
+  // which tree to publish. Only the already reviewed result supplies that.
+  const current = await mergeTree(api, p, p.base.sha);
+  if (current === "waiting" || (lagging && current === "conflict"))
+    return "waiting";
   const direct: OriginalPR = { branch: p.head.ref, tree, result: result.sha };
-  if (current === tree) {
+  if (!lagging && current === tree) {
     if (b.sourceFailures?.length || b.previous_pr === item.pr)
       return "La corrección de CI no modificó el resultado del PR.";
-    return { direct, head: item.head_sha };
+    return { direct, head: item.head_sha, observedBase: b.base_sha };
   }
 
   // Put exactly the reviewed tree on the PR. When the branch has diverged,
@@ -72,14 +99,17 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   );
   if (
     diff.base_commit?.sha !== b.base_sha ||
-    !oid.test(diff.merge_base_commit?.sha)
+    !oid.test(diff.merge_base_commit?.sha) ||
+    (lagging && diff.merge_base_commit.sha === b.base_sha)
   )
     return "No se pudo verificar la base del PR.";
   const parents = [item.head_sha];
   if (diff.merge_base_commit.sha !== b.base_sha) parents.push(b.base_sha);
   const commit = await api("git/commits", "POST", {
     message:
-      "fix: apply reviewed Stitch adjustments for #" +
+      (lagging
+        ? "chore: sync reviewed develop into Stitch PR #"
+        : "fix: apply reviewed Stitch adjustments for #") +
       item.pr +
       "\n\nStitch batch " +
       b.id,
@@ -93,7 +123,11 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
     parents.some((sha, index) => commit.parents[index].sha !== sha)
   )
     return "No se pudo confirmar el commit de corrección.";
-  return { direct, head: commit.sha as string };
+  return {
+    direct,
+    head: commit.sha as string,
+    observedBase: p.base.sha as string,
+  };
 }
 
 export async function publishCorrection(api: API, branch: string, sha: string) {
@@ -144,7 +178,7 @@ export async function checkOriginal(
 ) {
   if (await changesRequested(api, p.number)) return "review";
   const direct = b.direct!;
-  const tree = await mergeTree(api, b, p);
+  const tree = await mergeTree(api, p, b.base_sha);
   if (tree === "waiting") return "waiting";
   if (tree !== direct.tree) return "stale";
   const firstRequest = !direct.ci;

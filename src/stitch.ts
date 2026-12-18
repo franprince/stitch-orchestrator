@@ -22,7 +22,7 @@ const initializedDbs = new WeakSet<Database>();
 
 export function initFeedbackTable(db: Database) {
   if (initializedDbs.has(db)) return;
-  db.exec(
+  db.run(
     "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY, state TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_retry INTEGER NOT NULL DEFAULT 0)",
   );
   const cols = new Set(
@@ -32,11 +32,11 @@ export function initFeedbackTable(db: Database) {
       .map((c) => c.name),
   );
   if (!cols.has("attempts"))
-    db.exec(
+    db.run(
       "ALTER TABLE feedback ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
     );
   if (!cols.has("next_retry"))
-    db.exec(
+    db.run(
       "ALTER TABLE feedback ADD COLUMN next_retry INTEGER NOT NULL DEFAULT 0",
     );
   initializedDbs.add(db);

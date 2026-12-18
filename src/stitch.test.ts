@@ -14,7 +14,7 @@ const sha = "a".repeat(40);
 
 function makeDb() {
   const db = new Database(":memory:");
-  db.exec(
+  db.run(
     "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
   );
   return db;
@@ -72,6 +72,11 @@ test("200-batch benchmark: zero per-batch DDL, one unsent query, capped GET /tas
     if (/\b(CREATE|ALTER)\b/i.test(sql)) ddlCount++;
     return origExec(sql);
   }) as typeof db.exec;
+  const origRun = db.run.bind(db);
+  db.run = ((sql: string, ...params: any[]) => {
+    if (/\b(CREATE|ALTER)\b/i.test(sql)) ddlCount++;
+    return origRun(sql, ...params);
+  }) as typeof db.run;
   const origQuery = db.query.bind(db);
   db.query = ((sql: string) => {
     if (/\bFROM\s+batches\b/i.test(sql)) batchSelectCount++;
@@ -317,7 +322,7 @@ test("unmatched batch backs off and recovers when task appears on a later retry"
 test("legacy feedback table migrates safely without losing sent or unknown rows", async () => {
   const db = makeDb();
   // Create legacy 2-column feedback table
-  db.exec("CREATE TABLE feedback(id TEXT PRIMARY KEY, state TEXT)");
+  db.run("CREATE TABLE feedback(id TEXT PRIMARY KEY, state TEXT)");
   db.run("INSERT INTO feedback VALUES('old-sent', 'sent')");
   db.run("INSERT INTO feedback VALUES('old-unknown', 'unknown')");
   db.run("INSERT INTO feedback VALUES('old-sending', 'sending')");

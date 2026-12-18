@@ -232,7 +232,7 @@ function primarySummary(batch: Batch, pr: number) {
 }
 export class Metrics {
   constructor(public db: Database) {
-    db.exec(`
+    db.run(`
       CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
       CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
         ON metrics(repo, json_extract(data, '$.updated') DESC);
@@ -252,6 +252,14 @@ export class Metrics {
       .all()
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
+  }
+  pullRows(repo: Repo, num: number) {
+    return this.db
+      .query<{ data: string }, [Repo, number]>(
+        "SELECT data FROM metrics WHERE repo=? AND num=?",
+      )
+      .all(repo, num)
+      .map((x) => JSON.parse(x.data) as Row);
   }
   rowsForRepos(repos: Repo[]) {
     const unique = [...new Set(repos)];
