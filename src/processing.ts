@@ -221,10 +221,16 @@ export function processingFor({
         : publishing.includes(repo)
           ? "El proyecto está preparando una release."
           : "";
-    if (batch && activeReasons[batch.state])
-      return stop
-        ? blocked(stop)
-        : { status: "active", reason: activeReasons[batch.state] };
+    if (batch && activeReasons[batch.state]) {
+      if (stop) return blocked(stop);
+      const reason =
+        batch.state === "awaiting" &&
+        batch.reviewVerdict === "ok" &&
+        batch.message
+          ? batch.message
+          : activeReasons[batch.state];
+      return { status: "active", reason };
+    }
     if (row.draft)
       return blocked("Está en borrador. Marcalo como listo en GitHub.");
     if (row.base !== "develop")

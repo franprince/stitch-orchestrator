@@ -17,6 +17,8 @@ Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado públic
 En un lote de un solo PR, el worker sigue validando la sesión de Claude, el commit sobre `develop`, los archivos y las revisiones. Si el proyecto admite CI por etiqueta y todavía no hay un PR de integración para ese intento, hace squash del **PR original**. GitHub lo marca como integrado. Se conservan su título, su descripción y la conversación.
 
 - Si el [merge de prueba de GitHub](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) sobre la base revisada tiene el mismo árbol Git que el resultado de Claude, el PR conserva su commit.
+- Si GitHub muestra una base anterior pero `develop` sigue en el commit revisado, el lote pasa a **Validando base**. El worker vuelve a comprobarlo en el siguiente ciclo. Si el desfase persiste y puede verificar la ascendencia y los dos padres del merge de prueba, sincroniza el PR con un commit que contiene el árbol aprobado y tiene como padres el commit original y la base revisada. Antes de solicitar CI exige un merge de prueba actualizado. Si cambió el PR o avanzó `develop`, la aprobación anterior no habilita el merge.
+- Un intento individual en espera por `Inputs changed` que conserva el resultado aprobado puede retomar la validación una vez dentro del plazo de dos horas. Se comprueban el último intento, la sesión, el resultado, el PR y la base. Se conserva el consumo original del cupo.
 - Si hay ajustes o un conflicto resuelto, se agrega un commit con el árbol aprobado. Su primer padre es el SHA original. Si la rama quedó atrás, se incorpora la base revisada como segundo padre. La actualización de la rama es [fast-forward](https://docs.github.com/en/rest/git/refs#update-a-reference). Un cambio concurrente obliga a volver a comprobar el PR.
 - Antes del merge, el worker comprueba el árbol resultante, la base, el SHA final, las revisiones, los checks y el estado limpio. Una etiqueta de rechazo, el auto-merge externo o una inspección obligatoria impiden la integración directa. El mapa muestra la rama original y enlaza la corrección cuando la hay.
 - Los lotes de varios PRs, los que ya abrieron un PR de integración y los proyectos con el workflow anterior siguen usando el PR de integración. El orquestador conserva su propio flujo manual.
@@ -35,6 +37,12 @@ if: >-
 ```
 
 El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para disparar el [evento de GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). La etiqueta por sí sola nunca autoriza un merge. Hace falta una ejecución nueva del workflow previsto para ese PR, base, rama y SHA, con todos los jobs obligatorios exitosos. El reintento de Opus usa el SHA que falló y vuelve a aplicar la etiqueta tras publicar la corrección. Para probar el flujo sin servicios externos ejecutá `bun --no-env-file test src/original-pr.test.ts`.
+
+## CI de respaldo en la PC
+
+Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos, las releases y los PRs sin revisión quedan fuera del respaldo.
+
+En **Lotes**, abrí el detalle del lote y elegí **Integración → Reintentar CI** cuando un intento haya fallado o se haya cancelado y el lote esté en espera por CI. El worker comprueba que la revisión siga vigente, que no haya otro intento en curso y que sigan iguales los PRs, el commit y la base. Vuelve a solicitar los checks en GitHub sobre el mismo PR. Si el nuevo intento queda bloqueado por facturación en un repositorio privado, se aplica el mismo respaldo en la PC. Si se pierde la respuesta de GitHub, revisá Actions. El worker conserva el identificador del intento anterior para evitar duplicados.
 
 ## Corrección de CI
 
@@ -82,7 +90,7 @@ Abrí **Worker** en la barra superior o **Loops → Configuración**. Ambas opci
 | En reposo | 120 s | 30–240 s | Espera entre ciclos cuando no hay trabajo. Debe ser igual o mayor que el intervalo con trabajo |
 | PR individual | 60 min | 0–120 min | Desde la creación del PR. El valor 0 elimina la espera de agrupación |
 
-Los límites guardados, incluidos los de Loops, se conservan al actualizar. Los valores iniciales se aplican solo cuando falta un ajuste. Al bajar el paralelismo se dejan terminar las tareas y lotes activos. Los lotes en revisión, CI, merge o cierre reservan turno y sus reintentos conservan los PRs originales. Los ciclos del worker no se superponen. La sincronización del panel con GitHub y la consulta de Loops tienen sus propios intervalos.
+Los límites guardados, incluidos los de Loops, se conservan al actualizar. Los valores iniciales se aplican solo cuando falta un ajuste. Al bajar el paralelismo se dejan terminar las tareas y lotes activos. Los lotes en revisión, CI, merge o cierre reservan turno y sus reintentos conservan los PRs originales. La pausa completa de un proyecto libera su turno y conserva el lote y el cupo consumido. Los ciclos del worker no se superponen. La sincronización del panel con GitHub y la consulta de Loops tienen sus propios intervalos.
 
 En **Cupo de revisiones** se guarda el límite de intentos en una ventana móvil de 24 horas. Una instalación nueva comienza con seis sesiones. Cada intento consume una sesión, independientemente de cuántos PRs incluya. El campo por proyecto admite un máximo adicional. Vacío conserva el reparto automático y cero frena las revisiones nuevas de ese proyecto.
 
