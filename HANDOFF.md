@@ -20,3 +20,7 @@ El acceso privado usa src/dashboard.ts, src/page.ts y src/metrics.ts. /health y 
 ## OAuth y ampliación a cuatro proyectos
 
 El panel usa GitHub OAuth con PKCE, sin permisos sobre repos y con ID numérico permitido. La credencial del worker es independiente. No guardar secretos en el repo. Ver README para la configuración. Los PRs de CI son Nihongo #258, Asaichi #319, Spoty #265 y Brave #224. Confirmar los merges en develop y consultar BATCH_REPOS y RELEASE_REPOS en Dokploy para ver la habilitación efectiva. Los PRs antiguos contra main se dejan intactos. Verificar la primera publicación nocturna en los logs, en particular el cambio de workflows en main. No ampliar permisos automáticamente.
+
+## Verificación del 17 de diciembre
+
+Los cuatro PRs de CI se integraron en develop con checks exitosos. Spoty pasó con Bun 1.4.5 y el contexto Docker aislado incluye build-id.sh. Verificado el acceso real con la identidad de GitHub del propietario. Asaichi y Spoty tienen autoDeploy desde main. El smoke de Asaichi verifica disponibilidad pero puede responder la versión anterior. La primera release sigue pendiente de comprobación. El PR de Stitch #248 de Nihongo fue cerrado tras integrar #257. No clasificar cierres de este tipo como rechazos. El envío a Stitch está inactivo sin OAuth de Google y workspaces. La API documentada permite contextos y tareas, sin una operación para ejecutar a demanda un loop existente.
