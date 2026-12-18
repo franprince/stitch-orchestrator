@@ -11,10 +11,12 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { reviewTarget } from "./review-requests";
 import { dashboardPage, loginPage } from "./page";
 import type { Releases } from "./releases";
-import type { Worker } from "./worker";
+import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
+import type { Loops } from "./loops";
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
@@ -24,6 +26,10 @@ export class Dashboard {
   lastTick = 0;
   wake = () => {};
   onboarding: Record<string, string> = {};
+  loops?: Loops;
+  get scopes() {
+    return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
+  }
   metrics: Metrics;
   constructor(
     public worker: Worker,
@@ -35,14 +41,65 @@ export class Dashboard {
   ) {
     this.metrics = new Metrics(worker.q.db);
   }
+  private reviewRows(history: Batch[]) {
+    const rows = this.metrics.rows().filter((r) => this.repos.includes(r.repo));
+    const controls = this.worker.controls;
+    const { paused, caps } = controls.read();
+    const action = (row: ReturnType<typeof classify>[number]) => {
+      if (
+        row.state !== "OPEN" ||
+        row.integrated ||
+        row.draft ||
+        row.rejected ||
+        row.base !== "develop" ||
+        !this.batchRepos.includes(row.repo)
+      )
+        return;
+      const target = reviewTarget(history, row);
+      if (!target) return;
+      const request = this.worker.requests.get(row);
+      const recovery = target.parent?.recovery?.find((i) => i.pr === row.num);
+      if (
+        request?.error === null ||
+        (recovery?.status === "queued" && recovery.sha === row.sha)
+      )
+        return { status: "queued" };
+      if (paused || controls.stopped(row.repo) || caps[row.repo] === 0)
+        return { status: "paused" };
+      return { status: "ready", error: request?.error };
+    };
+    return classify(rows, history).map((row) => ({
+      ...row,
+      reviewAction: action(row),
+    }));
+  }
+  requestReview(form: URLSearchParams) {
+    const repo = form.get("repo") ?? "";
+    const num = form.get("pr") ?? "";
+    const sha = form.get("sha") ?? "";
+    if (
+      !this.repos.includes(repo) ||
+      !this.batchRepos.includes(repo) ||
+      !/^[1-9]\d*$/.test(num) ||
+      !Number.isSafeInteger(Number(num)) ||
+      !/^[a-f0-9]{40}$/.test(sha)
+    )
+      return "invalid";
+    const row = this.reviewRows(this.worker.all()).find(
+      (r) => r.repo === repo && r.num === Number(num) && r.sha === sha,
+    );
+    if (
+      row?.reviewAction?.status !== "ready" ||
+      (row.batchId ?? "") !== (form.get("batch") ?? "")
+    )
+      return "stale";
+    return this.worker.requests.enqueue(row) ? "queued" : "stale";
+  }
   private loadState() {
     const enabled = new Set<string>(this.repos);
     const allBatches = this.worker.all();
     const history = allBatches.filter((b) => enabled.has(b.repo));
-    const rows = classify(
-      this.metrics.rows().filter((r) => enabled.has(r.repo)),
-      history,
-    );
+    const rows = this.reviewRows(history);
     const batches = batchSummaries(history);
     return { enabled, allBatches, rows, batches };
   }
@@ -54,10 +111,16 @@ export class Dashboard {
       .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
       .sort((a, b) => b.start - a.start);
     const initialBatches = queryBatches(batches, rows, new URLSearchParams());
-    const initialPRs = queryPRs(rows, batches, new URLSearchParams());
+    const initialPRs = queryPRs(
+      rows,
+      batches,
+      new URLSearchParams({ integrated: "0" }),
+    );
     return {
       rows: initialPRs.items,
       rowsTotal: initialPRs.total,
+      unmergedTotal: initialPRs.unmergedTotal,
+      integratedTotal: initialPRs.integratedTotal,
       prBatches: initialPRs.batches,
       batches: initialBatches.items,
       batchesTotal: initialBatches.total,
@@ -67,7 +130,8 @@ export class Dashboard {
       quota: this.worker.budget(this.batchRepos, allBatches),
       stopped: this.worker.controls
         .stops()
-        .filter((s) => s === "*" || enabled.has(s)),
+        .filter((s) => s === "*" || this.scopes.includes(s)),
+      loopRepos: this.loops?.repos ?? [],
       onboarding: this.onboarding,
       stamps: this.metrics.stamps().filter((r) => enabled.has(r.repo)),
       worker: publicStatus(this.lastTick),
@@ -128,6 +192,12 @@ export class Dashboard {
         .get("cookie")
         ?.match(/(?:^|;\s*)__Host-stitch=([a-f0-9]{64})(?:;|$)/)?.[1] || "";
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/loops") {
+      if (!session) return respond("", 401);
+      if (!this.loops) return respond("", 503);
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json(this.loops.view(), { headers });
+    }
     if (req.method === "GET" && path === "/dashboard/release-notes") {
       if (!session) return respond("", 401);
       const repo = u.searchParams.get("repo") ?? "";
@@ -214,6 +284,24 @@ export class Dashboard {
       return respond("", 403);
     const form = new URLSearchParams(await req.text());
     if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
+    if (path === "/dashboard/review") {
+      const result = this.requestReview(form);
+      if (result === "invalid") return respond("", 400);
+      if (result === "stale") return respond("", 409);
+      session.csrf = random();
+      this.wake();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json({ result, csrf: session.csrf }, { headers });
+    }
+    if (path === "/dashboard/loops") {
+      if (!this.loops) return respond("", 503);
+      const result = this.loops.change(form);
+      if (result === "invalid") return respond("", 400);
+      if (result === "stale") return respond("", 409);
+      session.csrf = random();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json({ result, csrf: session.csrf, board: this.loops.view() }, { headers });
+    }
     if (path === "/dashboard/logout") {
       this.sessions.delete(sid);
       headers.set(
@@ -226,12 +314,13 @@ export class Dashboard {
       const result = this.worker.controls.change(
         form,
         this.batchRepos,
-        this.repos,
+        this.scopes,
       );
       if (result === "invalid") return respond("Límites inválidos", 400);
       if (result === "stale") return redirect("/dashboard?worker=stale");
       session.csrf = random();
       if (result === "resume" || result === "start") this.wake();
+      if (result === "start") this.loops?.wake();
       return redirect("/dashboard?worker=" + result);
     }
     if (path !== "/dashboard/release") return respond("", 404);

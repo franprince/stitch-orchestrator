@@ -1,12 +1,20 @@
 import type { classify, batchSummaries } from "./metrics";
 import type { Repo } from "./queue";
 
-export type ClassifiedRow = ReturnType<typeof classify>[number];
+export type ReviewAction = {
+  status: string;
+  error?: string | null;
+};
+export type ClassifiedRow = ReturnType<typeof classify>[number] & {
+  reviewAction?: ReviewAction;
+};
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number];
 export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   title?: string;
   currentSha?: string;
+  conflict?: boolean;
   latestBatchId?: string;
+  prRow?: ClassifiedRow;
 };
 export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
   items: EnrichedBatchItem[];
@@ -58,15 +66,22 @@ export function parsePageSize(
   return Math.min(n, max);
 }
 
-export function prStateCode(r: ClassifiedRow): "merged" | "closed" | "draft" | "open" {
+export function openPR(r: ClassifiedRow): boolean {
+  return r.state === "OPEN" && !r.integrated;
+}
+
+export function prStateCode(
+  r: ClassifiedRow,
+): "merged" | "closed" | "conflict" | "draft" | "open" {
   if (r.integrated) return "merged";
   if (r.state !== "OPEN") return "closed";
+  if (r.conflict) return "conflict";
   return r.draft ? "draft" : "open";
 }
 
 function matchesCategory(r: ClassifiedRow, category: string): boolean {
   if (!category) return true;
-  if (category === "open") return r.state === "OPEN";
+  if (category === "open") return openPR(r);
   if (category === "reviewed") return Boolean(r.reviewed);
   if (category === "modified") return Boolean(r.modified);
   if (category === "rejected") return Boolean(r.rejected);
@@ -98,7 +113,7 @@ export function indexRows(rows: ClassifiedRow[]) {
 export function enrichBatch(
   batch: BaseBatchSummary,
   byPR: Map<string, ClassifiedRow>,
-  includeLatestBatchId = false,
+  includeDetail = false,
 ): BatchSummary {
   return {
     ...batch,
@@ -108,9 +123,13 @@ export function enrichBatch(
       return {
         ...item,
         ...(sameSha && r?.title ? { title: r.title } : {}),
+        ...(sameSha && r?.conflict ? { conflict: true } : {}),
         ...(r?.sha ? { currentSha: r.sha } : {}),
-        ...(includeLatestBatchId && sameSha && r?.batchId
+        ...(includeDetail && sameSha && r?.batchId
           ? { latestBatchId: r.batchId }
+          : {}),
+        ...(includeDetail && sameSha && r && r.batchId === batch.id
+          ? { prRow: r }
           : {}),
       };
     }),
@@ -135,7 +154,7 @@ export function computeSummary(
   for (const r of rows) {
     const targets = [result[""], result[r.repo]].filter(Boolean);
     for (const bucket of targets) {
-      if (r.state === "OPEN") {
+      if (openPR(r)) {
         bucket.open++;
         if (!r.batchId) bucket.unassigned++;
       }
@@ -272,6 +291,7 @@ export function queryPRs(
   const category = params.get("category") ?? "";
   const looseParam = params.get("loose") ?? "";
   const loose = looseParam === "1" || looseParam === "true";
+  const integratedParam = params.get("integrated") ?? "";
   const state = params.get("state") ?? "";
   const review = params.get("review") ?? "";
   const base = params.get("base") ?? "";
@@ -288,18 +308,17 @@ export function queryPRs(
 
   const filtered = rows.filter((r) => {
     if (repo && r.repo !== repo) return false;
-    if (loose && (r.state !== "OPEN" || r.batchId)) return false;
+    if (loose && (!openPR(r) || r.batchId)) return false;
     const batch = r.batchId ? byBatch.get(r.batchId) : undefined;
     const item = batch
       ? batch.items.find((i) => i.pr === r.num && i.sha === r.sha)
       : r;
     if (!matchesReview(batch, item, { model, verdict, level })) return false;
-    if (
-      !matchesCategory(r, category) ||
-      (state && prStateCode(r) !== state) ||
-      (base && r.base !== base)
-    )
+    if (!matchesCategory(r, category) || (base && r.base !== base))
       return false;
+    if (state === "open" || state === "draft") {
+      if (!openPR(r) || Boolean(r.draft) !== (state === "draft")) return false;
+    } else if (state && prStateCode(r) !== state) return false;
     if (review === "pending") {
       if (r.reviewed || r.rejected) return false;
     } else if (review === "reviewed") {
@@ -325,13 +344,27 @@ export function queryPRs(
       .includes(query);
   });
 
-  if (order === "old") filtered.reverse();
+  let unmergedTotal = 0;
+  let integratedTotal = 0;
+  for (const r of filtered) {
+    if (r.integrated) integratedTotal++;
+    else unmergedTotal++;
+  }
 
-  const total = filtered.length;
+  const scoped =
+    integratedParam === "1" || integratedParam === "true"
+      ? filtered.filter((r) => r.integrated)
+      : integratedParam === "0" || integratedParam === "false"
+        ? filtered.filter((r) => !r.integrated)
+        : filtered;
+
+  if (order === "old") scoped.reverse();
+
+  const total = scoped.length;
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, pages - 1);
   const start = page * pageSize;
-  const items = filtered.slice(start, start + pageSize);
+  const items = scoped.slice(start, start + pageSize);
 
   const byPR = indexRows(rows);
   const linkedBatches: Record<string, BatchSummary> = {};
@@ -342,7 +375,16 @@ export function queryPRs(
     }
   }
 
-  return { items, batches: linkedBatches, total, page, pageSize, pages };
+  return {
+    items,
+    batches: linkedBatches,
+    total,
+    unmergedTotal,
+    integratedTotal,
+    page,
+    pageSize,
+    pages,
+  };
 }
 
 function linkStub(b: BaseBatchSummary | undefined): BatchLinkStub | undefined {
