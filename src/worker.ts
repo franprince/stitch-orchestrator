@@ -1,4 +1,5 @@
 import { pcTarget, pcWait, unstarted, type PCRequest } from "./pc-ci";
+import { retryable, retryRun, retryWait } from "./ci-retry";
 import { quota, ReviewControls } from "./quota";
 import {
   ReviewRequests,
@@ -112,6 +113,7 @@ export type Batch = {
   resumedReview?: boolean;
   direct?: OriginalPR;
   pc?: PCRequest;
+  retryAfter?: number;
   previous_pr?: number;
   message?: string;
   proof?: TestProof;
@@ -733,46 +735,65 @@ export class Worker {
           },
           j,
         );
-    for (const j of jobs.slice(start, end)) {
-      const source = await inspectSource(api, r, j.num, j.sha);
-      if ("reason" in source) {
-        this.note(r, { status: "blocked", reason: source.reason }, j);
-        continue;
+    const candidates = jobs.slice(start, end);
+    const chunkSize = 5;
+    let done = false;
+    for (let i = 0; i < candidates.length && !done; i += chunkSize) {
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      const chunk = candidates.slice(i, i + chunkSize);
+      const settled = await Promise.allSettled(
+        chunk.map(async (j) => {
+          const source = await inspectSource(api, r, j.num, j.sha);
+          if ("reason" in source) return { j, source };
+          const branch = rows.find((p) => p.number === j.num)!.head.ref;
+          const failure = await sourceCI(api, r, source.item, branch);
+          return { j, source, failure };
+        }),
+      );
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+        const { j, source, failure } = result.value;
+        if ("reason" in source) {
+          this.note(r, { status: "blocked", reason: source.reason }, j);
+          continue;
+        }
+        const { item } = source;
+        if (failure === "waiting") {
+          this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
+          continue;
+        }
+        // A failing PR has its own repair session. Its siblings stay queued.
+        if (failure)
+          return {
+            repo: r,
+            base_sha: (await api("branches/develop")).commit.sha,
+            items: [item],
+            sourceFailures: [failure],
+          };
+        const individual = inspectionOnly(item);
+        let skip = "";
+        if (lines + item.lines > maxBatchLines)
+          skip = `Con este PR el lote superaría las ${maxBatchLines} líneas.`;
+        else if (seen.size + item.paths.length > maxBatchFiles)
+          skip = `Con este PR el lote superaría los ${maxBatchFiles} archivos.`;
+        else if (item.paths.some((path) => seen.has(path)))
+          skip =
+            "Comparte archivos con otro PR del lote. Espera un lote separado.";
+        else if (individual && items.length)
+          skip = "Este cambio necesita una revisión individual.";
+        if (skip) {
+          this.note(r, { status: "eligible", reason: skip }, j);
+          continue;
+        }
+        item.paths.forEach((path) => seen.add(path));
+        lines += item.lines;
+        items.push(item);
+        if (items.length >= batchSize || individual) {
+          done = true;
+          break;
+        }
       }
-      const { item } = source;
-      const branch = rows.find((p) => p.number === j.num)!.head.ref;
-      const failure = await sourceCI(api, r, item, branch);
-      if (failure === "waiting") {
-        this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
-        continue;
-      }
-      // A failing PR has its own repair session. Its siblings stay queued.
-      if (failure)
-        return {
-          repo: r,
-          base_sha: (await api("branches/develop")).commit.sha,
-          items: [item],
-          sourceFailures: [failure],
-        };
-      const individual = inspectionOnly(item);
-      let skip = "";
-      if (lines + item.lines > maxBatchLines)
-        skip = `Con este PR el lote superaría las ${maxBatchLines} líneas.`;
-      else if (seen.size + item.paths.length > maxBatchFiles)
-        skip = `Con este PR el lote superaría los ${maxBatchFiles} archivos.`;
-      else if (item.paths.some((path) => seen.has(path)))
-        skip =
-          "Comparte archivos con otro PR del lote. Espera un lote separado.";
-      else if (individual && items.length)
-        skip = "Este cambio necesita una revisión individual.";
-      if (skip) {
-        this.note(r, { status: "eligible", reason: skip }, j);
-        continue;
-      }
-      item.paths.forEach((path) => seen.add(path));
-      lines += item.lines;
-      items.push(item);
-      if (items.length >= batchSize || individual) break;
     }
     if (!items.length) return;
     if (items.length === 1) {
@@ -1678,9 +1699,17 @@ export class Worker {
         return this.save(b, "hold", "Candidate or inputs stale");
     } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
-    } else if (b.repo !== "nihongo-renshuu") {
+    } else if (b.repo !== "nihongo-renshuu" || b.retryAfter) {
       verdict = await actionsGate(
-        { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
+        {
+          repo: b.repo,
+          sha: b.head,
+          start: b.started,
+          branch: branch(b),
+          original: b.retryAfter
+            ? { pr: b.pr!, base: b.base_sha, after: b.retryAfter }
+            : undefined,
+        },
         api,
       );
     }
@@ -1719,7 +1748,7 @@ export class Worker {
       b.repo === "nihongo-renshuu" &&
       (!verdict ||
         verdict === "green" ||
-        (b.direct?.ci && verdict === "failed"))
+        ((b.direct?.ci || b.retryAfter) && verdict === "failed"))
     ) {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
       if (runs.total_count > 100)
@@ -1870,6 +1899,61 @@ export class Worker {
         proof.path +
         " ya contenía el cambio. Se verificó su equivalencia. Pendiente de revisión sobre develop actualizado.",
     );
+  }
+  canRetryCI(b: Batch) {
+    return (
+      retryable(b) &&
+      !this.controls.stopped(b.repo) &&
+      !this.controls.read().paused &&
+      !this.hasNewerBatchForPRs(b) &&
+      !this.requests
+        .pending(b.repo)
+        .some((r) => b.items.some((i) => i.pr === r.num))
+    );
+  }
+  async retryCI(
+    id: string,
+    head: string,
+    enabled: Repo[],
+    authorized: () => boolean,
+  ) {
+    // Serialize with the poller so a stale waiting snapshot can't undo the cursor.
+    while (this.running) await this.running.catch(() => {});
+    const b = this.findById(id);
+    if (!b || b.head !== head || !enabled.includes(b.repo)) return "stale";
+    const current = () =>
+      authorized() &&
+      this.canRetryCI(b) &&
+      this.hasSlot(b.repo) &&
+      JSON.stringify(this.findById(id)) === JSON.stringify(b);
+    if (!current()) return "stale";
+    const run = async () => {
+      const api = this.client(b.repo);
+      const inputs = await this.inputs(b, api);
+      if (
+        typeof inputs === "string" ||
+        this.needsFix(b, inputs.failures) ||
+        !current()
+      )
+        return "stale";
+      return retryRun(b, api, current, (after) => {
+        const original = structuredClone(b);
+        delete b.pc;
+        delete b.recoveryChecked;
+        if (b.direct) b.direct.ci = { after, start: Date.now() };
+        else b.retryAfter = after;
+        this.save(b, "waiting", retryWait);
+        return () => {
+          if (JSON.stringify(this.findById(id)) === JSON.stringify(b))
+            this.save(original, original.state, original.message);
+        };
+      });
+    };
+    const ticket = run().catch(() => "unavailable");
+    this.running = ticket.then(() => {
+      this.running = undefined;
+    });
+    return ticket;
   }
   tick(enabled: Repo[], participants = enabled) {
     this.running ??= this.run(enabled, participants).finally(() => {

@@ -1,0 +1,210 @@
+import { expect, test } from "bun:test";
+import { Dashboard } from "./dashboard";
+import { GitHubLogin } from "./oauth";
+import { fullName, Queue } from "./queue";
+import { Releases } from "./releases";
+import { blockedReview } from "./review-report";
+import { uiText } from "./ui/frame";
+import { Worker } from "./worker";
+
+const repo = "spoty-stats";
+const origin = "https://stitch.franprince.dev";
+const sha = (n: number) => n.toString(16).padStart(40, "0");
+
+function fixture() {
+  const writes: number[] = [];
+  const worker = new Worker(
+    new Queue(),
+    () => async (path, method) => {
+      if (path.includes("/reviews?")) return [];
+      const number = Number(path.split("/")[1]);
+      if (method === "PATCH") writes.push(number);
+      return {
+        number,
+        state: method === "PATCH" ? "closed" : "open",
+        merged: false,
+        base: { ref: "develop" },
+        head: { ref: "stitch/test", sha: sha(number), repo: { full_name: fullName(repo) } },
+      };
+    },
+    undefined,
+    {
+      OPENAI_API_KEY: "fixture",
+      SPOTY_STATS_OPUS_ROUTINE_ID: "trig_opus",
+      SPOTY_STATS_OPUS_ROUTINE_TOKEN: "fixture",
+    },
+  );
+  const panel = new Dashboard(
+    worker, new Releases(worker.q.db), [repo], [],
+    new GitHubLogin({ client: "test", key: "test", owner: "42" }),
+  );
+  function save(num: number, conflict = false) {
+    worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES (?,?,?)", [
+      repo, num, JSON.stringify({
+        repo, num, sha: sha(num), state: "OPEN", base: "develop",
+        updated: "2026-12-18", scope: { status: "ok" }, conflict,
+      }),
+    ]);
+  }
+  const numbers = [11, 12, 13, 14];
+  for (const num of numbers) save(num, num === 11);
+  worker.save({
+    id: "parent", state: "hold", repo, attempt: 1, started: Date.now(), base_sha: sha(1),
+    items: numbers.map((pr) => ({ pr, head_sha: sha(pr), paths: ["src/ui.ts"] })),
+  }, "hold", blockedReview);
+
+  const sid = "f".repeat(64);
+  panel.sessions.set(sid, { csrf: "initial", expires: Date.now() + 60000 });
+  const data = panel.snapshot("initial");
+  const calls: string[] = [];
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    calls.push(body.get("action") + "/" + body.get("pr"));
+    return panel.handle(new Request(origin + path, {
+      method: "POST", body, headers: { cookie: "__Host-stitch=" + sid, origin },
+    }));
+  };
+  // Run the shipped coordinator against the real session and in-memory SQLite.
+  const client = new Function("data", "fetch", "setTimeout", `
+    const openPR = (r) => r.state === "OPEN" && !r.integrated;
+    const reviewModels = { astra: "Astra" };
+    const updateCsrf = (token) => { data.csrf = token; };
+    ${uiText("unblock.js")}
+    ${uiText("batch-map.js")}
+    return { canUnblock, unblockTask, runUnblock, latestBatches };
+  `)(data, send, queueMicrotask);
+  const row = (n: number) => data.rows.find((r) => r.num === n)!;
+  const task = (n: number, action = "astra") => client.unblockTask(row(n), action);
+  async function run(tasks: unknown[]) {
+    const results = new Map();
+    await client.runUnblock(tasks, () => true, ({ r }: any, state: any) => results.set(r.num, state));
+    return results;
+  }
+  return { panel, worker, calls, writes, client, row, run, task, save };
+}
+
+test("bulk actions prioritize conflicts, isolate stale decisions and only apply approved proposals", async () => {
+  const { panel, calls, worker, writes, run, task, save, row } = fixture();
+  let applied = 0;
+  panel.conflicts.client = () => async () => { throw Error("unexpected request"); };
+  panel.conflicts.prepare = async () => ({
+    model: "test", branch: "stitch/test", base: sha(1), baseTree: sha(2),
+    changes: [], blocks: [],
+  });
+  panel.conflicts.apply = async () => { applied++; return sha(3); };
+  expect(row(11).resolution?.status).toBe("blocked");
+  const tasks = [task(11), task(12), task(13, "discard"), task(14)];
+  save(13, true); // develop moved during confirmation, same PR SHA
+  const results = await run(tasks);
+  expect(calls).toEqual(["propose/11", "astra/12", "discard/13", "astra/14", "status/11"]);
+  expect(results.get(13).result).toBe("error");
+  expect(writes).toEqual([]);
+  expect(worker.requests.pending(repo)).toEqual([12, 14].map((num) => ({
+    repo, num, sha: sha(num), astraBatch: "parent",
+  })));
+  expect(applied).toBe(0);
+  const proposal = results.get(11);
+  expect(proposal.result).toBe("proposed");
+  const apply = { r: row(11), action: "apply", id: proposal.id };
+  expect((await run([apply])).get(11).result).toBe("applied");
+  expect((await run([apply])).get(11).result).toBe("error");
+  expect(applied).toBe(1);
+});
+
+test("closing two review blockers removes only confirmed sources from the map, retaining their history", async () => {
+  const { panel, writes, client, run, task } = fixture();
+  await run([task(12, "discard"), task(14, "discard")]);
+  expect(writes).toEqual([12, 14]);
+  const { rows, batches } = panel.snapshot("");
+  expect(rows.filter((r) => r.state === "CLOSED").map((r) => r.num).sort()).toEqual([12, 14]);
+  expect(rows.filter(client.canUnblock).map((r) => r.num).sort()).toEqual([11, 13]);
+  const older = { ...batches[0], id: "old", recovery: undefined };
+  const current = client.latestBatches([...batches, older]);
+  expect(current).toHaveLength(1);
+  expect(current[0].items.map((r: any) => r.pr)).toEqual([11, 13]);
+  expect(batches[0].items).toHaveLength(4);
+});
+
+test("a sync begun before a confirmed close cannot resurrect that PR, but GitHub can reopen it", async () => {
+  const { panel, task, run } = fixture();
+  const github = (updatedAt: string) => Response.json({
+    data: {
+      repository: {
+        pullRequests: {
+          pageInfo: { hasNextPage: false },
+          nodes: [{
+            number: 12, state: "OPEN", updatedAt, headRefName: "stitch/test",
+            headRefOid: sha(12), baseRefName: "develop", labels: { nodes: [] },
+            reviews: { totalCount: 0 }, commits: { totalCount: 1 },
+          }],
+        },
+      },
+    },
+  });
+  const current = () => panel.metrics.pullRows(repo, 12)[0].state;
+  await panel.metrics.sync(repo, (async () => {
+    const stale = github(new Date(Date.now() - 10000).toISOString());
+    await run([task(12, "discard")]);
+    return stale;
+  }) as unknown as typeof fetch);
+  expect(current()).toBe("CLOSED");
+  await panel.metrics.sync(repo, (async () =>
+    github(new Date(Date.now() + 1000).toISOString())) as unknown as typeof fetch);
+  expect(current()).toBe("OPEN");
+});
+
+test("bulk actions skip unsafe states and reuse prepared proposals without a new metered call", () => {
+  const { client, row } = fixture();
+  for (const result of ["preparing", "proposed", "applying", "applied", "unknown"]) {
+    const pr = { ...row(11), conflictFix: { ...row(11).conflictFix, result } };
+    if (result === "preparing" || result === "proposed") {
+      expect(client.canUnblock(pr)).toBeTrue();
+      expect(client.unblockTask(pr).action).toBe("status");
+    } else expect(client.canUnblock(pr)).toBeFalse();
+  }
+  for (const changes of [
+    { conflict: true }, { state: "CLOSED" }, { integrated: true },
+    { resolution: { status: "blocked", stopped: true } },
+    { resolution: { status: "observing" } }, { resolution: { status: "queued" } },
+    { resolution: undefined, processing: { status: "blocked" } },
+  ]) expect(client.canUnblock({ ...row(12), ...changes })).toBeFalse();
+});
+
+test("a confirmed individual blocker can fix a conflict unless its recovery is already queued", () => {
+  const { panel, worker } = fixture();
+  const b = worker.findById("parent")!;
+  b.reviewVerdict = "blocked";
+  const finding = { model: "opus", durationMs: 1, reason: "test", path: "src/ui.ts" };
+  b.primaryReviews = [{
+    pr: 11, head_sha: sha(11), sha256: "hash", reviewer: "haiku", reasons: [],
+    primary: { ...finding, verdict: "block" },
+    validation: { ...finding, verdict: "confirm" },
+    verdict: "blocked",
+  }];
+  const message = "Opus confirmó el bloqueo de #11.";
+  const read = () => panel.snapshot("").rows.find((r) => r.num === 11)!;
+  worker.save(b, "hold", message);
+  expect(read().reviewAction).toBeUndefined();
+  expect(read().conflictFix?.result).toBe("ready");
+  b.recovery = [{ pr: 11, sha: sha(11), status: "queued", reason: "" }];
+  worker.save(b, "recovering", message);
+  expect(read().conflictFix).toBeUndefined();
+});
+
+test("a lost write receipt stops further sends and never retries a close", async () => {
+  const { task } = fixture();
+  const calls: string[] = [];
+  const run = new Function("data", "fetch", uiText("unblock.js") + "\nreturn runUnblock;")(
+    { csrf: "initial" },
+    async (_: string, { body }: { body: URLSearchParams }) => {
+      calls.push(body.get("action")!);
+      throw Error("lost reply");
+    },
+  );
+  const errors: string[] = [];
+  await run([task(12, "discard"), task(14)], () => true, (_: unknown, state: { error: string }) => {
+    errors.push(state.error);
+  });
+  expect(calls).toEqual(["discard"]);
+  expect(errors[0]).toContain("Sin confirmación");
+  expect(errors[1]).toContain("Sin enviar");
+});

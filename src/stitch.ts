@@ -14,6 +14,39 @@ export function stitchHeaders(token: string) {
 export const workspaceKey = (repo: string) =>
   repo.toUpperCase().replaceAll("-", "_") + "_STITCH_WORKSPACE";
 
+export function stitchWorkspaceUrl(workspace: string) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
+  return "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
+}
+
+export async function postStitchContext(
+  root: string,
+  token: string,
+  context: {
+    description: string;
+    annotations: Record<string, string>;
+    data: string;
+  },
+  request: typeof fetch = fetch,
+): Promise<{ state: "sent" | "retry" | "unknown"; status: number }> {
+  const res = await request(root + "/contexts", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+    headers: stitchHeaders(token),
+    body: JSON.stringify({
+      dataSource: "Stitch Orchestrator",
+      ...context,
+    }),
+  });
+  const state = res.ok
+    ? "sent"
+    : [401, 403, 429].includes(res.status)
+      ? "retry"
+      : "unknown";
+  return { state, status: res.status };
+}
+
 export const FEEDBACK_MAX_PAGES = 20;
 export const FEEDBACK_MAX_ATTEMPTS = 5;
 export const FEEDBACK_BASE_BACKOFF_MS = 10 * 60_000;
@@ -114,7 +147,7 @@ async function fetchWorkspaceTasks(
   request: typeof fetch,
   stopped: (repo: string) => boolean,
 ) {
-  const root = "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
+  const root = stitchWorkspaceUrl(workspace);
   const headers = stitchHeaders(token);
   const urlToBatches = new Map<string, PendingBatch[]>();
   for (const pb of pending) {
@@ -168,41 +201,37 @@ async function deliverContext(
   const b = pb.batch;
   if (stopped()) return;
   if (!claimSending(db, b.id)) return;
-  const root = "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
-  const headers = stitchHeaders(token);
-  const body = {
-    dataSource: "Stitch Orchestrator",
-    description:
-      "Integración en develop · " +
-      slug(b.repo) +
-      " #" +
-      b.pr +
-      " · Producción pendiente de verificación",
-    annotations: { batch: b.id },
-    data: JSON.stringify({
-      sources: pb.sources,
-      tasks: [...pb.tasks],
-      integration: prLink(slug(b.repo), b.pr!),
-      branch: "develop",
-      status: "merged",
-    }),
-  };
-  const res = await request(root + "/contexts", {
-    headers,
-    method: "POST",
-    body: JSON.stringify(body),
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-  });
-  if ([401, 403, 429].includes(res.status))
-    db.run("DELETE FROM feedback WHERE id=?", [b.id]);
+  const root = stitchWorkspaceUrl(workspace);
+  const { state, status } = await postStitchContext(
+    root,
+    token,
+    {
+      description:
+        "Integración en develop · " +
+        slug(b.repo) +
+        " #" +
+        b.pr +
+        " · Producción pendiente de verificación",
+      annotations: { batch: b.id },
+      data: JSON.stringify({
+        sources: pb.sources,
+        tasks: [...pb.tasks],
+        integration: prLink(slug(b.repo), b.pr!),
+        branch: "develop",
+        status: "merged",
+      }),
+    },
+    request,
+  );
+  if (state === "retry") db.run("DELETE FROM feedback WHERE id=?", [b.id]);
   else
     db.run("UPDATE feedback SET state=?, next_retry=0 WHERE id=?", [
-      res.ok ? "sent" : "unknown",
+      state,
       b.id,
     ]);
-  if (res.ok) console.log("Stitch delivered", b.repo, b.pr, pb.tasks.size);
-  if (!res.ok) throw Error("Stitch contexts " + res.status);
+  if (state === "sent")
+    console.log("Stitch delivered", b.repo, b.pr, pb.tasks.size);
+  else throw Error("Stitch contexts " + status);
 }
 
 export type SweepFeedbackOptions = {
@@ -251,8 +280,15 @@ export async function sweepFeedback(
     if (b.state !== "done" || !b.pr || stopped(b.repo)) continue;
     const ws = workspace(b.repo);
     if (!ws) continue;
-    if (!/^[a-zA-Z0-9_-]+$/.test(ws)) {
-      console.warn("Stitch feedback", b.repo, b.pr, "Invalid workspace ID");
+    try {
+      stitchWorkspaceUrl(ws);
+    } catch (e) {
+      console.warn(
+        "Stitch feedback",
+        b.repo,
+        b.pr,
+        e instanceof Error ? e.message : "unknown",
+      );
       continue;
     }
     let group = byWorkspace.get(ws);
@@ -306,7 +342,7 @@ export async function feedback(
   now = Date.now(),
 ) {
   if (b.state !== "done" || !b.pr || !workspace || !token) return;
-  if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
+  stitchWorkspaceUrl(workspace);
   initFeedbackTable(db);
   const existing = db
     .query<{ state: string; next_retry: number }, [string]>(
