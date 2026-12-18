@@ -4,7 +4,11 @@ import { Queue, fullName } from "./queue";
 import type { API } from "./github";
 import { batchSummaries, summarize, classify } from "./metrics";
 import { previewCloud } from "../tools/review-cloud";
+import { defaults } from "./review-model";
 import { githubFeedback } from "./github-review";
+import { Dashboard } from "./dashboard";
+import { Releases } from "./releases";
+import { GitHubLogin } from "./oauth";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
@@ -61,6 +65,8 @@ function sandbox(items = [code]) {
           : [],
       };
     if (p.startsWith("pulls?state=all")) return [];
+    if (p.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (/^issues\/\d+\/comments\?per_page=100$/.test(p)) return issues;
     if (p.startsWith("git/matching-refs/heads/")) {
       const ref = p.slice("git/matching-refs/".length);
@@ -112,7 +118,36 @@ function sandbox(items = [code]) {
       };
     throw Error("Unexpected read " + p);
   };
+  const astra: { requests: any[]; verdict: string } = {
+    requests: [],
+    verdict: "ok",
+  };
   const request = (async (url: string, args: RequestInit) => {
+    if (url === "https://api.openai.com/v1/responses") {
+      astra.requests.push(JSON.parse(String(args.body)));
+      expect(new Headers(args.headers).get("Authorization")).toBe(
+        "Bearer private-astra",
+      );
+      expect(args.redirect).toBe("error");
+      if (astra.verdict === "timeout") throw Error("timeout");
+      const text = JSON.stringify({
+        verdict: astra.verdict,
+        path: code.paths[0],
+        reason: "private finding",
+      });
+      return Response.json({
+        status: "completed",
+        model: "gpt-6.3-astra",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [{ type: "output_text", text }],
+          },
+        ],
+      });
+    }
     const text = JSON.parse(JSON.parse(String(args.body)).text);
     const session = "session_r" + calls.length;
     calls.push({ ...text, url, session });
@@ -164,6 +199,7 @@ function sandbox(items = [code]) {
       id: reviews.length + 1,
       commit_id: item.head_sha,
       user: bot,
+      author_association: "NONE",
       state,
     });
     if (state === "COMMENTED")
@@ -177,6 +213,7 @@ function sandbox(items = [code]) {
       });
   }
   return {
+    astra,
     worker,
     boot,
     api,
@@ -466,6 +503,61 @@ test("current Codex findings go to Opus without another mention and a confirmati
     )[0].reviewed,
   ).toBeTrue();
 });
+test("a one-off Astra retry requires consent and still validates existing Codex findings", async () => {
+  const s = sandbox();
+  s.env.OPENAI_API_KEY = "private-astra";
+  s.submit("COMMENTED");
+  await s.start();
+  s.answer("confirm");
+  await s.poll();
+  const parent = s.current();
+  const { db } = s.worker.q;
+  const panel = new Dashboard(
+    s.worker,
+    new Releases(db),
+    [repo],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  const row = {
+    repo,
+    num: code.pr,
+    sha: code.head_sha,
+    state: "OPEN",
+    base: "develop",
+  };
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    row.num,
+    JSON.stringify(row),
+  ]);
+  const form = new URLSearchParams({
+    repo,
+    pr: String(row.num),
+    sha: row.sha,
+    batch: parent.id,
+  });
+  expect(panel.requestReview(form)).toBe("stale");
+  form.set("action", "astra");
+  expect(await panel.resolveBlock(form, () => true)).toBe("invalid");
+  form.set("metered", "yes");
+  expect(await panel.resolveBlock(form, () => true)).toBe("queued");
+  const worker = s.boot();
+  worker.client = () => async (path, method, body) =>
+    path.startsWith("pulls?state=open")
+      ? [await s.api("pulls/" + code.pr)]
+      : s.api(path, method, body);
+  await worker.tick([repo]);
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.calls.map((c) => c.mode)).toEqual([
+    "opus-validation",
+    "opus-validation",
+  ]);
+  expect(s.current().cloud?.jobs[0].reviewer).toBe("astra");
+  expect(s.current().session).toBeUndefined();
+  expect(s.posts).toEqual([]);
+  expect(worker.selectors.read(repo).settings).toEqual(defaults);
+});
 test("a preexisting Codex finding on CSS matters even though only Haiku was requested", async () => {
   const s = sandbox([css]);
   s.submit("COMMENTED");
@@ -640,4 +732,114 @@ test("a missing or unconfirmed GitHub response never becomes an approval", async
     expect(s.posts).toHaveLength(1);
     expect(s.calls).toEqual([]);
   }
+});
+
+function selectModels(
+  s: ReturnType<typeof sandbox>,
+  options: Record<string, string>,
+) {
+  const form = new URLSearchParams({
+    repo,
+    mode: "github",
+    action: "save",
+    revision: String(s.worker.selectors.read(repo).revision),
+    ...defaults,
+    lines: "400",
+    files: "8",
+    ...options,
+  });
+  expect(s.worker.selectors.change(form, [repo]).result).toBe("saved");
+}
+
+test("routing is fixed for an active job even across a settings change and restart", async () => {
+  const s = sandbox();
+  selectModels(s, { standard: "haiku", standardBatch: "opus" });
+  await s.start();
+  expect(s.calls[0].mode).toBe("haiku-review");
+  selectModels(s, { standard: "codex" });
+  s.answer("ok");
+  await s.poll();
+  expect(s.calls[1].url).toContain("/trig_OPUS_test/");
+  expect(s.current().primaryReviews?.[0].reviewer).toBe("haiku");
+  expect(s.posts).toHaveLength(0);
+});
+test("custom complex threshold selects Astra without a Codex mention and passes a finding to Opus", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  s.astra.verdict = "block";
+  selectModels(s, { lines: "2", complex: "astra", metered: "yes" });
+  await s.start();
+  expect(s.astra.requests[0]).toMatchObject({
+    model: "gpt-6.3-astra",
+    store: false,
+    tools: [],
+  });
+  expect(JSON.parse(s.astra.requests[0].input)).toMatchObject({
+    repo,
+    head_sha: code.head_sha,
+    base_sha,
+  });
+  expect(s.calls[0].mode).toBe("opus-validation");
+  expect(s.calls[0].haiku.reason).toContain("gpt-6.3-astra");
+  expect(s.posts).toHaveLength(0);
+  s.answer("confirm");
+  await s.poll();
+  expect(s.current().reviewVerdict).toBe("blocked");
+  expect(s.astra.requests).toHaveLength(1);
+  const summary = batchSummaries([s.current()]);
+  expect(summary[0].items[0].primary).toMatchObject({
+    model: "astra",
+    tier: "complex",
+    validation: "confirm",
+  });
+  expect(JSON.stringify(summary)).not.toContain("private");
+  expect(JSON.stringify(s.current())).not.toContain("private-astra");
+});
+test("Astra preflight and ambiguous submission never fall back or double charge", async () => {
+  for (const missing of [true, false]) {
+    const s = sandbox();
+    s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+    selectModels(s, { standard: "astra", metered: "yes" });
+    if (missing) delete s.env.NIHONGO_RENSHUU_ASTRA_API_KEY;
+    s.astra.verdict = "timeout";
+    await s.start();
+    expect(s.current().state).toBe("hold");
+    await s.poll();
+    expect(s.current().state).toBe("waiting");
+    expect(s.astra.requests).toHaveLength(missing ? 0 : 1);
+    expect(s.posts).toHaveLength(0);
+    expect(s.calls).toHaveLength(0);
+  }
+});
+test("explicit Sonnet review uses its own routine and existing Codex findings still go to Opus", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_SONNET_REVIEW_ROUTINE_ID = "trig_sonnetreview";
+  s.env.NIHONGO_RENSHUU_SONNET_REVIEW_ROUTINE_TOKEN = "private-sonnet";
+  selectModels(s, { standard: "sonnet" });
+  await s.start();
+  expect(s.calls[0].mode).toBe("sonnet-review");
+  s.answer("ok");
+  s.submit("COMMENTED", code);
+  await s.poll();
+  expect(s.calls[1].mode).toBe("opus-validation");
+  expect(s.calls[1].codex_comments).toHaveLength(1);
+  expect(s.posts).toHaveLength(0);
+});
+
+test("a clean Astra response enters ordinary integration without a second review", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  await s.start();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.posts).toHaveLength(0);
+  expect(s.calls.map((call) => call.mode)).toEqual(["batch"]);
+  expect(s.calls[0].primary_review[0]).toMatchObject({
+    reviewer: "astra",
+    verdict: "ok",
+    validated_by_opus: false,
+  });
+  expect(await s.worker.fresh(s.current(), s.api)).toBeTrue();
+  s.submit("COMMENTED");
+  expect(await s.worker.fresh(s.current(), s.api)).toBeFalse();
 });

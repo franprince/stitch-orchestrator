@@ -1,15 +1,18 @@
+import { thresholds, primaryTier } from "./review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
 import { codexBot, codexSummary } from "./github-review";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
+import { sourceScope, type SourceScope } from "./candidate";
+import { maxSourceFiles } from "./batch-limits";
 
 const query = (openOnly: boolean) => `query PRs($repo:String!,$after:String){
  repository(owner:"franprince",name:$repo){
  pullRequests(first:50,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
- additions deletions mergeable files(first:30){totalCount nodes{path changeType}}
+ additions deletions mergeable files(first:${maxSourceFiles}){totalCount nodes{path changeType}}
  commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
  labels(first:30){nodes{name}}}
@@ -23,6 +26,7 @@ export type Row = {
   updated: string;
   state: string;
   draft: boolean;
+  scope?: SourceScope;
   conflict?: boolean;
   reviewed: boolean;
   codexReview?:
@@ -78,6 +82,20 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
+    scope:
+      p.state === "OPEN"
+        ? sourceScope(
+            repo,
+            p.files?.totalCount,
+            p.additions + p.deletions,
+            p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
+              filename: f?.path,
+              status: f?.changeType?.toLowerCase(),
+              previous_filename: f?.changeType === "RENAMED",
+            })) ?? [],
+            { pr: p.number, head_sha: p.headRefOid, metadataOnly: true },
+          )
+        : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
     reviewDecision: p.reviewDecision,
@@ -96,15 +114,19 @@ export function classify(rows: Row[], history: Batch[]) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
-      const key = b.repo + ":" + i.pr + ":" + i.head_sha;
-      if (!batches.has(key)) batches.set(key, b);
+      const revisions =
+        b.direct && b.head ? [i.head_sha, b.head] : [i.head_sha];
+      for (const sha of revisions) {
+        const key = b.repo + ":" + i.pr + ":" + sha;
+        if (!batches.has(key)) batches.set(key, b);
+      }
     }
   return rows.map((r) => {
     const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
     // Deferred CLI reviews are pinned to the repair commit. Report the
     // validated batch result, never an individual vote for a different SHA.
     const verdict =
-      b?.primaryReviews && !b.reviewFix
+      b?.primaryReviews && !b.reviewFix && !(b.direct && b.head === r.sha)
         ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
             ?.verdict
         : b && reviewVerdict(b);
@@ -123,7 +145,6 @@ export function classify(rows: Row[], history: Batch[]) {
       integrated,
       batchId: b?.id,
       batch: b?.pr,
-      batchState: b?.state,
     };
   });
 }
@@ -137,6 +158,7 @@ export function batchSummaries(history: Batch[]) {
     state: batch.state,
     attempt: batch.attempt,
     pr: batch.pr,
+    originalBranch: batch.direct?.branch,
     inspected:
       batch.state === "hold" &&
       !batch.pr &&
@@ -146,24 +168,42 @@ export function batchSummaries(history: Batch[]) {
         : undefined,
     previous_pr: batch.previous_pr,
     manual: batch.manual,
+    astra:
+      batch.astra &&
+      (batch.astra.interrupted
+        ? "manual"
+        : (batch.astra.proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
-    review: batch.review,
+    review: batch.review && {
+      ...batch.review,
+      thresholds: thresholds(batch.selector),
+    },
     verdict: reviewVerdict(batch),
     cli: batch.primaryReviews !== undefined && !batch.cloud,
     cloud: !!batch.cloud,
     integrationSent: !!batch.session,
-    items: batch.items.map((item) => ({
-      pr: item.pr,
-      sha: item.head_sha,
-      files: item.paths.length,
-      classification: item.classification ?? classifyPR(item),
-      failedRun: batch.sourceFailures?.find(
-        (f) => f.pr === item.pr && f.head_sha === item.head_sha,
-      )?.run_id,
-      primary: primarySummary(batch, item.pr),
-    })),
+    items: batch.items.map((item) => {
+      const primary = primarySummary(batch, item.pr);
+      const metadata = item.classification ?? classifyPR(item, batch.selector);
+      const classification =
+        metadata && primary && metadata.level !== "backend"
+          ? { ...metadata, level: primary.tier, reasons: primary.reasons }
+          : metadata;
+      return {
+        pr: item.pr,
+        sha: item.head_sha,
+        finalSha:
+          batch.direct && batch.head !== item.head_sha ? batch.head : undefined,
+        files: item.paths.length,
+        classification,
+        failedRun: batch.sourceFailures?.find(
+          (f) => f.pr === item.pr && f.head_sha === item.head_sha,
+        )?.run_id,
+        primary,
+      };
+    }),
   }));
 }
 function primarySummary(batch: Batch, pr: number) {
@@ -172,6 +212,8 @@ function primarySummary(batch: Batch, pr: number) {
   if (!result && job)
     return {
       model: job.reviewer,
+      tier: primaryTier(job.reasons),
+      thresholds: thresholds(batch.selector),
       reasons: job.reasons,
       verdict:
         batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
@@ -181,6 +223,8 @@ function primarySummary(batch: Batch, pr: number) {
   // Never expose paths, free-form model output or prompts in the dashboard.
   return {
     model: result.reviewer,
+    tier: primaryTier(result.reasons),
+    thresholds: thresholds(batch.selector),
     reasons: result.reasons,
     verdict: result.verdict,
     validation: result.validation?.verdict,
@@ -188,9 +232,14 @@ function primarySummary(batch: Batch, pr: number) {
 }
 export class Metrics {
   constructor(public db: Database) {
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT)",
-    );
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
+      CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
+        ON metrics(repo, json_extract(data, '$.updated') DESC);
+      CREATE INDEX IF NOT EXISTS idx_metrics_updated
+        ON metrics(json_extract(data, '$.updated') DESC);
+      CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
+    `);
   }
   stamps() {
     return this.db
@@ -203,6 +252,39 @@ export class Metrics {
       .all()
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
+  }
+  rowsForRepos(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    if (unique.length === 1) {
+      return this.db
+        .query<{ data: string }, [string]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_updated
+           WHERE repo = ?
+           ORDER BY json_extract(data, '$.updated') DESC`,
+        )
+        .all(unique[0])
+        .map((x) => JSON.parse(x.data) as Row);
+    }
+    const qs = unique.map(() => "?").join(",");
+    return this.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM metrics INDEXED BY idx_metrics_updated
+         WHERE repo IN (${qs})
+         ORDER BY json_extract(data, '$.updated') DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Row);
+  }
+  markMerged(row: Row) {
+    this.markClosed(row, "MERGED");
+  }
+  markClosed(row: Row, state: "CLOSED" | "MERGED" = "CLOSED") {
+    this.db.run(
+      `UPDATE metrics SET data=json_set(data,'$.state',?,'$.updated',?)
+       WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
+      [state, new Date().toISOString(), row.repo, row.num, row.sha],
+    );
   }
   async sync(
     repo: Repo,
@@ -264,11 +346,12 @@ export class Metrics {
     this.db.transaction(() => {
       for (const p of pending.values()) {
         const existing = old.get(repo, p.number) as { data: string } | null;
-        const row = summarize(
-          p,
-          repo,
-          existing ? JSON.parse(existing.data) : undefined,
-        );
+        const previous: Row | undefined = existing
+          ? JSON.parse(existing.data)
+          : undefined;
+        // MERGED is terminal. An older sync can finish after the owner's PUT.
+        if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+        const row = summarize(p, repo, previous);
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,
           p.number,

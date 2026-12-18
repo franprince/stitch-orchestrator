@@ -19,14 +19,16 @@ function latestBatches(history) {
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
+  if (b.astra === "manual") return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
+  if (b.astra) return "Resolución con Astra · integración con Opus.";
   if (b.cli || b.cloud) return (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
     (b.integrationSent || b.pr || b.inspected ? "Integración con " + reviewModels[b.review.model] + "." : "Elegí un PR para ver su revisión.");
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
   if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
-    const thresholds = { "large-diff": "400 líneas", "many-files": "8 archivos" };
+    const thresholds = { "large-diff": (b.review.thresholds?.lines ?? 400) + " líneas", "many-files": (b.review.thresholds?.files ?? 8) + " archivos" };
     if (reasons.length && reasons.every((r) => Object.hasOwn(thresholds, r)))
-      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + " para pasar a Opus.";
+      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + ". Modelo elegido · " + reviewModels[model];
   }
   if (!reasons.length && model === "sonnet")
     return "Stitch eligió Sonnet porque el lote cumple los criterios de revisión estándar.";
@@ -56,11 +58,12 @@ function batchMap(b) {
       ? "Integrado"
       : merge === "current"
         ? "Integrando"
+        : b.state === "observing" ? "En observación"
         : b.state === "hold"
           ? "En pausa"
           : b.state === "waiting" ? "En espera"
           : b.state === "recovering" ? "En cola"
-          : b.state === "superseded"
+          : b.state === "superseded" || b.state === "discarded"
             ? "Sin integrar"
             : "Pendiente";
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
