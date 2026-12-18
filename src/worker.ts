@@ -1,13 +1,19 @@
+import {
+  classifyReview,
+  reviewCredentials,
+  type ReviewInput,
+} from "./review-model";
 import { Queue, targets, type Repo, collect } from "./queue";
 import { github, type API } from "./github";
 import { randomBytes } from "node:crypto";
 
-type Item = { pr: number; head_sha: string; paths: string[] };
+type Item = ReviewInput & { pr: number; head_sha: string };
 export type Batch = {
   id: string;
   repo: Repo;
   base_sha: string;
   items: Item[];
+  review?: ReturnType<typeof classifyReview>;
   attempt: number;
   started: number;
   state: string;
@@ -104,6 +110,7 @@ export class Worker {
     public q: Queue,
     public client: (r: Repo) => API = github,
     public request: typeof fetch = fetch,
+    private env: Record<string, string | undefined> = process.env,
   ) {
     q.db.exec(
       "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
@@ -179,7 +186,16 @@ export class Worker {
         continue;
       const paths = files.map((f: any) => f.filename);
       paths.forEach((s: string) => seen.add(s));
-      items.push({ pr: j.num, head_sha: j.sha, paths });
+      items.push({
+        pr: j.num,
+        head_sha: j.sha,
+        paths,
+        lines: p.additions + p.deletions,
+        conflict: p.mergeable === false || p.mergeable_state === "dirty",
+        incomplete: files.some(
+          (f: any) => typeof f.patch !== "string" || f.status === "removed",
+        ),
+      });
       if (items.length === 2) break;
     }
     if (
@@ -208,10 +224,17 @@ export class Worker {
       started: Date.now(),
       state: "awaiting",
     };
-    const prefix = b.repo.toUpperCase().replaceAll("-", "_") + "_ROUTINE_";
-    const id = process.env[prefix + "ID"],
-      token = process.env[prefix + "TOKEN"];
-    if (!id?.match(/^trig_\w+$/) || !token) throw Error("Missing routine");
+    b.review = classifyReview(b.items, b.attempt);
+    const { id, token } = reviewCredentials(b.repo, b.review.model, this.env);
+    console.log(
+      "Review",
+      b.repo,
+      b.id,
+      b.review.model,
+      b.review.lines,
+      b.review.files,
+      b.review.reasons.join(",") || "standard",
+    );
     this.save(b, "awaiting");
     const text = JSON.stringify({
       mode: "batch",
@@ -282,6 +305,12 @@ export class Worker {
           body:
             "Stitch batch " +
             b.id +
+            (b.review
+              ? "\nReview · " +
+                b.review.model +
+                " · " +
+                (b.review.reasons.join(", ") || "standard")
+              : "") +
             "\n\n" +
             b.items.map((i) => "#" + i.pr + " " + i.head_sha).join("\n"),
         }));
@@ -335,6 +364,11 @@ export class Worker {
     }
     if (verdict === "failed") {
       if (b.attempt >= 2) return this.save(b, "hold", "CI failed twice");
+      try {
+        reviewCredentials(b.repo, "opus", this.env);
+      } catch {
+        return this.save(b, "hold", "Missing Opus routine");
+      }
       this.save(b, "superseded");
       await this.launch(
         { repo: b.repo, base_sha: b.base_sha, items: b.items },

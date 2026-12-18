@@ -159,13 +159,21 @@ test("stale source blocks a green merge before any mutation", async () => {
   expect(b.state).toBe("hold");
 });
 test("failed check schedules one reconstruction, second failure stops", async () => {
-  const w = new Worker(new Queue(), () => async (path) => {
-    if (path === "pulls/3") return pull("head", "claude/stitch-abc");
-    if (path === "branches/develop") return { commit: { sha: "base" } };
-    if (path.startsWith("commits"))
-      return { check_runs: [{ ...check, conclusion: "failure" }] };
-    return pull(path === "pulls/1" ? "one" : "two");
-  });
+  const w = new Worker(
+    new Queue(),
+    () => async (path) => {
+      if (path === "pulls/3") return pull("head", "claude/stitch-abc");
+      if (path === "branches/develop") return { commit: { sha: "base" } };
+      if (path.startsWith("commits"))
+        return { check_runs: [{ ...check, conclusion: "failure" }] };
+      return pull(path === "pulls/1" ? "one" : "two");
+    },
+    fetch,
+    {
+      NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_test",
+      NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "test",
+    },
+  );
   let retries = 0;
   w.launch = async (plan, prev) => {
     expect(prev).toBe(3);
@@ -182,6 +190,8 @@ test("failed check schedules one reconstruction, second failure stops", async ()
 });
 test("native helper paths are scoped to Brave", () => {
   expect(allowed("helper/bvd/render.py", "brave-video-downloader")).toBeTrue();
-  expect(allowed("extension/manifest.json", "brave-video-downloader")).toBeFalse();
+  expect(
+    allowed("extension/manifest.json", "brave-video-downloader"),
+  ).toBeFalse();
   expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeFalse();
 });
