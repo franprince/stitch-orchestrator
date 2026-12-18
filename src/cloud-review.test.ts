@@ -6,6 +6,9 @@ import { batchSummaries, summarize, classify } from "./metrics";
 import { previewCloud } from "../tools/review-cloud";
 import { defaults } from "./review-model";
 import { githubFeedback } from "./github-review";
+import { Dashboard } from "./dashboard";
+import { Releases } from "./releases";
+import { GitHubLogin } from "./oauth";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
@@ -62,6 +65,8 @@ function sandbox(items = [code]) {
           : [],
       };
     if (p.startsWith("pulls?state=all")) return [];
+    if (p.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (/^issues\/\d+\/comments\?per_page=100$/.test(p)) return issues;
     if (p.startsWith("git/matching-refs/heads/")) {
       const ref = p.slice("git/matching-refs/".length);
@@ -496,6 +501,61 @@ test("current Codex findings go to Opus without another mention and a confirmati
       [s.current()],
     )[0].reviewed,
   ).toBeTrue();
+});
+test("a one-off Astra retry requires consent and still validates existing Codex findings", async () => {
+  const s = sandbox();
+  s.env.OPENAI_API_KEY = "private-astra";
+  s.submit("COMMENTED");
+  await s.start();
+  s.answer("confirm");
+  await s.poll();
+  const parent = s.current();
+  const { db } = s.worker.q;
+  const panel = new Dashboard(
+    s.worker,
+    new Releases(db),
+    [repo],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+  );
+  const row = {
+    repo,
+    num: code.pr,
+    sha: code.head_sha,
+    state: "OPEN",
+    base: "develop",
+  };
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    row.num,
+    JSON.stringify(row),
+  ]);
+  const form = new URLSearchParams({
+    repo,
+    pr: String(row.num),
+    sha: row.sha,
+    batch: parent.id,
+  });
+  expect(panel.requestReview(form)).toBe("stale");
+  form.set("action", "astra");
+  expect(await panel.resolveBlock(form, () => true)).toBe("invalid");
+  form.set("metered", "yes");
+  expect(await panel.resolveBlock(form, () => true)).toBe("queued");
+  const worker = s.boot();
+  worker.client = () => async (path, method, body) =>
+    path.startsWith("pulls?state=open")
+      ? [await s.api("pulls/" + code.pr)]
+      : s.api(path, method, body);
+  await worker.tick([repo]);
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.calls.map((c) => c.mode)).toEqual([
+    "opus-validation",
+    "opus-validation",
+  ]);
+  expect(s.current().cloud?.jobs[0].reviewer).toBe("astra");
+  expect(s.current().session).toBeUndefined();
+  expect(s.posts).toEqual([]);
+  expect(worker.selectors.read(repo).settings).toEqual(defaults);
 });
 test("a preexisting Codex finding on CSS matters even though only Haiku was requested", async () => {
   const s = sandbox([css]);

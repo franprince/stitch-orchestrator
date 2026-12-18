@@ -1,0 +1,16 @@
+[Unit]
+Description=Stitch private CI fallback
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/stitch-ci
+EnvironmentFile=%h/.local/share/stitch-ci/host.env
+ExecStart=/usr/bin/python3 -Bu %h/.local/share/stitch-ci/agent.py
+UMask=0077
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+Nice=10
+
+[Install]
+WantedBy=default.target

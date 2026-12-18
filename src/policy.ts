@@ -1,4 +1,4 @@
-import { stitchHeaders } from "./stitch";
+import { stitchWorkspaceUrl, postStitchContext } from "./stitch";
 import type { Database } from "bun:sqlite";
 
 function policy(repo: string) {
@@ -9,7 +9,7 @@ function policy(repo: string) {
     "",
     "El orquestador reparte el cupo configurable de revisiones entre los proyectos. Proponé cambios pequeños, independientes y con tests. Evitá duplicar trabajo que ya esté en develop o en un PR abierto. Los cambios de backend pasan por Opus. Separá los cambios de base de datos, restauración o migraciones para inspección específica.",
     "",
-    "El CI se ejecuta sobre el PR de integración. Un PR de origen cerrado puede haberse integrado en otro PR. Antes de proponer un seguimiento, comprobá el PR de integración y el contenido de develop. Un merge en develop todavía no confirma la publicación en producción.",
+    "En un lote individual el orquestador puede agregar correcciones al PR original, pedir CI con la etiqueta stitch-ci e integrar ese PR en develop. Dejá esa etiqueta al orquestador. Un PR cerrado también puede haberse integrado en otro PR. Antes de proponer un seguimiento, comprobá el PR y el contenido de develop. Un merge en develop todavía no confirma la publicación en producción.",
   ].join("\n");
 }
 
@@ -23,11 +23,11 @@ export async function notifyPolicy(
   request: typeof fetch = fetch,
 ) {
   if (!workspace || !token) return "pending";
-  if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
-  db.exec(
+  const root = stitchWorkspaceUrl(workspace);
+  db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
-  const key = [repo, workspace, 2];
+  const key = [repo, workspace, 3];
   if (
     !db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key)
       .changes
@@ -39,27 +39,16 @@ export async function notifyPolicy(
         )
         .get(...key) as { state: string }
     ).state;
-  const url =
-    "https://jules.googleapis.com/v2alpha/workspaces/" +
-    workspace +
-    "/contexts";
-  const res = await request(url, {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-    headers: stitchHeaders(token),
-    body: JSON.stringify({
-      dataSource: "Stitch Orchestrator",
+  const { state } = await postStitchContext(
+    root,
+    token,
+    {
       description: "Política de integración para franprince/" + repo,
       annotations: { repository: "franprince/" + repo },
       data: policy(repo),
-    }),
-  });
-  const state = res.ok
-    ? "sent"
-    : [401, 403, 429].includes(res.status)
-      ? "retry"
-      : "unknown";
+    },
+    request,
+  );
   if (state === "retry")
     db.run(
       "DELETE FROM policies WHERE repo=? AND workspace=? AND version=?",

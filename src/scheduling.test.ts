@@ -473,6 +473,71 @@ test("overlapping full pauses stop active jobs and network writes without changi
   expect(w.budget(repos).used).toBe(1);
   expect(w.all()[0].started).toBe(now);
 });
+test("external and deleted fork claude/stitch- PRs do not block batch planning or tick", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(5);
+  const forkPRs = [
+    {
+      number: 999,
+      state: "open",
+      title: "Fork integration",
+      created_at: new Date(now - 60000).toISOString(),
+      draft: false,
+      base: { ref: "develop" },
+      head: {
+        ref: "claude/stitch-marker",
+        sha: "b".repeat(40),
+        repo: { full_name: "external-user/" + repo },
+      },
+    },
+    {
+      number: 1000,
+      state: "open",
+      title: "Deleted fork integration",
+      created_at: new Date(now - 60000).toISOString(),
+      draft: false,
+      base: { ref: "develop" },
+      head: {
+        ref: "claude/stitch-deleted",
+        sha: "c".repeat(40),
+        repo: null,
+      },
+    },
+  ];
+  const baseClient = worker.client(repo);
+  let sameRepoIntegration = false;
+  worker.client = () => async (path, method, body) => {
+    if (path.startsWith("pulls?")) {
+      const extra = sameRepoIntegration
+        ? [
+            {
+              number: 1001,
+              state: "open",
+              title: "Real integration",
+              created_at: new Date(now - 60000).toISOString(),
+              draft: false,
+              base: { ref: "develop" },
+              head: {
+                ref: "claude/stitch-active",
+                sha: "d".repeat(40),
+                repo: { full_name: fullName(repo) },
+              },
+            },
+          ]
+        : [];
+      return [...pulls, ...forkPRs, ...extra];
+    }
+    return baseClient(path, method, body);
+  };
+  expect((await worker.plan(repo))?.items.map((i) => i.pr)).toEqual([
+    1, 2, 3, 4, 5,
+  ]);
+  sameRepoIntegration = true;
+  expect(await worker.plan(repo)).toBeUndefined();
+  sameRepoIntegration = false;
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items.map((i) => i.pr)).toEqual([1, 2, 3, 4, 5]);
+});
 
 function projects() {
   const dispatched: string[] = [];
@@ -627,6 +692,35 @@ test("when a plan is empty a later eligible repo can use the slot and paused wor
   expect(worker.delayMs(repos)).toBe(150000);
   await worker.tick(repos);
   expect(dispatched).toHaveLength(1);
+});
+
+test("pausing a project frees its slot without losing its batch or refunding quota", async () => {
+  const { worker, configure, dispatched } = projects();
+  configure("limit=6&parallelBatches=1");
+  await worker.tick(repos);
+  const [first] = worker.all();
+  worker.controls.change(
+    new URLSearchParams("action=stop&revision=1&scope=" + first.repo),
+    repos,
+  );
+  expect(worker.budget(repos)).toMatchObject({ activeRepos: [], used: 1 });
+  await worker.tick(repos);
+  expect(worker.budget(repos)).toMatchObject({
+    activeRepos: [repos[1]],
+    used: 2,
+  });
+  expect(worker.findById(first.id)).toEqual(first);
+  worker.controls.change(
+    new URLSearchParams("action=start&revision=2&scope=" + first.repo),
+    repos,
+  );
+  const checked: string[] = [];
+  worker.step = async (b) => {
+    checked.push(b.id);
+  };
+  await worker.tick(repos);
+  expect(checked).toContain(first.id);
+  expect(dispatched).toHaveLength(2);
 });
 
 test("an active step cannot prevent another project from starting or advancing", async () => {
