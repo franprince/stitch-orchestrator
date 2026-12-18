@@ -24,9 +24,9 @@ function mapReason(b) {
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
   if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
-    const thresholds = { "large-diff": "400 líneas", "many-files": "8 archivos" };
+    const thresholds = { "large-diff": (b.review.thresholds?.lines ?? 400) + " líneas", "many-files": (b.review.thresholds?.files ?? 8) + " archivos" };
     if (reasons.length && reasons.every((r) => Object.hasOwn(thresholds, r)))
-      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + " para pasar a Opus.";
+      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + ". Modelo elegido · " + reviewModels[model];
   }
   if (!reasons.length && model === "sonnet")
     return "Stitch eligió Sonnet porque el lote cumple los criterios de revisión estándar.";

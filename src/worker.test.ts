@@ -4,7 +4,7 @@ import {
   Worker,
   eligible,
   status,
-  validResult,
+  resultError,
   allowed,
   type Batch,
 } from "./worker";
@@ -52,17 +52,19 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     })),
     stats: { total: 5 },
   };
-  expect(validResult(batch(), c)).toBeTrue();
+  expect(resultError(batch(), c)).toBeUndefined();
   expect(
-    validResult(batch(), { ...c, parents: [{ sha: "wrong" }] }),
-  ).toBeFalse();
-  expect(validResult(batch(), { ...c, files: c.files.slice(1) })).toBeFalse();
+    resultError(batch(), { ...c, parents: [{ sha: "wrong" }] }),
+  ).toBeString();
   expect(
-    validResult(batch(), {
+    resultError(batch(), { ...c, files: c.files.slice(1) }),
+  ).toBeString();
+  expect(
+    resultError(batch(), {
       ...c,
       commit: { message: "Stitch-Result: abc blocked" },
     }),
-  ).toBeFalse();
+  ).toBeString();
   for (const f of [
     "src/auth/login.ts",
     "app/api/foo.ts",
