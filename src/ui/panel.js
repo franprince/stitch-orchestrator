@@ -612,11 +612,15 @@ function renderSummary(rows, unassigned) {
 function prList(rows, integrated) {
   const unmerged = [], merged = [];
   for (const r of rows) (r.integrated ? merged : unmerged).push(r);
-  $("unmerged-count").textContent = unmerged.length;
+  const showClosed = processingFilter === "closed" || $("state").value === "closed";
+  const visible = showClosed ? unmerged : unmerged.filter((r) =>
+    r.state !== "CLOSED" || !discardedSource(byBatch.get(r.batchId), r.num));
+  $("unmerged-count").textContent = visible.length;
   $("integrated-count").textContent = merged.length;
   $("unmerged").setAttribute("aria-pressed", String(!integrated));
   $("integrated").setAttribute("aria-pressed", String(integrated));
-  return integrated ? merged : unmerged;
+  if (!integrated) processingOptions(unmerged, false, visible.length);
+  return integrated ? merged : visible;
 }
 function displayList() {
   const groups = overview() && !loose;
@@ -643,16 +647,24 @@ function displayList() {
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
-  const history = $("stage").value === "superseded" ||
+  const history = ["superseded", "discarded"].includes($("stage").value) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
     ? (history ? data.batches : currentBatches).filter((b) => selectedRepo(b) && batchMatches(b, query))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, query));
   const list = overview() ? filtered : prList(filtered, integrated);
   $("processing").hidden = integrated;
-  if (!integrated) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
+  if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
   const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
   if ($("order").value) results.reverse();
+  if (!integrated) {
+    const filterBatches = query || filterKeys.some((id) => id !== "order" && $(id).value);
+    const candidates = groups ? (filterBatches ? batchSources(results, query) : all) : results;
+    const targets = candidates.filter(canUnblock);
+    $("unblock").hidden = !targets.length;
+    $("unblock").lastElementChild.textContent = targets.length;
+    $("unblock").onclick = () => unblockDialog(targets);
+  }
   const size = groups ? 6 : 10;
   const total = results.length,
     pages = Math.max(1, Math.ceil(total / size));
@@ -700,6 +712,10 @@ function fields(...entries) {
 function batchDetail(b) {
   const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  const targets = batchSources([b]).filter(canUnblock);
+  if (targets.length > 1)
+    originals.append(button("text-link", "Desbloquear en lote", () => unblockDialog(targets),
+      icon("layers"), "Desbloquear en lote", targets.length));
   if (b.inspected) {
     const result = link(b.repo, "", "Ver commit revisado", icon("external"));
     result.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + b.inspected;

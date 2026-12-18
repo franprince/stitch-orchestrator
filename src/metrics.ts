@@ -359,6 +359,15 @@ export class Metrics {
           : undefined;
         // MERGED is terminal. An older sync can finish after the owner's PUT.
         if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+        // A confirmed close can also race an older page of open PRs. A
+        // later sync or a newer GitHub event can still report a real reopen.
+        if (
+          previous?.state === "CLOSED" &&
+          p.state === "OPEN" &&
+          Date.parse(previous.updated) >= Date.parse(start) &&
+          Date.parse(p.updatedAt) <= Date.parse(previous.updated)
+        )
+          continue;
         const row = summarize(p, repo, previous);
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,

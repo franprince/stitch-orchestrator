@@ -18,6 +18,37 @@ function conflictAction(r) {
   return control;
 }
 
+function conflictModelSelect(models) {
+  const select = el("select");
+  for (const { family, provider, available } of models) {
+    const label = reviewModels[family] + " · " + provider + (available ? "" : " · sin clave");
+    select.append(Object.assign(el("option", "", label), { value: family, disabled: !available }));
+  }
+  return select;
+}
+
+function conflictPreview(r, { model, branch, base, blocks }) {
+  const code = (text) => el("pre", "", text || "∅");
+  const pieces = blocks.map((block) =>
+    div("conflict-block",
+      el("strong", "", block.id + " · " + block.path),
+      div("conflict-sides",
+        div("", span("purple", "PR"), code(block.pr)),
+        div("", span("orange", "develop"), code(block.develop)),
+      ),
+      el("section", "", el("strong", "", "Propuesta"),
+        block.text ? code(block.text) : el("p", "", "Eliminar este bloque.")),
+      el("details", "", el("summary", "", "Ver contexto de la solución"),
+        code(block.before + block.text + block.after)),
+    ),
+  );
+  return div("conflict-preview",
+    fields(["Modelo", model], ["Rama del PR", branch], ["Commits", r.sha.slice(0,7) + " + develop " + base.slice(0,7)]),
+    ...pieces,
+    el("p", "", "Se agregará un commit a la rama del PR con estos cambios y los de develop que Git combinó sin conflictos. El PR seguirá abierto para revisión."),
+  );
+}
+
 function conflictDialog(r) {
   const pr = r.repo + " #" + r.num;
   const panel = div("resolution-panel");
@@ -29,11 +60,7 @@ function conflictDialog(r) {
   const current = () => panel.isConnected && $("detail").open;
   function choose(error) {
     const models = r.conflictFix.models;
-    const select = el("select");
-    for (const { family, provider, available } of models) {
-      const label = reviewModels[family] + " · " + provider + (available ? "" : " · sin clave");
-      select.append(Object.assign(el("option", "", label), { value: family, disabled: !available }));
-    }
+    const select = conflictModelSelect(models);
     const selected = models.find((m) => m.available);
     const consent = Object.assign(el("input"), { type: "checkbox" });
     const description = span("");
@@ -67,32 +94,15 @@ function conflictDialog(r) {
     );
   }
 
-  function preview({ id, model, branch, base, blocks }) {
-    const code = (text) => el("pre", "", text || "∅");
-    const pieces = blocks.map((block) =>
-      div("conflict-block",
-        el("strong", "", block.id + " · " + block.path),
-        div("conflict-sides",
-          div("", span("purple", "PR"), code(block.pr)),
-          div("", span("orange", "develop"), code(block.develop)),
-        ),
-        el("section", "", el("strong", "", "Propuesta"),
-          block.text ? code(block.text) : el("p", "", "Eliminar este bloque.")),
-        el("details", "", el("summary", "", "Ver contexto de la solución"),
-          code(block.before + block.text + block.after)),
-      ),
-    );
+  function preview(proposal) {
+    const { id } = proposal;
     const discard = button("btn", "Descartar propuesta", () => send("discard", { id }), "Descartar propuesta");
     const apply = button("btn primary", "Aplicar al PR", () =>
       send("apply", { id, confirm: "branch" }), icon("merge"), "Aplicar al PR");
     feedback.textContent = "";
     panel.replaceChildren(
       heading,
-      div("conflict-preview",
-        fields(["Modelo", model], ["Rama del PR", branch], ["Commits", r.sha.slice(0,7) + " + develop " + base.slice(0,7)]),
-        ...pieces,
-        el("p", "", "Se agregará un commit a la rama del PR con estos cambios y los de develop que Git combinó sin conflictos. El PR seguirá abierto para revisión."),
-      ),
+      conflictPreview(r, proposal),
       feedback, actions(discard, apply),
     );
     $("detail").scrollTop = 0;
