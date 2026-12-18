@@ -10,10 +10,10 @@ import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 import { GitHubLogin } from "./oauth";
-function setup(owner = "42") {
+function setup(owner = "42", env?: Record<string, string>) {
   const q = new Queue();
   const panel = new Dashboard(
-    new Worker(q),
+    new Worker(q, undefined, undefined, env),
     new Releases(q.db),
     [repo, "spoty-stats"],
     [repo],
@@ -348,7 +348,6 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       repo,
       num: 42,
       batchId: "second",
-      batchState: "awaiting",
       reviewed: false,
     }),
   ]);
@@ -950,4 +949,66 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
     ).status,
   ).toBe(303);
   expect(panel.loops.view().projects[0].paused).toBeTrue();
+});
+
+test("changing a selector requires login, same origin, current CSRF and revision; preview is read-only", async () => {
+  const env: Record<string, string> = {
+    NIHONGO_RENSHUU_REVIEW_MODE: "github",
+    NIHONGO_RENSHUU_ASTRA_API_KEY: "private-project-key",
+  };
+  for (const role of ["", "OPUS_", "OPUS_VALIDATION_", "HAIKU_REVIEW_"]) {
+    const key = "NIHONGO_RENSHUU_" + role + "ROUTINE_";
+    env[key + "ID"] = "trig_private_" + role;
+    env[key + "TOKEN"] = "private-routine";
+  }
+  const { login, send } = setup("42", env);
+  const form = {
+    action: "preview",
+    repo,
+    mode: "github",
+    simple: "haiku",
+    standard: "codex",
+    complex: "astra",
+    metered: "yes",
+    standardBatch: "sonnet",
+    complexBatch: "opus",
+    revision: "0",
+    lines: "250",
+    files: "7",
+    csrf: "",
+  };
+  expect((await send("/selector", form)).status).toBe(403);
+  await login();
+  const snapshot = async () => await (await send("/data")).json();
+  const data = await snapshot();
+  expect(JSON.stringify(data)).not.toContain("private");
+  expect(data.selectors[0].models).toContain("astra");
+  expect((await send("/selector", form)).status).toBe(403);
+  form.csrf = data.csrf;
+  expect((await send("/selector", form, "https://other.invalid")).status).toBe(
+    403,
+  );
+  expect((await send("/selector", { ...form, repo: ownRepo })).status).toBe(
+    400,
+  );
+  expect((await (await send("/selector", form)).json()).result).toBe("preview");
+  expect((await snapshot()).selectors[0].revision).toBe(0);
+  form.action = "save";
+  const result = await (await send("/selector", form)).json();
+  expect(result.selector.settings).toMatchObject({
+    complex: "astra",
+    lines: 250,
+    files: 7,
+  });
+  expect(JSON.stringify(result)).not.toContain("private");
+  expect((await send("/selector", form)).status).toBe(403);
+  form.csrf = result.csrf;
+  expect((await send("/selector", form)).status).toBe(409);
+  expect((await snapshot()).selectors[1].settings.lines).toBe(400);
+});
+
+test("a broken review mode cannot prevent access to the other selectors", () => {
+  const { panel } = setup("42", { NIHONGO_RENSHUU_REVIEW_MODE: "invalid" });
+  expect(panel.snapshot("csrf").selectors.map((s) => s.repo)).toEqual(["spoty-stats"]);
+  expect(() => panel.worker.selectors.read(repo)).toThrow();
 });

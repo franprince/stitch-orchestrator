@@ -69,9 +69,12 @@ test("even concurrent requests and restarts deliver only one command per SHA", a
   state.pull.head = { ...pr.head, sha: other };
   expect(restart().action({ ...row, sha: other })).toMatchObject({
     status: "ready",
+    previous: { sha, commentId: 45 },
   });
+  expect(state.writes).toHaveLength(1);
   expect((await restart().send(num, other, authorized)).result).toBe("sent");
   expect(state.writes).toHaveLength(2);
+  expect(restart().action(row)?.status).toBe("sent");
 });
 
 test("live eligibility, pauses and owner authorization are checked again before posting", async () => {

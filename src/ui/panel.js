@@ -79,7 +79,7 @@ const stages = {
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra" };
 function fixingCI(batch) {
   return batch?.state === "awaiting" &&
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
@@ -107,9 +107,15 @@ const reviewReasons = {
   "shared-state-or-native": "Estado compartido o código nativo",
 };
 function selection(review) {
-  return review.reasons.map((k) => reviewReasons[k] || k).join(" · ") || "Revisión estándar";
+  const labels = { ...reviewReasons };
+  if (review.thresholds) {
+    labels["large-diff"] = review.thresholds.lines + " o más líneas";
+    labels["many-files"] = review.thresholds.files + " o más archivos";
+  }
+  return review.reasons.map((k) => labels[k] || k).join(" · ") || "Revisión estándar";
 }
 const levels = {
+  simple: ["Simple", "blue"],
   standard: ["Estándar", "blue"],
   complex: ["Complejo", "purple"],
   backend: ["Backend", "orange"],
@@ -147,7 +153,7 @@ function modelName(batch, item) {
 }
 function cliDescription(primary) {
   const validation = { pending: "Esperando a Opus", confirm: "Opus confirmó", dismiss: "Opus descartó", uncertain: "Opus pidió revisión manual" };
-  return [reviewModels[primary.model], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
+  return [reviewModels[primary.model], levels[primary.tier]?.[0], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
 }
 function modelLabel(batch, item) {
   const name = modelName(batch, item);
@@ -454,6 +460,7 @@ function prRow(r) {
   }
   const group = div("pr-assignment", association);
   if (r.reviewAction) group.append(reviewAction(r));
+  if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
   const row = div(
     "pr-row",
@@ -775,15 +782,20 @@ function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
   return button("text-link related", label, () => batchDetail(b), label, icon("next"));
 }
+function requestLink(r, request, label) {
+  const receipt = link(r.repo, r.num, label, icon("external"));
+  receipt.hash = "issuecomment-" + request.commentId;
+  receipt.classList.add("review-action", "text-link");
+  receipt.title = "Solicitud de Codex · " + date(request.requested);
+  return receipt;
+}
+function previousRequest(r) {
+  const previous = r.reviewAction.previous;
+  return requestLink(r, previous, "Anterior · " + previous.sha.slice(0, 7));
+}
 function reviewAction(r) {
-  const { kind, status, error, commentId, requested } = r.reviewAction;
-  if (status === "sent") {
-    const receipt = link(r.repo, r.num, "Ver solicitud", icon("external"));
-    receipt.hash = "issuecomment-" + commentId;
-    receipt.classList.add("review-action", "text-link");
-    receipt.title = "Solicitud de Codex · " + date(requested);
-    return receipt;
-  }
+  const { kind, status, error } = r.reviewAction;
+  if (status === "sent") return requestLink(r, r.reviewAction, "Ver solicitud");
   if (status === "unknown")
     return span("review-action orange", icon("warning"), "Envío sin confirmar");
   if (status === "queued") return span("review-action queued", icon("clock"), "Revisión en cola");
@@ -848,6 +860,7 @@ function confirmReview(r) {
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
+    ...(r.reviewAction.previous ? [el("p", "", "El commit cambió desde el pedido anterior. Esta solicitud revisará la nueva versión. ", previousRequest(r))] : []),
     el("p", "", codex
       ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
       : "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop."),
@@ -881,6 +894,8 @@ function prDetail(r) {
   ];
   if (r.reviewAction) content.push(reviewAction(r));
   if (outsideWorker(r.repo)) {
+    if (r.reviewAction?.previous)
+      content.push(el("p", "", "La solicitud anterior corresponde a otro commit. ", previousRequest(r)));
     content.push(el("p", "", "La revisión de Codex es informativa. Stitch nunca integra ni cierra los PRs del orquestador."));
   } else if (!r.batchId) {
     if (r.preliminary)
@@ -1130,6 +1145,7 @@ function healthDetail(feedback = null) {
     "Estado del servicio",
     ...status,
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.selectors?.length ? [div("selector-entry", button("text-link", "Selector de modelos", selectorDetail, "Selector de modelos", icon("down")))] : []),
     ...(data.stopped ? [
       button("text-link", "Editar límites de revisión", () => {
         $("detail").querySelector(".review-controls [name=batchSize]").focus();
