@@ -49,6 +49,19 @@ function setup(owner = "42", env?: Record<string, string>) {
   }
   return { panel, send, login };
 }
+function setupWithLoops(repos: string[]) {
+  const app = setup();
+  const { panel } = app;
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    repos,
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  return app;
+}
 test("private data and manual releases require authentication, same origin and CSRF", async () => {
   const { panel, send, login } = setup();
   expect(await (await send("")).text()).not.toContain(repo);
@@ -229,6 +242,71 @@ test("PR titles never break out of the script", async () => {
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   expect(() => new Function(code)).not.toThrow();
+});
+
+// Run the served script on #releases, retaining the option values and row text.
+function renderReleases(html: string) {
+  const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  class Element {
+    constructor(_label = "", public value = "") {}
+    hidden = false;
+    disabled = false;
+    onchange!: () => void;
+    children: (Element | string)[] = [];
+    classList = { toggle() {} };
+    setAttribute() {}
+    querySelector() {
+      return new Element();
+    }
+    append(...nodes: (Element | string)[]) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes: Element[]) {
+      this.children = nodes;
+      // A select defaults to the first option when its options are replaced.
+      this.value = nodes[0]?.value ?? "";
+    }
+    toString(): string {
+      return this.children.join(" ");
+    }
+  }
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const document = {
+    getElementById: get,
+    querySelectorAll: () => [],
+    createElement: () => new Element(),
+    createElementNS: () => new Element(),
+    addEventListener() {},
+  };
+  const run = new Function("document", "window", "location", "Option", "setInterval", code);
+  run(document, {}, { hash: "#releases" }, Element, () => {});
+  const values = (id: string) =>
+    get(id).children.map((o) => typeof o === "string" ? o : o.value);
+  return { get, values };
+}
+
+test("Releases keeps Loop projects visible and selectable without enabling publication", async () => {
+  const { login, send } = setupWithLoops([repo, ownRepo]);
+  await login();
+  const { get, values } = renderReleases(await (await send("")).text());
+  const choices = ["", repo, "spoty-stats", ownRepo];
+  expect(values("repo")).toEqual(choices);
+  expect(values("target")).toEqual([repo]);
+  expect(get("projects").children).toHaveLength(3);
+  expect(String(get("projects"))).toContain(ownRepo);
+  get("repo").value = ownRepo;
+  get("repo").onchange();
+  expect(values("repo")).toEqual(choices);
+  expect(get("repo").value).toBe(ownRepo);
+  expect(get("publication").hidden).toBeFalse();
+  expect(get("projects").children).toHaveLength(1);
+  expect(String(get("projects"))).toContain(ownRepo);
+  expect(String(get("projects"))).toContain("Releases desactivadas");
+  expect(get("new").disabled).toBeTrue();
 });
 
 test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
@@ -608,15 +686,7 @@ test("release notes are loaded on demand within the signed-in project's scope", 
 });
 
 test("requesting Codex never queues integration or authorizes a merge", async () => {
-  const { panel, send, login } = setup();
-  const stopped = () => false;
-  panel.loops = new Loops(
-    panel.worker.q.db,
-    [repo, ownRepo],
-    new StitchLoops("test", () => "", stopped),
-    stopped,
-    panel.metrics,
-  );
+  const { panel, send, login } = setupWithLoops([repo, ownRepo]);
   const sha = "a".repeat(40);
   const pr = {
     number: 32,
@@ -719,15 +789,7 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
 });
 
 test("merging from the panel requires a separate owner confirmation for the reviewed revision", async () => {
-  const { panel, send, login } = setup();
-  const stopped = () => false;
-  panel.loops = new Loops(
-    panel.worker.q.db,
-    [ownRepo],
-    new StitchLoops("test", () => "", stopped),
-    stopped,
-    panel.metrics,
-  );
+  const { panel, send, login } = setupWithLoops([ownRepo]);
   const sha = "a".repeat(40);
   const bot = "chatgpt-codex-connector";
   const body =

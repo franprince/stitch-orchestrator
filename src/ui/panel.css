@@ -240,6 +240,8 @@ dialog .review-action { margin-top: 16px }
 .release-path { color: var(--muted); gap: 7px; font-size: 12px }
 .release-path .icon { width: 14px; color: var(--purple) }
 .release-grid { padding: 0 var(--pad) var(--pad); display: grid; grid-template-columns: 1fr 2.2fr; align-items: center; gap: var(--pad) }
+.unscheduled .schedule, .unscheduled .release-path { display: none }
+.unscheduled .release-grid { display: block }
 .schedule { border-radius: 12px; background: radial-gradient(ellipse at 90% 100%, #533477, transparent 70%), linear-gradient(105deg,#222039,#252042); border: 1px solid #41375b; padding: 24px; position: relative; isolation: isolate; overflow: hidden }
 .schedule .flex { gap: 7px; font-size: 13px; color: #d1c7ff; font-weight: 550 }
 .schedule .flex .icon { width: 15px }
@@ -249,6 +251,7 @@ dialog .review-action { margin-top: 16px }
 .pixel-rocket { position: absolute; width: 93px; top: 50%; right: 7%; transform: translateY(-50%); filter: drop-shadow(0 0 12px #cb93fe55); z-index: -1 }
 .stars { position: absolute; width: 2px; height: 2px; background: #ffe6ff; right: 20px; top: 20px; box-shadow: -103px 40px #eee6ff,-112px 6px #6b67a7,-165px 46px #ab9dd1,-77px 10px #c9a5ff,-4px 63px #dec0ff,-75px 104px #8069b6,-113px 90px #bea2ff,-138px 66px #9086bb,-37px 88px #b7b7f9,-2px 116px #8870b8; z-index:-1 }
 #projects { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px }
+#projects .release-row:only-child { grid-column: 1 / -1 }
 .release-row { padding: 13px; min-width: 0; width: 100%; background: var(--inset); border: 1px solid var(--line); border-radius: 10px; justify-content: space-between; text-align: left; gap: 6px }
 .release-row .badge { margin-left: auto }
 .release-row > .icon { color: var(--muted); width: 15px }
