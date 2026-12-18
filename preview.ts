@@ -1,4 +1,5 @@
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
+import { blockedReview, classifyPR } from "./src/review-report";
 import { classifyReview } from "./src/review-model";
 import { targets, Queue, type Repo } from "./src/queue";
 import { Worker, type Batch } from "./src/worker";
@@ -73,6 +74,8 @@ function addPR(
       state,
       base,
       reviewed,
+      preliminary: classifyPR({ paths: ["src/ui.ts"], lines: num % 3 ? 81 : 408 }),
+      reviewDecision: rejected ? "CHANGES_REQUESTED" : reviewed && num % 2 ? "APPROVED" : null,
       rejected,
       modified,
       draft: false,
@@ -81,8 +84,8 @@ function addPR(
   return {
     pr: num,
     head_sha: revision,
-    paths: ["src/demo-" + num + ".ts"],
-    lines: index === 1 ? 231 : 85,
+    paths: [num === 260 ? "src/server/chart.ts" : "src/demo-" + num + ".ts"],
+    lines: index === 1 ? 231 : num === 216 ? 429 : 85,
   };
 }
 function batch(
@@ -102,7 +105,7 @@ function batch(
         num,
         started - i * minute,
         state === "done" ? "CLOSED" : "OPEN",
-        true,
+        false,
         i === 1,
       ),
     );
@@ -119,6 +122,12 @@ function batch(
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
   };
+  if (first === 216) {
+    delete b.pr;
+    delete b.head;
+    b.reviewVerdict = "blocked";
+    b.message = blockedReview;
+  }
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
 for (let i = 0; i < repos.length; i++) {
@@ -153,7 +162,7 @@ for (let d = 0; d < 14; d++) {
     addPR(
       n % 4,
       n,
-      now - (13 - d) * day,
+      now - (13 - d) * day - 1200 * minute,
       i < open ? "OPEN" : "CLOSED",
       i >= open,
       i < modified,
@@ -164,7 +173,7 @@ for (let d = 0; d < 14; d++) {
 batch(2, 240, 5640, "done");
 batch(0, 244, 4130, "done");
 batch(1, 308, 2400, "done");
-batch(3, 216, 1140, "done");
+batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", true);
 batch(1, 316, 96, "done");
 batch(0, 252, 12, "checking");

@@ -1,3 +1,4 @@
+import { classifyPR, reviewVerdict } from "./review-report";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
@@ -7,6 +8,7 @@ const query = `query PRs($repo:String!,$after:String){
  pullRequests(first:50,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
+ additions deletions mergeable files(first:30){totalCount nodes{path changeType}}
  commits{totalCount} reviews(first:1,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount}
  labels(first:30){nodes{name}}}
  }}}`;
@@ -20,9 +22,29 @@ export type Row = {
   state: string;
   draft: boolean;
   reviewed: boolean;
+  preliminary?: ReturnType<typeof classifyPR>;
+  reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   modified: boolean;
   rejected: boolean;
 };
+// GraphQL has file metadata but not the patch that the worker validates.
+// Retain the preliminary assessment only, never the file list in metrics.
+function preliminary(p: any) {
+  const files: { path: string; changeType: string }[] = p.files?.nodes;
+  if (
+    !files?.length ||
+    files.length !== p.files.totalCount ||
+    files.some((f) => !f?.path)
+  )
+    return;
+  return classifyPR({
+    lines: p.additions + p.deletions,
+    paths: files.map((f) => f.path),
+    conflict: p.mergeable === "CONFLICTING",
+    incomplete: files.some((f) => f.changeType === "DELETED"),
+  });
+}
+
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const rejected =
     p.reviewDecision === "CHANGES_REQUESTED" ||
@@ -38,6 +60,8 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
+    preliminary: preliminary(p),
+    reviewDecision: p.reviewDecision,
     reviewed:
       p.reviews.totalCount > 0 ||
       p.reviewDecision === "CHANGES_REQUESTED" ||
@@ -57,9 +81,12 @@ export function classify(rows: Row[], history: Batch[]) {
     }
   return rows.map((r) => {
     const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
+    const verdict = b && reviewVerdict(b);
     return {
       ...r,
-      reviewed: r.reviewed || !!b?.head,
+      preliminary: b ? undefined : r.preliminary,
+      githubReviewed: r.reviewed,
+      reviewed: r.reviewed || verdict === "ok" || verdict === "blocked",
       integrated: b?.state === "done" || r.state === "MERGED",
       batchId: b?.id,
       batch: b?.pr,
@@ -87,10 +114,12 @@ export function batchSummaries(history: Batch[]) {
     previous_pr: batch.previous_pr,
     message: batch.message,
     review: batch.review,
-    items: batch.items.map(({ pr, head_sha, paths }) => ({
-      pr,
-      sha: head_sha,
-      files: paths.length,
+    verdict: reviewVerdict(batch),
+    items: batch.items.map((item) => ({
+      pr: item.pr,
+      sha: item.head_sha,
+      files: item.paths.length,
+      classification: item.classification ?? classifyPR(item),
     })),
   }));
 }

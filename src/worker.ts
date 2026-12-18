@@ -1,4 +1,5 @@
 import { quota } from "./quota";
+import { blockedReview, classifyPR } from "./review-report";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
 import {
@@ -12,13 +13,18 @@ import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
 import { github, type API } from "./github";
 import { randomBytes } from "node:crypto";
 
-type Item = ReviewInput & { pr: number; head_sha: string };
+type Item = ReviewInput & {
+  pr: number;
+  head_sha: string;
+  classification?: ReturnType<typeof classifyPR>;
+};
 export type Batch = {
   id: string;
   repo: Repo;
   base_sha: string;
   items: Item[];
   review?: ReturnType<typeof classifyReview>;
+  reviewVerdict?: "ok" | "blocked";
   attempt: number;
   started: number;
   state: string;
@@ -86,7 +92,7 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
   if (c.parents?.length !== 1 || c.parents[0].sha !== b.base_sha)
     return "El commit no parte de la base esperada.";
   if (lines[0] === "Stitch-Result: " + b.id + " blocked")
-    return "Claude bloqueó el lote durante la revisión.";
+    return blockedReview;
   if (lines[0] !== "Stitch-Result: " + b.id + " ok")
     return "El identificador o el resultado del lote no coincide.";
   if (!c.files?.length) return "El resultado no incluye cambios.";
@@ -270,6 +276,10 @@ export class Worker {
   ) {
     const b: Batch = {
       ...plan,
+      items: plan.items.map((item) => ({
+        ...item,
+        classification: classifyPR(item),
+      })),
       attempt: previous_pr ? 2 : 1,
       previous_pr,
       id: randomBytes(16).toString("hex"),
@@ -355,6 +365,10 @@ export class Worker {
       if (!b.session)
         return this.save(b, "hold", "Claude no confirmó el ID de sesión.");
       const error = resultError(b, c, b.proof?.path);
+      if (error === blockedReview) {
+        b.reviewVerdict = "blocked";
+        return this.save(b, "hold", error);
+      }
       if (error) {
         const returned = new Set(c.files?.map((f: any) => f.filename));
         const missing = b.items
@@ -383,6 +397,8 @@ export class Worker {
           "hold",
           "Cambió el test cuya equivalencia se había verificado.",
         );
+      // Keep the validated verdict even if the inputs or CI later change.
+      b.reviewVerdict = "ok";
       if (!(await this.fresh(b, api))) {
         if (b.proof?.kind && !b.recoveredFrom && b.attempt === 1) {
           const base_sha = (await api("branches/develop")).commit.sha;
@@ -574,6 +590,7 @@ export class Worker {
       if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha)) return;
     }
     b.proof = proof;
+    b.reviewVerdict = "ok";
     this.save(
       b,
       "requeued",

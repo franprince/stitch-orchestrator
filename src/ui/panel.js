@@ -90,6 +90,51 @@ const reviewReasons = {
 function selection(review) {
   return review.reasons.map((k) => reviewReasons[k] || k).join(" · ") || "Revisión estándar";
 }
+const levels = {
+  standard: ["Estándar", "blue"],
+  complex: ["Complejo", "purple"],
+  backend: ["Backend", "orange"],
+  unknown: ["Sin clasificar", "muted"],
+};
+const verdicts = {
+  ok: ["Aprobado", "green", "check"],
+  blocked: ["Bloqueado", "pink", "reject"],
+  pending: ["En revisión", "purple", "clock"],
+  unknown: ["Sin veredicto", "muted", "help"],
+};
+function classification(item) {
+  const detail = item?.classification ?? item?.preliminary;
+  const [label, color] = levels[detail?.level || "unknown"];
+  const chip = span("level " + color, label);
+  chip.title = detail ? selection(detail) : "No hay datos de clasificación para este SHA.";
+  if (item?.preliminary) {
+    chip.classList.add("estimate");
+    chip.title = "Clasificación preliminar con datos de GitHub · " + chip.title;
+    chip.setAttribute("aria-label", label + " (preliminar)");
+  }
+  return chip;
+}
+function modelLabel(batch) {
+  const name = reviewModels[batch?.review?.model];
+  if (!name) return span("muted", batch ? "Sin registro" : "—");
+  const label = span("flex model-name", span("burst"), name);
+  label.title = "Rutina de Claude " + name + " · " + selection(batch.review);
+  return label;
+}
+function verdictLabel(batch) {
+  const [label, color, symbol] = verdicts[batch?.verdict || "unknown"];
+  const result = span("flex verdict " + color, icon(symbol), label);
+  result.title = "Veredicto de Claude para el lote";
+  return result;
+}
+function githubReview(r) {
+  if (r.reviewDecision === "CHANGES_REQUESTED") return "Cambios solicitados";
+  if (r.rejected) return "Etiqueta de rechazo";
+  if (r.reviewDecision === "APPROVED") return "Aprobado";
+  if (r.reviewDecision === "REVIEW_REQUIRED") return "Revisión requerida";
+  return r.githubReviewed ? "Revisado sin decisión registrada" : "Sin revisión registrada";
+}
+const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && i.sha === r.sha) : r);
 const releaseStates = {
   done: ["Desplegada", "green"],
   blocked: ["Bloqueada", "orange"],
@@ -236,6 +281,7 @@ function source(batch, item) {
     icon("pull"),
     el("strong", "", "#" + item.pr),
     span("truncate", label),
+    classification(item),
   );
   a.classList.add("source");
   if (changed) a.classList.add("stale");
@@ -253,20 +299,17 @@ function pipeline(batch) {
   const { state, pr } = batch;
   const validated = ["merging", "closing", "done"].includes(state);
   const merged = ["closing", "done"].includes(state);
-  const review = state === "requeued" || state === "superseded" && !pr ? "waiting" : pr ? "complete" : state === "hold" ? "stopped" : "current";
   const ci = !pr
     ? "waiting"
     : validated
       ? "complete"
       : state === "superseded"
         ? "replaced"
-        : state === "hold"
+        : state === "hold" || state === "retryQueued"
           ? "stopped"
           : "current";
   const merge = merged ? "complete" : state === "merging" ? "current" : "waiting";
-  const model = reviewModels[batch.review?.model];
-  const claude = div("node claude " + review, span("burst"), model || "Claude", nodeStatus(review));
-  if (model) claude.title = "Claude " + model + " · " + selection(batch.review);
+  const claude = div("node claude", modelLabel(batch), verdictLabel(batch));
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr) integration.title = "Abrir PR de integración #" + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
@@ -315,13 +358,15 @@ function prRow(r) {
   const title = link(r.repo, r.num, r.title);
   title.title = r.title;
   const info = div("pr-info", title, span("", r.repo + " · #" + r.num + " → " + r.base));
-  const status = r.rejected
-    ? ["Rechazado", "reject", "pink"]
-    : r.reviewed
-      ? ["Revisado", "check", "green"]
-      : ["Sin revisión", "clock", "muted"];
-  const review = div("pr-review", span("flex " + status[2], icon(status[1]), status[0]));
-  if (r.modified) review.append(span("flex orange", icon("edit"), "Modificado"));
+  const state = div("pr-state", badge(prState(r)));
+  if (r.modified) state.append(span("flag orange", "Modificado"));
+  if (r.rejected) state.append(span("flag pink", "Rechazado"));
+  const item = itemFor(b, r);
+  const review = div("pr-review", classification(item), modelLabel(b), verdictLabel(b));
+  if (r.githubReviewed || r.rejected || r.reviewDecision) {
+    const signal = span("github-review", "GitHub · " + githubReview(r));
+    info.append(signal);
+  }
   let association = span("muted", reason(r));
   if (b) {
     const pair = b.items.find((i) => i.pr !== r.num);
@@ -337,7 +382,7 @@ function prRow(r) {
   const row = div(
     "pr-row",
     div("flex", span("project-icon " + r.repo, icon(r.repo)), info),
-    badge(prState(r)),
+    state,
     review,
     association,
     time(r.updated),
@@ -348,7 +393,16 @@ function prRow(r) {
   };
   return row;
 }
+function matchesReview(b, item) {
+  const model = $("model").value,
+    verdict = $("verdict").value,
+    level = $("level").value;
+  if (model && (b?.review?.model || "unknown") !== model) return false;
+  if (verdict && (b?.verdict || "unknown") !== verdict) return false;
+  return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
+}
 function batchMatches(b, query) {
+  if (!b.items.some((item) => matchesReview(b, item))) return false;
   const stage = $("stage").value;
   if (stage === "active" ? !active.includes(b.state) : stage && b.state !== stage) return false;
   // Short PR numbers also occur by chance in SHAs. Match the numbered
@@ -365,6 +419,8 @@ function batchMatches(b, query) {
   return terms.join(" ").toLowerCase().includes(query);
 }
 function prMatches(r, query) {
+  const batch = byBatch.get(r.batchId);
+  if (!matchesReview(batch, itemFor(batch, r))) return false;
   const state = $("state").value,
     review = $("review").value,
     base = $("base").value;
@@ -416,7 +472,7 @@ function emptyList(groups, filtered, n) {
   }
   return box;
 }
-const filterKeys = ["stage", "state", "base", "review", "order"];
+const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
 function resetFilters() {
   category = "";
   page = 0;
@@ -434,6 +490,7 @@ function displayList() {
   $("heading").textContent = overview() ? "Flujo de integración" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
+  $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
   $("state").parentElement.hidden = loose;
   const query = $("search").value.trim().toLowerCase();
   const labels = filterKeys.filter((id) => $(id).value).map((id) => $(id).selectedOptions[0].text);
@@ -455,6 +512,8 @@ function displayList() {
     : ["Pull request", "Estado", "Revisión", "Agrupación", "Actualizado"];
   const labelsRow = headers.map((h) => span("", h));
   if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
+  else
+    labelsRow[2] = div("pr-review", span("", "Clasificación"), span("", "Modelo"), span("", "Veredicto"));
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = results.slice(start, start + size).map(groups ? batchRow : prRow);
   $("list").replaceChildren(
@@ -511,11 +570,16 @@ function batchDetail(b) {
     const info = div(
       "input-pr",
       link(b.repo, item.pr, sourceName, icon("external")),
+      classification(item),
       span(
         "muted",
         item.sha.slice(0, 7) + " · " + item.files + (item.files === 1 ? " archivo" : " archivos"),
       ),
     );
+    if (item.classification)
+      info.append(
+        span("input-reasons", item.classification.lines + " líneas · " + selection(item.classification)),
+      );
     if (!current)
       info.append(
         el(
@@ -529,17 +593,26 @@ function batchDetail(b) {
     else if (r.batchId !== b.id) info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
     content.push(info);
   }
-  if (b.review) {
-    const { model, files, lines } = b.review;
-    content.push(
-      el("h3", "", "Revisión de Claude"),
-      fields(
-        ["Modelo elegido", reviewModels[model] || model],
-        ["Criterio", selection(b.review)],
-        ["Cambios", files + (files === 1 ? " archivo" : " archivos") + " · " + lines + " líneas"],
-      ),
-    );
-  }
+  content.push(
+    el("h3", "", "Revisión de Claude"),
+    fields(
+      ["Modelo del lote", modelLabel(b)],
+      ["Veredicto", verdictLabel(b)],
+      ...(b.review
+        ? [
+            ["Criterio del lote", selection(b.review)],
+            [
+              "Cambios",
+              b.review.files +
+                (b.review.files === 1 ? " archivo" : " archivos") +
+                " · " +
+                b.review.lines +
+                " líneas",
+            ],
+          ]
+        : []),
+    ),
+  );
   content.push(
     el("h3", "", "Integración"),
     fields(
@@ -563,22 +636,34 @@ function batchLink(b, title) {
   return button("text-link related", label, () => batchDetail(b), label, icon("next"));
 }
 function prDetail(r) {
+  const batch = byBatch.get(r.batchId);
+  const item = itemFor(batch, r);
+  const detail = item?.classification ?? r.preliminary;
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
     fields(
       ["Estado", badge(prState(r))],
-      [
-        "Revisión",
-        [r.reviewed && "Revisado", r.rejected && "Rechazado", r.modified && "Modificado"]
-          .filter(Boolean)
-          .join(" · ") || "Sin revisión",
-      ],
+      [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
+      ...(detail ? [["Criterio del PR", selection(detail)]] : []),
+      ["Modelo del lote", modelLabel(batch)],
+      ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
+      ["Veredicto de Claude", verdictLabel(batch)],
+      ["Revisión de GitHub", githubReview(r)],
+      ...(r.modified ? [["Cambios", "Modificado"]] : []),
       ["Destino", r.base],
       ["SHA actual", r.sha.slice(0, 7)],
       ["Actualizado", date(r.updated)],
     ),
   ];
   if (!r.batchId) {
+    if (r.preliminary)
+      content.push(
+        el(
+          "p",
+          "",
+          "Stitch estima la clasificación a partir de los archivos y cambios que informa GitHub. El worker la confirma al revisar el diff completo.",
+        ),
+      );
     const why =
       r.base !== "develop"
         ? "Stitch solo agrupa PRs que apuntan a develop."

@@ -68,6 +68,28 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <select id="base"><option value="">Todas</option><option>develop</option><option>main</option></select>
             </label>
           </div>
+          <div id="review-filters">
+            <label>Clasificación del PR
+              <select id="level">
+                <option value="">Todas</option><option value="standard">Estándar</option>
+                <option value="complex">Complejo</option><option value="backend">Backend</option>
+                <option value="unknown">Sin clasificar</option>
+              </select>
+            </label>
+            <label>Modelo de Claude
+              <select id="model">
+                <option value="">Todos</option><option value="sonnet">Sonnet</option>
+                <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
+              </select>
+            </label>
+            <label>Veredicto de Claude
+              <select id="verdict">
+                <option value="">Todos</option><option value="ok">Aprobado</option>
+                <option value="blocked">Bloqueado</option><option value="pending">En revisión</option>
+                <option value="unknown">Sin veredicto</option>
+              </select>
+            </label>
+          </div>
           <label>Orden
             <select id="order"><option value="">Más recientes</option><option value="old">Más antiguos</option></select>
           </label>
@@ -131,6 +153,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>Cada día a las 23:00 de Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
     </li>
   </ol>
+  <h3>Clasificación y veredicto</h3>
+  <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
+  <p>El modelo corresponde a la rutina de Claude elegida para el lote completo. Dos PRs estándar pueden ir a Opus por su tamaño combinado o por un reintento. La rutina no informa la versión exacta ejecutada.</p>
+  <p>El veredicto se comparte entre los PRs de ese intento. Solo un bloqueo explícito de Claude aparece como «Bloqueado». El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <h3>Cómo se cuentan los PRs</h3>
   <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. Un PR puede aparecer en varias categorías.</p>
   <dl class="guide">

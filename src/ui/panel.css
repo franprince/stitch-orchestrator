@@ -97,7 +97,8 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .tools summary { height: 36px; font-size: 13px; gap: 7px; padding: 0 12px; color: var(--soft); background: #1c1d29; border-color: #343547 }
 .filtered summary, .tools details[open] summary { color: var(--purple); border-color: #77629f }
 #filter-bar { justify-content: space-between; font-size: 13px; padding: 0 var(--pad) 14px; color: var(--soft) }
-#pr-filter { display: grid; gap: 12px }
+#filters .popover { max-height: min(630px, 75dvh); overflow-y: auto }
+#pr-filter, #review-filters { display: grid; gap: 12px }
 .popover label, dialog label { display: grid; gap: 6px; color: var(--soft); font-size: 13px; font-weight: 520 }
 .popover select, dialog select { width: 100%; border: 1px solid #353648; background: var(--inset); height: 38px; border-radius: 8px; padding: 0 10px; color: var(--text) }
 .batch-row, .pr-row {
@@ -108,7 +109,7 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
   --rail: minmax(0, 1fr) 5.8% 106px 7% 104px 7% 106px;
   grid-template-columns: minmax(170px, .94fr) minmax(0, 3.65fr) 117px 24px;
 }
-.pr-row { grid-template-columns: minmax(0,3fr) 110px 128px minmax(150px,1.24fr) 98px 24px; min-height: 80px }
+.pr-row { grid-template-columns: minmax(0,1fr) 95px 322px 158px 88px 22px; min-height: 80px; column-gap: 16px }
 .columns {
   padding-block: 10px; min-height: auto; background: #13141e; color: var(--muted); font-size: 12px; font-weight: 510;
 }
@@ -141,7 +142,7 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .source:hover, .ci a:hover { color: #fff; border-color: #8170b3 }
 .source .icon { width: 14px; height: 14px; color: var(--purple); stroke-width: 2.1 }
 .source strong { font-size: 12px; color: #c1aaff; font-weight: 600; letter-spacing: 0 }
-.source.stale span { color: var(--orange) }
+.source.stale .truncate { color: var(--orange) }
 .truncate { text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
 .join { width: 100%; height: 72px; color: #9274d4; overflow: visible }
 .node {
@@ -153,14 +154,30 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .node a { color: inherit; gap: 5px }
 .node a:hover { color: var(--purple) }
 .node.complete > .icon { color: var(--green) }
-.node.claude { gap: 6px }
+.node.claude { height: 57px; flex-direction: column; gap: 4px; padding: 4px }
+.model-name, .verdict { font-size: 12px; font-weight: 540; gap: 5px; white-space: nowrap }
+.verdict { color: var(--accent) }
+.verdict .icon { width: 14px; height: 14px }
+.claude .verdict { font-size: 11px }
+.claude .verdict .icon { width: 12px; height: 12px }
+.claude:has(.pink) { border-color: #774357; background: #31202c }
+.claude:has(.purple) { border-color: #6f58a7; background: #28203f }
+.level { font-size: 11px; line-height: 1.55; font-weight: 530; white-space: nowrap; flex: none; color: var(--accent) }
+.level:not(.muted) { border-radius: 5px; background: color-mix(in srgb, currentColor 10%, transparent); padding: 1px 7px }
+.level.estimate { border: 1px dashed currentColor; background: transparent; font-weight: 450 }
+.source .level { margin-left: auto; font-size: 10.5px }
+.pr-state { display: grid; gap: 4px }
+.flag { font-size: 11px; color: var(--accent); margin-left: 5px }
+.fields dd .flex { justify-content: flex-end }
+.input-pr .level { display: inline-block; margin-right: 8px }
+.input-pr .level + span { display: inline; font-size: 11px }
+.input-reasons { color: var(--soft) }
 .burst { width: 16px; height: 16px; flex: none; background: repeating-conic-gradient(#ff996e 0 12deg, transparent 13deg 30deg); border-radius: 50% }
 .node.stopped { color: var(--orange); background: #2e2425; border-color: #664733 }
 .node.replaced { color: var(--pink) }
 .spinner { width: 13px; height: 13px; flex: none; border-radius: 50%; border: 2px solid #78aeff46; border-top-color: currentColor; border-right-color: currentColor; animation: spin 1.5s linear infinite }
 @keyframes spin { to { transform: rotate(360deg) } }
 .node.current { color: var(--blue); border-color: #476b9e; background: #182840; box-shadow: 0 0 14px #5990ff14 }
-.claude.current { color: var(--purple); border-color: #6f58a7; background: #28203f }
 .branch.complete { color: var(--green); background: #142826; border-color: #265248 }
 .edge { height: 2px; color: #8e70d6; background: currentColor; position: relative }
 .edge::after { content: ""; position: absolute; right: 1px; top: -3px; border: solid transparent; border-width: 4px 0 4px 5px; border-left-color: currentColor }
@@ -174,9 +191,9 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .outcome .badge { justify-self: center }
 .pr-info a:hover { color: var(--purple) }
 .pr-row .flex { min-width: 0 }
-.pr-review, .association { display: grid; gap: 4px; justify-items: start; text-align: left; font-size: 12px }
-.pr-review span { color: var(--accent); gap: 6px }
-.pr-review .icon, .association .icon { width: 15px; height: 15px }
+.association { display: grid; gap: 4px; justify-items: start; text-align: left; font-size: 12px }
+.pr-review { display: grid; grid-template-columns: 1fr .92fr 1.13fr; gap: 8px; justify-items: start; align-items: center; font-size: 12px }
+.association .icon { width: 15px; height: 15px }
 .association { color: var(--muted) }
 .association .flex { color: var(--purple); font-weight: 550; gap: 6px; font-size: 13px }
 .association:hover span { color: var(--text) }
@@ -264,12 +281,28 @@ dialog .orange { color: var(--orange) }
     column-gap: 13px;
   }
   .project { gap: 8px }
-  .pr-row { column-gap: 12px; grid-template-columns: minmax(0,1fr) 92px 108px 150px 90px 22px }
+  .pr-row { column-gap: 10px; grid-template-columns: minmax(0,1fr) 90px 295px 135px 80px 21px }
+  .pr-review { gap: 4px }
+  .batch-row .source { padding-inline: 6px; gap: 5px }
+  .batch-row .source .level { font-size: 10px; padding-inline: 4px }
   .node { padding: 0 5px; gap: 6px }
   .release-grid { grid-template-columns: 1fr 2.6fr }
   .schedule { padding: 20px }
   .pixel-rocket { width: 68px; right: 6% }
   .release-row .badge { padding-inline: 6px; font-size: 11px }
+}
+@media (max-width: 1100px) {
+  .batch-row.columns { display: none }
+  .batch-row { --rail: minmax(0,1fr) 5% 106px 6% 104px 6% 106px; grid-template-columns: 1fr auto 24px; gap: 14px; padding-block: 18px }
+  .pipeline { grid-column: 1/-1; grid-row: 2 }
+  .batch-row .project-info { display: flex; align-items: center; gap: 12px }
+  .batch-row .project-info strong { font-size: 14px }
+  .batch-row .project-icon { width: 32px; height: 32px }
+  .outcome { display: flex; flex-direction: row-reverse; align-items: center; gap: 13px }
+  .pr-row { grid-template-columns: minmax(0,1fr) 90px 145px 90px 24px }
+  .pr-row .pr-review { display: flex; grid-area: 2 / 1 / auto / -1; gap: 16px; margin-left: 45px }
+  .pr-row.columns .pr-review { display: none }
+  .pr-row { row-gap: 8px }
 }
 @media (max-width: 1080px) {
   .search kbd { display: none }
@@ -295,15 +328,6 @@ dialog .orange { color: var(--orange) }
   .tools summary span { display: none }
   .switch button { padding-inline: 10px }
   .hero:not(.compact)::before { background: linear-gradient(90deg,#121225cc, #121225aa 31%, transparent 62%) }
-  .batch-row.columns { display: none }
-  .batch-row { --rail: minmax(0,1fr) 5% 106px 6% 104px 6% 106px; grid-template-columns: 1fr auto 24px; gap: 14px; padding-block: 18px }
-  .pipeline { grid-column: 1/-1; grid-row: 2 }
-  .batch-row .project-info { display: flex; align-items: center; gap: 12px }
-  .batch-row .project-info strong { font-size: 14px }
-  .batch-row .project-icon { width: 32px; height: 32px }
-  .outcome { display: flex; flex-direction: row-reverse; align-items: center; gap: 13px }
-  .pr-row { grid-template-columns: minmax(0,1fr) 84px 145px 90px 24px }
-  .pr-row.columns span:nth-child(3), .pr-row .pr-review { display: none }
   .metric-label { font-size: 13px; gap: 7px }
   .metric strong { font-size: 31px }
   .release-grid { grid-template-columns: 1fr 1.7fr }
@@ -357,12 +381,12 @@ dialog .orange { color: var(--orange) }
   .pr-row { grid-template-columns: minmax(0,1fr) auto 21px; row-gap: 8px; font-size: 12px }
   .pr-row .pr-info a { font-size: 13px }
   .pr-row .pr-info span { font-size: 11px }
-  .pr-row .pr-review { display: flex; gap: 10px; grid-area: 2 / 1 / auto / 3 }
+  .pr-row .pr-review { margin-left: 0; gap: 12px; grid-area: 2 / 1 / auto / -1 }
   .pr-row .more { grid-area: 1 / 3 }
-  .pr-row > :nth-child(4) { grid-area: 3 / 1 / auto / 3 }
+  .pr-row > :nth-child(4) { grid-area: 3 / 1 }
   .association { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
-  .pr-row time { grid-area: 2 / 2 / auto / 4; justify-self: end }
-  .pr-row .badge { justify-self: end }
+  .pr-row time { grid-area: 3 / 2 / auto / 4; justify-self: end }
+  .pr-row .pr-state { justify-self: end }
   .project-info strong, .pr-info a { font-size: 13px }
   .toolbar .release-title.flex { flex-direction: column; gap: 6px; align-items: flex-start }
   .release-path { gap: 5px; font-size: 11px }
@@ -381,11 +405,14 @@ dialog .orange { color: var(--orange) }
   .pipeline { grid-template-columns: 31% 5% 28% 5% 31% }
   .sources { grid-column: 1/-1; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 7px }
   .source { height: auto; align-content: start; gap: 4px 6px; padding: 9px; display: grid; grid-template-columns: 15px auto }
+  .source .level { grid-column: 1/-1; margin: 0; justify-self: start; align-self: end }
   .source .truncate { grid-column: 1/-1; white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 12px; overflow-wrap: anywhere; line-height: 1.4 }
   .join { display: none }
   .mobile-join { grid-column: 1/-1; height: 21px; display: block; width: 100%; color: #9274d4 }
   .node { font-size: 12px; gap: 5px; height: 34px }
-  .node.claude { gap: 4px }
+  .node.claude { gap: 2px; height: 47px }
+  .claude .verdict { font-size: 10px; gap: 3px }
+  .claude .model-name { font-size: 11px }
   .node .icon, .node a .icon, .burst { width: 14px; height: 14px }
   .edge { height: 1.5px }
   .ci a { gap: 3px }
@@ -435,11 +462,9 @@ dialog .orange { color: var(--orange) }
   .pr-row .pr-review span { font-size: 11px; gap: 4px }
   .pr-row time { font-size: 11px }
   .pr-row .pr-info span { overflow-wrap: anywhere }
-  .pr-row > :first-child { grid-column: span 2 }
-  .pr-row .badge { grid-column: 1; grid-row: 2; justify-self: start }
-  .pr-row .pr-review { grid-area: 2 / 1 / auto / 4; padding-left: 88px }
-  .pr-row time { grid-area: 3 / 2 / 4 / 4; justify-self: end }
-  .pr-row > :nth-child(4) { grid-area: 3 / 1 }
+  .pr-row .pr-review { flex-wrap: wrap; gap: 7px 12px }
+  .pr-row .pr-review .burst { width: 13px; height: 13px }
+  .pr-row .flag { font-size: 10px }
   .association { font-size: 11px }
   .bottom { font-size: 11px }
   .text-link { font-size: 12px }
@@ -468,7 +493,8 @@ dialog .orange { color: var(--orange) }
   #worker { gap: 6px; font-size: 11px }
   .toolbar h2 { font-size: 14px }
   .metric-label, .switch button { font-size: 11px }
-  .pr-row .pr-review { flex-wrap: wrap }
+  .pr-row .pr-review { gap: 6px }
+  .claude .verdict .icon { display: none }
   .branch .icon, .batch-row .project-icon { display: none }
   .fields, .guide { font-size: 12px; grid-template-columns: 38% 1fr }
   .dialog-actions .btn { padding-inline: 9px; font-size: 12px }
