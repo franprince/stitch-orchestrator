@@ -6,6 +6,7 @@ import { Dashboard } from "./dashboard";
 import { Loops } from "./loops";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { summarize, classify } from "./metrics";
+import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 import { GitHubLogin } from "./oauth";
@@ -228,6 +229,28 @@ test("PR titles never break out of the script", async () => {
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   expect(() => new Function(code)).not.toThrow();
+});
+
+test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
+  const latestBatches = new Function(
+    uiText("batch-map.js") + "\nreturn latestBatches;",
+  )();
+  const one = { pr: 226, sha: "one" };
+  const two = { pr: 227, sha: "two" };
+  const history = [
+    { repo, id: "manual", items: [one] },
+    { repo, id: "recovery", items: [one] },
+    { repo, id: "group", items: [one, two] },
+    { repo: "spoty-stats", id: "other", items: [one] },
+    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
+  ];
+  expect(latestBatches(history)).toEqual([
+    history[0],
+    { ...history[2], items: [two] },
+    history[3],
+  ]);
+  expect(history[2].items).toEqual([one, two]);
+  expect(history).toHaveLength(5);
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
@@ -545,7 +568,7 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
 
-test("the private PR list includes the orchestrator without enabling reviews or releases", async () => {
+test("the orchestrator offers only a manual Codex review and never queues integration", async () => {
   const { panel, send, login } = setup();
   const stopped = () => false;
   panel.loops = new Loops(
@@ -587,15 +610,73 @@ test("the private PR list includes the orchestrator without enabling reviews or 
     { repo: ownRepo, num: 32, integrated: false },
     { repo: ownRepo, num: 25, integrated: true },
   ]);
-  expect(data.rows[0].reviewAction).toBeUndefined();
+  expect(data.rows[0].reviewAction).toEqual({ kind: "codex", status: "ready" });
+  expect(data.rows[1].reviewAction).toBeUndefined();
   expect(data.prRepos).toEqual([repo, "spoty-stats", ownRepo]);
   expect(data.stamps).toMatchObject([{ repo: ownRepo }]);
   expect(data.batchRepos).not.toContain(ownRepo);
   expect(data.publish).not.toContain(ownRepo);
   expect(await (await send("")).text()).toContain(pr.title);
-  const review = { csrf: data.csrf, repo: ownRepo, pr: "32", sha };
+  const review = { csrf: data.csrf, repo: ownRepo, pr: "32", sha, batch: "" };
   expect((await send("/review", review)).status).toBe(400);
+  const path = "/codex-review";
+  expect((await setup().send(path, review)).status).toBe(403);
+  expect((await send(path, review, "null")).status).toBe(403);
+  expect((await send(path, { ...review, csrf: "bad" })).status).toBe(403);
+  for (const bad of [{ repo }, { pr: "0" }, { sha: "abc" }, { batch: "id" }])
+    expect((await send(path, { ...review, ...bad })).status).toBe(400);
+  for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }])
+    expect((await send(path, { ...review, ...stale })).status).toBe(409);
+
+  const controls = panel.worker.controls;
+  const change = (s: string) =>
+    controls.change(new URLSearchParams(s), panel.batchRepos, panel.scopes);
+  change("action=pause&revision=0");
+  expect((await send(path, review)).status).toBe(409);
+  change("action=resume&revision=1&limit=6");
+  change("action=stop&scope=" + ownRepo + "&revision=2");
+  expect((await send(path, review)).status).toBe(409);
+  change("action=start&scope=" + ownRepo + "&revision=3");
+
+  let wakes = 0;
+  panel.wake = () => wakes++;
+  const writes: unknown[] = [];
+  panel.codex.client =
+    () =>
+    async (route, method = "GET", body) => {
+      if (method === "POST") {
+        writes.push([route, body]);
+        return { id: 765, body: "@codex review" };
+      }
+      if (route === "pulls/32")
+        return {
+          number: 32,
+          state: "open",
+          draft: false,
+          labels: [],
+          base: { ref: "develop" },
+          head: {
+            ref: "stitch/filters",
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      return [];
+    };
+  const result = await (await send(path, review)).json();
+  expect(result).toMatchObject({ result: "sent", commentId: 765 });
+  expect((await send(path, review)).status).toBe(403);
+  expect((await send(path, { ...review, csrf: result.csrf })).status).toBe(409);
+  expect(writes).toEqual([["issues/32/comments", { body: "@codex review" }]]);
+  expect(panel.snapshot("").rows[0]).toMatchObject({
+    integrated: false,
+    reviewed: false,
+    reviewAction: { kind: "codex", status: "sent", commentId: 765 },
+  });
+  expect(wakes).toBe(0);
   expect(panel.worker.requests.pending(ownRepo)).toEqual([]);
+  expect(panel.worker.all()).toEqual([]);
+  expect(panel.releases.list()).toEqual([]);
 });
 
 test("only a same-origin owner can queue Loop tasks or update settings, including the orchestrator", async () => {
