@@ -2,7 +2,8 @@ import { reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
-import { blockedReview } from "./review-report";
+import { waitingOnPC } from "./pc-ci";
+import { blockedReview, mismatchedSession } from "./review-report";
 import type { Batch, Worker } from "./worker";
 
 export type Processing = {
@@ -94,7 +95,7 @@ function previousAttempt(batch: Batch, row: Pull): Processing {
           : "Claude";
     return blocked(model + " bloqueó la revisión. Se espera un cambio o una nueva revisión.");
   }
-  if (message === "La sesión de Claude no coincide.")
+  if (message === mismatchedSession)
     return blocked(message + " Se descartó el resultado para este commit.");
   if (
     batch.primaryReviews?.some((v) => v.pr === row.num && v.verdict === "manual") ||
@@ -170,6 +171,14 @@ export function processingFor({
         : publishing.includes(repo)
           ? "El proyecto está preparando una release."
           : "";
+    if (batch && waitingOnPC(batch)) {
+      if (stop) return blocked(stop);
+      return {
+        status: "active",
+        reason:
+          "CI de respaldo en la PC. Se comprueba el bloqueo de GitHub y se esperan los resultados del mismo commit.",
+      };
+    }
     if (batch && activeReasons[batch.state]) {
       if (stop) return blocked(stop);
       const reason =
@@ -187,7 +196,8 @@ export function processingFor({
           ? "GitHub registra cambios solicitados."
           : "El PR tiene una etiqueta de rechazo.",
       );
-    if (scope?.status === "sensitive" || scope?.status === "waiting") return blocked(scope.reason);
+    if (scope?.status === "sensitive") return manual(scope.reason);
+    if (scope?.status === "waiting") return blocked(scope.reason);
     const previous = held.get(repo)?.get(row.num);
     const queued =
       row.resolution?.status === "queued" ||

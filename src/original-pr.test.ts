@@ -449,19 +449,17 @@ test("PC fallback reserves only its project, even across a worker restart", asyn
   expect(planned).toEqual(["asaichi-coffee", repo]);
 });
 
-test("only an explicit review revives legacy stale PC holds on a different base", async () => {
+test("legacy approved PC holds get one automatic review on a different base", async () => {
   for (const local of [true, false]) {
     const s = fallback(local);
     s.config.base = sha("7");
     s.worker.save(s.waiting, "waiting", "Candidate or inputs stale");
     await s.worker.tick([repo]);
-    expect(s.calls).toHaveLength(0);
-    s.worker.requests.enqueue({ repo, num: 23, sha: source });
     await s.boot().tick([repo]);
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0].ci_fix).toBeUndefined();
     expect(s.latest()).toMatchObject({
-      manual: true,
+      manual: false,
       base_sha: s.config.base,
       previousPC: { run: 11, attempt: 1, base, head: source },
     });

@@ -137,8 +137,14 @@ function fixingCI(batch) {
   );
 }
 function batchStage(batch) {
-  if (active.includes(batch.state) && stopped(batch.repo))
+  if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.waitingOnPC)
+    return [
+      "CI en la PC",
+      "blue",
+      "La PC comprueba el bloqueo de GitHub y el worker espera los checks del commit aprobado.",
+    ];
   if (batch.state === "awaiting" && batch.verdict === "ok")
     return [
       "Validando base",
@@ -503,7 +509,7 @@ function progress(batch) {
       ? "complete"
       : state === "superseded"
         ? "replaced"
-        : ["hold", "waiting", "retryQueued", "recovering"].includes(state)
+        : !batch.waitingOnPC && ["hold", "waiting", "retryQueued", "recovering"].includes(state)
           ? "stopped"
           : "current";
   const merge = merged ? "complete" : state === "merging" ? "current" : "waiting";

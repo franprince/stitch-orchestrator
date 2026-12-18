@@ -241,7 +241,7 @@ test("plan rotates offset across ineligible windows and skips /files when metada
     title: "PR " + (i + 1),
     created_at: "2026-01-01T00:00:00Z",
     draft: false,
-    changed_files: i < 15 ? 50 : 1,
+    changed_files: i < 15 ? 300 : 1,
     additions: 10,
     deletions: 0,
     base: { ref: "develop" },

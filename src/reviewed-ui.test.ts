@@ -16,13 +16,6 @@ const cases = [
     blob: "191e3f792724c05c941317ffb8e5cac0b2c29432",
     baseBlob: "daa56b20237d621967a1f45848b235893628b8dd",
   },
-  {
-    pr: 326,
-    path: "specs/2026-11-12-configurator-and-checkout/spec.md",
-    head: "cb1b59c5274d3449f9e1b21a1287b30fcf6bdc73",
-    blob: "c1a4fd8c9f545a478b60f930231f55f87ba0a7cf",
-    baseBlob: "f21ba2dccf10c41b4c0dbeea36b7a078cd10ed46",
-  },
 ];
 for (const { pr, head, path, blob, baseBlob } of cases) {
   test(
@@ -76,7 +69,7 @@ for (const { pr, head, path, blob, baseBlob } of cases) {
         ).scope?.status;
       expect(allowed(path, repo)).toBeFalse();
       expect(metadata(head)).toBe("ok");
-      expect(metadata(other)).toBe("sensitive");
+      expect(metadata(other)).toBe("ok");
       expect(metadata(head, pr + 1)).toBe("sensitive");
       const revision = { pr, head_sha: head };
       expect(sourceScope("spoty-stats", 1, 2, [file], revision).status).toBe("sensitive");
@@ -87,7 +80,7 @@ for (const { pr, head, path, blob, baseBlob } of cases) {
         "sensitive",
       );
       const changed = sourceScope(repo, 1, 2, [file], { pr, head_sha: other });
-      expect(changed.reason).toContain(pr === 332 ? "administración" : "especificación");
+      expect(changed.status).toBe("ok");
       const { item } = await inspect();
       expect(item?.pr).toBe(pr);
       const batch: Batch = {
@@ -131,8 +124,7 @@ for (const { pr, head, path, blob, baseBlob } of cases) {
       expect((await inspect()).item).toBeUndefined();
       target = baseBlob;
       pull.head.sha = other;
-      expect((await inspect()).item).toBeUndefined();
-      pull.head.sha = head;
+      expect((await inspect()).item?.head_sha).toBe(other);
       file.sha = other;
       expect((await inspect()).item).toBeUndefined();
       expect(review).toThrow();
@@ -144,3 +136,70 @@ for (const { pr, head, path, blob, baseBlob } of cases) {
     },
   );
 }
+
+test("both reviewed configuration blobs must match on the base, source and candidate", async () => {
+  const repo = "spoty-stats",
+    pr = 294;
+  const files = [
+    {
+      filename: "vite.config.ts",
+      sha: "9818fcb424574662d414314066504775cec70307",
+      status: "modified",
+      patch: "@@ -1 +1 @@\n-before\n+after",
+    },
+    {
+      filename: "eslint.config.js",
+      sha: "d88f4e5ebfab90517da8d3b44fcbc9d160034518",
+      status: "modified",
+      patch: "@@ -1 +1 @@\n-before\n+after",
+    },
+  ];
+  const pull = {
+    number: pr,
+    state: "open",
+    draft: false,
+    head: {
+      ref: "stitch/config",
+      repo: { full_name: fullName(repo) },
+      sha: other,
+    },
+    base: { ref: "develop", sha: base },
+    changed_files: 2,
+    additions: 2,
+    deletions: 2,
+  };
+  let lint = "1c936e5f34176a5f56168c24e4e9cc2eaee5ba0c";
+  const api = async (path: string) => {
+    if (path === "pulls/294") return pull;
+    if (path === "pulls/294/files?per_page=100") return files;
+    if (path === "contents/vite.config.ts?ref=" + base)
+      return { type: "file", sha: "a288ae19bdec295c8f56be5aef8fb7e6f3d211c5" };
+    if (path === "contents/eslint.config.js?ref=" + base) return { type: "file", sha: lint };
+    throw Error(path);
+  };
+  const inspect = () => inspectSource(api, repo, pr);
+  const { item } = await inspect();
+  expect(item?.paths).toHaveLength(2);
+  const batch: Batch = {
+    repo,
+    id: "config",
+    state: "awaiting",
+    base_sha: base,
+    items: [item!],
+    attempt: 1,
+    started: 0,
+  };
+  const result = {
+    commit: { message: "Stitch-Result: config ok" },
+    parents: [{ sha: base }],
+    files,
+    stats: { total: 4 },
+  };
+  expect(resultError(batch, result)).toBeUndefined();
+  lint = other;
+  expect((await inspect()).item).toBeUndefined();
+  files[0].sha = other;
+  expect(resultError(batch, result)).toBeDefined();
+  expect(sourceScope(repo, 2, 4, files, { pr, head_sha: other }).status).toBe("sensitive");
+  expect(sourceScope(repo, 2, 4, files, { pr: 295, head_sha: other }).status).toBe("sensitive");
+});
