@@ -11,6 +11,7 @@
     "release": "bun src/service.ts release",
     "status": "bun src/service.ts status",
     "review": "bun src/main.ts review",
+    "review:local": "bun --no-env-file tools/review-pr.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
