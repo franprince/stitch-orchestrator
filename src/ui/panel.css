@@ -254,6 +254,14 @@ dialog[open] { animation: enter .17s ease-out }
 dialog::backdrop { background: #05050cbb; backdrop-filter: blur(5px) }
 body:has(dialog[open]) { overflow: hidden }
 .dismiss { position: absolute; top: 16px; right: 16px }
+#detail:has(.release-notes) { width: min(690px, 100% - 28px) }
+.release-notes { margin-top: 20px; border-top: 1px solid var(--line); overflow-wrap: anywhere; line-height: 1.6; font-size: 14px }
+.release-notes h4 { font-size: 14px; color: var(--soft); margin: 18px 0 6px }
+.release-notes li { margin-bottom: 8px }
+.release-notes li::marker { color: var(--purple) }
+.release-notes ul { padding-left: 20px; margin: 10px 0 18px }
+.release-notes details { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; font-size: 13px }
+.release-notes summary { cursor: pointer; font-weight: 600 }
 dialog h2 { font-size: 22px; margin: 0 26px 18px 0 }
 dialog h3 { margin-block: 24px 10px }
 dialog p { margin-top: 10px; line-height: 1.65; color: var(--soft) }

@@ -1,7 +1,12 @@
-# Handoff · 17 de diciembre de 2026
+# Handoff · 18 de diciembre de 2026
+
+## Notas de release · 18 de diciembre
+
+- Se actualizaron y verificaron las descripciones de los PRs nightly-2026-12-17 de Nihongo #275, Spoty #266, Asaichi #320 y Brave #225. Los resúmenes de esas cuatro publicaciones se redactaron en español. Las próximas se generan desde los metadatos de GitHub y conservan el idioma de origen. No se crean tags adicionales.
 
 ## Estado operativo actualizado · 17 de diciembre, noche
 
+- Los PRs de release nocturnos y manuales usan src/release-template.md y src/release-notes.ts. La tabla release_notes guarda en SQLite el detalle de la comparación por SHA que se consulta al abrir una fila en Releases. La reconstrucción del historial al arrancar solo realiza lecturas en GitHub. Ver Notas de release en README.md.
 - Los cuatro repos tienen develop como predeterminada en GitHub y como Base Branch explícita en Stitch Loop. Se verificó la regla en Context → Code y hay un archivo de política en Context → Files en cada espacio. Spoty #251–264 y Nihongo #260, #261, #263, #264, #266, #267 y #269–274 se redirigieron a develop sin cerrar PRs. La regla cubre todo PR de stitch/ del mismo repo hacia main y se reconcilia cada cinco minutos. La producción sigue en main mediante release/*.
 - Brave cambió de nombre en GitHub a franprince/video-downloader-plugin. Se verificó la identidad por ID. Conservar brave-video-downloader en las variables, el panel y SQLite. La API y las rutinas reciben el nombre canónico.
 - Dokploy tiene STITCH_ACCESS_TOKEN con clave de Google y los cuatro IDs de workspace. La API de Loop respondió con x-goog-api-key. El worker busca tareas por URL de PR y avisa tras integración en develop. Revisar en logs Stitch delivered y las tablas feedback y policies antes de reenviar un POST ambiguo. OPENAI_API_KEY queda sin uso. No copiar valores a los logs.

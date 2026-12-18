@@ -153,8 +153,37 @@ for (let i = 0; i < repos.length; i++) {
       state: i === 2 ? "skipped" : "done",
       start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
       pr: i === 2 ? undefined : 210 + i,
+      main: sha("base" + i),
+      dev: sha("head" + i),
+      sha: sha("head" + i),
     }),
   ]);
+  if (i !== 2) {
+    const entry = { sha: sha("head" + i), title: titles[i][0] };
+    queue.db.run("INSERT INTO release_notes VALUES(?,?,?,?,?)", [
+      repos[i],
+      version,
+      sha("base" + i),
+      entry.sha,
+      JSON.stringify({
+        stats: "1 commit · 1 archivo · +12 / −3 líneas",
+        commits: [entry],
+        changes: [
+          { ...entry, section: "Funcionalidades", pr: 165 + i, batch: 203 + i },
+        ],
+        files: [
+          {
+            filename: "src/example.ts",
+            status: "modified",
+            additions: 12,
+            deletions: 3,
+          },
+        ],
+        highlights: ["src/ (1)"],
+        capped: false,
+      }),
+    ]);
+  }
 }
 const samples = [
   [1, 3, 2, 6, 3, 2, 4, 1, 3, 1, 5, 2, 3, 4],
@@ -219,6 +248,14 @@ const server = Bun.serve({
         origin + "/dashboard?release=" + (ok ? "queued" : "busy"),
         303,
       );
+    }
+    if (pathname === "/dashboard/release-notes") {
+      const q = new URL(req.url).searchParams;
+      const notes = panel.releases.notes(
+        q.get("repo") ?? "",
+        q.get("version") ?? "",
+      );
+      return Response.json(notes, { status: notes ? 200 : 404 });
     }
     const data = panel.snapshot(csrf);
     if (pathname === "/dashboard/data") return Response.json(data);

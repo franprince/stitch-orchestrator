@@ -706,6 +706,53 @@ function prDetail(r) {
   }
   showDetail(r.repo + " #" + r.num, ...content);
 }
+async function releaseNotes(x, target) {
+  const base = "https://github.com/franprince/" + githubRepo(x.repo);
+  function ref(path, title) {
+    const a = el("a", "", title);
+    a.href = base + path;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  }
+  const commit = sha => ref("/commit/" + sha, sha.slice(0, 8));
+  const pull = n => ref("/pull/" + n, "#" + n);
+  try {
+    const query = new URLSearchParams({repo: x.repo, version: x.version});
+    const response = await fetch("/dashboard/release-notes?" + query, {
+      cache: "no-store", signal: AbortSignal.timeout(15000),
+    });
+    if (response.status === 401) {
+      target.textContent = "Volvé a iniciar sesión para ver las notas.";
+      return;
+    }
+    if (!response.ok) throw Error();
+    const notes = await response.json();
+    target.replaceChildren(el("h3", "", "Cambios incluidos"), el("p", "", notes.stats));
+    target.append(ref("/compare/" + x.main + "..." + x.sha, "Comparar los cambios en GitHub ↗"));
+    const categories = new Map();
+    for (const c of notes.changes) {
+      if (!categories.has(c.section)) categories.set(c.section, el("ul"));
+      const row = el("li", "", c.pr ? pull(c.pr) : commit(c.sha));
+      if (c.batch) row.append(" mediante ", pull(c.batch));
+      row.append(" · ", c.title);
+      if (c.detail) row.append(el("p", "", c.detail));
+      categories.get(c.section).append(row);
+    }
+    for (const [name, rows] of categories) target.append(el("h4", "", name), rows);
+    const log = el("ul");
+    for (const c of notes.commits) log.append(el("li", "", commit(c.sha), " · ", c.title));
+    target.append(el("details", "", el("summary", "", "Historial de commits (" + notes.commits.length + ")"), log));
+    const files = el("ul");
+    for (const f of notes.files) {
+      const path = (f.previous_filename ? f.previous_filename + " → " : "") + f.filename;
+      files.append(el("li", "", path, span("muted", " · +" + f.additions + " / −" + f.deletions)));
+    }
+    target.append(el("details", "", el("summary", "", notes.capped ? "Primeros 300 archivos" : "Archivos (" + notes.files.length + ")"), files));
+  } catch {
+    target.replaceChildren(el("p", "", "Notas locales no disponibles."),ref("/compare/" + x.main + "..." + x.sha, "Ver los cambios en GitHub ↗"));
+  }
+}
 function releaseDetail(x) {
   const content = [
     badge(releaseStates[x.state]),
@@ -717,6 +764,12 @@ function releaseDetail(x) {
     ),
   ];
   if (x.message) content.push(el("p", "", x.message));
+  if (x.pr && x.main && x.sha) {
+    const notes = div("release-notes", "Cargando cambios…");
+    notes.setAttribute("aria-live", "polite");
+    content.push(notes);
+    void releaseNotes(x, notes);
+  }
   showDetail(x.repo, ...content);
 }
 function releaseRow(repo, x) {

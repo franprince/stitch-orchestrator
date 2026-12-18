@@ -1,6 +1,7 @@
 *
 !src/
 !src/*.ts
+!src/release-template.md
 !src/ui/
 !src/ui/**
 src/*.test.ts

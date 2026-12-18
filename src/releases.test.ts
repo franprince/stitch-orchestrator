@@ -2,19 +2,33 @@ import { expect, test } from "bun:test";
 import { Queue } from "./queue";
 import { Releases, nightly, monitor, gate } from "./releases";
 const repo = "nihongo-renshuu";
+const dev = "d".repeat(40),
+  base = "a".repeat(40);
+const range = {
+  ahead_by: 1,
+  behind_by: 0,
+  files: [],
+  commits: [
+    {
+      sha: dev,
+      commit: { message: "feat: new exercise" },
+      parents: [{ sha: base }],
+    },
+  ],
+};
 const date = new Date("2026-12-18T02:00:00Z");
 const x = {
   repo,
   version: "nightly-2026-12-17",
   state: "checking",
   start: date.getTime(),
-  sha: "dev",
+  sha: dev,
   merge: "merged",
 } as const;
 const run = {
   id: 12,
   created_at: date.toISOString(),
-  head_sha: "dev",
+  head_sha: dev,
   head_branch: "release/" + x.version,
   event: "pull_request",
   status: "completed",
@@ -42,17 +56,17 @@ test("manual override queues immediately and uses the same CI gate", async () =>
   const r = new Releases(new Queue().db, () => async (path, method, body) => {
     if (method) writes.push([path, body]);
     if (path.startsWith("branches/"))
-      return { commit: { sha: path.endsWith("main") ? "base" : "dev" } };
-    if (path.startsWith("compare")) return { ahead_by: 1, behind_by: 0 };
+      return { commit: { sha: path.endsWith("main") ? base : dev } };
+    if (path.startsWith("compare")) return range;
     if (path.startsWith("actions/workflows")) return { state: "active" };
-    if (path === "git/refs") return { object: { sha: "dev" } };
+    if (path === "git/refs") return { object: { sha: dev } };
     if (path === "pulls") return { number: 42 };
     if (path === "pulls/42")
       return {
         state: "open",
-        base: { ref: "main", sha: "base" },
+        base: { ref: "main", sha: base },
         head: {
-          sha: "dev",
+          sha: dev,
           repo: { full_name: "franprince/" + repo },
           ref: "release/manual-1",
         },
@@ -63,7 +77,7 @@ test("manual override queues immediately and uses the same CI gate", async () =>
       return { workflow_runs: [{ ...run, head_branch: "release/manual-1" }] };
     if (path.includes("/jobs?"))
       return {
-        jobs: [{ name: "Verify", head_sha: "dev", conclusion: "success" }],
+        jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
       };
     if (path.endsWith("/merge")) return { merged: true, sha: "merged" };
     return [];
@@ -74,15 +88,20 @@ test("manual override queues immediately and uses the same CI gate", async () =>
   await r.tick([repo], now);
   expect(writes[0][1]).toEqual({
     ref: "refs/heads/release/manual-1",
-    sha: "dev",
+    sha: dev,
   });
   expect(writes[1][1]).toMatchObject({
     head: "release/manual-1",
     base: "main",
   });
+  expect(writes[1][1].body).toContain("new exercise");
+  expect(writes[1][1].body).toContain("## Cambios incluidos");
+  expect(writes[1][1].body).toContain("## Validación y publicación");
+  expect(writes[1][1].body).toContain(base + "..." + dev);
+  expect(r.notes(repo, "manual-1")?.commits).toHaveLength(1);
   expect(writes[2]).toEqual([
     "pulls/42/merge",
-    { sha: "dev", merge_method: "merge" },
+    { sha: dev, merge_method: "merge" },
   ]);
   expect(r.list()[0].state).toBe("monitoring");
 });
@@ -104,7 +123,7 @@ test("ignore unrelated CI; failed, skipped and absent jobs never pass", async ()
   expect(
     await gate(x, async () => ({
       workflow_runs: [run],
-      jobs: [{ name: "Verify", head_sha: "dev", conclusion: "skipped" }],
+      jobs: [{ name: "Verify", head_sha: dev, conclusion: "skipped" }],
     })),
   ).toBe("blocked");
 });
@@ -178,7 +197,7 @@ test("a concurrent change to main blocks the release before merge", async () => 
       base: { ref: "main", sha: "new" },
       head: {
         repo: { full_name: "franprince/" + repo },
-        sha: "dev",
+        sha: dev,
         ref: "release/" + x.version,
       },
       state: "open",
@@ -222,8 +241,8 @@ test("a pause between branch creation and release PR does not repeat the write, 
   const release = new Releases(db, () => async (path, method) => {
     if (method) writes.push(path);
     if (path.startsWith("branches/"))
-      return { commit: { sha: path === "branches/main" ? "main" : "dev" } };
-    if (path.startsWith("compare/")) return { ahead_by: 1, behind_by: 0 };
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
     if (path.startsWith("actions/workflows/")) return { state: "active" };
     if (path === "git/refs") {
       release.controls.change(
@@ -232,7 +251,7 @@ test("a pause between branch creation and release PR does not repeat the write, 
         [repo],
         +date,
       );
-      return { object: { sha: "dev" } };
+      return { object: { sha: dev } };
     }
     if (path === "pulls") return { number: 9 };
     return [];
@@ -251,4 +270,74 @@ test("a pause between branch creation and release PR does not repeat the write, 
   await release.tick([repo], new Date(later));
   expect(writes).toEqual(["git/refs", "pulls"]);
   expect(release.list()[0].state).toBe("checking");
+});
+
+test("retry a nightly description after restart without creating the release branch twice", async () => {
+  const db = new Queue().db;
+  const writes: string[] = [];
+  const client = () => async (path: string, method?: string, body?: any) => {
+    if (method) writes.push(path);
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: dev } };
+    if (path.startsWith("compare/"))
+      return writes.length ? range : { ...range, commits: [] };
+    if (path === "pulls") {
+      expect(body.body).toContain(x.version);
+      expect(body.body).toContain("feat: new exercise");
+      return { number: 33 };
+    }
+    return [];
+  };
+  const first = new Releases(db, client);
+  await first.tick([repo], date);
+  expect(first.list()[0].resumeCreation).toBe("pull");
+  expect(first.notes(repo, x.version)).toBeNull();
+  const next = new Releases(db, client);
+  await next.tick([repo], date);
+  expect(writes).toEqual(["git/refs", "pulls"]);
+  expect(next.list()[0].state).toBe("checking");
+  expect(next.notes(repo, x.version)?.changes[0].title).toContain(
+    "new exercise",
+  );
+});
+test("reconstruct historical notes with reads only, once per pinned range", async () => {
+  const db = new Queue().db;
+  const reads: string[] = [];
+  const scheduler = new Releases(db, () => async (path, method) => {
+    if (method) throw Error("unexpected write");
+    reads.push(path);
+    return range;
+  });
+  scheduler.enqueue(repo, x.version, date);
+  scheduler.save({ ...x, main: base, dev, pr: 9 }, "done");
+  await scheduler.loadHistory([repo]);
+  await scheduler.loadHistory([repo]);
+  expect(reads).toEqual([
+    "compare/" + base + "..." + dev + "?per_page=100&page=1",
+  ]);
+  expect(scheduler.notes(repo, x.version)?.commits).toHaveLength(1);
+  scheduler.save({ ...x, main: "e".repeat(40), dev, pr: 9 }, "done");
+  expect(scheduler.notes(repo, x.version)).toBeNull();
+});
+test("a moving candidate blocks publication after preparing the description", async () => {
+  const writes: string[] = [];
+  const release = new Releases(new Queue().db, () => async (path, method) => {
+    if (method) writes.push(path);
+    if (path.startsWith("branches/release/"))
+      return { commit: { sha: "c".repeat(40) } };
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: dev } };
+    return [];
+  });
+  await release.tick([repo], date);
+  expect(writes).toEqual(["git/refs"]);
+  expect(release.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Branches moved while preparing notes",
+  });
 });

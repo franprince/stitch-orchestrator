@@ -150,8 +150,10 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && additions.length) void onboard();
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
-  if (process.env.GITHUB_TOKEN && panel.login.ready)
+  if (process.env.GITHUB_TOKEN && panel.login.ready) {
     void panel.metrics.poll(enabled, stopped);
+    void releases.loadHistory(releaseRepos);
+  }
   Bun.serve({
     maxRequestBodySize: 4096,
     hostname: "0.0.0.0",

@@ -405,3 +405,38 @@ test("full pause persists, blocks manual releases, and respects individual scope
   await control("start", repo);
   expect((await state()).stopped).toEqual([]);
 });
+
+test("release notes are loaded on demand within the signed-in project's scope", async () => {
+  const { panel, send, login } = setup();
+  const db = panel.worker.q.db;
+  const path = "/release-notes?version=v1&repo=";
+  for (const name of [repo, "not-enabled"]) {
+    db.run("INSERT INTO releases VALUES(?,?,?)", [
+      name,
+      "v1",
+      JSON.stringify({
+        repo: name,
+        version: "v1",
+        state: "done",
+        main: "base",
+        sha: "head",
+        pr: 1,
+      }),
+    ]);
+    db.run("INSERT INTO release_notes VALUES(?,?,?,?,?)", [
+      name,
+      "v1",
+      "base",
+      "head",
+      JSON.stringify({ stats: "private notes" }),
+    ]);
+  }
+  expect((await send(path + repo)).status).toBe(401);
+  await login();
+  expect((await send(path + "not-enabled")).status).toBe(404);
+  expect((await send(path + "spoty-stats")).status).toBe(404);
+  const r = await send(path + repo);
+  expect(r.headers.get("cache-control")).toContain("no-store");
+  expect(await r.json()).toEqual({ stats: "private notes" });
+  expect(await (await send("/data")).text()).not.toContain("private notes");
+});

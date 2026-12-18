@@ -85,6 +85,16 @@ export class Dashboard {
         .get("cookie")
         ?.match(/(?:^|;\s*)__Host-stitch=([a-f0-9]{64})(?:;|$)/)?.[1] || "";
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/release-notes") {
+      if (!session) return respond("", 401);
+      const repo = u.searchParams.get("repo") ?? "";
+      const version = u.searchParams.get("version") ?? "";
+      if (!this.repos.includes(repo)) return respond("", 404);
+      const notes = this.releases.notes(repo, version);
+      if (!notes) return respond("", 404);
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json(notes, { headers });
+    }
     if (
       req.method === "GET" &&
       (path === "/dashboard" || path === "/dashboard/data")

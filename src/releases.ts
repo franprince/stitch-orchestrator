@@ -1,3 +1,9 @@
+import {
+  buildNotes,
+  comparison,
+  renderNotes,
+  type Notes,
+} from "./release-notes";
 import { ReviewControls } from "./quota";
 import type { Database } from "bun:sqlite";
 import { github, type API } from "./github";
@@ -133,6 +139,54 @@ export class Releases {
     db.exec(
       "CREATE TABLE IF NOT EXISTS releases(repo TEXT,version TEXT,data TEXT,PRIMARY KEY(repo,version))",
     );
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS release_notes(repo TEXT,version TEXT,base TEXT,head TEXT,notes TEXT NOT NULL,PRIMARY KEY(repo,version))",
+    );
+  }
+  notes(repo: Repo, version: string) {
+    const row = this.db
+      .query<{ notes: string }, [string, string]>(
+        "SELECT n.notes FROM release_notes n JOIN releases r USING(repo,version) WHERE n.repo=? AND n.version=? AND n.base=json_extract(r.data,'$.main') AND n.head=json_extract(r.data,'$.sha')",
+      )
+      .get(repo, version);
+    return row ? (JSON.parse(row.notes) as Notes) : null;
+  }
+  private async describe(x: Release, api: API, first?: any) {
+    const { repo, version, dev, main, sha } = x;
+    if (!dev || !main || !sha) throw Error("Missing release references");
+    const cached = this.notes(repo, version);
+    if (cached) return cached;
+    const notes = await buildNotes(
+      { repo, version, main, dev, sha },
+      api,
+      first,
+    );
+    this.db.run("INSERT OR REPLACE INTO release_notes VALUES(?,?,?,?,?)", [
+      repo,
+      version,
+      main,
+      sha,
+      JSON.stringify(notes),
+    ]);
+    console.log("Release notes", repo, version, notes.stats);
+    return notes;
+  }
+  // Older releases retain all three pinned SHAs. Rebuild only the local
+  // dashboard cache, without making edits to historical PRs on GitHub.
+  async loadHistory(repos: Repo[]) {
+    const all = this.list();
+    for (const repo of repos) {
+      for (const x of all
+        .filter((x) => x.repo === repo && x.pr && x.main && x.dev && x.sha)
+        .slice(0, 12)) {
+        if (this.controls.stopped(repo)) break;
+        try {
+          await this.describe(x, this.client(repo));
+        } catch {
+          console.warn("Release history unavailable", repo, x.version);
+        }
+      }
+    }
   }
   list() {
     return this.db
@@ -183,11 +237,15 @@ export class Releases {
       repo = fullName(x.repo);
     if (this.controls.elapsed(x.repo, x.start, now) > 3 * 3600000)
       return this.save(x, "blocked", "Timeout in " + x.state);
+    let first;
     if (x.state === "queued") {
       const dev = (await api("branches/develop")).commit.sha,
         main = (await api("branches/main")).commit.sha;
-      const diff = await api("compare/" + main + "..." + dev + "?per_page=1");
-      if (!diff.ahead_by) return this.save(x, "skipped", "No changes");
+      const diff = await api(comparison(main, dev));
+      if (!Number.isSafeInteger(diff.ahead_by) || diff.ahead_by < 0)
+        throw Error("Invalid release comparison");
+      if (!diff.behind_by) first = diff;
+      if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes");
       const open = await api("pulls?base=main&state=open&per_page=100");
       if (
         open.length >= 100 ||
@@ -245,6 +303,29 @@ export class Releases {
         x.resumeCreation = "pull";
         if (this.controls.stopped(x.repo)) return this.save(x, "creating");
       }
+      // A read failure is retryable. The branch already exists, so resume
+      // here after a pause, restart or paginated comparison failure.
+      this.save(x, "creating");
+      const notes = await this.describe(x, api, first);
+      if (this.controls.stopped(x.repo)) return;
+      const body = renderNotes(
+        {
+          repo: x.repo,
+          version: x.version,
+          main: main!,
+          dev: dev!,
+          sha: x.sha!,
+        },
+        notes,
+      );
+      // Do not publish a description for a branch that moved during collection.
+      if (
+        (await api("branches/main")).commit.sha !== main ||
+        (await api("branches/develop")).commit.sha !== dev ||
+        (await api("branches/" + branch)).commit.sha !== x.sha
+      )
+        return this.save(x, "blocked", "Branches moved while preparing notes");
+      if (this.controls.stopped(x.repo)) return;
       // Persist an ambiguous in-flight write as non-retryable.
       delete x.resumeCreation;
       this.save(x, "creating");
@@ -252,10 +333,7 @@ export class Releases {
         base: "main",
         head: branch,
         title: "Release " + x.version,
-        body:
-          "Release from develop at " +
-          dev +
-          ". Production requires passing CI.",
+        body,
       });
       x.pr = p.number;
       return this.save(x, "checking");
