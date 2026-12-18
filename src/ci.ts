@@ -43,7 +43,7 @@ export function actionsRunUrl(
   return undefined;
 }
 type RunTarget = { repo: Repo; sha?: string; branch: string };
-async function latestRun(
+export async function latestRun(
   x: RunTarget & { start?: number; pr?: number },
   api: API,
 ) {
