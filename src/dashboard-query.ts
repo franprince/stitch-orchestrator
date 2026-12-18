@@ -1,3 +1,4 @@
+import type { BlockResolutions } from "./block-resolution";
 import type { classify, batchSummaries } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
@@ -11,6 +12,7 @@ export type ReviewAction = {
   previous?: { sha: string; commentId: number; requested: number };
 };
 export type ClassifiedRow = ReturnType<typeof classify>[number] & {
+  resolution?: ReturnType<BlockResolutions["action"]>;
   reviewAction?: ReviewAction;
   canMerge?: boolean;
   processing?: Processing;
@@ -156,6 +158,7 @@ function verdictKey(
     | undefined,
   enabledRepos?: ReadonlySet<string>,
 ): string {
+  if (b?.astra === "manual") return "manual";
   if (!b && item?.codexReview === "RUNNING") return "pending";
   if (
     !b &&
@@ -191,13 +194,15 @@ function matchesReview(
   filters: { model: string; verdict: string; level: string },
   enabledRepos?: ReadonlySet<string>,
 ): boolean {
-  const reviewer = fixingCI(b)
-    ? "opus"
-    : !b && hasCodex(item)
-      ? "codex"
-      : b?.cli || b?.cloud
-        ? item?.primary?.model
-        : b?.review?.model;
+  const reviewer = b?.astra
+    ? "astra"
+    : fixingCI(b)
+      ? "opus"
+      : !b && hasCodex(item)
+        ? "codex"
+        : b?.cli || b?.cloud
+          ? item?.primary?.model
+          : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
   if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict)
     return false;
@@ -232,7 +237,9 @@ export function enrichBatch(
         ...(includeDetail && sameSha && r?.batchId
           ? { latestBatchId: r.batchId }
           : {}),
-        ...(includeDetail && sameSha && r && r.batchId === batch.id
+        ...(r &&
+        ((includeDetail && sameSha && r.batchId === batch.id) ||
+          r.resolution?.batch === batch.id)
           ? { prRow: r }
           : {}),
       };
@@ -377,7 +384,14 @@ export function queryBatches(
       )
     )
       return false;
-    if (
+    if (stage === "observing" || stage === "discarded") {
+      if (
+        !b.recovery?.some(
+          (x) => x.status === stage && b.items.some((i) => i.pr === x.pr),
+        )
+      )
+        return false;
+    } else if (
       stage === "active"
         ? !ACTIVE_STATES.has(b.state)
         : stage && b.state !== stage
@@ -395,6 +409,7 @@ export function queryBatches(
       b.repo,
       b.id,
       b.review?.model,
+      b.astra ? "astra" : "",
       b.pr ? "#" + b.pr : "",
       b.previous_pr ? "#" + b.previous_pr : "",
     ];
