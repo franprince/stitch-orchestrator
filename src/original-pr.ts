@@ -144,6 +144,7 @@ async function prepareCI(api: API, b: Batch, p: any) {
       pr: p.number,
     },
     api,
+    b.previousPC,
   );
   if (typeof after !== "number") return after;
   await prepareLabel(api, p);

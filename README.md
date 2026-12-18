@@ -42,6 +42,10 @@ El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para 
 
 Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos, las releases y los PRs sin revisión quedan fuera del respaldo.
 
+Mientras la PC comprueba un PR original, los demás proyectos pueden avanzar. El mismo proyecto espera antes de iniciar otro lote, hasta dos horas desde el pedido de CI, sin contar las pausas. Si `develop` avanza durante el CI, el worker puede volver a revisar el mismo commit aprobado una vez por cada base nueva. Exige otra revisión y una ejecución nueva con todos los checks. El intento de GitHub que no arrancó y los jobs de PC que quedaron en cola sobre la base anterior dejan de bloquear esa revisión. Un fallo de tests sigue requiriendo corrección.
+
+Para los lotes anteriores que quedaron en **En espera automática** por `Candidate or inputs stale`, usá **Nueva revisión** sobre el PR vigente. El worker comprueba que cambió la base y que el intento anterior corresponde al mismo PR y commit antes de descartar la espera del CI anterior.
+
 En **Lotes**, abrí el detalle del lote y elegí **Integración → Reintentar CI** cuando un intento haya fallado o se haya cancelado y el lote esté en espera por CI. El worker comprueba que la revisión siga vigente, que no haya otro intento en curso y que sigan iguales los PRs, el commit y la base. Vuelve a solicitar los checks en GitHub sobre el mismo PR. Si el nuevo intento queda bloqueado por facturación en un repositorio privado, se aplica el mismo respaldo en la PC. Si se pierde la respuesta de GitHub, revisá Actions. El worker conserva el identificador del intento anterior para evitar duplicados.
 
 ## Corrección de CI
