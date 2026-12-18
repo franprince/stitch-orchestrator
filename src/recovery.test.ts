@@ -118,11 +118,28 @@ test("no waiver for missing production code, wrong session or explicit block", a
     "abc ok",
     "abc blocked",
   );
-  await w.recover(b, proof);
+  const blocked = await w.recover(b, proof);
+  expect(blocked.ok).toBeFalse();
+  expect(blocked.code).toBe("invalid-result");
+  expect(blocked.reason).toContain("bloqueó");
   expect(b.state).toBe("hold");
   expect(resultError(b, original)).toContain("bloqueó");
   b.session = "cse_wrong";
   expect(resultError(b, original)).toContain("sesión");
+});
+test("recover returns explicit Spanish reasons for precondition failures and ok on valid proof", async () => {
+  const { w, b } = setup();
+  const ok = await w.recover(b, proof);
+  expect(ok).toEqual({ ok: true, code: "requeued" });
+  const notHold = await w.recover(b, proof);
+  expect(notHold.ok).toBeFalse();
+  expect(notHold.code).toBe("not-hold");
+  expect(notHold.reason).toContain("en pausa");
+  b.state = "hold";
+  b.pr = 99;
+  const hasPr = await w.recover(b, proof);
+  expect(hasPr).toMatchObject({ ok: false, code: "has-pr" });
+  expect(hasPr.reason).toContain("PR de integración");
 });
 
 test("recovery and reviewVerdict use structured reason codes while keeping legacy fallback", async () => {

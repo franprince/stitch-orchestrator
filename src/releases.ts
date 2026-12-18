@@ -9,7 +9,7 @@ import type { ReleaseReason } from "./reasons";
 import type { Database } from "bun:sqlite";
 import { github, type API } from "./github";
 import { fullName, builtins, type Repo } from "./queue";
-import { actionsGate, workflows } from "./ci";
+import { actionsGate, actionsRunUrl, workflows } from "./ci";
 
 const zone = "America/Argentina/Buenos_Aires";
 export function nightly(now: Date) {
@@ -41,7 +41,13 @@ type Release = {
   merge?: string;
   resumeCreation?: "sync" | "pull";
   message?: string;
+  ciUrl?: string;
   reason?: ReleaseReason;
+};
+export type MonitorResult = {
+  state: "monitoring" | "done" | "failed" | "blocked";
+  detail?: string;
+  runUrl?: string;
 };
 const terminal = ["done", "skipped", "failed", "blocked"];
 export const publishing = (release: Release) =>
@@ -49,7 +55,7 @@ export const publishing = (release: Release) =>
 export function gate(x: Release, api: API) {
   return actionsGate({ ...x, branch: "release/" + x.version }, api);
 }
-export async function monitor(x: Release, api: API) {
+export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const merged = x.merge!;
   const list = await api(
     "actions/runs?event=push&head_sha=" + merged + "&per_page=100",
@@ -58,45 +64,85 @@ export async function monitor(x: Release, api: API) {
     (r: any) =>
       r.head_sha === merged && r.event === "push" && r.head_branch === "main",
   );
-  if (
-    runs.some((r: any) =>
-      ["failure", "cancelled", "timed_out"].includes(r.conclusion),
-    )
-  )
-    return "failed";
-  if (x.repo === "asaichi-coffee")
+  const failedRun = runs.find((r: any) =>
+    ["failure", "cancelled", "timed_out"].includes(r.conclusion),
+  );
+  if (failedRun) {
+    const wf =
+      failedRun.path?.replace(/^\.github\/workflows\//, "") || "Actions";
+    const runUrl = actionsRunUrl(x.repo, failedRun);
+    let failing: string[] = [];
+    if (failedRun.id) {
+      try {
+        const jobs = await api(
+          "actions/runs/" + failedRun.id + "/jobs?per_page=100",
+        );
+        failing = (jobs?.jobs ?? [])
+          .filter((j: any) =>
+            ["failure", "cancelled", "timed_out"].includes(j.conclusion),
+          )
+          .map((j: any) => j.name)
+          .filter((n: any) => typeof n === "string" && n);
+      } catch {}
+    }
+    const detail = failing.length
+      ? `Falló ${wf} en ${failing.join(", ")} (${failedRun.conclusion}).`
+      : `Falló el workflow ${wf} (${failedRun.conclusion}).`;
+    return { state: "failed", detail, runUrl };
+  }
+  if (x.repo === "asaichi-coffee") {
+    const smoke = runs.find(
+      (r: any) =>
+        r.path === ".github/workflows/post-deploy-smoke.yml" &&
+        r.conclusion === "success",
+    );
     return ["checks.yml", "post-deploy-smoke.yml"].every((file) =>
       runs.some(
         (r: any) =>
           r.path === ".github/workflows/" + file && r.conclusion === "success",
       ),
     )
-      ? "done"
-      : "monitoring";
+      ? { state: "done", runUrl: actionsRunUrl(x.repo, smoke) }
+      : { state: "monitoring" };
+  }
   if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
     const file = workflows[x.repo];
     const run = runs.find(
       (r: any) =>
         r.path === ".github/workflows/" + file && r.conclusion === "success",
     );
-    if (!run) return "monitoring";
+    if (!run) return { state: "monitoring" };
+    const runUrl = actionsRunUrl(x.repo, run);
     const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+    const allJobs = jobs?.jobs ?? [];
     const expected =
       x.repo === "brave-video-downloader"
         ? ["Koma tests", "Publish Koma"]
         : ["verify", "Production health"];
-    return expected.every((name) =>
-      jobs.jobs.some(
+    const missing: string[] = [];
+    for (const name of expected) {
+      const passed = allJobs.some(
         (j: any) =>
-          j.head_sha === merged &&
-          j.name === name &&
-          j.conclusion === "success",
-      ),
-    )
-      ? "done"
-      : "blocked";
+          j.head_sha === merged && j.name === name && j.conclusion === "success",
+      );
+      if (!passed) {
+        const seen = allJobs.find(
+          (j: any) => j.head_sha === merged && j.name === name,
+        );
+        missing.push(
+          seen?.conclusion ? `${name} (${seen.conclusion})` : `${name} (ausente)`,
+        );
+      }
+    }
+    return missing.length
+      ? {
+          state: "blocked",
+          detail: `Faltan jobs requeridos en ${file}: ${missing.join(", ")}.`,
+          runUrl,
+        }
+      : { state: "done", runUrl };
   }
-  if (x.repo !== "nihongo-renshuu") return "monitoring";
+  if (x.repo !== "nihongo-renshuu") return { state: "monitoring" };
   const tip = await api("commits/main");
   if (
     tip.sha !== merged &&
@@ -106,10 +152,21 @@ export async function monitor(x: Release, api: API) {
       tip.commit.message.startsWith("chore(release):")
     )
   )
-    return "blocked";
+    return {
+      state: "blocked",
+      detail: `Commit inesperado en main (${String(tip.sha).slice(0, 7)}).`,
+    };
   const statuses = await api("commits/" + tip.sha + "/status");
   const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
-  if (["failure", "error"].includes(vercel?.state)) return "failed";
+  if (["failure", "error"].includes(vercel?.state))
+    return {
+      state: "failed",
+      detail: `Falló el deploy de Vercel (${vercel.state}${vercel.description ? ": " + vercel.description : ""}).`,
+    };
+  const releaseRun = runs.find(
+    (r: any) =>
+      r.path === ".github/workflows/release.yml" && r.conclusion === "success",
+  );
   if (
     !["ci.yml", "release.yml"].every((file) =>
       runs.some(
@@ -118,19 +175,25 @@ export async function monitor(x: Release, api: API) {
       ),
     )
   )
-    return "monitoring";
+    return { state: "monitoring" };
+  const runUrl = actionsRunUrl(x.repo, releaseRun);
   const deployments = await api(
     "deployments?environment=Production&sha=" + tip.sha,
   );
   const prod = deployments.find(
     (d: any) => d.sha === tip.sha && d.environment === "Production",
   );
-  if (!prod) return "monitoring";
+  if (!prod) return { state: "monitoring", runUrl };
   const [latest] = await api("deployments/" + prod.id + "/statuses");
-  if (["error", "failure"].includes(latest?.state)) return "failed";
+  if (["error", "failure"].includes(latest?.state))
+    return {
+      state: "failed",
+      detail: `Falló el deploy de Vercel en Production (${latest.state}${latest.description ? ": " + latest.description : ""}).`,
+      runUrl,
+    };
   return latest?.state === "success" && latest.creator?.login === "vercel[bot]"
-    ? "done"
-    : "monitoring";
+    ? { state: "done", runUrl }
+    : { state: "monitoring", runUrl };
 }
 export class Releases {
   readonly controls: ReviewControls;
@@ -428,12 +491,21 @@ export class Releases {
         { code: "creation_interrupted" },
       );
     if (x.state === "monitoring") {
-      const state = await monitor(x, api);
-      if (state !== "monitoring")
-        this.save(x, state, "Production deployment " + state, {
-          code: "production_deployment",
-          params: { state },
-        });
+      const res = await monitor(x, api);
+      if (res.runUrl) x.ciUrl = res.runUrl;
+      if (res.state !== "monitoring")
+        this.save(
+          x,
+          res.state,
+          res.detail || "Production deployment " + res.state,
+          {
+            code: "production_deployment",
+            params: {
+              state: res.state,
+              ...(res.detail ? { detail: res.detail } : {}),
+            },
+          },
+        );
       return;
     }
     const p = await api("pulls/" + x.pr);
@@ -455,13 +527,17 @@ export class Releases {
         code: "base_or_pr_changed",
       });
     const verdict = await gate(x, api);
-    if (verdict === "failed" || verdict === "blocked")
-      return this.save(x, verdict, "Release CI", {
+    if (verdict.runUrl) x.ciUrl = verdict.runUrl;
+    if (verdict.state === "failed" || verdict.state === "blocked")
+      return this.save(x, verdict.state, verdict.detail || "Release CI", {
         code: "release_ci",
-        params: { state: verdict },
+        params: {
+          state: verdict.state,
+          ...(verdict.detail ? { detail: verdict.detail } : {}),
+        },
       });
     if (
-      verdict !== "green" ||
+      verdict.state !== "green" ||
       p.mergeable !== true ||
       p.mergeable_state !== "clean"
     )

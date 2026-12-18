@@ -140,17 +140,20 @@ export function recheckExisting(b: Batch) {
       "merge_declined",
       "ci_state_changed",
     ].includes(b.reason.code);
-  return [
-    pcWait,
-    retryWait,
-    "CI timeout",
-    "Too many checks",
-    "External or infrastructure failure",
-    "Required CI unavailable",
-    "Missing Opus routine",
-    "Merge declined",
-    "Cambió el estado del CI durante la espera. Revisar el PR.",
-  ].includes(b.message ?? "");
+  const m = b.message ?? "";
+  return (
+    [
+      pcWait,
+      retryWait,
+      "CI timeout",
+      "Too many checks",
+      "External or infrastructure failure",
+      "Required CI unavailable",
+      "Missing Opus routine",
+      "Merge declined",
+      "Cambió el estado del CI durante la espera. Revisar el PR.",
+    ].includes(m) || m.startsWith("Required CI unavailable")
+  );
 }
 function canReplace(b: Batch) {
   if (!b.pr) return true;
@@ -160,12 +163,15 @@ function canReplace(b: Batch) {
       "candidate_or_inputs_stale",
       "inputs_changed",
     ].includes(b.reason.code);
-  return [
-    "CI failed twice",
-    "Candidate or inputs stale",
-    "Inputs changed",
-    baseChangedDuringCI,
-  ].includes(b.message ?? "");
+  const m = b.message ?? "";
+  return (
+    [
+      "CI failed twice",
+      "Candidate or inputs stale",
+      "Inputs changed",
+      baseChangedDuringCI,
+    ].includes(m) || m.startsWith("CI failed twice")
+  );
 }
 export async function integrationReady(api: API, b: Batch, prior?: Batch) {
   if (b.direct?.ci?.pending) return false;
@@ -251,9 +257,8 @@ export function recoverable(b: Batch) {
   if (m === mismatchedSession)
     return (
       !!b.session &&
-      !b.head &&
       !b.pr &&
-      !b.reviewVerdict &&
+      (!b.reviewVerdict || b.reviewVerdict === "unknown") &&
       (!b.previous_pr ||
         (b.attempt === 2 &&
           b.items.length === 1 &&
@@ -274,6 +279,7 @@ export function recoverable(b: Batch) {
       "Cambió el test cuya equivalencia se había verificado.",
       "Cambió un PR o el test revisado. Se requiere otra inspección.",
     ].includes(m) ||
+    m.startsWith("CI failed twice") ||
     m.startsWith("Faltan archivos del lote") ||
     m.startsWith("Parche incompleto en ")
   );

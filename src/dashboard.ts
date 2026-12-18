@@ -514,6 +514,30 @@ export class Dashboard {
       session.csrf = random();
       return redirect("/dashboard?worker=" + result);
     }
+    if (path === "/dashboard/batch-recover") {
+      const id = form.get("id")?.trim() ?? "";
+      const batch = this.worker
+        .all()
+        .find((b) => b.id === id && this.repos.includes(b.repo));
+      if (!batch) return respond("Lote no encontrado", 404);
+      const proofPath = form.get("path")?.trim() ?? "";
+      const proofSource = form.get("source")?.trim() ?? "";
+      const proofBase = form.get("base")?.trim() ?? "";
+      const proof =
+        proofPath || proofSource || proofBase
+          ? { path: proofPath, source: proofSource, base: proofBase }
+          : undefined;
+      let code: string = "error";
+      try {
+        const res = await this.worker.recover(batch, proof);
+        code = res.code;
+        if (res.ok) this.wake();
+      } catch {
+        code = "error";
+      }
+      session.csrf = random();
+      return redirect("/dashboard?recover=" + code);
+    }
     if (path !== "/dashboard/release") return respond("", 404);
     const repo = form.get("repo") as Repo;
     if (!this.publish.includes(repo) || form.get("confirm") !== repo)

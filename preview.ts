@@ -201,10 +201,14 @@ function batch(
   }
   if (first === 216 || state === "recovering") {
     delete b.pr;
-    delete b.head;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
     b.reason = { code: "review_blocked" };
+  }
+  if (first === 260) {
+    b.attempt = 2;
+    b.ciUrl = "https://github.com/franprince/" + repo + "/actions/runs/987654321";
+    b.message = "CI failed twice · Falló el workflow deployment-persistence.yml en el job verify.";
   }
   if (first === 272) {
     delete b.pr;
@@ -236,13 +240,17 @@ for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
   const releaseState = i === 1 ? "blocked" : i === 2 ? "skipped" : i === 3 ? "failed" : "done";
+  const failedDetail = "Falló post-deploy-smoke.yml en Smoke check (failure).";
   const releaseReason =
     i === 1
       ? { code: "timeout", params: { state: "checking" } }
       : i === 2
         ? { code: "no_changes" }
         : i === 3
-          ? { code: "production_deployment", params: { state: "failed" } }
+          ? {
+              code: "production_deployment",
+              params: { state: "failed", detail: failedDetail },
+            }
           : { code: "production_deployment", params: { state: "done" } };
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
     repos[i],
@@ -257,6 +265,15 @@ for (let i = 0; i < repos.length; i++) {
       dev: sha("head" + i),
       sha: sha("head" + i),
       reason: releaseReason,
+      ...(i === 3
+        ? {
+            message: failedDetail,
+            ciUrl:
+              "https://github.com/franprince/" +
+              repos[i] +
+              "/actions/runs/123456789",
+          }
+        : {}),
     }),
   ]);
   if (i !== 2) {
@@ -615,6 +632,23 @@ const server = Bun.serve({
         if (result === "invalid") return new Response("Límites inválidos", { status: 400 });
         if (result === "start" || result === "save" || result === "resume") await loops.tick();
         return Response.redirect(origin + "/dashboard?worker=" + result, 303);
+      }
+      if (pathname === "/dashboard/batch-recover") {
+        const id = String(form.get("id") || "");
+        const b = panel.worker.all().find((x) => x.id === id);
+        if (!b) return new Response("Lote no encontrado", { status: 404 });
+        const code = panel.worker.controls.stopped(b.repo)
+          ? "paused"
+          : b.pr
+            ? "has-pr"
+            : "requeued";
+        if (code === "requeued")
+          panel.worker.save(
+            b,
+            "requeued",
+            "Lote reencolado en vista previa.",
+          );
+        return Response.redirect(origin + "/dashboard?recover=" + code, 303);
       }
       const repo = form.get("repo") as Repo;
       if (

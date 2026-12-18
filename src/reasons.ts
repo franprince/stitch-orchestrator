@@ -39,6 +39,7 @@ export type BatchReasonParams = {
   paths?: string[];
   limit?: number;
   next?: string;
+  detail?: string;
 };
 
 export type BatchReason = {
@@ -67,6 +68,7 @@ export type ReleaseReasonCode =
 
 export type ReleaseReasonParams = {
   state?: string;
+  detail?: string;
 };
 
 export type ReleaseReason = {

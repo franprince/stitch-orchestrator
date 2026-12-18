@@ -762,6 +762,60 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
 
+test("batch recovery route enforces auth/origin/CSRF, respects pauses, and reports precondition reasons", async () => {
+  const { panel, send, login } = setup();
+  const sha = "a".repeat(40);
+  panel.worker.save(
+    {
+      repo,
+      id: "held1",
+      attempt: 1,
+      base_sha: "base",
+      started: 1,
+      state: "hold",
+      head: sha,
+      ciUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/99",
+      items: [{ pr: 1, head_sha: "src", paths: ["src/a.ts"] }],
+    },
+    "hold",
+    "Review required",
+    { code: "review_required" },
+  );
+  expect((await send("/batch-recover", { id: "held1" })).status).toBe(403);
+  await login();
+  const state = async () => await (await send("/data")).json();
+  const first = await state();
+  expect(first.batches[0]).toMatchObject({
+    id: "held1",
+    inspected: sha,
+    ciUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/99",
+  });
+  expect(
+    (await send("/batch-recover", { csrf: first.csrf, id: "held1" }, "https://example.org")).status,
+  ).toBe(403);
+  expect(
+    (await send("/batch-recover", { csrf: "wrong", id: "held1" })).status,
+  ).toBe(403);
+  expect(
+    (await send("/batch-recover", { csrf: first.csrf, id: "missing" })).status,
+  ).toBe(404);
+  const noSession = await send("/batch-recover", { csrf: first.csrf, id: "held1" });
+  expect(noSession.status).toBe(303);
+  expect(noSession.headers.get("location")).toBe("/dashboard?recover=no-session");
+  expect(
+    (await send("/batch-recover", { csrf: first.csrf, id: "held1" })).status,
+  ).toBe(403);
+  const second = await state();
+  panel.worker.controls.change(
+    new URLSearchParams({ action: "stop", scope: repo, revision: String(second.quota.revision) }),
+    panel.batchRepos,
+    panel.scopes,
+  );
+  const paused = await send("/batch-recover", { csrf: second.csrf, id: "held1" });
+  expect(paused.status).toBe(303);
+  expect(paused.headers.get("location")).toBe("/dashboard?recover=paused");
+});
+
 test("snapshot serializes structured batch, release, and onboarding reasons", () => {
   const { panel } = setup();
   panel.worker.save(

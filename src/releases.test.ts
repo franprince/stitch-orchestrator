@@ -113,25 +113,36 @@ test("ignore unrelated CI; failed, skipped and absent jobs never pass", async ()
     { path: "oops" },
   ])
     expect(
-      await gate(x, async () => ({ workflow_runs: [{ ...run, ...patch }] })),
+      (await gate(x, async () => ({ workflow_runs: [{ ...run, ...patch }] })))
+        .state,
     ).toBe("waiting");
-  expect(
-    await gate(x, async () => ({
-      workflow_runs: [{ ...run, conclusion: "failure" }],
-    })),
-  ).toBe("failed");
-  expect(
-    await gate(x, async () => ({
-      workflow_runs: [run],
-      jobs: [{ name: "Verify", head_sha: dev, conclusion: "skipped" }],
-    })),
-  ).toBe("blocked");
+  const failed = await gate(x, async (path) =>
+    path.includes("/jobs?")
+      ? { jobs: [{ name: "Verify", head_sha: dev, conclusion: "failure" }] }
+      : { workflow_runs: [{ ...run, conclusion: "failure" }] },
+  );
+  expect(failed).toMatchObject({
+    state: "failed",
+    runUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/12",
+  });
+  expect(failed.detail).toContain("ci.yml");
+  expect(failed.detail).toContain("Verify");
+  const blocked = await gate(x, async () => ({
+    workflow_runs: [run],
+    jobs: [{ name: "Verify", head_sha: dev, conclusion: "skipped" }],
+  }));
+  expect(blocked).toMatchObject({
+    state: "blocked",
+    runUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/12",
+  });
+  expect(blocked.detail).toContain("Verify (skipped)");
 });
 test("production follows semantic release and verifies Vercel, not preview", async () => {
   const api = async (path: string) => {
     if (path.startsWith("actions"))
       return {
-        workflow_runs: ["ci.yml", "release.yml"].map((file) => ({
+        workflow_runs: ["ci.yml", "release.yml"].map((file, idx) => ({
+          id: 50 + idx,
           event: "push",
           head_branch: "main",
           head_sha: "merged",
@@ -152,20 +163,37 @@ test("production follows semantic release and verifies Vercel, not preview", asy
       return [{ state: "success", creator: { login: "vercel[bot]" } }];
     throw Error(path);
   };
-  expect(await monitor(x, api)).toBe("done");
+  expect((await monitor(x, api)).state).toBe("done");
   expect(
-    await monitor(x, async (p) => (p.includes("deployments?") ? [] : api(p))),
+    (
+      await monitor(x, async (p) =>
+        p.includes("deployments?") ? [] : api(p),
+      )
+    ).state,
   ).toBe("monitoring");
-  expect(
-    await monitor(x, async (p) =>
-      p.endsWith("/status")
-        ? { statuses: [{ context: "Vercel", state: "failure" }] }
-        : api(p),
-    ),
-  ).toBe("failed");
+  const vercelFailed = await monitor(x, async (p) =>
+    p.endsWith("/status")
+      ? {
+          statuses: [
+            { context: "Vercel", state: "failure", description: "Build failed" },
+          ],
+        }
+      : api(p),
+  );
+  expect(vercelFailed.state).toBe("failed");
+  expect(vercelFailed.detail).toContain("Vercel");
+  expect(vercelFailed.detail).toContain("Build failed");
+  const unexpectedCommit = await monitor(x, async (p) =>
+    p === "commits/main"
+      ? { sha: "deadbeef0000", parents: [{ sha: "other" }], commit: { message: "feat: hotfix" } }
+      : api(p),
+  );
+  expect(unexpectedCommit.state).toBe("blocked");
+  expect(unexpectedCommit.detail).toContain("deadbee");
 });
 test("Asaichi needs a successful main smoke run on the merge SHA", async () => {
   const run = {
+    id: 77,
     event: "push",
     head_branch: "main",
     head_sha: "merged",
@@ -176,18 +204,24 @@ test("Asaichi needs a successful main smoke run on the merge SHA", async () => {
     ["skipped", "monitoring"],
     ["failure", "failed"],
   ]) {
-    expect(
-      await monitor({ ...x, repo: "asaichi-coffee" }, async () => ({
-        workflow_runs: [
-          { ...run, path: ".github/workflows/checks.yml" },
-          {
-            ...run,
-            path: ".github/workflows/post-deploy-smoke.yml",
-            conclusion,
-          },
-        ],
-      })),
-    ).toBe(expected);
+    const res = await monitor({ ...x, repo: "asaichi-coffee" }, async () => ({
+      workflow_runs: [
+        { ...run, path: ".github/workflows/checks.yml" },
+        {
+          ...run,
+          id: 78,
+          path: ".github/workflows/post-deploy-smoke.yml",
+          conclusion,
+        },
+      ],
+    }));
+    expect(res.state).toBe(expected);
+    if (conclusion === "failure") {
+      expect(res.detail).toContain("post-deploy-smoke.yml");
+      expect(res.runUrl).toBe(
+        "https://github.com/franprince/asaichi-coffee/actions/runs/78",
+      );
+    }
   }
 });
 test("a concurrent change to main blocks the release before merge", async () => {
@@ -232,7 +266,11 @@ for (const [name, file, verify, publish] of [
               ],
             },
       );
-      expect(result).toBe(status === "success" ? "done" : "blocked");
+      expect(result.state).toBe(status === "success" ? "done" : "blocked");
+      if (status !== "success") {
+        expect(result.detail).toContain(publish);
+        expect(result.runUrl).toContain("/actions/runs/12");
+      }
     }
   });
 test("a pause between branch creation and release PR does not repeat the write, and a long pause preserves the timeout", async () => {
@@ -377,8 +415,14 @@ test("releases persist structured reason codes and parameters for timeouts, CI, 
   await r.step(prod, date.getTime());
   expect(r.list()[0]).toMatchObject({
     state: "failed",
-    message: "Production deployment failed",
-    reason: { code: "production_deployment", params: { state: "failed" } },
+    message: "Falló el workflow ci.yml (failure).",
+    reason: {
+      code: "production_deployment",
+      params: {
+        state: "failed",
+        detail: "Falló el workflow ci.yml (failure).",
+      },
+    },
   });
 });
 test("external fork release/ PRs and 100+ fork PRs do not block release creation, while same-repo release/ PRs still do", async () => {
