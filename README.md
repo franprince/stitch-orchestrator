@@ -42,6 +42,8 @@ El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para 
 
 Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos, las releases y los PRs sin revisión quedan fuera del respaldo.
 
+Si el PR de origen ya tenía un CI fallido, el worker comprueba los jobs de ese intento. En proyectos privados, si el propietario inició la ejecución y todos los fallos fueron de jobs de GitHub sin runner ni pasos ejecutados, el PR sigue a revisión normal sobre el `develop` vigente. La integración exige una ejecución nueva. Si tampoco arranca, la PC comprueba la facturación y realiza el reintento. Para recuperar un PR que ya quedó bloqueado por ese motivo, pedí **Nueva revisión** una vez. Si la revisión ya está en cola, no hace falta repetirla.
+
 Mientras la PC comprueba un PR original, los demás proyectos pueden avanzar. El mismo proyecto espera antes de iniciar otro lote, hasta dos horas desde el pedido de CI, sin contar las pausas. Si `develop` avanza durante el CI, el worker puede volver a revisar el mismo commit aprobado una vez por cada base nueva. Exige otra revisión y una ejecución nueva con todos los checks. El intento de GitHub que no arrancó y los jobs de PC que quedaron en cola sobre la base anterior dejan de bloquear esa revisión. Un fallo de tests sigue requiriendo corrección.
 
 Para los lotes anteriores que quedaron en **En espera automática** por `Candidate or inputs stale`, usá **Nueva revisión** sobre el PR vigente. El worker comprueba que cambió la base y que el intento anterior corresponde al mismo PR y commit antes de descartar la espera del CI anterior.
@@ -50,7 +52,7 @@ En **Lotes**, abrí el detalle del lote y elegí **Integración → Reintentar C
 
 ## Corrección de CI
 
-El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de iniciar la integración y antes del merge.
+El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Salvo el caso de los jobs que no arrancaron descrito arriba, una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de iniciar la integración y antes del merge.
 
 Si el fallo ya existe al armar el lote, Opus recibe el PR por separado sin esperar el plazo de agrupación. Si aparece después, el lote pasa a **Corrección en cola** y conserva los SHA y los límites de sesiones. El pedido de corrección mantiene `mode=batch` y añade `ci_fix` con la instrucción y los PRs, SHA, ejecuciones, intentos y enlaces afectados en `source_failures`. Para corregir el CI de una integración también se conserva `previous_pr`. Los logs no se incluyen en el pedido.
 

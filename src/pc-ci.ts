@@ -1,4 +1,4 @@
-import { checks, workflows } from "./ci";
+import { checks, workflows } from "./ci-config";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import type { Batch } from "./worker";

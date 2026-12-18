@@ -1581,7 +1581,7 @@ export class Worker {
         api,
       );
       if (pcTarget(b, p, run) && run.conclusion === "failure") {
-        if (b.pc?.run === run.id && b.pc.attempt === run.run_attempt) {
+        if (b.pc && b.pc.run === run.id && b.pc.attempt === run.run_attempt) {
           if (b.message !== pcWait) return this.save(b, "hold", pcWait);
           return;
         }
