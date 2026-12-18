@@ -26,9 +26,10 @@ export function recoveryState(rows: Resolution[]) {
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
   if (!b.pr && b.session && b.message === "No result after 1h") return true;
+  const m = b.message ?? "";
   return (
     !!b.pr &&
-    [
+    ([
       "CI timeout",
       "Too many checks",
       "External or infrastructure failure",
@@ -37,15 +38,18 @@ export function recheckExisting(b: Batch) {
       "Missing Opus routine",
       "Merge declined",
       "Cambió el estado del CI durante la espera. Revisar el PR.",
-    ].includes(b.message ?? "")
+    ].includes(m) ||
+      m.startsWith("Required CI unavailable"))
   );
 }
 function canReplace(b: Batch) {
+  const m = b.message ?? "";
   return (
     !b.pr ||
     ["CI failed twice", "Candidate or inputs stale", "Inputs changed"].includes(
-      b.message ?? "",
-    )
+      m,
+    ) ||
+    m.startsWith("CI failed twice")
   );
 }
 export async function integrationReady(api: API, b: Batch) {
@@ -85,6 +89,7 @@ function recoverable(b: Batch) {
       "Cambió el test cuya equivalencia se había verificado.",
       "Cambió un PR o el test revisado. Se requiere otra inspección.",
     ].includes(m) ||
+    m.startsWith("CI failed twice") ||
     m.startsWith("Faltan archivos del lote") ||
     m.startsWith("Parche incompleto en ")
   );

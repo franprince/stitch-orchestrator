@@ -130,9 +130,13 @@ function batch(
   };
   if (first === 216) {
     delete b.pr;
-    delete b.head;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
+  }
+  if (first === 260) {
+    b.attempt = 2;
+    b.ciUrl = "https://github.com/franprince/" + repo + "/actions/runs/987654321";
+    b.message = "CI failed twice · Falló el workflow deployment-persistence.yml en el job verify.";
   }
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
@@ -149,12 +153,22 @@ for (let i = 0; i < repos.length; i++) {
     JSON.stringify({
       repo: repos[i],
       version,
-      state: i === 2 ? "skipped" : "done",
+      state: i === 2 ? "skipped" : i === 1 ? "failed" : "done",
       start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
       pr: i === 2 ? undefined : 210 + i,
       main: sha("base" + i),
       dev: sha("head" + i),
       sha: sha("head" + i),
+      ...(i === 1
+        ? {
+            message:
+              "Falló post-deploy-smoke.yml en Smoke check (failure).",
+            ciUrl:
+              "https://github.com/franprince/" +
+              repos[i] +
+              "/actions/runs/123456789",
+          }
+        : {}),
     }),
   ]);
   if (i !== 2) {
@@ -234,6 +248,23 @@ const server = Bun.serve({
         for (const [key, value] of form) fields.append(key, String(value));
         const result = panel.worker.controls.change(fields, repos);
         return Response.redirect(origin + "/dashboard?worker=" + result, 303);
+      }
+      if (pathname === "/dashboard/batch-recover") {
+        const id = String(form.get("id") || "");
+        const b = panel.worker.all().find((x) => x.id === id);
+        if (!b) return new Response("Lote no encontrado", { status: 404 });
+        const code = panel.worker.controls.stopped(b.repo)
+          ? "paused"
+          : b.pr
+            ? "has-pr"
+            : "requeued";
+        if (code === "requeued")
+          panel.worker.save(
+            b,
+            "requeued",
+            "Lote reencolado en vista previa.",
+          );
+        return Response.redirect(origin + "/dashboard?recover=" + code, 303);
       }
       const repo = form.get("repo") as Repo;
       if (

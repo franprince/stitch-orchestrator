@@ -36,7 +36,7 @@ export type Batch = {
   base_sha: string;
   items: Item[];
   review?: ReturnType<typeof classifyReview>;
-  reviewVerdict?: "ok" | "blocked";
+  reviewVerdict?: "ok" | "blocked" | "unknown";
   attempt: number;
   started: number;
   state: string;
@@ -45,6 +45,7 @@ export type Batch = {
   head?: string;
   previous_pr?: number;
   message?: string;
+  ciUrl?: string;
   proof?: TestProof;
   recoveredFrom?: string;
   isolatedFrom?: string;
@@ -52,6 +53,26 @@ export type Batch = {
   recoveryChecked?: number;
 };
 import { checks, actionsGate } from "./ci";
+export type RecoverCode =
+  | "requeued"
+  | "paused"
+  | "not-hold"
+  | "has-pr"
+  | "no-session"
+  | "attempt-limit"
+  | "ineligible-reason"
+  | "invalid-path"
+  | "file-present"
+  | "invalid-result"
+  | "proof-mismatch"
+  | "missing-proof"
+  | "stale-pr"
+  | "superseded";
+export type RecoverResult = {
+  ok: boolean;
+  code: RecoverCode;
+  reason?: string;
+};
 const active = ["awaiting", "checking", "merging", "closing"];
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
@@ -553,8 +574,11 @@ export class Worker {
         return;
       }
       const c = await api("commits/" + ref.object.sha);
-      if (!b.session)
+      b.head = c.sha || ref.object.sha;
+      if (!b.session) {
+        b.reviewVerdict = "unknown";
         return this.save(b, "hold", "Claude no confirmó el ID de sesión.");
+      }
       const error = resultError(b, c, b.proof?.path);
       if (error === blockedReview) {
         b.reviewVerdict = "blocked";
@@ -570,24 +594,30 @@ export class Worker {
           missing.length !== 1 ||
           !allowed(missing[0], b.repo) ||
           resultError(b, c, missing[0])
-        )
+        ) {
+          b.reviewVerdict = "unknown";
           return this.save(b, "hold", error);
+        }
         const proof = await proveTest(b, missing[0], api);
-        if (!proof)
+        if (!proof) {
+          b.reviewVerdict = "unknown";
           return this.save(
             b,
             "hold",
             error + " · No se pudo demostrar equivalencia con develop.",
           );
+        }
         b.proof = proof;
         console.log("Verified equivalent test", b.id, proof.kind, proof.path);
       }
-      if (b.proof && !(await verifyTest(b, b.proof, api)))
+      if (b.proof && !(await verifyTest(b, b.proof, api))) {
+        b.reviewVerdict = "unknown";
         return this.save(
           b,
           "hold",
           "Cambió el test cuya equivalencia se había verificado.",
         );
+      }
       // Keep the validated verdict even if the inputs or CI later change.
       b.reviewVerdict = "ok";
       if (!(await this.fresh(b, api))) {
@@ -607,7 +637,6 @@ export class Worker {
         }
         return this.save(b, "hold", "Inputs changed");
       }
-      b.head = c.sha;
       if (
         b.items.some(inspectionOnly) ||
         (b.items.some((i) => i.paths.some(backendPath)) &&
@@ -684,11 +713,27 @@ export class Worker {
     )
       return this.save(b, "hold", "CI timeout");
     let verdict;
+    let ciDetail: string | undefined;
     if (b.repo === "nihongo-renshuu") {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
       if (runs.total_count > 100)
         return this.save(b, "hold", "Too many checks");
       verdict = status(b.repo, runs.check_runs);
+      const failedRuns = runs.check_runs.filter((x: any) =>
+        ["failure", "timed_out", "action_required", "startup_failure"].includes(
+          x.conclusion,
+        ),
+      );
+      const urlPrefix = "https://github.com/" + name(b.repo) + "/";
+      const linkRun = failedRuns.find(
+        (x: any) =>
+          typeof x.html_url === "string" &&
+          x.html_url.startsWith(urlPrefix) &&
+          /^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:actions\/runs|runs)\/\d+(?:\/job\/\d+)?$/.test(
+            x.html_url,
+          ),
+      );
+      if (linkRun) b.ciUrl = linkRun.html_url;
       if (
         verdict === "failed" &&
         !runs.check_runs.some(
@@ -699,16 +744,36 @@ export class Worker {
         )
       )
         return this.save(b, "hold", "External or infrastructure failure");
+      if (verdict === "failed") {
+        const names = failedRuns
+          .map((x: any) => x.name)
+          .filter((n: any) => typeof n === "string" && n);
+        if (names.length) ciDetail = names.join(", ");
+      }
     } else {
-      verdict = await actionsGate(
+      const gate = await actionsGate(
         { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
         api,
       );
+      if (gate.runUrl) b.ciUrl = gate.runUrl;
+      verdict = gate.state;
+      ciDetail = gate.detail;
       if (verdict === "blocked")
-        return this.save(b, "hold", "Required CI unavailable");
+        return this.save(
+          b,
+          "hold",
+          ciDetail
+            ? "Required CI unavailable · " + ciDetail
+            : "Required CI unavailable",
+        );
     }
     if (verdict === "failed") {
-      if (b.attempt >= 2) return this.save(b, "hold", "CI failed twice");
+      if (b.attempt >= 2)
+        return this.save(
+          b,
+          "hold",
+          ciDetail ? "CI failed twice · " + ciDetail : "CI failed twice",
+        );
       try {
         reviewCredentials(b.repo, "opus", this.env);
       } catch {
@@ -759,37 +824,134 @@ export class Worker {
     if (m.merged) this.save(b, "closing");
     else this.save(b, "hold", "Merge declined");
   }
-  async recover(b: Batch, proof: TestProof) {
+  async recover(b: Batch, proof?: TestProof): Promise<RecoverResult> {
+    if (this.controls.stopped(b.repo))
+      return {
+        ok: false,
+        code: "paused",
+        reason: "El proyecto está en pausa. Reanudalo antes de reintentar.",
+      };
+    if (b.state !== "hold")
+      return {
+        ok: false,
+        code: "not-hold",
+        reason: "El lote ya no está en pausa.",
+      };
+    if (b.pr)
+      return {
+        ok: false,
+        code: "has-pr",
+        reason: "El lote ya tiene un PR de integración abierto.",
+      };
+    if (!b.session)
+      return {
+        ok: false,
+        code: "no-session",
+        reason: "El lote no tiene una sesión de Claude confirmada.",
+      };
+    if (b.attempt !== 1)
+      return {
+        ok: false,
+        code: "attempt-limit",
+        reason: "El lote ya agotó el máximo de intentos.",
+      };
+    if (
+      b.message !== "Blocked or unexpected result" &&
+      !b.message?.startsWith("Faltan archivos del lote")
+    )
+      return {
+        ok: false,
+        code: "ineligible-reason",
+        reason:
+          "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.",
+      };
+    const history = this.all();
+    const index = history.findIndex((x) => x.id === b.id);
+    if (
+      index > 0 &&
+      history
+        .slice(0, index)
+        .some(
+          (other) =>
+            other.repo === b.repo &&
+            other.items.some((i) => b.items.some((j) => i.pr === j.pr)),
+        )
+    )
+      return {
+        ok: false,
+        code: "superseded",
+        reason: "Ya existe un intento posterior para alguno de los PRs del lote.",
+      };
     const api = this.client(b.repo);
-    if (
-      b.state !== "hold" ||
-      b.pr ||
-      !b.session ||
-      b.attempt !== 1 ||
-      (b.message !== "Blocked or unexpected result" &&
-        !b.message?.startsWith("Faltan archivos del lote")) ||
-      !allowed(proof.path, b.repo)
-    )
-      return;
     const original = await api("commits/" + branch(b));
-    if (
-      original.files?.some((f: any) => f.filename === proof.path) ||
-      resultError(b, original, proof.path) ||
-      !(await verifyTest(b, proof, api))
-    )
-      return;
-    for (const i of b.items) {
-      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha)) return;
+    let resolved = proof;
+    if (resolved) {
+      if (!allowed(resolved.path, b.repo))
+        return {
+          ok: false,
+          code: "invalid-path",
+          reason: "El archivo de test indicado no está permitido para recuperación.",
+        };
+      if (original.files?.some((f: any) => f.filename === resolved!.path))
+        return {
+          ok: false,
+          code: "file-present",
+          reason: "El archivo de test ya figura en el commit original.",
+        };
+      const err = resultError(b, original, resolved.path);
+      if (err) return { ok: false, code: "invalid-result", reason: err };
+      if (!(await verifyTest(b, resolved, api)))
+        return {
+          ok: false,
+          code: "proof-mismatch",
+          reason: "No se pudo verificar la equivalencia del test indicado.",
+        };
+    } else {
+      const returned = new Set(original.files?.map((f: any) => f.filename));
+      const missing = b.items
+        .flatMap((i) => i.paths)
+        .filter((path) => !returned.has(path));
+      if (missing.length !== 1 || !allowed(missing[0], b.repo))
+        return {
+          ok: false,
+          code: "missing-proof",
+          reason:
+            "Se requiere un único archivo de test omitido para recuperar el lote.",
+        };
+      const err = resultError(b, original, missing[0]);
+      if (err) return { ok: false, code: "invalid-result", reason: err };
+      let autoProof: TestProof | undefined;
+      try {
+        autoProof = await proveTest(b, missing[0], api);
+      } catch {}
+      if (!autoProof || !(await verifyTest(b, autoProof, api)))
+        return {
+          ok: false,
+          code: "proof-mismatch",
+          reason:
+            "No se pudo demostrar la equivalencia del test omitido con develop.",
+        };
+      resolved = autoProof;
     }
-    b.proof = proof;
+    for (const i of b.items) {
+      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
+        return {
+          ok: false,
+          code: "stale-pr",
+          reason:
+            "Uno de los PRs de origen cambió o ya no apunta abierto a develop.",
+        };
+    }
+    b.proof = resolved;
     b.reviewVerdict = "ok";
     this.save(
       b,
       "requeued",
       "El test " +
-        proof.path +
+        resolved.path +
         " ya contenía el cambio. Se verificó su equivalencia. Pendiente de revisión sobre develop actualizado.",
     );
+    return { ok: true, code: "requeued" };
   }
   async tick(enabled: Repo[], participants = enabled) {
     const history = this.all();

@@ -115,6 +115,7 @@ export function batchSummaries(history: Batch[]) {
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
+    ciUrl: batch.ciUrl,
     review: batch.review,
     verdict: reviewVerdict(batch),
     items: batch.items.map((item) => ({
