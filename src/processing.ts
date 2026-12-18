@@ -1,5 +1,6 @@
 import { ownRepo } from "./loop-api";
-import { reservations } from "./auto-recovery";
+import { groupableRecovery, reservations } from "./auto-recovery";
+import { exceedsGroupSize, largeChange } from "./review-model";
 import { includesRevision } from "./candidate";
 import { blockedReview, mismatchedSession } from "./review-report";
 import { waitingOnPC } from "./pc-ci";
@@ -297,12 +298,24 @@ export function processingFor({
       return eligible(
         "Todos los turnos están ocupados. Espera el próximo lugar libre.",
       );
-    if (queued)
+    if (queued) {
+      if (row.resolution?.status === "queued")
+        return eligible("Resolución con Astra en cola.");
+      if (note) return eligible(note.reason);
+      const size = row.preliminary;
+      const priorItem = batch?.items.find((i) => i.pr === row.num);
+      const individual =
+        quota.batchSize === 1 ||
+        row.conflict ||
+        (previous && !groupableRecovery(previous, row.sha)) ||
+        (priorItem && largeChange(priorItem)) ||
+        (size && exceedsGroupSize(size.files, size.lines));
       return eligible(
-        row.resolution?.status === "queued"
-          ? "Resolución con Astra en cola."
-          : "Revisión individual en cola. El worker verificará el commit antes de enviarlo.",
+        individual
+          ? "Revisión individual en cola. El worker verificará el commit antes de enviarlo."
+          : "Revisión en cola. El worker comprobará si puede compartir lote con otros PRs.",
       );
+    }
     if (batch?.state === "retryQueued")
       return eligible("Falló el CI. La corrección está en cola.");
     if (batch?.state === "requeued")

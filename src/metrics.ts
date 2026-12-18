@@ -200,6 +200,7 @@ export function batchSummaries(history: Batch[]) {
           : metadata;
       return {
         pr: item.pr,
+        parentBatch: item.queuedReview?.parent,
         sha: item.head_sha,
         finalSha:
           batch.direct && batch.head !== item.head_sha ? batch.head : undefined,
