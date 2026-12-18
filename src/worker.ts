@@ -73,6 +73,7 @@ import {
   changesRequested,
   type Item,
 } from "./candidate";
+import { matchesUIEdit, reviewedUI, unchangedUIBase } from "./reviewed-ui";
 import {
   held,
   reservations,
@@ -161,7 +162,10 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
   for (const f of c.files) {
     if (
       !paths.delete(f.filename) ||
-      !reviewable(f.filename, b.repo) ||
+      (!reviewable(f.filename, b.repo) &&
+        !b.items.some(
+          (i) => i.paths.includes(f.filename) && matchesUIEdit(b.repo, i, f),
+        )) ||
       f.previous_filename
     )
       return "Archivo inesperado o renombrado en el resultado.";
@@ -1119,6 +1123,9 @@ export class Worker {
     const failures: SourceFailure[] = [];
     const sources = new Map<number, Proposal>();
     for (const i of b.items) {
+      const edit = reviewedUI(b.repo, i);
+      if (edit && !(await unchangedUIBase(api, edit, b.base_sha)))
+        return "stale";
       const source = await api("pulls/" + i.pr);
       if (b.direct) {
         // The reviewed input stays immutable even if we put the validated

@@ -90,8 +90,10 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
             p.additions + p.deletions,
             p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
               filename: f?.path,
+              status: f?.changeType?.toLowerCase(),
               previous_filename: f?.changeType === "RENAMED",
             })) ?? [],
+            { pr: p.number, head_sha: p.headRefOid, metadataOnly: true },
           )
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
