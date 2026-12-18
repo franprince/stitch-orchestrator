@@ -273,6 +273,7 @@ export class Worker {
       if (
         page.some(
           (p: any) =>
+            p.head.repo?.full_name === name(r) &&
             p.head.ref.startsWith("claude/stitch-") &&
             p.number !== ignore &&
             !replaced.has(p.number),

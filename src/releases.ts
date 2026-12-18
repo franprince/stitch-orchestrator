@@ -246,12 +246,21 @@ export class Releases {
         throw Error("Invalid release comparison");
       if (!diff.behind_by) first = diff;
       if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes");
-      const open = await api("pulls?base=main&state=open&per_page=100");
-      if (
-        open.length >= 100 ||
-        open.some((p: any) => p.head.ref.startsWith("release/"))
-      )
-        return this.save(x, "blocked", "Open release");
+      for (let page = 1; ; page++) {
+        const open = await api(
+          "pulls?base=main&state=open&per_page=100&page=" + page,
+        );
+        if (!Array.isArray(open)) throw Error("Invalid GitHub response");
+        if (
+          open.some(
+            (p: any) =>
+              p.head.repo?.full_name === repo &&
+              p.head.ref.startsWith("release/"),
+          )
+        )
+          return this.save(x, "blocked", "Open release");
+        if (open.length < 100) break;
+      }
       if (
         (await api("actions/workflows/" + workflows[x.repo])).state !== "active"
       )
