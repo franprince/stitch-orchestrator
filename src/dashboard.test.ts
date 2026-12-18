@@ -56,9 +56,12 @@ test("private data and manual releases require authentication, same origin and C
   expect(auth.headers.getSetCookie().at(-1)).toContain(
     "HttpOnly; Secure; SameSite=Lax",
   );
-  const page = await (await send("")).text();
+  const response = await send("");
+  expect(response.headers.get("Referrer-Policy")).toBe("same-origin");
+  const page = await response.text();
   const csrf = page.match(/name="csrf" value="([a-f0-9]+)"/)![1];
   const data = { csrf, repo, confirm: repo };
+  expect((await send("/release", data, "null")).status).toBe(403);
   expect((await send("/release", data, "https://example.org")).status).toBe(
     403,
   );

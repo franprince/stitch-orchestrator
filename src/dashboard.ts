@@ -97,6 +97,9 @@ export class Dashboard {
         headers.set("Content-Type", "application/json; charset=utf-8");
         return Response.json(data, { headers });
       }
+      // A no-referrer policy on a form navigation can turn its Origin into
+      // "null". Keep same-origin form provenance and suppress external referrers.
+      headers.set("Referrer-Policy", "same-origin");
       return respond(dashboardPage(data, nonce));
     }
     if (req.method === "GET" && path === "/dashboard/login") {
