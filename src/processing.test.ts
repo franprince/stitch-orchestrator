@@ -104,6 +104,105 @@ test("an approved PC retry stays active on the exact head until the fallback end
   expect(panel.snapshot("csrf").batches[0].waitingOnPC).toBeUndefined();
 });
 
+test("free global slots do not let a project start a second batch or bypass PC CI", async () => {
+  const { panel, pr, save, sync, status } = fixture();
+  await sync([pr(1), pr(2), pr(3)]);
+  await sync([pr(4), pr(5)], other);
+  save(1, "checking");
+  const start = Date.now() - 12 * 60_000;
+  const fields = {
+    repo: other,
+    pr: 4,
+    head: sha(4),
+    session: "private-session",
+    reviewVerdict: "ok" as const,
+    pc: { run: 7, attempt: 1, checkIds: [1] },
+    direct: {
+      branch: "stitch/4",
+      tree: sha(9),
+      result: sha(4),
+      ci: { start, after: 1 },
+    },
+    message: pcWait,
+  };
+  save(4, "waiting", fields);
+  const snapshot = panel.snapshot("csrf");
+  expect(snapshot.quota.activeRepos).toEqual([repo]);
+  expect(snapshot.turns).toMatchObject([
+    { repo, status: "active", batchId: "batch-1", eligible: 2 },
+    { repo: other, status: "pc", batchId: "batch-4", eligible: 1 },
+  ]);
+  expect(snapshot.turns[1].reason).toMatch(/#4.*ART/);
+  expect(status(5, other)?.status).toBe("eligible");
+  expect(status(5, other)?.reason).toBe(snapshot.turns[1].reason);
+  expect(JSON.stringify(snapshot.turns)).not.toContain(fields.session);
+  fields.direct.ci.start -= 2 * 3600_000;
+  save(4, "waiting", fields);
+  expect(status(5, other)?.reason).not.toContain("PC");
+  expect(panel.snapshot("csrf").turns[1]).toMatchObject({
+    status: "pending",
+    eligible: 1,
+  });
+});
+
+test("14 eligible PRs on two busy projects cannot use the other two slots", async () => {
+  const { panel, worker, pr, save, sync } = fixture();
+  const free = ["asaichi-coffee", "brave-video-downloader"];
+  panel.repos.push(...free);
+  panel.batchRepos.push(...free);
+  await sync(Array.from({ length: 9 }, (_, i) => pr(i + 1)));
+  await sync(
+    Array.from({ length: 7 }, (_, i) => pr(20 + i)),
+    other,
+  );
+  save(1, "awaiting");
+  save(20, "checking", { repo: other });
+  const overview = () => panel.snapshot("csrf");
+  expect(overview().quota).toMatchObject({
+    parallelBatches: 4,
+    activeRepos: [other, repo],
+  });
+  expect(overview().turns).toMatchObject([
+    { repo, eligible: 8, status: "active", batchId: "batch-1" },
+    { repo: other, eligible: 6, status: "active", batchId: "batch-20" },
+    { repo: free[0], eligible: 0, status: "idle" },
+    { repo: free[1], eligible: 0, status: "idle" },
+  ]);
+  const checked: { repo: string; status?: string }[] = [];
+  worker.step = async () => {};
+  worker.plan = async (r) => {
+    checked.push({
+      repo: r,
+      status: overview().turns.find((t) => t.repo === r)?.status,
+    });
+    return undefined;
+  };
+  await worker.tick(panel.batchRepos);
+  expect(checked).toEqual(free.map((repo) => ({ repo, status: "planning" })));
+  expect(overview().turns[2].status).toBe("idle");
+  worker.controls.change(
+    new URLSearchParams("action=save&limit=10&revision=0&parallelBatches=2"),
+    panel.batchRepos,
+  );
+  await sync([pr(40)], free[0]);
+  expect(overview().turns[2]).toMatchObject({ eligible: 1, status: "full" });
+});
+
+test("distinguishes a pending evaluation from a cycle with no matching work", async () => {
+  const { panel, worker, sync, pr, status } = fixture();
+  await sync([pr(6)]);
+  const turn = () => panel.snapshot("csrf").turns[0];
+  expect(turn().status).toBe("pending");
+  worker.client = () => async (path) => {
+    if (path.startsWith("pulls?")) return [];
+    throw Error(path);
+  };
+  await worker.tick([repo]);
+  expect(turn().status).toBe("waiting");
+  expect(turn().reason).toContain("cola automática");
+  expect(status(6)?.reason).toBe(turn().reason);
+});
+
 test("private snapshot explains the current revision separately from GitHub state and review verdict", async () => {
   const { pr, sync, save, row, status, panel } = fixture();
   await sync([
@@ -272,22 +371,30 @@ test("live pauses, review budgets and releases explain delays without hiding an 
   save(8, "done", { repo: other });
   change("action=resume&limit=1");
   expect(status(1)?.reason).toContain("cupo");
+  expect(panel.snapshot("csrf").turns[0].reason).toBe(status(1)?.reason);
   change("action=save&limit=10&cap." + repo + "=0");
   expect(status(1)?.reason).toContain("proyecto");
   change("action=save&limit=10&cap." + repo + "=");
   panel.releases.enqueue(repo, "test");
   panel.releases.save({ repo, version: "test", state: "checking", start: Date.now() }, "checking");
   expect(status(1)?.reason).toContain("release");
+  expect(panel.snapshot("csrf").turns[0].reason).toBe(status(1)?.reason);
   panel.releases.save({ repo, version: "test", state: "checking", start: Date.now() }, "done");
   save(1, "awaiting");
   change("action=pause");
   expect(status(1)?.status).toBe("active");
+  expect(panel.snapshot("csrf").turns[0].status).toBe("active");
   change("action=stop&scope=" + repo);
   expect(status(1)?.reason).toContain("pausa");
+  expect(panel.snapshot("csrf").turns[0]).toMatchObject({
+    status: "blocked",
+    batchId: "batch-1",
+    reason: expect.stringContaining("pausa"),
+  });
 });
 
 test("the dashboard explains the planner's actual skips without another GitHub round trip", async () => {
-  const { worker, sync, pr, status } = fixture();
+  const { worker, sync, pr, status, panel } = fixture();
   const one = pr(1),
     two = pr(2),
     three = pr(3);
@@ -349,6 +456,11 @@ test("the dashboard explains the planner's actual skips without another GitHub r
   const after = checks;
   expect(status(1)?.reason).toMatch(/compatible.*hasta/);
   expect(status(2)?.reason).toContain("archivos");
+  expect(panel.snapshot("csrf").turns[0]).toMatchObject({
+    status: "waiting",
+    eligible: 2,
+    reason: expect.stringMatching(/#1.*compatible.*ART/),
+  });
   expect(status(3)).toMatchObject({
     status: "blocked",
     reason: expect.stringContaining("CI"),
@@ -359,6 +471,11 @@ test("the dashboard explains the planner's actual skips without another GitHub r
   integration = true;
   expect(await worker.plan(repo)).toBeUndefined();
   expect(status(1)?.reason).toContain("#90");
+  expect(panel.snapshot("csrf").turns[0]).toMatchObject({
+    status: "blocked",
+    eligible: 0,
+    reason: expect.stringContaining("#90"),
+  });
   integration = false;
   await worker.plan(repo);
   expect(status(1)?.reason).not.toContain("#90");

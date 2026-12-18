@@ -53,3 +53,61 @@ for (const repo of Object.keys(targets) as Repo[])
     expect(w.all().map((b) => b.review?.model)).toEqual([...calls].reverse());
     expect(JSON.stringify(w.all())).not.toContain("private_");
   });
+
+test("reviewCredentials accepts hyphenated trigger IDs and rejects invalid ones", () => {
+  expect(
+    reviewCredentials("spoty-stats", "sonnet", {
+      SPOTY_STATS_ROUTINE_ID: "trig_spoty-sonnet-1",
+      SPOTY_STATS_ROUTINE_TOKEN: "token-s",
+    }),
+  ).toEqual({ id: "trig_spoty-sonnet-1", token: "token-s" });
+
+  expect(
+    reviewCredentials("spoty-stats", "opus", {
+      SPOTY_STATS_OPUS_ROUTINE_ID: "trig_spoty-opus-2",
+      SPOTY_STATS_OPUS_ROUTINE_TOKEN: "token-o",
+    }),
+  ).toEqual({ id: "trig_spoty-opus-2", token: "token-o" });
+
+  expect(() =>
+    reviewCredentials("spoty-stats", "sonnet", {
+      SPOTY_STATS_ROUTINE_ID: "trig_bad/id",
+      SPOTY_STATS_ROUTINE_TOKEN: "token-s",
+    }),
+  ).toThrow("Missing sonnet routine for spoty-stats");
+});
+
+test("Worker.launch saves hyphenated session IDs and leaves session unset when missing or invalid", async () => {
+  const env = {
+    SPOTY_STATS_ROUTINE_ID: "trig_spoty-sonnet",
+    SPOTY_STATS_ROUTINE_TOKEN: "tok",
+  };
+  const plan = { repo: "spoty-stats" as Repo, base_sha: "base", items: [item] };
+
+  const hyphenReq = (async () =>
+    Response.json({
+      claude_code_session_id: "cse_batch-123",
+    })) as unknown as typeof fetch;
+  const w1 = new Worker(new Queue(), undefined, hyphenReq, env);
+  await w1.launch(plan);
+  expect(w1.all()[0]).toMatchObject({
+    state: "awaiting",
+    session: "cse_batch-123",
+  });
+
+  const missingReq = (async () =>
+    Response.json({ type: "routine_fire" })) as unknown as typeof fetch;
+  const w2 = new Worker(new Queue(), undefined, missingReq, env);
+  await w2.launch(plan);
+  expect(w2.all()[0].state).toBe("awaiting");
+  expect(w2.all()[0].session).toBeUndefined();
+
+  const invalidReq = (async () =>
+    Response.json({
+      claude_code_session_id: "unexpected_123",
+    })) as unknown as typeof fetch;
+  const w3 = new Worker(new Queue(), undefined, invalidReq, env);
+  await w3.launch(plan);
+  expect(w3.all()[0].state).toBe("awaiting");
+  expect(w3.all()[0].session).toBeUndefined();
+});

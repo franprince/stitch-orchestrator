@@ -41,7 +41,8 @@ export function reviewVerdict(batch: Batch) {
   if (batch.astra?.interrupted) return "manual";
   if (batch.reviewVerdict) return batch.reviewVerdict;
   if (batch.primaryReviews?.some((r) => r.verdict === "manual")) return "manual";
-  if (batch.message === blockedReview) return "blocked";
+  if (batch.reason?.code === "review_blocked") return "blocked";
+  if (!batch.reason && batch.message === blockedReview) return "blocked";
   if (batch.head || batch.state === "requeued") return "ok";
   if (batch.state === "awaiting") return "pending";
   return "unknown";

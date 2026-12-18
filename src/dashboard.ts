@@ -10,6 +10,7 @@ import { OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, loginPage } from "./page";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
+import type { OnboardingStatus } from "./reasons";
 import { publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
 import { preliminaryWith } from "./review-report";
@@ -24,7 +25,7 @@ export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
   wake = () => {};
-  onboarding: Record<string, string> = {};
+  onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   get scopes() {
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
@@ -251,7 +252,7 @@ export class Dashboard {
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
     const quota = this.worker.budget(this.batchRepos);
     const stopped = this.worker.controls.stops().filter((s) => s === "*" || prRepos.includes(s));
-    const processing = processingFor({
+    const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
       quota,
@@ -262,16 +263,18 @@ export class Dashboard {
         .filter(publishing)
         .map((r) => r.repo),
     });
+    const rows = this.reviewRows(history, this.metrics.rowsForRepos(prRepos)).map((row) => {
+      const { scope, ...view } = row;
+      return {
+        ...view,
+        processing: processing(row),
+        preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+      };
+    });
     return {
       prRepos,
-      rows: this.reviewRows(history, this.metrics.rowsForRepos(prRepos)).map((row) => {
-        const { scope, ...view } = row;
-        return {
-          ...view,
-          processing: processing(row),
-          preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-        };
-      }),
+      rows,
+      turns: turns(rows),
       batches: batchSummaries(history).map((batch, i) => ({
         ...batch,
         retryHead:

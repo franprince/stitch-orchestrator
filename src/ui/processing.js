@@ -29,10 +29,111 @@ function setProcessing(status) {
   displayList();
 }
 
+function turnExplanation(turns) {
+  const counts = new Map();
+  for (const { status, eligible } of turns)
+    counts.set(status, (counts.get(status) || 0) + eligible);
+  const reasons = [];
+  for (const [status, wait] of [
+    ["active", "que termine otro lote"],
+    ["pc", "el CI en la PC"],
+    ["full", "un turno libre"],
+  ]) {
+    const n = counts.get(status);
+    if (n) reasons.push(n + plural(n, " espera ", " esperan ") + wait);
+  }
+  for (const [status, label] of [
+    ["waiting", "en espera"],
+    ["planning", "en evaluación"],
+    ["pending", "sin espera registrada"],
+  ]) {
+    const n = counts.get(status);
+    if (n) reasons.push(n + " " + label);
+  }
+  if (reasons.length) return "PRs elegibles · " + reasons.join(" · ");
+  return data.quota.paused ? "Revisiones nuevas en pausa" : "Sin PRs elegibles";
+}
+
+function projectTurn({ repo, status, eligible, reason, batchId }) {
+  const batch = byBatch.get(batchId);
+  const heading = div("turn-project flex", span(repo, icon(repo)), el("strong", "", repo));
+  if (eligible) {
+    const label = eligible + plural(eligible, " elegible", " elegibles");
+    heading.append(
+      button(
+        "turn-prs flex",
+        "Ver " + label + " de " + repo,
+        () => {
+          $("repo").value = repo;
+          setProcessing("eligible");
+        },
+        label,
+        icon("arrow"),
+      ),
+    );
+  }
+  const entry = div("project-turn", heading);
+  if (batch) {
+    const id = "Lote " + batch.id.slice(0, 7);
+    const label = status === "pc" ? "Sin ocupar turno" : batchStage(batch)[0];
+    const open = button(
+      "turn-batch flex",
+      "Ver " + id + " de " + repo + " · " + label,
+      () => batchDetail(batch),
+      span("dot"),
+      label,
+      span("", id),
+      icon("next"),
+    );
+    open.setAttribute("aria-haspopup", "dialog");
+    entry.append(open);
+    if (!reason) {
+      const n = batch.items.length;
+      entry.append(span("", n + plural(n, " PR", " PRs") + " en el lote · ", time(batch.started)));
+    }
+  } else if (status === "idle") {
+    entry.append(span("", "Sin PRs elegibles"));
+  } else if (status === "planning") {
+    entry.append(span("turn-reason", "El worker está evaluando el próximo lote."));
+  } else if (status === "pending") {
+    entry.append(
+      span("turn-reason", "Sin motivo de espera registrado."),
+      span(
+        "",
+        ...(data.worker.updated
+          ? ["Último ciclo del worker · ", time(data.worker.updated)]
+          : ["Sin ciclos del worker"]),
+      ),
+    );
+  }
+  if (reason) entry.append(span("turn-reason", reason));
+  entry.dataset.status = status;
+  return entry;
+}
+
+// Capacity belongs to the whole worker, independent of map filters and pagination.
+function renderTurns() {
+  const { parallelBatches, activeRepos } = data.quota;
+  const used = activeRepos.length;
+  const free = parallelBatches - used;
+  $("turn-meter").replaceChildren(
+    ...Array.from({ length: parallelBatches }, (_, i) => span(i < used ? "occupied" : "")),
+  );
+  $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " lotes activos";
+  $("turn-free").textContent =
+    free < 0
+      ? "Se espera que terminen los lotes en curso"
+      : (free ? free + plural(free, " turno libre", " turnos libres") : "Sin turnos libres") +
+        " · 1 por proyecto";
+  $("turn-explanation").textContent = turnExplanation(data.turns);
+  $("turns").replaceChildren(...data.turns.map(projectTurn));
+}
+
 function processingOptions(rows, groups, visible = rows.length) {
   const options = $("processing-options");
   const { activeRepos, parallelBatches } = data.quota;
   $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
+  $("processing-capacity").hidden = groups && !!data.turns?.length;
   $("processing-capacity").textContent =
     "Global · " + activeRepos.length + "/" + parallelBatches + " lotes activos · 1 por proyecto";
   const counts = new Map();
@@ -62,4 +163,5 @@ function processingOptions(rows, groups, visible = rows.length) {
 
 globalThis.processingInfo = processingInfo;
 globalThis.processingOptions = processingOptions;
+globalThis.renderTurns = renderTurns;
 void requestedProcessing;

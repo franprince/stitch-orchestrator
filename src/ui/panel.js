@@ -139,12 +139,15 @@ function fixingCI(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
-  if (batch.waitingOnPC)
+  if (batch.waitingOnPC) {
+    const wait = data.turns?.find((t) => t.status === "pc" && t.batchId === batch.id);
     return [
       "CI en la PC",
       "blue",
-      "La PC comprueba el bloqueo de GitHub y el worker espera los checks del commit aprobado.",
+      "El CI de respaldo no ocupa un turno global. " +
+        (wait ? wait.reason : "El worker espera los checks del commit aprobado."),
     ];
+  }
   if (batch.state === "awaiting" && batch.verdict === "ok")
     return [
       "Validando base",
@@ -327,6 +330,257 @@ const releaseStates = {
   merging: ["Integrando", "blue"],
   creating: ["Creando rama", "purple"],
 };
+const batchReasons = {
+  result_timeout:
+    "Claude no devolvió resultado después de una hora. Revisá la sesión o esperá la recuperación automática.",
+  missing_session_id:
+    "Claude no confirmó el identificador de sesión. Revisá el lote antes de reintentar.",
+  review_blocked:
+    "Claude bloqueó el lote durante la revisión. Revisá los PRs de origen para corregir conflictos o comentarios.",
+  backend_requires_opus:
+    "El cambio toca código de backend y requiere revisión con Opus. Verificá la rutina de Opus antes de reintentar.",
+  session_mismatch:
+    "La sesión de Claude del commit no coincide con la esperada. Inspeccioná la rama antes de continuar.",
+  unexpected_base:
+    "El commit generado no parte del commit base esperado de develop. Esperá la recuperación o reintentá sobre develop actualizado.",
+  invalid_result_header:
+    "El formato del commit de resultado no coincide con este lote. Revisá la rama generada por Claude.",
+  empty_result:
+    "El resultado de Claude no incluye cambios. Revisá los PRs de origen o relanzá la revisión.",
+  unexpected_file:
+    "El resultado incluye un archivo inesperado o renombrado fuera del alcance del lote. Revisá el diff antes de integrar.",
+  incomplete_patch: (p) =>
+    (p?.path ? "El parche llegó incompleto para " + p.path + "." : "El parche llegó incompleto.") +
+    " Revisá el tamaño del cambio en el PR de origen.",
+  missing_files: (p) =>
+    (p?.paths?.length
+      ? "Faltan archivos del lote (" + p.paths.join(", ") + ")."
+      : "Faltan archivos del lote.") + " Revisá si el cambio ya estaba en develop.",
+  missing_files_unverified: (p) =>
+    (p?.paths?.length
+      ? "Faltan archivos del lote (" +
+        p.paths.join(", ") +
+        ") y no se pudo demostrar equivalencia con develop."
+      : "Faltan archivos del lote y no se pudo demostrar equivalencia con develop.") +
+    " Revisá el diff manualmente.",
+  diff_too_large: (p) =>
+    "El cambio supera el límite permitido de " +
+    (p?.limit ?? 2500) +
+    " líneas. Dividí el PR en cambios más pequeños.",
+  verified_test_changed:
+    "Cambió el test cuya equivalencia se había verificado. Revisá los cambios antes de volver a integrar.",
+  requeued_develop_advanced:
+    "Se verificó la equivalencia del test, pero develop avanzó durante la revisión. El lote se volverá a revisar automáticamente.",
+  inputs_changed:
+    "Cambiaron develop o los PRs de origen durante el proceso. El worker evaluará la recuperación automáticamente.",
+  inspection_required:
+    "Revisado por Opus. Incluye cambios de datos o de gran tamaño y requiere inspección manual antes de integrar.",
+  backend_inspection_required:
+    "Este cambio de backend requiere inspección manual antes de integrar.",
+  candidate_changed:
+    "El PR de integración cambió fuera del orquestador. Revisá la rama y los commits en GitHub.",
+  externally_merged:
+    "El PR de integración se fusionó manualmente fuera del orquestador. Verificá que los PRs de origen estén cerrados.",
+  candidate_or_inputs_stale:
+    "El PR de integración o los PRs de origen quedaron desactualizados. Revisá el estado en GitHub o esperá la recuperación.",
+  ci_timeout:
+    "El CI superó el tiempo máximo de espera de dos horas. Revisá los checks del PR de integración en GitHub.",
+  too_many_checks:
+    "El commit supera el máximo de 100 checks permitidos para validar automáticamente. Revisá el PR en GitHub.",
+  external_ci_failure:
+    "Falló un check externo o de infraestructura en GitHub. Reejecutá el workflow en el PR de integración.",
+  required_ci_unavailable:
+    "Los checks obligatorios de CI no están disponibles o fueron omitidos. Revisá los workflows del repositorio.",
+  ci_failed_twice:
+    "El CI falló en dos intentos consecutivos. Revisá los logs del PR de integración para corregir el error.",
+  missing_opus_routine:
+    "Falta configurar la rutina de Opus para reintentar tras el fallo de CI. Configurá las credenciales de Opus del proyecto.",
+  ci_retry_queued:
+    "Falló el CI. La corrección con Opus quedó en cola esperando el próximo cupo del proyecto.",
+  ci_state_changed:
+    "Cambió el estado del CI mientras el lote esperaba turno. Revisá el PR de integración en GitHub.",
+  review_required:
+    "Hay cambios solicitados en el PR de integración. Resolvé los comentarios en GitHub para destrabarlo.",
+  merge_declined:
+    "GitHub rechazó el merge del PR de integración. Revisá las reglas de protección de rama o conflictos.",
+  requeued_equivalent_test: (p) =>
+    (p?.path
+      ? "Se verificó que " + p.path + " ya contenía el cambio."
+      : "Se verificó la equivalencia del test.") +
+    " El lote quedó en cola para revisarse sobre develop actualizado.",
+  superseded_equivalent_test: (p) =>
+    "Test equivalente verificado. Continuó en el lote " +
+    (p?.next || "siguiente") +
+    " sobre develop actualizado.",
+  recovery_inputs_changed:
+    "Cambió un PR de origen o el test verificado antes del reintento. Se requiere una nueva inspección.",
+  blocked_or_unexpected:
+    "El resultado original quedó bloqueado o fuera del alcance del lote. Revisá los PRs de origen.",
+};
+const legacyBatchMessages = {
+  "No result after 1h": "result_timeout",
+  "Blocked or unexpected result": "blocked_or_unexpected",
+  "Inputs changed": "inputs_changed",
+  "Candidate changed": "candidate_changed",
+  "Externally merged": "externally_merged",
+  "Candidate or inputs stale": "candidate_or_inputs_stale",
+  "CI timeout": "ci_timeout",
+  "Too many checks": "too_many_checks",
+  "External or infrastructure failure": "external_ci_failure",
+  "Required CI unavailable": "required_ci_unavailable",
+  "CI failed twice": "ci_failed_twice",
+  "Missing Opus routine": "missing_opus_routine",
+  "Review required": "review_required",
+  "Merge declined": "merge_declined",
+};
+function formatReason(dict, code, params) {
+  const entry = dict[code];
+  if (!entry) return "";
+  return typeof entry === "function" ? entry(params) : entry;
+}
+function formatBatchReason(b) {
+  if (b.reason?.code) {
+    const text = formatReason(batchReasons, b.reason.code, b.reason.params);
+    if (text) return text;
+  }
+  if (!b.message) return "";
+  const legacy = legacyBatchMessages[b.message];
+  if (legacy) return formatReason(batchReasons, legacy);
+  return b.message;
+}
+const releaseReasons = {
+  timeout: (p) =>
+    "La release superó el tiempo máximo de espera" +
+    (p?.state && releaseStates[p.state] ? " en la etapa «" + releaseStates[p.state][0] + "»" : "") +
+    ". Revisá el estado del PR y los workflows en GitHub.",
+  no_changes: "No hubo cambios nuevos en develop respecto de main.",
+  open_release:
+    "Ya existe un PR de release abierto hacia main. Cerralo o completalo antes de iniciar otra release.",
+  ci_disabled:
+    "El workflow de CI requerido está desactivado en GitHub. Reactivalo para continuar con la release.",
+  existing_branch:
+    "Ya existe una rama con el nombre de esta release. Revisala o eliminala en GitHub antes de reintentar.",
+  unexpected_branch:
+    "La rama de release creada no coincide con el commit esperado de develop. Revisá la rama en GitHub.",
+  branches_moved_during_pause:
+    "Las ramas main, develop o release cambiaron durante la pausa. Revisá el estado en GitHub y creá una nueva release.",
+  cannot_reconcile_main:
+    "No se pudo reconciliar main con la rama de release por conflictos. Resolvelos manualmente antes de publicar.",
+  branches_moved_preparing_notes:
+    "Las ramas cambiaron mientras se preparaban las notas de la release. Volvé a encolar la release cuando se estabilicen.",
+  creation_interrupted:
+    "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama en GitHub antes de reintentar.",
+  production_deployment: (p) =>
+    p?.state === "done"
+      ? "Despliegue en producción verificado correctamente."
+      : p?.state === "failed"
+        ? "Falló el despliegue o la verificación en producción. Revisá los workflows y logs de producción en GitHub."
+        : "La verificación en producción quedó bloqueada. Comprobá los checks y el estado de main en GitHub.",
+  candidate_changed:
+    "El PR o la rama de release se modificó fuera del orquestador. Revisá los commits del PR en GitHub.",
+  base_or_pr_changed:
+    "El PR de release se cerró, pasó a borrador o cambió main. Revisá el PR en GitHub antes de reintentar.",
+  release_ci: (p) =>
+    p?.state === "failed"
+      ? "Falló el CI del PR de release. Revisá los checks fallidos en GitHub."
+      : "El CI de la release quedó bloqueado o con jobs omitidos. Revisá los checks obligatorios en GitHub.",
+  review_requested:
+    "Hay cambios solicitados en el PR de release. Resolvé los comentarios en GitHub para habilitar el merge.",
+  branches_moved:
+    "Cambiaron main o develop antes de hacer merge. Revisá las ramas y volvé a encolar la release.",
+  merge_rejected:
+    "GitHub rechazó el merge del PR de release. Revisá las reglas de protección de main o posibles conflictos.",
+};
+const legacyReleaseMessages = {
+  "No changes": "no_changes",
+  "Open release": "open_release",
+  "CI disabled": "ci_disabled",
+  "Existing branch": "existing_branch",
+  "Unexpected branch": "unexpected_branch",
+  "Branches moved during pause": "branches_moved_during_pause",
+  "Cannot reconcile main": "cannot_reconcile_main",
+  "Branches moved while preparing notes": "branches_moved_preparing_notes",
+  "Creation interrupted. Inspect branch before retrying.": "creation_interrupted",
+  "Candidate changed": "candidate_changed",
+  "Base or PR changed": "base_or_pr_changed",
+  "Review requested": "review_requested",
+  "Branches moved": "branches_moved",
+  "Merge rejected": "merge_rejected",
+};
+function formatReleaseReason(x) {
+  if (x.reason?.code) {
+    const text = formatReason(releaseReasons, x.reason.code, x.reason.params);
+    if (text) return text;
+  }
+  const msg = x.message;
+  if (!msg) return "";
+  if (msg === "Release CI") return formatReason(releaseReasons, "release_ci", { state: x.state });
+  if (msg.startsWith("Timeout in "))
+    return formatReason(releaseReasons, "timeout", { state: msg.slice("Timeout in ".length) });
+  if (msg.startsWith("Production deployment "))
+    return formatReason(releaseReasons, "production_deployment", {
+      state: msg.slice("Production deployment ".length),
+    });
+  const legacy = legacyReleaseMessages[msg];
+  if (legacy) return formatReason(releaseReasons, legacy);
+  return msg;
+}
+const policyDeliveryStates = {
+  sent: "Stitch informado",
+  pending: "Falta configurar el workspace o token de Stitch",
+  sending: "Envío a Stitch en curso o sin confirmar",
+  retry: "Reintento pendiente con Stitch (revisá permisos o cuota)",
+  unknown: "No se pudo confirmar el aviso a Stitch",
+};
+const onboardingErrors = {
+  invalid_workspace_id: "El ID de workspace de Stitch no es válido. Revisá la variable de entorno.",
+  github_auth_error: "Sin permisos en GitHub para completar el alta. Revisá el token configurado.",
+  github_not_found:
+    "No se encontró el repositorio o una rama esperada en GitHub. Verificá el nombre y el acceso.",
+  github_rate_limited:
+    "GitHub limitó temporalmente las consultas. El orquestador reintentará en el próximo ciclo.",
+  github_api_error:
+    "GitHub devolvió un error al preparar el repositorio. Revisá los logs del servicio.",
+  invalid_repo: "Nombre de proyecto no válido para el alta automática.",
+  invalid_ci_config: "Configuración de CI inválida. Revisá el workflow y los jobs configurados.",
+  repo_not_ready: "El repositorio no cumple los requisitos de propietario, estado o rama inicial.",
+  invalid_sha: "No se pudo validar el commit inicial de la rama.",
+  ci_validation_failed:
+    "El workflow de CI no cumple las reglas requeridas para develop y ramas stitch/. Revisá el YAML.",
+  ci_workflow_inactive:
+    "El workflow de CI está inactivo en GitHub. Activá el workflow para completar el alta.",
+  develop_changed:
+    "La rama develop cambió durante el alta. El servicio reintentará automáticamente.",
+  default_branch_change_required:
+    "Falta cambiar la rama predeterminada a develop. Completalo con el comando de alta.",
+  retarget_failed:
+    "No se pudieron redirigir los PRs abiertos hacia develop. Revisá los PRs en GitHub.",
+  onboarding_failed:
+    "No se pudo completar el alta del proyecto. Revisá los logs del servicio para más detalle.",
+};
+function formatOnboarding(entry) {
+  if (entry && typeof entry === "object") {
+    if (entry.status === "ok") {
+      const count = entry.redirectedPRs ?? 0;
+      return [
+        entry.routinesReady ? "Lotes activos" : "Faltan rutinas de Sonnet u Opus",
+        count === 1 ? "1 PR redirigido" : count + " PRs redirigidos",
+        policyDeliveryStates[entry.policyDelivery] || policyDeliveryStates.unknown,
+      ].join(" · ");
+    }
+    return span("orange", onboardingErrors[entry.errorCode] || onboardingErrors.onboarding_failed);
+  }
+  if (typeof entry === "string") {
+    if (entry === "Invalid workspace ID")
+      return span("orange", onboardingErrors.invalid_workspace_id);
+    if (/\bHTTP \d{3}$/.test(entry)) return span("orange", onboardingErrors.github_api_error);
+    return entry.replace(
+      /Revisar conexión de Stitch · (pending|sending|retry|unknown)\b/,
+      (_, token) => policyDeliveryStates[token] || policyDeliveryStates.unknown,
+    );
+  }
+  return onboardingErrors.onboarding_failed;
+}
 const active = ["awaiting", "checking", "merging", "closing"];
 const key = (repo, num) => repo + "/" + num;
 const openPR = (r) => r.state === "OPEN" && !r.integrated;
@@ -867,7 +1121,7 @@ function displayList() {
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
   const history =
-    ["superseded", "discarded"].includes(filters.stage) ||
+    ["active", "superseded", "discarded"].includes(filters.stage) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
     ? (history ? data.batches : currentBatches).filter(
@@ -876,6 +1130,7 @@ function displayList() {
     : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
   const list = overview() ? filtered : prList(filtered, integrated, filters);
   $("processing").hidden = integrated;
+  $("batch-capacity").hidden = !groups || !data.turns?.length;
   if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
   const results = processingFilter
     ? list.filter((r) => r.processing?.status === processingFilter)
@@ -976,11 +1231,8 @@ function batchDetail(b) {
       githubLink(b.repo, "/commit/" + b.inspected, "flex", "Ver commit revisado", icon("external")),
     );
   }
-  if (b.message) {
-    const cause =
-      b.message === "Blocked or unexpected result"
-        ? "El resultado original quedó bloqueado o fuera del alcance del lote."
-        : b.message;
+  const cause = formatBatchReason(b);
+  if (cause) {
     content.splice(2, 0, el("p", b.recovery ? "muted" : "orange", cause));
   }
   if (active.includes(b.state) && !data.batchRepos.includes(b.repo)) {
@@ -1555,7 +1807,11 @@ function releaseDetail(x) {
       ["PR de release", x.pr ? link(x.repo, x.pr, "#" + x.pr, icon("external")) : "Sin crear"],
     ),
   ];
-  if (x.message) content.push(el("p", "", x.message));
+  const cause = formatReleaseReason(x);
+  if (cause) {
+    const tone = x.state === "failed" ? "pink" : x.state === "blocked" ? "orange" : "";
+    content.push(el("p", tone, cause));
+  }
   if (x.pr && x.main && x.sha) {
     const notes = div("release-notes", "Cargando cambios…");
     notes.setAttribute("aria-live", "polite");
@@ -1625,6 +1881,30 @@ function confirmRepo() {
   $("submit").disabled = !!busy || !repo;
 }
 const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
+function onboardingInfo(entry) {
+  if (entry && typeof entry === "object") {
+    if (entry.status === "ok") {
+      return {
+        content: formatOnboarding(entry),
+        error: !entry.routinesReady || entry.policyDelivery !== "sent",
+      };
+    }
+    if (entry.status === "error") {
+      return { content: formatOnboarding(entry), error: true };
+    }
+    return { content: String(entry.message ?? ""), error: !!entry.error };
+  }
+  const message = String(entry ?? "");
+  const ok = message.startsWith("Lotes activos · ") && message.endsWith(" · Stitch informado");
+  return { content: formatOnboarding(entry), error: !!message && !ok };
+}
+function onboardingEntries() {
+  return Object.entries(data.onboarding || {}).map(([repo, entry]) => [
+    repo,
+    onboardingInfo(entry),
+  ]);
+}
+const hasOnboardingAlert = () => onboardingEntries().some(([, info]) => info.error);
 function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
@@ -1641,22 +1921,76 @@ function pauseControls() {
   const form = workerForm("pause-controls");
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
   form.append(action);
+  const closeConfirmations = () => {
+    for (const box of form.querySelectorAll(".pause-confirm")) box.hidden = true;
+    for (const btn of form.querySelectorAll(".pause-trigger")) btn.hidden = false;
+  };
   for (const repo of ["*", ...data.prRepos]) {
     const paused = data.stopped.includes(repo);
-    const title =
-      repo === "*" ? "Orquestador completo" : repo + (outsideWorker(repo) ? " · Loops y PRs" : "");
-    const text = paused ? "Reanudar" : "Pausar";
-    const control = Object.assign(el("button", "btn", text), {
-      type: "submit",
-      name: "scope",
-      value: repo,
-      disabled: repo !== "*" && stopped("*"),
-    });
-    control.setAttribute("aria-label", text + " " + title);
-    form.append(div("flex", span("", title), control));
+    const loopOnly = repo !== "*" && outsideWorker(repo);
+    const title = repo === "*" ? "Orquestador completo" : repo + (loopOnly ? " · Loops y PRs" : "");
+    const disabled = repo !== "*" && stopped("*");
+    const row = div(repo === "*" ? "pause-item pause-global" : "pause-item");
+    const labelWrap = div("pause-scope flex", span("pause-title", title));
+    if (paused) labelWrap.append(span("pause-badge", "En pausa"));
+    const header = div("pause-row flex", labelWrap);
+    if (paused) {
+      const resume = Object.assign(el("button", "btn resume", "Reanudar"), {
+        type: "submit",
+        name: "scope",
+        value: repo,
+        disabled,
+      });
+      resume.setAttribute("aria-label", "Reanudar " + title);
+      header.append(resume);
+      row.append(header);
+    } else {
+      const trigger = Object.assign(el("button", "btn pause-trigger", "Pausar"), {
+        type: "button",
+        disabled,
+      });
+      trigger.setAttribute("aria-label", "Pausar " + title);
+      const summary =
+        repo === "*"
+          ? "¿Pausar todo el orquestador? Se detendrán sincronización, revisiones, merges, releases y avisos a Stitch."
+          : loopOnly
+            ? "¿Pausar " +
+              title +
+              "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
+            : "¿Pausar " +
+              repo +
+              "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
+      const cancel = Object.assign(el("button", "btn", "Cancelar"), { type: "button" });
+      const confirm = Object.assign(el("button", "btn warn", "Confirmar pausa"), {
+        type: "submit",
+        name: "scope",
+        value: repo,
+      });
+      confirm.setAttribute("aria-label", "Confirmar pausa de " + title);
+      const confirmBox = div(
+        "pause-confirm",
+        el("p", "", summary),
+        div("pause-confirm-actions flex", cancel, confirm),
+      );
+      confirmBox.hidden = true;
+      trigger.onclick = () => {
+        closeConfirmations();
+        trigger.hidden = true;
+        confirmBox.hidden = false;
+        confirm.focus();
+      };
+      cancel.onclick = () => {
+        confirmBox.hidden = true;
+        trigger.hidden = false;
+        trigger.focus();
+      };
+      header.append(trigger);
+      row.append(header, confirmBox);
+    }
+    form.append(row);
   }
   form.onsubmit = (event) => {
-    if (!event.submitter) return event.preventDefault();
+    if (!event.submitter?.value) return event.preventDefault();
     action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
   };
   return form;
@@ -1821,37 +2155,14 @@ function syncDetail(repo) {
   return (stopped(repo) ? "En pausa · " : "") + date(stamp);
 }
 function healthDetail() {
-  const sync = settingsGroup(
-    "Sincronización con GitHub",
-    "Cada 5 min",
-    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
-    el("p", "settings-note", "El panel consulta los datos guardados cada minuto."),
-  );
-  const pauses = settingsGroup(
-    "Pausa completa",
-    data.stopped.length ? "En pausa · " + data.stopped.length : "Sin pausas",
-    el(
-      "p",
-      "settings-note",
-      "Frena revisiones, sincronización, merges, releases y envíos a Stitch. Las operaciones ya enviadas pueden terminar.",
-    ),
-    pauseControls(),
-  );
-  if (stopped("*"))
-    pauses.append(
-      el("p", "orange", "Pausa global activa. Al reanudar se conservan las pausas individuales."),
-    );
-  showDetail(
-    "Configuración del orquestador",
-    div(
-      "settings-status flex",
-      span(
-        $("worker").matches(".offline, .limited") ? "orange" : "green",
-        $("worker-label").textContent,
-      ),
-      span("muted", "Último ciclo · " + date(data.worker.updated)),
-      ...(data.selectors?.length
-        ? [
+  const onboarding = onboardingEntries();
+  const alert = onboarding.some(([, info]) => info.error);
+  const statusPanel = [
+    fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.selectors?.length
+      ? [
+          div(
+            "settings-status flex",
             button(
               "text-link",
               "Selector de modelos",
@@ -1859,16 +2170,129 @@ function healthDetail() {
               "Selector de modelos",
               icon("next"),
             ),
-          ]
-        : []),
-    ),
-    reviewControls(),
-    pauses,
-    ...(Object.keys(data.onboarding || {}).length
-      ? [el("h3", "", "Alta de proyectos"), fields(...Object.entries(data.onboarding))]
+          ),
+        ]
       : []),
-    sync,
-  );
+    ...(onboarding.length
+      ? [
+          el("h3", "", "Alta de proyectos"),
+          fields(
+            ...onboarding.map(([repo, info]) => [
+              repo,
+              info.error && typeof info.content === "string"
+                ? span("orange", info.content)
+                : info.content,
+            ]),
+          ),
+        ]
+      : []),
+    el("h3", "", "Sincronización con GitHub"),
+    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
+    el(
+      "p",
+      "",
+      "Los PRs se sincronizan cada cinco minutos. Este panel consulta los datos guardados cada minuto.",
+    ),
+  ];
+  const limitsPanel = data.quota
+    ? [
+        ...(data.quota.nextAt
+          ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))]
+          : []),
+        reviewControls(),
+      ]
+    : [el("p", "", "No hay datos de cupo disponibles.")];
+  const pausePanel = data.stopped
+    ? [
+        el(
+          "p",
+          "",
+          "Frena sincronización, revisiones, merges, releases y avisos a Stitch. Las operaciones ya enviadas pueden terminar.",
+        ),
+        ...(stopped("*")
+          ? [
+              el(
+                "p",
+                "orange",
+                "Pausa global activa. Al reanudar se conservan las pausas individuales.",
+              ),
+            ]
+          : []),
+        pauseControls(),
+      ]
+    : [el("p", "", "No hay controles de pausa disponibles.")];
+  const tabs = [
+    { id: "status", label: "Estado", alert, content: statusPanel },
+    { id: "limits", label: "Límites", alert: false, content: limitsPanel },
+    { id: "pause", label: "Pausa", alert: false, content: pausePanel },
+  ];
+  const initial = !data.worker.healthy
+    ? "status"
+    : data.stopped?.length
+      ? "pause"
+      : data.quota?.paused || data.quota?.remaining === 0
+        ? "limits"
+        : "status";
+  const tablist = div("service-tabs");
+  tablist.setAttribute("role", "tablist");
+  tablist.setAttribute("aria-label", "Secciones del estado del servicio");
+  const buttons = [];
+  const panels = new Map();
+  const selectTab = (id, moveFocus = false) => {
+    for (const btn of buttons) {
+      const activeTab = btn.dataset.tab === id;
+      btn.setAttribute("aria-selected", String(activeTab));
+      btn.tabIndex = activeTab ? 0 : -1;
+      if (activeTab && moveFocus) btn.focus();
+    }
+    for (const [panelId, panel] of panels) panel.hidden = panelId !== id;
+    if (id !== "pause") {
+      const pauseRoot = panels.get("pause");
+      for (const box of pauseRoot.querySelectorAll(".pause-confirm")) box.hidden = true;
+      for (const btn of pauseRoot.querySelectorAll(".pause-trigger")) btn.hidden = false;
+    }
+  };
+  for (const tab of tabs) {
+    const btn = el("button", "service-tab", span("", tab.label));
+    btn.type = "button";
+    btn.id = "service-tab-" + tab.id;
+    btn.dataset.tab = tab.id;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-controls", "service-panel-" + tab.id);
+    if (tab.alert) {
+      const dot = span("tab-dot");
+      dot.setAttribute("aria-label", "Alerta de alta");
+      btn.append(dot);
+    }
+    btn.onclick = () => selectTab(tab.id);
+    buttons.push(btn);
+    tablist.append(btn);
+    const panel = div("service-panel", ...tab.content);
+    panel.id = "service-panel-" + tab.id;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", btn.id);
+    panels.set(tab.id, panel);
+  }
+  tablist.onkeydown = (event) => {
+    const index = buttons.indexOf(event.target.closest('[role="tab"]'));
+    if (index < 0) return;
+    let next = -1;
+    if (event.key === "ArrowRight") next = (index + 1) % buttons.length;
+    else if (event.key === "ArrowLeft") next = (index - 1 + buttons.length) % buttons.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = buttons.length - 1;
+    else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectTab(buttons[index].dataset.tab);
+      return;
+    }
+    if (next >= 0) {
+      event.preventDefault();
+      selectTab(buttons[next].dataset.tab, true);
+    }
+  };
+  selectTab(initial);
+  showDetail("Estado del servicio", div("service-status", tablist, ...panels.values()));
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos);
 function showStatus(repos = visibleRepos()) {
@@ -1895,6 +2319,7 @@ function showStatus(repos = visibleRepos()) {
     ...repos.map((repo) => repo + " · " + syncDetail(repo)),
   ].join("\n");
   const { healthy, updated } = data.worker;
+  const onboardingAlert = hasOnboardingAlert();
   $("worker-label").textContent = healthy
     ? stopped("*")
       ? "Pausa global"
@@ -1904,16 +2329,21 @@ function showStatus(repos = visibleRepos()) {
           ? "Revisiones en pausa"
           : data.quota?.remaining === 0
             ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
-            : "Worker activo"
+            : onboardingAlert
+              ? "Alerta de alta"
+              : "Worker activo"
     : updated
       ? "Sin actividad reciente"
       : "Sin ciclos";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
     "limited",
-    !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0,
+    !!data.stopped?.length ||
+      !!data.quota?.paused ||
+      data.quota?.remaining === 0 ||
+      onboardingAlert,
   );
-  $("worker").title = "Configuración del orquestador · Último ciclo · " + date(updated);
+  $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
 function display() {
   $("batch-rule").textContent = batchRule();
@@ -1968,6 +2398,7 @@ function display() {
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
+    if (overview() && data.turns?.length) renderTurns();
     displayList();
   }
   if (!$("publication").hidden) showReleases(visible);
@@ -2198,6 +2629,8 @@ if (releaseResult) {
   );
 }
 if (workerResult || releaseResult) history.replaceState(null, "", "/dashboard" + location.hash);
+// Keep the global explanation visible without pushing the entire map off a phone screen.
+if (window.matchMedia?.("(max-width: 700px)").matches) $("batch-capacity").open = false;
 display();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {

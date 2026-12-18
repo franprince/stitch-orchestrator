@@ -143,6 +143,10 @@
       "javascript": {
         "globals": [
           "$",
+          "batchDetail",
+          "batchStage",
+          "button",
+          "byBatch",
           "data",
           "displayList",
           "div",
@@ -151,7 +155,9 @@
           "loose",
           "overview",
           "page",
-          "span"
+          "plural",
+          "span",
+          "time"
         ]
       },
       "linter": {
@@ -272,6 +278,7 @@
           "processingInfo",
           "processingOptions",
           "processingStates",
+          "renderTurns",
           "requestedProcessing",
           "resolutionAction",
           "reviewNode",
