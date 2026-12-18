@@ -6,7 +6,7 @@ function selectorDetail() {
   if (projects.some((s) => s.repo === $("repo").value)) projectSelect.value = $("repo").value;
   const section = div("selector-panel");
   const editor = div("");
-  const back = button("text-link", "Volver al estado del servicio", healthDetail, "← Estado del servicio");
+  const back = button("text-link", "Volver a configuración", healthDetail, "← Configuración del orquestador");
   section.append(back, el("label", "", "Proyecto", projectSelect), editor);
   function renderSelector() {
     const item = projects.find((s) => s.repo === projectSelect.value);
@@ -71,7 +71,7 @@ function selectorDetail() {
           "p",
           "",
           mode === "github"
-            ? "Codex Cloud usa GitHub sin fijar modelo. Astra por API requiere una clave del proyecto. Opus valida los posibles bloqueos."
+            ? "Codex Cloud usa GitHub sin fijar modelo. Astra usa la clave de OpenAI del servidor. Opus valida los posibles bloqueos."
             : "La CLI local de Codex solicita GPT-6.3 Astra. Opus valida los posibles bloqueos.",
         ),
         consent,

@@ -1,10 +1,12 @@
 import { allowed, type Item } from "./candidate";
 import type { API } from "./github";
 import { classifyReview, defaults, primaryTier } from "./review-model";
-import { maxBatchLines } from "./batch-limits";
+import { maxBatchFiles, maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { matchesUIEdit } from "./reviewed-ui";
 
 export type Patch = {
   filename: string;
+  sha?: string;
   status: string;
   patch: string;
   additions: number;
@@ -57,7 +59,7 @@ export async function fromGitHub(
     const result = await api("compare/" + base + "..." + head + "?per_page=1");
     if (
       !Array.isArray(result.files) ||
-      result.files.length >= 300 ||
+      result.files.length >= maxBatchFiles ||
       result.base_commit?.sha !== base ||
       !oid.test(result.merge_base_commit?.sha)
     )
@@ -240,7 +242,7 @@ export function route(source: Source, attempt = 1, selector = defaults) {
     !Number.isSafeInteger(pr) ||
     pr < 1 ||
     !paths.length ||
-    paths.length > 30 ||
+    paths.length > maxSourceFiles ||
     files.length !== paths.length ||
     new Set(files.map((f) => f.filename)).size !== paths.length ||
     new Set(paths).size !== paths.length ||
@@ -253,7 +255,8 @@ export function route(source: Source, attempt = 1, selector = defaults) {
   for (const f of [...files, ...concurrent]) {
     if (
       !paths.includes(f.filename) ||
-      !allowed(f.filename, repo) ||
+      (!allowed(f.filename, repo) &&
+        (concurrent.includes(f) || !matchesUIEdit(repo, item, f))) ||
       f.previous_filename ||
       !Number.isSafeInteger(f.additions) ||
       !Number.isSafeInteger(f.deletions) ||

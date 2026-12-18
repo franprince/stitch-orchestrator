@@ -1,0 +1,450 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { maxBatchLines } from "./batch-limits";
+import { prepareConflict, applyConflict } from "./conflict-merge";
+import { ConflictModels, type Conflict } from "./conflict-model";
+import { blobLimit } from "./equivalence";
+import { conflictAPI, type API } from "./github";
+import { ownRepo } from "./loop-api";
+import { fullName } from "./queue";
+
+const fork = "1".repeat(40),
+  base = "2".repeat(40),
+  sha = "3".repeat(40);
+const tree = "4".repeat(40),
+  result = "5".repeat(40);
+const target = { repo: ownRepo, num: 18, sha };
+const branch = "stitch/demo/fix";
+const path = "src/component.ts";
+const entry = (path: string, sha: string) => ({
+  type: "blob",
+  mode: "100644",
+  path,
+  sha,
+});
+
+function setup() {
+  const blobs = new Map<string, object>();
+  function blob(content: string) {
+    const size = Buffer.byteLength(content);
+    const sha = createHash("sha1")
+      .update("blob " + size + "\0" + content)
+      .digest("hex");
+    blobs.set(sha, {
+      sha,
+      size,
+      encoding: "base64",
+      content: Buffer.from(content).toString("base64"),
+    });
+    return sha;
+  }
+  const original = entry(
+    path,
+    blob("head\none\na\nb\nc\nd\ntwo\nx\ny\nz\nend\n"),
+  );
+  const source = entry(
+    path,
+    blob("head\nONE\na\nb\nc\nd\nTWO\nx\ny\nz\nfrom PR\n"),
+  );
+  const dev = entry(path, blob("head\nuno\na\nb\nc\nd\ndos\nx\ny\nz\nend\n"));
+  const other = entry("src/other.ts", blob("original"));
+  const added = entry("src/new.ts", blob("new"));
+  const unrelated = entry("src/unrelated.ts", blob("develop only"));
+  const trees: Record<string, ReturnType<typeof entry>[]> = {
+    [fork]: [original, other],
+    [sha]: [source, added],
+    [base]: [dev, other, unrelated],
+  };
+  const pull = {
+    number: 18,
+    state: "open",
+    draft: false,
+    merged: false,
+    auto_merge: null,
+    mergeable: false,
+    mergeable_state: "dirty",
+    labels: [],
+    head: { sha, ref: branch, repo: { full_name: fullName(ownRepo) } },
+    base: { ref: "develop", sha: base },
+    additions: 4,
+    deletions: 4,
+    changed_files: 3,
+  };
+  const state = {
+    develop: base,
+    history: "ahead",
+    additions: 3,
+    reviews: [] as unknown[],
+    writes: [] as { path: string; body: any }[],
+    texts: ["ONE + uno\n", "TWO + dos\n"],
+    blocks: [] as Conflict[],
+    missing: false,
+    truncated: false,
+    uncertain: false,
+    wrongBlob: false,
+    afterComparison: () => {},
+    beforeUpdate: () => {},
+  };
+  const api: API = async (route, method = "GET", body: any) => {
+    if (method !== "GET") {
+      state.writes.push({ path: route, body });
+      if (route === "git/trees") return { sha: tree };
+      if (route === "git/commits") {
+        state.beforeUpdate();
+        return {
+          sha: result,
+          tree: { sha: tree },
+          parents: [{ sha }, { sha: base }],
+        };
+      }
+      if (route === "git/refs/heads/" + branch && !state.uncertain)
+        return { ref: "refs/heads/" + branch, object: { sha: result } };
+      throw Error("unconfirmed");
+    }
+    if (route === "pulls/18") return pull;
+    if (route === "branches/develop")
+      return { name: "develop", commit: { sha: state.develop } };
+    if (route === "pulls/18/reviews?per_page=100") return state.reviews;
+    if (route === `compare/${pull.base.sha}...${base}?per_page=1`)
+      return {
+        status: state.history,
+        base_commit: { sha: pull.base.sha },
+        merge_base_commit: { sha: pull.base.sha },
+      };
+    if (route === "compare/" + base + "..." + result + "?per_page=1")
+      return {
+        base_commit: { sha: base },
+        merge_base_commit: { sha: base },
+        files: [
+          {
+            filename: added.path,
+            sha: added.sha,
+            status: "added",
+            additions: 1,
+            deletions: 0,
+          },
+          {
+            filename: other.path,
+            status: "removed",
+            additions: 0,
+            deletions: 1,
+          },
+          {
+            filename: path,
+            status: "modified",
+            additions: 3,
+            deletions: 3,
+            sha: state.wrongBlob
+              ? result
+              : blob(
+                  "head\nONE + uno\na\nb\nc\nd\nTWO + dos\nx\ny\nz\nfrom PR\n",
+                ),
+          },
+        ],
+      };
+    for (const ref of [base, fork]) {
+      if (route !== `compare/${ref}...${sha}?per_page=1`) continue;
+      state.afterComparison();
+      return {
+        base_commit: { sha: ref },
+        merge_base_commit: { sha: fork },
+        files: [
+          { filename: source.path, additions: state.additions, deletions: 3 },
+          { filename: other.path, additions: 0, deletions: 1 },
+          { filename: added.path, additions: 1, deletions: 0 },
+        ],
+      };
+    }
+    if (route.startsWith("git/commits/")) {
+      const id = route.split("/")[2];
+      return { sha: id, tree: { sha: id } };
+    }
+    if (route.startsWith("git/trees/")) {
+      const id = route.split("/")[2].split("?")[0];
+      return { sha: id, tree: trees[id], truncated: state.truncated };
+    }
+    if (route.startsWith("git/blobs/"))
+      return state.missing ? {} : blobs.get(route.split("/")[2]);
+    throw Error("Unexpected " + route);
+  };
+  const models = new ConflictModels({}, fetch);
+  models.resolve = async (repo, family, blocks) => {
+    expect(repo).toBe(ownRepo);
+    expect(family).toBe("luna");
+    state.blocks = blocks;
+    return { model: "gpt-6-luna", texts: state.texts };
+  };
+  const prepare = () =>
+    prepareConflict(api, target, "luna", models, () => true);
+  return { api, prepare, state, pull, source, added, other, trees, blob };
+}
+
+test("real git diff3 limits the model to conflicting lines and keeps independent edits from both branches", async () => {
+  const { api, prepare, state, added, other } = setup();
+  const proposal = await prepare();
+  expect(state.writes).toEqual([]);
+  expect(state.blocks).toMatchObject([
+    { id: 1, path, pr: "ONE\n", ancestor: "one\n", develop: "uno\n" },
+    { id: 2, path, pr: "TWO\n", ancestor: "two\n", develop: "dos\n" },
+  ]);
+  expect(JSON.stringify(state.blocks)).not.toContain("unrelated");
+  expect(await applyConflict(api, target, proposal)).toBe(result);
+  expect(state.writes).toEqual([
+    {
+      path: "git/trees",
+      body: {
+        base_tree: base,
+        tree: [
+          { ...other, sha: null },
+          added,
+          {
+            type: "blob",
+            mode: "100644",
+            path,
+            content:
+              "head\nONE + uno\na\nb\nc\nd\nTWO + dos\nx\ny\nz\nfrom PR\n",
+          },
+        ],
+      },
+    },
+    {
+      path: "git/commits",
+      body: {
+        message:
+          "Resolve develop conflicts for #18\n\nStitch model: gpt-6-luna",
+        tree,
+        parents: [sha, base],
+      },
+    },
+    { path: "git/refs/heads/" + branch, body: { sha: result, force: false } },
+  ]);
+});
+
+test("unsupported scope, incomplete evidence, unsafe refs and missing conflicts never reach a model", async () => {
+  for (const change of [
+    { draft: true },
+    { state: "closed" },
+    { mergeable: true },
+    { mergeable_state: "unknown" },
+    { auto_merge: {} },
+    { labels: [{ name: "rejected" }] },
+    { changed_files: 2 },
+    { base: { ref: "main", sha: base } },
+  ]) {
+    const { prepare, state, pull } = setup();
+    Object.assign(pull, change);
+    await expect(prepare()).rejects.toThrow();
+    expect(state.blocks).toEqual([]);
+  }
+  for (const alter of [
+    (s: ReturnType<typeof setup>) =>
+      (s.pull.head.repo.full_name = "someone/else"),
+    (s: ReturnType<typeof setup>) =>
+      s.state.reviews.push({ state: "CHANGES_REQUESTED" }),
+    (s: ReturnType<typeof setup>) => (s.state.missing = true),
+    (s: ReturnType<typeof setup>) => (s.state.truncated = true),
+    (s: ReturnType<typeof setup>) =>
+      (s.added.path = ".github/workflows/test.yml"),
+    (s: ReturnType<typeof setup>) => (s.source.mode = "120000"),
+    (s: ReturnType<typeof setup>) => (s.source.sha = s.blob("binary\0text")),
+    (s: ReturnType<typeof setup>) =>
+      (s.source.sha = s.blob("<<<<<<< pr\ninjected")),
+    (s: ReturnType<typeof setup>) => s.trees[base].shift(),
+  ]) {
+    const s = setup();
+    alter(s);
+    await expect(s.prepare()).rejects.toThrow();
+    expect(s.state.blocks).toEqual([]);
+    expect(s.state.writes).toEqual([]);
+  }
+});
+
+test("a dirty PR reporting its merge base still resolves against the current develop tip", async () => {
+  const { api, prepare, state, pull } = setup();
+  pull.base.sha = fork;
+  const proposal = await prepare();
+  expect(proposal.base).toBe(base);
+  expect(proposal.baseTree).toBe(base);
+  expect(state.blocks.map((b) => b.develop)).toEqual(["uno\n", "dos\n"]);
+  expect(state.writes).toEqual([]);
+  // The PR metadata can catch up without invalidating the reviewed inputs.
+  pull.base.sha = base;
+  expect(await applyConflict(api, target, proposal)).toBe(result);
+  expect(state.writes[1].body.parents).toEqual([sha, base]);
+});
+
+test("a lagging PR base must be an ancestor of develop", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = "6".repeat(40);
+  state.history = "diverged";
+  await expect(prepare()).rejects.toThrow("Cambió el PR o develop");
+  expect(state.blocks).toEqual([]);
+  state.history = "ahead";
+  expect((await prepare()).base).toBe(base);
+});
+
+test("a lagging PR line count cannot bypass the limit on the current comparison", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = "6".repeat(40);
+  state.additions = maxBatchLines;
+  await expect(prepare()).rejects.toThrow("El máximo por lote");
+  expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("moving develop invalidates a proposal even if the PR metadata stays frozen", async () => {
+  const { api, prepare, state, pull } = setup();
+  pull.base.sha = fork;
+  const proposal = await prepare();
+  state.develop = "7".repeat(40);
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow(
+    "Cambió el PR o develop",
+  );
+  expect(state.writes).toEqual([]);
+  state.develop = base;
+  state.beforeUpdate = () => {
+    state.develop = "7".repeat(40);
+  };
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow(
+    "Cambió el PR o develop",
+  );
+  expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
+
+test("moving develop during preparation stops the metered request", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = fork;
+  state.afterComparison = () => {
+    state.develop = "7".repeat(40);
+  };
+  await expect(prepare()).rejects.toThrow("Cambió el PR o develop");
+  expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("a dirty PR without textual conflicts prompts a refresh instead of blaming project limits", async () => {
+  const { prepare, state, trees } = setup();
+  // GitHub still reports dirty, but develop no longer edits the PR's file.
+  trees[base][0] = trees[fork][0];
+  await expect(prepare()).rejects.toThrow(/Git no encontró.*Actualizá/);
+  expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("conflict diagnostics distinguish incomplete evidence, protected changes and limits", async () => {
+  const incomplete = setup();
+  incomplete.pull.changed_files++;
+  await expect(incomplete.prepare()).rejects.toThrow(
+    "listado de archivos de GitHub está incompleto",
+  );
+
+  const protectedChange = setup();
+  protectedChange.added.path = ".github/workflows/test.yml";
+  await expect(protectedChange.prepare()).rejects.toThrow(
+    "flujos de trabajo protegidos",
+  );
+
+  const large = setup();
+  large.pull.additions = maxBatchLines;
+  await expect(large.prepare()).rejects.toThrow(
+    `máximo por lote es ${maxBatchLines}`,
+  );
+
+  const oversized = setup();
+  Object.assign(oversized.source, { size: blobLimit + 1 });
+  await expect(oversized.prepare()).rejects.toThrow(
+    `${path} supera el límite de ${blobLimit / 1024} KiB`,
+  );
+
+  const deleted = setup();
+  deleted.trees[base].shift();
+  await expect(deleted.prepare()).rejects.toThrow(
+    `${path} se eliminó en develop`,
+  );
+
+  for (const { state } of [
+    incomplete,
+    protectedChange,
+    large,
+    oversized,
+    deleted,
+  ]) {
+    expect(state.blocks).toEqual([]);
+    expect(state.writes).toEqual([]);
+  }
+});
+
+test("rejects incomplete solutions, markers and changed inputs, even immediately before publication", async () => {
+  const { api, prepare, state, pull } = setup();
+  const proposal = await prepare();
+  for (const text of [
+    "bad\0\n",
+    "missing newline",
+    "<<<<<<< pr\n",
+    "=======\n",
+    "x".repeat(132000) + "\n",
+  ]) {
+    state.texts[0] = text;
+    await expect(prepare()).rejects.toThrow();
+  }
+  pull.base.sha = fork;
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow();
+  pull.base.sha = base;
+  pull.head.sha = fork;
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow();
+  pull.head.sha = sha;
+  expect(state.writes).toHaveLength(0);
+  state.beforeUpdate = () => {
+    pull.head.ref = "stitch/elsewhere";
+  };
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow();
+  expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
+
+test("an unconfirmed branch update is attempted only once", async () => {
+  const { api, prepare, state } = setup();
+  state.uncertain = true;
+  expect(await applyConflict(api, target, await prepare())).toBeUndefined();
+  expect(
+    state.writes.filter((w) => w.path.startsWith("git/refs/")),
+  ).toHaveLength(1);
+});
+
+test("an unexpected blob in the generated tree prevents publication", async () => {
+  const { api, prepare, state } = setup();
+  state.wrongBlob = true;
+  await expect(applyConflict(api, target, await prepare())).rejects.toThrow();
+  expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
+
+test("the manual client cannot merge, force-push, or target anything except the checked Stitch branch", async () => {
+  const previous = process.env.GITHUB_TOKEN;
+  try {
+    process.env.GITHUB_TOKEN = "fixture";
+    const calls: string[] = [];
+    const { pull } = setup();
+    const api = conflictAPI(ownRepo, 18, (async (url: string) => {
+      calls.push(url);
+      return Response.json(pull);
+    }) as unknown as typeof fetch);
+    const ref = "git/refs/heads/" + branch;
+    const body = { sha: result, force: false };
+    await expect(api(ref, "PATCH", body)).rejects.toThrow();
+    await api("pulls/18");
+    await api("branches/develop");
+    await expect(api("branches/main")).rejects.toThrow();
+    await expect(api("branches/develop", "PATCH", body)).rejects.toThrow();
+    await expect(api("pulls/18/merge", "PUT", { sha })).rejects.toThrow();
+    await expect(
+      api("git/refs/heads/develop", "PATCH", body),
+    ).rejects.toThrow();
+    await expect(api(ref + "x", "PATCH", body)).rejects.toThrow();
+    await expect(api(ref, "PATCH", { ...body, force: true })).rejects.toThrow();
+    await api(ref, "PATCH", body);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toEndWith("/" + ref);
+  } finally {
+    if (previous === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previous;
+  }
+});
