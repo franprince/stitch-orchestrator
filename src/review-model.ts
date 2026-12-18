@@ -1,5 +1,6 @@
 import type { Repo } from "./queue";
 import { groupedSourceFiles, maxAutoMergeLines } from "./batch-limits";
+import { isTriggerId } from "./routine";
 
 export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";
 export type IntegrationModel = "sonnet" | "opus";
@@ -46,8 +47,10 @@ export type ReviewInput = {
 };
 export const backendPath = (p: string) =>
   /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
+export const exceedsGroupSize = (files: number, lines: number) =>
+  files > groupedSourceFiles || lines > maxAutoMergeLines;
 export const largeChange = (i: ReviewInput) =>
-  i.paths.length > groupedSourceFiles || (i.lines ?? 0) > maxAutoMergeLines;
+  exceedsGroupSize(i.paths.length, i.lines ?? 0);
 export const inspectionOnly = (i: ReviewInput) =>
   i.paths.some((p) => backendPath(p) && !p.startsWith("tests/")) &&
   ((i.lines ?? Infinity) > maxAutoMergeLines ||
@@ -55,9 +58,13 @@ export const inspectionOnly = (i: ReviewInput) =>
 
 export function requiresOpus(reasons: string[]) {
   return reasons.some((reason) =>
-    ["backend", "ci-retry", "source-ci-failure", "isolated-recovery"].includes(
-      reason,
-    ),
+    [
+      "backend",
+      "ci-retry",
+      "source-ci-failure",
+      "isolated-recovery",
+      "grouped-recovery",
+    ].includes(reason),
   );
 }
 
@@ -97,7 +104,7 @@ export function classifyReview(
 
 export function integrationReview(
   batch: {
-    items: ReviewInput[];
+    items: (ReviewInput & { queuedReview?: { parent?: string } })[];
     attempt: number;
     sourceFailures?: unknown[];
     isolatedFrom?: string;
@@ -107,6 +114,8 @@ export function integrationReview(
   const result = classifyReview(batch.items, batch.attempt, selector);
   if (batch.sourceFailures?.length) result.reasons.push("source-ci-failure");
   if (batch.isolatedFrom) result.reasons.push("isolated-recovery");
+  if (batch.items.some((i) => i.queuedReview?.parent))
+    result.reasons.push("grouped-recovery");
   if (requiresOpus(result.reasons) || batch.items.some(largeChange))
     result.model = "opus";
   return result;
@@ -128,7 +137,7 @@ export function reviewCredentials(
     "_ROUTINE_";
   const id = env[prefix + "ID"],
     token = env[prefix + "TOKEN"];
-  if (!id?.match(/^trig_[\w-]+$/) || !token)
+  if (!isTriggerId(id) || !token)
     throw Error("Missing " + model + " routine for " + repo);
   return { id, token };
 }
