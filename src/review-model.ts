@@ -1,5 +1,40 @@
 import type { Repo } from "./queue";
 
+export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";
+export type IntegrationModel = "sonnet" | "opus";
+export type Selector = {
+  lines: number;
+  files: number;
+  simple: PrimaryModel;
+  standard: PrimaryModel;
+  complex: PrimaryModel;
+  standardBatch: IntegrationModel;
+  complexBatch: IntegrationModel;
+};
+export const defaults: Readonly<Selector> = {
+  lines: 400,
+  files: 8,
+  simple: "haiku",
+  standard: "codex",
+  complex: "codex",
+  standardBatch: "sonnet",
+  complexBatch: "opus",
+};
+
+export function primaryTier(reasons: string[]) {
+  if (reasons.some((r) => !["code", "style", "wording", "mechanical"].includes(r)))
+    return "complex";
+  return reasons.includes("code") ? "standard" : "simple";
+}
+
+export const thresholds = ({ lines, files } = defaults) => ({ lines, files });
+export function sizeReasons(lines: number, files: number, selector = defaults) {
+  const reasons: string[] = [];
+  if (lines >= selector.lines) reasons.push("large-diff");
+  if (files >= selector.files) reasons.push("many-files");
+  return reasons;
+}
+
 export type ReviewInput = {
   paths: string[];
   lines?: number;
@@ -11,7 +46,13 @@ export const inspectionOnly = (i: ReviewInput) =>
   i.paths.some(backendPath) &&
   ((i.lines ?? Infinity) > 1250 || i.paths.some((p) => /database|backup|restore/i.test(p)));
 
-export function classifyReview(items: ReviewInput[], attempt: number) {
+export function requiresOpus(reasons: string[]) {
+  return reasons.some((reason) =>
+    ["backend", "ci-retry", "source-ci-failure", "isolated-recovery"].includes(reason),
+  );
+}
+
+export function classifyReview(items: ReviewInput[], attempt: number, selector = defaults) {
   const paths = items.flatMap((i) => i.paths);
   const lines = items.reduce((sum, i) => sum + (i.lines ?? 0), 0);
   const reasons: string[] = [];
@@ -20,8 +61,7 @@ export function classifyReview(items: ReviewInput[], attempt: number) {
   if (items.some((i) => i.conflict)) reasons.push("conflict");
   if (items.some((i) => i.incomplete || !Number.isSafeInteger(i.lines) || i.lines! < 0))
     reasons.push("incomplete-diff");
-  if (lines >= 400) reasons.push("large-diff");
-  if (paths.length >= 8) reasons.push("many-files");
+  reasons.push(...sizeReasons(lines, paths.length, selector));
   if (
     paths.some((p) =>
       /^(helper\/|extension\/background\.)|\/(workers?|storage|sync|cache|state|queues?|native|ipc)([./-]|$)/i.test(
@@ -30,13 +70,33 @@ export function classifyReview(items: ReviewInput[], attempt: number) {
     )
   )
     reasons.push("shared-state-or-native");
-  const model = reasons.length ? ("opus" as const) : ("sonnet" as const);
+  const model: IntegrationModel = requiresOpus(reasons)
+    ? "opus"
+    : reasons.length
+      ? selector.complexBatch
+      : selector.standardBatch;
   return { model, reasons, lines, files: paths.length };
+}
+
+export function integrationReview(
+  batch: {
+    items: ReviewInput[];
+    attempt: number;
+    sourceFailures?: unknown[];
+    isolatedFrom?: string;
+  },
+  selector = defaults,
+) {
+  const result = classifyReview(batch.items, batch.attempt, selector);
+  if (batch.sourceFailures?.length) result.reasons.push("source-ci-failure");
+  if (batch.isolatedFrom) result.reasons.push("isolated-recovery");
+  if (requiresOpus(result.reasons)) result.model = "opus";
+  return result;
 }
 
 export function reviewCredentials(
   repo: Repo,
-  model: "sonnet" | "opus" | "haiku-review" | "opus-validation",
+  model: IntegrationModel | "haiku-review" | "sonnet-review" | "opus-review" | "opus-validation",
   env: Record<string, string | undefined>,
 ) {
   const prefix =

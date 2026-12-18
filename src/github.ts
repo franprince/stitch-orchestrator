@@ -33,6 +33,17 @@ export function orchestratorReviewAPI(pr: number, request = fetch): API {
   };
 }
 
+// Separate from the review client. Only the owner's explicit confirmation
+// can reach this operation, with GitHub enforcing the expected head atomically.
+export async function mergeOrchestratorPR(pr: number, sha: string, request = fetch) {
+  if (!Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/.test(sha))
+    throw Error("Invalid merge target");
+  return repository(ownRepo, request)("pulls/" + pr + "/merge", "PUT", {
+    sha,
+    merge_method: "merge",
+  });
+}
+
 export class GitHubError extends Error {
   constructor(
     public status: number,

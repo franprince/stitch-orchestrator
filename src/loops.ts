@@ -19,7 +19,8 @@ type Order = {
   state: "PENDING" | "UNKNOWN" | "ACCEPTED" | "REFUSED" | "SKIPPED" | "SEEN" | "CANCELLED";
 };
 type Settings = { limit: number; revision: number };
-const initial: Settings = { limit: 1, revision: 0 };
+const initial: Settings = { limit: 5, revision: 0 };
+export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
 const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
@@ -58,11 +59,27 @@ export class Loops {
     db.run("INSERT OR IGNORE INTO loop_settings VALUES(1,?)", [JSON.stringify(initial)]);
   }
 
-  private settings(): Settings {
+  settings(): Settings {
     const row = this.db
       .query<{ data: string }, []>("SELECT data FROM loop_settings WHERE id=1")
       .get()!;
     return JSON.parse(row.data);
+  }
+
+  capacity() {
+    const { projects, active, ...settings } = this.view(false);
+    const pending = projects.reduce(
+      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
+      0,
+    );
+    return { ...settings, active, pending };
+  }
+
+  // Caller holds the settings transaction and wakes the poller after commit.
+  saveLimit(limit: number, revision: number) {
+    this.db.run("UPDATE loop_settings SET data=? WHERE id=1", [
+      JSON.stringify({ limit, revision: revision + 1 }),
+    ]);
   }
 
   private orders(repo: string, workspace: string): Order[] {
@@ -208,11 +225,8 @@ export class Loops {
         }
         if (action === "settings") {
           const raw = form.get("limit") ?? "";
-          if (!/^([1-9]|1[0-9]|20)$/.test(raw) || form.get("confirm") !== "settings")
-            return "invalid";
-          this.db.run("UPDATE loop_settings SET data=? WHERE id=1", [
-            JSON.stringify({ limit: Number(raw), revision: revision + 1 }),
-          ]);
+          if (!validLoopLimit(raw) || form.get("confirm") !== "settings") return "invalid";
+          this.saveLimit(Number(raw), revision);
           return "saved";
         }
         if (action === "cancel") {

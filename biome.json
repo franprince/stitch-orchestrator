@@ -96,6 +96,7 @@
           "el",
           "fields",
           "githubRepo",
+          "healthDetail",
           "icon",
           "link",
           "notice",
@@ -115,9 +116,31 @@
       }
     },
     {
+      "includes": ["src/ui/selector.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "button",
+          "data",
+          "div",
+          "el",
+          "healthDetail",
+          "reviewModels",
+          "showDetail"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
-        "globals": ["batchMap", "createLoopPanel", "data", "latestBatches"]
+        "globals": ["batchMap", "createLoopPanel", "data", "latestBatches", "selectorDetail"]
       },
       "linter": {
         "rules": {

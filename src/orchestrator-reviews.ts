@@ -1,20 +1,23 @@
 import type { Database } from "bun:sqlite";
 import { eligible } from "./candidate";
-import { type API, GitHubError, orchestratorReviewAPI } from "./github";
+import { type API, GitHubError, mergeOrchestratorPR, orchestratorReviewAPI } from "./github";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import type { ReviewControls } from "./quota";
+import { oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
 
 // Explicit Codex mentions have no batch, integration candidate or recovery path.
 // Reserve the exact revision before the POST. A missing receipt after a crash
 // is ambiguous, so never dispatch it again on restart.
 export class OrchestratorReviews {
+  private merging = new Set<number>();
   constructor(
     private db: Database,
     private controls: ReviewControls,
     public client: (pr: number) => API = orchestratorReviewAPI,
+    public mergePull = mergeOrchestratorPR,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS orchestrator_reviews(
       num INTEGER, sha TEXT, requested INTEGER NOT NULL, comment_id INTEGER,
@@ -57,12 +60,13 @@ export class OrchestratorReviews {
     };
   }
 
-  async send(num: number, sha: string, authorized: () => boolean) {
-    const api = this.controls.guard(ownRepo, this.client(num));
+  private async check(api: API, num: number, sha: string, action: "review" | "merge") {
     try {
       const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
-      if (feedback.requested || feedback.verdict !== undefined) return { result: "stale" };
-      // A GitHub mention addresses a PR number, so check the head last.
+      const expected = action === "merge" ? "ok" : undefined;
+      if (feedback.requested || feedback.verdict !== expected) return "stale";
+      // Re-read the PR last. Neither the dashboard cache nor a review of an
+      // earlier revision can authorize a write to the current branch.
       const pr = await api("pulls/" + num);
       if (
         pr.number !== num ||
@@ -71,10 +75,43 @@ export class OrchestratorReviews {
         pr.auto_merge ||
         pr.labels.some(rejectionLabel)
       )
-        return { result: "stale" };
+        return "stale";
+      if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
+        return "blocked";
     } catch {
-      return { result: "unavailable" };
+      return "unavailable";
     }
+  }
+
+  async merge(num: number, sha: string, authorized: () => boolean) {
+    if (this.merging.has(num) || this.paused() || !authorized()) return { result: "stale" };
+    this.merging.add(num);
+    try {
+      const api = this.controls.guard(ownRepo, this.client(num));
+      const error = await this.check(api, num, sha, "merge");
+      if (error) return { result: error };
+      if (!authorized() || this.paused()) return { result: "stale" };
+      const receipt = await this.mergePull(num, sha);
+      if (receipt?.merged === false) return { result: "blocked" };
+      if (receipt?.merged !== true || !oid.test(receipt.sha)) return { result: "unknown" };
+      return { result: "merged", commit: receipt.sha as string };
+    } catch (e) {
+      if (e instanceof GitHubError) {
+        if (e.status === 409) return { result: "stale" };
+        if (e.status === 405) return { result: "blocked" };
+        if ([401, 403, 404, 422, 429].includes(e.status)) return { result: "refused" };
+      }
+      // No retries or background tasks. A lost reply can mean a completed merge.
+      return { result: "unknown" };
+    } finally {
+      this.merging.delete(num);
+    }
+  }
+
+  async send(num: number, sha: string, authorized: () => boolean) {
+    const api = this.controls.guard(ownRepo, this.client(num));
+    const error = await this.check(api, num, sha, "review");
+    if (error) return { result: error };
     if (!authorized() || this.paused()) return { result: "stale" };
     const claim = this.db.run(
       "INSERT OR IGNORE INTO orchestrator_reviews(num,sha,requested) VALUES(?,?,?)",

@@ -1,7 +1,7 @@
 import { maxBatchLines } from "./batch-limits";
 import { allowed, type Item } from "./candidate";
 import type { API } from "./github";
-import { classifyReview } from "./review-model";
+import { classifyReview, defaults, primaryTier } from "./review-model";
 
 export type Patch = {
   filename: string;
@@ -130,7 +130,7 @@ function translationChange(before: string[], after: string[]) {
   function entries(lines: string[]) {
     const result = new Map<string, string>();
     for (const line of lines) {
-      let entry: Record<string, any>;
+      let entry: Record<string, unknown>;
       try {
         entry = JSON.parse("{" + line.trim().replace(/,$/, "") + "}");
       } catch {
@@ -210,7 +210,7 @@ function pairKind(
     return "style";
 }
 
-export function route(source: Source, attempt = 1) {
+export function route(source: Source, attempt = 1, selector = defaults) {
   const { repo, base_sha, item, files, concurrent } = source;
   const { paths, head_sha, pr } = item;
   if (
@@ -245,7 +245,7 @@ export function route(source: Source, attempt = 1) {
   if (Buffer.byteLength(JSON.stringify(source)) > 300_000)
     throw Error("Diff demasiado grande para la CLI");
   for (const f of concurrent) hunkChanges(f);
-  const reasons = classifyReview([item], attempt).reasons;
+  const reasons = classifyReview([item], attempt, selector).reasons;
   if (concurrent.length) reasons.push("concurrent");
   const kinds = new Set<Simple>();
   for (const file of files) {
@@ -285,7 +285,6 @@ export function route(source: Source, attempt = 1) {
       }
     }
   }
-  return reasons.length
-    ? { model: "codex" as const, reasons: [...new Set(reasons)] }
-    : { model: "haiku" as const, reasons: [...kinds] };
+  const criteria = reasons.length ? [...new Set(reasons)] : [...kinds];
+  return { model: selector[primaryTier(criteria)], reasons: criteria };
 }

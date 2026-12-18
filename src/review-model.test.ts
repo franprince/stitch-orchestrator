@@ -45,7 +45,9 @@ for (const repo of Object.keys(targets) as Repo[])
     const w = new Worker(new Queue(), undefined, request, env);
     const plan = { repo, base_sha: "base", items: [item] };
     await w.launch(plan);
+    w.save(w.all()[0], "done");
     await w.launch({ ...plan, items: [{ ...item, lines: 709 }] });
+    w.save(w.all()[0], "superseded");
     await w.launch(plan, 12);
     expect(calls).toEqual(["sonnet", "opus", "opus"]);
     expect(w.all().map((b) => b.review?.model)).toEqual([...calls].reverse());

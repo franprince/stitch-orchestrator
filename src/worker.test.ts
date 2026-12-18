@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Queue, targets } from "./queue";
-import { allowed, type Batch, eligible, status, validResult, Worker } from "./worker";
+import { allowed, type Batch, eligible, resultError, status, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
@@ -44,15 +44,15 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     })),
     stats: { total: 5 },
   };
-  expect(validResult(batch(), c)).toBeTrue();
-  expect(validResult(batch(), { ...c, parents: [{ sha: "wrong" }] })).toBeFalse();
-  expect(validResult(batch(), { ...c, files: c.files.slice(1) })).toBeFalse();
+  expect(resultError(batch(), c)).toBeUndefined();
+  expect(resultError(batch(), { ...c, parents: [{ sha: "wrong" }] })).toBeString();
+  expect(resultError(batch(), { ...c, files: c.files.slice(1) })).toBeString();
   expect(
-    validResult(batch(), {
+    resultError(batch(), {
       ...c,
       commit: { message: "Stitch-Result: abc blocked" },
     }),
-  ).toBeFalse();
+  ).toBeString();
   for (const f of [
     "src/auth/login.ts",
     "app/api/foo.ts",

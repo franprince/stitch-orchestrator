@@ -194,7 +194,10 @@ test("Google pagination, discovery of the fifth repo, short IDs and exact soluti
 });
 
 test("manual batches are atomic, cannot combine alternatives and wait for capacity across restarts", async () => {
-  const { loops, started, source, restart } = example();
+  const { loops, started, source, restart, db } = example();
+  expect(loops.view().limit).toBe(5);
+  // Existing installations keep their own saved concurrency.
+  db.run("UPDATE loop_settings SET data=? WHERE id=1", [JSON.stringify({ limit: 1, revision: 0 })]);
   await loops.tick();
   expect(started).toHaveLength(0);
   expect(loops.change(requestPicks("key-a", "key-b"))).toBe("invalid");

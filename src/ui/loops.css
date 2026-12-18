@@ -189,21 +189,12 @@
 #detail:has(.loop-form) {
   width: min(550px, 100% - 28px);
 }
-.loop-form .loop-limit {
-  display: flex;
-  justify-content: space-between;
-}
-.loop-limit input,
 #loop-select {
   border-radius: 8px;
   padding: 8px 10px;
   background: var(--inset);
   border: 1px solid #434357;
   color: var(--text);
-}
-.loop-limit input {
-  width: 74px;
-  font-size: 16px;
 }
 .loop-form p {
   font-size: 13px;

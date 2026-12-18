@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Item } from "./candidate";
 import { type API, codexCommand } from "./github";
 import { prepareReview } from "./primary-review";
+import { defaults } from "./review-model";
 import type { Source } from "./review-patch";
 import { oid } from "./review-patch";
 
@@ -113,8 +114,9 @@ export function githubPlan(
   source: Source,
   feedback: Awaited<ReturnType<typeof githubFeedback>>,
   attempt = 1,
+  selector = defaults,
 ) {
-  const { model, reasons, sha256 } = prepareReview(source, attempt);
+  const { model, reasons, sha256 } = prepareReview(source, attempt, selector);
   const item = source.item;
   if (feedback.requested || (feedback.path && !item.paths.includes(feedback.path)))
     throw Error("El PR requiere revisión de GitHub");

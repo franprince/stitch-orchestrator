@@ -9,7 +9,8 @@ export const uiText = (
     | "batch-map.css"
     | "batch-map.js"
     | "loops.css"
-    | "loops.js",
+    | "loops.js"
+    | "selector.js",
 ) => readFileSync(import.meta.dir + "/" + file, "utf8");
 const common = uiText("common.css");
 

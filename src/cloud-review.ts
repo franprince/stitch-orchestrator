@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
+import { reviewAstra } from "./astra-review";
 import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
-import { decision, type PrimaryReview } from "./primary-review";
+import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { fullName } from "./queue";
-import { reviewCredentials } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
+import { astraKey, independentRoutine } from "./review-selector";
 import type { Batch } from "./worker";
 
 type Settings = Record<string, string | undefined>;
@@ -31,26 +32,18 @@ type Context = {
   beforeSend: () => Promise<void>;
 };
 
-function credentials(repo: string, role: "haiku-review" | "opus-validation", env: Settings) {
-  const selected = reviewCredentials(repo, role, env);
-  const prefix = repo.toUpperCase().replaceAll("-", "_");
-  for (const [key, id] of Object.entries(env)) {
-    if (
-      key.startsWith(prefix + "_") &&
-      key.endsWith("_ROUTINE_ID") &&
-      key !== prefix + "_" + role.replace("-", "_").toUpperCase() + "_ROUTINE_ID" &&
-      id === selected.id
-    )
-      throw Error("La rutina de revisión debe ser independiente");
-  }
-  return selected;
+function routineRole(model: Job["reviewer"]) {
+  if (model === "haiku" || model === "sonnet" || model === "opus")
+    return `${model}-review` as const;
+  throw Error("Modelo sin rutina de revisión");
 }
 
 async function fire(ctx: Context, b: CloudBatch, job: Job, validation: boolean): Promise<Task> {
-  const role = validation ? "opus-validation" : "haiku-review";
-  const config = credentials(b.repo, role, ctx.env);
+  const model = job.reviewer;
+  const role = validation ? ("opus-validation" as const) : routineRole(model);
+  const config = independentRoutine(b.repo, role, ctx.env);
   const id = randomBytes(16).toString("hex");
-  // The routine reads the pinned diff from GitHub. A Haiku proposal is
+  // The routine reads the pinned diff from GitHub. A primary proposal is
   // untrusted evidence, never a field that controls where to publish.
   const text = JSON.stringify({
     mode: role,
@@ -65,9 +58,17 @@ async function fire(ctx: Context, b: CloudBatch, job: Job, validation: boolean):
       ? {
           codex_reviews: job.feedback.ids,
           codex_comments: job.feedback.comments,
+          primary_model: job.primary?.model,
           haiku:
-            job.reviewer === "haiku" && job.primary?.verdict === "block"
-              ? { path: job.primary.path, reason: job.primary.reason }
+            job.reviewer !== "codex" && job.primary?.verdict === "block"
+              ? // Existing Opus routines read proposals from the legacy haiku field.
+                {
+                  path: job.primary.path,
+                  reason:
+                    job.reviewer === "haiku"
+                      ? job.primary.reason
+                      : "[" + job.primary.model + "] " + job.primary.reason,
+                }
               : undefined,
         }
       : {}),
@@ -154,6 +155,16 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
           ? "GitHub · resumen de Codex " + job.feedback.summary.id
           : "GitHub · reviews " + job.feedback.ids.join(", "),
       };
+    } else if (job.reviewer === "astra") {
+      const key = astraKey(b.repo, ctx.env);
+      // Re-read pinned commits instead of persisting source text in SQLite.
+      const source = await fromGitHub(ctx.api, b.repo, b.base_sha, item);
+      const plan = prepareReview(source, b.attempt, b.selector);
+      if (plan.sha256 !== job.sha256 || plan.model !== "astra")
+        throw Error("Cambió la revisión de Astra");
+      await send(ctx, b, async () => {
+        job.primary = await reviewAstra(ctx.request, key, plan.evidence, item.paths);
+      });
     } else {
       if (!job.task) {
         await send(ctx, b, async () => {
@@ -164,22 +175,23 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
       const reply = await result(ctx.api, b, job, job.task);
       if (!reply) return;
       job.primary = {
-        model: "haiku",
+        model: job.reviewer,
         durationMs: reply.durationMs,
         ...decision(reply.body, ["ok", "block", "uncertain"] as const, item.paths),
       };
     }
     ctx.save();
   }
-  // An existing Codex finding still counts even when Haiku was selected.
-  // Preserve Haiku's result while a concurrent GitHub review is running.
-  if (job.reviewer === "haiku" && !job.validating) {
+  // An existing Codex finding still counts for any primary reviewer.
+  // Preserve the primary result while a concurrent GitHub review is running.
+  if (job.reviewer !== "codex" && !job.validating) {
     job.feedback = await githubFeedback(ctx.api, item);
     if (job.feedback.verdict === "pending") return;
   }
   if (job.feedback.requested || (job.feedback.path && !item.paths.includes(job.feedback.path)))
     throw Error("Revisión fuera de alcance");
   const { primary, feedback, pr, head_sha, reviewer, reasons, sha256 } = job;
+  if (!primary) throw Error("Revisión primaria incompleta");
   const uncertain = primary.verdict === "uncertain" || feedback.verdict === "uncertain";
   let validation: PrimaryReview["validation"];
   if (primary.verdict === "block" || feedback.verdict === "block") {
@@ -226,11 +238,14 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     for (const item of b.items) {
       const source = await fromGitHub(ctx.api, b.repo, b.base_sha, item);
       const feedback = await githubFeedback(ctx.api, item);
-      jobs.push(githubPlan(source, feedback, b.attempt));
+      jobs.push(githubPlan(source, feedback, b.attempt, b.selector));
     }
     // Preflight every route before notifying even the first PR.
-    credentials(b.repo, "opus-validation", ctx.env);
-    if (jobs.some((j) => j.reviewer === "haiku")) credentials(b.repo, "haiku-review", ctx.env);
+    independentRoutine(b.repo, "opus-validation", ctx.env);
+    for (const { reviewer } of jobs) {
+      if (reviewer === "astra") astraKey(b.repo, ctx.env);
+      else if (reviewer !== "codex") independentRoutine(b.repo, routineRole(reviewer), ctx.env);
+    }
     b.cloud.jobs = jobs;
     ctx.save();
   }

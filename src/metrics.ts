@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { codexBot, codexSummary } from "./github-review";
 import { type Repo, slug } from "./queue";
+import { primaryTier, thresholds } from "./review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
 import type { Batch } from "./worker";
 
@@ -108,7 +109,6 @@ export function classify(rows: Row[], history: Batch[]) {
       integrated,
       batchId: b?.id,
       batch: b?.pr,
-      batchState: b?.state,
     };
   });
 }
@@ -131,20 +131,32 @@ export function batchSummaries(history: Batch[]) {
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
-    review: batch.review,
+    review: batch.review && {
+      ...batch.review,
+      thresholds: thresholds(batch.selector),
+    },
     verdict: reviewVerdict(batch),
     cli: batch.primaryReviews !== undefined && !batch.cloud,
     cloud: !!batch.cloud,
     integrationSent: !!batch.session,
-    items: batch.items.map((item) => ({
-      pr: item.pr,
-      sha: item.head_sha,
-      files: item.paths.length,
-      classification: item.classification ?? classifyPR(item),
-      failedRun: batch.sourceFailures?.find((f) => f.pr === item.pr && f.head_sha === item.head_sha)
-        ?.run_id,
-      primary: primarySummary(batch, item.pr),
-    })),
+    items: batch.items.map((item) => {
+      const primary = primarySummary(batch, item.pr);
+      const metadata = item.classification ?? classifyPR(item, batch.selector);
+      const classification =
+        metadata && primary && metadata.level !== "backend"
+          ? { ...metadata, level: primary.tier, reasons: primary.reasons }
+          : metadata;
+      return {
+        pr: item.pr,
+        sha: item.head_sha,
+        files: item.paths.length,
+        classification,
+        failedRun: batch.sourceFailures?.find(
+          (f) => f.pr === item.pr && f.head_sha === item.head_sha,
+        )?.run_id,
+        primary,
+      };
+    }),
   }));
 }
 function primarySummary(batch: Batch, pr: number) {
@@ -153,6 +165,8 @@ function primarySummary(batch: Batch, pr: number) {
   if (!result && job)
     return {
       model: job.reviewer,
+      tier: primaryTier(job.reasons),
+      thresholds: thresholds(batch.selector),
       reasons: job.reasons,
       verdict: batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
       validation: job.validating ? ("pending" as const) : undefined,
@@ -161,6 +175,8 @@ function primarySummary(batch: Batch, pr: number) {
   // Never expose paths, free-form model output or prompts in the dashboard.
   return {
     model: result.reviewer,
+    tier: primaryTier(result.reasons),
+    thresholds: thresholds(batch.selector),
     reasons: result.reasons,
     verdict: result.verdict,
     validation: result.validation?.verdict,
@@ -181,6 +197,13 @@ export class Metrics {
       .all()
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
+  }
+  markMerged(row: Row) {
+    this.db.run(
+      `UPDATE metrics SET data=json_set(data,'$.state','MERGED','$.updated',?)
+       WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
+      [new Date().toISOString(), row.repo, row.num, row.sha],
+    );
   }
   async sync(
     repo: Repo,
@@ -239,7 +262,10 @@ export class Metrics {
     this.db.transaction(() => {
       for (const p of pending.values()) {
         const existing = old.get(repo, p.number) as { data: string } | null;
-        const row = summarize(p, repo, existing ? JSON.parse(existing.data) : undefined);
+        const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
+        // MERGED is terminal. An older sync can finish after the owner's PUT.
+        if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+        const row = summarize(p, repo, previous);
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,
           p.number,

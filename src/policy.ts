@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { stitchHeaders } from "./stitch";
 
-export function policy(repo: string) {
+function policy(repo: string) {
   return [
     "# Integración de Stitch Loop · franprince/" + repo,
     "",
