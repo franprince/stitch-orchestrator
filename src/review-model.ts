@@ -1,4 +1,5 @@
 import type { Repo } from "./queue";
+import { isTriggerId } from "./routine";
 
 export type ReviewInput = {
   paths: string[];
@@ -50,7 +51,7 @@ export function reviewCredentials(
     (model === "opus" ? "_OPUS_ROUTINE_" : "_ROUTINE_");
   const id = env[prefix + "ID"],
     token = env[prefix + "TOKEN"];
-  if (!id?.match(/^trig_\w+$/) || !token)
+  if (!isTriggerId(id) || !token)
     throw Error("Missing " + model + " routine for " + repo);
   return { id, token };
 }
