@@ -42,6 +42,8 @@ type Release = {
   message?: string;
 };
 const terminal = ["done", "skipped", "failed", "blocked"];
+export const publishing = (release: Release) =>
+  ["creating", "checking", "merging"].includes(release.state);
 const defaultConcurrency = 4;
 
 async function runBounded<T>(

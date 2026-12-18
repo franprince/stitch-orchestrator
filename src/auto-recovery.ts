@@ -1,8 +1,8 @@
-import { changesRequested, inspectSource } from "./candidate";
+import { changesRequested, includesRevision, inspectSource } from "./candidate";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
-import { blockedReview } from "./review-report";
+import { blockedReview, rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
 export type Resolution = {
@@ -15,6 +15,25 @@ export type Resolution = {
 
 export const held = (b: Batch) =>
   ["hold", "recovering", "waiting"].includes(b.state);
+
+// A held source reserves its PR number across revisions until reconciled.
+// History is newest first. A sibling may already have a separate attempt.
+export function reservations(history: Batch[], repo: string) {
+  const reserved = new Map<number, Batch>();
+  for (const batch of history) {
+    if (batch.repo !== repo || !held(batch)) continue;
+    for (const { pr } of batch.items) {
+      if (reserved.has(pr)) continue;
+      const released = batch.recovery?.some(
+        (r) => r.pr === pr && (r.status === "skipped" || r.status === "sent"),
+      );
+      if (!released) reserved.set(pr, batch);
+    }
+  }
+  return reserved;
+}
+export const sourceCIWaiting =
+  "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
@@ -25,6 +44,8 @@ export function recoveryState(rows: Resolution[]) {
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
+  if (b.message === sourceCIWaiting || b.message === "Review required")
+    return !!(b.pr || b.session);
   if (!b.pr && b.session && b.message === "No result after 1h") return true;
   return (
     !!b.pr &&
@@ -33,7 +54,6 @@ export function recheckExisting(b: Batch) {
       "Too many checks",
       "External or infrastructure failure",
       "Required CI unavailable",
-      "Review required",
       "Missing Opus routine",
       "Merge declined",
       "Cambió el estado del CI durante la espera. Revisar el PR.",
@@ -61,15 +81,18 @@ export async function integrationReady(api: API, b: Batch) {
     p.merged === false &&
     p.base?.ref === "develop" &&
     p.head?.repo?.full_name === fullName(b.repo) &&
-    p.head.ref === "claude/stitch-" + b.id &&
-    p.head.sha === b.head &&
+    (b.direct
+      ? p.head.ref === b.direct.branch &&
+        !p.auto_merge &&
+        !p.labels?.some(rejectionLabel)
+      : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
     !(await changesRequested(api, b.pr))
   );
 }
 
 // Retry known validation failures using only current source PRs. Never replay
 // a timeout with an unknown dispatch outcome or accept a mismatched result.
-function recoverable(b: Batch) {
+export function recoverable(b: Batch) {
   const m = b.message ?? "";
   return (
     [
@@ -90,6 +113,30 @@ function recoverable(b: Batch) {
   );
 }
 
+// Isolation and escalation add nothing if Opus already blocked this PR
+// alone against the same base. A manual request can still retry it.
+export async function unchangedOpusBlock(
+  api: API,
+  b: Batch,
+  sha: string,
+  base?: string,
+): Promise<Resolution | undefined> {
+  if (
+    b.message === blockedReview &&
+    b.review?.model === "opus" &&
+    b.items.length === 1 &&
+    b.items[0].head_sha === sha &&
+    b.base_sha === (base ?? (await api("branches/develop")).commit.sha)
+  )
+    return {
+      pr: b.items[0].pr,
+      sha,
+      status: "waiting",
+      reason:
+        "Opus ya bloqueó este PR por separado. Se espera un cambio en el PR o en develop, o una revisión manual.",
+    };
+}
+
 async function assess(
   api: API,
   b: Batch,
@@ -98,10 +145,11 @@ async function assess(
 ): Promise<Resolution> {
   const original = b.items.find((i) => i.pr === pr)!;
   const source = await inspectSource(api, b.repo, pr);
+  if ("reason" in source)
+    return { pr, status: source.status, reason: source.reason };
   const item = source.item;
-  if (!item) return { pr, status: source.status, reason: source.reason };
   const sha = item.head_sha;
-  const same = original.head_sha === sha;
+  const same = includesRevision(b, pr, sha);
   if (
     inspectionOnly(item) ||
     (same &&
@@ -117,9 +165,7 @@ async function assess(
       reason: "Cambio de datos o backend de gran tamaño. Requiere inspección.",
     };
   const prior = history.filter(
-    (x) =>
-      x.repo === b.repo &&
-      x.items.some((i) => i.pr === pr && i.head_sha === sha),
+    (x) => x.repo === b.repo && includesRevision(x, pr, sha),
   );
   if (prior.some((x) => x.state === "done"))
     return {
@@ -128,9 +174,17 @@ async function assess(
       status: "skipped",
       reason: "Esta revisión ya se integró.",
     };
+  // A sibling's confirmed blocker must neither requeue the blocked SHA
+  // nor strand a separately approved PR in the same batch.
+  const approvedSibling =
+    !b.session &&
+    b.primaryReviews?.some((r) => r.verdict !== "ok") &&
+    b.primaryReviews.some(
+      (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
+    );
   if (
     prior.some((x) => x.isolatedFrom) ||
-    (same && !recoverable(b)) ||
+    (same && !approvedSibling && !recoverable(b)) ||
     (!same && prior.length)
   )
     return {
@@ -147,6 +201,8 @@ async function assess(
       status: "waiting",
       reason: "GitHub registra cambios solicitados.",
     };
+  const blocked = await unchangedOpusBlock(api, b, sha);
+  if (blocked) return blocked;
   return {
     pr,
     sha,
