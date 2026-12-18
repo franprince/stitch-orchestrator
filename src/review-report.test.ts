@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { batchSummaries, classify, summarize } from "./metrics";
+import { Metrics, batchSummaries, classify, summarize } from "./metrics";
 import { Queue } from "./queue";
 import { classifyReview } from "./review-model";
 import { blockedReview, classifyPR, reviewVerdict } from "./review-report";
@@ -73,6 +73,92 @@ test("unbatched classification uses complete GitHub metadata and stays prelimina
       ?.level,
   ).toBe("complex");
   expect(classify([row], [batch])[0].preliminary).toBeUndefined();
+});
+test("GitHub sync records the worker's scope decision without retaining file names", () => {
+  const scope = (path: string, lines = 1, changeType = "MODIFIED") => {
+    const row = summarize(
+      {
+        ...pr,
+        additions: lines,
+        deletions: 0,
+        files: { totalCount: 1, nodes: [{ path, changeType }] },
+      },
+      batch.repo,
+    );
+    expect(JSON.stringify(row)).not.toContain(path);
+    return row.scope;
+  };
+  expect(scope("src/components/game/session-summary-card.tsx")?.status).toBe(
+    "ok",
+  );
+  expect(scope("src/server/auth/validate.ts")?.reason).toContain(
+    "autenticación",
+  );
+  expect(scope("scripts/check-fonts.ts")?.reason).toContain("scripts");
+  expect(scope("src/ui.ts", 10, "RENAMED")?.reason).toContain("renombrado");
+  expect(scope("src/ui.ts", 1350)?.reason).toMatch(/1350.*1250/);
+  expect(scope("src/server/db.ts", 1350)?.status).toBe("inspection");
+  expect(scope("src/server/importer/backup.ts")?.status).toBe("inspection");
+  expect(scope("src/server/db.ts", 2501)?.reason).toContain("2500");
+  expect(
+    summarize({ ...pr, files: { totalCount: 31, nodes: [] } }, batch.repo).scope
+      ?.reason,
+  ).toMatch(/31.*30/);
+  expect(
+    summarize({ ...pr, files: { totalCount: 2, nodes: [] } }, batch.repo).scope
+      ?.reason,
+  ).toContain("incompleto");
+});
+test("a current conflict is independent of file metadata, batch classification and verdict", () => {
+  const conflict = { ...pr, files: undefined, mergeable: "CONFLICTING" };
+  const row = summarize(conflict, batch.repo);
+  expect(row.conflict).toBeTrue();
+  expect(classify([row], [batch])[0]).toMatchObject({
+    conflict: true,
+    reviewed: false,
+    rejected: false,
+    integrated: false,
+  });
+  expect(
+    classify([row], [{ ...batch, state: "done" }])[0].conflict,
+  ).toBeFalse();
+  expect(
+    summarize({ ...conflict, state: "CLOSED" }, batch.repo).conflict,
+  ).toBeFalse();
+  const unknown = summarize({ ...pr, mergeable: "UNKNOWN" }, batch.repo);
+  const old = { ...batch, items: [{ ...item, conflict: true }] };
+  expect(classify([unknown], [old])[0].conflict).toBeFalse();
+});
+test("older open PRs gain and lose conflicts when only the base moves", async () => {
+  const metrics = new Metrics(new Queue().db);
+  const source = { ...pr, headRefName: "stitch/demo", updatedAt: "2020-01-01" };
+  const page = (nodes: unknown[], hasNextPage = false) =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            nodes,
+            pageInfo: { hasNextPage, endCursor: "older" },
+          },
+        },
+      },
+    });
+  await metrics.sync(batch.repo, (async () =>
+    page([source])) as unknown as typeof fetch);
+  for (const mergeable of ["CONFLICTING", "MERGEABLE"]) {
+    const queries: any[] = [];
+    const request = async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      queries.push(body);
+      if (queries.length === 1)
+        return page([{ ...source, number: 50, headRefName: "other" }], true);
+      return page([{ ...source, mergeable }]);
+    };
+    await metrics.sync(batch.repo, request as unknown as typeof fetch);
+    expect(queries[1].query).toContain("states:[OPEN]");
+    expect(queries[1].variables.after).toBeNull();
+    expect(metrics.rows()[0].conflict).toBe(mergeable === "CONFLICTING");
+  }
 });
 test("history never equates a hold to a verdict or infers a missing model", () => {
   const old = {

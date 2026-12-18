@@ -97,6 +97,7 @@ async function run(
       return [
         { ref: "refs/heads/claude/stitch-cbce499", object: { sha: "result" } },
       ];
+    if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (p === "commits/result")
       return {
         sha: "result",
@@ -124,6 +125,8 @@ async function run(
         ],
       };
     if (p.startsWith("git/blobs/")) return p.endsWith(a.sha) ? a : z;
+    if (p.startsWith("contents/.github/workflows/"))
+      return blob("on: pull_request");
     if (p.startsWith("contents/")) return { type: "file", sha: f.sha };
     if (p === "branches/develop")
       return { commit: { sha: opts.move ? "new" : "old" } };

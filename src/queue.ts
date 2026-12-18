@@ -20,7 +20,7 @@ export type Pull = {
   base: { ref: string };
   head: { ref: string; sha: string; repo: { full_name: string } | null };
 };
-export type Job = {
+type Job = {
   repo: Repo;
   num: number;
   sha: string;
