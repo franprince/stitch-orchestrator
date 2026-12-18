@@ -13,6 +13,7 @@ import { Loops } from "./src/loops";
 import { ownRepo, type Board } from "./src/loop-api";
 
 const repos = Object.keys(targets) as Repo[];
+const loopRepos = [...repos, ownRepo];
 const queue = new Queue();
 const panel = new Dashboard(
   new Worker(queue),
@@ -52,6 +53,11 @@ const titles = [
     "Ajustes de calidad",
     "Validar nombres de archivo",
   ],
+  [
+    "Ajustar el contraste del panel",
+    "Reducir consultas de historial",
+    "Verificar la rama de integración",
+  ],
 ];
 function addPR(
   index: number,
@@ -63,8 +69,9 @@ function addPR(
   rejected = false,
   base = "develop",
 ) {
-  const repo = repos[index],
-    revision = sha(repo + num);
+  const repo = loopRepos[index],
+    revision = sha(repo + num),
+    conflict = num === 216 || num === 264;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
     num,
@@ -77,9 +84,11 @@ function addPR(
       state,
       base,
       reviewed,
+      conflict,
       preliminary: classifyPR({
         paths: ["src/ui.ts"],
         lines: num % 3 ? 81 : 408,
+        conflict,
       }),
       reviewDecision: rejected
         ? "CHANGES_REQUESTED"
@@ -94,6 +103,7 @@ function addPR(
   return {
     pr: num,
     head_sha: revision,
+    conflict,
     paths: [num === 260 ? "src/server/chart.ts" : "src/demo-" + num + ".ts"],
     lines: index === 1 ? 231 : num === 216 ? 429 : 85,
   };
@@ -138,11 +148,13 @@ function batch(
   }
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
-for (let i = 0; i < repos.length; i++) {
+for (const repo of loopRepos) {
   queue.db.run("INSERT INTO fetched VALUES(?,?)", [
-    repos[i],
+    repo,
     new Date(now - 2 * minute).toISOString(),
   ]);
+}
+for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
@@ -214,8 +226,10 @@ batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(0, 252, 12, "checking", 5);
+addPR(2, 264, now - 5 * minute, "OPEN", false);
 
-const loopRepos = [...repos, ownRepo];
+addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
+addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
 const fixtures = new Map<string, Board>();
 const examples = [
   [
@@ -284,13 +298,7 @@ for (const [i, repo] of loopRepos.entries()) {
       updated: now - (i + n + 1) * day,
       state: i === 2 && n === 0 ? "FAILED" : "COMPLETED",
       pr: 200 + i + n,
-      title:
-        titles[i]?.[n] ||
-        [
-          "Ajustar el contraste del panel",
-          "Reducir consultas de historial",
-          "Verificar la rama de integración",
-        ][n],
+      title: titles[i][n],
     })),
   });
 }
@@ -343,9 +351,20 @@ const server = Bun.serve({
       if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
-      if (pathname === "/dashboard/loops" || pathname === "/dashboard/worker") {
+      if (
+        ["/dashboard/loops", "/dashboard/worker", "/dashboard/review"].includes(
+          pathname,
+        )
+      ) {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
+        if (pathname === "/dashboard/review") {
+          const result = panel.requestReview(fields);
+          return Response.json(
+            { result, csrf },
+            { status: result === "queued" ? 200 : 409 },
+          );
+        }
         if (pathname === "/dashboard/loops") {
           const result = loops.change(fields);
           if (result === "invalid" || result === "stale")
