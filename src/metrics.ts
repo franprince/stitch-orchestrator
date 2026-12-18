@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { Repo } from "./queue";
+import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
 
 const query = `query PRs($repo:String!,$after:String){
@@ -77,6 +77,13 @@ export function batchSummaries(history: Batch[]) {
     state: batch.state,
     attempt: batch.attempt,
     pr: batch.pr,
+    inspected:
+      batch.state === "hold" &&
+      !batch.pr &&
+      batch.head &&
+      /^[a-f0-9]{40}$/.test(batch.head)
+        ? batch.head
+        : undefined,
     previous_pr: batch.previous_pr,
     message: batch.message,
     review: batch.review,
@@ -117,7 +124,7 @@ export class Metrics {
           Authorization: "Bearer " + process.env.GITHUB_TOKEN,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ query, variables: { repo, after } }),
+        body: JSON.stringify({ query, variables: { repo: slug(repo), after } }),
         redirect: "error",
         signal: AbortSignal.timeout(30000),
       });

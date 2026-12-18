@@ -1,5 +1,18 @@
+import { slug } from "./queue";
 import type { Batch } from "./worker";
 import type { Database } from "bun:sqlite";
+
+export function stitchHeaders(token: string) {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (/^(AQ\.|AIza)/.test(token)) headers["x-goog-api-key"] = token;
+  else headers.Authorization = "Bearer " + token;
+  return headers;
+}
+
+export const workspaceKey = (repo: string) =>
+  repo.toUpperCase().replaceAll("-", "_") + "_STITCH_WORKSPACE";
 
 // A context informs future analyses. It never marks a task complete or deployed.
 export async function feedback(
@@ -16,13 +29,14 @@ export async function feedback(
   );
   if (db.query("SELECT 1 FROM feedback WHERE id=?").get(b.id)) return;
   const root = "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
-  const headers = {
-    Authorization: "Bearer " + token,
-    "Content-Type": "application/json",
-  };
-  const sources = b.items.map(
-    (i) => "https://github.com/franprince/" + b.repo + "/pull/" + i.pr,
-  );
+  const headers = stitchHeaders(token);
+  const link = (repo: string, pr: number) =>
+    "https://github.com/franprince/" + repo + "/pull/" + pr;
+  const sources = b.items.map((i) => link(slug(b.repo), i.pr));
+  const aliases = new Set([
+    ...sources,
+    ...b.items.map((i) => link(b.repo, i.pr)),
+  ]);
   const tasks = new Set<string>();
   let page = "";
   for (let n = 0; n < 20; n++) {
@@ -33,10 +47,10 @@ export async function feedback(
     if (!res.ok) throw Error("Stitch tasks " + res.status);
     const data = await res.json();
     for (const t of data.tasks || [])
-      if (t.artifacts?.some((a: any) => sources.includes(a.pullRequest?.url)))
+      if (t.artifacts?.some((a: any) => aliases.has(a.pullRequest?.url)))
         tasks.add(t.name);
     page = data.nextPageToken;
-    if (!page) break;
+    if (!page || tasks.size >= sources.length) break;
   }
   if (!tasks.size) throw Error("No matching Stitch task");
   if (
@@ -46,12 +60,17 @@ export async function feedback(
     return;
   const body = {
     dataSource: "Stitch Orchestrator",
-    description: "Changes integrated into develop. Not a production release.",
+    description:
+      "Integración en develop · " +
+      slug(b.repo) +
+      " #" +
+      b.pr +
+      " · Producción pendiente de verificación",
     annotations: { batch: b.id },
     data: JSON.stringify({
       sources,
       tasks: [...tasks],
-      integration: "https://github.com/franprince/" + b.repo + "/pull/" + b.pr,
+      integration: link(slug(b.repo), b.pr),
       branch: "develop",
       status: "merged",
     }),
@@ -63,9 +82,13 @@ export async function feedback(
     redirect: "error",
     signal: AbortSignal.timeout(15000),
   });
-  db.run("UPDATE feedback SET state=? WHERE id=?", [
-    res.ok ? "sent" : "failed",
-    b.id,
-  ]);
+  if ([401, 403, 429].includes(res.status))
+    db.run("DELETE FROM feedback WHERE id=?", [b.id]);
+  else
+    db.run("UPDATE feedback SET state=? WHERE id=?", [
+      res.ok ? "sent" : "unknown",
+      b.id,
+    ]);
+  if (res.ok) console.log("Stitch delivered", b.repo, b.pr, tasks.size);
   if (!res.ok) throw Error("Stitch contexts " + res.status);
 }

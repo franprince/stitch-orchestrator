@@ -1,4 +1,4 @@
-import { targets, type Repo } from "./queue";
+import { fullName, targets, type Repo } from "./queue";
 export type API = (
   path: string,
   method?: string,
@@ -10,7 +10,9 @@ export function github(repo: Repo): API {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
     const res = await fetch(
-      "https://api.github.com/repos/franprince/" + repo + "/" + path,
+      "https://api.github.com/repos/" +
+        fullName(repo) +
+        (path ? "/" + path : ""),
       {
         method,
         headers: {

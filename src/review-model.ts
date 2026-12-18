@@ -6,10 +6,18 @@ export type ReviewInput = {
   conflict?: boolean;
   incomplete?: boolean;
 };
+export const backendPath = (p: string) =>
+  /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
+export const inspectionOnly = (i: ReviewInput) =>
+  i.paths.some(backendPath) &&
+  ((i.lines ?? Infinity) > 1250 ||
+    i.paths.some((p) => /database|backup|restore/i.test(p)));
+
 export function classifyReview(items: ReviewInput[], attempt: number) {
   const paths = items.flatMap((i) => i.paths);
   const lines = items.reduce((sum, i) => sum + (i.lines ?? 0), 0);
   const reasons: string[] = [];
+  if (paths.some(backendPath)) reasons.push("backend");
   if (attempt > 1) reasons.push("ci-retry");
   if (items.some((i) => i.conflict)) reasons.push("conflict");
   if (

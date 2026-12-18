@@ -1,12 +1,17 @@
 import { Database } from "bun:sqlite";
 
-export const targets = {
+// Keep the stable key for SQLite, Dokploy and routine credentials after a GitHub rename.
+export const slug = (repo: string) =>
+  repo === "brave-video-downloader" ? "video-downloader-plugin" : repo;
+export const fullName = (repo: string) => "franprince/" + slug(repo);
+export const builtins = {
   "nihongo-renshuu": "develop",
   "asaichi-coffee": "develop",
   "spoty-stats": "develop",
   "brave-video-downloader": "develop",
 } as const;
-export type Repo = keyof typeof targets;
+export type Repo = string;
+export const targets: Record<Repo, "develop"> = { ...builtins };
 export type Pull = {
   number: number;
   title: string;
@@ -36,7 +41,7 @@ export async function collect(
     if (!Array.isArray(rows)) throw Error("Invalid GitHub response");
     for (const p of rows) {
       if (
-        p.head.repo?.full_name === "franprince/" + repo &&
+        p.head.repo?.full_name === fullName(repo) &&
         p.base.ref === targets[repo] &&
         p.head.ref.startsWith("stitch/")
       ) {

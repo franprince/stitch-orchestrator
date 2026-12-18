@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "preview": "bun --no-env-file preview.ts",
+    "onboard": "bun src/onboard-cli.ts",
     "sync": "bun src/main.ts sync",
     "start": "bun src/service.ts serve",
     "inspect": "bun src/main.ts serve",

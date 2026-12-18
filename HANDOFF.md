@@ -1,6 +1,15 @@
 # Handoff · 17 de diciembre de 2026
 
-## Pedido vigente
+## Estado operativo actualizado · 17 de diciembre, noche
+
+- Los cuatro repos tienen develop como predeterminada en GitHub y como Base Branch explícita en Stitch Loop. Se verificó la regla en Context → Code y hay un archivo de política en Context → Files en cada espacio. Spoty #251–264 y Nihongo #260, #261, #263, #264, #266, #267 y #269–274 se redirigieron a develop sin cerrar PRs. La regla cubre todo PR de stitch/ del mismo repo hacia main y se reconcilia cada cinco minutos. La producción sigue en main mediante release/*.
+- Brave cambió de nombre en GitHub a franprince/video-downloader-plugin. Se verificó la identidad por ID. Conservar brave-video-downloader en las variables, el panel y SQLite. La API y las rutinas reciben el nombre canónico.
+- Dokploy tiene STITCH_ACCESS_TOKEN con clave de Google y los cuatro IDs de workspace. La API de Loop respondió con x-goog-api-key. El worker busca tareas por URL de PR y avisa tras integración en develop. Revisar en logs Stitch delivered y las tablas feedback y policies antes de reenviar un POST ambiguo. OPENAI_API_KEY queda sin uso. No copiar valores a los logs.
+- El límite local incluye seis sesiones de Claude en 24 horas. Ver en el panel el estado del worker, los turnos por repo y próxima disponibilidad. Los lotes antiguos cuentan hasta vencer. No realimentar manualmente el lote cbce499 ni reenviar la sesión. Los cambios de backend usan Opus. Spoty #255 y #260 incluyen persistencia y van a inspección tras la revisión.
+- Para un nuevo proyecto revisar Alta de un proyecto en README.md. La CLI local puede completar el cambio de rama predeterminada con gh si el token del VPS carece de administración. La publicación en producción de repos nuevos queda fuera del alta automática hasta disponer de monitor.
+- Verificar después del despliegue la salud HTTPS, el registro de cupo, la sincronización y el contexto de los lotes completados en Google. Las secciones siguientes son el historial previo.
+
+## Pedido inicial
 
 Completar la verificación HTTPS de stitch.franprince.dev y agregar un dashboard privado para PRs abiertos, revisados, rechazados y modificados, con release manual desde la misma cola que usa el proceso nocturno. No exponer secretos, nombres de repos privados ni acciones en la página pública. Actualizar este documento al entregar.
 

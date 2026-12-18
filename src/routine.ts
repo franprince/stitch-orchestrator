@@ -1,4 +1,4 @@
-import { Queue, targets, type Repo } from "./queue";
+import { fullName, Queue, targets, type Repo } from "./queue";
 
 export async function dispatch(
   q: Queue,
@@ -27,7 +27,7 @@ export async function dispatch(
         },
         body: JSON.stringify({
           text: JSON.stringify({
-            repository: "franprince/" + repo,
+            repository: fullName(repo),
             pr: num,
             head_sha: sha,
             base: targets[repo],

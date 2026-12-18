@@ -15,7 +15,7 @@ function svg(name, attrs) {
 }
 function icon(name) {
   const node = svg("svg", { class: "icon", "aria-hidden": true });
-  node.append(svg("use", { href: "#i-" + name }));
+  node.append(svg("use", { href: "#i-" + ($("i-" + name) ? name : "pull") }));
   return node;
 }
 function button(c, label, click, ...content) {
@@ -24,9 +24,10 @@ function button(c, label, click, ...content) {
   b.onclick = click;
   return b;
 }
+const githubRepo = (r) => r === "brave-video-downloader" ? "video-downloader-plugin" : r;
 function link(repo, pr, ...content) {
   const a = el("a", "flex", ...content);
-  a.href = "https://github.com/franprince/" + repo + "/pull/" + pr;
+  a.href = "https://github.com/franprince/" + githubRepo(repo) + "/pull/" + pr;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
   return a;
@@ -72,11 +73,13 @@ const stages = {
     "El lote se integró en develop. La publicación en main se verifica por separado.",
   ],
   hold: ["En pausa", "orange", "El lote requiere inspección."],
+  retryQueued: ["Corrección en cola", "blue", "El CI falló. Opus retomará el lote cuando haya cupo."],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
 const reviewModels = { sonnet: "Sonnet", opus: "Opus" };
 const reviewReasons = {
+  backend: "Código de backend",
   "ci-retry": "Reintento de CI",
   conflict: "Conflicto de merge",
   "incomplete-diff": "Diff incompleto o archivo eliminado",
@@ -488,6 +491,11 @@ function batchDetail(b) {
     el("p", "", explanation),
     el("h3", "", "PRs de origen"),
   ];
+  if (b.inspected) {
+    const result = link(b.repo, "", "Ver commit revisado", icon("external"));
+    result.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + b.inspected;
+    content.splice(2, 0, result);
+  }
   if (b.message) content.splice(2, 0, el("p", "orange", b.message));
   if (active.includes(b.state) && !data.batchRepos.includes(b.repo)) {
     content.splice(
@@ -666,6 +674,16 @@ function healthDetail() {
   showDetail(
     "Estado del servicio",
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.quota ? [
+      el("h3", "", "Revisiones en las últimas 24 horas"),
+      fields(["Cupo usado", data.quota.used + " de " + data.quota.limit],
+        ...(data.quota.nextAt ? [["Próximo cupo", date(data.quota.nextAt)]] : []),
+        ...Object.entries(data.quota.counts).map(([repo, count]) => [repo, String(count)])),
+      el("p", "", "Los reintentos cuentan. Cada proyecto tiene prioridad para su primer turno. El resto se reparte por uso y antigüedad."),
+    ] : []),
+    ...(Object.keys(data.onboarding || {}).length ? [
+      el("h3", "", "Alta de proyectos"), fields(...Object.entries(data.onboarding)),
+    ] : []),
     el("h3", "", "Sincronización con GitHub"),
     fields(...data.repos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
     el(

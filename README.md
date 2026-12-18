@@ -1,6 +1,6 @@
 # Stitch Orchestrator
 
-Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado público en https://stitch.franprince.dev y /health (puerto 3180, solo lectura). Cada dos minutos comprueba un lote o busca trabajo. Procesa PRs abiertos no draft de ramas stitch/ del mismo repo hacia develop. No cambia la base de PRs anteriores.
+Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado público en https://stitch.franprince.dev y /health (puerto 3180, solo lectura). Cada dos minutos comprueba un lote o busca trabajo. Procesa PRs abiertos no draft de ramas stitch/ del mismo repo hacia develop. Stitch usa develop para crear y dirigir los PRs. Como respaldo, el worker revisa cada cinco minutos los PRs abiertos de stitch/ a main en los proyectos con lotes activos y cambia su base a develop. También redirige borradores, pero espera a que estén listos para revisarlos. Deja fuera forks, ramas de release y otras ramas.
 
 ## Operación
 
@@ -8,9 +8,25 @@ Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado públic
 - Configurar ENABLED_REPOS como lista separada por comas sin espacios. BATCH_REPOS selecciona los que tienen CI para develop. RELEASE_REPOS habilita la publicación por separado. Nihongo requiere Verify de GitHub Actions. Asaichi requiere cuatro checks. Spoty requiere verify. Brave requiere Koma tests. En los cuatro proyectos se omiten los jobs de PR para ramas stitch/.
 - Usar un token fine-grained limitado a los proyectos autorizados con Contents y Pull requests de lectura y escritura, Actions y Metadata de lectura. No habilitar administración ni permisos de workflows. El worker no crea ni modifica workflows. Mantener los tokens fuera del control de versiones.
 - Por repo configurar el prefijo en mayúsculas sustituyendo guiones por guiones bajos, seguido de _ROUTINE_ID y _ROUTINE_TOKEN. Las Routines de Claude reciben mode=batch, id, repository, base, base_sha, items con pr y head_sha, attempt y previous_pr si corresponde. Devuelven una rama claude/stitch-<id> con un solo commit sobre base_sha. Asunto Stitch-Result: <id> ok o blocked y trailer Claude-Session. La comprobación del trailer es de correlación, no una firma.
-- Lotes de dos PRs sin archivos compartidos. Un PR puede ir solo tras una hora. Se excluyen rutas sensibles según la lista de src/worker.ts. El resultado debe tocar el mismo conjunto de archivos salvo la excepción verificada de un test equivalente descrita abajo. Claude revisa y corrige, el CI ejecuta los tests. Un fallo del check esperado admite una reconstrucción. Hasta seis lotes iniciales por ventana móvil de 24 horas, contando también los reintentos ya iniciados. El último lote puede requerir un intento adicional.
+- Lotes de dos PRs sin archivos compartidos. Un PR puede ir solo tras una hora. Se excluyen rutas sensibles según la lista de src/worker.ts. El resultado debe tocar el mismo conjunto de archivos salvo la excepción verificada de un test equivalente descrita abajo. Claude revisa y corrige, el CI ejecuta los tests. Un fallo del check esperado admite una reconstrucción. Seis sesiones por ventana móvil de 24 horas, incluidos los reintentos y las recuperaciones. El panel privado muestra uso y próximo cupo en Estado del servicio. El límite es local y no mide el crédito disponible en Claude Max.
 - Solo se integra en develop con SHA comprobado, check requerido exitoso, estado clean y sin revisiones que pidan cambios. Se vuelven a comprobar las fuentes antes del squash y antes de cerrar cada PR original. GitHub no ofrece una transacción atómica para esas operaciones. Un lote hold requiere inspección. Un PR de integración pendiente bloquea nuevos lotes del mismo repo. Los PRs reemplazados se conservan para diagnóstico.
 - La CLI bun run sync y bun run review conserva el piloto individual sin escritura de ramas. No usar simultáneamente con el worker.
+
+## Alta de un proyecto
+
+El alta se inicia al incluir un nuevo repo de franprince en ENABLED_REPOS y BATCH_REPOS de stitch-worker en Dokploy y redesplegar. Si se omite BATCH_REPOS se usa ENABLED_REPOS. Un BATCH_REPOS vacío pausa el procesamiento. Dar acceso al token por sí solo no habilita el repo. Los nombres admiten minúsculas, números y guiones. Se aceptan también franprince/nombre y la URL de GitHub. El propio orquestador queda excluido. Para Brave se conserva la clave brave-video-downloader en SQLite y Dokploy y se usa video-downloader-plugin en GitHub.
+
+1. Incorporar el repo al alcance de la credencial de GitHub. Configurar sus dos rutinas de Claude Code y su workspace de Loop. Por ejemplo, para mi-proyecto se usan MI_PROYECTO_ROUTINE_ID, MI_PROYECTO_ROUTINE_TOKEN, MI_PROYECTO_OPUS_ROUTINE_ID, MI_PROYECTO_OPUS_ROUTINE_TOKEN y MI_PROYECTO_STITCH_WORKSPACE.
+2. En Stitch Loop, elegir Context → Code → menú del repo → Edit base branch → develop. La selección fija tanto el punto de partida de las tareas como el destino de sus PRs. Si queda en blanco, Loop hereda la rama predeterminada de GitHub. El alta publica además un contexto con las reglas de integración una vez por versión y espacio.
+3. El worker comprueba propietario, estado, main y workflows antes de cambiar GitHub. Se espera un workflow activo ci.yml con el job Verify. Para elegir otro usar MI_PROYECTO_CI_WORKFLOW y MI_PROYECTO_CI_JOBS con nombres separados por comas. La validación conservadora exige pull_request con branches que incluya develop y la condición `if: ${{ !startsWith(github.head_ref, 'stitch/') }}` en los jobs de PR. Separar los jobs exclusivos de push. Proteger también los eventos push de ramas de trabajo y limitar producción a main en el proveedor.
+4. Si falta develop se crea a partir de main, sin reescribir ramas existentes. El alta comprueba que develop sea predeterminada e intenta fijarla si aún es main. Si GitHub requiere permisos de administración ejecutar localmente `bun run onboard franprince/mi-proyecto` con gh autenticado y los mismos ajustes de CI. El comando valida, configura la rama y migra los PRs. El token de administración local queda fuera del VPS. La verificación se repite cada diez minutos hasta completarse.
+5. Revisar Estado del servicio → Alta de proyectos. El worker redirige los PRs existentes por páginas, valida origen y SHA antes de cambiarlos y solo admite lotes con ambas rutinas configuradas. Los proyectos nuevos comparten el cupo automáticamente. Las releases requieren implementar el monitor de producción en src/releases.ts y habilitar el proyecto explícitamente. El alta por sí sola no despliega a producción.
+
+## Selección de lotes
+
+Se atiende primero al proyecto con menos sesiones en las últimas 24 horas. Los empates se resuelven dando prioridad al que lleva más tiempo sin revisión. Cada proyecto activo conserva un primer turno. Con cuatro proyectos hay dos turnos adicionales que se distribuyen por el mismo criterio. Si un proyecto no tiene PRs aptos puede quedar un turno reservado. Un fallo de CI queda en Corrección en cola hasta que tenga turno, con comprobación de las entradas antes de reintentar. Un lote activo sigue procesando su resultado aunque se agote el cupo.
+
+Los cambios de backend pasan por Opus, incluso con diffs pequeños. Se mantienen exclusiones de autenticación, pagos, migraciones, secretos, infraestructura y otras rutas sensibles. Los PRs con src/server/database.ts, src/server/importer/backup.ts o más de 1250 líneas de backend en el conjunto de cambios se revisan de forma individual hasta 2500 líneas. Tras validar su resultado, quedan en pausa para inspección con enlace al commit. Los originales siguen abiertos y el worker no hace el merge. El resto mantiene las verificaciones habituales.
 
 ## Releases de producción
 
@@ -31,7 +47,7 @@ Después del merge correlaciona el SHA con los workflows de main. Nihongo requie
 
 ## Stitch Loop opcional
 
-Configurar STITCH_ACCESS_TOKEN OAuth de Google y el ID de workspace por repo con sufijo _STITCH_WORKSPACE. El token requiere cloud-platform y renovación externa. El servicio busca tareas por URL de PR y publica un contexto de integración con identificadores y enlaces, sin diffs. No cambia el nivel de autonomía de Google. Revisar la tabla feedback ante fallos de entrega. No se reintentan automáticamente envíos ambiguos.
+Guardar STITCH_ACCESS_TOKEN en Environment de stitch-worker en Dokploy y el ID del workspace sin el prefijo workspaces/ en cada variable con sufijo _STITCH_WORKSPACE. Las claves de Google con prefijo AQ. o AIza se envían como x-goog-api-key. Un token OAuth se envía como Bearer y requiere renovación externa. La integración no usa OPENAI_API_KEY. El servicio busca tareas por URL de PR y publica un contexto de integración con identificadores y enlaces, sin diffs. No cambia el nivel de autonomía de Google. Revisar la tabla feedback ante fallos de entrega. No se reintentan automáticamente envíos ambiguos.
 
 https://stitch.google.com/loop/docs/api-reference
 
@@ -39,7 +55,7 @@ https://stitch.google.com/loop/docs/api-reference
 
 https://stitch.franprince.dev/dashboard usa OAuth de GitHub sin solicitar permisos sobre repositorios. Registrar https://stitch.franprince.dev/dashboard/callback y configurar GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET y DASHBOARD_OWNER_ID con el ID numérico de GitHub del único usuario admitido. La aplicación comprueba el ID y descarta el token de acceso. El reinicio invalida las sesiones. La cookie es privada, Secure y HttpOnly y vence a las 12 horas. Los POST validan el origen exacto y las acciones requieren CSRF de sesión.
 
-El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los dirigidos a main que no procesa el worker. Cada tarjeta filtra la lista. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
+El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los que esperan un cambio de base a develop. Cada tarjeta filtra la lista. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
 
 ### Cómo leer el flujo
 
@@ -52,7 +68,7 @@ Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecut�
 
 ## Modelo de revisión por lote
 
-El worker clasifica localmente los lotes elegibles, sin enviar diffs a otra API. Usa Sonnet 5.5 por defecto. Selecciona Opus 5.5 si el lote suma al menos 400 líneas agregadas y eliminadas u 8 archivos, hay un conflicto informado por GitHub, un archivo eliminado o sin parche, cambios en el helper, background de la extensión o rutas de estado compartido definidas en src/review-model.ts. La reconstrucción tras fallo de CI usa Opus. No cambia los filtros de elegibilidad ni el piloto individual.
+El worker clasifica localmente los lotes elegibles, sin enviar diffs a otra API. Usa Sonnet 5.5 por defecto. Selecciona Opus 5.5 si hay cambios de backend, si el lote suma al menos 400 líneas agregadas y eliminadas u 8 archivos, hay un conflicto informado por GitHub, un archivo eliminado o sin parche, cambios en el helper, background de la extensión o rutas de estado compartido definidas en src/review-model.ts. La reconstrucción tras fallo de CI usa Opus. El piloto individual se configura por separado.
 
 Cada repo usa su rutina original _ROUTINE_ID y _ROUTINE_TOKEN para Sonnet y una segunda rutina _OPUS_ROUTINE_ID y _OPUS_ROUTINE_TOKEN para Opus. Ambas deben tener el mismo protocolo de lote y estar limitadas al repo correspondiente. El modelo se fija en Claude Code. Si falta el par seleccionado no se envía la revisión a otro modelo. El campo review de cada nuevo lote registra la selección y los motivos, reflejados en los logs y el PR de integración. No acredita el modelo ejecutado si se cambia la configuración externa.
 

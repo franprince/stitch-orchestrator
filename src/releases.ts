@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { github, type API } from "./github";
-import type { Repo } from "./queue";
+import { fullName, builtins, type Repo } from "./queue";
 import { actionsGate, workflows } from "./ci";
 
 const zone = "America/Argentina/Buenos_Aires";
@@ -139,6 +139,7 @@ export class Releases {
   }
   enqueue(repo: Repo, version: string, now = new Date()) {
     if (
+      !Object.hasOwn(builtins, repo) ||
       !Object.hasOwn(workflows, repo) ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)*$/.test(version) ||
       version.length > 80
@@ -172,7 +173,7 @@ export class Releases {
   async step(x: Release, now: number) {
     const api = this.client(x.repo),
       branch = "release/" + x.version,
-      repo = "franprince/" + x.repo;
+      repo = fullName(x.repo);
     if (now - x.start > 3 * 3600000)
       return this.save(x, "blocked", "Timeout in " + x.state);
     if (x.state === "queued") {

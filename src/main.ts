@@ -1,5 +1,5 @@
 import { mkdirSync } from "node:fs";
-import { collect, Queue, targets, type Repo } from "./queue";
+import { slug, collect, Queue, targets, type Repo } from "./queue";
 import { dispatch } from "./routine";
 
 const dir = process.env.DATA_DIR || "./data";
@@ -14,7 +14,7 @@ async function sync(r: Repo) {
   const rows = await collect(r, async (page) => {
     const path =
       "repos/franprince/" +
-      r +
+      slug(r) +
       "/pulls?state=open&base=" +
       targets[r] +
       "&per_page=100&page=" +

@@ -1,3 +1,4 @@
+import { quota } from "./quota";
 import { publicStatus } from "./health";
 import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
@@ -14,6 +15,7 @@ const cookie = "__Host-stitch";
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
+  onboarding: Record<string, string> = {};
   metrics: Metrics;
   constructor(
     public worker: Worker,
@@ -40,6 +42,8 @@ export class Dashboard {
       ),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
+      quota: quota(this.worker.all(), this.batchRepos),
+      onboarding: this.onboarding,
       stamps: this.metrics.stamps().filter((r) => enabled.has(r.repo)),
       worker: publicStatus(this.lastTick),
       repos: this.repos,

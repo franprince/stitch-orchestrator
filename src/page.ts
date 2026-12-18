@@ -46,6 +46,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <option value="">Todos</option><option value="active">En curso</option>
               <option value="hold">En pausa</option><option value="done">Integrado</option>
               <option value="requeued">En cola</option>
+              <option value="retryQueued">Corrección en cola</option>
               <option value="superseded">Reemplazado</option>
             </select>
           </label>
@@ -118,10 +119,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>En cada fila, las líneas unen los PRs que comparten lote. Abrí el detalle para ver sus commits y los intentos anteriores.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
-      <p>El worker busca ramas <code>stitch/</code> hacia <code>develop</code> del mismo proyecto. Agrupa dos PRs sin archivos en común. Después de una hora, uno puede ir solo. Omite borradores y cambios fuera de los límites permitidos.</p>
+      <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. Agrupa dos PRs sin archivos en común. Después de una hora, uno puede ir solo. Omite borradores y cambios fuera de los límites permitidos.</p>
     </li>
     <li>${icon("workflow")}<strong>Revisión de Claude</strong>
-      <p>Stitch elige Sonnet para cambios habituales u Opus para casos complejos y reintentos. Claude revisa el lote y prepara un commit. Stitch valida el resultado y verifica que los commits originales no hayan cambiado antes de abrir el PR de integración.</p>
+      <p>El orquestador elige Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Claude revisa el lote y prepara un commit. Stitch valida el resultado y verifica que los commits originales no hayan cambiado antes de abrir el PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
       <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Una pausa requiere inspección.</p>

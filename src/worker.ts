@@ -1,11 +1,14 @@
+import { quota } from "./quota";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
 import {
+  backendPath,
+  inspectionOnly,
   classifyReview,
   reviewCredentials,
   type ReviewInput,
 } from "./review-model";
-import { Queue, targets, type Repo, collect } from "./queue";
+import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
 import { github, type API } from "./github";
 import { randomBytes } from "node:crypto";
 
@@ -30,7 +33,6 @@ export type Batch = {
 import { checks, actionsGate } from "./ci";
 const active = ["awaiting", "checking", "merging", "closing"];
 const branch = (b: Batch) => "claude/stitch-" + b.id;
-const name = (repo: Repo) => "franprince/" + repo;
 export function eligible(p: any, r: Repo, sha: string) {
   return (
     p.state === "open" &&
@@ -41,22 +43,36 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.sha === sha
   );
 }
-export function allowed(path: string, repo?: Repo) {
+function reviewable(path: string, repo?: Repo) {
+  if (backendPath(path) && !repo) return false;
+  if (
+    /database|backup|restore/i.test(path) &&
+    !/^src\/server\/(database|importer\/backup)\.ts$/.test(path)
+  )
+    return false;
   if (
     (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
     repo !== "brave-video-downloader"
   )
     return false;
   return (
-    /^(src|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
+    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
       path,
     ) &&
-    !/(^|\/)(api|auth|billing|payments?|checkout|admin|migrations?|security|server|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|database|password/i.test(
+    !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
       path,
     )
   );
 }
+export function allowed(path: string, repo?: Repo) {
+  return reviewable(path, repo) && !/database|backup|restore/i.test(path);
+}
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
+  if (
+    b.items.some((i) => i.paths.some(backendPath)) &&
+    b.review?.model !== "opus"
+  )
+    return "El backend requiere revisión con Opus.";
   const paths = new Set(b.items.flatMap((i) => i.paths));
   const lines = c.commit.message.split("\n");
   if (
@@ -77,7 +93,7 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
   for (const f of c.files) {
     if (
       !paths.delete(f.filename) ||
-      !allowed(f.filename, b.repo) ||
+      !reviewable(f.filename, b.repo) ||
       f.previous_filename
     )
       return "Archivo inesperado o renombrado en el resultado.";
@@ -155,37 +171,51 @@ export class Worker {
     })();
     console.log(b.repo, b.id, state, b.pr || "", msg);
   }
+  private async openPRs(r: Repo, api: API) {
+    const replaced = new Set(
+      this.all()
+        .filter((b) => b.repo === r && b.state === "superseded")
+        .map((b) => b.pr),
+    );
+    let integrating = false;
+    const rows = await collect(r, async (n) => {
+      const page = await api(
+        "pulls?state=open&base=develop&per_page=100&page=" + n,
+      );
+      if (
+        page.some(
+          (p: any) =>
+            p.head.ref.startsWith("claude/stitch-") && !replaced.has(p.number),
+        )
+      )
+        integrating = true;
+      return page;
+    });
+    return { rows, integrating };
+  }
+  private offset = new Map<Repo, number>();
   async plan(r: Repo) {
     const api = this.client(r),
       items: Item[] = [];
-    const rows = await collect(r, (n) =>
-      api("pulls?state=open&base=develop&per_page=100&page=" + n),
-    );
+    const { rows, integrating } = await this.openPRs(r, api);
     this.q.replace(r, rows);
-    const candidates = await api("pulls?state=open&base=develop&per_page=100");
-    if (
-      candidates.length >= 100 ||
-      candidates.some(
-        (p: any) =>
-          p.head.ref.startsWith("claude/stitch-") &&
-          !this.all().some(
-            (b) =>
-              b.repo === r && b.pr === p.number && b.state === "superseded",
-          ),
-      )
-    )
-      return;
+    if (integrating) return;
     const jobs = this.q
       .list()
       .filter((j) => j.repo === r && j.state === "queued" && !j.draft);
     const seen = new Set<string>();
-    for (const j of jobs.slice(0, 15)) {
+    // A run of ineligible early PRs must not starve the rest of a large backlog.
+    const start = (this.offset.get(r) ?? 0) % Math.max(jobs.length, 1);
+    this.offset.set(r, start + 15 < jobs.length ? start + 15 : 0);
+    for (const j of jobs.slice(start, start + 15)) {
       let p = await api("pulls/" + j.num);
       if (
         !eligible(p, r, j.sha) ||
         !p.changed_files ||
         p.changed_files > 30 ||
-        p.additions + p.deletions > 1250
+        !Number.isSafeInteger(p.additions + p.deletions) ||
+        p.additions + p.deletions < 0 ||
+        p.additions + p.deletions > 2500
       )
         continue;
       const files = await api("pulls/" + j.num + "/files?per_page=100");
@@ -193,15 +223,14 @@ export class Worker {
         files.length !== p.changed_files ||
         files.some(
           (f: any) =>
-            !allowed(f.filename, r) ||
+            !reviewable(f.filename, r) ||
             f.previous_filename ||
             seen.has(f.filename),
         )
       )
         continue;
       const paths = files.map((f: any) => f.filename);
-      paths.forEach((s: string) => seen.add(s));
-      items.push({
+      const item: Item = {
         pr: j.num,
         head_sha: j.sha,
         paths,
@@ -210,8 +239,12 @@ export class Worker {
         incomplete: files.some(
           (f: any) => typeof f.patch !== "string" || f.status === "removed",
         ),
-      });
-      if (items.length === 2) break;
+      };
+      if (item.lines! > 1250 && !paths.some(backendPath)) continue;
+      if (inspectionOnly(item) && items.length) continue;
+      paths.forEach((s: string) => seen.add(s));
+      items.push(item);
+      if (items.length === 2 || inspectionOnly(item)) break;
     }
     if (
       !items.length ||
@@ -221,6 +254,7 @@ export class Worker {
           3600000)
     )
       return;
+    this.offset.set(r, 0);
     return {
       repo: r,
       base_sha: (await api("branches/develop")).commit.sha,
@@ -307,7 +341,7 @@ export class Worker {
         return false;
     return true;
   }
-  async step(b: Batch) {
+  async step(b: Batch, allowRetry = true) {
     const api = this.client(b.repo);
     if (b.state === "awaiting") {
       const refs = await api("git/matching-refs/heads/" + branch(b));
@@ -367,6 +401,17 @@ export class Worker {
         return this.save(b, "hold", "Inputs changed");
       }
       b.head = c.sha;
+      if (
+        b.items.some(inspectionOnly) ||
+        (b.items.some((i) => i.paths.some(backendPath)) &&
+          c.stats.total > 1250 &&
+          b.items.length === 1)
+      )
+        return this.save(
+          b,
+          "hold",
+          "Revisado por Opus. Cambio de datos o de gran tamaño. Requiere inspección antes de integrar.",
+        );
       const existing = await api(
         "pulls?state=all&head=franprince:" + branch(b),
       );
@@ -400,6 +445,12 @@ export class Worker {
       b.pr = pr.number;
       return this.save(b, "checking");
     }
+    if (
+      b.items.some(inspectionOnly) ||
+      (b.items.some((i) => i.paths.some(backendPath)) &&
+        b.review?.model !== "opus")
+    )
+      return this.save(b, "hold", "Se requiere inspección del backend.");
     const p = await api("pulls/" + b.pr);
     if (
       p.base.ref !== "develop" ||
@@ -419,7 +470,7 @@ export class Worker {
     }
     if (p.state !== "open" || p.draft || !(await this.fresh(b, api)))
       return this.save(b, "hold", "Candidate or inputs stale");
-    if (Date.now() - b.started > 7200000)
+    if (b.state !== "retryQueued" && Date.now() - b.started > 7200000)
       return this.save(b, "hold", "CI timeout");
     let verdict;
     if (b.repo === "nihongo-renshuu") {
@@ -452,6 +503,12 @@ export class Worker {
       } catch {
         return this.save(b, "hold", "Missing Opus routine");
       }
+      if (!allowRetry || !quota(this.all(), [b.repo]).remaining)
+        return this.save(
+          b,
+          "retryQueued",
+          "Falló el CI. La corrección con Opus espera el turno del proyecto.",
+        );
       this.save(b, "superseded");
       await this.launch(
         {
@@ -469,8 +526,15 @@ export class Worker {
       verdict !== "green" ||
       p.mergeable !== true ||
       p.mergeable_state !== "clean"
-    )
+    ) {
+      if (b.state === "retryQueued")
+        this.save(
+          b,
+          "hold",
+          "Cambió el estado del CI durante la espera. Revisar el PR.",
+        );
       return;
+    }
     const reviews = await api("pulls/" + b.pr + "/reviews?per_page=100");
     if (
       reviews.length >= 100 ||
@@ -518,11 +582,11 @@ export class Worker {
         " ya contenía el cambio. Se verificó su equivalencia. Pendiente de revisión sobre develop actualizado.",
     );
   }
-  async tick(enabled: Repo[]) {
+  async tick(enabled: Repo[], participants = enabled) {
     const history = this.all();
     const current = history.find((b) => active.includes(b.state));
     if (current) {
-      if (enabled.includes(current.repo)) await this.step(current);
+      if (enabled.includes(current.repo)) await this.step(current, false);
       return;
     }
     const config = this.env.RECHECK_BATCH?.split(":");
@@ -546,57 +610,57 @@ export class Worker {
         }
       }
     }
-    if (history.filter((b) => Date.now() - b.started < 86400000).length >= 6)
-      return;
-    for (const b of history) {
-      if (b.state !== "requeued" || !b.proof || !enabled.includes(b.repo))
-        continue;
-      const api = this.client(b.repo);
-      const base_sha = (await api("branches/develop")).commit.sha;
-      const updated = { ...b, base_sha };
+    const budget = quota(this.all(), participants);
+    for (const r of budget.order) {
       if (
-        !(await this.fresh(updated, api)) ||
-        !(await verifyTest(updated, b.proof, api))
-      ) {
-        this.save(
-          b,
-          "hold",
-          "Cambió un PR o el test revisado. Se requiere otra inspección.",
-        );
-        continue;
-      }
-      const open = await api("pulls?state=open&base=develop&per_page=100");
-      if (
-        open.length >= 100 ||
-        open.some(
-          (p: any) =>
-            p.head.ref.startsWith("claude/stitch-") &&
-            !history.some(
-              (x) =>
-                x.repo === b.repo &&
-                x.pr === p.number &&
-                x.state === "superseded",
-            ),
-        )
+        !enabled.includes(r) ||
+        !Object.hasOwn(targets, r) ||
+        !checks[r]?.length
       )
         continue;
-      await this.launch({
-        repo: b.repo,
-        base_sha,
-        items: b.items,
-        proof: b.proof,
-        recoveredFrom: b.id,
-      });
-      return;
-    }
-    const last = history[0]?.repo;
-    const pivot = enabled.indexOf(last) + 1;
-    for (const r of [...enabled.slice(pivot), ...enabled.slice(0, pivot)]) {
-      if (!Object.hasOwn(targets, r) || !checks[r].length) continue;
-      const plan = await this.plan(r);
-      if (plan) {
-        await this.launch(plan);
+      try {
+        const pending = this.all().find(
+          (b) => b.repo === r && ["retryQueued", "requeued"].includes(b.state),
+        );
+        if (pending?.state === "retryQueued") return await this.step(pending);
+        if (!pending?.proof) {
+          const plan = await this.plan(r);
+          if (!plan) continue;
+          await this.launch(plan);
+          return;
+        }
+        const b = pending;
+        const api = this.client(b.repo);
+        const base_sha = (await api("branches/develop")).commit.sha;
+        const updated = { ...b, base_sha };
+        if (
+          !(await this.fresh(updated, api)) ||
+          !(await verifyTest(updated, pending.proof, api))
+        ) {
+          this.save(
+            b,
+            "hold",
+            "Cambió un PR o el test revisado. Se requiere otra inspección.",
+          );
+          continue;
+        }
+        if ((await this.openPRs(b.repo, api)).integrating) continue;
+        await this.launch({
+          repo: b.repo,
+          base_sha,
+          items: b.items,
+          proof: b.proof,
+          recoveredFrom: b.id,
+        });
         return;
+      } catch (error) {
+        // A failed dispatch has already reserved a session. Never start another.
+        if (this.all().some((b) => active.includes(b.state))) throw error;
+        console.warn(
+          "Cannot prepare batch",
+          r,
+          error instanceof Error ? error.message : "unknown",
+        );
       }
     }
   }

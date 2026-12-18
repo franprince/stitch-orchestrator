@@ -1,0 +1,212 @@
+import {
+  builtins,
+  fullName,
+  targets,
+  slug,
+  type Repo,
+  type Pull,
+} from "./queue";
+import { workflows, checks } from "./ci";
+import type { API } from "./github";
+import { reviewCredentials } from "./review-model";
+type Env = Record<string, string | undefined>;
+
+export function projectName(raw: string) {
+  const name = raw
+    .trim()
+    .replace(/^(?:https:\/\/github\.com\/)?franprince\//, "")
+    .replace(/\/$/, "");
+  if (
+    !/^[a-z0-9][a-z0-9-]{0,99}$/.test(name) ||
+    name.endsWith("-opus") ||
+    name in Object.prototype ||
+    name === "stitch-orchestrator"
+  )
+    throw Error("Nombre de proyecto no válido");
+  return Object.keys(builtins).find((r) => slug(r) === name) ?? name;
+}
+
+export function register(raw: string, env: Env = process.env) {
+  const repo = projectName(raw);
+  if (Object.hasOwn(builtins, repo)) return repo;
+  const prefix = repo.toUpperCase().replaceAll("-", "_");
+  const workflow = env[prefix + "_CI_WORKFLOW"] ?? "ci.yml";
+  const jobs = (env[prefix + "_CI_JOBS"] ?? "Verify")
+    .split(",")
+    .map((n) => n.trim());
+  if (
+    !/^[\w-]+\.ya?ml$/.test(workflow) ||
+    jobs.some((j) => !j || j.length > 128)
+  )
+    throw Error("Configuración de CI inválida");
+  targets[repo] = "develop";
+  workflows[repo] = workflow;
+  checks[repo] = jobs;
+  return repo;
+}
+
+export function routinesReady(r: Repo, env: Env) {
+  try {
+    const sonnet = reviewCredentials(r, "sonnet", env);
+    const opus = reviewCredentials(r, "opus", env);
+    return sonnet.id !== opus.id;
+  } catch {
+    return false;
+  }
+}
+
+// Accept the explicit PR guards used in the projects, never evaluate Actions expressions.
+export function inspectWorkflow(text: string, required?: string[]) {
+  const config = Bun.YAML.parse(text) as any;
+  const events = config?.on;
+  if (!events) throw Error("CI sin eventos");
+  const has = (e: string) =>
+    typeof events === "string"
+      ? events === e
+      : Array.isArray(events)
+        ? events.includes(e)
+        : Object.hasOwn(events, e);
+  if (has("pull_request_target"))
+    throw Error("Inspeccionar pull_request_target");
+  const trigger = events.pull_request;
+  const branches = trigger?.branches;
+  if (
+    !has("pull_request") ||
+    (Array.isArray(branches) &&
+      branches.length &&
+      branches.every((b: string) => ["main", "master"].includes(b)))
+  ) {
+    if (required) throw Error("Falta CI para PRs a develop");
+    return;
+  }
+  if (
+    required &&
+    (!Array.isArray(branches) ||
+      !branches.includes("develop") ||
+      trigger.paths ||
+      trigger["paths-ignore"] ||
+      trigger.types)
+  )
+    throw Error("CI incompleto para develop");
+  const jobs = Object.entries(config.jobs || {});
+  const names: string[] = [];
+  for (const [id, job] of jobs as [string, any][]) {
+    const cond = String(job.if || "")
+      .trim()
+      .replace(/^\$\{\{\s*(.*?)\s*\}\}$/, "$1");
+    if (/^github\.event_name\s*==\s*'push'(?:\s*&&[^|]+)?$/.test(cond))
+      continue;
+    if (
+      !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond)
+    )
+      throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
+    names.push(job.name ?? id);
+  }
+  if (required?.some((job) => !names.includes(job)))
+    throw Error("Los jobs de CI no coinciden");
+}
+
+async function verifyCI(api: API, repo: string, ref: string) {
+  const file = workflows[repo]!;
+  const dir = ".github/workflows";
+  const list = await api("contents/" + dir + "?ref=" + ref);
+  if (
+    !Array.isArray(list) ||
+    list.length >= 1000 ||
+    !list.some((f) => f.name === file)
+  )
+    throw Error("Falta el workflow configurado");
+  for (const f of list.filter((f) => /\.ya?ml$/i.test(f.name))) {
+    if (!/^[\w.-]+$/.test(f.name) || f.type !== "file")
+      throw Error("Workflow no válido");
+    const result = await api("contents/" + dir + "/" + f.name + "?ref=" + ref);
+    if (result.encoding !== "base64" || !result.content)
+      throw Error("No se pudo leer el workflow");
+    try {
+      inspectWorkflow(
+        Buffer.from(result.content, "base64").toString(),
+        f.name === file ? checks[repo] : undefined,
+      );
+    } catch (e) {
+      throw Error(
+        e instanceof Error &&
+          e.message.length < 90 &&
+          /^(CI |Falta |Los jobs|El CI |Inspeccionar )/.test(e.message)
+          ? e.message
+          : "Revisar YAML de CI",
+      );
+    }
+  }
+  if ((await api("actions/workflows/" + file)).state !== "active")
+    throw Error("Workflow de CI inactivo");
+}
+
+const ownStitch = (r: Repo, p: Pull & { state?: string }) =>
+  p.state === "open" &&
+  p.base.ref === "main" &&
+  p.head.repo?.full_name === fullName(r) &&
+  p.head.ref.startsWith("stitch/") &&
+  Number.isSafeInteger(p.number) &&
+  /^[a-f0-9]{40}$/.test(p.head.sha);
+
+export async function retarget(r: Repo, api: API) {
+  const sources = new Map<number, Pull>();
+  // Collect the full result before mutating the paginated query.
+  for (let page = 1; ; page++) {
+    const rows = await api(
+      "pulls?state=open&base=main&per_page=100&page=" + page,
+    );
+    if (!Array.isArray(rows)) throw Error("Respuesta de PRs inválida");
+    for (const p of rows) if (ownStitch(r, p)) sources.set(p.number, p);
+    if (rows.length < 100) break;
+  }
+  const moved: number[] = [];
+  for (const p of sources.values()) {
+    const path = "pulls/" + p.number;
+    const current = await api(path);
+    if (
+      !ownStitch(r, current) ||
+      p.head.sha !== current.head.sha ||
+      p.head.ref !== current.head.ref ||
+      p.number !== current.number
+    )
+      continue;
+    const updated = await api(path, "PATCH", { base: "develop" });
+    if (updated.base.ref !== "develop" || updated.head.sha !== p.head.sha)
+      throw Error("Verificar cambio de base del PR");
+    moved.push(p.number);
+  }
+  return moved;
+}
+
+export async function prepareRepository(repo: Repo, api: API) {
+  if (Object.hasOwn(builtins, repo) || !Object.hasOwn(targets, repo))
+    throw Error("Se requiere un proyecto nuevo");
+  const info = await api("");
+  if (
+    info.full_name !== fullName(repo) ||
+    info.fork ||
+    info.archived ||
+    info.disabled ||
+    !["main", "develop"].includes(info.default_branch)
+  )
+    throw Error("Verificar propietario, estado y rama inicial");
+  const main = (await api("branches/main")).commit.sha;
+  const refs = await api("git/matching-refs/heads/develop");
+  const dev = refs.find((ref: any) => ref.ref === "refs/heads/develop");
+  const sha = dev ? dev.object.sha : main;
+  if (!/^[a-f0-9]{40}$/.test(sha)) throw Error("SHA inválido");
+  await verifyCI(api, repo, sha);
+  if (!dev) await api("git/refs", "POST", { ref: "refs/heads/develop", sha });
+  if ((await api("branches/develop")).commit.sha !== sha)
+    throw Error("Cambió develop durante el alta");
+  if (info.default_branch !== "develop") {
+    try {
+      const result = await api("", "PATCH", { default_branch: "develop" });
+      if (result.default_branch !== "develop") throw Error();
+    } catch {
+      throw Error("Completar el cambio de rama con bun run onboard " + repo);
+    }
+  }
+  return retarget(repo, api);
+}
