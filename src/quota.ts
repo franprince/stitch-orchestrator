@@ -35,10 +35,10 @@ const defaults: Controls = {
 
 export class ReviewControls {
   constructor(private db: Database) {
-    db.exec(
+    db.run(
       "CREATE TABLE IF NOT EXISTS review_controls(id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL)",
     );
-    db.exec(
+    db.run(
       "CREATE TABLE IF NOT EXISTS pauses(scope TEXT NOT NULL,started INTEGER NOT NULL,ended INTEGER); CREATE UNIQUE INDEX IF NOT EXISTS active_pause ON pauses(scope) WHERE ended IS NULL;",
     );
     db.run("INSERT OR IGNORE INTO review_controls VALUES(1,?)", [JSON.stringify(defaults)]);

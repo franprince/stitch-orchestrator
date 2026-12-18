@@ -25,7 +25,7 @@ export async function feedback(
 ) {
   if (b.state !== "done" || !b.pr || !workspace || !token) return;
   if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
-  db.exec("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
+  db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
   if (db.query("SELECT 1 FROM feedback WHERE id=?").get(b.id)) return;
   const root = "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
   const headers = stitchHeaders(token);

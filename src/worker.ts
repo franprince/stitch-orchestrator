@@ -25,10 +25,12 @@ import {
   type Corrections,
   checks,
   compareEdits,
+  latestRun,
   repairRequest,
   type SourceFailure,
   sourceCI,
 } from "./ci";
+import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { ConflictModels } from "./conflict-model";
 import { proveTest } from "./equivalence";
@@ -44,6 +46,7 @@ import {
   prepareOriginal,
   publishCorrection,
 } from "./original-pr";
+import { type PCRequest, pcTarget, pcWait, unstarted } from "./pc-ci";
 import {
   type PrimaryReview,
   prepareReview,
@@ -90,6 +93,8 @@ export type Batch = {
   pendingBase?: string;
   resumedReview?: boolean;
   direct?: OriginalPR;
+  pc?: PCRequest;
+  retryAfter?: number;
   previous_pr?: number;
   message?: string;
   proof?: TestProof;
@@ -252,7 +257,7 @@ export class Worker {
     this.conflictModels = new ConflictModels(env, request);
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
-    q.db.exec(`
+    q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_batches_repo_state
         ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
@@ -1482,16 +1487,50 @@ export class Worker {
       if (verdict === "stale") return this.save(b, "hold", "Candidate or inputs stale");
     } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
-    } else if (b.repo !== "nihongo-renshuu") {
+    } else if (b.repo !== "nihongo-renshuu" || b.retryAfter) {
       verdict = await actionsGate(
-        { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
+        {
+          repo: b.repo,
+          sha: b.head,
+          start: b.started,
+          branch: branch(b),
+          original: b.retryAfter ? { pr: b.pr!, base: b.base_sha, after: b.retryAfter } : undefined,
+        },
         api,
       );
     }
     if (verdict === "blocked") return this.save(b, "hold", "Required CI unavailable");
     if (
+      p.base.repo?.private === true &&
+      !this.needsFix(b, inputs.failures) &&
+      (verdict === "failed" || (!verdict && b.repo === "nihongo-renshuu"))
+    ) {
+      const run = await latestRun(
+        {
+          repo: b.repo,
+          sha: b.head,
+          branch: p.head.ref,
+          pr: b.pr,
+          start: b.started,
+        },
+        api,
+      );
+      if (pcTarget(b, p, run) && run.conclusion === "failure") {
+        if (b.pc?.run === run.id && b.pc.attempt === run.run_attempt) {
+          if (b.message !== pcWait) return this.save(b, "hold", pcWait);
+          return;
+        }
+        const request = await unstarted(api, b.repo, b.head!, run);
+        if (request) {
+          if (await changesRequested(api, b.pr!)) return this.save(b, "hold", "Review required");
+          b.pc = request;
+          return this.save(b, "hold", pcWait);
+        }
+      }
+    }
+    if (
       b.repo === "nihongo-renshuu" &&
-      (!verdict || verdict === "green" || (b.direct?.ci && verdict === "failed"))
+      (!verdict || verdict === "green" || ((b.direct?.ci || b.retryAfter) && verdict === "failed"))
     ) {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
       if (runs.total_count > 100) return this.save(b, "hold", "Too many checks");
@@ -1618,6 +1657,50 @@ export class Worker {
         proof.path +
         " ya contenía el cambio. Se verificó su equivalencia. Pendiente de revisión sobre develop actualizado.",
     );
+  }
+  canRetryCI(b: Batch) {
+    return (
+      retryable(b) &&
+      !this.controls.stopped(b.repo) &&
+      !this.controls.read().paused &&
+      !this.hasNewerBatchForPRs(b) &&
+      !this.requests.pending(b.repo).some((r) => b.items.some((i) => i.pr === r.num))
+    );
+  }
+  async retryCI(id: string, head: string, enabled: Repo[], authorized: () => boolean) {
+    // Serialize with the poller so a stale waiting snapshot can't undo the cursor.
+    while (this.running) await this.running.catch(() => {});
+    const b = this.findById(id);
+    if (!b || b.head !== head || !enabled.includes(b.repo)) return "stale";
+    const current = () =>
+      authorized() &&
+      this.canRetryCI(b) &&
+      this.hasSlot(b.repo) &&
+      JSON.stringify(this.findById(id)) === JSON.stringify(b);
+    if (!current()) return "stale";
+    const run = async () => {
+      const api = this.client(b.repo);
+      const inputs = await this.inputs(b, api);
+      if (typeof inputs === "string" || this.needsFix(b, inputs.failures) || !current())
+        return "stale";
+      return retryRun(b, api, current, (after) => {
+        const original = structuredClone(b);
+        delete b.pc;
+        delete b.recoveryChecked;
+        if (b.direct) b.direct.ci = { after, start: Date.now() };
+        else b.retryAfter = after;
+        this.save(b, "waiting", retryWait);
+        return () => {
+          if (JSON.stringify(this.findById(id)) === JSON.stringify(b))
+            this.save(original, original.state, original.message);
+        };
+      });
+    };
+    const ticket = run().catch(() => "unavailable");
+    this.running = ticket.then(() => {
+      this.running = undefined;
+    });
+    return ticket;
   }
   tick(enabled: Repo[], participants = enabled) {
     this.running ??= this.run(enabled, participants).finally(() => {

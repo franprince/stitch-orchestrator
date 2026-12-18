@@ -15,7 +15,7 @@ export const workflows: Partial<Record<Repo, string>> = {
   "spoty-stats": "deployment-persistence.yml",
 };
 type RunTarget = { repo: Repo; sha?: string; branch: string };
-async function latestRun(x: RunTarget & { start?: number; pr?: number }, api: API) {
+export async function latestRun(x: RunTarget & { start?: number; pr?: number }, api: API) {
   const list = await api("actions/runs?event=pull_request&head_sha=" + x.sha + "&per_page=100");
   if (list.total_count > 100 || list.total_count > list.workflow_runs.length) return "blocked";
   const matching = list.workflow_runs.filter(

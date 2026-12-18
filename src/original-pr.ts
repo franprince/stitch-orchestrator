@@ -35,7 +35,7 @@ export function originalOpen(b: Batch, p: any, sha: string) {
 
 // Compare the actual trees, including modes and deletions. Comparing the
 // source tip to the routine's commit would misclassify changes in develop.
-async function mergeTree(api: API, p: any, base: string) {
+export async function mergeTree(api: API, p: any, base: string) {
   if (p.mergeable === false && p.mergeable_state === "dirty") return "conflict";
   if (p.mergeable !== true || !oid.test(p.merge_commit_sha)) return "waiting";
   const m = await api("git/commits/" + p.merge_commit_sha);
@@ -146,6 +146,11 @@ async function prepareCI(api: API, b: Batch, p: any) {
     api,
   );
   if (typeof after !== "number") return after;
+  await prepareLabel(api, p);
+  return { after, start: Date.now(), pending: true };
+}
+
+export async function prepareLabel(api: API, p: any) {
   if (labeled(p.labels)) {
     await api(labelPath(p.number) + "/" + singleLabel, "DELETE");
   } else {
@@ -160,7 +165,10 @@ async function prepareCI(api: API, b: Batch, p: any) {
       });
     }
   }
-  return { after, start: Date.now(), pending: true };
+}
+
+export async function requestCI(api: API, pr: number) {
+  return labeled(await api(labelPath(pr), "POST", { labels: [singleLabel] }));
 }
 
 export async function checkOriginal(api: API, b: Batch, p: any, checkpoint: () => void) {
@@ -182,10 +190,7 @@ export async function checkOriginal(api: API, b: Batch, p: any, checkpoint: () =
     const current = await api("pulls/" + p.number);
     if (!originalOpen(b, current, b.head!)) return "stale";
     if (firstRequest || !labeled(current.labels)) {
-      const labels = await api(labelPath(p.number), "POST", {
-        labels: [singleLabel],
-      });
-      if (!labeled(labels)) return "blocked";
+      if (!(await requestCI(api, p.number))) return "blocked";
     }
     delete direct.ci.pending;
     checkpoint();

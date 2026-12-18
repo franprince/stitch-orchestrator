@@ -1,5 +1,7 @@
 import { changesRequested, includesRevision, inspectSource } from "./candidate";
+import { retryWait } from "./ci-retry";
 import type { API } from "./github";
+import { pcWait } from "./pc-ci";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
 import { blockedReview, rejectionLabel } from "./review-report";
@@ -51,6 +53,8 @@ export function recheckExisting(b: Batch) {
   return (
     !!b.pr &&
     [
+      pcWait,
+      retryWait,
       "CI timeout",
       "Too many checks",
       "External or infrastructure failure",
