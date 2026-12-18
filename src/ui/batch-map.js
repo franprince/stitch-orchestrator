@@ -1,6 +1,26 @@
+// History arrives newest first. A retry can move just one PR out of a group.
+// Project the compact rows without changing the full attempts used in detail.
+function latestBatches(history) {
+  const seen = new Set();
+  const rows = [];
+  for (const batch of history) {
+    const items = batch.items.filter(({ pr }) => {
+      const key = batch.repo + "/" + pr;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (items.length)
+      rows.push(items.length === batch.items.length ? batch : { ...batch, items });
+  }
+  return rows;
+}
+
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
+  if (b.cli) return "Revisión individual por CLI. " +
+    (b.integrationSent || b.pr || b.inspected ? "Integración con " + reviewModels[b.review.model] + "." : "Elegí un PR para ver su revisión.");
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
   if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
@@ -57,7 +77,7 @@ function batchMap(b) {
       mapNode(
         "review",
         verdict,
-        reviewModels[b.review?.model] || "Sin registro",
+        modelName(b) || "Sin registro",
         icon("stitch"),
         (verdicts[verdict] || verdicts.unknown)[0],
       ),
@@ -93,7 +113,7 @@ function batchMap(b) {
         "",
         [
           others ? "Comparte lote con " + others : "Revisión individual",
-          item.classification ? selection(item.classification) : "Sin clasificar",
+          item.primary ? cliDescription(item.primary) : item.classification ? selection(item.classification) : "Sin clasificar",
           item.sha.slice(0, 7),
         ].join(" · "),
       ),
