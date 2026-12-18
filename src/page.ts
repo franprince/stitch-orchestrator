@@ -178,7 +178,7 @@ const close = `<button class="quiet dismiss" type="button" aria-label="Cerrar">$
 const help = `<dialog id="help" aria-labelledby="guide">
   ${close}
   <h2 id="guide">Cómo funciona Stitch</h2>
-  <p>Cada fila une los PRs de un intento. Abrí la fila para ampliar el mapa y elegí un PR para seguir su recorrido. Los números de PR en la lista abren GitHub.</p>
+  <p>El mapa muestra cada PR en su último lote. Abrí la fila para ver el lote completo. Para consultar intentos anteriores, buscá el código del lote o filtrá por <strong>Reemplazado</strong>. Los números de PR en la lista abren GitHub.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
       <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>

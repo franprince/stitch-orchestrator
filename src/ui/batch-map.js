@@ -1,3 +1,21 @@
+// History arrives newest first. A retry can move just one PR out of a group.
+// Project the compact rows without changing the full attempts used in detail.
+function latestBatches(history) {
+  const seen = new Set();
+  const rows = [];
+  for (const batch of history) {
+    const items = batch.items.filter(({ pr }) => {
+      const key = batch.repo + "/" + pr;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (items.length)
+      rows.push(items.length === batch.items.length ? batch : { ...batch, items });
+  }
+  return rows;
+}
+
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {

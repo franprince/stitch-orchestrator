@@ -40,6 +40,7 @@ import {
   resolveBatch,
   recoveryState,
   recheckExisting,
+  unchangedOpusBlock,
   type Resolution,
 } from "./auto-recovery";
 export { allowed, eligible } from "./candidate";
@@ -408,6 +409,11 @@ export class Worker {
     if (await changesRequested(api, num))
       return reject("GitHub registra cambios solicitados.");
     const base_sha = (await api("branches/develop")).commit.sha;
+    // The recovery may have been queued before a restart or a base change.
+    if (parent && !manual) {
+      const blocked = await unchangedOpusBlock(api, parent, sha, base_sha);
+      if (blocked) return this.recordRecovery(parent, [blocked]);
+    }
     const latest = await api("pulls/" + num);
     if (!eligible(latest, repo, sha)) return reject(stale);
     if (manual && latest.labels?.some(rejectionLabel))

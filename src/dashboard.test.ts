@@ -6,6 +6,7 @@ import { Dashboard } from "./dashboard";
 import { Loops } from "./loops";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { summarize, classify } from "./metrics";
+import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 import { GitHubLogin } from "./oauth";
@@ -228,6 +229,28 @@ test("PR titles never break out of the script", async () => {
   expect(page).not.toContain("</script><img");
   const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   expect(() => new Function(code)).not.toThrow();
+});
+
+test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
+  const latestBatches = new Function(
+    uiText("batch-map.js") + "\nreturn latestBatches;",
+  )();
+  const one = { pr: 226, sha: "one" };
+  const two = { pr: 227, sha: "two" };
+  const history = [
+    { repo, id: "manual", items: [one] },
+    { repo, id: "recovery", items: [one] },
+    { repo, id: "group", items: [one, two] },
+    { repo: "spoty-stats", id: "other", items: [one] },
+    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
+  ];
+  expect(latestBatches(history)).toEqual([
+    history[0],
+    { ...history[2], items: [two] },
+    history[3],
+  ]);
+  expect(history[2].items).toEqual([one, two]);
+  expect(history).toHaveLength(5);
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {

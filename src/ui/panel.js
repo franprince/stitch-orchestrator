@@ -184,7 +184,7 @@ const overview = () => !["#prs", "#releases", "#loops"].includes(section());
 let page = 0;
 let category = "";
 let loose = false;
-let byPR, byBatch;
+let byPR, byBatch, currentBatches;
 
 function badge([label, color]) {
   return span("badge " + color, span("dot"), label);
@@ -358,17 +358,21 @@ function pipeline(batch) {
 function batchRow(b) {
   const state = stages[b.state] || [b.state, "muted"];
   const number = "Lote " + b.id.slice(0, 7);
+  const full = byBatch.get(b.id);
+  const suffix = full.items.length !== b.items.length
+    ? " · " + b.items.length + " de " + full.items.length + " PRs"
+    : b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom ? " · Recuperación" : "";
   const more = button(
     "quiet more",
     "Ampliar mapa · " + number + " de " + b.repo,
-    () => batchDetail(b),
+    () => batchDetail(full),
     icon("next"),
   );
   more.title = "Ampliar mapa y ver detalle";
   more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "batch-row",
-    project(b.repo, span("batch-id", number, b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom ? " · Recuperación" : "")),
+    project(b.repo, span("batch-id", number, suffix)),
     pipeline(b),
     div("outcome", badge(state), time(b.started)),
     more,
@@ -539,7 +543,7 @@ function renderSummary(rows, unassigned) {
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
   $("unassigned").setAttribute("aria-pressed", String(loose));
 
-  const batches = data.batches.filter(selectedRepo);
+  const batches = currentBatches.filter(selectedRepo);
   for (const [id, stage, singular, plural] of [
     ["on-hold", "hold", "lote en pausa", "lotes en pausa"],
     ["integrated-batches", "done", "lote integrado", "lotes integrados"],
@@ -580,8 +584,10 @@ function displayList() {
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
+  const history = $("stage").value === "superseded" ||
+    (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
-    ? data.batches.filter((b) => selectedRepo(b) && batchMatches(b, query))
+    ? (history ? data.batches : currentBatches).filter((b) => selectedRepo(b) && batchMatches(b, query))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, query));
   const results = overview() ? filtered : prList(filtered, integrated);
   if ($("order").value) results.reverse();
@@ -1102,6 +1108,7 @@ function display() {
   $("batch-rule").textContent = batchRule();
   byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
+  currentBatches = latestBatches(data.batches);
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
   const choices = loops ? data.loopRepos : releases ? data.repos : data.prRepos;
