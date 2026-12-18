@@ -159,7 +159,12 @@ const overview = () => !["#prs", "#releases"].includes(location.hash);
 let page = 0;
 let category = "";
 let loose = false;
-let byPR, byBatch;
+let byPR, byBatch, prSearch, batchSearch;
+let searchTimer = null;
+function clearSearchTimer() {
+  clearTimeout(searchTimer);
+  searchTimer = null;
+}
 
 function badge([label, color]) {
   return span("badge " + color, span("dot"), label);
@@ -199,10 +204,17 @@ function sparkline(counts, name) {
   return chart;
 }
 function metrics() {
-  const rows = data.rows.filter(selectedRepo);
+  const repo = $("repo").value;
+  const rows = repo ? data.rows.filter((r) => r.repo === repo) : data.rows;
   const today = Date.now();
   const days = Array.from({ length: 14 }, (_, i) => day.format(today - (13 - i) * 86400000));
-  const buckets = rows.map((r) => (r.updated ? days.indexOf(day.format(new Date(r.updated))) : -1));
+  const dayIndex = new Map(days.map((d, i) => [d, i]));
+  const cutoff = today - 15 * 86400000;
+  const buckets = rows.map((r) => {
+    const ts = r.updated ? Date.parse(r.updated) : NaN;
+    if (!Number.isFinite(ts) || ts < cutoff) return -1;
+    return dayIndex.get(day.format(ts)) ?? -1;
+  });
   $("metrics").replaceChildren(
     ...categories.map(([id, label, symbol, color]) => {
       const counts = days.map(() => 0);
@@ -402,48 +414,33 @@ function prRow(r) {
   };
   return row;
 }
-function matchesReview(b, item) {
-  const model = $("model").value,
-    verdict = $("verdict").value,
-    level = $("level").value;
-  if (model && (b?.review?.model || "unknown") !== model) return false;
-  if (verdict && (b?.verdict || "unknown") !== verdict) return false;
-  return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
+function matchesReview(b, item, filters) {
+  if (filters.model && (b?.review?.model || "unknown") !== filters.model) return false;
+  if (filters.verdict && (b?.verdict || "unknown") !== filters.verdict) return false;
+  return !filters.level || (item?.classification?.level || item?.preliminary?.level || "unknown") === filters.level;
 }
-function batchMatches(b, query) {
-  if (!b.items.some((item) => matchesReview(b, item))) return false;
-  const stage = $("stage").value;
-  if (stage === "active" ? !active.includes(b.state) : stage && b.state !== stage) return false;
+function batchMatches(b, filters) {
+  if (!b.items.some((item) => matchesReview(b, item, filters))) return false;
+  if (filters.stage === "active" ? !active.includes(b.state) : filters.stage && b.state !== filters.stage) return false;
+  if (!filters.query) return true;
   // Short PR numbers also occur by chance in SHAs. Match the numbered
   // inputs and integration PRs first to keep the diagram unambiguous.
-  if (/^#?\d{1,6}$/.test(query)) {
-    const number = Number(query.replace("#", ""));
-    return b.pr === number || b.previous_pr === number || b.items.some((i) => i.pr === number);
+  if (filters.prNumber !== null) {
+    return b.pr === filters.prNumber || b.previous_pr === filters.prNumber || b.items.some((i) => i.pr === filters.prNumber);
   }
-  const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
-  for (const i of b.items) {
-    const r = byPR.get(key(b.repo, i.pr));
-    terms.push("#" + i.pr, i.sha, r?.sha === i.sha ? r.title : "");
-  }
-  return terms.join(" ").toLowerCase().includes(query);
+  return (batchSearch.get(b.id) || "").includes(filters.query);
 }
-function prMatches(r, query) {
+function prMatches(r, filters) {
   const batch = byBatch.get(r.batchId);
-  if (!matchesReview(batch, itemFor(batch, r))) return false;
-  const state = $("state").value,
-    review = $("review").value,
-    base = $("base").value;
-  if (!matches(r, category) || (state && prState(r)[2] !== state) || (base && r.base !== base))
+  if (!matchesReview(batch, itemFor(batch, r), filters)) return false;
+  if (!matches(r, category) || (filters.state && prState(r)[2] !== filters.state) || (filters.base && r.base !== filters.base))
     return false;
-  if (review === "pending" ? r.reviewed || r.rejected : review && !r[review]) return false;
-  if (/^#?\d{1,6}$/.test(query)) {
-    const number = Number(query.replace("#", ""));
-    return r.num === number || r.batch === number;
+  if (filters.review === "pending" ? r.reviewed || r.rejected : filters.review && !r[filters.review]) return false;
+  if (!filters.query) return true;
+  if (filters.prNumber !== null) {
+    return r.num === filters.prNumber || r.batch === filters.prNumber;
   }
-  return [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch]
-    .join(" ")
-    .toLowerCase()
-    .includes(query);
+  return (prSearch.get(key(r.repo, r.num)) || "").includes(filters.query);
 }
 function emptyList(groups, filtered, n) {
   const box = div("empty");
@@ -483,12 +480,13 @@ function emptyList(groups, filtered, n) {
 }
 const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
 function resetFilters() {
+  clearSearchTimer();
   category = "";
   page = 0;
   for (const id of [...filterKeys, "search"]) $(id).value = "";
   updatePressed();
 }
-function renderSummary(rows, unassigned) {
+function renderSummary(rows, unassigned, filters) {
   const count = (id, n, singular, plural = singular) =>
     $(id).replaceChildren(el("strong", "", n), " " + (n === 1 ? singular : plural));
   count("open-pr", rows.filter((r) => r.state === "OPEN").length, "PR abierto", "PRs abiertos");
@@ -496,21 +494,35 @@ function renderSummary(rows, unassigned) {
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
   $("unassigned").setAttribute("aria-pressed", String(loose));
 
-  const batches = data.batches.filter(selectedRepo);
+  const batches = filters.repo ? data.batches.filter((b) => b.repo === filters.repo) : data.batches;
   for (const [id, stage, singular, plural] of [
     ["on-hold", "hold", "lote en pausa", "lotes en pausa"],
     ["integrated-batches", "done", "lote integrado", "lotes integrados"],
   ]) {
     count(id, batches.filter((b) => b.state === stage).length, singular, plural);
-    $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
+    $(id).setAttribute("aria-pressed", String(!loose && filters.stage === stage));
   }
 }
 function displayList() {
   const groups = overview() && !loose;
-  const all = data.rows.filter(selectedRepo);
+  const query = $("search").value.trim().toLowerCase();
+  const filters = {
+    repo: $("repo").value,
+    stage: $("stage").value,
+    state: $("state").value,
+    review: $("review").value,
+    base: $("base").value,
+    level: $("level").value,
+    model: $("model").value,
+    verdict: $("verdict").value,
+    order: $("order").value,
+    query,
+    prNumber: /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null,
+  };
+  const all = filters.repo ? data.rows.filter((r) => r.repo === filters.repo) : data.rows;
   const ungrouped = all.filter((r) => r.state === "OPEN" && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
-  if (overview()) renderSummary(all, ungrouped.length);
+  if (overview()) renderSummary(all, ungrouped.length, filters);
   $("modes").hidden = !overview();
   $("groups").setAttribute("aria-pressed", String(groups));
   $("loose").setAttribute("aria-pressed", String(loose));
@@ -519,16 +531,15 @@ function displayList() {
   $("pr-filter").hidden = groups;
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
   $("state").parentElement.hidden = loose;
-  const query = $("search").value.trim().toLowerCase();
-  const labels = filterKeys.filter((id) => $(id).value).map((id) => $(id).selectedOptions[0].text);
+  const labels = filterKeys.filter((id) => filters[id]).map((id) => $(id).selectedOptions[0].text);
   if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
   const results = groups
-    ? data.batches.filter((b) => selectedRepo(b) && batchMatches(b, query))
-    : (loose ? ungrouped : all).filter((r) => prMatches(r, query));
-  if ($("order").value) results.reverse();
+    ? data.batches.filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
+    : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
+  if (filters.order) results.reverse();
   const size = groups ? 6 : 10;
   const total = results.length,
     pages = Math.max(1, Math.ceil(total / size));
@@ -984,6 +995,22 @@ function display() {
   $("batch-rule").textContent = batchRule();
   byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
+  prSearch = new Map(
+    data.rows.map((r) => [
+      key(r.repo, r.num),
+      [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch].join(" ").toLowerCase(),
+    ]),
+  );
+  batchSearch = new Map(
+    data.batches.map((b) => {
+      const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
+      for (const i of b.items) {
+        const r = byPR.get(key(b.repo, i.pr));
+        terms.push("#" + i.pr, i.sha, r?.sha === i.sha ? r.title : "");
+      }
+      return [b.id, terms.join(" ").toLowerCase()];
+    }),
+  );
   const releases = location.hash === "#releases";
   for (const nav of document.querySelectorAll("nav a")) {
     if (nav.hash === (overview() ? "#resumen" : location.hash)) nav.setAttribute("aria-current", "page");
@@ -1015,6 +1042,7 @@ function notice(message, bad = false) {
   $("notice").classList.toggle("bad", bad);
   $("notice").firstElementChild.textContent = message;
 }
+let lastPayload = JSON.stringify(data);
 let refreshing = false;
 async function refresh() {
   if (refreshing || document.hidden || document.querySelector("dialog[open]")) return;
@@ -1027,16 +1055,26 @@ async function refresh() {
       return;
     }
     if (!res.ok) throw Error();
-    const fresh = await res.json();
+    const raw = await res.text();
+    if (raw === lastPayload) {
+      showStatus();
+      if ($("notice").dataset.sync) {
+        $("notice").hidden = true;
+        delete $("notice").dataset.sync;
+      }
+      return;
+    }
+    const fresh = JSON.parse(raw);
     if (fresh.csrf !== data.csrf) {
       location.reload();
       return;
     }
     const focused = document.activeElement;
+    lastPayload = raw;
     data = fresh;
     display();
     // A live update should not drop keyboard focus from a row or chart.
-    if (!focused.isConnected) {
+    if (focused && !focused.isConnected) {
       const attr = focused.hasAttribute("href") ? "href" : "aria-label";
       const value = focused.getAttribute(attr);
       if (value) document.querySelector(`[${attr}="${CSS.escape(value)}"]`)?.focus({ preventScroll: true });
@@ -1076,6 +1114,7 @@ $("notice").querySelector("button").onclick = () => {
   $("notice").hidden = true;
 };
 function mode(unassigned) {
+  clearSearchTimer();
   const query = $("search").value;
   loose = unassigned;
   resetFilters();
@@ -1112,8 +1151,12 @@ $("clear").onclick = $("reset").onclick = () => {
   $("filters").open = false;
 };
 $("search").oninput = () => {
-  page = 0;
-  displayList();
+  clearSearchTimer();
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    page = 0;
+    displayList();
+  }, 150);
 };
 for (const id of filterKeys)
   $(id).onchange = () => {
@@ -1128,6 +1171,7 @@ function paginate(step) {
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
 window.onhashchange = () => {
+  clearSearchTimer();
   const filter = location.hash === "#prs" ? category : "";
   const state = location.hash === "#prs" ? $("state").value : "";
   resetFilters();
