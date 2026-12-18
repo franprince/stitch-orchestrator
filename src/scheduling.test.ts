@@ -316,8 +316,7 @@ test("a shared test file keeps three PRs separate even when all fit the batch li
     p.changed_files = p.paths.length;
   }
   expect(await plan()).toBeUndefined();
-  for (const p of pulls)
-    p.created_at = new Date(now - 3600001).toISOString();
+  for (const p of pulls) p.created_at = new Date(now - 3600001).toISOString();
   expect(await plan()).toEqual([1]);
   for (const p of pulls)
     p.paths[1] = "helper/tests/test_downloads_" + p.number + ".py";
@@ -409,7 +408,7 @@ test("raising the budget wakes Spoty, lowering it keeps history, pausing during 
     base_sha: "base",
     items: [{ pr: 1, paths: ["src/x.ts"], head_sha: "head" }],
   });
-  w.plan = async (r) => plan(r);
+  w.plan = async (r) => (r === repos[1] ? plan(r) : undefined);
   w.launch = async (p) => {
     dispatched.push(p.repo);
   };
@@ -417,7 +416,7 @@ test("raising the budget wakes Spoty, lowering it keeps history, pausing during 
   expect(dispatched).toHaveLength(0);
   const change = (s: string) =>
     w.controls.change(new URLSearchParams(s), repos);
-  change("action=resume&revision=0&limit=100");
+  change("action=resume&revision=0&limit=100&parallelBatches=1");
   expect(w.budget(repos)).toMatchObject({ remaining: 94, used: 6 });
   await w.tick(repos);
   expect(dispatched).toEqual([repos[1]]);
@@ -437,9 +436,9 @@ test("raising the budget wakes Spoty, lowering it keeps history, pausing during 
   expect(w.budget(repos).paused).toBeTrue();
 });
 test("overlapping full pauses stop active jobs and network writes without changing real quota or timestamps", async () => {
-  let calls = 0;
-  const w = new Worker(new Queue(), () => async () => {
-    calls++;
+  const calls: string[] = [];
+  const w = new Worker(new Queue(), (repo) => async () => {
+    calls.push(repo);
     return [];
   });
   const repo = repos[0];
@@ -462,15 +461,297 @@ test("overlapping full pauses stop active jobs and network writes without changi
   change("action=stop&scope=*&revision=1", now + 15);
   await w.tick(repos);
   await expect(client("pulls", "POST", {})).rejects.toThrow("pausa");
-  expect(calls).toBe(0);
+  expect(calls).toHaveLength(0);
   change("action=start&scope=*&revision=2", now + 25);
   await w.tick([repo]);
-  expect(calls).toBe(0);
+  expect(calls).toHaveLength(0);
   change("action=start&scope=" + repo + "&revision=3", now + 35);
   expect(w.controls.elapsed(repo, now, now + 50)).toBe(25);
   expect(w.controls.elapsed(repos[1], now, now + 50)).toBe(40);
   await w.tick(repos);
-  expect(calls).toBe(1);
+  expect(calls.sort()).toEqual([...repos].sort());
   expect(w.budget(repos).used).toBe(1);
   expect(w.all()[0].started).toBe(now);
+});
+test("external and deleted fork claude/stitch- PRs do not block batch planning or tick", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(5);
+  const forkPRs = [
+    {
+      number: 999,
+      state: "open",
+      title: "Fork integration",
+      created_at: new Date(now - 60000).toISOString(),
+      draft: false,
+      base: { ref: "develop" },
+      head: {
+        ref: "claude/stitch-marker",
+        sha: "b".repeat(40),
+        repo: { full_name: "external-user/" + repo },
+      },
+    },
+    {
+      number: 1000,
+      state: "open",
+      title: "Deleted fork integration",
+      created_at: new Date(now - 60000).toISOString(),
+      draft: false,
+      base: { ref: "develop" },
+      head: {
+        ref: "claude/stitch-deleted",
+        sha: "c".repeat(40),
+        repo: null,
+      },
+    },
+  ];
+  const baseClient = worker.client(repo);
+  let sameRepoIntegration = false;
+  worker.client = () => async (path, method, body) => {
+    if (path.startsWith("pulls?")) {
+      const extra = sameRepoIntegration
+        ? [
+            {
+              number: 1001,
+              state: "open",
+              title: "Real integration",
+              created_at: new Date(now - 60000).toISOString(),
+              draft: false,
+              base: { ref: "develop" },
+              head: {
+                ref: "claude/stitch-active",
+                sha: "d".repeat(40),
+                repo: { full_name: fullName(repo) },
+              },
+            },
+          ]
+        : [];
+      return [...pulls, ...forkPRs, ...extra];
+    }
+    return baseClient(path, method, body);
+  };
+  expect((await worker.plan(repo))?.items.map((i) => i.pr)).toEqual([
+    1, 2, 3, 4, 5,
+  ]);
+  sameRepoIntegration = true;
+  expect(await worker.plan(repo)).toBeUndefined();
+  sameRepoIntegration = false;
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items.map((i) => i.pr)).toEqual([1, 2, 3, 4, 5]);
+});
+
+function projects() {
+  const dispatched: string[] = [];
+  const env: Record<string, string> = {};
+  for (const repo of repos) {
+    const prefix = repo.toUpperCase().replaceAll("-", "_");
+    env[prefix + "_ROUTINE_ID"] = "trig_test";
+    env[prefix + "_ROUTINE_TOKEN"] = "mock";
+  }
+  const request = (async (_url: string, options: RequestInit) => {
+    const { repository } = JSON.parse(JSON.parse(String(options.body)).text);
+    dispatched.push(repository);
+    return Response.json({ claude_code_session_id: "cse_test" });
+  }) as unknown as typeof fetch;
+  const q = new Queue();
+  function boot() {
+    const w = new Worker(
+      q,
+      () => async (path) => {
+        if (path.startsWith("git/matching-refs/")) return [];
+        throw Error(path);
+      },
+      request,
+      env,
+    );
+    w.plan = async (repo) => ({
+      repo,
+      base_sha: "base",
+      items: [{ pr: 1, paths: ["src/x.ts"], lines: 2, head_sha: "head" }],
+    });
+    return w;
+  }
+  const worker = boot();
+  function configure(settings: string) {
+    const { revision } = worker.controls.read();
+    expect(
+      worker.controls.change(
+        new URLSearchParams(
+          "action=save&revision=" + revision + "&" + settings,
+        ),
+        repos,
+      ),
+    ).toBe("save");
+  }
+  return { worker, boot, configure, dispatched };
+}
+
+test("four different projects progress together without duplicate ticks or dispatches on restart", async () => {
+  const { worker, boot, dispatched } = projects();
+  expect(worker.delayMs(repos)).toBe(120000);
+  await Promise.all([worker.tick(repos), worker.tick(repos)]);
+  expect(dispatched).toHaveLength(4);
+  expect(new Set(worker.all().map((b) => b.repo))).toEqual(new Set(repos));
+  expect(worker.delayMs(repos)).toBe(30000);
+  const next = boot();
+  const checked: string[] = [];
+  next.step = async (b) => {
+    checked.push(b.repo);
+  };
+  await next.tick(repos);
+  expect(checked.sort()).toEqual([...repos].sort());
+  expect(dispatched).toHaveLength(4);
+});
+
+test("a slow routine does not block a second dispatch, even if its reply is lost", async () => {
+  const { worker } = projects();
+  const calls: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((done) => {
+    release = done;
+  });
+  worker.request = (async (_url: string, options: RequestInit) => {
+    const { repository } = JSON.parse(JSON.parse(String(options.body)).text);
+    calls.push(repository);
+    if (calls.length === 1) {
+      await pending;
+      throw Error("Lost reply");
+    }
+    return Response.json({ claude_code_session_id: "cse_other" });
+  }) as unknown as typeof fetch;
+  const running = worker.tick(repos.slice(0, 2));
+  await Bun.sleep(0);
+  const concurrent = calls.length;
+  release();
+  await expect(running).rejects.toThrow("Lost reply");
+  expect(concurrent).toBe(2);
+  await worker.tick(repos.slice(0, 2));
+  expect(calls).toHaveLength(2);
+});
+
+test("a lower concurrency cap drains existing jobs, then fills a free slot from another repo", async () => {
+  const { worker, configure, dispatched } = projects();
+  configure("limit=6&parallelBatches=2&busySeconds=45&idleSeconds=90");
+  expect(worker.delayMs(repos)).toBe(90000);
+  await worker.tick(repos);
+  expect(
+    worker
+      .all()
+      .map((b) => b.repo)
+      .sort(),
+  ).toEqual(repos.slice(0, 2).sort());
+  expect(worker.delayMs(repos)).toBe(45000);
+  configure("limit=6&parallelBatches=1");
+  const checked: string[] = [];
+  worker.step = async (b) => {
+    checked.push(b.repo);
+  };
+  await worker.tick(repos);
+  expect(checked).toHaveLength(2);
+  expect(dispatched).toHaveLength(2);
+  worker.save(worker.all()[0], "done");
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(2);
+  configure("limit=6&parallelBatches=2");
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(3);
+  expect(worker.all()[0].repo).toBe(repos[2]);
+});
+
+test("parallel sessions obey global and per-project quotas and exclude publishing projects", async () => {
+  const { worker, configure, dispatched } = projects();
+  configure("limit=1&parallelBatches=4&cap." + repos[0] + "=0");
+  await worker.tick(
+    repos.filter((r) => r !== repos[1]),
+    repos,
+  );
+  expect(dispatched).toHaveLength(1);
+  expect(worker.all()[0].repo).toBe(repos[2]);
+  expect(worker.budget(repos).remaining).toBe(0);
+  const stepped: string[] = [];
+  worker.step = async (b) => {
+    stepped.push(b.repo);
+  };
+  await worker.tick(repos);
+  expect(stepped).toEqual([repos[2]]);
+  expect(dispatched).toHaveLength(1);
+});
+
+test("when a plan is empty a later eligible repo can use the slot and paused work stays idle", async () => {
+  const { worker, configure, dispatched } = projects();
+  const plan = worker.plan.bind(worker);
+  configure("limit=6&parallelBatches=1&busySeconds=35&idleSeconds=150");
+  expect(worker.delayMs(repos, true)).toBe(35000);
+  worker.plan = async (r) => (r === repos[0] ? undefined : plan(r));
+  await worker.tick(repos);
+  expect(worker.budget(repos).activeRepos).toEqual([repos[1]]);
+  expect(dispatched).toHaveLength(1);
+  worker.controls.change(
+    new URLSearchParams("action=stop&revision=1&scope=*"),
+    repos,
+  );
+  expect(worker.delayMs(repos)).toBe(150000);
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(1);
+});
+
+test("pausing a project frees its slot without losing its batch or refunding quota", async () => {
+  const { worker, configure, dispatched } = projects();
+  configure("limit=6&parallelBatches=1");
+  await worker.tick(repos);
+  const [first] = worker.all();
+  worker.controls.change(
+    new URLSearchParams("action=stop&revision=1&scope=" + first.repo),
+    repos,
+  );
+  expect(worker.budget(repos)).toMatchObject({ activeRepos: [], used: 1 });
+  await worker.tick(repos);
+  expect(worker.budget(repos)).toMatchObject({
+    activeRepos: [repos[1]],
+    used: 2,
+  });
+  expect(worker.findById(first.id)).toEqual(first);
+  worker.controls.change(
+    new URLSearchParams("action=start&revision=2&scope=" + first.repo),
+    repos,
+  );
+  const checked: string[] = [];
+  worker.step = async (b) => {
+    checked.push(b.id);
+  };
+  await worker.tick(repos);
+  expect(checked).toContain(first.id);
+  expect(dispatched).toHaveLength(2);
+});
+
+test("an active step cannot prevent another project from starting or advancing", async () => {
+  const { worker, dispatched } = projects();
+  await worker.tick([repos[0]]);
+  const advanced: string[] = [];
+  worker.step = async (b) => {
+    if (b.repo === repos[0]) throw Error("API unavailable");
+    advanced.push(b.repo);
+  };
+  await expect(worker.tick(repos)).rejects.toThrow("API unavailable");
+  expect(dispatched).toHaveLength(4);
+  await expect(worker.tick(repos)).rejects.toThrow("API unavailable");
+  expect(advanced.sort()).toEqual(repos.slice(1).sort());
+  expect(dispatched).toHaveLength(4);
+});
+
+test("concurrency is checked again after planning and the single-PR wait can be disabled", async () => {
+  const { worker, configure, dispatched } = projects();
+  const plan = worker.plan.bind(worker);
+  worker.plan = async (r) => {
+    if (r === repos[1]) configure("limit=6&parallelBatches=1");
+    return plan(r);
+  };
+  await worker.tick(repos);
+  expect(dispatched).toHaveLength(1);
+  const solo = batchQueue(1);
+  expect(await solo.worker.plan(solo.repo)).toBeUndefined();
+  solo.worker.controls.change(
+    new URLSearchParams("action=save&limit=6&revision=0&singleMinutes=0"),
+    [solo.repo],
+  );
+  expect((await solo.worker.plan(solo.repo))?.items).toHaveLength(1);
 });
