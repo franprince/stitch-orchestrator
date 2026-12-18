@@ -353,8 +353,11 @@ export function queryBatches(
   batches: BaseBatchSummary[],
   rows: ClassifiedRow[],
   params: URLSearchParams,
+  stopped: readonly string[] = [],
 ) {
   const byPR = indexRows(rows);
+  const isStopped = (r: string) =>
+    stopped.includes("*") || stopped.includes(r);
   const repo = params.get("repo") ?? "";
   const stage = params.get("stage") ?? "";
   const level = params.get("level") ?? "";
@@ -393,7 +396,7 @@ export function queryBatches(
         return false;
     } else if (
       stage === "active"
-        ? !ACTIVE_STATES.has(b.state)
+        ? !ACTIVE_STATES.has(b.state) || isStopped(b.repo)
         : stage && b.state !== stage
     )
       return false;

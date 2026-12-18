@@ -1539,3 +1539,188 @@ test("a broken review mode cannot prevent access to the other selectors", () => 
   expect(panel.snapshot("csrf").selectors.map((s) => s.repo)).toEqual(["spoty-stats"]);
   expect(() => panel.worker.selectors.read(repo)).toThrow();
 });
+
+test("conflict proposals need owner consent, a current eligible PR and a separate one-time approval", async () => {
+  const { panel, send, login } = setup("42", {
+    OPENAI_API_KEY: "private-key",
+  });
+  const sha = "a".repeat(40);
+  const row = {
+    repo,
+    num: 24,
+    sha,
+    state: "OPEN",
+    base: "develop",
+    conflict: true,
+    scope: { status: "ok" },
+    updated: "2026-12-18",
+    draft: false,
+    rejected: false,
+  };
+  const save = (changes = {}) =>
+    panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      row.num,
+      JSON.stringify({ ...row, ...changes }),
+    ]);
+  save();
+  const form = {
+    repo,
+    pr: "24",
+    sha,
+    csrf: "",
+    action: "propose",
+    model: "terra",
+    metered: "yes",
+  };
+  const request = (fields = {}) => send("/conflicts", { ...form, ...fields });
+  expect((await request()).status).toBe(403);
+  await login();
+  const data = await (await send("/data")).json();
+  expect(JSON.stringify(data)).not.toContain("private-key");
+  expect(
+    data.rows[0].conflictFix.models
+      .filter((m: any) => m.available)
+      .map((m: any) => m.family),
+  ).toEqual(["astra", "luna", "terra"]);
+  form.csrf = data.csrf;
+  expect((await send("/conflicts", form, "null")).status).toBe(403);
+  expect((await request({ csrf: "bad" })).status).toBe(403);
+  for (const fields of [
+    { repo: ownRepo },
+    { pr: "24.0" },
+    { sha: "bad" },
+    { metered: "" },
+    { model: "codex" },
+    { model: "gpt-6.1-terra" },
+    { action: "merge" },
+  ])
+    expect((await request(fields)).status).toBe(400);
+  for (const fields of [
+    { sha: "b".repeat(40) },
+    { model: "fable" },
+    { pr: "25" },
+  ])
+    expect((await request(fields)).status).toBe(409);
+  for (const changes of [
+    { draft: true },
+    { state: "MERGED" },
+    { rejected: true },
+    { conflict: false },
+    { base: "main" },
+    { scope: { status: "sensitive" } },
+    { scope: { status: "inspection" } },
+  ]) {
+    save(changes);
+    expect((await request()).status).toBe(409);
+  }
+  save();
+  let sends = 0,
+    applies = 0;
+  panel.conflicts.client = () => async () => {
+    throw Error("unexpected request");
+  };
+  panel.conflicts.prepare = async (_, target, family) => {
+    sends++;
+    expect(target).toEqual({ repo, num: 24, sha });
+    expect(family).toBe("terra");
+    return {
+      branch: "stitch/demo",
+      base: "b".repeat(40),
+      baseTree: "c".repeat(40),
+      model: "gpt-6.1-terra",
+      changes: [],
+      blocks: [
+        {
+          id: 1,
+          path: "src/test.ts",
+          pr: "A",
+          ancestor: "B",
+          develop: "C",
+          before: "",
+          after: "",
+          text: "private code",
+        },
+      ],
+    };
+  };
+  panel.conflicts.apply = async (_, target, proposal) => {
+    applies++;
+    expect(target.sha).toBe(sha);
+    expect(proposal.blocks[0].text).toBe("private code");
+    return "d".repeat(40);
+  };
+  const started = await (await request()).json();
+  expect(started.result).toBe("preparing");
+  expect((await request()).status).toBe(403);
+  form.csrf = started.csrf;
+  expect((await request()).status).toBe(409);
+  expect(sends).toBe(1);
+  const status = () => request({ action: "status" }).then((r) => r.json());
+  const proposal = await status();
+  expect(proposal).toMatchObject({
+    result: "proposed",
+    model: "gpt-6.1-terra",
+  });
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
+    "propuesta",
+  );
+  expect(JSON.stringify(await (await send("/data")).json())).not.toContain(
+    "private code",
+  );
+  expect(applies).toBe(0);
+  const apply = { action: "apply", id: proposal.id, confirm: "branch" };
+  expect((await request({ ...apply, confirm: "" })).status).toBe(400);
+  expect((await request({ ...apply, id: "wrong" })).status).toBe(409);
+  save({ conflict: false });
+  expect((await request(apply)).status).toBe(409);
+  save();
+  panel.worker.controls.change(new URLSearchParams("action=pause&revision=0"), [
+    repo,
+  ]);
+  expect((await request(apply)).status).toBe(409);
+  panel.worker.controls.change(
+    new URLSearchParams("action=resume&revision=1&limit=6"),
+    [repo],
+  );
+  expect(applies).toBe(0);
+  const applying = await (await request(apply)).json();
+  expect(applying.result).toBe("applying");
+  form.csrf = applying.csrf;
+  expect((await status()).result).toBe("applied");
+  expect(panel.snapshot("csrf").rows[0].reviewAction).toBeUndefined();
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
+    "Rama actualizada",
+  );
+  expect((await request(apply)).status).toBe(409);
+  expect(applies).toBe(1);
+  expect(panel.worker.requests.pending(repo)).toEqual([]);
+  expect(panel.worker.all()).toEqual([]);
+});
+
+test("the orchestrator can resolve conflicts while remaining outside automated batches and manual merge", () => {
+  const { panel } = setupWithLoops([ownRepo]);
+  const row = {
+    repo: ownRepo,
+    num: 55,
+    sha: "b".repeat(40),
+    state: "OPEN",
+    base: "develop",
+    conflict: true,
+    scope: { status: "ok" },
+    draft: false,
+    rejected: false,
+    codexReview: "CLEAN",
+  };
+  panel.worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    ownRepo,
+    row.num,
+    JSON.stringify(row),
+  ]);
+  expect(panel.snapshot("csrf").rows[0]).toMatchObject({
+    conflictFix: { result: "ready" },
+    canMerge: false,
+  });
+  expect(panel.batchRepos).not.toContain(ownRepo);
+  expect(panel.publish).not.toContain(ownRepo);
+});
