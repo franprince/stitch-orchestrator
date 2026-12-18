@@ -3,7 +3,7 @@ import type { Repo } from "./queue";
 import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
 const windowMs = 86_400_000;
-export type Controls = {
+type Controls = {
   limit: number;
   batchSize: number;
   caps: Record<Repo, number>;

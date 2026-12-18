@@ -590,3 +590,25 @@ dialog .orange { color: var(--orange) }
   .fields, .guide { font-size: 12px; grid-template-columns: 38% 1fr }
   .dialog-actions .btn { padding-inline: 9px; font-size: 12px }
 }
+
+#detail:has(.selector-panel) { width: min(650px, 100% - 28px) }
+.selector-panel .selector-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px }
+.selector-panel .primary-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) }
+.selector-panel h3 { border-top: 1px solid var(--line); padding-top: 16px; margin: 16px 0 10px }
+.selector-panel .selector-grid label { margin: 0; min-width: 0 }
+.selector-panel p { font-size: 13px; line-height: 1.48 }
+.selector-panel input[type=number] { min-width: 0; width: 100%; border-radius: 8px; padding: 0 10px; background: var(--inset); border: 1px solid #353648; color: var(--text) }
+.selector-panel select, .selector-panel input[type=number] { height: 39px; font-size: 14px }
+.selector-panel .selector-actions { flex-wrap: wrap; gap: 10px; margin-top: 18px; justify-content: flex-end }
+.selector-panel .selector-actions .text-link { margin-right: auto }
+.selector-panel .selector-consent:not([hidden]) { display: flex; align-items: flex-start; color: var(--orange) }
+.selector-panel .selector-feedback:not(:empty) { background: var(--inset); padding: 10px 14px; border-radius: 8px; color: var(--purple) }
+.selector-panel .selector-feedback.orange { color: var(--orange) }
+@media (max-width: 570px) {
+  .selector-panel .primary-grid { grid-template-columns: 1fr }
+  .selector-panel .selector-grid { gap: 8px }
+  .selector-panel .primary-grid label { grid-template-columns: 80px minmax(0, 1fr); align-items: center }
+  .selector-panel .selector-actions .text-link { width: 100%; justify-content: flex-start }
+  .selector-panel .selector-actions .btn { flex: 1 }
+  .selector-panel select, .selector-panel input[type=number] { font-size: 16px }
+}
