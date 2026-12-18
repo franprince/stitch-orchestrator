@@ -89,6 +89,17 @@ export function canRefreshBase(b: Batch, sha: string, base: string) {
     oid.test(base)
   );
 }
+// A stale approval needs an entirely new review. Other recoveries still
+// need to isolate the failed source or replace a specific integration PR.
+export function groupableRecovery(b: Batch, sha: string) {
+  return (
+    staleApproval(b, sha) &&
+    !b.previous_pr &&
+    !b.sourceFailures?.length &&
+    !b.astra &&
+    !b.proof
+  );
+}
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
@@ -246,7 +257,10 @@ export function recoveryUsed(
         x.id !== parent.id &&
         (x.message === mismatchedSession || x.isolatedFrom === parent.id)
       );
-    return !!x.isolatedFrom && (!freshBase || x.base_sha === freshBase);
+    const retried =
+      x.isolatedFrom ||
+      x.items.some((i) => i.pr === pr && i.queuedReview?.parent);
+    return !!retried && (!freshBase || x.base_sha === freshBase);
   });
 }
 
@@ -353,7 +367,9 @@ async function assess(
       ? "Se revisará individualmente el nuevo commit."
       : b.message === mismatchedSession
         ? "El resultado se descartó. Se revisará el PR con una sesión nueva."
-        : "Revisión individual sobre develop actualizado.",
+        : groupableRecovery(b, sha)
+          ? "Nueva revisión sobre develop actualizado. Puede compartir lote."
+          : "Revisión individual sobre develop actualizado.",
   };
 }
 

@@ -116,6 +116,112 @@ function sandbox(r = repo) {
   };
 }
 
+test("compatible stale approvals share a fresh review after develop moves", async () => {
+  const s = sandbox();
+  for (const [pr, letter] of [
+    [329, "a"],
+    [335, "b"],
+  ] as const) {
+    s.source(pr, letter, ["src/" + pr + ".tsx"]);
+    const parent = s.original([pr], "old-" + pr);
+    parent.reviewVerdict = "ok";
+    s.worker.save(parent, "hold", "Inputs changed");
+  }
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].items.map((i: any) => i.pr).sort()).toEqual([329, 335]);
+  expect(s.calls[0].base_sha).toBe(s.base.sha);
+  expect(s.calls[0].recovery).toBeUndefined();
+  const [group, ...parents] = s.worker.all();
+  expect(group.review?.model).toBe("opus");
+  const summary = batchSummaries([group])[0];
+  for (const parent of parents) {
+    expect(
+      summary.items.find((i) => i.pr === parent.items[0].pr)?.parentBatch,
+    ).toBe(parent.id);
+    expect(parent.state).toBe("superseded");
+    expect(parent.recovery?.[0]).toMatchObject({
+      status: "sent",
+      next: group.id,
+    });
+  }
+  const restarted = s.boot();
+  await restarted.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(restarted.budget([repo]).used).toBe(3);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeTrue();
+  s.changes.add(335);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeFalse();
+});
+
+test("manual requests, a base refresh and new work fill one compatible batch", async () => {
+  const s = sandbox();
+  for (const [pr, letter, path] of [
+    [1, "a", "app"],
+    [2, "b", "app"],
+    [3, "c", "other"],
+    [4, "d", "retry"],
+    [5, "e", "fresh"],
+    [6, "f", "later"],
+  ] as const) {
+    const p = s.source(pr, letter, ["src/server/" + path + ".ts"]);
+    if (pr <= 3) s.worker.requests.enqueue({ repo, num: pr, sha: p.head.sha });
+  }
+  const parent = s.original([4]);
+  parent.reviewVerdict = "ok";
+  s.worker.save(parent, "hold", "Inputs changed");
+  s.worker.controls.change(
+    new URLSearchParams("action=save&limit=10&revision=0&batchSize=4"),
+    [repo],
+  );
+  const w = s.boot();
+  await w.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 3, 4, 5]);
+  expect(s.calls[0].recovery).toBeUndefined();
+  expect(w.requests.pending(repo).map((r) => r.num)).toEqual([2]);
+  expect(w.findById(parent.id)?.recovery?.[0].next).toBe(w.all()[0].id);
+  expect(s.q.list().find((j) => j.num === 6)?.state).toBe("queued");
+  expect(s.writes).toEqual([]);
+});
+
+test("a queued review skips oversized, conflicting and failed siblings without claiming them", async () => {
+  const s = sandbox();
+  for (const num of [1, 2, 3, 254, 5]) {
+    const p = s.source(num, num === 254 ? "a" : String(num), [
+      "src/server/" + num + ".ts",
+    ]);
+    if (num === 2) p.additions = 1300;
+    if (num === 3) Object.assign(p, { mergeable: false });
+    s.worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  s.runs.push(failedRun);
+  await s.worker.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 5]);
+  expect(s.worker.requests.pending(repo).map((r) => r.num)).toEqual([
+    2, 3, 254,
+  ]);
+  expect(s.calls[0].ci_fix).toBeUndefined();
+  expect(s.worker.budget([repo]).used).toBe(1);
+});
+
+test("claiming queued reviews is atomic if a later request changes during planning", async () => {
+  const { worker, calls, source } = sandbox();
+  for (const num of [1, 2]) {
+    const p = source(num, String(num), ["src/server/" + num + ".ts"]);
+    worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  const [first, second] = worker.requests.pending(repo);
+  const launch = worker.launch.bind(worker);
+  worker.launch = async (plan) => {
+    worker.requests.reject(second, "changed");
+    await launch(plan);
+  };
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(worker.requests.pending(repo)).toEqual([first]);
+  expect(worker.budget([repo]).used).toBe(0);
+});
+
 test("a previously isolated approval stranded before CI gets one review per new base", async () => {
   for (const guard of [
     "new",
