@@ -41,6 +41,7 @@ test("a failed integration waits for its turn and does not spend a seventh sessi
     new Queue(),
     () => async (path) => {
       if (path === "branches/develop") return { commit: { sha: "base" } };
+      if (path.startsWith("pulls/12/reviews?")) return [];
       if (path.startsWith("commits/"))
         return {
           check_runs: [
@@ -147,6 +148,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
   const files = paths.map((filename) => ({ filename, patch: "+" }));
   const w = new Worker(new Queue(), () => async (path, method) => {
     if (method) throw Error("unexpected write");
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("pulls?")) return [pull, { ...pull, number: 263 }];
     if (path === "pulls/260") return pull;
     if (path.includes("/files?")) return files;
@@ -204,6 +206,7 @@ test("large backlogs paginate and advance past an ineligible window", async () =
     },
   }));
   const w = new Worker(new Queue(), () => async (path) => {
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("pulls?"))
       return path.endsWith("page=1") ? list.slice(0, 100) : list.slice(100);
     if (path === "branches/develop") return { commit: { sha: "base" } };
@@ -219,8 +222,7 @@ test("large backlogs paginate and advance past an ineligible window", async () =
   list[101].head.ref = "claude/stitch-active";
   expect(await w.plan(repo)).toBeUndefined();
 });
-function batchQueue(count: number) {
-  const repo = repos[0];
+function batchQueue(count: number, repo = repos[0]) {
   const pulls = Array.from({ length: count }, (_, i) => ({
     number: i + 1,
     state: "open",
@@ -242,6 +244,7 @@ function batchQueue(count: number) {
   const worker = new Worker(
     new Queue(),
     () => async (path) => {
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
       if (path.startsWith("pulls?")) return pulls;
       if (path === "branches/develop") return { commit: { sha: "base" } };
       const p = pulls[Number(path.split("/")[1]) - 1];
@@ -305,6 +308,21 @@ test("the configured maximum applies to new batches without waiting to fill them
   pulls.splice(2);
   expect(await plan()).toEqual([1, 2]);
 });
+test("a shared test file keeps three PRs separate even when all fit the batch limit", async () => {
+  const { worker, repo, pulls } = batchQueue(3, "brave-video-downloader");
+  const plan = async () => (await worker.plan(repo))?.items.map((i) => i.pr);
+  for (const p of pulls) {
+    p.paths.push("helper/tests/test_downloads.py");
+    p.changed_files = p.paths.length;
+  }
+  expect(await plan()).toBeUndefined();
+  for (const p of pulls)
+    p.created_at = new Date(now - 3600001).toISOString();
+  expect(await plan()).toEqual([1]);
+  for (const p of pulls)
+    p.paths[1] = "helper/tests/test_downloads_" + p.number + ".py";
+  expect(await plan()).toEqual([1, 2, 3]);
+});
 test("oversized combinations skip only the PR that does not fit", async () => {
   const { worker, repo, pulls } = batchQueue(5);
   pulls[0].additions = 1250;
@@ -333,6 +351,7 @@ test("lowering the size leaves every original SHA on the existing CI retry", asy
   worker.save({ ...original, pr: 100, head: "result" }, "retryQueued");
   const api = worker.client(repo);
   worker.client = () => async (path) => {
+    if (path.startsWith("pulls/100/reviews?")) return [];
     if (path === "pulls/100")
       return {
         ...pulls[0],

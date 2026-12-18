@@ -1,4 +1,5 @@
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
+import { codexBot, codexSummary } from "./github-review";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
@@ -9,7 +10,8 @@ const query = (openOnly: boolean) => `query PRs($repo:String!,$after:String){
  pageInfo{hasNextPage endCursor}
  nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:30){totalCount nodes{path changeType}}
- commits{totalCount} reviews(first:1,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount}
+ commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
+ comments(last:10){nodes{author{__typename login} body}}
  labels(first:30){nodes{name}}}
  }}}`;
 export type Row = {
@@ -23,6 +25,11 @@ export type Row = {
   draft: boolean;
   conflict?: boolean;
   reviewed: boolean;
+  codexReview?:
+    | "APPROVED"
+    | "COMMENTED"
+    | "CHANGES_REQUESTED"
+    | ReturnType<typeof codexSummary>;
   preliminary?: ReturnType<typeof classifyPR>;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   modified: boolean;
@@ -47,6 +54,18 @@ function preliminary(p: any) {
 }
 
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
+  const formal = p.reviews.nodes?.findLast(
+    (review: any) =>
+      review.commit?.oid === p.headRefOid &&
+      codexBot(review.author?.login, review.author?.__typename),
+  )?.state;
+  // For display only. The worker checks the full REST evidence separately.
+  const summaries = (p.comments?.nodes ?? [])
+    .filter((c: any) => codexBot(c?.author?.login, c?.author?.__typename))
+    .map((c: any) => codexSummary(c.body, p.headRefOid))
+    .filter(Boolean);
+  const codexReview =
+    formal ?? (summaries.length > 1 ? "UNKNOWN" : summaries[0]);
   const rejected =
     p.reviewDecision === "CHANGES_REQUESTED" ||
     p.labels.nodes.some(rejectionLabel);
@@ -62,6 +81,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
     reviewDecision: p.reviewDecision,
+    codexReview,
     reviewed:
       p.reviews.totalCount > 0 ||
       p.reviewDecision === "CHANGES_REQUESTED" ||
@@ -81,17 +101,25 @@ export function classify(rows: Row[], history: Batch[]) {
     }
   return rows.map((r) => {
     const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
-    const verdict = b?.primaryReviews
-      ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
-          ?.verdict
-      : b && reviewVerdict(b);
+    // Deferred CLI reviews are pinned to the repair commit. Report the
+    // validated batch result, never an individual vote for a different SHA.
+    const verdict =
+      b?.primaryReviews && !b.reviewFix
+        ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
+            ?.verdict
+        : b && reviewVerdict(b);
     const integrated = b?.state === "done" || r.state === "MERGED";
     return {
       ...r,
       conflict: !integrated && r.state === "OPEN" && r.conflict === true,
       preliminary: b ? undefined : r.preliminary,
       githubReviewed: r.reviewed,
-      reviewed: r.reviewed || verdict === "ok" || verdict === "blocked",
+      reviewed:
+        r.reviewed ||
+        r.codexReview === "CLEAN" ||
+        r.codexReview === "FINDINGS" ||
+        verdict === "ok" ||
+        verdict === "blocked",
       integrated,
       batchId: b?.id,
       batch: b?.pr,
@@ -123,19 +151,32 @@ export function batchSummaries(history: Batch[]) {
     message: batch.message,
     review: batch.review,
     verdict: reviewVerdict(batch),
-    cli: batch.primaryReviews !== undefined,
+    cli: batch.primaryReviews !== undefined && !batch.cloud,
+    cloud: !!batch.cloud,
     integrationSent: !!batch.session,
     items: batch.items.map((item) => ({
       pr: item.pr,
       sha: item.head_sha,
       files: item.paths.length,
       classification: item.classification ?? classifyPR(item),
+      failedRun: batch.sourceFailures?.find(
+        (f) => f.pr === item.pr && f.head_sha === item.head_sha,
+      )?.run_id,
       primary: primarySummary(batch, item.pr),
     })),
   }));
 }
 function primarySummary(batch: Batch, pr: number) {
   const result = batch.primaryReviews?.find((v) => v.pr === pr);
+  const job = batch.cloud?.jobs.find((j) => j.pr === pr);
+  if (!result && job)
+    return {
+      model: job.reviewer,
+      reasons: job.reasons,
+      verdict:
+        batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
+      validation: job.validating ? ("pending" as const) : undefined,
+    };
   if (!result) return;
   // Never expose paths, free-form model output or prompts in the dashboard.
   return {

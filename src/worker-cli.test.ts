@@ -17,16 +17,19 @@ const items = ["app/style.css", "src/game.ts"].map((path, i) => ({
 
 function setup(votes: string[], count = 1) {
   const calls: string[] = [];
+  const inputs: string[] = [];
   const routines: any[] = [];
   const writes: string[] = [];
   const plan = { repo, base_sha, items: items.slice(0, count) };
   const changes = { base: base_sha, head: false, paused: false };
+  const runs: any[] = [];
   const api: API = async (p, m) => {
     if (m && m !== "GET") {
       writes.push(p);
       throw Error("unexpected write");
     }
     if (p === "branches/develop") return { commit: { sha: changes.base } };
+    if (p.startsWith("actions/runs?")) return { workflow_runs: runs };
     if (p.startsWith("pulls?")) return [await api("pulls/10")];
     const i = items.find(
       (i) => p.includes(i.head_sha) || p.startsWith("pulls/" + i.pr),
@@ -73,6 +76,7 @@ function setup(votes: string[], count = 1) {
   }) as unknown as typeof fetch;
   const cli: ReviewCall = async (model, input) => {
     calls.push(model);
+    inputs.push(input);
     const verdict = votes.shift();
     if (verdict === "failure") throw Error("private CLI output");
     if (changes.paused)
@@ -97,11 +101,71 @@ function setup(votes: string[], count = 1) {
       NIHONGO_RENSHUU_REVIEW_MODE: "codex",
       NIHONGO_RENSHUU_ROUTINE_ID: "trig_test",
       NIHONGO_RENSHUU_ROUTINE_TOKEN: "fake",
+      NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
+      NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "fake",
     },
     cli,
   );
-  return { worker, calls, writes, routines, plan, changes, api };
+  return { worker, calls, writes, routines, plan, changes, api, runs, inputs };
 }
+
+test("failed CI routes to a fix before the CLI gate reviews the corrected commit", async () => {
+  const { worker, plan, calls, writes, routines, runs, api, inputs } = setup([
+    "block",
+    "confirm",
+  ]);
+  const item = plan.items[0];
+  runs.push({
+    id: 42,
+    head_sha: item.head_sha,
+    head_branch: "stitch/test",
+    event: "pull_request",
+    path: ".github/workflows/ci.yml",
+    status: "completed",
+    conclusion: "failure",
+  });
+  worker.requests.enqueue({ repo, num: item.pr, sha: item.head_sha });
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(routines[0].ci_fix.source_failures[0].run_id).toBe(42);
+  expect(routines[0].primary_review).toBeUndefined();
+  const [b] = worker.all();
+  const fixed = "c".repeat(40);
+  worker.client = () => async (p, method, body) => {
+    if (p.startsWith("git/matching-refs/"))
+      return [
+        { ref: "refs/heads/claude/stitch-" + b.id, object: { sha: fixed } },
+      ];
+    if (p === "commits/" + fixed)
+      return {
+        sha: fixed,
+        parents: [{ sha: base_sha }],
+        commit: {
+          message:
+            "Stitch-Result: " +
+            b.id +
+            " ok\nClaude-Session: https://claude.ai/code/session_valid",
+        },
+        stats: { total: 2 },
+        files: [
+          {
+            filename: item.paths[0],
+            status: "modified",
+            additions: 1,
+            deletions: 1,
+            patch: "@@ -1 +1 @@\n-old\n+corrected",
+          },
+        ],
+      };
+    return api(p, method, body);
+  };
+  await worker.tick([repo]);
+  expect(calls).toEqual(["codex", "opus"]);
+  expect(inputs[0]).toContain(fixed);
+  expect(inputs[0]).toContain("+corrected");
+  expect(worker.all()[0].reviewVerdict).toBe("blocked");
+  expect(writes).toEqual([]);
+});
 
 test("a dashboard request uses the same CLI gate and cannot bypass Opus", async () => {
   const { worker, calls, routines, writes, plan } = setup(["block", "confirm"]);
