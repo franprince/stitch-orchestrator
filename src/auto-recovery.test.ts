@@ -69,6 +69,8 @@ function sandbox(r = repo) {
     if (path.startsWith("pulls?"))
       return [...prs.values()].filter((p) => p.state === "open");
     if (path === "branches/develop") return { commit: base };
+    if (path.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (path.startsWith("actions/runs?"))
       return { total_count: runs.length, workflow_runs: runs };
     if (path.startsWith("git/matching-refs/")) return [];
@@ -521,6 +523,74 @@ test("retry a superseded CI attempt with a new practice UI revision but never re
   expect(calls).toHaveLength(1);
   expect(calls[0].items).toEqual([{ pr: 250, head_sha: hash("b") }]);
   expect(calls[0].previous_pr).toBeUndefined();
+});
+test("Nihongo #270 can enter a batch without exposing other session files", async () => {
+  const path = "src/components/game/session-summary-card.tsx";
+  const { worker, source } = sandbox();
+  const pr = source(270, "a", [path, "src/hooks/use-game-focus-handoff.ts"]);
+  pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  Object.assign(pr, { mergeable: false, mergeable_state: "dirty" });
+  expect((await worker.plan(repo))?.items).toMatchObject([
+    { pr: 270, conflict: true },
+  ]);
+  for (const other of [
+    "spoty-stats",
+    "asaichi-coffee",
+    "brave-video-downloader",
+    undefined,
+  ])
+    expect(allowed(path, other)).toBeFalse();
+  for (const file of [
+    "src/server/session-summary-card.tsx",
+    "src/components/game/session-summary-card.ts",
+    "src/components/game/session-secret.tsx",
+    "src/components/game/sessions/token.ts",
+  ])
+    expect(allowed(file, repo)).toBeFalse();
+});
+test("Spoty listening history and Asaichi product UI tests can be planned, never auth or admin logic", async () => {
+  for (const [project, number, files, protectedFiles] of [
+    [
+      "spoty-stats",
+      297,
+      [
+        "src/components/explore/Sessions.tsx",
+        "src/components/explore/sessions.css",
+      ],
+      [
+        "src/server/session.ts",
+        "src/components/explore/SessionStore.tsx",
+        "src/server/auth/request.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      325,
+      [
+        "apps/frontend/src/features/operations/AdminPage.test.tsx",
+        "apps/frontend/src/features/operations/ProductsPanel.tsx",
+      ],
+      [
+        "apps/frontend/src/features/operations/AdminPage.tsx",
+        "apps/backend/src/AdminPage.test.tsx",
+        "src/admin/users.ts",
+      ],
+    ],
+  ] as const) {
+    const { worker, source } = sandbox(project);
+    for (const [i, path] of protectedFiles.entries())
+      source(number + i + 1, "a", [files[0], path]);
+    const pr = source(number, "b", [...files]);
+    pr.created_at = new Date(Date.now() - 7200000).toISOString();
+    expect((await worker.plan(project))?.items.map((i) => i.pr)).toEqual([
+      number,
+    ]);
+    expect(allowed(files[0], project)).toBeTrue();
+    expect(allowed(files[0], repo)).toBeFalse();
+    expect(allowed(files[0])).toBeFalse();
+    for (const path of protectedFiles)
+      expect(allowed(path, project)).toBeFalse();
+  }
 });
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";

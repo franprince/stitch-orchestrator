@@ -180,6 +180,24 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .claude .verdict { font-size: 11px }
 .claude .verdict .icon { width: 12px; height: 12px }
 .claude:has(.pink) { border-color: #774357; background: #31202c }
+.node.claude:has(.retry-label) { height: auto; padding: 7px 0 0; gap: 2px; overflow: hidden }
+.retry-label { color: #cbb6ff; background: #272035; border-top: 1px solid #614564; font-size: 11px; width: 100%; padding: 4px 0; gap: 4px; justify-content: center; text-align: center }
+.retry-label .icon { width: 12px; height: 12px }
+.retry-node:is(:hover,:focus-visible) { border-color: var(--purple) }
+.retry-node:is(:hover,:focus-visible) .retry-label { background: #3a2b53; color: #fff }
+.retry-label.queued { color: var(--blue); background: #1c2539 }
+.resolution-panel .resolution-meta { display: block; color: var(--muted); font-size: 12px; margin-top: 6px }
+.resolution-options { display: grid; gap: 10px; margin-top: 22px }
+.resolution-option { padding: 14px; text-align: left; border: 1px solid #38394b; border-radius: 10px; gap: 12px; background: #1d1e2b }
+.resolution-option:first-child { background: #252038; border-color: #59447e }
+.resolution-option:not(:disabled):hover { border-color: var(--purple); background: #2c273f }
+.resolution-option .icon { color: var(--purple) }
+.resolution-option div { flex: 1; display: grid; gap: 3px; min-width: 0 }
+.resolution-option span { color: var(--soft); font-size: 13px; overflow-wrap: anywhere }
+.resolution-options .resolution-option:last-child :is(strong,.icon), .btn.discard { color: var(--pink) }
+.resolution-panel .dialog-actions { flex-wrap: wrap }
+.resolution-panel > a { overflow-wrap: anywhere }
+dialog .review-action + .review-action { margin-left: 14px }
 .claude:has(.purple) { border-color: #6f58a7; background: #28203f }
 .level { font-size: 11px; line-height: 1.55; font-weight: 530; white-space: nowrap; flex: none; color: var(--accent) }
 .level:not(.muted) { border-radius: 5px; background: color-mix(in srgb, currentColor 10%, transparent); padding: 1px 7px }
@@ -241,6 +259,8 @@ dialog .review-action { margin-top: 16px }
 .release-path { color: var(--muted); gap: 7px; font-size: 12px }
 .release-path .icon { width: 14px; color: var(--purple) }
 .release-grid { padding: 0 var(--pad) var(--pad); display: grid; grid-template-columns: 1fr 2.2fr; align-items: center; gap: var(--pad) }
+.unscheduled .schedule, .unscheduled .release-path { display: none }
+.unscheduled .release-grid { display: block }
 .schedule { border-radius: 12px; background: radial-gradient(ellipse at 90% 100%, #533477, transparent 70%), linear-gradient(105deg,#222039,#252042); border: 1px solid #41375b; padding: 24px; position: relative; isolation: isolate; overflow: hidden }
 .schedule .flex { gap: 7px; font-size: 13px; color: #d1c7ff; font-weight: 550 }
 .schedule .flex .icon { width: 15px }
@@ -250,6 +270,7 @@ dialog .review-action { margin-top: 16px }
 .pixel-rocket { position: absolute; width: 93px; top: 50%; right: 7%; transform: translateY(-50%); filter: drop-shadow(0 0 12px #cb93fe55); z-index: -1 }
 .stars { position: absolute; width: 2px; height: 2px; background: #ffe6ff; right: 20px; top: 20px; box-shadow: -103px 40px #eee6ff,-112px 6px #6b67a7,-165px 46px #ab9dd1,-77px 10px #c9a5ff,-4px 63px #dec0ff,-75px 104px #8069b6,-113px 90px #bea2ff,-138px 66px #9086bb,-37px 88px #b7b7f9,-2px 116px #8870b8; z-index:-1 }
 #projects { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px }
+#projects .release-row:only-child { grid-column: 1 / -1 }
 .release-row { padding: 13px; min-width: 0; width: 100%; background: var(--inset); border: 1px solid var(--line); border-radius: 10px; justify-content: space-between; text-align: left; gap: 6px }
 .release-row .badge { margin-left: auto }
 .release-row > .icon { color: var(--muted); width: 15px }
@@ -639,7 +660,7 @@ dialog .orange { color: var(--orange) }
 .selector-panel select, .selector-panel input[type=number] { height: 39px; font-size: 14px }
 .selector-panel .selector-actions { flex-wrap: wrap; gap: 10px; margin-top: 18px; justify-content: flex-end }
 .selector-panel .selector-actions .text-link { margin-right: auto }
-.selector-panel .selector-consent:not([hidden]) { display: flex; align-items: flex-start; color: var(--orange) }
+dialog .selector-consent:not([hidden]) { display: flex; align-items: flex-start; color: var(--orange) }
 .selector-panel .selector-feedback:not(:empty) { background: var(--inset); padding: 10px 14px; border-radius: 8px; color: var(--purple) }
 .selector-panel .selector-feedback.orange { color: var(--orange) }
 @media (max-width: 570px) {
