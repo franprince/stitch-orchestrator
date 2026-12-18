@@ -1677,6 +1677,53 @@ test("#search input debounces displayList() by 150ms and cancels pending timers 
   expect(h.api.getSearchTimer()).toBeNull();
 });
 
+test("onboarding statuses report structured alert flags for ok, incomplete, error, and legacy entries", async () => {
+  const { panel, send, login } = setup();
+  panel.onboarding["healthy-repo"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 2,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["missing-routines"] = {
+    status: "ok",
+    routinesReady: false,
+    redirectedPRs: 0,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["stitch-error"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  };
+  panel.onboarding["thrown-error"] = {
+    status: "error",
+    errorCode: "github_api_error",
+  };
+  await login();
+  const snapshot = await (await send("/data")).json();
+  const source = uiText("panel.js");
+  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtEnd = source.indexOf("const active = [");
+  const infoStart = source.indexOf("function onboardingInfo(entry)");
+  const infoEnd = source.indexOf("function workerForm(");
+  const helpers = new Function(
+    "span",
+    "data",
+    `${source.slice(fmtStart, fmtEnd)}
+    ${source.slice(infoStart, infoEnd)}
+    return { onboardingInfo, hasOnboardingAlert };`,
+  )((cls: string, text: string) => ({ cls, text }), snapshot);
+
+  expect(helpers.onboardingInfo(snapshot.onboarding["healthy-repo"]).error).toBe(false);
+  expect(helpers.onboardingInfo(snapshot.onboarding["missing-routines"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["stitch-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["thrown-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo("GitHub API timeout").error).toBe(true);
+  expect(helpers.hasOnboardingAlert()).toBe(true);
+});
+
 test("requesting Codex never queues integration or authorizes a merge", async () => {
   const { panel, send, login } = setupWithLoops([repo, ownRepo]);
   const sha = "a".repeat(40);
