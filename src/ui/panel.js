@@ -386,8 +386,10 @@ function prRow(r) {
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
       span("", (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
+    association.setAttribute("aria-haspopup", "dialog");
   }
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
+  more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "pr-row",
     div("flex", span("project-icon " + r.repo, icon(r.repo)), info),
@@ -454,6 +456,8 @@ function emptyList(groups, filtered, n) {
       button("text-link", "Limpiar filtros", () => $("clear").click(), "Limpiar filtros"),
     );
   } else if (groups) {
+    const help = button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help"));
+    help.setAttribute("aria-haspopup", "dialog");
     box.append(
       el("h3", "", "Todavía no hay lotes"),
       div(
@@ -474,7 +478,7 @@ function emptyList(groups, filtered, n) {
             "Ver PRs sin lote",
             icon("arrow"),
           )
-        : button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help")),
+        : help,
     );
   } else {
     box.append(icon("pull"), el("h3", "", loose ? "No hay PRs abiertos sin lote." : "Todavía no hay PRs."));
@@ -563,9 +567,11 @@ function displayList() {
 function showDetail(title, ...content) {
   const heading = el("h2", "", title);
   heading.id = "detail-title";
+  heading.tabIndex = -1;
   $("detail-content").replaceChildren(heading, ...content);
   if (!$("detail").open) $("detail").showModal();
   $("detail").scrollTop = 0;
+  heading.focus({ preventScroll: true });
 }
 function fields(...entries) {
   const list = el("dl", "fields");
@@ -808,6 +814,7 @@ function releaseRow(repo, x) {
     : div("release-row flex");
   row.append(project(repo, span("", subtitle)), badge(stopped(repo) ? ["En pausa", "orange"] : status));
   if (x) {
+    row.setAttribute("aria-haspopup", "dialog");
     row.append(icon("next"));
     row.title = date(x.start) + " · Buenos Aires";
   }

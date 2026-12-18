@@ -27,7 +27,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
     <div class="flex">
       <h2 id="heading">Mapa de lotes</h2>
-      <button class="quiet" data-help aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
+      <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
     </div>
     <div class="switch flex" id="modes">
       <button id="groups">Lotes</button>
@@ -185,8 +185,8 @@ export function dashboardPage(
     ${navigation}
     <div class="account flex">
       ${preview ? '<span class="demo" title="Datos de ejemplo">Demo</span>' : ""}
-      <button class="flex" id="worker">${antenna}<span id="worker-label"></span></button>
-      <button class="quiet" data-help title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
+      <button class="flex" id="worker" aria-haspopup="dialog">${antenna}<span id="worker-label"></span></button>
+      <button class="quiet" data-help aria-haspopup="dialog" title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
@@ -220,7 +220,7 @@ export function dashboardPage(
       <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
         <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
       </label>
-      <button class="btn primary" id="new">${icon("plus")}Crear release</button>
+      <button class="btn primary" id="new" aria-haspopup="dialog">${icon("plus")}Crear release</button>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>
@@ -228,7 +228,7 @@ export function dashboardPage(
   ${releases}
   <footer class="bottom flex">
     <span>Stitch Orchestrator</span>
-    <button class="text-link" data-help>Cómo funciona ${icon("help")}</button>
+    <button class="text-link" data-help aria-haspopup="dialog">Cómo funciona ${icon("help")}</button>
   </footer>
 </main>
 ${help}

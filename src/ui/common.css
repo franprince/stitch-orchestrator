@@ -22,6 +22,7 @@
   font: 14px/1.5 Inter, system-ui, sans-serif;
   letter-spacing: -.012em;
   -webkit-font-smoothing: antialiased;
+  scrollbar-gutter: stable;
   color: var(--text);
   background: var(--canvas);
 }
