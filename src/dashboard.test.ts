@@ -1002,7 +1002,7 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
   expect(Math.abs(sizes[1000].prs - sizes[50].prs)).toBeLessThan(1_000);
 });
 
-test("the private PR list includes the orchestrator without enabling reviews or releases", async () => {
+test("the orchestrator offers only a manual Codex review and never queues integration", async () => {
   const { panel, send, login } = setup();
   const stopped = () => false;
   panel.loops = new Loops(
@@ -1045,17 +1045,17 @@ test("the private PR list includes the orchestrator without enabling reviews or 
   ]);
   expect(data.unmergedTotal).toBe(1);
   expect(data.integratedTotal).toBe(1);
-  expect(data.rows[0].reviewAction).toBeUndefined();
+  expect(data.rows[0].reviewAction).toEqual({ kind: "codex", status: "ready" });
   expect(data.prRepos).toEqual([repo, "spoty-stats", ownRepo]);
   expect(data.stamps).toMatchObject([{ repo: ownRepo }]);
   expect(data.batchRepos).not.toContain(ownRepo);
   expect(data.publish).not.toContain(ownRepo);
   expect(await (await send("")).text()).toContain(pr.title);
-
   const integratedRes = await (await send("/prs?integrated=1")).json();
   expect(integratedRes.items).toMatchObject([
     { repo: ownRepo, num: 25, integrated: true },
   ]);
+  expect(integratedRes.items[0].reviewAction).toBeUndefined();
   const detailRes = await send("/pr?repo=" + ownRepo + "&num=32");
   expect(detailRes.status).toBe(200);
   expect((await detailRes.json()).pr).toMatchObject({
@@ -1063,9 +1063,66 @@ test("the private PR list includes the orchestrator without enabling reviews or 
     num: 32,
   });
 
-  const review = { csrf: data.csrf, repo: ownRepo, pr: "32", sha };
+  const review = { csrf: data.csrf, repo: ownRepo, pr: "32", sha, batch: "" };
   expect((await send("/review", review)).status).toBe(400);
+  const path = "/codex-review";
+  expect((await setup().send(path, review)).status).toBe(403);
+  expect((await send(path, review, "null")).status).toBe(403);
+  expect((await send(path, { ...review, csrf: "bad" })).status).toBe(403);
+  for (const bad of [{ repo }, { pr: "0" }, { sha: "abc" }, { batch: "id" }])
+    expect((await send(path, { ...review, ...bad })).status).toBe(400);
+  for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }])
+    expect((await send(path, { ...review, ...stale })).status).toBe(409);
+
+  const controls = panel.worker.controls;
+  const change = (s: string) =>
+    controls.change(new URLSearchParams(s), panel.batchRepos, panel.scopes);
+  change("action=pause&revision=0");
+  expect((await send(path, review)).status).toBe(409);
+  change("action=resume&revision=1&limit=6");
+  change("action=stop&scope=" + ownRepo + "&revision=2");
+  expect((await send(path, review)).status).toBe(409);
+  change("action=start&scope=" + ownRepo + "&revision=3");
+
+  let wakes = 0;
+  panel.wake = () => wakes++;
+  const writes: unknown[] = [];
+  panel.codex.client =
+    () =>
+    async (route, method = "GET", body) => {
+      if (method === "POST") {
+        writes.push([route, body]);
+        return { id: 765, body: "@codex review" };
+      }
+      if (route === "pulls/32")
+        return {
+          number: 32,
+          state: "open",
+          draft: false,
+          labels: [],
+          base: { ref: "develop" },
+          head: {
+            ref: "stitch/filters",
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      return [];
+    };
+  const result = await (await send(path, review)).json();
+  expect(result).toMatchObject({ result: "sent", commentId: 765 });
+  expect((await send(path, review)).status).toBe(403);
+  expect((await send(path, { ...review, csrf: result.csrf })).status).toBe(409);
+  expect(writes).toEqual([["issues/32/comments", { body: "@codex review" }]]);
+  expect(panel.snapshot("").rows[0]).toMatchObject({
+    integrated: false,
+    reviewed: false,
+    reviewAction: { kind: "codex", status: "sent", commentId: 765 },
+  });
+  expect(wakes).toBe(0);
   expect(panel.worker.requests.pending(ownRepo)).toEqual([]);
+  expect(panel.worker.all()).toEqual([]);
+  expect(panel.releases.list()).toEqual([]);
 });
 
 test("only a same-origin owner can queue Loop tasks or update settings, including the orchestrator", async () => {

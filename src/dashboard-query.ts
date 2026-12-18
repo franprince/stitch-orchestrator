@@ -2,8 +2,12 @@ import type { classify, batchSummaries } from "./metrics";
 import type { Repo } from "./queue";
 
 export type ReviewAction = {
+  kind?: "codex";
   status: string;
   error?: string | null;
+  commentId?: number;
+  requested?: number;
+  previous?: { sha: string; commentId: number; requested: number };
 };
 export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   reviewAction?: ReviewAction;
@@ -113,10 +117,32 @@ export function latestBatches(
   return rows;
 }
 
+function fixingCI(b: BaseBatchSummary | BatchSummary | undefined): boolean {
+  return (
+    b?.state === "awaiting" &&
+    Boolean(b.previous_pr || b.review?.reasons.includes("source-ci-failure"))
+  );
+}
+
+function hasCodex(
+  item: { codexReview?: string; reviewAction?: { status?: string } } | undefined,
+): boolean {
+  return Boolean(item?.codexReview || item?.reviewAction?.status === "sent");
+}
+
 function verdictKey(
   b: BaseBatchSummary | BatchSummary | undefined,
-  item: { primary?: { verdict?: string } } | undefined,
+  item:
+    | {
+        codexReview?: string;
+        primary?: { verdict?: string };
+      }
+    | undefined,
 ): string {
+  if (!b && item?.codexReview === "RUNNING") return "pending";
+  if (fixingCI(b)) return "fixing";
+  if (b?.state === "retryQueued" || b?.message === "CI failed twice")
+    return "failed";
   if ((b?.cli || b?.cloud) && item) {
     return (
       item.primary?.verdict || (b.state === "awaiting" ? "pending" : "unknown")
@@ -130,6 +156,7 @@ function matchesReview(
   item:
     | {
         codexReview?: string;
+        reviewAction?: { status?: string };
         classification?: { level?: string };
         preliminary?: { level?: string };
         primary?: { model?: string; verdict?: string };
@@ -137,8 +164,9 @@ function matchesReview(
     | undefined,
   filters: { model: string; verdict: string; level: string },
 ): boolean {
-  const reviewer =
-    !b && item?.codexReview
+  const reviewer = fixingCI(b)
+    ? "opus"
+    : !b && hasCodex(item)
       ? "codex"
       : b?.cli || b?.cloud
         ? item?.primary?.model
