@@ -135,7 +135,7 @@ export class BlockResolutions {
         return "unconfirmed";
       this.worker.q.db
         .transaction(() => {
-          const latest = this.worker.all().find((b) => b.id === parent.id)!;
+          const latest = this.worker.findById(parent.id)!;
           this.worker.setResolution(latest, {
             pr,
             sha,
