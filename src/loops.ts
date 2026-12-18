@@ -1,0 +1,390 @@
+import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import type { Metrics } from "./metrics";
+import {
+  type Board,
+  type LoopAPI,
+  type LoopTask,
+  type Solution,
+  Refused,
+  WrongProject,
+} from "./loop-api";
+
+type Snapshot = { board: Board; at: number; error?: string };
+type Order = {
+  repo: string;
+  workspace: string;
+  item: Solution;
+  created: number;
+  state: "PENDING" | "UNKNOWN" | "ACCEPTED" | "REFUSED" | "SKIPPED" | "SEEN" | "CANCELLED";
+};
+type Settings = { limit: number; revision: number };
+const initial: Settings = { limit: 5, revision: 0 };
+export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
+const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
+const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
+const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
+const overlaps = (a: Solution, b: Solution) =>
+  a.id === b.id || a.insights.some((i) => b.insights.includes(i));
+const local = (o: Order): LoopTask => ({
+  id: o.item.key,
+  title: o.item.title,
+  assessment: o.item.id,
+  insights: o.item.insights,
+  goals: o.item.goals,
+  updated: o.created,
+  state: o.state,
+});
+
+export class Loops {
+  private boards = new Map<string, Snapshot>();
+  private running?: Promise<void>;
+  wake = () => {};
+  constructor(
+    private db: Database,
+    readonly repos: string[],
+    private api: LoopAPI,
+    private stopped: (repo: string) => boolean,
+    private metrics?: Metrics,
+  ) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS loop_archive (key TEXT PRIMARY KEY, archived INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS loop_orders (
+        repo TEXT NOT NULL, workspace TEXT NOT NULL, assessment TEXT NOT NULL,
+        item TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
+        PRIMARY KEY(workspace,assessment)
+      );
+    `);
+    db.run("INSERT OR IGNORE INTO loop_settings VALUES(1,?)", [JSON.stringify(initial)]);
+  }
+
+  settings(): Settings {
+    const row = this.db
+      .query<{ data: string }, []>("SELECT data FROM loop_settings WHERE id=1")
+      .get()!;
+    return JSON.parse(row.data);
+  }
+
+  capacity() {
+    const { projects, active, ...settings } = this.view(false);
+    const pending = projects.reduce(
+      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length, 0,
+    );
+    return { ...settings, active, pending };
+  }
+
+  // Caller holds the settings transaction and wakes the poller after commit.
+  saveLimit(limit: number, revision: number) {
+    this.db.run("UPDATE loop_settings SET data=? WHERE id=1", [
+      JSON.stringify({ limit, revision: revision + 1 }),
+    ]);
+  }
+
+  private orders(repo: string, workspace: string): Order[] {
+    return this.db
+      .query<Omit<Order, "item"> & { item: string }, [string, string]>(
+        "SELECT * FROM loop_orders WHERE repo=? AND workspace=? ORDER BY created,rowid",
+      )
+      .all(repo, workspace)
+      .map((o) => ({ ...o, item: JSON.parse(o.item) }));
+  }
+
+  private reserve(repo: string, item: Solution) {
+    this.db.run(
+      `INSERT INTO loop_orders VALUES(?,?,?,?,?,?)
+      ON CONFLICT(workspace,assessment) DO UPDATE SET item=excluded.item,created=excluded.created,state='PENDING'
+      WHERE loop_orders.state IN ('SKIPPED','CANCELLED','REFUSED')`,
+      [
+        repo,
+        this.boards.get(repo)!.board.workspace,
+        item.id,
+        JSON.stringify(item),
+        Date.now(),
+        "PENDING",
+      ],
+    );
+  }
+
+  private move(order: Pick<Order, "workspace" | "item">, state: Order["state"]) {
+    this.db.run("UPDATE loop_orders SET state=? WHERE workspace=? AND assessment=?", [
+      state,
+      order.workspace,
+      order.item.id,
+    ]);
+  }
+
+  // The archive is only a display preference. A reopened PR, changed task,
+  // or stale GitHub sync brings the entry back into the visible history.
+  private archiveKeys() {
+    const fresh = new Set(
+      this.metrics
+        ?.stamps()
+        .filter((r) => Date.now() - Date.parse(r.stamp) < 900000)
+        .map((r) => r.repo),
+    );
+    const done = new Set(
+      this.metrics
+        ?.rows()
+        .filter((r) => fresh.has(r.repo) && (r.state === "MERGED" || r.state === "CLOSED"))
+        .map((r) => r.repo + "/" + r.num),
+    );
+    const saved = new Set(
+      this.db
+        .query<{ key: string }, []>("SELECT key FROM loop_archive")
+        .all()
+        .map((r) => r.key),
+    );
+    return (repo: string, workspace: string, t: LoopTask) => {
+      if (!terminal.has(t.state) || t.ambiguousPR) return;
+      if (t.pr ? !done.has(repo + "/" + t.pr) : !closed.has(t.state)) return;
+      const key = createHash("sha256")
+        .update(JSON.stringify([repo, workspace, t.id, t.updated, t.state, t.pr]))
+        .digest("hex");
+      return { archiveKey: key, archived: saved.has(key) };
+    };
+  }
+
+  view(withArchive = true) {
+    const keys = withArchive ? this.archiveKeys() : undefined;
+    const settings = this.settings();
+    const projects = this.repos.map((repo) => {
+      const snapshot = this.boards.get(repo);
+      const board = snapshot?.board;
+      const paused = this.stopped(repo);
+      const error = snapshot?.error;
+      const ready = !!board && !paused && !error;
+      const orders = board ? this.orders(repo, board.workspace) : [];
+      const all = [
+        ...(board?.tasks ?? []),
+        ...orders
+          .filter(
+            (o) =>
+              o.state !== "SEEN" &&
+              !(
+                o.state === "ACCEPTED" && board?.tasks.some((t) => t.assessment === o.item.id)
+              ),
+          )
+          .map(local),
+      ];
+      const tasks = all.map((t) => {
+        const archive = board && ready && keys?.(repo, board.workspace, t);
+        return archive
+          ? { ...t, ...archive }
+          : (t as LoopTask & { archiveKey?: string; archived?: boolean });
+      });
+      const solutions =
+        board?.solutions.filter(
+          (s) =>
+            !orders.some(
+              (o) =>
+                !["SKIPPED", "CANCELLED", "REFUSED"].includes(o.state) && overlaps(o.item, s),
+            ),
+        ) ?? [];
+      return {
+        repo,
+        paused,
+        error,
+        ready,
+        at: snapshot?.at ?? 0,
+        goals: board?.goals ?? [],
+        solutions,
+        tasks,
+      };
+    });
+    const active = projects.reduce((n, p) => n + p.tasks.filter(busy).length, 0);
+    return { projects, active, ...settings };
+  }
+
+  change(form: URLSearchParams) {
+    const result = this.db
+      .transaction(() => {
+        const action = form.get("action");
+        const { projects, revision } = this.view(
+          action === "archive" || action === "restore",
+        );
+        if (form.get("revision") !== String(revision)) return "stale";
+        if (action === "archive" || action === "restore") {
+          const keys = form.getAll("pick");
+          if (
+            !keys.length ||
+            keys.length > 50 ||
+            form.get("confirm") !== action + ":" + keys.length ||
+            new Set(keys).size !== keys.length
+          )
+            return "invalid";
+          const allowed = new Set(
+            projects
+              .flatMap((p) => p.tasks)
+              .filter((t) => t.archived === (action === "restore"))
+              .map((t) => t.archiveKey),
+          );
+          if (!keys.every((key) => allowed.has(key))) return "stale";
+          for (const key of keys) {
+            if (action === "archive")
+              this.db.run("INSERT INTO loop_archive VALUES(?,?)", [key, Date.now()]);
+            else this.db.run("DELETE FROM loop_archive WHERE key=?", [key]);
+          }
+          return action === "archive" ? "archived" : "restored";
+        }
+        if (action === "settings") {
+          const raw = form.get("limit") ?? "";
+          if (!validLoopLimit(raw) || form.get("confirm") !== "settings")
+            return "invalid";
+          this.saveLimit(Number(raw), revision);
+          return "saved";
+        }
+        if (action === "cancel") {
+          const key = form.get("confirm");
+          for (const p of projects) {
+            const board = this.boards.get(p.repo)?.board;
+            if (!board) continue;
+            const order = this.orders(p.repo, board.workspace).find(
+              (o) => o.item.key === key && o.state === "PENDING",
+            );
+            if (!order) continue;
+            this.move(order, "CANCELLED");
+            return "cancelled";
+          }
+          return "stale";
+        }
+        const picks = form.getAll("pick");
+        if (
+          action !== "start" ||
+          !picks.length ||
+          picks.length > 50 ||
+          form.get("confirm") !== String(picks.length)
+        )
+          return "invalid";
+        const selected: { repo: string; item: Solution }[] = [];
+        for (const key of picks) {
+          const p = projects.find((p) => p.ready && p.solutions.some((s) => s.key === key));
+          const item = p?.solutions.find((s) => s.key === key);
+          if (!p || !item) return "stale";
+          if (selected.some((x) => x.repo === p.repo && overlaps(x.item, item)))
+            return "invalid";
+          selected.push({ repo: p.repo, item });
+        }
+        for (const { repo, item } of selected) this.reserve(repo, item);
+        return "queued";
+      })
+      .immediate();
+    if (result === "queued" || result === "saved") this.wake();
+    return result;
+  }
+
+  private async sync(repo: string) {
+    if (this.stopped(repo)) return;
+    try {
+      const board = await this.api.read(repo);
+      if (this.stopped(repo)) return;
+      for (const order of this.orders(repo, board.workspace)) {
+        if (order.state === "SEEN") continue;
+        const found = board.tasks.find((t) => t.assessment === order.item.id);
+        if (found) this.move(order, busy(found) ? "ACCEPTED" : "SEEN");
+        else if (
+          order.state === "PENDING" &&
+          !board.solutions.some((s) => s.key === order.item.key)
+        )
+          this.move(order, "SKIPPED");
+      }
+      this.boards.set(repo, { board, at: Date.now() });
+    } catch (err) {
+      if (this.stopped(repo)) return;
+      const previous = this.boards.get(repo);
+      this.boards.set(repo, {
+        board: previous?.board ?? { workspace: "", goals: [], solutions: [], tasks: [] },
+        at: previous?.at ?? 0,
+        error:
+          err instanceof WrongProject
+            ? "Verificá el workspace, el repositorio y la rama develop."
+            : "No se pudo actualizar Stitch.",
+      });
+    }
+  }
+
+  private async run() {
+    // Isolate this poll from the worker's CI and release timers.
+    for (const repo of this.repos) await this.sync(repo);
+    const view = this.view(false);
+    const projects = view.projects.filter((p) => p.ready);
+    const queue = projects
+      .flatMap((p) => this.orders(p.repo, this.boards.get(p.repo)!.board.workspace))
+      .filter((o) => o.state === "PENDING")
+      .sort((a, b) => a.created - b.created);
+    for (const order of queue) {
+      const { repo, item } = order;
+      const board = this.boards.get(repo)!.board;
+      if (this.stopped(repo) || this.boards.get(repo)!.error) continue;
+      if (this.view(false).active >= this.settings().limit) break;
+      let valid: boolean;
+      try {
+        valid = await this.api.check(repo, board, item);
+      } catch {
+        // No POST was attempted. Leave manual work queued for the next poll.
+        this.boards.get(repo)!.error = "No se pudo verificar la solución.";
+        continue;
+      }
+      if (this.stopped(repo) || this.boards.get(repo)!.error) continue;
+      if (!valid) {
+        this.move(order, "SKIPPED");
+        board.solutions = board.solutions.filter((s) => !overlaps(s, item));
+        continue;
+      }
+      const now = this.view(false);
+      if (now.active >= now.limit) break;
+      // Commit before the network call. A crash or an ambiguous response must
+      // never result in a second POST, even after the process restarts.
+      const claimed = this.db.run(
+        "UPDATE loop_orders SET state='UNKNOWN' WHERE workspace=? AND assessment=? AND state='PENDING'",
+        [board.workspace, item.id],
+      ).changes;
+      if (!claimed) continue;
+      try {
+        const task = await this.api.start(repo, board, item);
+        board.tasks.unshift(task);
+        this.move(order, busy(task) ? "ACCEPTED" : "SEEN");
+      } catch (err) {
+        if (err instanceof Refused) this.move(order, "REFUSED");
+        this.boards.get(repo)!.error =
+          err instanceof Refused
+            ? "Stitch rechazó la solicitud."
+            : "Envío sin confirmar. Revisá la tarea en Stitch.";
+        break;
+      }
+    }
+  }
+
+  tick() {
+    if (!this.running)
+      this.running = this.run().finally(() => {
+        this.running = undefined;
+      });
+    return this.running;
+  }
+
+  poll() {
+    let timer: ReturnType<typeof setTimeout>;
+    let again = false;
+    const cycle = async () => {
+      try {
+        await this.tick();
+      } catch {
+        console.warn("Stitch Loop sync failed");
+      }
+      const view = this.view(false);
+      const working =
+        view.active || view.projects.some((p) => p.tasks.some((t) => t.state === "PENDING"));
+      timer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
+      again = false;
+    };
+    this.wake = () => {
+      if (this.running) again = true;
+      else {
+        clearTimeout(timer);
+        void cycle();
+      }
+    };
+    void cycle();
+  }
+}
