@@ -38,6 +38,10 @@ if: >-
 
 El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para disparar el [evento de GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). La etiqueta por sí sola nunca autoriza un merge. Hace falta una ejecución nueva del workflow previsto para ese PR, base, rama y SHA, con todos los jobs obligatorios exitosos. El reintento de Opus usa el SHA que falló y vuelve a aplicar la etiqueta tras publicar la corrección. Para probar el flujo sin servicios externos ejecutá `bun --no-env-file test src/original-pr.test.ts`.
 
+## CI de respaldo en la PC
+
+Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos, las releases y los PRs sin revisión quedan fuera del respaldo.
+
 ## Corrección de CI
 
 El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de iniciar la integración y antes del merge.

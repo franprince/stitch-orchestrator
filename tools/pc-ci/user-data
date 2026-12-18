@@ -1,0 +1,84 @@
+#cloud-config
+users: []
+ssh_pwauth: false
+package_update: false
+write_files:
+  - path: /etc/systemd/system/stitch-job.service
+    content: |
+      [Unit]
+      After=network-online.target docker.service
+      Wants=network-online.target
+      Requires=docker.service
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/stitch-job
+      ExecStopPost=/usr/bin/systemctl --no-block poweroff
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/sbin/stitch-job
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      exec 2>/dev/ttyS0
+      cfg=/dev/vdb
+      if ! test -r "$cfg"; then echo CI_CONFIG_MISSING >&2; exit 1; fi
+      # Don't expose the host or LAN through the guest's user-mode gateway.
+      nft -f - <<'RULES'
+      table inet stitch {
+        chain external {
+          oifname "docker*" return
+          oifname "lo" return
+          oifname "br-*" return
+          ip daddr 10.0.2.3 udp dport 53 accept
+          ip daddr 10.0.2.3 tcp dport 53 accept
+          ip daddr { 10.0.0.0/8, 100.64.0.0/10, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } reject
+        }
+        chain egress_output { type filter hook output priority filter; policy accept; jump external; }
+        chain egress_forward { type filter hook forward priority filter; policy accept; jump external; }
+      }
+      RULES
+      cd /opt/runner
+      if [[ $(head -c 5 "$cfg") == smoke ]]; then
+        set -x
+        runuser -u runner -- docker version >/dev/null
+        runuser -u runner -- docker compose version >/dev/null
+        runuser -u runner -- docker buildx version >/dev/null
+        runuser -u runner -- bin/Runner.Listener --version
+        curl --max-time 20 -fsS https://api.github.com/zen >/dev/null
+        echo STITCH_SMOKE_OK >/dev/ttyS0
+        exit
+      fi
+      exec 2>/dev/null
+      exec runuser -u runner -- ./run.sh --jitconfig "$(tr -d '\000' <"$cfg")"
+  - path: /usr/local/sbin/stitch-provision
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -euxo pipefail
+      systemctl disable --now apt-daily.timer apt-daily-upgrade.timer
+      export DEBIAN_FRONTEND=noninteractive
+      sed -i -e 's|http://archive.ubuntu.com|https://archive.ubuntu.com|g' -e 's|http://security.ubuntu.com|https://security.ubuntu.com|g' /etc/apt/sources.list.d/ubuntu.sources
+      apt-get -o Acquire::Retries=3 update
+      apt-get -o Acquire::Retries=3 install -y --no-install-recommends docker.io docker-buildx docker-compose-v2 shellcheck git jq curl unzip python3-pip python3-venv python-is-python3 libicu74 libssl3t64 libkrb5-3 zlib1g nftables sudo
+      useradd -m -s /bin/bash -G docker runner
+      echo 'runner ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/ci
+      chmod 440 /etc/sudoers.d/ci
+      install -d -o runner -g runner /opt/runner
+      cd /opt/runner
+      head -c 142750439 /dev/vdb | tar -xz
+      chown -R runner:runner .
+      runuser -u runner -- bin/Runner.Listener --version
+      systemctl enable --now docker
+      docker version
+      docker buildx version
+      docker compose version
+      systemctl daemon-reload
+      systemctl enable stitch-job
+      systemctl disable --now unattended-upgrades.service || true
+      touch /etc/cloud/cloud-init.disabled
+      apt-get clean
+      sync
+      echo STITCH_CI_READY >/dev/ttyS0
+runcmd:
+  - [bash, -c, '/usr/local/sbin/stitch-provision; systemctl --no-block poweroff']
