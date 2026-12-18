@@ -20,7 +20,15 @@ En Nihongo #270 el falso positivo era el componente de resultados `src/component
 
 El mapa muestra cada PR en su último lote por proyecto. El detalle conserva todos los integrantes originales y el filtro **Reemplazado** permite consultar los intentos previos. Si Opus ya bloqueó un PR individual, la primera recuperación automática espera un cambio en el PR o en `develop`. **Nueva revisión** sigue disponible tras corregir la causa del bloqueo.
 
-En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. La rutina de Opus todavía exigía `franprince/brave-video-downloader` y rechazó el nombre actual `franprince/video-downloader-plugin`. Corregir la validación de la rutina antes de repetir las revisiones.
+En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. Opus bloqueó esos PRs y los #231 a #234 por el nombre anterior del repo. Se verificó la identidad en GitHub y se corrigieron **Repository** e **Instructions** en las rutinas de Sonnet y Opus para usar `franprince/video-downloader-plugin`. Conservá `brave-video-downloader` en SQLite y las variables de entorno.
+
+Se verificaron en Claude las ocho rutinas de integración de Brave, Asaichi, Spoty y Nihongo. Admiten de 1 a 15 PRs y contemplan `ci_fix.source_failures` desde el primer intento. El máximo configurado en el worker sigue en 5. Para comprobar el repositorio y las instrucciones sin enviar un lote, consultá [Verificar las rutinas de integración](README.md#verificar-las-rutinas-de-integración).
+
+El 18 de diciembre Opus devolvió `ok` en las siete revisiones individuales de Brave tras corregir el nombre. Antes de repetir un pedido, revisá su último lote.
+
+- El worker frenó #226, #227, #228 y #231 por `Inputs changed`. GitHub informaba `8b5c36f` como base de sus merges de prueba y Opus revisó `08c8191`.
+- En [el CI de #232](https://github.com/franprince/video-downloader-plugin/actions/runs/50318610755) GitHub indicó un problema de facturación o límite de gasto. La corrección automática quedó bloqueada sin cambios de código. Con el repo público, el reintento de CI pasó. El panel mostraba una resolución con Astra en cola.
+- [#233](https://github.com/franprince/video-downloader-plugin/pull/233) pasó CI y se integró en `develop` como `a0674c6`. Opus revisó #234 sobre esa base, pero GitHub todavía informaba `08c8191` para el merge de prueba y el worker frenó la integración.
 
 ## Conflictos y revisiones manuales
 

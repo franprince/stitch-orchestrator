@@ -58,6 +58,17 @@ El alta se inicia al incluir un nuevo repo de franprince en ENABLED_REPOS y BATC
 4. Si falta develop se crea a partir de main, sin reescribir ramas existentes. El alta comprueba que develop sea predeterminada e intenta fijarla si aún es main. Si GitHub requiere permisos de administración ejecutar localmente `bun run onboard franprince/mi-proyecto` con gh autenticado y los mismos ajustes de CI. El comando valida, configura la rama y migra los PRs. El token de administración local queda fuera del VPS. La verificación se repite cada diez minutos hasta completarse.
 5. Revisar Worker → Alta de proyectos. El worker redirige los PRs existentes por páginas, valida origen y SHA antes de cambiarlos y solo admite lotes con ambas rutinas configuradas. Los proyectos nuevos comparten el cupo automáticamente. Las releases requieren implementar el monitor de producción en src/releases.ts y habilitar el proyecto explícitamente. El alta por sí sola no despliega a producción.
 
+### Verificar las rutinas de integración
+
+Al dar de alta o renombrar un proyecto, revisá **Repository** e **Instructions** en las dos rutinas de integración de Claude (Sonnet y Opus). Seleccioná únicamente el nombre actual de GitHub. Para Brave, el worker conserva la clave `brave-video-downloader` y envía `franprince/video-downloader-plugin`. Las rutinas independientes de revisión y validación usan [otro protocolo](tools/cloud-review.md).
+
+El primer comando genera las instrucciones con el nombre canónico y el máximo de PRs que admite el worker. El segundo compara el repositorio seleccionado en Claude y una copia del texto de **Instructions** con esos valores. Ignora diferencias de espacios y saltos de línea. Ambos comandos son locales y no disparan sesiones.
+
+```sh
+bun --no-env-file tools/batch-routine.ts brave-video-downloader
+bun --no-env-file tools/batch-routine.ts brave-video-downloader --check franprince/video-downloader-plugin < instrucciones.txt
+```
+
 ## Límites y pausa
 
 Abrí **Worker** en la barra superior o **Loops → Configuración**. Ambas opciones abren el mismo panel. **Guardar cambios** aplica los valores sin reiniciar el worker y respeta las pausas. El servidor guarda los controles en una sola transacción de SQLite. Si otra pestaña los cambió, revisá los valores actuales antes de guardar otra vez.
