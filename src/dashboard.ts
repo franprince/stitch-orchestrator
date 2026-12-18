@@ -89,12 +89,12 @@ export class Dashboard {
         this.batchRepos.includes(row.repo) && row.repo !== ownRepo
           ? this.resolutions.action(history, row)
           : undefined;
-      // An individually confirmed finding can block a plain retry while
-      // still allowing a conflict fix. Keep pending recoveries exclusive.
+      // Both confirmed and inconclusive votes can block a plain retry.
+      // Resolve a conflict first, unless a recovery is already pending.
       const blockedConflict =
         row.conflict &&
         !reviewAction &&
-        resolution?.status === "blocked" &&
+        (resolution?.status === "blocked" || resolution?.status === "manual") &&
         caps[row.repo] !== 0 &&
         !history.find((b) => b.id === resolution.batch)?.recovery?.some(
           (i) => i.pr === row.num && i.status === "queued",
@@ -119,7 +119,10 @@ export class Dashboard {
       return {
         ...row,
         conflictFix,
-        resolution: updating ? undefined : resolution,
+        resolution:
+          updating || (row.conflict && resolution?.status === "manual")
+            ? undefined
+            : resolution,
         reviewAction: updating ? undefined : reviewAction,
         canMerge,
       };

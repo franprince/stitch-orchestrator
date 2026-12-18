@@ -3,7 +3,7 @@ import { decision, primaryInstructions } from "./primary-review";
 const model = "gpt-6.3-astra";
 const resolutionInstructions = [
   primaryInstructions,
-  "Este PR quedó bloqueado. Revisá cómo resolverlo sobre el develop indicado.",
+  "Reevaluá este PR de forma independiente sobre el develop indicado. No presupongas que el intento anterior detectó un defecto.",
   "En reason proponé una corrección concreta y mínima dentro de los archivos del PR, con el símbolo y los cambios necesarios. Si no requiere ajustes, justificá por qué.",
   "La rutina de integración verificará la propuesta antes de aplicarla. No des por corregida una regresión bloqueante.",
 ].join("\n");

@@ -93,6 +93,17 @@ export function canRefreshBase(b: Batch, sha: string, base: string) {
     oid.test(base)
   );
 }
+// A stale approval needs an entirely new review. Other recoveries still
+// need to isolate the failed source or replace a specific integration PR.
+export function groupableRecovery(b: Batch, sha: string) {
+  return (
+    staleApproval(b, sha) &&
+    !b.previous_pr &&
+    !b.sourceFailures?.length &&
+    !b.astra &&
+    !b.proof
+  );
+}
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
@@ -156,10 +167,43 @@ function canReplace(b: Batch) {
     baseChangedDuringCI,
   ].includes(b.message ?? "");
 }
-export async function integrationReady(api: API, b: Batch) {
+export async function integrationReady(api: API, b: Batch, prior?: Batch) {
   if (b.direct?.ci?.pending) return false;
   if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
     return false;
+  // A session lost while fixing a previous integration is still a CI
+  // repair. Only resume a known single-source attempt against its exact PR.
+  if (b.message === mismatchedSession && b.previous_pr) {
+    if (
+      !recoverable(b) ||
+      !prior ||
+      prior.repo !== b.repo ||
+      prior.pr !== b.previous_pr ||
+      prior.state !== "superseded" ||
+      prior.direct ||
+      prior.attempt !== 1 ||
+      prior.reviewVerdict !== "ok" ||
+      !prior.head ||
+      !oid.test(prior.head) ||
+      prior.items.length !== 1 ||
+      prior.items[0].pr !== b.items[0].pr ||
+      prior.items[0].head_sha !== b.items[0].head_sha
+    )
+      return false;
+    const p = await api("pulls/" + b.previous_pr);
+    return (
+      p.number === prior.pr &&
+      p.state === "open" &&
+      p.merged === false &&
+      !p.draft &&
+      !p.auto_merge &&
+      !p.labels?.some(rejectionLabel) &&
+      p.base?.ref === "develop" &&
+      p.head?.repo?.full_name === fullName(b.repo) &&
+      p.head.ref === "claude/stitch-" + prior.id &&
+      p.head.sha === prior.head
+    );
+  }
   if (!b.pr) return true;
   if (!canReplace(b) || !b.head) return false;
   const p = await api("pulls/" + b.pr);
@@ -205,7 +249,16 @@ export function recoverable(b: Batch) {
   // A returned commit with a wrong trailer is unusable. A new isolated
   // session has a new batch ID, branch and result, and can run only once.
   if (m === mismatchedSession)
-    return !!b.session && !b.head && !b.pr && !b.reviewVerdict;
+    return (
+      !!b.session &&
+      !b.head &&
+      !b.pr &&
+      !b.reviewVerdict &&
+      (!b.previous_pr ||
+        (b.attempt === 2 &&
+          b.items.length === 1 &&
+          b.previous_pr !== b.items[0].pr))
+    );
   return (
     [
       blockedReview,
@@ -224,6 +277,32 @@ export function recoverable(b: Batch) {
     m.startsWith("Faltan archivos del lote") ||
     m.startsWith("Parche incompleto en ")
   );
+}
+
+// A returned commit with no verifiable session consumes its own retry,
+// even when the bad result was itself an isolation for an unrelated error.
+// Check the same history during planning and again when claiming the slot.
+export function recoveryUsed(
+  parent: Batch,
+  history: Batch[],
+  pr: number,
+  sha: string,
+  freshBase?: string,
+) {
+  const badSession =
+    parent.message === mismatchedSession && includesRevision(parent, pr, sha);
+  return history.some((x) => {
+    if (x.repo !== parent.repo || !includesRevision(x, pr, sha)) return false;
+    if (badSession)
+      return (
+        x.id !== parent.id &&
+        (x.message === mismatchedSession || x.isolatedFrom === parent.id)
+      );
+    const retried =
+      x.isolatedFrom ||
+      x.items.some((i) => i.pr === pr && i.queuedReview?.parent);
+    return !!retried && (!freshBase || x.base_sha === freshBase);
+  });
 }
 
 // Isolation and escalation add nothing if Opus already blocked this PR
@@ -304,7 +383,7 @@ async function assess(
   const refresh = base && canRefreshBase(b, sha, base);
   if (
     (base && !refresh) ||
-    prior.some((x) => x.isolatedFrom && (!refresh || x.base_sha === base)) ||
+    recoveryUsed(b, prior, pr, sha, refresh ? base : undefined) ||
     (same && !approvedSibling && !recoverable(b)) ||
     (!same && prior.length)
   )
@@ -328,9 +407,13 @@ async function assess(
     pr,
     sha,
     status: "queued",
-    reason: same
-      ? "Revisión individual sobre develop actualizado."
-      : "Se revisará individualmente el nuevo commit.",
+    reason: !same
+      ? "Se revisará individualmente el nuevo commit."
+      : b.message === mismatchedSession
+        ? "El resultado se descartó. Se revisará el PR con una sesión nueva."
+        : groupableRecovery(b, sha)
+          ? "Nueva revisión sobre develop actualizado. Puede compartir lote."
+          : "Revisión individual sobre develop actualizado.",
   };
 }
 
@@ -341,7 +424,13 @@ export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
     0,
     history.findIndex((x) => x.id === b.id),
   );
-  const ready = await integrationReady(api, b);
+  const ready = await integrationReady(
+    api,
+    b,
+    b.previous_pr
+      ? history.find((x) => x.repo === b.repo && x.pr === b.previous_pr)
+      : undefined,
+  );
   for (const { pr } of b.items) {
     const previous = b.recovery?.find((x) => x.pr === pr);
     if (
