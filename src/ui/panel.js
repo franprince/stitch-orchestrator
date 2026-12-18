@@ -494,20 +494,29 @@ function resetFilters() {
   for (const id of [...filterKeys, "search"]) $(id).value = "";
   updatePressed();
 }
-function renderSummary(open, unassigned) {
-  const held = data.batches.filter((b) => selectedRepo(b) && b.state === "hold").length;
-  $("open-pr").replaceChildren(el("strong", "", open), open === 1 ? " PR abierto" : " PRs abiertos");
-  $("unassigned").replaceChildren(el("strong", "", unassigned), " sin lote");
-  $("on-hold").replaceChildren(el("strong", "", held), held === 1 ? " lote en pausa" : " lotes en pausa");
+function renderSummary(rows, unassigned) {
+  const count = (id, n, singular, plural = singular) =>
+    $(id).replaceChildren(el("strong", "", n), " " + (n === 1 ? singular : plural));
+  count("open-pr", rows.filter((r) => r.state === "OPEN").length, "PR abierto", "PRs abiertos");
+  count("unassigned", unassigned, "sin lote");
+  count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
   $("unassigned").setAttribute("aria-pressed", String(loose));
-  $("on-hold").setAttribute("aria-pressed", String(!loose && $("stage").value === "hold"));
+
+  const batches = data.batches.filter(selectedRepo);
+  for (const [id, stage, singular, plural] of [
+    ["on-hold", "hold", "lote en pausa", "lotes en pausa"],
+    ["integrated-batches", "done", "lote integrado", "lotes integrados"],
+  ]) {
+    count(id, batches.filter((b) => b.state === stage).length, singular, plural);
+    $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
+  }
 }
 function displayList() {
   const groups = overview() && !loose;
   const all = data.rows.filter(selectedRepo);
   const ungrouped = all.filter((r) => r.state === "OPEN" && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
-  if (overview()) renderSummary(all.filter((r) => r.state === "OPEN").length, ungrouped.length);
+  if (overview()) renderSummary(all, ungrouped.length);
   $("modes").hidden = !overview();
   $("groups").setAttribute("aria-pressed", String(groups));
   $("loose").setAttribute("aria-pressed", String(loose));
@@ -1058,18 +1067,24 @@ $("open-pr").onclick = () => {
   category = "open";
   location.hash = "prs";
 };
+$("integrated-pr").onclick = () => {
+  $("state").value = "merged";
+  location.hash = "prs";
+};
 $("unassigned").onclick = () => {
   resetFilters();
   loose = !loose;
   displayList();
 };
-$("on-hold").onclick = () => {
-  const held = $("stage").value === "hold";
+function toggleStage(stage) {
+  const selected = $("stage").value === stage;
   resetFilters();
   loose = false;
-  if (!held) $("stage").value = "hold";
+  if (!selected) $("stage").value = stage;
   displayList();
-};
+}
+$("on-hold").onclick = () => toggleStage("hold");
+$("integrated-batches").onclick = () => toggleStage("done");
 $("groups").onclick = () => mode(false);
 $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
@@ -1095,8 +1110,10 @@ $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
 window.onhashchange = () => {
   const filter = location.hash === "#prs" ? category : "";
+  const state = location.hash === "#prs" ? $("state").value : "";
   resetFilters();
   category = filter;
+  $("state").value = state;
   loose = false;
   display();
   window.scrollTo(0, 0);

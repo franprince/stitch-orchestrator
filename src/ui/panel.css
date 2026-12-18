@@ -48,10 +48,13 @@ main.wrap { padding-block: 28px 20px; display: grid; gap: var(--gap); grid-templ
 h1 { font-size: 31px; letter-spacing: -.047em }
 .overview { padding: 0 }
 .overview h1 { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
-.overview .intro { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 24px }
-#summary { display: flex; align-items: center; font-size: 13px; color: var(--soft); gap: 15px }
-#summary button { display: flex; align-items: baseline; gap: 5px; padding-block: 7px }
-#summary button + button::before { content: ""; border-left: 1px solid #353749; height: 1em; align-self: center; margin-right: 10px }
+.overview .intro { display: flex; flex: 1; min-width: 0; align-items: center; flex-wrap: wrap; gap: 2px 20px }
+#summary { display: flex; flex-wrap: wrap; align-items: center; font-size: 13px; color: var(--soft); gap: 0 16px }
+#summary > div { display: flex; align-items: center; gap: 12px }
+#summary > div + div { border-left: 1px solid #45465c; padding-left: 20px }
+#summary button { display: flex; align-items: baseline; gap: 5px; padding-block: 4px }
+#summary button + button::before { content: ""; border-left: 1px solid #353749; height: 1em; align-self: center; margin-right: 7px }
+#summary :is(#integrated-pr,#integrated-batches) strong { color: var(--green) }
 #summary strong { font-variant-numeric: tabular-nums; color: var(--text); font-weight: 650; font-size: 15px }
 #summary button:is(:hover,[aria-pressed=true]), #summary button:is(:hover,[aria-pressed=true]) strong { color: var(--purple) }
 #refresh { gap: 8px; color: var(--muted); font-size: 13px; margin-top: 8px }
@@ -339,10 +342,16 @@ dialog .orange { color: var(--orange) }
   .pixel-rocket { width: 68px; right: 6% }
   .release-row .badge { padding-inline: 6px; font-size: 11px }
 }
-@media (max-width: 1100px) {
-  .overview .intro { flex-direction: column; align-items: flex-start; gap: 1px }
+@media (max-width: 1240px) {
   #summary button { padding-top: 0 }
   .overview .actions .picker { max-width: 230px }
+}
+@media (max-width: 1100px) {
+  #summary { flex-direction: column; align-items: start; gap: 0 }
+  #summary > div + div { border-left: none; padding-left: 0 }
+  .overview .intro { gap: 12px }
+  .overview #refresh { padding: 5px; flex: none }
+  .overview #stamp { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
   .batch-row.columns { display: none }
   .batch-row { --rail: minmax(0,1fr) 5% 106px 6% 104px 6% 106px; grid-template-columns: 1fr auto 24px; gap: 14px; padding-block: 18px }
   .pipeline { grid-column: 1/-1; grid-row: 2 }
@@ -385,7 +394,8 @@ dialog .orange { color: var(--orange) }
   .pixel-rocket { width: 38%; top: 56% }
 }
 @media (max-width: 860px) {
-  #summary { font-size: 12px; gap: 9px }
+  #summary { font-size: 12px }
+  #summary > div { gap: 9px }
   #summary button + button::before { margin-right: 4px }
   #summary strong { font-size: 14px }
   #worker .antenna { width: 29px }
@@ -407,7 +417,7 @@ dialog .orange { color: var(--orange) }
   .batch-row { --rail: minmax(0,1fr) 5% 100px 5% 92px 5% 94px }
 }
 @media (max-width: 760px) {
-  .overview .intro { width: 100%; flex-direction: row; gap: 6px 12px; justify-content: space-between }
+  .overview .intro { flex-basis: 100%; gap: 6px 12px; justify-content: space-between }
   .overview .actions { width: 100% }
   .overview .actions .picker { flex: 1; max-width: none; min-width: 0 }
   #summary button { padding-block: 4px }
@@ -475,8 +485,7 @@ dialog .orange { color: var(--orange) }
 }
 @media (max-width: 540px) {
   .overview .intro { flex-wrap: nowrap; gap: 4px }
-  .overview #refresh { padding: 5px; margin-left: auto; flex: none }
-  .overview #stamp { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+  .overview #refresh { margin-left: auto }
   .hero.overview { gap: 9px; padding-block: 0 }
   #worker .antenna { width: 26px }
   #worker { gap: 4px; white-space: normal; line-height: 1.24 }
@@ -540,7 +549,8 @@ dialog .orange { color: var(--orange) }
   nav a { font-size: 12px }
 }
 @media (max-width: 374px) {
-  #summary { font-size: 11px; gap: 6px }
+  #summary { font-size: 11px }
+  #summary > div { gap: 6px }
   #summary button { gap: 3px }
   #summary button + button::before { margin-right: 3px }
   #summary strong { font-size: 12px }

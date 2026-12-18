@@ -202,9 +202,15 @@ export function dashboardPage(
     <div class="intro">
       <h1 id="title">Mapa de lotes</h1>
       <div id="summary" aria-label="Actividad del proyecto" role="group" hidden>
-        <button id="open-pr"></button>
-        <button id="unassigned"></button>
-        <button id="on-hold"></button>
+        <div>
+          <button id="open-pr"></button>
+          <button id="unassigned"></button>
+          <button id="integrated-pr" title="Ver PRs integrados"></button>
+        </div>
+        <div>
+          <button id="on-hold"></button>
+          <button id="integrated-batches" title="Ver lotes integrados"></button>
+        </div>
       </div>
       <button class="flex" id="refresh" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
     </div>
