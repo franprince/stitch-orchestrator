@@ -107,7 +107,7 @@ const verdicts = {
 };
 function classification(item) {
   const detail = item?.classification ?? item?.preliminary;
-  const [label, color] = levels[detail?.level || "unknown"];
+  const [label, color] = Object.hasOwn(levels, detail?.level) ? levels[detail.level] : levels.unknown;
   const chip = span("level " + color, label);
   chip.title = detail ? selection(detail) : "No hay datos de clasificación para este SHA.";
   if (item?.preliminary) {
@@ -125,7 +125,7 @@ function modelLabel(batch) {
   return label;
 }
 function verdictLabel(batch) {
-  const [label, color, symbol] = verdicts[batch?.verdict || "unknown"];
+  const [label, color, symbol] = Object.hasOwn(verdicts, batch?.verdict) ? verdicts[batch.verdict] : verdicts.unknown;
   const result = span("flex verdict " + color, icon(symbol), label);
   result.title = "Veredicto de Claude para el lote";
   return result;
@@ -242,7 +242,7 @@ function updatePressed() {
 }
 
 function batchRule() {
-  const size = data.quota.batchSize;
+  const size = data.quota?.batchSize ?? 5;
   return size === 1
     ? "Stitch revisa un PR por lote después de una hora desde su creación."
     : "Stitch agrupa hasta " + size + " PRs sin archivos en común. Un PR puede ir solo después de una hora.";
@@ -560,7 +560,13 @@ function displayList() {
   $("next").disabled = page + 1 >= pages;
 }
 
+let releaseNotesController = null;
+function abortReleaseNotes() {
+  releaseNotesController?.abort();
+  releaseNotesController = null;
+}
 function showDetail(title, ...content) {
+  abortReleaseNotes();
   const heading = el("h2", "", title);
   heading.id = "detail-title";
   $("detail-content").replaceChildren(heading, ...content);
@@ -726,6 +732,9 @@ function prDetail(r) {
   showDetail(r.repo + " #" + r.num, ...content);
 }
 async function releaseNotes(x, target) {
+  abortReleaseNotes();
+  const controller = new AbortController();
+  releaseNotesController = controller;
   const base = "https://github.com/franprince/" + githubRepo(x.repo);
   function ref(path, title) {
     const a = el("a", "", title);
@@ -739,14 +748,26 @@ async function releaseNotes(x, target) {
   try {
     const query = new URLSearchParams({repo: x.repo, version: x.version});
     const response = await fetch("/dashboard/release-notes?" + query, {
-      cache: "no-store", signal: AbortSignal.timeout(15000),
+      cache: "no-store",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
     });
+    if (controller.signal.aborted) return;
     if (response.status === 401) {
-      target.textContent = "Volvé a iniciar sesión para ver las notas.";
+      const login = el("a", "text-link", "Iniciar sesión");
+      login.href = "/dashboard/login";
+      target.replaceChildren(el("p", "", "Volvé a iniciar sesión para ver las notas."), login);
+      return;
+    }
+    if (response.status === 404) {
+      target.replaceChildren(
+        el("p", "", "Notas locales no disponibles."),
+        ref("/compare/" + x.main + "..." + x.sha, "Ver los cambios en GitHub ↗"),
+      );
       return;
     }
     if (!response.ok) throw Error();
     const notes = await response.json();
+    if (controller.signal.aborted) return;
     target.replaceChildren(el("h3", "", "Cambios incluidos"), el("p", "", notes.stats));
     target.append(ref("/compare/" + x.main + "..." + x.sha, "Comparar los cambios en GitHub ↗"));
     const categories = new Map();
@@ -768,13 +789,31 @@ async function releaseNotes(x, target) {
       files.append(el("li", "", path, span("muted", " · +" + f.additions + " / −" + f.deletions)));
     }
     target.append(el("details", "", el("summary", "", notes.capped ? "Primeros 300 archivos" : "Archivos (" + notes.files.length + ")"), files));
-  } catch {
-    target.replaceChildren(el("p", "", "Notas locales no disponibles."),ref("/compare/" + x.main + "..." + x.sha, "Ver los cambios en GitHub ↗"));
+  } catch (error) {
+    if (controller.signal.aborted || error?.name === "AbortError") return;
+    const retry = button(
+      "text-link",
+      "Reintentar cargar notas",
+      () => {
+        target.textContent = "Cargando cambios…";
+        void releaseNotes(x, target);
+      },
+      "Reintentar",
+    );
+    target.replaceChildren(
+      el("p", "", "No se pudieron cargar las notas locales."),
+      div("release-notes-actions", retry, ref("/compare/" + x.main + "..." + x.sha, "Ver los cambios en GitHub ↗")),
+    );
+  } finally {
+    if (releaseNotesController === controller) releaseNotesController = null;
   }
+}
+function releaseState(state) {
+  return Object.hasOwn(releaseStates, state) ? releaseStates[state] : [state || "Desconocido", "muted"];
 }
 function releaseDetail(x) {
   const content = [
-    badge(releaseStates[x.state]),
+    badge(releaseState(x.state)),
     fields(
       ["Versión", x.version],
       ["Inicio", date(x.start)],
@@ -783,18 +822,19 @@ function releaseDetail(x) {
     ),
   ];
   if (x.message) content.push(el("p", "", x.message));
+  let notes = null;
   if (x.pr && x.main && x.sha) {
-    const notes = div("release-notes", "Cargando cambios…");
+    notes = div("release-notes", "Cargando cambios…");
     notes.setAttribute("aria-live", "polite");
     content.push(notes);
-    void releaseNotes(x, notes);
   }
   showDetail(x.repo, ...content);
+  if (notes) void releaseNotes(x, notes);
 }
 function releaseRow(repo, x) {
   const enabled = data.publish.includes(repo);
   const status = x
-    ? releaseStates[x.state]
+    ? releaseState(x.state)
     : enabled
       ? ["Programada", "purple"]
       : ["No habilitada", "muted"];
@@ -849,7 +889,7 @@ function pauseControls() {
   const form = el("form", "pause-controls");
   form.method = "post";
   form.action = "/dashboard/worker";
-  for (const [name, value] of [["csrf", data.csrf], ["revision", data.quota.revision]]) {
+  for (const [name, value] of [["csrf", data.csrf], ["revision", data.quota?.revision ?? 0]]) {
     form.append(Object.assign(el("input"), { type: "hidden", name, value }));
   }
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
@@ -928,9 +968,11 @@ function healthDetail() {
     "Estado del servicio",
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
     ...(data.stopped ? [
-      button("text-link", "Editar límites de revisión", () => {
-        $("detail").querySelector(".review-controls [name=batchSize]").focus();
-      }, "Editar límites de revisión", icon("down")),
+      ...(data.quota ? [
+        button("text-link", "Editar límites de revisión", () => {
+          $("detail").querySelector(".review-controls [name=batchSize]")?.focus();
+        }, "Editar límites de revisión", icon("down")),
+      ] : []),
       el("h3", "", "Pausa completa"),
       el("p", "", "Frena sincronización, revisiones, merges, releases y avisos a Stitch. Las operaciones ya enviadas pueden terminar."),
       pauseControls(),
@@ -1010,14 +1052,27 @@ function display() {
   }
   if (!$("publication").hidden) showReleases();
 }
-function notice(message, bad = false) {
-  $("notice").hidden = false;
-  $("notice").classList.toggle("bad", bad);
-  $("notice").firstElementChild.textContent = message;
+function notice(message, bad = false, action = null) {
+  const box = $("notice");
+  box.hidden = false;
+  box.classList.toggle("bad", bad);
+  delete box.dataset.sync;
+  box.firstElementChild.textContent = message;
+  box.querySelector(".notice-action")?.remove();
+  if (action) {
+    const retry = button("text-link notice-action", action.label, action.onClick, action.label);
+    box.insertBefore(retry, box.querySelector(".dismiss"));
+  }
 }
 let refreshing = false;
+let pendingRefresh = false;
 async function refresh() {
-  if (refreshing || document.hidden || document.querySelector("dialog[open]")) return;
+  if (refreshing || document.hidden) return;
+  if (document.querySelector("dialog[open]")) {
+    pendingRefresh = true;
+    return;
+  }
+  pendingRefresh = false;
   refreshing = true;
   $("refresh").setAttribute("aria-busy", "true");
   try {
@@ -1036,18 +1091,23 @@ async function refresh() {
     data = fresh;
     display();
     // A live update should not drop keyboard focus from a row or chart.
-    if (!focused.isConnected) {
+    if (focused && !focused.isConnected) {
       const attr = focused.hasAttribute("href") ? "href" : "aria-label";
       const value = focused.getAttribute(attr);
       if (value) document.querySelector(`[${attr}="${CSS.escape(value)}"]`)?.focus({ preventScroll: true });
     }
     if ($("notice").dataset.sync) {
       $("notice").hidden = true;
+      $("notice").querySelector(".notice-action")?.remove();
       delete $("notice").dataset.sync;
     }
   } catch {
+    notice(
+      "No se pudo actualizar el panel. Se muestran los últimos datos disponibles.",
+      true,
+      { label: "Reintentar", onClick: () => refresh() },
+    );
     $("notice").dataset.sync = "error";
-    notice("No se pudo actualizar el panel. Se muestran los últimos datos disponibles.", true);
   } finally {
     refreshing = false;
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
@@ -1070,10 +1130,21 @@ $("cancel").onclick = () => $("modal").close();
 $("modal").querySelector("form").onsubmit = () => {
   $("submit").disabled = true;
 };
+for (const dialog of document.querySelectorAll("dialog")) {
+  dialog.addEventListener("close", () => {
+    if (dialog.id === "detail") abortReleaseNotes();
+    if (pendingRefresh && !document.hidden && !document.querySelector("dialog[open]")) {
+      pendingRefresh = false;
+      void refresh();
+    }
+  });
+}
 for (const b of document.querySelectorAll("dialog .dismiss")) b.onclick = () => b.closest("dialog").close();
 for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => $("help").showModal();
-$("notice").querySelector("button").onclick = () => {
+$("notice").querySelector(".dismiss").onclick = () => {
   $("notice").hidden = true;
+  $("notice").querySelector(".notice-action")?.remove();
+  delete $("notice").dataset.sync;
 };
 function mode(unassigned) {
   const query = $("search").value;
@@ -1165,8 +1236,8 @@ document.addEventListener("keydown", (event) => {
 const workerResult = new URLSearchParams(location.search).get("worker");
 if (workerResult) {
   const messages = {
-    save: "Límites guardados. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
-    resume: "Revisiones reanudadas. " + (data.quota.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
+    save: "Límites guardados. " + (data.quota?.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
+    resume: "Revisiones reanudadas. " + (data.quota?.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
     pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
     start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
     stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",

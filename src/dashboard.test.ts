@@ -461,3 +461,43 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
+
+test("dashboard client assets harden release notes, refresh, and state fallbacks", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  // Continuous spinner animation during slow refreshes
+  expect(page).toContain("#refresh[aria-busy] .icon { animation: spin .55s linear infinite }");
+
+  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  expect(() => new Function(code)).not.toThrow();
+
+  // Release notes cancellation, 401 login link, 404 separation, and transient retry
+  expect(code).toContain("new AbortController()");
+  expect(code).toContain("AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])");
+  expect(code).toContain("abortReleaseNotes()");
+  expect(code).toContain('error?.name === "AbortError"');
+  expect(code).toContain('login.href = "/dashboard/login"');
+  expect(code).toContain("if (response.status === 404)");
+  expect(code).toContain('"Reintentar cargar notas"');
+
+  // Dialog catch-up refresh, notice retry cleanup, and null-safe focus restoration
+  expect(code).toContain("let pendingRefresh = false;");
+  expect(code).toContain("pendingRefresh = true;");
+  expect(code).toContain('dialog.addEventListener("close"');
+  expect(code).toContain("pendingRefresh && !document.hidden && !document.querySelector(\"dialog[open]\")");
+  expect(code).toContain('box.querySelector(".notice-action")?.remove()');
+  expect(code).toContain('{ label: "Reintentar", onClick: () => refresh() }');
+  expect(code).toContain("if (focused && !focused.isConnected)");
+
+  // Fallback dictionary lookups, normalized batch-map verdict, and quota/focus guards
+  expect(code).toContain("Object.hasOwn(levels, detail?.level) ? levels[detail.level] : levels.unknown");
+  expect(code).toContain("Object.hasOwn(verdicts, batch?.verdict) ? verdicts[batch.verdict] : verdicts.unknown");
+  expect(code).toContain("Object.hasOwn(releaseStates, state) ? releaseStates[state] : [state || \"Desconocido\", \"muted\"]");
+  expect(code).toContain('const verdict = Object.hasOwn(verdicts, b.verdict) ? b.verdict : "unknown"');
+  expect(code).toContain("Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown");
+  expect(code).toContain('["revision", data.quota?.revision ?? 0]');
+  expect(code).toContain('$("detail").querySelector(".review-controls [name=batchSize]")?.focus()');
+});
+
