@@ -9,6 +9,8 @@ import { GitHubLogin } from "./src/oauth";
 import { dashboardPage, loginPage } from "./src/page";
 import { statusResponse } from "./src/health";
 import { assetPolicy } from "./src/ui/frame";
+import { Loops } from "./src/loops";
+import { ownRepo, type Board } from "./src/loop-api";
 
 const repos = Object.keys(targets) as Repo[];
 const queue = new Queue();
@@ -213,6 +215,115 @@ batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(0, 252, 12, "checking", 5);
 
+const loopRepos = [...repos, ownRepo];
+const fixtures = new Map<string, Board>();
+const examples = [
+  [
+    "Orden del foco al cambiar de ejercicio",
+    "Mantener el foco dentro de la tarjeta activa",
+    "Respetar la navegación con teclado entre preguntas.",
+  ],
+  [
+    "Lectura del menú en pantallas pequeñas",
+    "Aumentar el contraste del menú de temporada",
+    "Ajustar los colores de texto y de fondo en la vista móvil.",
+  ],
+  [
+    "Tiempos de carga de la biblioteca",
+    "Reutilizar la lista de artistas recientes",
+    "Evitar una consulta al volver al inicio.",
+  ],
+  [
+    "Estado de la descarga",
+    "Anunciar el progreso con una región activa",
+    "Informar al lector de pantalla al finalizar la descarga.",
+  ],
+  [
+    "La versión de Bun difiere de Docker",
+    "Fijar Bun 1.4.5 en el proyecto",
+    "Alinear las herramientas locales con la imagen del worker.",
+  ],
+];
+for (const [i, repo] of loopRepos.entries()) {
+  const [problem, title, summary] = examples[i];
+  const goals = ["Accesibilidad", "Rendimiento", "Calidad del código"].map(
+    (title, n) => ({ id: String(n), title }),
+  );
+  const first = {
+    problem,
+    title,
+    summary,
+    insights: ["example"],
+    goals: [String([0, 0, 1, 0, 2][i])],
+    key: sha(repo),
+    id: "first",
+    rank: 1,
+    risk: i === 2 ? "MEDIUM" : "LOW",
+    updated: now - i * minute,
+  };
+  fixtures.set(repo, {
+    workspace: repo,
+    goals,
+    solutions: i
+      ? [first]
+      : [
+          first,
+          {
+            ...first,
+            key: sha(repo + "alt"),
+            id: "alt",
+            rank: 2,
+            title: "Devolver el foco al título de la pregunta",
+            summary: "Enfocar el título al avanzar de ronda.",
+          },
+        ],
+    tasks: Array.from({ length: 3 }, (_, n) => ({
+      id: "task-" + n,
+      goals: [String(n)],
+      insights: [],
+      updated: now - (i + n + 1) * day,
+      state: i === 2 && n === 0 ? "FAILED" : "COMPLETED",
+      pr: 200 + i + n,
+      title:
+        titles[i]?.[n] ||
+        [
+          "Ajustar el contraste del panel",
+          "Reducir consultas de historial",
+          "Verificar la rama de integración",
+        ][n],
+    })),
+  });
+}
+const loops = new Loops(
+  queue.db,
+  loopRepos,
+  {
+    async read(repo) {
+      return fixtures.get(repo)!;
+    },
+    async check() {
+      return true;
+    },
+    async start(repo, board, item) {
+      board.solutions = board.solutions.filter(
+        (s) => !s.insights.some((i) => item.insights.includes(i)),
+      );
+      return {
+        id: sha(repo + item.id),
+        state: "ACTIVE",
+        title: item.title,
+        goals: item.goals,
+        insights: item.insights,
+        assessment: item.id,
+        updated: Date.now(),
+      };
+    },
+  },
+  (repo) => panel.worker.controls.stopped(repo),
+  panel.metrics,
+);
+panel.loops = loops;
+await loops.tick();
 const csrf = crypto.randomUUID();
 const server = Bun.serve({
   port: Number(process.env.PREVIEW_PORT || 3181),
@@ -232,10 +343,22 @@ const server = Bun.serve({
       if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
-      if (pathname === "/dashboard/worker") {
+      if (pathname === "/dashboard/loops" || pathname === "/dashboard/worker") {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
-        const result = panel.worker.controls.change(fields, repos);
+        if (pathname === "/dashboard/loops") {
+          const result = loops.change(fields);
+          if (result === "invalid" || result === "stale")
+            return new Response(null, { status: 409 });
+          await loops.tick();
+          return Response.json({ result, csrf, board: loops.view() });
+        }
+        const result = panel.worker.controls.change(
+          fields,
+          repos,
+          panel.scopes,
+        );
+        if (result === "start") await loops.tick();
         return Response.redirect(origin + "/dashboard?worker=" + result, 303);
       }
       const repo = form.get("repo") as Repo;
@@ -251,6 +374,7 @@ const server = Bun.serve({
         303,
       );
     }
+    if (pathname === "/dashboard/loops") return Response.json(loops.view());
     if (pathname === "/dashboard/release-notes") {
       const q = new URL(req.url).searchParams;
       const notes = panel.releases.notes(

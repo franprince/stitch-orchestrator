@@ -3,8 +3,8 @@ import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
-const css = uiText("panel.css") + uiText("batch-map.css");
-const client = uiText("batch-map.js") + uiText("panel.js");
+const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css");
+const client = uiText("batch-map.js") + uiText("loops.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -19,9 +19,41 @@ export function loginPage(error: boolean) {
 
 const navigation = `<nav aria-label="Panel">
   <a href="#resumen">${icon("dashboard")}Resumen</a>
+  <a href="#loops">${icon("loops")}Loops</a>
   <a href="#prs">${icon("pull")}Pull requests</a>
   <a href="#releases">${icon("rocket")}Releases</a>
 </nav>`;
+
+const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
+  <aside class="card">
+    <div class="loop-overview">
+      <h2>Loops por proyecto</h2>
+      <p id="loop-capacity"></p>
+    </div>
+    <div id="loop-groups"></div>
+    <select id="loop-select" aria-label="Loop"></select>
+  </aside>
+  <section class="card loop-work">
+    <div class="toolbar flex">
+      <div class="switch flex" id="loop-tabs" aria-label="Estado de las tareas"></div>
+      <label class="search flex">${icon("search")}
+        <input type="search" id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" autocomplete="off">
+      </label>
+    </div>
+    <div id="loop-alerts" role="status"></div>
+    <div id="loop-history" class="flex" hidden></div>
+    <div id="loop-selection" class="flex" hidden></div>
+    <div id="loop-list" aria-live="polite"></div>
+    <footer class="pagination flex">
+      <span id="loop-count"></span>
+      <div class="flex">
+        <button class="btn" id="loop-prev" aria-label="Página anterior de loops">${icon("prev")}</button>
+        <span id="loop-page"></span>
+        <button class="btn" id="loop-next" aria-label="Página siguiente de loops">${icon("next")}</button>
+      </div>
+    </footer>
+  </section>
+</section>`;
 
 const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
@@ -32,6 +64,10 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     <div class="switch flex" id="modes">
       <button id="groups">Lotes</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
+    </div>
+    <div class="switch flex" id="pr-lists" role="group" aria-label="Listas de pull requests" hidden>
+      <button id="unmerged">Sin integrar <span id="unmerged-count"></span></button>
+      <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
     <div class="flex tools">
       <label class="search flex">${icon("search")}
@@ -56,8 +92,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label>Estado del PR
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
-                <option value="draft">Borrador</option><option value="merged">Integrado</option>
-                <option value="closed">Cerrado</option>
+                <option value="draft">Borrador</option><option value="closed">Cerrado</option>
               </select>
             </label>
             <label>Revisión
@@ -160,9 +195,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>El modelo corresponde a la rutina de Claude elegida para el lote completo. Varios PRs estándar pueden ir a Opus por su tamaño combinado o por un reintento. La rutina no informa la versión exacta ejecutada.</p>
   <p>El veredicto se comparte entre los PRs de ese intento. Solo un bloqueo explícito de Claude aparece como «Bloqueado». El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <h3>Cómo se cuentan los PRs</h3>
-  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. Un PR puede aparecer en varias categorías.</p>
+  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
+  <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>
   <dl class="guide">
-    <dt>Abiertos</dt><dd>Abiertos en GitHub, incluidos los borradores.</dd>
+    <dt>Abiertos</dt><dd>Abiertos en GitHub y sin integrar, incluidos los borradores.</dd>
     <dt>Revisados</dt><dd>Con revisión en GitHub o resultado de lote validado.</dd>
     <dt>Modificados</dt><dd>Con varios commits o un cambio de SHA observado.</dd>
     <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>
@@ -221,9 +257,11 @@ export function dashboardPage(
         <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
       </label>
       <button class="btn primary" id="new">${icon("plus")}Crear release</button>
+      <button class="btn" id="loop-settings" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>
+  ${loops}
   ${flow}
   ${releases}
   <footer class="bottom flex">

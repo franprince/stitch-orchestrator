@@ -7,6 +7,7 @@ import { dashboardPage, loginPage } from "./page";
 import type { Releases } from "./releases";
 import type { Worker } from "./worker";
 import type { Repo } from "./queue";
+import type { Loops } from "./loops";
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
@@ -17,6 +18,10 @@ export class Dashboard {
   configured = true;
   wake = () => {};
   onboarding: Record<string, string> = {};
+  loops?: Loops;
+  get scopes() {
+    return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
+  }
   metrics: Metrics;
   constructor(
     public worker: Worker,
@@ -72,7 +77,8 @@ export class Dashboard {
       quota: this.worker.budget(this.batchRepos),
       stopped: this.worker.controls
         .stops()
-        .filter((s) => s === "*" || enabled.has(s)),
+        .filter((s) => s === "*" || this.scopes.includes(s)),
+      loopRepos: this.loops?.repos ?? [],
       onboarding: this.onboarding,
       stamps,
       sync,
@@ -116,6 +122,12 @@ export class Dashboard {
         .get("cookie")
         ?.match(/(?:^|;\s*)__Host-stitch=([a-f0-9]{64})(?:;|$)/)?.[1] || "";
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/loops") {
+      if (!session) return respond("", 401);
+      if (!this.loops) return respond("", 503);
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json(this.loops.view(), { headers });
+    }
     if (req.method === "GET" && path === "/dashboard/release-notes") {
       if (!session) return respond("", 401);
       const repo = u.searchParams.get("repo") ?? "";
@@ -181,6 +193,15 @@ export class Dashboard {
       return respond("", 403);
     const form = new URLSearchParams(await req.text());
     if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
+    if (path === "/dashboard/loops") {
+      if (!this.loops) return respond("", 503);
+      const result = this.loops.change(form);
+      if (result === "invalid") return respond("", 400);
+      if (result === "stale") return respond("", 409);
+      session.csrf = random();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json({ result, csrf: session.csrf, board: this.loops.view() }, { headers });
+    }
     if (path === "/dashboard/logout") {
       this.sessions.delete(sid);
       headers.set(
@@ -193,12 +214,13 @@ export class Dashboard {
       const result = this.worker.controls.change(
         form,
         this.batchRepos,
-        this.repos,
+        this.scopes,
       );
       if (result === "invalid") return respond("Límites inválidos", 400);
       if (result === "stale") return redirect("/dashboard?worker=stale");
       session.csrf = random();
       if (result === "resume" || result === "start") this.wake();
+      if (result === "start") this.loops?.wake();
       return redirect("/dashboard?worker=" + result);
     }
     if (path !== "/dashboard/release") return respond("", 404);
