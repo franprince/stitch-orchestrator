@@ -27,6 +27,7 @@ import {
 } from "./integration-notes";
 import { astraKey, ReviewSelectors } from "./review-selector";
 import { reviewAstra } from "./astra-review";
+import { ConflictModels } from "./conflict-model";
 import { blockedReview, classifyPR, rejectionLabel } from "./review-report";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
@@ -44,6 +45,7 @@ import {
   checkOriginal,
   originalGate,
   originalOpen,
+  originalSource,
   prepareOriginal,
   publishCorrection,
   type OriginalPR,
@@ -105,6 +107,8 @@ export type Batch = {
   session?: string;
   pr?: number;
   head?: string;
+  pendingBase?: string;
+  resumedReview?: boolean;
   direct?: OriginalPR;
   previous_pr?: number;
   message?: string;
@@ -253,6 +257,7 @@ export function status(repo: Repo, runs: any[]) {
 export class Worker {
   readonly controls: ReviewControls;
   readonly selectors: ReviewSelectors;
+  readonly conflictModels: ConflictModels;
   readonly requests: ReviewRequests;
   private running?: Promise<void>;
 
@@ -288,14 +293,17 @@ export class Worker {
 
   budget(repos: Repo[]) {
     const now = Date.now();
+    const stopped = this.controls.stops();
     const budget = quota(
       this.quotaInputs(now - 86_400_000, repos),
       repos,
       now,
       this.controls.read(),
-      this.controls.stops(),
+      stopped,
     );
-    const activeRepos = this.findActive().map((b) => b.repo);
+    const activeRepos = this.findActive()
+      .map((b) => b.repo)
+      .filter((repo) => !stopped.includes("*") && !stopped.includes(repo));
     return { ...budget, activeRepos };
   }
 
@@ -329,6 +337,7 @@ export class Worker {
   ) {
     this.controls = new ReviewControls(q.db);
     this.selectors = new ReviewSelectors(q.db, env);
+    this.conflictModels = new ConflictModels(env, request);
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.exec(`
@@ -1468,9 +1477,18 @@ export class Worker {
   }
   private async useOriginal(b: Batch, api: API, result: any) {
     const prepared = await prepareOriginal(api, b, result);
-    if (prepared === "waiting") {
+    if (
+      prepared === "waiting" ||
+      (typeof prepared === "object" && "waitingForBase" in prepared)
+    ) {
       if (this.controls.elapsed(b.repo, b.started) > 7200000)
-        this.save(b, "hold", "No se pudo verificar el merge de GitHub.");
+        return this.save(b, "hold", "No se pudo verificar el merge de GitHub.");
+      if (prepared !== "waiting") b.pendingBase = prepared.waitingForBase;
+      this.save(
+        b,
+        "awaiting",
+        "Esperando que GitHub actualice el merge de prueba.",
+      );
       return;
     }
     if (typeof prepared === "string") return this.save(b, "hold", prepared);
@@ -1486,7 +1504,7 @@ export class Worker {
       if (this.needsFix(b, latest.failures)) return this.queueSourceFix(b);
       const p = await api("pulls/" + item.pr);
       if (
-        !originalOpen(b, p, item.head_sha) ||
+        !originalSource(b, p, item.head_sha) ||
         p.head.ref !== prepared.direct.branch
       )
         return this.save(b, "hold", "Inputs changed", {
@@ -1496,7 +1514,15 @@ export class Worker {
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });
+      if ((await api("branches/develop")).commit.sha !== b.base_sha)
+        return this.save(b, "hold", "Inputs changed", {
+          code: "inputs_changed",
+        });
+      // The PR refreshed while the commit was being prepared. Recompute
+      // against that snapshot before publishing anything to the branch.
+      if (p.base.sha !== prepared.observedBase) return;
     }
+    delete b.pendingBase;
     b.pr = item.pr;
     b.head = prepared.head;
     b.direct = prepared.direct;
@@ -1529,6 +1555,10 @@ export class Worker {
       }
       const refs = await api("git/matching-refs/heads/" + branch(b));
       const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch(b));
+      if (b.head && b.head !== ref?.object.sha)
+        return this.save(b, "hold", "Candidate changed", {
+          code: "candidate_changed",
+        });
       if (!ref) {
         if (this.controls.elapsed(b.repo, b.started) > 3600000)
           this.save(b, "hold", "No result after 1h", {
@@ -1701,6 +1731,14 @@ export class Worker {
       return this.save(b, "hold", "Candidate or inputs stale", {
         code: "candidate_or_inputs_stale",
       });
+    if (
+      b.direct &&
+      p.base.sha !== b.base_sha &&
+      originalSource(b, p, b.head!) &&
+      (await api("branches/develop")).commit.sha === b.base_sha &&
+      this.controls.elapsed(b.repo, b.started) <= 7200000
+    )
+      return;
     const inputs = await this.inputs(b, api);
     if (inputs === "stale")
       return this.save(b, "hold", "Candidate or inputs stale", {
@@ -1956,6 +1994,70 @@ export class Worker {
       if (outcome.status === "rejected") throw outcome.reason;
   }
 
+  // Older workers put approved originals on hold when the PR snapshot
+  // lagged develop. Resume the exact session and result through step(),
+  // never launch a new review or change its original quota timestamp.
+  private async resumeReviewed(enabled: Repo[]) {
+    const bases = new Map<Repo, string>();
+    for (const b of this.findHeld(enabled)) {
+      const { repo, items } = b;
+      if (
+        !["waiting", "hold"].includes(b.state) ||
+        b.message !== "Inputs changed" ||
+        b.reviewVerdict !== "ok" ||
+        !b.session ||
+        !b.head ||
+        b.pr ||
+        b.direct ||
+        b.resumedReview ||
+        items.length !== 1 ||
+        (b.cloud && b.cloud.phase !== "integration") ||
+        b.recovery?.some(
+          (r) => r.status !== "waiting" || r.sha !== items[0].head_sha,
+        ) ||
+        this.controls.stopped(repo) ||
+        this.controls.elapsed(repo, b.started) >= 7200000 ||
+        this.hasNewerBatchForPRs(b) ||
+        !this.hasSlot(repo)
+      )
+        continue;
+      const api = this.client(repo);
+      const item = items[0];
+      try {
+        if (!bases.has(repo))
+          bases.set(repo, (await api("branches/develop")).commit.sha);
+        if (bases.get(repo) !== b.base_sha) continue;
+        const p = await api("pulls/" + item.pr);
+        if (!originalSource(b, p, item.head_sha)) continue;
+        const refs = await api("git/matching-refs/heads/" + branch(b));
+        if (
+          !refs.some(
+            (r: any) =>
+              r.ref === "refs/heads/" + branch(b) && r.object.sha === b.head,
+          )
+        )
+          continue;
+        if (
+          (await singlePRWorkflow(api, repo, b.base_sha)) !== "direct" ||
+          (await this.openPRs(repo, api)).integrating ||
+          this.controls.stopped(repo) ||
+          !this.hasSlot(repo) ||
+          this.requests.pending(repo).some((r) => r.num === item.pr) ||
+          JSON.stringify(this.findById(b.id)) !== JSON.stringify(b)
+        )
+          continue;
+        b.resumedReview = true;
+        this.save(
+          b,
+          "awaiting",
+          "Revalidando el resultado aprobado sobre develop.",
+        );
+      } catch {
+        console.warn("Cannot verify approved result", repo, b.id);
+      }
+    }
+  }
+
   private async schedule(enabled: Repo[], participants: Repo[]) {
     const config = this.env.RECHECK_BATCH?.split(":");
     if (config?.length === 4) {
@@ -1974,6 +2076,7 @@ export class Worker {
         }
       }
     }
+    await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
     const waiting = this.findWaiting(enabled).filter(
       (b) =>
