@@ -14,6 +14,7 @@ const cookie = "__Host-stitch";
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
+  configured = true;
   wake = () => {};
   onboarding: Record<string, string> = {};
   metrics: Metrics;
@@ -35,6 +36,32 @@ export class Dashboard {
       .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
+    const stamps = this.metrics.stamps().filter((r) => enabled.has(r.repo));
+    const recordedSync = new Map(
+      this.metrics
+        .syncStatuses()
+        .filter((r) => enabled.has(r.repo))
+        .map((r) => [r.repo, r]),
+    );
+    const sync = this.repos.map((repo) => {
+      const rec = recordedSync.get(repo);
+      const fetchedStamp = stamps.find((s) => s.repo === repo)?.stamp ?? null;
+      if (this.worker.controls.stopped(repo)) {
+        return {
+          repo,
+          state: "paused" as const,
+          stamp: rec?.state === "paused" ? rec.stamp : fetchedStamp,
+          error: null,
+        };
+      }
+      if (rec && rec.state !== "paused") return rec;
+      return {
+        repo,
+        state: "ok" as const,
+        stamp: fetchedStamp,
+        error: null,
+      };
+    });
     return {
       rows: classify(
         this.metrics.rows().filter((r) => enabled.has(r.repo)),
@@ -47,8 +74,12 @@ export class Dashboard {
         .stops()
         .filter((s) => s === "*" || enabled.has(s)),
       onboarding: this.onboarding,
-      stamps: this.metrics.stamps().filter((r) => enabled.has(r.repo)),
-      worker: publicStatus(this.lastTick),
+      stamps,
+      sync,
+      worker: publicStatus(this.lastTick, {
+        configured: this.configured,
+        paused: this.worker.controls.stopped("*"),
+      }),
       repos: this.repos,
       publish: this.publish,
       releases,

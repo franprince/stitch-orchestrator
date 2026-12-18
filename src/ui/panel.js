@@ -791,7 +791,7 @@ function releaseDetail(x) {
   }
   showDetail(x.repo, ...content);
 }
-function releaseRow(repo, x) {
+function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);
   const status = x
     ? releaseStates[x.state]
@@ -806,7 +806,9 @@ function releaseRow(repo, x) {
   const row = x
     ? button("release-row flex", repo + " " + x.version + " · " + status[0], () => releaseDetail(x))
     : div("release-row flex");
-  row.append(project(repo, span("", subtitle)), badge(stopped(repo) ? ["En pausa", "orange"] : status));
+  const badges = div("release-badges flex", badge(status));
+  if (showPause && stopped(repo)) badges.append(span("badge orange pause-tag", "En pausa"));
+  row.append(project(repo, span("", subtitle)), badges);
   if (x) {
     row.append(icon("next"));
     row.title = date(x.start) + " · Buenos Aires";
@@ -825,13 +827,14 @@ function showReleases() {
       releaseRow(
         repo,
         recent.find((x) => x.repo === repo),
+        true,
       ),
     ),
   );
   if (!repos.length) $("projects").append(div("empty", "No hay proyectos habilitados."));
   $("deploys").replaceChildren(
     ...(recent.length
-      ? recent.map((x) => releaseRow(x.repo, x))
+      ? recent.map((x) => releaseRow(x.repo, x, false))
       : [div("empty", "No hay releases registradas.")]),
   );
 }
@@ -923,6 +926,40 @@ function reviewControls() {
   form.append(hint, actions, el("p", "", "Auto reparte el cupo entre los proyectos. Un 0 pausa ese repo. La pausa frena nuevas revisiones y conserva los lotes en curso y las releases."));
   return form;
 }
+function syncStatusList() {
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  return div(
+    "sync-list",
+    ...data.repos.map((repo) => {
+      const entry = syncByRepo.get(repo);
+      const fetchedStamp = data.stamps.find((s) => s.repo === repo)?.stamp;
+      let color = "muted",
+        detail = "Sin registro",
+        title = "Sin registro";
+      if (stopped(repo) || entry?.state === "paused") {
+        const stamp = entry?.stamp || fetchedStamp;
+        color = "orange";
+        detail = stamp ? "En pausa · " + ago(stamp) : "En pausa";
+        title = stamp ? "En pausa · Última sincronización · " + date(stamp) + " · Buenos Aires" : "En pausa";
+      } else if (entry?.state === "error") {
+        const reason = entry.error || "Error de sincronización";
+        color = "pink";
+        detail = "Error: " + reason + (entry.stamp ? " · " + ago(entry.stamp) : "");
+        title = (entry.stamp ? date(entry.stamp) + " · Buenos Aires · " : "") + reason;
+      } else {
+        const stamp = entry?.stamp || fetchedStamp;
+        if (stamp) {
+          color = "green";
+          detail = "Sincronizado " + ago(stamp);
+          title = date(stamp) + " · Buenos Aires";
+        }
+      }
+      const item = div("sync-item flex " + color, span("dot"), el("strong", "", repo), span("sync-detail", detail));
+      item.title = title;
+      return item;
+    }),
+  );
+}
 function healthDetail() {
   showDetail(
     "Estado del servicio",
@@ -946,7 +983,7 @@ function healthDetail() {
       el("h3", "", "Alta de proyectos"), fields(...Object.entries(data.onboarding)),
     ] : []),
     el("h3", "", "Sincronización con GitHub"),
-    fields(...data.repos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
+    syncStatusList(),
     el(
       "p",
       "",
@@ -955,29 +992,63 @@ function healthDetail() {
   );
 }
 function showStatus() {
-  const stamps = data.stamps.filter(selectedRepo);
-  const n = $("repo").value ? 1 : data.repos.length;
-  const last = stamps.map((s) => s.stamp).sort()[0];
-  $("stamp").textContent = !n
-    ? "Sin proyectos habilitados"
-    : stamps.length < n
-      ? "Sincronización parcial · " + stamps.length + "/" + n
-      : "Sincronizado " + ago(last);
-  const stale = !last || stamps.length < n || Date.now() - Date.parse(last) > 900000;
+  const repos = data.repos.filter((repo) => selectedRepo({ repo }));
+  const activeRepos = repos.filter((repo) => !stopped(repo));
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  const errors = activeRepos
+    .map((repo) => syncByRepo.get(repo))
+    .filter((s) => s?.state === "error");
+  const activeStamps = data.stamps.filter((s) => activeRepos.includes(s.repo));
+  const last = activeStamps.map((s) => s.stamp).sort()[0];
+  let stale = false,
+    hasError = false;
+  if (!repos.length) {
+    $("stamp").textContent = "Sin proyectos habilitados";
+    $("refresh").title = "Actualizar panel · Sin proyectos habilitados";
+  } else if (!activeRepos.length) {
+    $("stamp").textContent = "Sincronización en pausa";
+    $("refresh").title = "Actualizar panel · Sincronización en pausa";
+  } else if (errors.length) {
+    hasError = true;
+    $("stamp").textContent =
+      activeRepos.length === 1
+        ? "Error de sincronización"
+        : "Error de sincronización · " + errors.length + (errors.length === 1 ? " repo" : " repos");
+    $("refresh").title =
+      "Actualizar panel · Error de sincronización · " +
+      errors.map((e) => e.repo + ": " + (e.error || "Error")).join(" · ");
+  } else {
+    $("stamp").textContent =
+      activeStamps.length < activeRepos.length
+        ? "Sincronización parcial · " + activeStamps.length + "/" + activeRepos.length
+        : "Sincronizado " + ago(last);
+    stale = !last || activeStamps.length < activeRepos.length || Date.now() - Date.parse(last) > 900000;
+    $("refresh").title = "Actualizar panel · Última sincronización · " + date(last);
+  }
   $("refresh").classList.toggle("stale-sync", stale);
-  $("refresh").title = "Actualizar panel · Última sincronización · " + date(last);
-  const { healthy, updated } = data.worker;
-  $("worker-label").textContent = healthy
-    ? stopped("*") ? "Pausa global"
-      : data.stopped?.length ? "Pausa parcial"
-      : data.quota?.paused ? "Revisiones en pausa"
-      : data.quota?.remaining === 0 ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
-      : "Worker activo"
-    : updated
-      ? "Sin actividad reciente"
-      : "Sin ciclos";
+  $("refresh").classList.toggle("sync-error", hasError);
+  const { healthy, state, updated } = data.worker;
+  $("worker-label").textContent =
+    state === "unconfigured"
+      ? "Sin configuración"
+      : state === "paused" || stopped("*")
+        ? "Pausa global"
+        : !healthy
+          ? updated
+            ? "Sin actividad reciente"
+            : "Sin ciclos"
+          : data.stopped?.length
+            ? "Pausa parcial"
+            : data.quota?.paused
+              ? "Revisiones en pausa"
+              : data.quota?.remaining === 0
+                ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+                : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
-  $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0);
+  $("worker").classList.toggle(
+    "limited",
+    state === "paused" || !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0,
+  );
   $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
 function display() {
@@ -998,11 +1069,16 @@ function display() {
   const repo = $("repo").value;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
+  const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
   const target = $("target").value;
   $("target").replaceChildren(...canPublish.map((r) => new Option(r, r)));
   if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
-  $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
+  $("new").title = $("new").disabled
+    ? publishEnabled
+      ? "Releases en pausa"
+      : "Releases no habilitadas"
+    : "Crear release manual";
   showStatus();
   if (!releases) {
     if (!overview()) metrics();
