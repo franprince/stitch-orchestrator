@@ -111,6 +111,9 @@ export function canUnblock(r: ClassifiedRow): boolean {
       r.conflictFix?.result ?? "",
     );
   }
+  if (r.resolution?.status === "manual") {
+    return !r.resolution.stopped && !r.resolution.astra;
+  }
   return r.resolution?.status === "blocked" && !r.resolution.stopped;
 }
 

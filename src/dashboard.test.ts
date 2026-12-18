@@ -13,6 +13,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { classifyOnboardingError } from "./reasons";
 import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
@@ -1205,6 +1206,188 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
   expect(Math.abs(sizes[1000].data - sizes[50].data)).toBeLessThan(2_000);
   expect(Math.abs(sizes[1000].batches - sizes[50].batches)).toBeLessThan(1_000);
   expect(Math.abs(sizes[1000].prs - sizes[50].prs)).toBeLessThan(1_000);
+});
+
+test("snapshot serializes structured batch, release, and onboarding reasons", () => {
+  const { panel } = setup();
+  panel.worker.save(
+    {
+      repo,
+      id: "held-reason",
+      attempt: 1,
+      base_sha: "base",
+      started: 1,
+      state: "hold",
+      items: [{ pr: 7, head_sha: "sha7", paths: ["src/a.ts"] }],
+    },
+    "hold",
+    "No result after 1h",
+    { code: "result_timeout" },
+  );
+  panel.releases.enqueue(repo, "v2", new Date(1000));
+  const rel = panel.releases.list()[0];
+  panel.releases.save(rel, "blocked", "Timeout in checking", {
+    code: "timeout",
+    params: { state: "checking" },
+  });
+  panel.onboarding["sample-project"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  };
+  panel.onboarding["broken-project"] = {
+    status: "error",
+    errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
+  };
+  const data = panel.snapshot("token");
+  expect(data.batches[0].reason).toEqual({ code: "result_timeout" });
+  expect(data.releases[0].reason).toEqual({
+    code: "timeout",
+    params: { state: "checking" },
+  });
+  expect(data.onboarding["sample-project"]).toEqual({
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  });
+  expect(data.onboarding["broken-project"]).toEqual({
+    status: "error",
+    errorCode: "github_not_found",
+  });
+  expect(classifyOnboardingError(Error("Invalid workspace ID"))).toBe(
+    "invalid_workspace_id",
+  );
+  expect(classifyOnboardingError(Error("GET pulls HTTP 403"))).toBe(
+    "github_auth_error",
+  );
+  expect(classifyOnboardingError(Error("GET pulls HTTP 429"))).toBe(
+    "github_rate_limited",
+  );
+  expect(classifyOnboardingError(Error("POST git/refs HTTP 500"))).toBe(
+    "github_api_error",
+  );
+  expect(classifyOnboardingError(Error("Workflow de CI inactivo"))).toBe(
+    "ci_workflow_inactive",
+  );
+});
+
+test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
+  const source = uiText("panel.js");
+  const start = source.indexOf("const releaseStates = {");
+  const end = source.indexOf("const active = [");
+  const slice = source.slice(start, end);
+  const helpers = new Function(
+    "span",
+    `${slice}
+    return {
+      batchReasons,
+      legacyBatchMessages,
+      formatBatchReason,
+      releaseReasons,
+      legacyReleaseMessages,
+      formatReleaseReason,
+      policyDeliveryStates,
+      onboardingErrors,
+      formatOnboarding,
+    };`,
+  )((cls: string, text: string) => ({ cls, text }));
+
+  // Every structured batch reason produces localized Spanish copy
+  for (const code of Object.keys(helpers.batchReasons)) {
+    const text = helpers.formatBatchReason({
+      reason: { code, params: { path: "a.ts", paths: ["a.ts"], limit: 2500, next: "1234567" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
+
+  // All 14 legacy English batch hold messages map to Spanish
+  for (const legacy of [
+    "No result after 1h",
+    "Blocked or unexpected result",
+    "Inputs changed",
+    "Candidate changed",
+    "Externally merged",
+    "Candidate or inputs stale",
+    "CI timeout",
+    "Too many checks",
+    "External or infrastructure failure",
+    "Required CI unavailable",
+    "CI failed twice",
+    "Missing Opus routine",
+    "Review required",
+    "Merge declined",
+  ]) {
+    const text = helpers.formatBatchReason({ message: legacy });
+    expect(text).not.toBe(legacy);
+    expect(text.length).toBeGreaterThan(15);
+  }
+
+  // Every structured release reason produces localized Spanish copy
+  for (const code of Object.keys(helpers.releaseReasons)) {
+    const text = helpers.formatReleaseReason({
+      state: "blocked",
+      reason: { code, params: { state: "checking" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
+
+  // All 17 legacy English release messages map to Spanish
+  for (const [legacy, state] of [
+    ["Timeout in checking", "blocked"],
+    ["No changes", "skipped"],
+    ["Open release", "blocked"],
+    ["CI disabled", "blocked"],
+    ["Existing branch", "blocked"],
+    ["Unexpected branch", "blocked"],
+    ["Branches moved during pause", "blocked"],
+    ["Cannot reconcile main", "blocked"],
+    ["Branches moved while preparing notes", "blocked"],
+    ["Creation interrupted. Inspect branch before retrying.", "blocked"],
+    ["Production deployment done", "done"],
+    ["Production deployment failed", "failed"],
+    ["Production deployment blocked", "blocked"],
+    ["Candidate changed", "blocked"],
+    ["Base or PR changed", "blocked"],
+    ["Release CI", "failed"],
+    ["Release CI", "blocked"],
+    ["Review requested", "blocked"],
+    ["Branches moved", "blocked"],
+    ["Merge rejected", "blocked"],
+  ] as const) {
+    const text = helpers.formatReleaseReason({ state, message: legacy });
+    expect(text).not.toBe(legacy);
+    expect(text.length).toBeGreaterThan(15);
+  }
+  expect(
+    helpers.formatReleaseReason({ state: "blocked", message: "Timeout in checking" }),
+  ).toContain("Validando CI");
+  expect(
+    helpers.formatReleaseReason({ state: "failed", message: "Production deployment failed" }),
+  ).toContain("Falló el despliegue");
+
+  // Onboarding delivery tokens and errors render in Spanish without raw tokens/HTTP traces
+  for (const token of ["sent", "pending", "sending", "retry", "unknown"]) {
+    const rendered = helpers.formatOnboarding({
+      status: "ok",
+      routinesReady: true,
+      redirectedPRs: 2,
+      policyDelivery: token,
+    });
+    expect(rendered).toContain("Lotes activos");
+    expect(rendered).toContain("2 PRs redirigidos");
+    expect(rendered).not.toContain(token);
+  }
+  const invalidWorkspace = helpers.formatOnboarding({
+    status: "error",
+    errorCode: "invalid_workspace_id",
+  });
+  expect(invalidWorkspace.cls).toBe("orange");
+  expect(invalidWorkspace.text).not.toContain("Invalid workspace ID");
+  const legacyHttp = helpers.formatOnboarding("GET branches/main HTTP 404");
+  expect(legacyHttp.cls).toBe("orange");
+  expect(legacyHttp.text).not.toContain("HTTP 404");
 });
 
 const batchMapSource = await Bun.file(

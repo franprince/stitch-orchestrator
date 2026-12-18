@@ -8,6 +8,8 @@ import {
 import type { Batch } from "./worker";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";
+export const remoteReviewTimeout =
+  "Sin veredicto remoto verificable después de una hora. Revisar manualmente.";
 export const mismatchedSession = "La sesión de Claude no coincide.";
 export const rejectionLabel = (label: { name: string }) =>
   /^(rejected|rechazado|stitch:rejected)$/i.test(label.name);
@@ -54,7 +56,8 @@ export function reviewVerdict(batch: Batch) {
   if (batch.reviewVerdict) return batch.reviewVerdict;
   if (batch.primaryReviews?.some((r) => r.verdict === "manual"))
     return "manual";
-  if (batch.message === blockedReview) return "blocked";
+  if (batch.reason?.code === "review_blocked") return "blocked";
+  if (!batch.reason && batch.message === blockedReview) return "blocked";
   if (batch.head || batch.state === "requeued") return "ok";
   if (batch.state === "awaiting") return "pending";
   return "unknown";
