@@ -5,7 +5,11 @@ import type { API } from "./github";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
 import { oid } from "./review-patch";
-import { blockedReview, rejectionLabel } from "./review-report";
+import {
+  blockedReview,
+  mismatchedSession,
+  rejectionLabel,
+} from "./review-report";
 import type { Batch } from "./worker";
 
 export type Resolution = {
@@ -60,12 +64,27 @@ export function approvedOriginalCI(b: Batch, sha: string) {
   );
 }
 
-// Only a confirmed base change on an approved original permits another
-// isolation of the same head. A failed review still consumes its one retry.
+// Older workers recorded base drift under two generic messages, sometimes
+// before publishing the reviewed result. Only retry the current source,
+// never reuse the old approval or replace a separate integration PR.
+export function staleApproval(b: Batch, sha: string) {
+  if (b.message === baseChangedDuringCI) return approvedOriginalCI(b, sha);
+  return (
+    (b.message === "Inputs changed" ||
+      b.message === "Candidate or inputs stale") &&
+    b.reviewVerdict === "ok" &&
+    !!b.session &&
+    b.items.length === 1 &&
+    (b.direct
+      ? b.pr === b.items[0].pr && b.head === sha && !b.direct.ci?.pending
+      : !b.pr && b.items[0].head_sha === sha)
+  );
+}
+
 export function canRefreshBase(b: Batch, sha: string, base: string) {
   return (
-    b.message === baseChangedDuringCI &&
-    approvedOriginalCI(b, sha) &&
+    staleApproval(b, sha) &&
+    oid.test(b.base_sha) &&
     b.base_sha !== base &&
     oid.test(base)
   );
@@ -112,6 +131,7 @@ function canReplace(b: Batch) {
   );
 }
 export async function integrationReady(api: API, b: Batch) {
+  if (b.direct?.ci?.pending) return false;
   if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
     return false;
   if (!b.pr) return true;
@@ -137,6 +157,10 @@ export async function integrationReady(api: API, b: Batch) {
 // a timeout with an unknown dispatch outcome or accept a mismatched result.
 export function recoverable(b: Batch) {
   const m = b.message ?? "";
+  // A returned commit with a wrong trailer is unusable. A new isolated
+  // session has a new batch ID, branch and result, and can run only once.
+  if (m === mismatchedSession)
+    return !!b.session && !b.head && !b.pr && !b.reviewVerdict;
   return (
     [
       blockedReview,
@@ -226,10 +250,9 @@ async function assess(
     b.primaryReviews.some(
       (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
     );
-  const base =
-    b.message === baseChangedDuringCI && approvedOriginalCI(b, sha)
-      ? (await api("branches/develop")).commit.sha
-      : undefined;
+  const base = staleApproval(b, sha)
+    ? (await api("branches/develop")).commit.sha
+    : undefined;
   const refresh = base && canRefreshBase(b, sha, base);
   if (
     (base && !refresh) ||

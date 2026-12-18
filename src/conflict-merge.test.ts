@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { maxAutoMergeLines } from "./batch-limits";
+import { maxBatchLines } from "./batch-limits";
 import { prepareConflict, applyConflict } from "./conflict-merge";
 import { ConflictModels, type Conflict } from "./conflict-model";
 import { blobLimit } from "./equivalence";
@@ -286,8 +286,8 @@ test("a lagging PR base must be an ancestor of develop", async () => {
 test("a lagging PR line count cannot bypass the limit on the current comparison", async () => {
   const { prepare, state, pull } = setup();
   pull.base.sha = "6".repeat(40);
-  state.additions = maxAutoMergeLines;
-  await expect(prepare()).rejects.toThrow("máximo sin backend");
+  state.additions = maxBatchLines;
+  await expect(prepare()).rejects.toThrow("El máximo por lote");
   expect(state.blocks).toEqual([]);
   expect(state.writes).toEqual([]);
 });
@@ -345,9 +345,9 @@ test("conflict diagnostics distinguish incomplete evidence, protected changes an
   );
 
   const large = setup();
-  large.pull.additions = maxAutoMergeLines;
+  large.pull.additions = maxBatchLines;
   await expect(large.prepare()).rejects.toThrow(
-    `máximo sin backend es ${maxAutoMergeLines}`,
+    `máximo por lote es ${maxBatchLines}`,
   );
 
   const oversized = setup();
