@@ -11,9 +11,13 @@
     "release": "bun src/service.ts release",
     "status": "bun src/service.ts status",
     "review": "bun src/main.ts review",
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5"
   }
 }
