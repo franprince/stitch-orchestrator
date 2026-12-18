@@ -1088,10 +1088,10 @@ function releaseRow(repo, x) {
   }
   return row;
 }
-function showReleases() {
+function showReleases(repos) {
   const history = location.hash === "#releases";
   const recent = data.releases.filter(selectedRepo);
-  const repos = data.repos.filter((repo) => selectedRepo({ repo }));
+  $("publication").classList.toggle("unscheduled", !repos.some((repo) => data.publish.includes(repo)));
   $("all-releases").hidden = history;
   $("history").hidden = !history;
   $("release-heading").textContent = history ? "Última release por proyecto" : "Releases";
@@ -1263,9 +1263,9 @@ function healthDetail() {
     sync,
   );
 }
-function showStatus(choices) {
-  const stamps = data.stamps.filter((s) => choices.includes(s.repo) && selectedRepo(s));
-  const n = $("repo").value ? 1 : choices.length;
+function showStatus(repos) {
+  const stamps = data.stamps.filter((s) => repos.includes(s.repo));
+  const n = repos.length;
   const last = stamps.map((s) => s.stamp).sort()[0];
   $("stamp").textContent = !n
     ? "Sin proyectos habilitados"
@@ -1296,7 +1296,8 @@ function display() {
   currentBatches = latestBatches(data.batches);
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
-  const choices = loops ? data.loopRepos : releases ? data.repos : data.prRepos;
+  // The project filter follows the full GitHub sync scope across tabs.
+  const choices = data.prRepos;
   const previous = $("repo").value;
   $("repo").replaceChildren(new Option("Todos los proyectos", ""), ...choices.map(r => new Option(r, r)));
   if (choices.includes(previous)) $("repo").value = previous;
@@ -1312,7 +1313,8 @@ function display() {
   $("new").hidden = loops;
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
-  $("publication").hidden = section() === "#prs" || loops || outsideWorker(repo);
+  const visible = repo ? [repo] : choices;
+  $("publication").hidden = section() === "#prs" || loops;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
   const target = $("target").value;
@@ -1320,14 +1322,14 @@ function display() {
   if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
   $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
-  showStatus(choices);
+  showStatus(visible);
   if (loops) {
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
     displayList();
   }
-  if (!$("publication").hidden) showReleases();
+  if (!$("publication").hidden) showReleases(visible);
 }
 function notice(message, bad = false) {
   $("notice").hidden = false;

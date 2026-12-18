@@ -369,7 +369,9 @@ function createLoopPanel() {
     }
     const projects = board.projects.filter(selectedRepo);
     const at = Math.min(...projects.map((p) => p.at));
-    $("stamp").textContent = at && projects.length ? "Stitch actualizado " + ago(at) : "Esperando sincronización";
+    $("stamp").textContent = !projects.length
+      ? "Loops desactivados"
+      : at ? "Stitch actualizado " + ago(at) : "Esperando sincronización";
     $("refresh").classList.toggle("stale-sync", !!error || projects.some((p) => p.error));
     const queued = board.projects.reduce((n, p) => n + p.tasks.filter(t => t.state === "PENDING").length, 0);
     data.loopCapacity = { limit: board.limit, revision: board.revision, active: board.active, pending: queued };
@@ -503,6 +505,7 @@ function createLoopPanel() {
     $("loop-page").textContent = page + 1 + " de " + pages;
     $("loop-prev").disabled = page === 0;
     $("loop-next").disabled = page + 1 >= pages;
+    if (!projects.length) return status("Este proyecto no tiene un espacio de trabajo de Stitch configurado.");
     if (!items.length)
       return status(
         pending
