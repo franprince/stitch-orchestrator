@@ -25,6 +25,8 @@ function discardedSource(batch, pr) {
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
   if (b.astra === "manual") return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
+  if (b.reassess === "inspection") return "Reevaluación con Astra y Opus. El candidato requiere inspección antes del merge.";
+  if (b.reassess === "manual") return "Reevaluación con Astra · integración con Opus.";
   if (b.astra) return "Resolución con Astra · integración con Opus.";
   if (b.cli || b.cloud) return (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
     (b.integrationSent || b.pr || b.inspected ? "Integración con " + reviewModels[b.review.model] + "." : "Elegí un PR para ver su revisión.");
@@ -52,7 +54,7 @@ function mapNode(kind, phase, name, symbol, caption) {
 function batchMap(b) {
   const { ci, merge } = progress(b);
   const ciStatus = {
-    current: "Validando CI",
+    current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
     waiting: "Sin abrir",
     stopped: b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",

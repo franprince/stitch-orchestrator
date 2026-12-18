@@ -1,7 +1,7 @@
 // Read-only command invoked over the owner's existing SSH connection.
 // Never send patches, tokens or routine details to the runner host.
 import { Database } from "bun:sqlite";
-import { pcWait } from "./pc-ci";
+import { waitingOnPC } from "./pc-ci";
 import { checks, workflows } from "./ci";
 import { builtins, fullName } from "./queue";
 import type { Batch } from "./worker";
@@ -32,16 +32,7 @@ export function requests(db: Database, enabled: string[]) {
     const ids = b.items.map((i) => b.repo + "/" + i.pr);
     const newer = ids.some((id) => covered.has(id));
     ids.forEach((id) => covered.add(id));
-    if (
-      newer ||
-      !b.pc ||
-      !b.pr ||
-      !b.head ||
-      b.reviewVerdict !== "ok" ||
-      !["hold", "waiting"].includes(b.state) ||
-      b.message !== pcWait
-    )
-      continue;
+    if (newer || !waitingOnPC(b)) continue;
     ready.push({
       repo: fullName(b.repo),
       pr: b.pr,

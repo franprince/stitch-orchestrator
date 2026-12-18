@@ -39,6 +39,10 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+panel.worker.controls.change(
+  new URLSearchParams("action=save&revision=0&limit=10"),
+  repos,
+);
 const sha = (id: string) =>
   new Bun.CryptoHasher("sha1").update(id).digest("hex");
 panel.worker.client = (repo) => async (path, method) => {
@@ -100,7 +104,9 @@ function addPR(
       ? "src/components/game/session-summary-card.tsx"
       : num === 271
         ? "scripts/check.ts"
-        : "src/ui.ts";
+        : num === 287
+          ? "src/server/database.ts"
+          : "src/ui.ts";
   const lines = num === 273 ? 1350 : num % 3 ? 81 : 408;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
@@ -171,6 +177,7 @@ function batch(
     head: sha(repo + first + "head"),
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
+    reason: state === "hold" ? { code: "review_required" } : undefined,
   };
   if (count === 1 && state === "done") {
     b.pr = first;
@@ -183,6 +190,18 @@ function batch(
     delete b.head;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
+    b.reason = { code: "review_blocked" };
+  }
+  if (first === 272) {
+    delete b.pr;
+    delete b.head;
+    b.message = "Revisión pendiente de comprobación manual.";
+    b.primaryReviews = [{
+      pr: first, head_sha: items[0].head_sha, reviewer: "haiku",
+      reasons: ["style"], sha256: "demo", verdict: "manual",
+      primary: { model: "haiku", durationMs: 100, verdict: "uncertain", path: "", reason: "Demo" },
+      validation: undefined,
+    }];
   }
   if (state === "recovering")
     b.recovery = items.map((item) => ({
@@ -202,18 +221,28 @@ for (const repo of loopRepos) {
 for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
+  const releaseState = i === 1 ? "blocked" : i === 2 ? "skipped" : i === 3 ? "failed" : "done";
+  const releaseReason =
+    i === 1
+      ? { code: "timeout", params: { state: "checking" } }
+      : i === 2
+        ? { code: "no_changes" }
+        : i === 3
+          ? { code: "production_deployment", params: { state: "failed" } }
+          : { code: "production_deployment", params: { state: "done" } };
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
     repos[i],
     version,
     JSON.stringify({
       repo: repos[i],
       version,
-      state: i === 2 ? "skipped" : "done",
+      state: releaseState,
       start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
       pr: i === 2 ? undefined : 210 + i,
       main: sha("base" + i),
       dev: sha("head" + i),
       sha: sha("head" + i),
+      reason: releaseReason,
     }),
   ]);
   if (i !== 2) {
@@ -273,10 +302,22 @@ batch(1, 316, 96, "done");
 batch(3, 223, 45, "done", 1);
 batch(0, 252, 12, "checking", 5);
 batch(2, 286, 7, "recovering", 1);
+batch(0, 272, 61, "hold", 1);
+addPR(2, 287, now - 3 * minute, "OPEN", false);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);
 addPR(0, 273, now - 6 * minute, "OPEN", false);
+panel.onboarding["sample-project"] = {
+  status: "ok",
+  routinesReady: true,
+  redirectedPRs: 2,
+  policyDelivery: "retry",
+};
+panel.onboarding["pending-project"] = {
+  status: "error",
+  errorCode: "invalid_workspace_id",
+};
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
