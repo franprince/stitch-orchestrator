@@ -244,7 +244,7 @@ test("PR titles never break out of the script", async () => {
   expect(() => new Function(code)).not.toThrow();
 });
 
-// Run the served script on #releases, retaining the option values and row text.
+// Run the served script on #releases, including the shared GitHub sync status.
 function renderReleases(html: string) {
   const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   class Element {
@@ -253,7 +253,13 @@ function renderReleases(html: string) {
     disabled = false;
     onchange!: () => void;
     children: (Element | string)[] = [];
-    classList = { toggle() {} };
+    textContent = "";
+    title = "";
+    classes = new Set<string>();
+    classList = {
+      toggle: (name: string, on: boolean) =>
+        on ? this.classes.add(name) : this.classes.delete(name),
+    };
     setAttribute() {}
     querySelector() {
       return new Element();
@@ -288,6 +294,76 @@ function renderReleases(html: string) {
     get(id).children.map((o) => typeof o === "string" ? o : o.value);
   return { get, values };
 }
+
+test("a full project pause keeps its last import without aging the active projects", async () => {
+  const { panel, login, send } = setup();
+  await login();
+  const controls = panel.worker.controls;
+  const old = new Date(Date.now() - 3600000).toISOString();
+  panel.worker.q.db.run("INSERT INTO fetched VALUES(?,?)", [repo, old]);
+  controls.change(
+    new URLSearchParams("action=stop&scope=" + repo + "&revision=0"),
+    panel.repos,
+  );
+  const missing = renderReleases(await (await send("")).text()).get;
+  expect(missing("stamp").textContent).toBe("Sincronización parcial · 0/1 · 1 en pausa");
+  expect(missing("refresh").classes.has("stale-sync")).toBeTrue();
+
+  const imported: string[] = [];
+  for (const project of panel.scopes) {
+    await panel.metrics.sync(
+      project,
+      (async () => {
+        imported.push(project);
+        const pullRequests = { nodes: [], pageInfo: { hasNextPage: false } };
+        return Response.json({ data: { repository: { pullRequests } } });
+      }) as unknown as typeof fetch,
+      (r) => controls.stopped(r),
+    );
+  }
+  expect(imported).toEqual(["spoty-stats"]);
+  expect(panel.metrics.stamps()).toContainEqual({ repo, stamp: old });
+
+  const { get } = renderReleases(await (await send("")).text());
+  expect(get("stamp").textContent).toBe("Sincronizado ahora · 1 en pausa");
+  expect(get("refresh").classes.has("stale-sync")).toBeFalse();
+  expect(get("refresh").title).toContain(repo + " · En pausa");
+  get("repo").value = repo;
+  get("repo").onchange();
+  expect(get("stamp").textContent).toBe("Sincronización en pausa");
+  expect(get("refresh").classes.has("stale-sync")).toBeFalse();
+  get("repo").value = "spoty-stats";
+  get("repo").onchange();
+  expect(get("stamp").textContent).toBe("Sincronizado ahora");
+  expect(get("refresh").title).not.toContain(repo);
+});
+
+test("missing and stale imports still warn during a review pause, but not a global stop", async () => {
+  const { panel, login, send } = setup();
+  await login();
+  const controls = panel.worker.controls;
+  const status = async () => renderReleases(await (await send("")).text()).get;
+  controls.change(new URLSearchParams("action=pause&revision=0"), panel.repos);
+  const db = panel.worker.q.db;
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  let get = await status();
+  expect(get("stamp").textContent).toBe("Sincronización parcial · 1/2");
+  expect(get("refresh").classes.has("stale-sync")).toBeTrue();
+  db.run("INSERT INTO fetched VALUES(?,?)", [
+    "spoty-stats",
+    new Date(Date.now() - 3600000).toISOString(),
+  ]);
+  get = await status();
+  expect(get("stamp").textContent).toBe("Sincronizado hace 1 h");
+  expect(get("refresh").classes.has("stale-sync")).toBeTrue();
+  controls.change(
+    new URLSearchParams("action=stop&scope=*&revision=1"),
+    panel.repos,
+  );
+  get = await status();
+  expect(get("stamp").textContent).toBe("Sincronización en pausa");
+  expect(get("refresh").classes.has("stale-sync")).toBeFalse();
+});
 
 test("Releases keeps Loop projects visible and selectable without enabling publication", async () => {
   const { login, send } = setupWithLoops([repo, ownRepo]);
