@@ -4,7 +4,7 @@ import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
 const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
-const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("processing.js") + uiText("panel.js");
+const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("processing.js") + uiText("resolution.js") + uiText("conflicts.js") + uiText("unblock.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -94,6 +94,8 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               <option value="">Todos</option><option value="active">En curso</option>
               <option value="hold">Inspección manual</option><option value="done">Integrado</option>
               <option value="recovering">Recuperación en cola</option>
+              <option value="observing">En observación</option>
+              <option value="discarded">Descartado</option>
               <option value="waiting">En espera automática</option>
               <option value="requeued">En cola</option>
               <option value="retryQueued">Corrección en cola</option>
@@ -153,6 +155,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <strong id="processing-title">PRs sin integrar</strong>
       <span id="processing-capacity"></span>
     </div>
+    <button class="btn" id="unblock" aria-haspopup="dialog" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
     <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
   </section>
   <div class="flex" id="filter-bar" hidden><div class="filter-chips flex" id="filter-chips"></div><button class="text-link" id="clear" type="button">Limpiar filtros</button></div>
@@ -224,8 +227,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
   <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En Estado del servicio → Selector de modelos podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
-  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. Podés filtrar esos PRs por estado.</p>
+  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
   <p><strong>Nueva revisión</strong> encola el commit seleccionado para revisarlo por separado. El envío respeta las pausas, el cupo y los controles de integración.</p>
+  <p><strong>Resolver</strong> permite pedir a Astra una propuesta para un PR bloqueado, pasarlo a observación hasta que lo retomes o descartarlo cerrándolo en GitHub sin integrarlo.</p>
+  <p><strong>Desbloquear en lote</strong> reúne los PRs de todas las páginas que coinciden con los filtros. Si hay conflictos, revisá las propuestas antes de aplicarlas. Para los bloqueos de revisión, podés pedir una corrección a Astra y Opus o confirmar el cierre en GitHub. Consultá los descartados en <strong>Cerrados</strong>.</p>
   <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>
   <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>

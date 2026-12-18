@@ -2,9 +2,11 @@ import { allowed, type Item } from "./candidate";
 import type { API } from "./github";
 import { classifyReview, defaults, primaryTier } from "./review-model";
 import { maxBatchLines } from "./batch-limits";
+import { matchesUIEdit } from "./reviewed-ui";
 
 export type Patch = {
   filename: string;
+  sha?: string;
   status: string;
   patch: string;
   additions: number;
@@ -253,7 +255,8 @@ export function route(source: Source, attempt = 1, selector = defaults) {
   for (const f of [...files, ...concurrent]) {
     if (
       !paths.includes(f.filename) ||
-      !allowed(f.filename, repo) ||
+      (!allowed(f.filename, repo) &&
+        (concurrent.includes(f) || !matchesUIEdit(repo, item, f))) ||
       f.previous_filename ||
       !Number.isSafeInteger(f.additions) ||
       !Number.isSafeInteger(f.deletions) ||
