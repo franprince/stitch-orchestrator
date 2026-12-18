@@ -12,6 +12,7 @@
     "status": "bun src/service.ts status",
     "review": "bun src/main.ts review",
     "review:local": "bun --no-env-file tools/review-pr.ts",
+    "review:cloud": "bun --no-env-file tools/review-cloud.ts",
     "test": "bun test"
   },
   "dependencies": {

@@ -13,6 +13,7 @@ function sandbox(r = repo) {
     prs = new Map<number, any>();
   const writes: string[] = [];
   const changes = new Set<number>();
+  const runs: any[] = [];
   const base = { sha: hash("c") };
   function source(n: number, letter: string, paths = ["src/app.ts"]) {
     const p = {
@@ -68,6 +69,8 @@ function sandbox(r = repo) {
     if (path.startsWith("pulls?"))
       return [...prs.values()].filter((p) => p.state === "open");
     if (path === "branches/develop") return { commit: base };
+    if (path.startsWith("actions/runs?"))
+      return { total_count: runs.length, workflow_runs: runs };
     if (path.startsWith("git/matching-refs/")) return [];
     if (path.startsWith("pulls/")) {
       const n = Number(path.split("/")[1]);
@@ -103,11 +106,301 @@ function sandbox(r = repo) {
     files,
     prs,
     changes,
+    runs,
     source,
     original,
     base,
   };
 }
+
+const failedRun = {
+  id: 50182275271,
+  run_attempt: 1,
+  event: "pull_request",
+  path: ".github/workflows/ci.yml",
+  head_branch: "stitch/test-254",
+  head_sha: hash("a"),
+  pull_requests: [{ number: 254 }],
+  status: "completed",
+  conclusion: "failure",
+};
+
+test("a failed source check sends an isolated recovery to Opus for a fix", async () => {
+  const { worker, source, original, runs, calls, writes } = sandbox();
+  source(254, "a");
+  original([254]);
+  runs.push(failedRun);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].ci_fix).toMatchObject({
+    source_failures: [
+      { pr: 254, head_sha: hash("a"), run_id: failedRun.id, run_attempt: 1 },
+    ],
+  });
+  expect(worker.all()[0].review?.reasons).toContain("source-ci-failure");
+  expect(batchSummaries(worker.all())[0].items[0].failedRun).toBe(failedRun.id);
+  expect(writes).toEqual([]);
+});
+
+test("a new failed PR goes straight to a fix without dragging a sibling along", async () => {
+  const { worker, source, runs, calls, q } = sandbox();
+  source(253, "b", ["src/other.ts"]);
+  source(254, "a");
+  runs.push(failedRun);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items).toEqual([{ pr: 254, head_sha: hash("a") }]);
+  expect(calls[0].ci_fix.source_failures[0].run_id).toBe(failedRun.id);
+  expect(calls[0].previous_pr).toBeUndefined();
+  expect(q.list().find((i) => i.num === 253)?.state).toBe("queued");
+});
+
+test("manual reviews wait for the latest matching run and ignore stale or unrelated failures", async () => {
+  const { worker, source, runs, calls } = sandbox();
+  source(254, "a");
+  worker.requests.enqueue({ repo, num: 254, sha: hash("a") });
+  const current = { ...failedRun, id: failedRun.id + 1, status: "in_progress" };
+  runs.push(
+    failedRun,
+    current,
+    ...[
+      { path: ".github/workflows/other.yml" },
+      { head_sha: hash("b") },
+      { head_branch: "stitch/other" },
+      { event: "push" },
+      { pull_requests: [{ number: 253 }] },
+    ].map((fields) => ({ ...failedRun, id: current.id + 1, ...fields })),
+  );
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(0);
+  expect(worker.budget([repo]).used).toBe(0);
+  Object.assign(current, { status: "completed", conclusion: "skipped" });
+  // This fixture has only Opus credentials. Select it via the regular rules.
+  Object.assign(source(254, "a"), { mergeable: false });
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].ci_fix).toBeUndefined();
+});
+
+function returnedCommit(
+  worker: Worker,
+  b: Batch,
+  patch: string,
+  failed = hash("a"),
+) {
+  const api = worker.client(repo);
+  worker.client = () => async (path, method, data) => {
+    if (path.startsWith("git/matching-refs/"))
+      return [
+        { ref: "refs/heads/claude/stitch-" + b.id, object: { sha: hash("d") } },
+      ];
+    if (path === "commits/" + hash("d"))
+      return {
+        sha: hash("d"),
+        commit: {
+          message:
+            "Stitch-Result: " +
+            b.id +
+            " ok\nClaude-Session: https://claude.ai/code/session_new",
+        },
+        parents: [{ sha: b.base_sha }],
+        files: [{ filename: "src/app.ts", patch }],
+        stats: { total: 15 },
+      };
+    if (path.startsWith("compare/" + b.base_sha + "..." + failed))
+      return {
+        base_commit: { sha: b.base_sha },
+        files: [
+          { filename: "src/app.ts", patch: "@@ -1 +1 @@\n-old\n+broken" },
+        ],
+      };
+    if (path.startsWith("pulls?state=all")) return [];
+    if (path === "pulls" && method === "POST") return { number: 277 };
+    return api(path, method, data);
+  };
+}
+
+function checkingBatch(conclusion: "failure" | "success") {
+  const fixture = sandbox();
+  const { worker, source, base, runs } = fixture;
+  source(254, "a");
+  const candidate = source(277, "f");
+  candidate.head.ref = "claude/stitch-original";
+  Object.assign(candidate, { mergeable: true, mergeable_state: "clean" });
+  worker.save(
+    {
+      id: "original",
+      repo,
+      base_sha: base.sha,
+      pr: 277,
+      head: hash("f"),
+      started: Date.now(),
+      state: "checking",
+      attempt: 1,
+      reviewVerdict: "ok",
+      items: [
+        { pr: 254, head_sha: hash("a"), paths: ["src/app.ts"], lines: 15 },
+      ],
+    },
+    "checking",
+  );
+  const api = worker.client(repo);
+  worker.client = () => async (path, method, data) => {
+    if (path.includes("/check-runs")) {
+      // Exercise the last source check between a green candidate and the PUT.
+      if (conclusion === "success") runs.push(failedRun);
+      return {
+        check_runs: [
+          {
+            app: { id: 15368 },
+            name: "Verify",
+            status: "completed",
+            conclusion,
+          },
+        ],
+      };
+    }
+    return api(path, method, data);
+  };
+  return fixture;
+}
+
+test("a failed integration requests one correction and rejects a resubmitted patch", async () => {
+  const { worker, calls, writes } = checkingBatch("failure");
+  await worker.tick([repo]);
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    attempt: 2,
+    previous_pr: 277,
+    ci_fix: { source_failures: [] },
+  });
+  const [repair] = worker.all();
+  returnedCommit(worker, repair, "@@ -1 +1 @@\n-old\n+broken", hash("f"));
+  await worker.step(repair);
+  expect(repair.state).toBe("hold");
+  expect(repair.message).toContain("parche");
+  expect(repair.pr).toBeUndefined();
+  expect(writes).toEqual([]);
+});
+
+test("a late source failure stops a positive result before it opens an integration PR, even after restart", async () => {
+  const { worker, boot, source, original, runs, calls } = sandbox();
+  source(254, "a");
+  original([254]);
+  await worker.tick([repo]);
+  returnedCommit(worker, worker.all()[0], "@@ -1 +1 @@\n-old\n+broken");
+  runs.push(failedRun);
+  await worker.tick([repo]);
+  const [stopped] = worker.all();
+  expect(stopped.pr).toBeUndefined();
+  expect(stopped.state).toBe("retryQueued");
+  expect(stopped.reviewVerdict).toBeUndefined();
+  await boot().tick([repo]);
+  expect(calls).toHaveLength(2);
+  expect(calls[1].ci_fix.source_failures[0].pr).toBe(254);
+  expect(worker.all()[1].state).toBe("superseded");
+});
+
+test("an unchanged repair cannot open a PR and a corrected one must still pass CI", async () => {
+  for (const changed of [false, true]) {
+    const { worker, source, runs, calls } = sandbox();
+    source(254, "a");
+    runs.push(failedRun);
+    await worker.tick([repo]);
+    const [b] = worker.all();
+    returnedCommit(
+      worker,
+      b,
+      "@@ -2 +2 @@\n-old\n+" + (changed ? "fixed" : "broken"),
+    );
+    await worker.step(b);
+    expect(calls).toHaveLength(1);
+    expect(b.state).toBe(changed ? "checking" : "hold");
+    expect(b.pr).toBe(changed ? 277 : undefined);
+    if (!changed) expect(b.reviewVerdict).not.toBe("ok");
+  }
+});
+
+test("a repair covers only the failed run attempt it addressed and still needs green candidate CI", async () => {
+  for (const rerun of [false, true]) {
+    const { worker, boot, source, runs, calls, writes } = sandbox();
+    source(254, "a");
+    runs.push(failedRun);
+    await worker.tick([repo]);
+    const [b] = worker.all();
+    returnedCommit(worker, b, "@@ -1 +1 @@\n-old\n+fixed");
+    await worker.step(b);
+    const p = source(277, "d");
+    p.head.ref = "claude/stitch-" + b.id;
+    Object.assign(p, { mergeable: true, mergeable_state: "clean" });
+    const restarted = boot();
+    const api = restarted.client(repo);
+    let green = false;
+    restarted.client = () => async (path, method, data) => {
+      if (path === "commits/" + hash("d") + "/check-runs?per_page=100")
+        return {
+          check_runs: green
+            ? [
+                {
+                  app: { id: 15368 },
+                  name: "Verify",
+                  status: "completed",
+                  conclusion: "success",
+                },
+              ]
+            : [],
+        };
+      if (method === "PUT") {
+        writes.push(path);
+        return { merged: true };
+      }
+      return api(path, method, data);
+    };
+    await restarted.tick([repo]);
+    expect(restarted.all()[0].state).toBe("checking");
+    expect(writes).toEqual([]);
+    green = true;
+    if (rerun) runs[0] = { ...failedRun, run_attempt: 2 };
+    await restarted.tick([repo]);
+    expect(restarted.all()[0].state).toBe(rerun ? "retryQueued" : "closing");
+    expect(writes).toEqual(rerun ? [] : ["pulls/277/merge"]);
+    expect(calls).toHaveLength(1);
+  }
+});
+
+test("an inconclusive source run releases the worker and rechecks the same session", async () => {
+  const { worker, source, original, runs, calls } = sandbox();
+  source(254, "a");
+  original([254]);
+  await worker.tick([repo]);
+  returnedCommit(worker, worker.all()[0], "@@ -1 +1 @@\n-old\n+broken");
+  runs.push({ ...failedRun, conclusion: "cancelled" });
+  await worker.tick([repo]);
+  const [waiting] = worker.all();
+  expect(waiting.state).toBe("waiting");
+  expect(waiting.pr).toBeUndefined();
+  runs[0] = { ...failedRun, conclusion: "success" };
+  worker.save({ ...waiting, recoveryChecked: 0 }, "waiting", waiting.message);
+  await worker.tick([repo]);
+  expect(worker.all()[0]).toMatchObject({
+    id: waiting.id,
+    state: "checking",
+    pr: 277,
+  });
+  expect(calls).toHaveLength(1);
+});
+
+test("even green integration CI cannot merge past a newly failed source run", async () => {
+  const { worker, boot, calls, writes } = checkingBatch("success");
+  await worker.tick([repo]);
+  expect(writes).toEqual([]);
+  expect(worker.all()[0].state).toBe("retryQueued");
+  await boot().tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].previous_pr).toBe(277);
+  expect(calls[0].ci_fix.source_failures[0].pr).toBe(254);
+});
 
 test("split a historical mixed batch, using the new head and latest base, without reassigning its sibling", async () => {
   const { worker, boot, calls, source, original, writes, q, base } = sandbox();
