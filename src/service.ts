@@ -1,6 +1,8 @@
 import { mkdirSync } from "node:fs";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
+import { ownRepo, StitchLoops } from "./loop-api";
+import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy } from "./policy";
@@ -64,6 +66,17 @@ if (cmd === "release") {
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
+  if (token && panel.login.ready && enabled.length) {
+    const projects = [...new Set([...enabled.filter(workspace), ownRepo])];
+    panel.loops = new Loops(
+      worker.q.db,
+      projects,
+      new StitchLoops(token, workspace, stopped),
+      stopped,
+      panel.metrics,
+    );
+    panel.loops.poll();
+  }
   // Background work is independent from the two-minute release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
@@ -119,7 +132,8 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
-    void panel.metrics.poll(enabled, stopped);
+    // The additional Loop project is read-only in GitHub. It is never a batch target.
+    void panel.metrics.poll(panel.scopes, stopped);
     void releases.loadHistory(releaseRepos);
   }
   Bun.serve({

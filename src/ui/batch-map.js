@@ -1,6 +1,13 @@
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
+  if (b.cli)
+    return (
+      "Revisión individual por CLI. " +
+      (b.integrationSent || b.pr || b.inspected
+        ? "Integración con " + reviewModels[b.review.model] + "."
+        : "Elegí un PR para ver su revisión.")
+    );
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
   if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
@@ -63,7 +70,7 @@ function batchMap(b) {
       mapNode(
         "review",
         b.verdict,
-        reviewModels[b.review?.model] || "Sin registro",
+        modelName(b) || "Sin registro",
         icon("stitch"),
         verdicts[b.verdict || "unknown"][0],
       ),
@@ -101,7 +108,11 @@ function batchMap(b) {
         "",
         [
           others ? "Comparte lote con " + others : "Revisión individual",
-          item.classification ? selection(item.classification) : "Sin clasificar",
+          item.primary
+            ? cliDescription(item.primary)
+            : item.classification
+              ? selection(item.classification)
+              : "Sin clasificar",
           item.sha.slice(0, 7),
         ].join(" · "),
       ),

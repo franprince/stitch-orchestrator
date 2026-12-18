@@ -1,0 +1,207 @@
+import { expect, test } from "bun:test";
+import { type ReviewCall, reviewMode, reviewPR } from "./primary-review";
+import { claudeResult, reviewer } from "./review-cli";
+import { fromGitHub, route, type Source } from "./review-patch";
+
+const base = "a".repeat(40);
+const head = "b".repeat(40);
+function change(filename: string, a: string, b: string): Source {
+  return {
+    repo: "nihongo-renshuu",
+    base_sha: base,
+    item: { pr: 229, head_sha: head, paths: [filename], lines: 2 },
+    files: [
+      {
+        filename,
+        status: "modified",
+        patch: "@@ -1 +1 @@\n-" + a + "\n+" + b,
+        additions: 1,
+        deletions: 1,
+      },
+    ],
+    concurrent: [],
+  };
+}
+const code = change("src/example.ts", "return 1", "return 2");
+const style = change("app/globals.css", "a {color:red}", "a {color:blue}");
+
+test("only an explicitly configured repo opts in", () => {
+  const env = { NIHONGO_RENSHUU_REVIEW_MODE: "codex" };
+  expect(reviewMode("nihongo-renshuu", env)).toBe("codex");
+  expect(reviewMode("spoty-stats", env)).toBe("routine");
+  expect(() => reviewMode("x", { X_REVIEW_MODE: "typo" })).toThrow();
+  const { args } = reviewer("haiku");
+  expect(args[args.indexOf("--model") + 1]).toBe("haiku");
+  expect(() =>
+    claudeResult(
+      "haiku",
+      JSON.stringify({ result: "ok", modelUsage: { "claude-sonnet-5-5": {} } }),
+    ),
+  ).toThrow();
+});
+test("Haiku handles literal styles, copy and demonstrably mechanical edits", () => {
+  for (const [s, reason] of [
+    [style, "style"],
+    [change("src/a.tsx", '<p className="my-2">Go</p>', '<p className="my-3">Go</p>'), "style"],
+    [change("src/a.tsx", "<p>Seguir</p>", "<p>Continuar</p>"), "wording"],
+    [change("src/a.tsx", '<img alt="inicio" />', '<img alt="portada" />'), "wording"],
+    [change("src/locales/es.json", '"back": "Atrás {name}"', '"back": "Volver {name}"'), "wording"],
+    [change("docs/usage.md", "Texto", "Más texto"), "wording"],
+    [change("src/a.ts", "  return true", "    return true"), "mechanical"],
+    [change("src/a.ts", 'import { b, a } from "./a"', 'import { a, b } from "./a"'), "mechanical"],
+  ] as const)
+    expect(route(s)).toEqual({ model: "haiku", reasons: [reason] });
+});
+test("adding string translations is wording, changing a locale structure is not", () => {
+  const s = change("src/locales/ja.json", '"home": "ホーム"', '"home": "ホーム",');
+  s.files[0].patch = '@@ -1 +1,2 @@\n-"home": "ホーム"\n+"home": "ホーム",\n+"back": "戻る"';
+  s.files[0].additions = 2;
+  s.item.lines = 3;
+  expect(route(s).model).toBe("haiku");
+  s.files[0].patch = s.files[0].patch.replace('"戻る"', "42");
+  expect(route(s).model).toBe("codex");
+});
+test("multiline JSX copy is cheap unless an expression is introduced", () => {
+  const s = change("app/page.tsx", "日本語", "日本語 練習");
+  s.files[0].patch = "@@ -1,3 +1,3 @@\n <h1>\n-日本語\n+日本語 練習\n </h1>";
+  expect(route(s).model).toBe("haiku");
+  s.files[0].patch = s.files[0].patch.replace("日本語 練習", "{getTitle()}");
+  expect(route(s).model).toBe("codex");
+});
+test("mixed, sensitive-to-context or ambiguous changes never get the cheap route", () => {
+  const move = change("src/game.ts", "reset()", "reset()");
+  move.files[0].patch = "@@ -1,2 +1,2 @@\n-reset()\n save()\n+reset()";
+  for (const source of [
+    move,
+    code,
+    change("src/locales/es.json", '"one": "Uno"', '"two": "Dos"'),
+    change("src/locales/es.json", '"one": "Hola {name}"', '"one": "Hola"'),
+    change("src/a.tsx", "<p onClick={a}>A</p>", "<p onClick={b}>B</p>"),
+    change("src/a.tsx", "<p className={old} />", "<p className={next} />"),
+    change("src/a.ts", "const value = 'a  b'", "const value = 'a b'"),
+    change("app/theme.css", "p{}", "@import url(theme.css)"),
+    change("src/server/a.ts", "  f()", "    f()"),
+    change("src/a.test.ts", " f()", "  f()"),
+    { ...style, concurrent: style.files },
+    { ...style, item: { ...style.item, incomplete: true } },
+    { ...style, item: { ...style.item, conflict: true } },
+    {
+      ...style,
+      item: {
+        ...style.item,
+        lines: 4,
+        paths: [...style.item.paths, ...code.item.paths],
+      },
+      files: [...style.files, ...code.files],
+    },
+  ])
+    expect(route(source).model).toBe("codex");
+  expect(route(style, 2).model).toBe("codex");
+});
+test("truncated patches, path drift, renames and protected files stop before the CLI", async () => {
+  let calls = 0;
+  for (const source of [
+    change("src/auth.ts", "a", "b"),
+    { ...style, item: { ...style.item, lines: 1 } },
+    {
+      ...style,
+      files: [{ ...style.files[0], patch: "@@ -1,2 +1,2 @@\n-a\n+b" }],
+    },
+    {
+      ...style,
+      files: [{ ...style.files[0], previous_filename: "src/auth.ts" }],
+    },
+    { ...style, files: code.files },
+    { ...style, files: [] },
+  ])
+    await expect(
+      reviewPR(source, async () => {
+        calls++;
+        throw Error();
+      }),
+    ).rejects.toThrow();
+  expect(calls).toBe(0);
+});
+
+test("pinned comparisons limit evidence to reviewed files and exclude API metadata", async () => {
+  const fork = "c".repeat(40);
+  const seen: string[] = [];
+  const source = await fromGitHub(
+    async (path) => {
+      seen.push(path);
+      const first = seen.length === 1;
+      return {
+        base_commit: { sha: first ? base : fork },
+        merge_base_commit: { sha: fork },
+        files: first
+          ? [{ ...code.files[0], extra: "privateMetadata" }]
+          : [code.files[0], style.files[0]],
+      };
+    },
+    code.repo,
+    base,
+    code.item,
+  );
+  const result = await reviewPR(source, async (model, input) => {
+    expect(input).not.toContain("privateMetadata");
+    expect(input).not.toContain(style.files[0].filename);
+    expect(input).toContain('"concurrent":[{"filename":"src/example.ts"');
+    return {
+      model,
+      durationMs: 1,
+      review: JSON.stringify({ verdict: "ok", reason: "checked", path: "" }),
+    };
+  });
+  expect(seen).toEqual([
+    "compare/" + base + "..." + head + "?per_page=1",
+    "compare/" + fork + "..." + base + "?per_page=1",
+  ]);
+  expect(result.verdict).toBe("ok");
+  expect(result.validation).toBeUndefined();
+});
+test("both primaries require independent explicit Opus confirmation with the same evidence", async () => {
+  for (const s of [style, code]) {
+    for (const [decision, outcome] of [
+      ["confirm", "blocked"],
+      ["dismiss", "ok"],
+      ["uncertain", "manual"],
+    ] as const) {
+      const calls: string[] = [];
+      let evidence = "";
+      const call: ReviewCall = async (model, input) => {
+        calls.push(model);
+        if (model === "opus") {
+          expect(input).toContain(evidence);
+          expect(input).toContain("riesgo verificable");
+        } else evidence = input.split("\n").at(-1)!;
+        return {
+          model,
+          durationMs: 1,
+          review: JSON.stringify({
+            verdict: model === "opus" ? decision : "block",
+            path: s.item.paths[0],
+            reason: "riesgo verificable",
+          }),
+        };
+      };
+      const result = await reviewPR(s, call);
+      expect(calls).toEqual([s === style ? "haiku" : "codex", "opus"]);
+      expect(result.validation?.verdict).toBe(decision);
+      expect(result.verdict).toBe(outcome);
+    }
+  }
+});
+test("unstructured, mismatched and malformed decisions fail closed", async () => {
+  for (const review of [
+    "OK",
+    "BLOQUEAR",
+    "{}",
+    '{"verdict":"ok","reason":"","path":""}',
+    '{"verdict":"block","reason":"bad","path":"other"}',
+    '{"verdict":"confirm","path":"src/example.ts","reason":"ok"}',
+  ]) {
+    await expect(
+      reviewPR(code, async (model) => ({ model, durationMs: 1, review })),
+    ).rejects.toThrow();
+  }
+});

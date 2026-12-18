@@ -65,7 +65,7 @@ export async function integrationReady(api: API, b: Batch) {
 
 // Retry known validation failures using only current source PRs. Never replay
 // a timeout with an unknown dispatch outcome or accept a mismatched result.
-function recoverable(b: Batch) {
+export function recoverable(b: Batch) {
   const m = b.message ?? "";
   return (
     [
@@ -117,7 +117,17 @@ async function assess(api: API, b: Batch, history: Batch[], pr: number): Promise
       status: "skipped",
       reason: "Esta revisión ya se integró.",
     };
-  if (prior.some((x) => x.isolatedFrom) || (same && !recoverable(b)) || (!same && prior.length))
+  // A sibling's confirmed blocker must neither requeue the blocked SHA
+  // nor strand a separately approved PR in the same batch.
+  const approvedSibling =
+    !b.session &&
+    b.primaryReviews?.some((r) => r.verdict !== "ok") &&
+    b.primaryReviews.some((r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok");
+  if (
+    prior.some((x) => x.isolatedFrom) ||
+    (same && !approvedSibling && !recoverable(b)) ||
+    (!same && prior.length)
+  )
     return {
       pr,
       sha,

@@ -53,12 +53,14 @@
         "globals": [
           "active",
           "button",
+          "cliDescription",
           "div",
           "el",
           "icon",
           "join",
           "levels",
           "link",
+          "modelName",
           "nodeStatus",
           "otherPRs",
           "progress",
@@ -79,9 +81,41 @@
       }
     },
     {
+      "includes": ["src/ui/loops.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "ago",
+          "badge",
+          "button",
+          "data",
+          "date",
+          "div",
+          "el",
+          "fields",
+          "githubRepo",
+          "icon",
+          "link",
+          "notice",
+          "refresh",
+          "selectedRepo",
+          "showDetail",
+          "span",
+          "time"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
-        "globals": ["batchMap", "data"]
+        "globals": ["batchMap", "createLoopPanel", "data"]
       },
       "linter": {
         "rules": {

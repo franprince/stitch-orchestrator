@@ -2,7 +2,14 @@ import { readFileSync } from "node:fs";
 import { mark } from "./art";
 
 export const uiText = (
-  file: "common.css" | "panel.css" | "panel.js" | "batch-map.css" | "batch-map.js",
+  file:
+    | "common.css"
+    | "panel.css"
+    | "panel.js"
+    | "batch-map.css"
+    | "batch-map.js"
+    | "loops.css"
+    | "loops.js",
 ) => readFileSync(import.meta.dir + "/" + file, "utf8");
 const common = uiText("common.css");
 

@@ -18,11 +18,15 @@ import {
 } from "./candidate";
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
+import { type PrimaryReview, type ReviewCall, reviewMode, reviewPR } from "./primary-review";
 import { collect, fullName as name, type Queue, type Repo, targets } from "./queue";
 import { quota, ReviewControls } from "./quota";
 import { type TestProof, verifyTest } from "./recovery";
+import { runCLI } from "./review-cli";
 import { backendPath, classifyReview, inspectionOnly, reviewCredentials } from "./review-model";
-import { blockedReview, classifyPR } from "./review-report";
+import { fromGitHub } from "./review-patch";
+import { blockedReview, classifyPR, rejectionLabel } from "./review-report";
+import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 
 export { allowed, eligible } from "./candidate";
 export type Batch = {
@@ -31,6 +35,7 @@ export type Batch = {
   base_sha: string;
   items: Item[];
   review?: ReturnType<typeof classifyReview>;
+  primaryReviews?: PrimaryReview[];
   reviewVerdict?: "ok" | "blocked";
   attempt: number;
   started: number;
@@ -43,9 +48,14 @@ export type Batch = {
   proof?: TestProof;
   recoveredFrom?: string;
   isolatedFrom?: string;
+  manual?: boolean;
   recovery?: Resolution[];
   recoveryChecked?: number;
 };
+type Plan = Pick<
+  Batch,
+  "repo" | "base_sha" | "items" | "proof" | "recoveredFrom" | "isolatedFrom" | "manual"
+>;
 
 import { actionsGate, checks } from "./ci";
 
@@ -105,6 +115,7 @@ export function status(repo: Repo, runs: any[]) {
 }
 export class Worker {
   readonly controls: ReviewControls;
+  readonly requests: ReviewRequests;
   budget(repos: Repo[]) {
     return quota(this.all(), repos, Date.now(), this.controls.read(), this.controls.stops());
   }
@@ -113,8 +124,10 @@ export class Worker {
     public client: (r: Repo) => API = github,
     public request: typeof fetch = fetch,
     private env: Record<string, string | undefined> = process.env,
+    private cli: ReviewCall = runCLI,
   ) {
     this.controls = new ReviewControls(q.db);
+    this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.exec("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
   }
@@ -283,7 +296,9 @@ export class Worker {
         continue;
       const individual = inspectionOnly(item);
       if (individual && items.length) continue;
-      for (const path of item.paths) seen.add(path);
+      item.paths.forEach((path) => {
+        seen.add(path);
+      });
       lines += item.lines;
       items.push(item);
       if (items.length >= batchSize || individual) break;
@@ -301,9 +316,48 @@ export class Worker {
       items,
     };
   }
-  private async isolatedPlan(r: Repo) {
+  private async individualPlan(request: ReviewRequest, parent: Batch | undefined, manual: boolean) {
+    const { repo, num, sha } = request;
+    const api = this.client(repo);
+    const reject = (message: string) => {
+      if (manual) this.requests.reject(request, message);
+    };
+    if (parent && !(await integrationReady(api, parent)))
+      return reject("La integración original no se puede reemplazar.");
+    const { rows, integrating } = await this.openPRs(repo, api, parent?.pr);
+    this.q.replace(repo, rows);
+    if (integrating) return;
+    const stale = "El PR cambió o ya no está disponible para develop.";
+    if (!rows.some((p) => p.number === num && p.head.sha === sha && !p.draft)) return reject(stale);
+    const source = await inspectSource(api, repo, num, sha);
+    if ("reason" in source) return reject(source.reason);
+    const { item } = source;
+    if (parent && inspectionOnly(item)) return reject("Este cambio requiere inspección manual.");
+    if (await changesRequested(api, num)) return reject("GitHub registra cambios solicitados.");
+    const base_sha = (await api("branches/develop")).commit.sha;
+    const latest = await api("pulls/" + num);
+    if (!eligible(latest, repo, sha)) return reject(stale);
+    if (manual && latest.labels?.some(rejectionLabel))
+      return reject("GitHub registra una etiqueta de rechazo.");
+    if (latest.mergeable === false || latest.mergeable_state === "dirty") item.conflict = true;
+    return { repo, base_sha, items: [item], isolatedFrom: parent?.id, manual };
+  }
+
+  private async nextPlan(r: Repo): Promise<Plan | undefined> {
     const history = this.all();
-    const api = this.client(r);
+    const requests = this.requests.pending(r);
+    for (const request of requests) {
+      const target = reviewTarget(history, request);
+      if (!target) {
+        this.requests.reject(request, "El PR ya no admite una nueva revisión.");
+        continue;
+      }
+      // Reconciliation records all siblings before we link a new attempt.
+      if (target.parent && !target.parent.recovery) continue;
+      const plan = await this.individualPlan(request, target.parent, true);
+      if (plan) return plan;
+    }
+    // An integration blocking a manual request may itself need recovery.
     // Prefer the unaffected sibling of a mixed batch, then the oldest recovery.
     const queue = history
       .filter((b) => b.repo === r && b.state === "recovering")
@@ -318,26 +372,118 @@ export class Worker {
       )
       .sort((a, b) => Number(a.changed) - Number(b.changed) || a.b.started - b.b.started);
     for (const { b, row } of queue) {
-      if (!row.sha || !(await integrationReady(api, b))) continue;
-      const { rows, integrating } = await this.openPRs(r, api, b.pr);
-      this.q.replace(r, rows);
+      if (!row.sha || requests.some((x) => x.num === row.pr)) continue;
+      const plan = await this.individualPlan({ repo: r, num: row.pr, sha: row.sha }, b, false);
+      if (plan) return plan;
+    }
+    if (!requests.length) return this.plan(r);
+  }
+
+  // Called inside the same write transaction that reserves the session.
+  private claimIndividual(b: Batch, request?: ReviewRequest) {
+    const history = this.all();
+    if (
+      b.items.length !== 1 ||
+      history.some((x) => active.includes(x.state) && !this.controls.stopped(x.repo))
+    )
+      throw Error("Review already claimed");
+
+    if (request) {
+      const target = reviewTarget(history, request);
+      if (!target || target.parent?.id !== b.isolatedFrom) throw Error("Review target changed");
+      this.requests.claim(request);
+    }
+    if (!b.isolatedFrom) return;
+
+    const parent = history.find((x) => x.repo === b.repo && x.id === b.isolatedFrom);
+    const item = b.items[0];
+    const row = parent?.recovery?.find((x) => x.pr === item.pr);
+    if (!parent || !row) throw Error("Recovery already claimed");
+    if (!request) {
+      const repeated = history.some(
+        (x) =>
+          x.repo === b.repo &&
+          x.isolatedFrom &&
+          x.items.some((i) => i.pr === item.pr && i.head_sha === item.head_sha),
+      );
       if (
-        integrating ||
-        !rows.some((p) => p.number === row.pr && p.head.sha === row.sha && !p.draft)
+        parent.state !== "recovering" ||
+        row.status !== "queued" ||
+        row.sha !== item.head_sha ||
+        repeated
       )
-        continue;
-      const { item } = await inspectSource(api, r, row.pr, row.sha);
-      if (!item || inspectionOnly(item) || (await changesRequested(api, item.pr))) continue;
-      const base_sha = (await api("branches/develop")).commit.sha;
-      if (!eligible(await api("pulls/" + item.pr), r, item.head_sha)) continue;
-      return { repo: r, base_sha, items: [item], isolatedFrom: b.id };
+        throw Error("Recovery already claimed");
+    }
+    this.recordRecovery(
+      parent,
+      parent.recovery!.map((x) =>
+        x === row
+          ? {
+              ...x,
+              sha: item.head_sha,
+              status: "sent",
+              next: b.id,
+              reason: "Revisión individual iniciada.",
+            }
+          : x,
+      ),
+    );
+  }
+
+  // CLI decisions apply to individual immutable PRs. A positive review is
+  // never a substitute for the integrator's correlated commit or the CI gate.
+  private async reviewSources(b: Batch) {
+    const api = this.client(b.repo);
+    const reviews = b.primaryReviews!;
+    const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
+    try {
+      for (const item of b.items) {
+        const source = await fromGitHub(api, b.repo, b.base_sha, item);
+        const review = await reviewPR(
+          source,
+          (model, input) => {
+            if (stopped()) throw Error("paused");
+            return this.cli(model, input);
+          },
+          b.attempt,
+        );
+        reviews.push(review);
+        this.save(b, "awaiting");
+      }
+      const blocked = reviews.filter((r) => r.verdict === "blocked");
+      if (blocked.length) {
+        b.reviewVerdict = "blocked";
+        this.save(
+          b,
+          "hold",
+          "Opus confirmó el bloqueo de " + blocked.map((r) => "#" + r.pr).join(", ") + ".",
+        );
+        return false;
+      }
+      if (reviews.some((r) => r.verdict !== "ok")) {
+        this.save(b, "hold", "Revisión pendiente de comprobación manual.");
+        return false;
+      }
+      if (!(await this.fresh(b, api))) {
+        this.save(b, "hold", "Inputs changed");
+        return false;
+      }
+      if (stopped()) throw Error("paused");
+      return true;
+    } catch {
+      // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
+      this.save(
+        b,
+        "hold",
+        stopped()
+          ? "Revisión interrumpida por una pausa."
+          : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
+      );
+      return false;
     }
   }
 
-  async launch(
-    plan: Pick<Batch, "repo" | "base_sha" | "items" | "proof" | "recoveredFrom" | "isolatedFrom">,
-    previous_pr?: number,
-  ) {
+  async launch(plan: Plan, previous_pr?: number) {
     if (this.controls.stopped(plan.repo)) return;
     const b: Batch = {
       ...plan,
@@ -356,9 +502,22 @@ export class Worker {
       b.review.model = "opus";
       b.review.reasons.push("isolated-recovery");
     }
-    const { id, token } = reviewCredentials(b.repo, b.review.model, this.env);
+    const request =
+      b.manual && !previous_pr && !b.recoveredFrom
+        ? { repo: b.repo, num: b.items[0].pr, sha: b.items[0].head_sha }
+        : undefined;
+    let credentials: ReturnType<typeof reviewCredentials>;
+    try {
+      credentials = reviewCredentials(b.repo, b.review.model, this.env);
+    } catch (error) {
+      if (request) this.requests.reject(request, "Falta configurar la rutina de Claude.");
+      throw error;
+    }
+    const { id, token } = credentials;
+    if (reviewMode(b.repo, this.env) === "codex" && !b.items.some(inspectionOnly))
+      b.primaryReviews = [];
     console.log(
-      "Review",
+      b.primaryReviews ? "CLI review · integration routine" : "Review",
       b.repo,
       b.id,
       b.review.model,
@@ -368,39 +527,8 @@ export class Worker {
     );
     this.q.db
       .transaction(() => {
-        if (b.isolatedFrom && !previous_pr) {
-          const history = this.all();
-          const parent = history.find((x) => x.repo === b.repo && x.id === b.isolatedFrom);
-          const item = b.items[0];
-          const row = parent?.recovery?.find((x) => x.pr === item.pr);
-          if (
-            parent?.state !== "recovering" ||
-            b.items.length !== 1 ||
-            history.some((x) => active.includes(x.state) && !this.controls.stopped(x.repo)) ||
-            row?.status !== "queued" ||
-            row.sha !== item.head_sha ||
-            history.some(
-              (x) =>
-                x.repo === b.repo &&
-                x.isolatedFrom &&
-                x.items.some((i) => i.pr === item.pr && i.head_sha === item.head_sha),
-            )
-          )
-            throw Error("Recovery already claimed");
-          this.recordRecovery(
-            parent,
-            parent.recovery!.map((x) =>
-              x === row
-                ? {
-                    ...x,
-                    status: "sent",
-                    next: b.id,
-                    reason: "Revisión individual iniciada.",
-                  }
-                : x,
-            ),
-          );
-        }
+        if ((request || b.isolatedFrom) && !previous_pr && !b.recoveredFrom)
+          this.claimIndividual(b, request);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.all().find((x) => x.id === b.recoveredFrom);
           if (prior?.state !== "requeued") throw Error("Recovery already claimed");
@@ -415,6 +543,7 @@ export class Worker {
         this.save(b, "awaiting");
       })
       .immediate();
+    if (b.primaryReviews && !(await this.reviewSources(b))) return;
     const text = JSON.stringify({
       mode: "batch",
       repository: name(b.repo),
@@ -424,7 +553,19 @@ export class Worker {
       items: b.items.map(({ pr, head_sha }) => ({ pr, head_sha })),
       attempt: b.attempt,
       previous_pr,
-      ...(b.isolatedFrom
+      ...(b.primaryReviews
+        ? {
+            primary_review: b.primaryReviews.map((r) => ({
+              pr: r.pr,
+              reviewer: r.reviewer,
+              validated_by_opus: !!r.validation,
+              verdict: r.verdict,
+            })),
+            integration:
+              "Revisión primaria completada. Preparar el commit de integración con las verificaciones habituales. Mantener el protocolo de resultado y bloquear si la integración no es segura.",
+          }
+        : {}),
+      ...(b.isolatedFrom || b.manual
         ? {
             recovery:
               "Revisar este PR por separado sobre el base_sha indicado. Resolver conflictos dentro de los archivos del PR. No agregar archivos ni reutilizar resultados anteriores. Si no es posible, devolver blocked.",
@@ -460,8 +601,10 @@ export class Worker {
       if (!parent || !(await integrationReady(api, parent))) return false;
     }
     for (const i of b.items) {
-      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha)) return false;
-      if (b.isolatedFrom && (await changesRequested(api, i.pr))) return false;
+      const source = await api("pulls/" + i.pr);
+      if (!eligible(source, b.repo, i.head_sha)) return false;
+      if (b.manual && source.labels?.some(rejectionLabel)) return false;
+      if ((b.isolatedFrom || b.manual) && (await changesRequested(api, i.pr))) return false;
     }
     return true;
   }
@@ -549,8 +692,17 @@ export class Worker {
                 (b.proof.kind ?? "manual") +
                 ")"
               : "") +
+            (b.primaryReviews
+              ? "\nRevisión · " +
+                b.primaryReviews
+                  .map((r) => "#" + r.pr + " " + r.reviewer + (r.validation ? " + Opus" : ""))
+                  .join(", ")
+              : "") +
             (b.review
-              ? "\nReview · " + b.review.model + " · " + (b.review.reasons.join(", ") || "standard")
+              ? (b.primaryReviews ? "\nIntegración · " : "\nReview · ") +
+                b.review.model +
+                " · " +
+                (b.review.reasons.join(", ") || "standard")
               : "") +
             "\n\n" +
             b.items.map((i) => "#" + i.pr + " " + i.head_sha).join("\n"),
@@ -630,6 +782,7 @@ export class Worker {
           proof: b.proof,
           recoveredFrom: b.recoveredFrom,
           isolatedFrom: b.isolatedFrom,
+          manual: b.manual,
         },
         b.pr,
       );
@@ -772,8 +925,16 @@ export class Worker {
         );
         if (pending?.state === "retryQueued") return await this.step(pending, true, participants);
         if (!pending?.proof) {
-          const plan = (await this.isolatedPlan(r)) ?? (await this.plan(r));
+          const plan = await this.nextPlan(r);
           if (!plan) continue;
+          // A request may arrive while the ordinary planner is reading GitHub.
+          if (
+            !plan.manual &&
+            this.requests
+              .pending(r)
+              .some((x) => plan.items.some((i) => i.pr === x.num && i.head_sha === x.sha))
+          )
+            return;
           const latest = this.budget(participants);
           if (!latest.order.includes(r) || plan.items.length > latest.batchSize) return;
           await this.launch(plan);
@@ -795,6 +956,8 @@ export class Worker {
           items: b.items,
           proof: b.proof,
           recoveredFrom: b.id,
+          isolatedFrom: b.isolatedFrom,
+          manual: b.manual,
         });
         return;
       } catch (error) {

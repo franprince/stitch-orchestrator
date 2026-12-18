@@ -569,7 +569,7 @@ dialog select {
   grid-template-columns: minmax(170px, 0.94fr) minmax(0, 3.65fr) 117px 24px;
 }
 .pr-row {
-  grid-template-columns: minmax(0, 1fr) 95px 322px 158px 88px 22px;
+  grid-template-columns: minmax(0, 1fr) 118px 322px 158px 88px 22px;
   min-height: 80px;
   column-gap: 16px;
 }
@@ -714,6 +714,9 @@ time {
   letter-spacing: 0;
 }
 .source.stale .truncate {
+  color: var(--orange);
+}
+.source.conflict :is(.icon, strong) {
   color: var(--orange);
 }
 .truncate {
@@ -953,6 +956,29 @@ time {
 }
 .pr-row .flex {
   min-width: 0;
+}
+.pr-assignment {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+}
+.review-action,
+.input-pr .review-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 550;
+}
+.review-action .icon {
+  width: 14px;
+  height: 14px;
+}
+.review-action.queued {
+  color: var(--blue);
+}
+dialog .review-action {
+  margin-top: 16px;
 }
 .association {
   display: grid;
@@ -1519,7 +1545,7 @@ dialog .orange {
   }
   .pr-row {
     column-gap: 10px;
-    grid-template-columns: minmax(0, 1fr) 90px 295px 135px 80px 21px;
+    grid-template-columns: minmax(0, 1fr) 116px 295px 135px 80px 21px;
   }
   .pr-review {
     gap: 4px;
@@ -1615,7 +1641,7 @@ dialog .orange {
     gap: 13px;
   }
   .pr-row {
-    grid-template-columns: minmax(0, 1fr) 90px 145px 90px 24px;
+    grid-template-columns: minmax(0, 1fr) 116px 145px 90px 24px;
   }
   .pr-row .pr-review {
     display: flex;
