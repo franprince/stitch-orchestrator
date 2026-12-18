@@ -82,6 +82,87 @@ test("private data and manual releases require authentication, same origin and C
   expect((await send("/release", data)).status).toBe(403);
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
+test("only an authenticated owner can queue one review of the displayed commit", async () => {
+  const { panel, send, login } = setup();
+  const sha = "a".repeat(40);
+  const row = {
+    repo,
+    num: 24,
+    sha,
+    state: "OPEN",
+    base: "develop",
+    updated: "2026-12-18",
+    draft: false,
+    conflict: true,
+    rejected: false,
+  };
+  const save = (fields = {}) =>
+    panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      row.num,
+      JSON.stringify({ ...row, ...fields }),
+    ]);
+  save();
+  const form = { repo, pr: "24", sha, csrf: "", batch: "" };
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  expect((await send("/review", form)).status).toBe(403);
+  await login();
+  form.csrf = (await (await send("/data")).json()).csrf;
+  expect((await send("/review", form, "null")).status).toBe(403);
+  expect((await send("/review", { ...form, csrf: "bad" })).status).toBe(403);
+  panel.batchRepos = [repo];
+  for (const invalid of [
+    { pr: "0" },
+    { pr: "24.0" },
+    { sha: "a" },
+    { repo: "spoty-stats" },
+  ])
+    expect((await send("/review", { ...form, ...invalid })).status).toBe(400);
+  for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }, { batch: "old" }])
+    expect((await send("/review", { ...form, ...stale })).status).toBe(409);
+  for (const fields of [
+    { draft: true },
+    { state: "CLOSED" },
+    { state: "MERGED" },
+    { base: "main" },
+    { rejected: true },
+  ]) {
+    save(fields);
+    expect((await send("/review", form)).status).toBe(409);
+  }
+  save();
+  const change = (s: string) =>
+    panel.worker.controls.change(new URLSearchParams(s), [repo]);
+  change("action=pause&revision=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=resume&revision=1&limit=6&cap." + repo + "=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=save&revision=2&limit=6&cap." + repo + "=");
+  change("action=stop&scope=" + repo + "&revision=3");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=start&scope=" + repo + "&revision=4");
+  expect(wakes).toBe(0);
+  expect(panel.worker.requests.pending(repo)).toEqual([]);
+  const response = await send("/review", form);
+  expect(response.headers.get("content-type")).toContain("application/json");
+  const { csrf, result } = await response.json();
+  expect(result).toBe("queued");
+  expect((await send("/review", form)).status).toBe(403);
+  expect((await send("/review", { ...form, csrf })).status).toBe(409);
+  expect(wakes).toBe(1);
+  expect(panel.worker.all()).toEqual([]);
+  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([
+    { repo, num: 24, sha },
+  ]);
+  expect(panel.snapshot(csrf).rows[0]).toMatchObject({
+    conflict: true,
+    reviewAction: { status: "queued" },
+  });
+});
+
 test("updated refs, reviews and rejected PRs use independent signals", () => {
   const p = {
     headRefOid: "123",

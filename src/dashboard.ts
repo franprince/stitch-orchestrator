@@ -3,9 +3,10 @@ import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
 import { Metrics, classify, batchSummaries } from "./metrics";
+import { reviewTarget } from "./review-requests";
 import { dashboardPage, loginPage } from "./page";
 import type { Releases } from "./releases";
-import type { Worker } from "./worker";
+import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
 import type { Loops } from "./loops";
 
@@ -32,6 +33,60 @@ export class Dashboard {
   ) {
     this.metrics = new Metrics(worker.q.db);
   }
+  private reviewRows(history: Batch[]) {
+    const rows = this.metrics.rows().filter((r) => this.repos.includes(r.repo));
+    const controls = this.worker.controls;
+    const { paused, caps } = controls.read();
+    const action = (row: ReturnType<typeof classify>[number]) => {
+      if (
+        row.state !== "OPEN" ||
+        row.integrated ||
+        row.draft ||
+        row.rejected ||
+        row.base !== "develop" ||
+        !this.batchRepos.includes(row.repo)
+      )
+        return;
+      const target = reviewTarget(history, row);
+      if (!target) return;
+      const request = this.worker.requests.get(row);
+      const recovery = target.parent?.recovery?.find((i) => i.pr === row.num);
+      if (
+        request?.error === null ||
+        (recovery?.status === "queued" && recovery.sha === row.sha)
+      )
+        return { status: "queued" };
+      if (paused || controls.stopped(row.repo) || caps[row.repo] === 0)
+        return { status: "paused" };
+      return { status: "ready", error: request?.error };
+    };
+    return classify(rows, history).map((row) => ({
+      ...row,
+      reviewAction: action(row),
+    }));
+  }
+  requestReview(form: URLSearchParams) {
+    const repo = form.get("repo") ?? "";
+    const num = form.get("pr") ?? "";
+    const sha = form.get("sha") ?? "";
+    if (
+      !this.repos.includes(repo) ||
+      !this.batchRepos.includes(repo) ||
+      !/^[1-9]\d*$/.test(num) ||
+      !Number.isSafeInteger(Number(num)) ||
+      !/^[a-f0-9]{40}$/.test(sha)
+    )
+      return "invalid";
+    const row = this.reviewRows(this.worker.all()).find(
+      (r) => r.repo === repo && r.num === Number(num) && r.sha === sha,
+    );
+    if (
+      row?.reviewAction?.status !== "ready" ||
+      (row.batchId ?? "") !== (form.get("batch") ?? "")
+    )
+      return "stale";
+    return this.worker.requests.enqueue(row) ? "queued" : "stale";
+  }
   snapshot(csrf: string) {
     const enabled = new Set<string>(this.repos);
     const recent = this.releases.list().filter((r) => enabled.has(r.repo));
@@ -41,10 +96,7 @@ export class Dashboard {
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
     return {
-      rows: classify(
-        this.metrics.rows().filter((r) => enabled.has(r.repo)),
-        history,
-      ),
+      rows: this.reviewRows(history),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
       quota: this.worker.budget(this.batchRepos),
@@ -162,6 +214,15 @@ export class Dashboard {
       return respond("", 403);
     const form = new URLSearchParams(await req.text());
     if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
+    if (path === "/dashboard/review") {
+      const result = this.requestReview(form);
+      if (result === "invalid") return respond("", 400);
+      if (result === "stale") return respond("", 409);
+      session.csrf = random();
+      this.wake();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json({ result, csrf: session.csrf }, { headers });
+    }
     if (path === "/dashboard/loops") {
       if (!this.loops) return respond("", 503);
       const result = this.loops.change(form);

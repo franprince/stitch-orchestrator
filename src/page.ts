@@ -92,6 +92,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label>Estado del PR
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
+                <option value="conflict">Con conflictos</option>
                 <option value="draft">Borrador</option><option value="closed">Cerrado</option>
               </select>
             </label>
@@ -184,7 +185,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>El orquestador elige Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Claude revisa el lote y prepara un commit. Stitch valida el resultado y verifica que los commits originales no hayan cambiado antes de abrir el PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Las revisiones repetidas esperan un nuevo commit y los cambios sensibles requieren inspección.</p>
+      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Cada día a las 23:00 de Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
@@ -194,6 +195,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
   <p>El modelo corresponde a la rutina de Claude elegida para el lote completo. Varios PRs estándar pueden ir a Opus por su tamaño combinado o por un reintento. La rutina no informa la versión exacta ejecutada.</p>
   <p>El veredicto se comparte entre los PRs de ese intento. Solo un bloqueo explícito de Claude aparece como «Bloqueado». El CI, la revisión de GitHub y el merge se muestran aparte.</p>
+  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. Podés filtrar esos PRs por estado.</p>
+  <p><strong>Nueva revisión</strong> encola el commit seleccionado para que Claude lo revise por separado. El envío consume una sesión y respeta las pausas, el cupo y los controles de integración.</p>
   <h3>Cómo se cuentan los PRs</h3>
   <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
   <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>

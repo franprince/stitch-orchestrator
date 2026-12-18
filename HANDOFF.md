@@ -1,5 +1,9 @@
 # Handoff · 18 de diciembre de 2026
 
+## Conflictos y revisiones manuales
+
+En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** solicita una revisión individual sobre el SHA mostrado. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.
+
 ## Loops del panel · 18 de diciembre
 
 Se verificó la creación de una tarea con el ID corto de una solución y se comprobó su asociación en Google. La prueba abrió el PR #1 a develop. Se iniciaron las otras 33 sugerencias del orquestador, una tarea por sugerencia. El inventario posterior confirmó 34 asociaciones distintas. No reenviar esas solicitudes. La selección de nuevas propuestas desde el panel es manual.

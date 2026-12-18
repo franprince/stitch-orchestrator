@@ -275,17 +275,19 @@ function sourceLabel(batch, item) {
 }
 function source(batch, item) {
   const { changed, label } = sourceLabel(batch, item);
+  const conflict = !changed && byPR.get(key(batch.repo, item.pr))?.conflict;
   const a = link(
     batch.repo,
     item.pr,
-    icon("pull"),
+    icon(conflict ? "warning" : "pull"),
     el("strong", "", "#" + item.pr),
     span("truncate", label),
     classification(item),
   );
   a.classList.add("source");
   if (changed) a.classList.add("stale");
-  a.title = label + " · " + item.sha.slice(0, 7) + " ↗";
+  if (conflict) a.classList.add("conflict");
+  a.title = (conflict ? "Con conflictos · " : "") + label + " · " + item.sha.slice(0, 7) + " ↗";
   return a;
 }
 function nodeStatus(status) {
@@ -344,7 +346,7 @@ function batchRow(b) {
   more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "batch-row",
-    project(b.repo, span("batch-id", number, b.attempt > 1 ? " · Reintento" : b.isolatedFrom ? " · Recuperación" : "")),
+    project(b.repo, span("batch-id", number, b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom ? " · Recuperación" : "")),
     pipeline(b),
     div("outcome", badge(state), time(b.started)),
     more,
@@ -357,6 +359,7 @@ function batchRow(b) {
 function prState(r) {
   if (r.integrated) return ["Integrado", "green", "merged"];
   if (r.state !== "OPEN") return ["Cerrado", "muted", "closed"];
+  if (r.conflict) return ["Con conflictos", "orange", "conflict"];
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
 function reason(r) {
@@ -371,6 +374,7 @@ function prRow(r) {
   title.title = r.title;
   const info = div("pr-info", title, span("", r.repo + " · #" + r.num + " → " + r.base));
   const state = div("pr-state", badge(prState(r)));
+  if (r.conflict && r.draft) state.append(span("flag muted", "Borrador"));
   if (r.modified) state.append(span("flag orange", "Modificado"));
   if (r.rejected) state.append(span("flag pink", "Rechazado"));
   const item = itemFor(b, r);
@@ -390,13 +394,15 @@ function prRow(r) {
       span("", (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
   }
+  const group = div("pr-assignment", association);
+  if (r.reviewAction) group.append(reviewAction(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
   const row = div(
     "pr-row",
     div("flex", span("project-icon " + r.repo, icon(r.repo)), info),
     state,
     review,
-    association,
+    group,
     time(r.updated),
     more,
   );
@@ -436,8 +442,10 @@ function prMatches(r, query) {
   const state = $("state").value,
     review = $("review").value,
     base = $("base").value;
-  if (!matches(r, category) || (state && prState(r)[2] !== state) || (base && r.base !== base))
-    return false;
+  if (!matches(r, category) || (base && r.base !== base)) return false;
+  if (state === "open" || state === "draft") {
+    if (!openPR(r) || !!r.draft !== (state === "draft")) return false;
+  } else if (state && prState(r)[2] !== state) return false;
   if (review === "pending" ? r.reviewed || r.rejected : review && !r[review]) return false;
   if (/^#?\d{1,6}$/.test(query)) {
     const number = Number(query.replace("#", ""));
@@ -541,7 +549,8 @@ function displayList() {
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
-  $("state").parentElement.hidden = loose || integrated;
+  $("state").parentElement.hidden = integrated;
+  $("state").querySelector('[value="closed"]').hidden = loose;
   const query = $("search").value.trim().toLowerCase();
   const labels = filterKeys.filter((id) => $(id).value).map((id) => $(id).selectedOptions[0].text);
   if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
@@ -654,6 +663,10 @@ function batchDetail(b) {
       const next = byBatch.get(recovery.next);
       if (next) info.append(batchLink(next, "Ver intento de #" + item.pr));
     }
+    if (current && r.batchId === b.id) {
+      if (r.conflict) info.append(el("p", "orange", "Con conflictos · base " + r.base));
+      if (r.reviewAction) info.append(reviewAction(r));
+    }
     originals.append(info);
   }
   const integration = div(
@@ -695,6 +708,58 @@ function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
   return button("text-link related", label, () => batchDetail(b), label, icon("next"));
 }
+function reviewAction(r) {
+  const { status, error } = r.reviewAction;
+  if (status === "queued") return span("review-action queued", icon("clock"), "Revisión en cola");
+  if (status === "paused") return span("review-action muted", icon("pause"), "Revisiones en pausa");
+  const label = error ? "Reintentar revisión" : "Nueva revisión";
+  const action = button(
+    "text-link review-action", label + " de " + r.repo + " #" + r.num,
+    () => confirmReview(r), icon("refresh"), label,
+  );
+  action.setAttribute("aria-haspopup", "dialog");
+  if (error) action.title = error;
+  return action;
+}
+function confirmReview(r) {
+  const pr = r.repo + " #" + r.num;
+  const feedback = el("p", "orange", r.reviewAction.error || "");
+  feedback.setAttribute("role", "alert");
+  const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
+  const send = button("btn primary", "Encolar revisión", async () => {
+    send.disabled = true;
+    const body = new URLSearchParams({
+      csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "",
+    });
+    try {
+      const res = await fetch("/dashboard/review", { method: "POST", body, signal: AbortSignal.timeout(15000) });
+      if (res.status === 403) return location.reload();
+      if (res.status === 400 || res.status === 409) {
+        feedback.textContent = "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
+        return;
+      }
+      if (!res.ok) throw Error();
+      data.csrf = (await res.json()).csrf;
+      for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = data.csrf;
+      r.reviewAction = { status: "queued" };
+      if (send.isConnected) $("detail").close();
+      display();
+      notice("Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.");
+    } catch {
+      feedback.textContent = "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
+      notice(feedback.textContent, true);
+    }
+  }, icon("play"), "Encolar revisión");
+  showDetail(
+    "Nueva revisión",
+    link(r.repo, r.num, pr + " · " + r.title, icon("external")),
+    fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
+    el("p", "", "Claude revisará este PR por separado. El envío consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop."),
+    ...(!data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
+    feedback,
+    div("dialog-actions flex", cancel, send),
+  );
+}
 function prDetail(r) {
   const batch = byBatch.get(r.batchId);
   const item = itemFor(batch, r);
@@ -703,6 +768,7 @@ function prDetail(r) {
     link(r.repo, r.num, r.title, icon("external")),
     fields(
       ["Estado", badge(prState(r))],
+      ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
       [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
       ...(detail ? [["Criterio del PR", selection(detail)]] : []),
       ["Modelo del lote", modelLabel(batch)],
@@ -715,6 +781,7 @@ function prDetail(r) {
       ["Actualizado", date(r.updated)],
     ),
   ];
+  if (r.reviewAction) content.push(reviewAction(r));
   if (!r.batchId) {
     if (r.preliminary)
       content.push(

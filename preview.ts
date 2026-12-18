@@ -64,7 +64,8 @@ function addPR(
   base = "develop",
 ) {
   const repo = repos[index],
-    revision = sha(repo + num);
+    revision = sha(repo + num),
+    conflict = num === 216 || num === 264;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
     num,
@@ -77,9 +78,11 @@ function addPR(
       state,
       base,
       reviewed,
+      conflict,
       preliminary: classifyPR({
         paths: ["src/ui.ts"],
         lines: num % 3 ? 81 : 408,
+        conflict,
       }),
       reviewDecision: rejected
         ? "CHANGES_REQUESTED"
@@ -94,6 +97,7 @@ function addPR(
   return {
     pr: num,
     head_sha: revision,
+    conflict,
     paths: [num === 260 ? "src/server/chart.ts" : "src/demo-" + num + ".ts"],
     lines: index === 1 ? 231 : num === 216 ? 429 : 85,
   };
@@ -214,6 +218,7 @@ batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(0, 252, 12, "checking", 5);
+addPR(2, 264, now - 5 * minute, "OPEN", false);
 
 const loopRepos = [...repos, ownRepo];
 const fixtures = new Map<string, Board>();
@@ -340,9 +345,20 @@ const server = Bun.serve({
       if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
-      if (pathname === "/dashboard/loops" || pathname === "/dashboard/worker") {
+      if (
+        ["/dashboard/loops", "/dashboard/worker", "/dashboard/review"].includes(
+          pathname,
+        )
+      ) {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
+        if (pathname === "/dashboard/review") {
+          const result = panel.requestReview(fields);
+          return Response.json(
+            { result, csrf },
+            { status: result === "queued" ? 200 : 409 },
+          );
+        }
         if (pathname === "/dashboard/loops") {
           const result = loops.change(fields);
           if (result === "invalid" || result === "stale")
