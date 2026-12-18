@@ -85,6 +85,10 @@ function fixingCI(batch) {
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
 }
 function batchStage(batch) {
+  if (batch.originalBranch && batch.state === "checking")
+    return ["Validando CI", "blue", "Los checks y el merge se verifican en el PR original."];
+  if (batch.originalBranch && batch.state === "closing")
+    return ["Confirmando merge", "blue", "Esperando la confirmación del merge del PR original en develop."];
   if (fixingCI(batch))
     return ["Corrigiendo CI", "orange", "Opus está preparando una corrección. El nuevo commit debe pasar el CI de integración."];
   return stages[batch.state] || [batch.state, "muted"];
@@ -196,7 +200,8 @@ function githubReview(r) {
   if (r.codexReview && !r.githubReviewed) return "Sin review formal";
   return r.githubReviewed ? "Revisado sin decisión registrada" : "Sin revisión registrada";
 }
-const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && i.sha === r.sha) : r);
+const matchesRevision = (i, sha) => i.sha === sha || (i.finalSha && i.finalSha === sha);
+const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r);
 const releaseStates = {
   done: ["Desplegada", "green"],
   blocked: ["Bloqueada", "orange"],
@@ -331,7 +336,7 @@ function join(count) {
 }
 function sourceLabel(batch, item) {
   const row = byPR.get(key(batch.repo, item.pr));
-  const changed = row && row.sha !== item.sha;
+  const changed = row && !matchesRevision(item, row.sha);
   return { changed, label: changed ? "Versión anterior" : row?.title || item.sha.slice(0, 7) };
 }
 function source(batch, item) {
@@ -379,7 +384,7 @@ function pipeline(batch) {
   const { pr } = batch;
   const claude = div("node claude", modelLabel(batch), verdictLabel(batch));
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
-  if (pr) integration.title = "Abrir PR de integración #" + pr;
+  if (pr) integration.title = (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
   const destination = div("node branch " + merge, icon("branch"), "develop");
   return div(
@@ -458,7 +463,7 @@ function prRow(r) {
       "Ver lote " + b.id.slice(0, 7),
       () => batchDetail(b),
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
-      span("", (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
+      span("", b.originalBranch ? "Individual · PR original" : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
   }
   const group = div("pr-assignment", association);
@@ -501,7 +506,7 @@ function batchMatches(b, query) {
   const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
   for (const i of b.items) {
     const r = byPR.get(key(b.repo, i.pr));
-    terms.push("#" + i.pr, i.sha, i.primary?.model, r?.sha === i.sha ? r.title : "");
+    terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
   }
   return terms.join(" ").toLowerCase().includes(query);
 }
@@ -699,7 +704,7 @@ function batchDetail(b) {
   }
   for (const item of b.items) {
     const r = byPR.get(key(b.repo, item.pr));
-    const current = r && r.sha === item.sha;
+    const current = r && matchesRevision(item, r.sha);
     const sourceName = "#" + item.pr + (current ? " · " + r.title : "");
     const info = div(
       "input-pr",
@@ -711,6 +716,11 @@ function batchDetail(b) {
       ),
     );
     if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
+    if (item.finalSha) {
+      const fix = link(b.repo, item.pr, "Corrección para CI · " + item.finalSha.slice(0, 7), icon("external"));
+      fix.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + item.finalSha;
+      info.append(fix);
+    }
     if (item.failedRun) {
       const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
       run.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
@@ -750,11 +760,11 @@ function batchDetail(b) {
     "integration",
     el("h3", "", "Integración"),
     fields(
-      ["PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
+      [b.originalBranch ? "PR original" : "PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
       ["Destino", "develop · squash"],
       ["Inicio", date(b.started)],
       ["Intento", b.attempt + " de 2"],
-      ["Rama", "claude/stitch-" + b.id],
+      ["Rama", b.originalBranch || "claude/stitch-" + b.id],
       ...(b.review
         ? [
             [
@@ -771,8 +781,9 @@ function batchDetail(b) {
     ),
   );
   content.push(div("map-details", originals, integration));
-  const previous = b.previous_pr && data.batches.find((a) => a.repo === b.repo && a.pr === b.previous_pr);
-  const next = b.pr && data.batches.find((a) => a.repo === b.repo && a.previous_pr === b.pr);
+  const index = data.batches.findIndex((a) => a.id === b.id);
+  const previous = b.previous_pr && data.batches.find((a, i) => i > index && a.repo === b.repo && a.pr === b.previous_pr);
+  const next = b.pr && data.batches.findLast((a, i) => i < index && a.repo === b.repo && a.previous_pr === b.pr);
   const parent = byBatch.get(b.isolatedFrom);
   if (parent) content.push(batchLink(parent, "Lote de origen"));
   if (previous) content.push(batchLink(previous, "Intento anterior"));
@@ -994,7 +1005,7 @@ function prDetail(r) {
       content.push(
         batchLink(
           b,
-          b.id === r.batchId ? "Lote" : item.sha !== r.sha ? "Versión anterior" : "Intento anterior",
+          b.id === r.batchId ? "Lote" : !matchesRevision(item, r.sha) ? "Versión anterior" : "Intento anterior",
         ),
       );
   }
@@ -1088,10 +1099,10 @@ function releaseRow(repo, x) {
   }
   return row;
 }
-function showReleases() {
+function showReleases(repos) {
   const history = location.hash === "#releases";
   const recent = data.releases.filter(selectedRepo);
-  const repos = data.repos.filter((repo) => selectedRepo({ repo }));
+  $("publication").classList.toggle("unscheduled", !repos.some((repo) => data.publish.includes(repo)));
   $("all-releases").hidden = history;
   $("history").hidden = !history;
   $("release-heading").textContent = history ? "Última release por proyecto" : "Releases";
@@ -1183,12 +1194,12 @@ function reviewControls() {
     setting("parallelBatches", "Lotes simultáneos", "", activeRepos.length + " en curso · 1 por repo"),
     setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
   );
+  const capacityNote = el("p", "settings-note");
+  capacityNote.setAttribute("aria-live", "polite");
   form.append(
     el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
     capacity,
-    el("p", "settings-note", loops
-      ? "Stitch inicia tareas de la cola local. El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa."
-      : "El worker revisa un lote por proyecto. Bajar los límites deja terminar el trabajo en curso."),
+    capacityNote,
     el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
     div("settings-grid",
       setting("busySeconds", "Con trabajo", "s", "Entre ciclos del worker"),
@@ -1212,7 +1223,14 @@ function reviewControls() {
   const hint = el("p", "limit-hint");
   hint.setAttribute("aria-live", "polite");
   const calculate = () => {
-    const { busySeconds, idleSeconds } = form.elements;
+    const { busySeconds, idleSeconds, loopLimit } = form.elements;
+    const waiting = loops && loopLimit.validity.valid ? loops.active - loopLimit.valueAsNumber + 1 : 0;
+    const note = waiting > 0
+      ? "Con este límite, la cola local espera a que " +
+        (waiting === 1 ? "termine una tarea" : "terminen " + waiting + " tareas") + " de Stitch."
+      : loops ? "El límite de Stitch regula los nuevos envíos de la cola local." : "";
+    capacityNote.textContent = (note ? note + " " : "") +
+      "El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(idleSeconds.valueAsNumber < busySeconds.valueAsNumber
       ? "La espera en reposo debe ser igual o mayor que la espera con trabajo." : "");
     const left = global.valueAsNumber - used;
@@ -1263,9 +1281,9 @@ function healthDetail() {
     sync,
   );
 }
-function showStatus(choices) {
-  const stamps = data.stamps.filter((s) => choices.includes(s.repo) && selectedRepo(s));
-  const n = $("repo").value ? 1 : choices.length;
+function showStatus(repos) {
+  const stamps = data.stamps.filter((s) => repos.includes(s.repo));
+  const n = repos.length;
   const last = stamps.map((s) => s.stamp).sort()[0];
   $("stamp").textContent = !n
     ? "Sin proyectos habilitados"
@@ -1296,7 +1314,8 @@ function display() {
   currentBatches = latestBatches(data.batches);
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
-  const choices = loops ? data.loopRepos : releases ? data.repos : data.prRepos;
+  // The project filter follows the full GitHub sync scope across tabs.
+  const choices = data.prRepos;
   const previous = $("repo").value;
   $("repo").replaceChildren(new Option("Todos los proyectos", ""), ...choices.map(r => new Option(r, r)));
   if (choices.includes(previous)) $("repo").value = previous;
@@ -1312,7 +1331,8 @@ function display() {
   $("new").hidden = loops;
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
-  $("publication").hidden = section() === "#prs" || loops || outsideWorker(repo);
+  const visible = repo ? [repo] : choices;
+  $("publication").hidden = section() === "#prs" || loops;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
   const target = $("target").value;
@@ -1320,14 +1340,14 @@ function display() {
   if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
   $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
-  showStatus(choices);
+  showStatus(visible);
   if (loops) {
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
     displayList();
   }
-  if (!$("publication").hidden) showReleases();
+  if (!$("publication").hidden) showReleases(visible);
 }
 function notice(message, bad = false) {
   $("notice").hidden = false;
