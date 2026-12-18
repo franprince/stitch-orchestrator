@@ -8,6 +8,7 @@ import {
 import type { Batch } from "./worker";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";
+export const mismatchedSession = "La sesión de Claude no coincide.";
 export const rejectionLabel = (label: { name: string }) =>
   /^(rejected|rechazado|stitch:rejected)$/i.test(label.name);
 
@@ -49,6 +50,7 @@ export function preliminaryWith(
 // Old batches predate the structured verdict. An accepted result SHA or
 // verified recovery is evidence of OK. A hold by itself says nothing about it.
 export function reviewVerdict(batch: Batch) {
+  if (batch.astra?.interrupted) return "manual";
   if (batch.reviewVerdict) return batch.reviewVerdict;
   if (batch.primaryReviews?.some((r) => r.verdict === "manual"))
     return "manual";

@@ -1,5 +1,5 @@
 import type { Repo } from "./queue";
-import { maxAutoMergeLines } from "./batch-limits";
+import { groupedSourceFiles, maxAutoMergeLines } from "./batch-limits";
 import { isTriggerId } from "./routine";
 
 export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";
@@ -47,8 +47,10 @@ export type ReviewInput = {
 };
 export const backendPath = (p: string) =>
   /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
+export const largeChange = (i: ReviewInput) =>
+  i.paths.length > groupedSourceFiles || (i.lines ?? 0) > maxAutoMergeLines;
 export const inspectionOnly = (i: ReviewInput) =>
-  i.paths.some(backendPath) &&
+  i.paths.some((p) => backendPath(p) && !p.startsWith("tests/")) &&
   ((i.lines ?? Infinity) > maxAutoMergeLines ||
     i.paths.some((p) => /database|backup|restore/i.test(p)));
 
@@ -106,7 +108,8 @@ export function integrationReview(
   const result = classifyReview(batch.items, batch.attempt, selector);
   if (batch.sourceFailures?.length) result.reasons.push("source-ci-failure");
   if (batch.isolatedFrom) result.reasons.push("isolated-recovery");
-  if (requiresOpus(result.reasons)) result.model = "opus";
+  if (requiresOpus(result.reasons) || batch.items.some(largeChange))
+    result.model = "opus";
   return result;
 }
 

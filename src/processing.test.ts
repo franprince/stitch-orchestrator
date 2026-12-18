@@ -5,6 +5,7 @@ import { GitHubLogin } from "./oauth";
 import { Queue, fullName } from "./queue";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
+import { pcWait } from "./pc-ci";
 import { Worker, type Batch } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -75,6 +76,36 @@ function fixture() {
   return { panel, worker, pr, sync, save, row, status };
 }
 
+test("an approved result waiting for GitHub reports validation, not another review", async () => {
+  const { pr, sync, save, status } = fixture();
+  await sync([pr(23)]);
+  const message = "Esperando que GitHub actualice el merge de prueba.";
+  save(23, "awaiting", { reviewVerdict: "ok", message });
+  expect(status(23)).toEqual({ status: "active", reason: message });
+});
+
+test("an approved PC retry stays active on the exact head until the fallback ends", async () => {
+  const { pr, sync, save, status, panel } = fixture();
+  await sync([pr(344)]);
+  const fields = {
+    pr: 344,
+    head: sha(344),
+    session: "session",
+    reviewVerdict: "ok" as const,
+    pc: { run: 1, attempt: 1, checkIds: [3] },
+    message: pcWait,
+  };
+  save(344, "waiting", fields);
+  expect(status(344)).toMatchObject({
+    status: "active",
+    reason: expect.stringContaining("PC"),
+  });
+  expect(panel.snapshot("csrf").batches[0].waitingOnPC).toBeTrue();
+  save(344, "waiting", { ...fields, message: "CI timeout" });
+  expect(status(344)?.status).toBe("blocked");
+  expect(panel.snapshot("csrf").batches[0].waitingOnPC).toBeUndefined();
+});
+
 test("private snapshot explains the current revision separately from GitHub state and review verdict", async () => {
   const { pr, sync, save, row, status, panel } = fixture();
   await sync([
@@ -100,7 +131,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     reason: expect.stringContaining("manual"),
   });
   expect(status(271)).toMatchObject({
-    status: "blocked",
+    status: "manual",
     reason: expect.stringContaining("scripts"),
   });
   expect(row(271).reviewAction).toBeUndefined();
@@ -113,7 +144,7 @@ test("private snapshot explains the current revision separately from GitHub stat
     status: "closed",
     reason: expect.stringContaining("sin integrar"),
   });
-  expect(status(273)?.reason).toMatch(/1350.*1250/);
+  expect(status(273)?.status).toBe("eligible");
   expect(status(274)).toBeUndefined();
   expect(status(275)?.reason).toMatch(/borrador/i);
   expect(status(276)?.reason).toMatch(/main.*develop/);
@@ -293,7 +324,17 @@ test("the dashboard explains the planner's actual skips without another GitHub r
     checks++;
     if (path.startsWith("pulls?"))
       return integration
-        ? [...pulls, { number: 90, head: { ref: "claude/stitch-blocking" } }]
+        ? [
+            ...pulls,
+            {
+              number: 90,
+              base: { ref: "develop" },
+              head: {
+                ref: "claude/stitch-blocking",
+                repo: { full_name: fullName(repo) },
+              },
+            },
+          ]
         : pulls;
     if (path.startsWith("actions/runs?"))
       return {

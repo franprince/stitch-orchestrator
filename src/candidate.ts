@@ -1,5 +1,6 @@
 import type { API } from "./github";
 import {
+  filePageSize,
   maxAutoMergeLines,
   maxBatchLines,
   maxSourceFiles,
@@ -8,6 +9,7 @@ import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
 import type { Batch } from "./worker";
+import { matchesUIEdit, reviewedEdits, unchangedUIBase } from "./reviewed-ui";
 
 export type Item = ReviewInput & {
   pr: number;
@@ -31,12 +33,43 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.sha === sha
   );
 }
+// Exact paths whose names overlap protected prefixes. Keep the repository
+// and path together so neither a new sibling nor a different app inherits it.
+const pathExceptions = new Map([
+  [
+    "nihongo-renshuu",
+    [
+      "src/components/game/session-progress.tsx",
+      "src/components/game/session-summary-card.tsx",
+    ],
+  ],
+  [
+    "spoty-stats",
+    [
+      "src/components/explore/Sessions.tsx",
+      "src/components/explore/sessions.css",
+      // Groups listening events by time gap. Backend review still applies.
+      "src/server/explore/sessions.ts",
+      "src/components/archive/ScheduledBackups.tsx",
+      "tests/visual/capture.py",
+      "tests/server/backups.test.ts",
+      "tests/server/fixtures/database.ts",
+    ],
+  ],
+  [
+    "asaichi-coffee",
+    [
+      "apps/frontend/src/features/operations/AdminPage.test.tsx",
+      "apps/frontend/src/features/operations/AdminPage.lazy.test.tsx",
+      "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
+    ],
+  ],
+]);
 export function reviewable(path: string, repo?: Repo) {
-  // Both exact paths render Nihongo practice results or progress.
+  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
   if (
-    repo === "nihongo-renshuu" &&
-    (path === "src/components/game/session-progress.tsx" ||
-      path === "src/components/game/session-summary-card.tsx")
+    repo === "asaichi-coffee" &&
+    /^specs\/(?:INDEX|\d{4}-\d{2}-\d{2}-[a-z0-9-]+\/spec)\.md$/.test(path)
   )
     return true;
   if (backendPath(path) && !repo) return false;
@@ -60,6 +93,7 @@ export function reviewable(path: string, repo?: Repo) {
   );
 }
 export function allowed(path: string, repo?: Repo) {
+  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
   return reviewable(path, repo) && !/database|backup|restore/i.test(path);
 }
 
@@ -95,6 +129,12 @@ function protectedReason(path: string) {
     return "Modifica scripts o flujos de trabajo protegidos.";
   if (/(^|\/)(auth|oauth|login|sessions?)/i.test(path))
     return "Modifica archivos protegidos de autenticación o sesión.";
+  if (/(^|\/)admin/i.test(path))
+    return "Modifica un archivo protegido de administración. Requiere inspección.";
+  if (/^specs\//.test(path))
+    return "Modifica una especificación fuera del alcance automático. Requiere inspección.";
+  if (/manifest\.json$/i.test(path))
+    return "Modifica un manifiesto protegido. Requiere inspección.";
   if (/database|backup|restore/i.test(path))
     return "Modifica archivos protegidos de datos o copias de seguridad.";
   if (/package\.json|config\.|\.config\b/i.test(path))
@@ -102,16 +142,29 @@ function protectedReason(path: string) {
   return "Incluye una ruta o un tipo de archivo fuera del alcance permitido.";
 }
 
+type ChangedFile = {
+  filename: string;
+  previous_filename?: string | boolean;
+  status?: string;
+  sha?: string;
+  patch?: string;
+};
+
 // Both the REST planner and GraphQL dashboard evaluate this same file list.
 export function sourceScope(
   repo: Repo,
   count: number,
   lines: number,
-  files: { filename: string; previous_filename?: string | boolean }[],
+  files: ChangedFile[],
+  revision?: Pick<Item, "pr" | "head_sha"> & { metadataOnly?: boolean },
 ): SourceScope {
   const limit = sizeLimit(count, lines);
   if (limit) return limit;
-  if (!Array.isArray(files) || files.length !== count)
+  if (
+    !Array.isArray(files) ||
+    files.length !== count ||
+    new Set(files.map((f) => f?.filename)).size !== count
+  )
     return {
       status: "waiting",
       reason: "El listado de archivos de GitHub está incompleto.",
@@ -127,15 +180,19 @@ export function sourceScope(
         status: "sensitive",
         reason: "Incluye un archivo renombrado. Separá el cambio de nombre.",
       };
-    if (!reviewable(file.filename, repo))
-      return { status: "sensitive", reason: protectedReason(file.filename) };
+    if (reviewable(file.filename, repo)) continue;
+    // GraphQL reports the head and change type. REST must also prove the blob.
+    if (
+      revision &&
+      (revision.metadataOnly
+        ? file.status === "modified" &&
+          reviewedEdits(repo, revision.pr).some((e) => e.path === file.filename)
+        : matchesUIEdit(repo, revision, file))
+    )
+      continue;
+    return { status: "sensitive", reason: protectedReason(file.filename) };
   }
   const paths = files.map((f) => f.filename);
-  if (lines > maxAutoMergeLines && !paths.some(backendPath))
-    return {
-      status: "waiting",
-      reason: `Cambia ${lines} líneas. El máximo sin backend es ${maxAutoMergeLines}.`,
-    };
   if (inspectionOnly({ paths, lines }))
     return {
       status: "inspection",
@@ -176,10 +233,45 @@ export async function inspectSource(
   const lines = p.additions + p.deletions;
   const limit = sizeLimit(p.changed_files, lines);
   if (limit) return limit;
-  const files = await api("pulls/" + pr + "/files?per_page=100");
-  const scope = sourceScope(r, p.changed_files, lines, files);
+  const path = "pulls/" + pr + "/files?per_page=" + filePageSize;
+  const files: ChangedFile[] = [];
+  for (let start = 0; start < p.changed_files; start += filePageSize) {
+    const page = await api(
+      start ? path + "&page=" + (start / filePageSize + 1) : path,
+    );
+    if (
+      !Array.isArray(page) ||
+      page.length !== Math.min(filePageSize, p.changed_files - start)
+    )
+      return {
+        status: "waiting",
+        reason: "El listado de archivos de GitHub está incompleto.",
+      };
+    files.push(...page);
+  }
+  if (p.changed_files > filePageSize) {
+    const current = await api("pulls/" + pr);
+    if (
+      !eligible(current, r, sha) ||
+      current.base.sha !== p.base.sha ||
+      current.head.ref !== p.head.ref ||
+      current.changed_files !== p.changed_files
+    )
+      return {
+        status: "waiting",
+        reason: "El PR cambió mientras se consultaban los archivos.",
+      };
+  }
+  const revision = { pr, head_sha: sha };
+  const scope = sourceScope(r, p.changed_files, lines, files, revision);
   if (scope.status === "waiting" || scope.status === "sensitive") return scope;
   const paths: string[] = files.map((f) => f.filename);
+  if (!(await unchangedUIBase(api, r, { pr, paths }, p.base.sha)))
+    return {
+      status: "sensitive",
+      reason:
+        "Cambió el archivo revisado en develop. Requiere otra inspección.",
+    };
   return {
     item: {
       pr,

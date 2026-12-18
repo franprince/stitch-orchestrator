@@ -1,7 +1,8 @@
 import { ownRepo } from "./loop-api";
 import { reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
-import { blockedReview } from "./review-report";
+import { blockedReview, mismatchedSession } from "./review-report";
+import { waitingOnPC } from "./pc-ci";
 import type { Row } from "./metrics";
 import type { Batch, Worker } from "./worker";
 
@@ -14,6 +15,8 @@ type Pull = Row & {
   integrated: boolean;
   batchId?: string;
   reviewAction?: { status: string; error?: string | null };
+  resolution?: { status: string };
+  conflictFix?: { result: string };
   canMerge: boolean;
 };
 type Context = {
@@ -123,7 +126,7 @@ function previousAttempt(batch: Batch, row: Pull): Processing {
       model + " bloqueó la revisión. Se espera un cambio o una nueva revisión.",
     );
   }
-  if (message === "La sesión de Claude no coincide.")
+  if (message === mismatchedSession)
     return blocked(message + " Se descartó el resultado para este commit.");
   if (
     batch.primaryReviews?.some(
@@ -170,6 +173,30 @@ export function processingFor({
         reason: "Se cerró sin integrar. Quedó fuera de la cola.",
       };
     const { repo, scope } = row;
+    switch (row.conflictFix?.result) {
+      case "preparing":
+        return {
+          status: "active",
+          reason: "Preparando una propuesta para resolver los conflictos.",
+        };
+      case "proposed":
+        return manual(
+          "Revisá la propuesta antes de actualizar la rama del PR.",
+        );
+      case "applying":
+        return {
+          status: "active",
+          reason: "Aplicando la solución a la rama del PR.",
+        };
+      case "applied":
+        return manual(
+          "Rama actualizada. El nuevo commit aparecerá en la próxima sincronización.",
+        );
+      case "unknown":
+        return manual(
+          "Actualización sin confirmar. Revisá la rama del PR en GitHub.",
+        );
+    }
     if (repo === ownRepo)
       return manualReview(
         row,
@@ -177,6 +204,16 @@ export function processingFor({
       );
     if (!batchRepos.includes(repo))
       return manual("Este proyecto tiene los lotes automáticos desactivados.");
+    if (row.resolution?.status === "closing")
+      return manual("Verificando el cierre en GitHub.");
+    if (row.resolution?.status === "observing")
+      return manual(
+        held
+          .get(repo)
+          ?.get(row.num)
+          ?.recovery?.find((i) => i.pr === row.num)?.reason ??
+          "En observación.",
+      );
     const batch = row.batchId ? byId.get(row.batchId) : undefined;
     const stop = stopped.includes("*")
       ? "El orquestador está en pausa global."
@@ -185,10 +222,24 @@ export function processingFor({
         : publishing.includes(repo)
           ? "El proyecto está preparando una release."
           : "";
-    if (batch && activeReasons[batch.state])
-      return stop
-        ? blocked(stop)
-        : { status: "active", reason: activeReasons[batch.state] };
+    if (batch && waitingOnPC(batch)) {
+      if (stop) return blocked(stop);
+      return {
+        status: "active",
+        reason:
+          "CI de respaldo en la PC. Se comprueba el bloqueo de GitHub y se esperan los resultados del mismo commit.",
+      };
+    }
+    if (batch && activeReasons[batch.state]) {
+      if (stop) return blocked(stop);
+      const reason =
+        batch.state === "awaiting" &&
+        batch.reviewVerdict === "ok" &&
+        batch.message
+          ? batch.message
+          : activeReasons[batch.state];
+      return { status: "active", reason };
+    }
     if (row.draft)
       return blocked("Está en borrador. Marcalo como listo en GitHub.");
     if (row.base !== "develop")
@@ -199,10 +250,11 @@ export function processingFor({
           ? "GitHub registra cambios solicitados."
           : "El PR tiene una etiqueta de rechazo.",
       );
-    if (scope?.status === "sensitive" || scope?.status === "waiting")
-      return blocked(scope.reason);
+    if (scope?.status === "sensitive") return manual(scope.reason);
+    if (scope?.status === "waiting") return blocked(scope.reason);
     const previous = held.get(repo)?.get(row.num);
     const queued =
+      row.resolution?.status === "queued" ||
       row.reviewAction?.status === "queued" ||
       previous?.recovery?.some(
         (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued",
@@ -247,7 +299,9 @@ export function processingFor({
       );
     if (queued)
       return eligible(
-        "Revisión individual en cola. El worker verificará el commit antes de enviarlo.",
+        row.resolution?.status === "queued"
+          ? "Resolución con Astra en cola."
+          : "Revisión individual en cola. El worker verificará el commit antes de enviarlo.",
       );
     if (batch?.state === "retryQueued")
       return eligible("Falló el CI. La corrección está en cola.");

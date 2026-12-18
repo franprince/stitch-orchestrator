@@ -4,6 +4,7 @@ import { Queue, fullName } from "./queue";
 import { batchSummaries } from "./metrics";
 import { blockedReview } from "./review-report";
 import { reviewTarget } from "./review-requests";
+import { classifyReview } from "./review-model";
 const repo = "nihongo-renshuu";
 const hash = (letter: string) => letter.repeat(40);
 function sandbox(r = repo) {
@@ -114,6 +115,71 @@ function sandbox(r = repo) {
     base,
   };
 }
+
+test("a previously isolated approval stranded before CI gets one review per new base", async () => {
+  for (const guard of [
+    "new",
+    "same",
+    "blocked",
+    "session",
+    "rejected",
+    "changes",
+    "pending",
+    "already tried",
+  ]) {
+    const s = sandbox();
+    const p = s.source(23, "a");
+    const b = s.original([23]);
+    b.isolatedFrom = "prior";
+    b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
+    if (guard === "session") delete b.session;
+    if (guard === "same") s.base.sha = b.base_sha;
+    if (guard === "rejected")
+      Object.assign(p, { labels: [{ name: "rejected" }] });
+    if (guard === "changes") s.changes.add(23);
+    if (guard === "pending") {
+      b.pr = 23;
+      b.head = p.head.sha;
+      b.direct = {
+        branch: p.head.ref,
+        result: hash("f"),
+        tree: hash("d"),
+        ci: { after: 5, start: Date.now(), pending: true },
+      };
+    }
+    if (guard === "already tried") {
+      s.worker.save({ ...b, base_sha: s.base.sha }, "superseded");
+      b.id = "newer";
+    }
+    s.worker.save(b, "hold", "Inputs changed");
+    await s.boot().tick([repo]);
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "new" ? 1 : 0);
+    if (guard === "new")
+      expect(s.calls[0]).toMatchObject({
+        base_sha: s.base.sha,
+        items: [{ pr: 23, head_sha: p.head.sha }],
+      });
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a mismatched session is discarded and replaced at most once with an independent review", async () => {
+  const s = sandbox();
+  s.source(23, "a");
+  const reason = "La sesión de Claude no coincide.";
+  s.original([23], "wrong", reason);
+  await s.boot().tick([repo]);
+  const next = s.worker.all()[0];
+  expect(next.id).not.toBe("wrong");
+  expect(next.session).toBe("cse_new");
+  expect(next.head).toBeUndefined();
+  expect(next.reviewVerdict).toBeUndefined();
+  s.worker.save(next, "hold", reason);
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.writes).toEqual([]);
+});
 
 const failedRun = {
   id: 50182275271,
@@ -547,6 +613,80 @@ test("Nihongo #270 can enter a batch without exposing other session files", asyn
     "src/components/game/sessions/token.ts",
   ])
     expect(allowed(file, repo)).toBeFalse();
+});
+test("Spoty listening history and Asaichi UI tests can be planned without permitting auth, admin or checkout logic", async () => {
+  for (const [project, number, files, protectedFiles] of [
+    [
+      "spoty-stats",
+      297,
+      [
+        "src/components/explore/Sessions.tsx",
+        "src/components/explore/sessions.css",
+      ],
+      [
+        "src/server/session.ts",
+        "src/components/explore/SessionStore.tsx",
+        "src/server/auth/request.ts",
+      ],
+    ],
+    [
+      "spoty-stats",
+      299,
+      [
+        "src/server/explore/sessions.ts",
+        "tests/server/explore-sessions.test.ts",
+      ],
+      [
+        "src/server/auth/sessions.ts",
+        "src/server/explore/sessions-store.ts",
+        "src/server/sessions.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      348,
+      [
+        "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
+        "apps/frontend/src/features/subscription/formatPrice.ts",
+      ],
+      [
+        "apps/frontend/src/CheckoutPerformance.tsx",
+        "apps/backend/src/__tests__/CheckoutPerformance.test.tsx",
+        "src/checkout/payment.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      325,
+      [
+        "apps/frontend/src/features/operations/AdminPage.test.tsx",
+        "apps/frontend/src/features/operations/ProductsPanel.tsx",
+      ],
+      [
+        "apps/frontend/src/features/operations/AdminPage.tsx",
+        "apps/backend/src/AdminPage.test.tsx",
+        "src/admin/users.ts",
+      ],
+    ],
+  ] as const) {
+    const { worker, source } = sandbox(project);
+    for (const [i, path] of protectedFiles.entries())
+      source(number + i + 1, "a", [files[0], path]);
+    const pr = source(number, "b", [...files]);
+    pr.created_at = new Date(Date.now() - 7200000).toISOString();
+    const plan = await worker.plan(project);
+    expect(plan?.items.map((i) => i.pr)).toEqual([number]);
+    if (number === 299)
+      expect(classifyReview(plan!.items, 1)).toMatchObject({
+        model: "opus",
+        reasons: ["backend"],
+      });
+    expect(allowed(files[0], project)).toBeTrue();
+    expect(allowed(files[0], repo)).toBeFalse();
+    expect(allowed(files[0])).toBeFalse();
+    for (const path of protectedFiles)
+      expect(allowed(path, project)).toBeFalse();
+  }
 });
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";

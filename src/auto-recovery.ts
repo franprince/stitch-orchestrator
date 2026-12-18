@@ -1,20 +1,34 @@
+import { pcWait } from "./pc-ci";
+import { retryWait } from "./ci-retry";
 import { changesRequested, includesRevision, inspectSource } from "./candidate";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
-import { blockedReview, rejectionLabel } from "./review-report";
+import { oid } from "./review-patch";
+import {
+  blockedReview,
+  mismatchedSession,
+  rejectionLabel,
+} from "./review-report";
 import type { Batch } from "./worker";
 
 export type Resolution = {
   pr: number;
   sha?: string;
-  status: "queued" | "sensitive" | "waiting" | "skipped" | "sent";
+  status:
+    | "queued"
+    | "sensitive"
+    | "waiting"
+    | "skipped"
+    | "sent"
+    | "observing"
+    | "discarded";
   reason: string;
   next?: string;
 };
 
 export const held = (b: Batch) =>
-  ["hold", "recovering", "waiting"].includes(b.state);
+  ["hold", "recovering", "waiting", "observing"].includes(b.state);
 
 // A held source reserves its PR number across revisions until reconciled.
 // History is newest first. A sibling may already have a separate attempt.
@@ -25,7 +39,8 @@ export function reservations(history: Batch[], repo: string) {
     for (const { pr } of batch.items) {
       if (reserved.has(pr)) continue;
       const released = batch.recovery?.some(
-        (r) => r.pr === pr && (r.status === "skipped" || r.status === "sent"),
+        (r) =>
+          r.pr === pr && ["skipped", "sent", "discarded"].includes(r.status),
       );
       if (!released) reserved.set(pr, batch);
     }
@@ -34,10 +49,52 @@ export function reservations(history: Batch[], repo: string) {
 }
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
+export const baseChangedDuringCI =
+  "Develop avanzó durante el CI. Se requiere otra revisión sobre la base actual.";
+
+export function approvedOriginalCI(b: Batch, sha: string) {
+  return (
+    b.reviewVerdict === "ok" &&
+    !!b.session &&
+    !!b.direct?.ci &&
+    !b.direct.ci.pending &&
+    b.items.length === 1 &&
+    b.pr === b.items[0].pr &&
+    b.head === sha
+  );
+}
+
+// Older workers recorded base drift under two generic messages, sometimes
+// before publishing the reviewed result. Only retry the current source,
+// never reuse the old approval or replace a separate integration PR.
+export function staleApproval(b: Batch, sha: string) {
+  if (b.message === baseChangedDuringCI) return approvedOriginalCI(b, sha);
+  return (
+    (b.message === "Inputs changed" ||
+      b.message === "Candidate or inputs stale") &&
+    b.reviewVerdict === "ok" &&
+    !!b.session &&
+    b.items.length === 1 &&
+    (b.direct
+      ? b.pr === b.items[0].pr && b.head === sha && !b.direct.ci?.pending
+      : !b.pr && b.items[0].head_sha === sha)
+  );
+}
+
+export function canRefreshBase(b: Batch, sha: string, base: string) {
+  return (
+    staleApproval(b, sha) &&
+    oid.test(b.base_sha) &&
+    b.base_sha !== base &&
+    oid.test(base)
+  );
+}
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
   if (rows.some((i) => i.status === "waiting")) return "waiting";
+  if (rows.some((i) => i.status === "observing")) return "observing";
+  if (rows.some((i) => i.status === "discarded")) return "discarded";
   return "superseded";
 }
 
@@ -50,6 +107,8 @@ export function recheckExisting(b: Batch) {
   return (
     !!b.pr &&
     [
+      pcWait,
+      retryWait,
       "CI timeout",
       "Too many checks",
       "External or infrastructure failure",
@@ -63,12 +122,16 @@ export function recheckExisting(b: Batch) {
 function canReplace(b: Batch) {
   return (
     !b.pr ||
-    ["CI failed twice", "Candidate or inputs stale", "Inputs changed"].includes(
-      b.message ?? "",
-    )
+    [
+      "CI failed twice",
+      "Candidate or inputs stale",
+      "Inputs changed",
+      baseChangedDuringCI,
+    ].includes(b.message ?? "")
   );
 }
 export async function integrationReady(api: API, b: Batch) {
+  if (b.direct?.ci?.pending) return false;
   if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
     return false;
   if (!b.pr) return true;
@@ -94,12 +157,17 @@ export async function integrationReady(api: API, b: Batch) {
 // a timeout with an unknown dispatch outcome or accept a mismatched result.
 export function recoverable(b: Batch) {
   const m = b.message ?? "";
+  // A returned commit with a wrong trailer is unusable. A new isolated
+  // session has a new batch ID, branch and result, and can run only once.
+  if (m === mismatchedSession)
+    return !!b.session && !b.head && !b.pr && !b.reviewVerdict;
   return (
     [
       blockedReview,
       "Blocked or unexpected result",
       "CI failed twice",
       "Candidate or inputs stale",
+      baseChangedDuringCI,
       "Inputs changed",
       "Archivo inesperado o renombrado en el resultado.",
       "El resultado no incluye cambios.",
@@ -182,8 +250,13 @@ async function assess(
     b.primaryReviews.some(
       (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
     );
+  const base = staleApproval(b, sha)
+    ? (await api("branches/develop")).commit.sha
+    : undefined;
+  const refresh = base && canRefreshBase(b, sha, base);
   if (
-    prior.some((x) => x.isolatedFrom) ||
+    (base && !refresh) ||
+    prior.some((x) => x.isolatedFrom && (!refresh || x.base_sha === base)) ||
     (same && !approvedSibling && !recoverable(b)) ||
     (!same && prior.length)
   )
@@ -223,7 +296,10 @@ export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
   const ready = await integrationReady(api, b);
   for (const { pr } of b.items) {
     const previous = b.recovery?.find((x) => x.pr === pr);
-    if (previous?.status === "sent" || previous?.status === "skipped") {
+    if (
+      previous &&
+      ["sent", "skipped", "observing", "discarded"].includes(previous.status)
+    ) {
       rows.push(previous);
       continue;
     }

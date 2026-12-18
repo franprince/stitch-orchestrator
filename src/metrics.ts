@@ -5,14 +5,20 @@ import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
 import { sourceScope, type SourceScope } from "./candidate";
-import { maxSourceFiles } from "./batch-limits";
+import { filePageSize, maxSourceFiles } from "./batch-limits";
+import { waitingOnPC } from "./pc-ci";
 
+const filePage =
+  "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
+const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
+ repository(owner:"franprince",name:$repo){
+ pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
 const query = (openOnly: boolean) => `query PRs($repo:String!,$after:String){
  repository(owner:"franprince",name:$repo){
  pullRequests(first:50,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
- additions deletions mergeable files(first:${maxSourceFiles}){totalCount nodes{path changeType}}
+ nodes{number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository
+ additions deletions mergeable files(first:${filePageSize}){${filePage}}
  commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
  labels(first:30){nodes{name}}}
@@ -90,8 +96,10 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
             p.additions + p.deletions,
             p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
               filename: f?.path,
+              status: f?.changeType?.toLowerCase(),
               previous_filename: f?.changeType === "RENAMED",
             })) ?? [],
+            { pr: p.number, head_sha: p.headRefOid, metadataOnly: true },
           )
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
@@ -154,6 +162,7 @@ export function batchSummaries(history: Batch[]) {
     repo: batch.repo,
     started: batch.started,
     state: batch.state,
+    waitingOnPC: waitingOnPC(batch) || undefined,
     attempt: batch.attempt,
     pr: batch.pr,
     originalBranch: batch.direct?.branch,
@@ -166,6 +175,11 @@ export function batchSummaries(history: Batch[]) {
         : undefined,
     previous_pr: batch.previous_pr,
     manual: batch.manual,
+    astra:
+      batch.astra &&
+      (batch.astra.interrupted
+        ? "manual"
+        : (batch.astra.proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
@@ -225,9 +239,14 @@ function primarySummary(batch: Batch, pr: number) {
 }
 export class Metrics {
   constructor(public db: Database) {
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT)",
-    );
+    db.run(`
+      CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
+      CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
+        ON metrics(repo, json_extract(data, '$.updated') DESC);
+      CREATE INDEX IF NOT EXISTS idx_metrics_updated
+        ON metrics(json_extract(data, '$.updated') DESC);
+      CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
+    `);
   }
   stamps() {
     return this.db
@@ -241,11 +260,45 @@ export class Metrics {
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
   }
+  pullRows(repo: Repo, num: number) {
+    return this.db
+      .query<{ data: string }, [Repo, number]>(
+        "SELECT data FROM metrics WHERE repo=? AND num=?",
+      )
+      .all(repo, num)
+      .map((x) => JSON.parse(x.data) as Row);
+  }
+  rowsForRepos(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    if (unique.length === 1) {
+      return this.db
+        .query<{ data: string }, [string]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_updated
+           WHERE repo = ?
+           ORDER BY json_extract(data, '$.updated') DESC`,
+        )
+        .all(unique[0])
+        .map((x) => JSON.parse(x.data) as Row);
+    }
+    const qs = unique.map(() => "?").join(",");
+    return this.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM metrics INDEXED BY idx_metrics_updated
+         WHERE repo IN (${qs})
+         ORDER BY json_extract(data, '$.updated') DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Row);
+  }
   markMerged(row: Row) {
+    this.markClosed(row, "MERGED");
+  }
+  markClosed(row: Row, state: "CLOSED" | "MERGED" = "CLOSED") {
     this.db.run(
-      `UPDATE metrics SET data=json_set(data,'$.state','MERGED','$.updated',?)
+      `UPDATE metrics SET data=json_set(data,'$.state',?,'$.updated',?)
        WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
-      [new Date().toISOString(), row.repo, row.num, row.sha],
+      [state, new Date().toISOString(), row.repo, row.num, row.sha],
     );
   }
   async sync(
@@ -258,8 +311,7 @@ export class Metrics {
     let after: string | null = null;
     const pending = new Map<number, any>();
     let openOnly = false;
-    for (;;) {
-      if (stopped(repo)) return;
+    const graphql = async (document: string, variables: object) => {
       const res: Response = await request("https://api.github.com/graphql", {
         method: "POST",
         headers: {
@@ -267,8 +319,8 @@ export class Metrics {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          query: query(openOnly),
-          variables: { repo: slug(repo), after },
+          query: document,
+          variables: { repo: slug(repo), ...variables },
         }),
         redirect: "error",
         signal: AbortSignal.timeout(30000),
@@ -276,7 +328,17 @@ export class Metrics {
       if (!res.ok) throw Error("GitHub metrics " + res.status);
       const json = await res.json();
       if (json.errors?.length) throw Error("GraphQL metrics unavailable");
-      const { nodes, pageInfo } = json.data.repository.pullRequests;
+      return json.data.repository;
+    };
+    for (;;) {
+      if (stopped(repo)) return;
+      const {
+        nodes,
+        pageInfo,
+      }: {
+        nodes: any[];
+        pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      } = (await graphql(query(openOnly), { after })).pullRequests;
       for (const p of nodes)
         if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
           pending.set(p.number, p);
@@ -302,6 +364,36 @@ export class Metrics {
       }
       if (!after) break;
     }
+    // Fetch the tail only for open, in-scope PRs. Never combine metadata
+    // from different revisions, or treat a truncated list as reviewable.
+    for (const p of pending.values()) {
+      const files = p.files;
+      if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles)
+        continue;
+      let page = files.pageInfo;
+      while (
+        page?.hasNextPage &&
+        page.endCursor &&
+        files.nodes.length < files.totalCount
+      ) {
+        if (stopped(repo)) return;
+        const { pullRequest: next } = await graphql(moreFiles, {
+          num: p.number,
+          cursor: page.endCursor,
+        });
+        if (
+          !next ||
+          next.headRefOid !== p.headRefOid ||
+          next.baseRefOid !== p.baseRefOid ||
+          next.files?.totalCount !== files.totalCount ||
+          !next.files.nodes?.length
+        )
+          break;
+        files.nodes.push(...next.files.nodes);
+        page = next.files.pageInfo;
+      }
+    }
+    if (stopped(repo)) return;
     const old = this.db.prepare(
       "SELECT data FROM metrics WHERE repo=? AND num=?",
     );
@@ -313,6 +405,15 @@ export class Metrics {
           : undefined;
         // MERGED is terminal. An older sync can finish after the owner's PUT.
         if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+        // A confirmed close can also race an older page of open PRs. A
+        // later sync or a newer GitHub event can still report a real reopen.
+        if (
+          previous?.state === "CLOSED" &&
+          p.state === "OPEN" &&
+          Date.parse(previous.updated) >= Date.parse(start) &&
+          Date.parse(p.updatedAt) <= Date.parse(previous.updated)
+        )
+          continue;
         const row = summarize(p, repo, previous);
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,

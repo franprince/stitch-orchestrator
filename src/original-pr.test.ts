@@ -7,6 +7,9 @@ import { classify, batchSummaries, type Row } from "./metrics";
 import { integrationReady } from "./auto-recovery";
 import { reviewTarget } from "./review-requests";
 import { Worker, type Batch } from "./worker";
+import { pcWait } from "./pc-ci";
+import { requests } from "./pc-queue";
+import { blockedReview } from "./review-report";
 
 const sha = (c: string) => c.repeat(40);
 const base = sha("a"),
@@ -74,11 +77,15 @@ function sandbox(adjust = false) {
     changedAtPush: false,
     external: false,
     job: "success",
+    hostedJob: {} as Record<string, unknown>,
     onJobs: () => {},
     resultTree: tree,
     proposed: "adjusted",
     applied: "original",
     mergedHead: source,
+    mergedBase: base,
+    ancestor: true,
+    result: sha("e"),
   };
   const writes: string[] = [],
     calls: any[] = [],
@@ -113,6 +120,8 @@ function sandbox(adjust = false) {
     if (method) writes.push(method + " " + path);
     if (path === "branches/develop") return { commit: { sha: config.base } };
     if (path === "pulls/23") return structuredClone(pr);
+    if (path === "pulls?state=open&base=develop&per_page=100&page=1")
+      return [pr];
     if (path === "pulls/23/files?per_page=100") return [file(config.applied)];
     if (path === "pulls/23/reviews?per_page=100")
       return config.changes ? [{ state: "CHANGES_REQUESTED" }] : [];
@@ -121,13 +130,13 @@ function sandbox(adjust = false) {
       return [
         {
           ref: "refs/heads/claude/stitch-" + current.id,
-          object: { sha: sha("e") },
+          object: { sha: config.result },
         },
       ];
     if (path === "commits/" + sha("e"))
       return {
         sha: sha("e"),
-        parents: [{ sha: base }],
+        parents: [{ sha: current.base_sha }],
         files: [file(config.proposed)],
         stats: { total: 2 },
         commit: {
@@ -139,13 +148,19 @@ function sandbox(adjust = false) {
             current.session!.replace("cse_", "session_"),
         },
       };
-    if (path === "contents/.github/workflows/ci.yml?ref=" + base)
+    if (path === "contents/.github/workflows/ci.yml?ref=" + current.base_sha)
       return { encoding: "base64", content: btoa(config.workflow) };
     if (path === "git/commits/" + pr.merge_commit_sha)
       return {
         sha: pr.merge_commit_sha,
-        parents: [{ sha: base }, { sha: config.mergedHead }],
+        parents: [{ sha: config.mergedBase }, { sha: config.mergedHead }],
         tree: { sha: config.merge },
+      };
+    if (path === "compare/" + sha("1") + "..." + base + "?per_page=1")
+      return {
+        base_commit: { sha: sha("1") },
+        merge_base_commit: { sha: config.ancestor ? sha("1") : sha("9") },
+        status: config.ancestor ? "ahead" : "diverged",
       };
     if (path === "compare/" + base + "..." + pr.head.sha + "?per_page=1")
       return {
@@ -193,6 +208,52 @@ function sandbox(adjust = false) {
     }
     if (path.startsWith("actions/runs?"))
       return { total_count: runs.length, workflow_runs: runs };
+    const attempt = path.match(
+      /^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/,
+    );
+    if (attempt) {
+      const id = Number(attempt[1]);
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            id: id + 100,
+            name: "Verify",
+            head_sha: pr.head.sha,
+            run_id: id,
+            run_attempt: Number(attempt[2]),
+            runner_id: 0,
+            runner_name: "",
+            steps: [],
+            labels: ["ubuntu-latest"],
+            conclusion: "failure",
+            check_run_url:
+              "https://api.github.com/repos/" +
+              fullName(repo) +
+              "/check-runs/" +
+              (id + 100),
+            ...config.hostedJob,
+          },
+        ],
+      };
+    }
+    if (
+      path === "actions/runs/12/jobs?per_page=100" &&
+      runs[0]?.status === "queued"
+    )
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            name: "Verify",
+            head_sha: source,
+            status: "queued",
+            run_id: 12,
+            run_attempt: 1,
+            labels: ["stitch-pc-12"],
+          },
+        ],
+      };
     if (path.match(/^actions\/runs\/\d+\/jobs\?/)) {
       config.onJobs();
       return {
@@ -257,6 +318,230 @@ function sandbox(adjust = false) {
   };
 }
 
+function blockedSource() {
+  const s = sandbox();
+  Object.assign(s.pr.head.repo, { private: true });
+  Object.assign(s.pr.base, { repo: s.pr.head.repo });
+  s.pr.labels.push(label);
+  const run = { ...s.run(11, "failure"), actor: { login: "franprince" } };
+  s.runs.push(run);
+  const w = s.boot();
+  const b = s.latest();
+  b.reviewVerdict = "blocked";
+  b.sourceFailures = [{ pr: 23, head_sha: source, run_id: 11, run_attempt: 1 }];
+  b.recovery = [
+    { pr: 23, sha: source, status: "waiting", reason: blockedReview },
+  ];
+  b.recoveryChecked = Date.now();
+  w.save(b, "waiting", blockedReview);
+  w.requests.enqueue({ repo, num: 23, sha: source });
+  return { ...s, failed: run };
+}
+
+test("a private source that never started gets reviewed and fresh CI, then PC fallback on the reviewed base", async () => {
+  const s = blockedSource();
+  s.failed.pull_requests[0].base.sha = sha("1");
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].ci_fix).toBeUndefined();
+  expect(s.latest().base_sha).toBe(base);
+  const queue = () => requests(s.boot().q.db, [repo]);
+  expect(queue()).toEqual([]);
+  expect((await s.step()).reviewVerdict).toBe("ok");
+  expect((await s.step()).direct?.ci?.after).toBe(11);
+  expect(s.writes).toContain("POST issues/23/labels");
+  await s.step();
+  expect(queue()).toEqual([]);
+  expect(s.pr.merged).toBeFalse();
+  s.runs.push(s.run(12, "failure"));
+  expect((await s.step()).message).toBe(pcWait);
+  expect(queue()).toMatchObject([
+    { pr: 23, head: source, base, run: 12, checkIds: [112] },
+  ]);
+  s.runs.push(s.run(13));
+  expect((await s.step()).state).toBe("closing");
+  expect(s.pr.merged).toBeTrue();
+  expect(s.calls).toHaveLength(1);
+});
+
+test("real or unverifiable source failures still request an Opus repair", async () => {
+  for (const kind of [
+    "executed",
+    "public",
+    "missing PR",
+    "different head",
+    "PC",
+    "runner",
+    "other actor",
+  ]) {
+    const s = blockedSource();
+    if (kind === "executed")
+      s.config.hostedJob = { steps: [{ conclusion: "failure" }] };
+    if (kind === "public") Object.assign(s.pr.head.repo, { private: false });
+    if (kind === "missing PR") s.failed.pull_requests = [];
+    if (kind === "different head")
+      s.failed.pull_requests[0].head.sha = sha("4");
+    if (kind === "PC") s.config.hostedJob = { labels: ["stitch-pc-11"] };
+    if (kind === "runner") s.config.hostedJob = { runner_id: 42 };
+    if (kind === "other actor") s.failed.actor.login = "other";
+    await s.boot().tick([repo]);
+    expect(s.calls[0].ci_fix?.source_failures[0].run_id).toBe(11);
+    expect(requests(s.boot().q.db, [repo])).toEqual([]);
+  }
+});
+
+function fallback(local: boolean) {
+  const s = sandbox();
+  const worker = s.boot();
+  const b = s.latest();
+  Object.assign(s.pr.head.repo, { private: true });
+  Object.assign(s.pr.base, { repo: s.pr.head.repo });
+  s.pr.labels.push(label);
+  const run = {
+    ...s.run(local ? 12 : 11, "failure"),
+    actor: { login: "franprince" },
+    status: local ? "queued" : "completed",
+    conclusion: local ? null : "failure",
+  };
+  if (local) s.pr.labels.push({ name: "stitch-ci-pc" });
+  s.runs.push(run);
+  const waiting: Batch = {
+    ...b,
+    id: "isolated",
+    isolatedFrom: "first",
+    reviewVerdict: "ok",
+    pr: 23,
+    head: source,
+    items: [{ ...b.items[0], head_sha: sha("9") }],
+    direct: {
+      branch,
+      tree,
+      result: sha("e"),
+      ci: { after: 10, start: Date.now() },
+    },
+    pc: { run: 11, attempt: 1, checkIds: [44] },
+    recovery: [{ pr: 23, sha: source, status: "waiting", reason: pcWait }],
+    recoveryChecked: 0,
+  };
+  worker.save({ ...b, items: waiting.items }, "superseded");
+  worker.save(waiting, "waiting", pcWait);
+  return { ...s, worker, waiting, oldRun: run };
+}
+
+test("an approved recovery stranded by develop gets one fresh review, never credit for old CI", async () => {
+  for (const local of [true, false]) {
+    const s = fallback(local);
+    s.config.base = sha("7");
+    await s.worker.tick([repo]);
+    await s.boot().tick([repo]);
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].base_sha).toBe(s.config.base);
+    expect(s.calls[0].items).toEqual([{ pr: 23, head_sha: source }]);
+    expect(s.calls[0].ci_fix).toBeUndefined();
+    const next = s.latest();
+    expect(next.isolatedFrom).toBe("isolated");
+    expect(s.writes).toEqual([]);
+    s.pr.base.sha = s.config.mergedBase = s.config.base;
+    expect((await s.step()).state).toBe("checking");
+    const checking = await s.step();
+    expect(checking.direct?.ci?.after).toBe(s.oldRun.id);
+    expect(s.writes).toContain("POST issues/23/labels");
+    await s.step();
+    expect(s.pr.merged).toBeFalse();
+    s.runs.push(s.run(13));
+    expect((await s.step()).state).toBe("closing");
+  }
+});
+
+test("PC fallback reserves only its project, even across a worker restart", async () => {
+  const s = fallback(true);
+  s.waiting.recoveryChecked = Date.now();
+  s.worker.save(s.waiting, "waiting", pcWait);
+  const worker = s.boot();
+  const planned: string[] = [];
+  worker.plan = async (r) => {
+    planned.push(r);
+    return undefined;
+  };
+  await worker.tick([repo, "asaichi-coffee"]);
+  expect(planned).toEqual(["asaichi-coffee"]);
+  s.waiting.direct!.ci!.start -= 7200001;
+  s.worker.save(s.waiting, "waiting", pcWait);
+  await worker.tick([repo]);
+  expect(planned).toEqual(["asaichi-coffee", repo]);
+});
+
+test("legacy approved PC holds get one automatic review on a different base", async () => {
+  for (const local of [true, false]) {
+    const s = fallback(local);
+    s.config.base = sha("7");
+    s.worker.save(s.waiting, "waiting", "Candidate or inputs stale");
+    await s.worker.tick([repo]);
+    await s.boot().tick([repo]);
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].ci_fix).toBeUndefined();
+    expect(s.latest()).toMatchObject({
+      manual: false,
+      base_sha: s.config.base,
+      previousPC: { run: 11, attempt: 1, base, head: source },
+    });
+  }
+});
+
+test("returning to a previously reviewed base cannot spend another recovery", async () => {
+  const s = fallback(false);
+  s.config.base = sha("7");
+  await s.worker.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  const next = s.latest();
+  s.config.base = base;
+  s.worker.save(
+    {
+      ...next,
+      pr: 23,
+      head: source,
+      reviewVerdict: "ok",
+      direct: s.waiting.direct,
+      pc: s.waiting.pc,
+    },
+    "waiting",
+    pcWait,
+  );
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.latest().recovery?.[0].status).toBe("waiting");
+});
+
+test("a new failed attempt still needs a repair, other queues still block a stale review", async () => {
+  for (const kind of [
+    "failure",
+    "new-attempt",
+    "other-owner",
+    "new-base",
+    "running",
+    "other-label",
+    "changes",
+  ]) {
+    const s = fallback(kind !== "new-attempt");
+    s.config.base = sha("7");
+    if (kind === "failure")
+      Object.assign(s.oldRun, { status: "completed", conclusion: "failure" });
+    if (kind === "new-attempt") s.oldRun.run_attempt = 2;
+    if (kind === "other-owner") s.oldRun.actor.login = "other";
+    if (kind === "new-base") s.oldRun.pull_requests[0].base.sha = s.config.base;
+    if (kind === "running") s.oldRun.status = "in_progress";
+    if (kind === "other-label") s.oldRun.id = 17;
+    if (kind === "changes") s.config.changes = true;
+    await s.worker.tick([repo]);
+    if (kind === "failure" || kind === "new-attempt") {
+      expect(s.calls[0].ci_fix.source_failures[0].run_id).toBe(s.oldRun.id);
+    } else {
+      expect(s.calls).toHaveLength(0);
+    }
+    expect(s.writes).toEqual([]);
+  }
+});
+
 test("onboarding only accepts the scoped label event alongside ordinary PR events", () => {
   expect(inspectWorkflow(workflow, ["Verify"])).toBeTrue();
   for (const invalid of [
@@ -295,6 +580,130 @@ test("equal merge trees keep the original SHA and require fresh, successful CI o
     "POST issues/23/labels",
     "PUT pulls/23/merge",
   ]);
+});
+
+test("a stale PR base can catch up without losing the review or changing the source", async () => {
+  const s = sandbox();
+  s.pr.base.sha = s.config.mergedBase = sha("1");
+  expect(await s.step()).toMatchObject({
+    state: "awaiting",
+    reviewVerdict: "ok",
+    head: sha("e"),
+  });
+  s.pr.base.sha = s.config.mergedBase = base;
+  expect(await s.step()).toMatchObject({ state: "checking", head: source });
+  expect(s.writes).toEqual([]);
+  expect(s.calls).toEqual([]);
+});
+
+test("persistent lag refreshes the PR with the reviewed tree and waits for a new test merge and CI", async () => {
+  const s = sandbox();
+  s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
+  await s.step();
+  expect(s.writes).toEqual([]);
+  expect(await s.step()).toMatchObject({ state: "checking", head: corrected });
+  expect(s.commits).toMatchObject([{ tree, parents: [source, base] }]);
+  expect((await s.step()).state).toBe("checking");
+  expect(s.writes).toEqual([
+    "POST git/commits",
+    "PATCH git/refs/heads/" + branch,
+  ]);
+  s.pr.base.sha = base;
+  await s.step();
+  expect(s.writes).toHaveLength(2);
+  s.config.mergedBase = base;
+  await s.step();
+  expect(s.writes.at(-1)).toBe("POST issues/23/labels");
+  s.runs.push(s.run(42));
+  expect((await s.step()).state).toBe("closing");
+  expect((await s.step()).state).toBe("done");
+  expect(s.calls).toEqual([]);
+});
+
+test("stale metadata cannot authorize changes after drift or failed verification", async () => {
+  for (const issue of [
+    "base",
+    "source",
+    "ref",
+    "review",
+    "ancestor",
+    "parent",
+    "label",
+  ]) {
+    const s = sandbox();
+    s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
+    await s.step();
+    if (issue === "base") s.config.base = sha("9");
+    if (issue === "source") s.pr.head.sha = sha("9");
+    if (issue === "ref") s.config.result = sha("9");
+    if (issue === "review") s.config.changes = true;
+    if (issue === "ancestor") s.config.ancestor = false;
+    if (issue === "parent") s.config.mergedHead = sha("9");
+    if (issue === "label") s.pr.labels.push({ name: "rejected" });
+    await s.step();
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a held approved result resumes once across restarts even at quota, only on its reviewed base", async () => {
+  for (const guard of [
+    "ok",
+    "lagging",
+    "expired",
+    "pending",
+    "base",
+    "newer",
+    "paused",
+    "ref",
+    "source",
+    "blocked",
+  ]) {
+    const s = sandbox();
+    const w = s.boot();
+    const b = s.latest();
+    b.head = sha("e");
+    b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
+    if (guard === "expired") b.started -= 7200001;
+    if (guard === "lagging")
+      s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
+    if (guard === "pending") w.requests.enqueue({ repo, num: 23, sha: source });
+    b.recovery = [{ pr: 23, sha: source, status: "waiting", reason: "old" }];
+    b.recoveryChecked = Date.now();
+    w.save(b, "waiting", "Inputs changed");
+    w.controls.change(new URLSearchParams("action=save&revision=0&limit=1"), [
+      repo,
+    ]);
+    if (guard === "base") s.config.base = sha("9");
+    if (guard === "source") s.pr.head.sha = sha("9");
+    if (guard === "ref") s.config.result = sha("9");
+    if (guard === "paused")
+      w.controls.change(
+        new URLSearchParams("action=stop&revision=1&scope=" + repo),
+        [repo],
+      );
+    if (guard === "newer") w.save({ ...b, id: "next" }, "done");
+    await w.tick([repo]);
+    await s.boot().tick([repo]);
+    if (guard === "lagging") {
+      expect(s.latest()).toMatchObject({ state: "awaiting", head: b.head });
+      await s.boot().tick([repo]);
+      expect(s.commits).toHaveLength(1);
+    }
+    const result = s.boot().findById(b.id)!;
+    if (guard === "ok" || guard === "lagging") {
+      expect(result).toMatchObject({
+        state: "checking",
+        pr: 23,
+        started: b.started,
+      });
+      expect(result.recovery).toBeUndefined();
+    } else {
+      expect(result.state).toBe("waiting");
+      expect(s.writes).toEqual([]);
+    }
+    expect(s.calls).toEqual([]);
+    expect(w.budget([repo]).remaining).toBe(0);
+  }
 });
 
 test("an invalid label guard pauses the attempt before writing a branch or opening another PR", async () => {
