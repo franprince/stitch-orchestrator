@@ -130,10 +130,43 @@ function canReplace(b: Batch) {
     ].includes(b.message ?? "")
   );
 }
-export async function integrationReady(api: API, b: Batch) {
+export async function integrationReady(api: API, b: Batch, prior?: Batch) {
   if (b.direct?.ci?.pending) return false;
   if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
     return false;
+  // A session lost while fixing a previous integration is still a CI
+  // repair. Only resume a known single-source attempt against its exact PR.
+  if (b.message === mismatchedSession && b.previous_pr) {
+    if (
+      !recoverable(b) ||
+      !prior ||
+      prior.repo !== b.repo ||
+      prior.pr !== b.previous_pr ||
+      prior.state !== "superseded" ||
+      prior.direct ||
+      prior.attempt !== 1 ||
+      prior.reviewVerdict !== "ok" ||
+      !prior.head ||
+      !oid.test(prior.head) ||
+      prior.items.length !== 1 ||
+      prior.items[0].pr !== b.items[0].pr ||
+      prior.items[0].head_sha !== b.items[0].head_sha
+    )
+      return false;
+    const p = await api("pulls/" + b.previous_pr);
+    return (
+      p.number === prior.pr &&
+      p.state === "open" &&
+      p.merged === false &&
+      !p.draft &&
+      !p.auto_merge &&
+      !p.labels?.some(rejectionLabel) &&
+      p.base?.ref === "develop" &&
+      p.head?.repo?.full_name === fullName(b.repo) &&
+      p.head.ref === "claude/stitch-" + prior.id &&
+      p.head.sha === prior.head
+    );
+  }
   if (!b.pr) return true;
   if (!canReplace(b) || !b.head) return false;
   const p = await api("pulls/" + b.pr);
@@ -161,7 +194,14 @@ export function recoverable(b: Batch) {
   // session has a new batch ID, branch and result, and can run only once.
   if (m === mismatchedSession)
     return (
-      !!b.session && !b.head && !b.pr && !b.previous_pr && !b.reviewVerdict
+      !!b.session &&
+      !b.head &&
+      !b.pr &&
+      !b.reviewVerdict &&
+      (!b.previous_pr ||
+        (b.attempt === 2 &&
+          b.items.length === 1 &&
+          b.previous_pr !== b.items[0].pr))
     );
   return (
     [
@@ -320,7 +360,13 @@ export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
     0,
     history.findIndex((x) => x.id === b.id),
   );
-  const ready = await integrationReady(api, b);
+  const ready = await integrationReady(
+    api,
+    b,
+    b.previous_pr
+      ? history.find((x) => x.repo === b.repo && x.pr === b.previous_pr)
+      : undefined,
+  );
   for (const { pr } of b.items) {
     const previous = b.recovery?.find((x) => x.pr === pr);
     if (

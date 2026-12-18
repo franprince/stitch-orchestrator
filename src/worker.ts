@@ -147,7 +147,7 @@ type Plan = Pick<
   | "recoveredFrom"
   | "isolatedFrom"
   | "manual"
-> & { astraBatch?: string };
+> & { astraBatch?: string; resumeRepair?: number };
 type PlanNote = {
   status: "blocked" | "eligible";
   reason: string;
@@ -841,6 +841,16 @@ export class Worker {
       .immediate();
   }
 
+  private priorReady(api: API, parent: Batch) {
+    return integrationReady(
+      api,
+      parent,
+      parent.previous_pr
+        ? this.findByPR(parent.repo, parent.previous_pr)
+        : undefined,
+    );
+  }
+
   private async individualPlan(
     request: ReviewRequest,
     parent: Batch | undefined,
@@ -852,7 +862,7 @@ export class Worker {
       this.note(repo, { status: "blocked", reason: message }, request);
       if (manual) this.rejectRequest(request, message);
     };
-    if (parent && !(await integrationReady(api, parent)))
+    if (parent && !(await this.priorReady(api, parent)))
       return reject("La integración original no se puede reemplazar.");
     const { rows, integrating } = await this.openPRs(repo, api, parent?.pr);
     this.q.replace(repo, rows);
@@ -921,6 +931,11 @@ export class Worker {
       base_sha,
       items: [item],
       isolatedFrom: parent?.id,
+      resumeRepair:
+        parent?.message === mismatchedSession &&
+        parent.items[0]?.head_sha === sha
+          ? parent.previous_pr
+          : undefined,
       manual,
       previousPC,
       sourceFailures: failure ? [failure] : undefined,
@@ -1170,8 +1185,9 @@ export class Worker {
     }
   }
 
-  async launch({ astraBatch, ...plan }: Plan, previous_pr?: number) {
+  async launch({ astraBatch, resumeRepair, ...plan }: Plan, failedPR?: number) {
     if (this.controls.stopped(plan.repo)) return;
+    const previous_pr = failedPR ?? resumeRepair;
     const { settings: selector, mode } = this.selectors.read(plan.repo);
     if (astraBatch && mode === "github")
       selector.simple = selector.standard = selector.complex = "astra";
@@ -1192,7 +1208,7 @@ export class Worker {
     b.review = integrationReview(b, selector);
     const fix = b.sourceFailures?.length || previous_pr;
     const request =
-      b.manual && !previous_pr && !b.recoveredFrom
+      b.manual && !failedPR && !b.recoveredFrom
         ? {
             repo: b.repo,
             num: b.items[0].pr,
@@ -1246,7 +1262,7 @@ export class Worker {
       .transaction(() => {
         // All launch paths reserve the slot before any external call.
         if (!this.hasSlot(b.repo)) throw Error("Review already claimed");
-        if ((request || b.isolatedFrom) && !previous_pr && !b.recoveredFrom)
+        if ((request || b.isolatedFrom) && !failedPR && !b.recoveredFrom)
           this.claimIndividual(b, request);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.findById(b.recoveredFrom);
@@ -1413,7 +1429,7 @@ export class Worker {
       if (
         !parent ||
         parent.repo !== b.repo ||
-        !(await integrationReady(api, parent))
+        !(await this.priorReady(api, parent))
       )
         return "stale";
     }

@@ -458,6 +458,65 @@ test("a failed integration requests one correction and rejects a resubmitted pat
   expect(writes).toEqual([]);
 });
 
+test("replacing a missing session preserves the verified failed integration and its repair gate", async () => {
+  for (const guard of [
+    "retry",
+    "edited",
+    "requested",
+    "closed",
+    "rejected",
+    "new head",
+    "unrelated",
+    "second mismatch",
+  ]) {
+    const { worker, boot, prs, calls, writes, base, changes, source } =
+      checkingBatch("failure");
+    await worker.tick([repo]);
+    await worker.tick([repo]);
+    const [repair, prior] = worker.all();
+    const reason = "La sesión de Claude no coincide.";
+    worker.save(repair, "hold", reason);
+    base.sha = hash("b");
+    const p = prs.get(277);
+    if (guard === "edited") p.head.sha = hash("9");
+    if (guard === "closed") p.state = "closed";
+    if (guard === "requested") changes.add(277);
+    if (guard === "rejected") p.labels = [{ name: "rejected" }];
+    if (guard === "unrelated") {
+      prior.items[0].pr = 212;
+      worker.save(prior, "superseded");
+    }
+    if (guard === "new head") source(254, "b");
+    await boot().tick([repo]);
+    if (guard === "retry" || guard === "second mismatch") {
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        attempt: 2,
+        previous_pr: 277,
+        ci_fix: { source_failures: [] },
+        base_sha: base.sha,
+      });
+      const [next, old] = worker.all();
+      expect(next.isolatedFrom).toBe(repair.id);
+      expect(old.recovery?.[0].status).toBe("sent");
+      if (guard === "retry") {
+        returnedCommit(worker, next, "@@ -1 +1 @@\n-old\n+broken", hash("f"));
+        await worker.step(next);
+        expect(next.message).toContain("parche");
+        expect(next.pr).toBeUndefined();
+      } else {
+        worker.save(next, "hold", reason);
+        await boot().tick([repo]);
+        expect(calls).toHaveLength(2);
+      }
+    } else if (guard === "new head") {
+      expect(calls[1].previous_pr).toBeUndefined();
+      expect(calls[1].items[0].head_sha).toBe(hash("b"));
+    } else expect(calls).toHaveLength(1);
+    expect(writes).toEqual([]);
+  }
+});
+
 test("a late source failure stops a positive result before it opens an integration PR, even after restart", async () => {
   const { worker, boot, source, original, runs, calls } = sandbox();
   source(254, "a");
