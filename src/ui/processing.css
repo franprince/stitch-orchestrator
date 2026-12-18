@@ -88,10 +88,14 @@ dialog .processing-info {
 .unblock-row:has(:checked), .unblock-row:has(:enabled):hover { background: #252038 }
 .unblock-title { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 2px 8px; flex: 1; min-width: 0; color: var(--soft) }
 .unblock-title strong { color: var(--text); font-weight: 590 }
+.unblock-title a { width: fit-content; gap: 5px; font-weight: 590 }
+.unblock-title a .icon { width: 14px; height: 14px }
 .unblock-title code { grid-area: 1 / 2; color: var(--muted); font-size: 12px }
 .unblock-title span { grid-column: 1 / -1; font-weight: 420 }
 .unblock-title span:empty { display: none }
 .unblock-summary > span { width: 36%; text-align: right; color: var(--accent, var(--muted)); font-weight: 520 }
+.unblock-results .unblock-summary:has(> .orange) { flex-direction: column; align-items: stretch; gap: 6px }
+.unblock-results .unblock-summary > .orange { width: auto; text-align: left; overflow-wrap: anywhere }
 .unblock-proposal { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 18px }
 .unblock-proposal > label { margin-bottom: 14px }
 @media(max-width: 610px) {

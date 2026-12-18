@@ -1,11 +1,24 @@
 import type { API } from "./github";
-import { checks, workflows } from "./ci";
+import { checks, workflows } from "./ci-config";
 import { fullName } from "./queue";
 import type { Batch } from "./worker";
 
 export const pcWait =
   "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";
 export type PCRequest = { run: number; attempt: number; checkIds: number[] };
+export function waitingOnPC(
+  b: Batch,
+): b is Batch & { pc: PCRequest; pr: number; head: string } {
+  return (
+    (b.state === "hold" || b.state === "waiting") &&
+    b.message === pcWait &&
+    b.reviewVerdict === "ok" &&
+    !!b.session &&
+    !!b.pc &&
+    !!b.pr &&
+    !!b.head
+  );
+}
 
 // The server can read Actions jobs, but a fine-grained token may lack
 // Checks:read. Only the PC can confirm the actual annotation and dispatch.
