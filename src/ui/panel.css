@@ -124,7 +124,7 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
   --rail: minmax(0, 1fr) 5.8% 106px 7% 104px 7% 106px;
   grid-template-columns: minmax(170px, .94fr) minmax(0, 3.65fr) 117px 24px;
 }
-.pr-row { grid-template-columns: minmax(0,1fr) 95px 322px 158px 88px 22px; min-height: 80px; column-gap: 16px }
+.pr-row { grid-template-columns: minmax(0,1fr) 118px 322px 158px 88px 22px; min-height: 80px; column-gap: 16px }
 .columns {
   padding-block: 10px; min-height: auto; background: #13141e; color: var(--muted); font-size: 12px; font-weight: 510;
 }
@@ -160,6 +160,7 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .source .icon { width: 14px; height: 14px; color: var(--purple); stroke-width: 2.1 }
 .source strong { font-size: 12px; color: #c1aaff; font-weight: 600; letter-spacing: 0 }
 .source.stale .truncate { color: var(--orange) }
+.source.conflict :is(.icon,strong) { color: var(--orange) }
 .truncate { text-overflow: ellipsis; overflow: hidden; white-space: nowrap }
 .join { width: 100%; height: 0; min-height: 100%; color: #9274d4; overflow: visible; fill: none; stroke: currentColor; stroke-width: 1.7 }
 .join path { vector-effect: non-scaling-stroke }
@@ -209,6 +210,11 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .outcome .badge { justify-self: center }
 .pr-info a:hover { color: var(--purple) }
 .pr-row .flex { min-width: 0 }
+.pr-assignment { display: grid; justify-items: start; gap: 6px }
+.review-action, .input-pr .review-action { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 550 }
+.review-action .icon { width: 14px; height: 14px }
+.review-action.queued { color: var(--blue) }
+dialog .review-action { margin-top: 16px }
 .association { display: grid; gap: 4px; justify-items: start; text-align: left; font-size: 12px }
 .pr-review { display: grid; grid-template-columns: 1fr .92fr 1.13fr; gap: 8px; justify-items: start; align-items: center; font-size: 12px }
 .association .icon { width: 15px; height: 15px }
@@ -337,7 +343,7 @@ dialog .orange { color: var(--orange) }
     column-gap: 13px;
   }
   .project { gap: 8px }
-  .pr-row { column-gap: 10px; grid-template-columns: minmax(0,1fr) 90px 295px 135px 80px 21px }
+  .pr-row { column-gap: 10px; grid-template-columns: minmax(0,1fr) 116px 295px 135px 80px 21px }
   .pr-review { gap: 4px }
   .batch-row .source { padding-inline: 6px; gap: 5px }
   .batch-row .source .level { font-size: 10px; padding-inline: 4px }
@@ -364,7 +370,7 @@ dialog .orange { color: var(--orange) }
   .batch-row .project-info strong { font-size: 14px }
   .batch-row .project-icon { width: 32px; height: 32px }
   .outcome { display: flex; flex-direction: row-reverse; align-items: center; gap: 13px }
-  .pr-row { grid-template-columns: minmax(0,1fr) 90px 145px 90px 24px }
+  .pr-row { grid-template-columns: minmax(0,1fr) 116px 145px 90px 24px }
   .pr-row .pr-review { display: flex; grid-area: 2 / 1 / auto / -1; gap: 16px; margin-left: 45px }
   .pr-row.columns .pr-review { display: none }
   .pr-row { row-gap: 8px }

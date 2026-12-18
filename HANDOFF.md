@@ -36,11 +36,15 @@ Los pasos administrativos en Dokploy quedan como propuesta manual para el manten
 4. Actualizar la referencia de imagen de `stitch-worker` en Dokploy al tag del SHA verificado o al digest inmutable `@sha256:<DIGEST>` y ejecutar el despliegue manual.
 5. Preservar en cada actualización las variables de entorno existentes, una sola réplica, el puerto interno `3180` y el volumen persistente `/var/lib/stitch` (`queue.sqlite`). Confirmar luego el `HEALTHCHECK` en verde, `Worker tick complete` en logs y HTTPS en `https://stitch.franprince.dev`.
 
+## Conflictos y revisiones manuales
+
+En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** solicita una revisión individual sobre el SHA mostrado. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.
+
 ## Loops del panel · 18 de diciembre
 
 Se verificó la creación de una tarea con el ID corto de una solución y se comprobó su asociación en Google. La prueba abrió el PR #1 a develop. Se iniciaron las otras 33 sugerencias del orquestador, una tarea por sugerencia. El inventario posterior confirmó 34 asociaciones distintas. No reenviar esas solicitudes. La selección de nuevas propuestas desde el panel es manual.
 
-El quinto proyecto se usa en Loops y en la consulta de PRs para su historial. No agregarlo a ENABLED_REPOS, BATCH_REPOS ni RELEASE_REPOS. La tabla loop_orders conserva los pedidos incluso si un envío quedó sin confirmar. Consultar Google antes de intervenir. El archivo de tareas es reversible y solo afecta al panel. Ver Loops del panel privado en README.md.
+El quinto proyecto, `stitch-orchestrator`, aparece en Loops y en las listas de PRs de solo lectura. El filtro de Resumen y Pull requests, las filas y las fechas de sincronización usan `prRepos`, que corresponde a los mismos proyectos de `panel.scopes` que se consultan en GitHub. Mantenerlo fuera de ENABLED_REPOS, BATCH_REPOS y RELEASE_REPOS. La tabla loop_orders conserva los pedidos incluso si un envío quedó sin confirmar. Consultar Google antes de intervenir. El archivo de tareas es reversible y solo afecta al panel. Ver Loops del panel privado en README.md.
 
 ## Máximo de PRs por lote · 18 de diciembre
 
