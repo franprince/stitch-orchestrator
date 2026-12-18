@@ -95,6 +95,7 @@ function addPR(
       state,
       base,
       reviewed,
+      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
       preliminary: classifyPR({
         paths: ["src/ui.ts"],
@@ -133,9 +134,9 @@ function batch(
       index,
       first + i,
       started - i * minute,
-      state === "done" ? "CLOSED" : "OPEN",
+      state === "done" ? (count === 1 ? "MERGED" : "CLOSED") : "OPEN",
       false,
-      i === 1,
+      i === 1 || (count === 1 && state === "done"),
     ),
   );
   const b: Batch = {
@@ -151,6 +152,12 @@ function batch(
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
   };
+  if (count === 1 && state === "done") {
+    b.pr = first;
+    b.direct = { branch: "stitch/demo-" + first, tree: sha(repo + "tree"), result: b.head! };
+    b.head = items[0].head_sha;
+    items[0].head_sha = sha(repo + first + "original");
+  }
   if (first === 216) {
     delete b.pr;
     delete b.head;
@@ -236,20 +243,44 @@ batch(1, 308, 2400, "done");
 batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
+batch(3, 223, 45, "done", 1);
 batch(0, 252, 12, "checking", 5);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
+addPR(loopRepos.indexOf(ownRepo), 206, now - 2 * minute, "OPEN", false, true);
+panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
 panel.codex.client =
   (num) =>
   async (path, method = "GET") => {
     if (method === "POST") return { id: 1, body: "@codex review" };
+    if (num === 206 && path === "issues/206/comments?per_page=100") {
+      const code_review = {
+        status: "completed",
+        commit_sha: sha(ownRepo + num),
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      };
+      return [
+        {
+          id: 2,
+          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+          body:
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+            JSON.stringify({ code_review }) +
+            " -->",
+        },
+      ];
+    }
     if (path !== "pulls/" + num) return [];
     return {
       number: num,
       state: "open",
       draft: false,
+      merged: false,
+      mergeable: true,
+      mergeable_state: "clean",
       labels: [],
       base: { ref: "develop" },
       head: {
@@ -428,11 +459,18 @@ const server = Bun.serve({
           },
         );
       }
-      if (pathname === "/dashboard/codex-review") {
-        const result = await panel.requestCodexReview(form, () => true);
+      if (
+        pathname === "/dashboard/codex-review" ||
+        pathname === "/dashboard/orchestrator-merge"
+      ) {
+        const result = await panel.orchestratorAction(
+          pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
+          form,
+          () => true,
+        );
         return Response.json(
           { ...result, csrf },
-          { status: result.result === "sent" ? 200 : 409 },
+          { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
         );
       }
       if (pathname === "/dashboard/review") {
@@ -450,7 +488,7 @@ const server = Bun.serve({
         return Response.json({ result, csrf, board: loops.view() });
       }
       if (pathname === "/dashboard/worker") {
-        const result = panel.worker.controls.change(form, repos, panel.scopes);
+        const result = panel.changeWorker(form);
         if (result === "invalid")
           return wantsJson
             ? Response.json(
@@ -474,7 +512,8 @@ const server = Bun.serve({
                 { status: 409 },
               )
             : Response.redirect(origin + "/dashboard?worker=stale", 303);
-        if (result === "start") await loops.tick();
+        if (result === "start" || result === "save" || result === "resume")
+          await loops.tick();
         return wantsJson
           ? Response.json({ result, snapshot: panel.snapshot(csrf) })
           : Response.redirect(origin + "/dashboard?worker=" + result, 303);

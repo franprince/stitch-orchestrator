@@ -1,8 +1,8 @@
-import { changesRequested, inspectSource } from "./candidate";
+import { changesRequested, includesRevision, inspectSource } from "./candidate";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
-import { blockedReview } from "./review-report";
+import { blockedReview, rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
 export type Resolution = {
@@ -27,7 +27,8 @@ export function recoveryState(rows: Resolution[]) {
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
-  if (b.message === sourceCIWaiting) return !!(b.pr || b.session);
+  if (b.message === sourceCIWaiting || b.message === "Review required")
+    return !!(b.pr || b.session);
   if (!b.pr && b.session && b.message === "No result after 1h") return true;
   return (
     !!b.pr &&
@@ -36,7 +37,6 @@ export function recheckExisting(b: Batch) {
       "Too many checks",
       "External or infrastructure failure",
       "Required CI unavailable",
-      "Review required",
       "Missing Opus routine",
       "Merge declined",
       "Cambió el estado del CI durante la espera. Revisar el PR.",
@@ -64,8 +64,11 @@ export async function integrationReady(api: API, b: Batch) {
     p.merged === false &&
     p.base?.ref === "develop" &&
     p.head?.repo?.full_name === fullName(b.repo) &&
-    p.head.ref === "claude/stitch-" + b.id &&
-    p.head.sha === b.head &&
+    (b.direct
+      ? p.head.ref === b.direct.branch &&
+        !p.auto_merge &&
+        !p.labels?.some(rejectionLabel)
+      : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
     !(await changesRequested(api, b.pr))
   );
 }
@@ -125,10 +128,11 @@ async function assess(
 ): Promise<Resolution> {
   const original = b.items.find((i) => i.pr === pr)!;
   const source = await inspectSource(api, b.repo, pr);
+  if ("reason" in source)
+    return { pr, status: source.status, reason: source.reason };
   const item = source.item;
-  if (!item) return { pr, status: source.status, reason: source.reason };
   const sha = item.head_sha;
-  const same = original.head_sha === sha;
+  const same = includesRevision(b, pr, sha);
   if (
     inspectionOnly(item) ||
     (same &&
@@ -144,9 +148,7 @@ async function assess(
       reason: "Cambio de datos o backend de gran tamaño. Requiere inspección.",
     };
   const prior = history.filter(
-    (x) =>
-      x.repo === b.repo &&
-      x.items.some((i) => i.pr === pr && i.head_sha === sha),
+    (x) => x.repo === b.repo && includesRevision(x, pr, sha),
   );
   if (prior.some((x) => x.state === "done"))
     return {
