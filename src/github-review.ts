@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { API } from "./github";
+import { codexCommand, type API } from "./github";
 import type { Item } from "./candidate";
 import { prepareReview } from "./primary-review";
 import { oid } from "./review-patch";
@@ -163,8 +163,12 @@ export async function requestCodex(api: API, job: CloudPlan) {
     job.feedback.requested
   )
     throw Error("El clasificador no autorizó el pedido");
-  const body = "@codex review";
-  const response = await api("issues/" + job.pr + "/comments", "POST", {
+  return postCodexReview(api, job.pr);
+}
+
+export async function postCodexReview(api: API, pr: number) {
+  const body = codexCommand;
+  const response = await api("issues/" + pr + "/comments", "POST", {
     body,
   });
   if (

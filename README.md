@@ -56,6 +56,22 @@ Se atiende primero al proyecto con menos sesiones en las últimas 24 horas. Los 
 
 Los cambios de backend pasan por Opus, incluso con diffs pequeños. Se mantienen exclusiones de autenticación, pagos, migraciones, secretos, infraestructura y otras rutas sensibles. Los PRs con src/server/database.ts, src/server/importer/backup.ts o más de 1250 líneas de backend en el conjunto de cambios se revisan de forma individual hasta 2500 líneas. Tras validar su resultado, quedan en pausa para inspección con enlace al commit. Los originales siguen abiertos y el worker no hace el merge. El resto mantiene las verificaciones habituales.
 
+### Descripción del PR de integración
+
+Al abrir un PR hacia `develop`, el worker usa la [plantilla de integración](src/integration-template.md). Cada propuesta enlaza el PR y el commit revisado. El recuento de archivos y líneas corresponde al candidato final. La descripción también identifica a los revisores, los controles de CI exigidos y los intentos anteriores por fallos de CI. Los PRs ya abiertos conservan su descripción.
+
+Para indicar **qué se ajustó y por qué**, el worker compara las líneas añadidas y eliminadas de cada propuesta con las del candidato, usando los SHA del lote. Un cambio de numeración o de contexto por sí solo no cuenta como ajuste. Una comparación incompleta se marca como no verificable. En un reintento se distingue lo que cambió frente al candidato fallido de lo que cambió frente al original. Si se omitió un test equivalente, se indica la ruta y el motivo.
+
+La rutina recibe `integration_notes` en el pedido habitual. Para un resultado `ok` puede incluir en el cuerpo del commit una línea por PR, sin modificar el asunto ni el trailer de sesión.
+
+```text
+Stitch-Note: {"pr":274,"summary":"Comprueba el contador de palabras.","change":"Actualicé el texto esperado en la prueba.","reason":"El contador ya usa el singular para una palabra."}
+```
+
+Si no hubo ajustes, `change` y `reason` quedan vacíos. Cuando falta el resumen se usa el contexto disponible del PR original. Si una rutina anterior solo describe una corrección general, se presenta como explicación del lote. Si falta el motivo se indica expresamente. Estas notas no intervienen en la aprobación ni en el merge.
+
+Podés editar el texto y el orden de `{{scope}}`, `{{comparison}}`, `{{base}}`, `{{head}}`, `{{proposals}}`, `{{adjustments}}`, `{{validation}}` y `{{files}}`. El worker conserva fuera de la plantilla el identificador del lote y los SHA que usan las notas de release. Si el cuerpo supera 60 000 bytes, compacta el detalle y mantiene el enlace a la comparación completa. Para verificar la plantilla ejecutá `bun --no-env-file test src/integration-notes.test.ts`.
+
 ### Recuperación automática de lotes
 
 El worker aplica las mismas reglas a los lotes históricos y nuevos en los proyectos activos. Al encontrar un bloqueo de Claude, una revisión fuera del alcance, cambios de origen o un segundo fallo de CI, vuelve a consultar en GitHub cada PR de origen. Conserva el intento, su veredicto y sus SHA. La ficha del lote en el panel muestra el motivo y enlaza cada nueva revisión.
@@ -125,7 +141,8 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 - Los filtros de **revisor principal** y **veredicto** usan la decisión individual si hay revisión por CLI. En los demás lotes usan la rutina y su resultado. En el detalle podés ver si intervino Opus. Un bloqueo confirmado cuenta como revisión. El CI, las pausas y las decisiones de GitHub se muestran por separado.
 - En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático.
 - **Pull requests** abre **Sin integrar**, que incluye los PRs cerrados sin merge. **Integrados** reúne los PRs que GitHub marca como integrados y los que se integraron por lote con el mismo SHA. También podés abrir esta lista desde el contador de PRs integrados de **Resumen**.
-- Con Loops habilitado, elegí `stitch-orchestrator` en el selector de **Pull requests** o **Resumen** para consultar sus PRs. Aparecen como **Solo lectura**. El worker los sincroniza sin habilitar revisiones, lotes, merges ni releases para el propio orquestador.
+- Con Loops habilitado, elegí `stitch-orchestrator` en **Pull requests** o **Resumen → Sin lote**. En la fila o el detalle del PR, elegí **Pedir a Codex**, comprobá el commit y confirmá con **Pedir revisión**. Se publica `@codex review` en GitHub y se usa el cupo de Codex. El merge es manual. Estos pedidos no crean lotes, ramas ni releases, y el worker nunca cierra el PR.
+- La revisión del orquestador requiere un PR abierto de `stitch/` del mismo repo hacia `develop`, sin borrador, rechazo ni auto-merge activo. Admite conflictos. Se respetan las pausas y se vuelve a verificar la punta antes del comentario. **Ver solicitud** abre el comentario enviado. El resultado del bot para el mismo SHA aparece en la siguiente sincronización. Si cambia el commit, **Anterior** conserva el enlace al pedido previo y podés pedir otra revisión para la nueva versión. Si el envío queda sin confirmar, revisá GitHub antes de intervenir. El panel no repite el pedido para ese SHA.
 - **Filtros → Estado del PR → Con conflictos** muestra los PRs abiertos para los que GitHub informó un conflicto con la base en la última sincronización. También está disponible en **Sin lote**. El estado puede cambiar con la base aunque el SHA del PR siga igual. La clasificación y el veredicto del lote conservan los datos de ese intento.
 - **Nueva revisión** permite revisar un PR por separado desde la lista o el detalle del PR o lote. Verificá el commit y elegí **Encolar revisión**. El pedido queda en SQLite y despierta al worker. No espera la hora de agrupación automática. Respeta pausas, turnos, cupos y releases en curso. Cada envío consume una sesión y puede terminar en una integración en `develop` si pasa los controles habituales.
 - El botón se habilita para PRs abiertos de proyectos con lotes activos, sin rechazo ni borrador y con destino `develop`. Permite repetir un fallo recuperable, incluso después de la recuperación automática. No duplica revisiones pendientes ni reemplaza sesiones inciertas o inspecciones obligatorias. Antes de enviar, el worker vuelve a validar el PR y el SHA solicitados en GitHub. Si cambió el commit, el pedido no se traslada al nuevo.
@@ -138,6 +155,8 @@ Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecut�
 ## Modelo de revisión por lote
 
 ### Piloto de Codex Cloud y Claude por GitHub
+
+Para el propio orquestador se usa únicamente el comando manual de Codex en GitHub. Requiere la integración de Codex en el repo y permiso del token para comentar en sus PRs. El botón no necesita las rutinas de Claude ni la configuración de lotes que se describe a continuación. Mantené `stitch-orchestrator` fuera de `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS`.
 
 La opción por proyecto `NIHONGO_RENSHUU_REVIEW_MODE=github` usa la API de GitHub y rutinas remotas de Claude. El servidor no necesita las CLI. La opción queda desactivada por defecto. Para comprobar qué haría sin publicar nada, ejecutá en local `bun --no-env-file run review:cloud nihongo-renshuu 274 271`. El diagnóstico solo hace GET a GitHub y requiere `gh` autenticado en tu equipo.
 

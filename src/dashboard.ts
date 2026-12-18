@@ -4,6 +4,8 @@ import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
 import { Metrics, classify, batchSummaries } from "./metrics";
 import { reviewTarget } from "./review-requests";
+import { ownRepo } from "./loop-api";
+import { OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, loginPage } from "./page";
 import type { Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
@@ -23,6 +25,7 @@ export class Dashboard {
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
   }
   metrics: Metrics;
+  readonly codex: OrchestratorReviews;
   constructor(
     public worker: Worker,
     public releases: Releases,
@@ -32,6 +35,7 @@ export class Dashboard {
     public batchRepos: Repo[] = repos,
   ) {
     this.metrics = new Metrics(worker.q.db);
+    this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
   }
   private reviewRows(history: Batch[], repos: Repo[]) {
     const rows = this.metrics.rowsForRepos(repos);
@@ -43,10 +47,11 @@ export class Dashboard {
         row.integrated ||
         row.draft ||
         row.rejected ||
-        row.base !== "develop" ||
-        !this.batchRepos.includes(row.repo)
+        row.base !== "develop"
       )
         return;
+      if (row.repo === ownRepo) return this.codex.action(row);
+      if (!this.batchRepos.includes(row.repo)) return;
       const target = reviewTarget(history, row);
       if (!target) return;
       const request = this.worker.requests.get(row);
@@ -70,6 +75,7 @@ export class Dashboard {
     const num = form.get("pr") ?? "";
     const sha = form.get("sha") ?? "";
     if (
+      repo === ownRepo ||
       !this.repos.includes(repo) ||
       !this.batchRepos.includes(repo) ||
       !/^[1-9]\d*$/.test(num) ||
@@ -87,8 +93,26 @@ export class Dashboard {
       return "stale";
     return this.worker.requests.enqueue(row) ? "queued" : "stale";
   }
+  async requestCodexReview(form: URLSearchParams, authorized: () => boolean) {
+    const num = form.get("pr") ?? "";
+    const sha = form.get("sha") ?? "";
+    if (
+      form.get("repo") !== ownRepo ||
+      !this.scopes.includes(ownRepo) ||
+      form.get("batch") ||
+      !/^[1-9]\d*$/.test(num) ||
+      !Number.isSafeInteger(Number(num)) ||
+      !/^[a-f0-9]{40}$/.test(sha)
+    )
+      return { result: "invalid" };
+    const row = this.reviewRows([], [ownRepo]).find(
+      (r) => r.num === Number(num) && r.sha === sha,
+    );
+    if (row?.reviewAction?.status !== "ready") return { result: "stale" };
+    return this.codex.send(row.num, sha, authorized);
+  }
   snapshot(csrf: string) {
-    // GitHub also syncs read-only Loop projects outside the worker's allowlist.
+    // GitHub also syncs Loop projects outside the worker's allowlist.
     const prRepos = this.scopes;
     const enabled = new Set<string>(this.repos);
     // A busy project should not hide another project's most recent release.
@@ -216,6 +240,19 @@ export class Dashboard {
       return respond("", 403);
     const form = new URLSearchParams(await req.text());
     if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
+    if (path === "/dashboard/codex-review") {
+      const response = await this.requestCodexReview(form, () =>
+        this.sessions.get(sid) === session &&
+        session.expires > Date.now() &&
+        form.get("csrf") === session.csrf,
+      );
+      if (response.result === "invalid") return respond("", 400);
+      if (response.result === "stale") return respond("", 409);
+      if (response.result === "sent" || response.result === "unknown")
+        session.csrf = random();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json({ ...response, csrf: session.csrf }, { headers });
+    }
     if (path === "/dashboard/review") {
       const result = this.requestReview(form);
       if (result === "invalid") return respond("", 400);

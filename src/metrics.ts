@@ -123,7 +123,6 @@ export function classify(rows: Row[], history: Batch[]) {
       integrated,
       batchId: b?.id,
       batch: b?.pr,
-      batchState: b?.state,
     };
   });
 }
