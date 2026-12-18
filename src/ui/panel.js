@@ -104,8 +104,11 @@ function fixingCI(batch) {
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
-  if (batch.waitingOnPC)
-    return ["CI en la PC", "blue", "La PC comprueba el bloqueo de GitHub y el worker espera los checks del commit aprobado."];
+  if (batch.waitingOnPC) {
+    const wait = data.turns?.find((t) => t.status === "pc" && t.batchId === batch.id);
+    return ["CI en la PC", "blue", "El CI de respaldo no ocupa un turno global. " +
+      (wait ? wait.reason : "El worker espera los checks del commit aprobado.")];
+  }
   if (batch.state === "awaiting" && batch.verdict === "ok")
     return ["Validando base", "blue", "La revisión terminó. El worker comprueba la base y el resultado antes de solicitar CI."];
   if (batch.originalBranch && batch.state === "checking")
@@ -932,13 +935,14 @@ function displayList() {
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
-  const history = ["superseded", "discarded"].includes(filters.stage) ||
+  const history = ["active", "superseded", "discarded"].includes(filters.stage) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
     ? (history ? data.batches : currentBatches).filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
   const list = overview() ? filtered : prList(filtered, integrated, filters);
   $("processing").hidden = integrated;
+  $("batch-capacity").hidden = !groups || !data.turns?.length;
   if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
   const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
   if (filters.order) results.reverse();
@@ -1719,6 +1723,7 @@ function display() {
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
+    if (overview() && data.turns?.length) renderTurns();
     displayList();
   }
   if (!$("publication").hidden) showReleases(visible);
@@ -1934,6 +1939,8 @@ if (releaseResult) {
   );
 }
 if (workerResult || releaseResult) history.replaceState(null, "", "/dashboard" + location.hash);
+// Keep the global explanation visible without pushing the entire map off a phone screen.
+if (window.matchMedia?.("(max-width: 700px)").matches) $("batch-capacity").open = false;
 display();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {
