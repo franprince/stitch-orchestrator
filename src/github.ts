@@ -44,6 +44,10 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
       method === "GET" &&
       (path === "branches/develop" ||
         path === pull + "/reviews?per_page=100" ||
+        (path.startsWith(pull + "/reviews?per_page=100&page=") &&
+          /^[1-9]\d*$/.test(
+            path.slice((pull + "/reviews?per_page=100&page=").length),
+          )) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
         /^git\/(commits|blobs)\/[a-f0-9]{40}$/.test(path) ||
         /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path))

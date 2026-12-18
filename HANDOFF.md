@@ -48,7 +48,7 @@ El 18 de diciembre Opus devolvió `ok` en las siete revisiones individuales de B
 
 En `stitch-orchestrator`, **Pedir a Codex** pasa por el POST autenticado `/dashboard/codex-review`. Se comprueba el PR y se reserva su número y SHA en `orchestrator_reviews` antes de publicar `@codex review`. Un recibo sin `comment_id` indica un envío en curso o sin confirmar. No reenviar automáticamente. La sincronización de GitHub recoge el resultado. Este flujo queda fuera de la cola de integración, del cupo de lotes y de las releases.
 
-En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** solicita una revisión individual sobre el SHA mostrado. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.
+En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** da prioridad al SHA mostrado y permite compartir lote con PRs compatibles. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.
 
 ## Loops del panel · 18 de diciembre
 
@@ -62,7 +62,7 @@ El valor inicial es 5. Se cambia desde Worker → Capacidad → Máximo de PRs p
 
 ## Recuperación de lotes · 18 de diciembre
 
-- La recuperación automática se aplica a los lotes históricos. En SQLite, `recovery` guarda el estado por PR dentro del lote original e `isolatedFrom` identifica su origen en el nuevo intento. No restablecer los jobs ni disparar sesiones manualmente. Ver en el panel la resolución y el enlace por PR.
+- La recuperación automática se aplica a los lotes históricos. En SQLite, `recovery` guarda el estado por PR dentro del lote original e `isolatedFrom` identifica su origen en el nuevo intento individual. En los lotes compartidos, cada PR encolado conserva su pedido y el origen de la recuperación en `items[].queuedReview`. No restablecer los jobs ni disparar sesiones manualmente. Ver en el panel la resolución y el enlace por PR.
 - Se evaluaron los lotes de Nihongo bcea18b (#240 y #242) y 3f877f9 (#250) para revisión separada. El resultado anterior del #250 añadió un archivo fuera del alcance. Se mantiene la validación de archivos y se admite el componente de progreso de la práctica solo en Nihongo. Spoty #255 requiere inspección por database.ts y backup.ts.
 - El despliegue usa la misma base persistente. Consultar en los logs de Dokploy las líneas Recovery, el consumo de cupo y los resultados del CI. Los controles globales y por proyecto mantienen sus pausas.
 
