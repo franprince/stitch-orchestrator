@@ -155,7 +155,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <strong id="processing-title">PRs sin integrar</strong>
       <span id="processing-capacity"></span>
     </div>
-    <button class="btn" id="unblock" aria-haspopup="dialog" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
+    <button class="btn" id="unblock" aria-haspopup="dialog" title="PRs con conflictos o revisiones bloqueadas que podés gestionar en lote en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
     <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
   </section>
   <div class="flex" id="filter-bar" hidden><div class="filter-chips flex" id="filter-chips"></div><button class="text-link" id="clear" type="button">Limpiar filtros</button></div>
