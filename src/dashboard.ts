@@ -24,6 +24,7 @@ const cookie = "__Host-stitch";
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
+  configured = true;
   wake = () => {};
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
@@ -260,6 +261,34 @@ export class Dashboard {
       .listRecentPerRepo(this.repos, 12)
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
+    const stamps = this.metrics
+      .stamps()
+      .filter((r) => prRepos.includes(r.repo));
+    const recordedSync = new Map(
+      this.metrics
+        .syncStatuses()
+        .filter((r) => prRepos.includes(r.repo))
+        .map((r) => [r.repo, r]),
+    );
+    const sync = prRepos.map((repo) => {
+      const rec = recordedSync.get(repo);
+      const fetchedStamp = stamps.find((s) => s.repo === repo)?.stamp ?? null;
+      if (this.worker.controls.stopped(repo)) {
+        return {
+          repo,
+          state: "paused" as const,
+          stamp: rec?.state === "paused" ? rec.stamp : fetchedStamp,
+          error: null,
+        };
+      }
+      if (rec && rec.state !== "paused") return rec;
+      return {
+        repo,
+        state: "ok" as const,
+        stamp: fetchedStamp,
+        error: null,
+      };
+    });
     const selectors = this.batchRepos
       .filter((repo) => this.worker.selectors.configured(repo))
       .map((repo) => this.worker.selectors.view(repo));
@@ -308,8 +337,12 @@ export class Dashboard {
       loopRepos: this.loops?.repos ?? [],
       loopCapacity: this.loops?.capacity(),
       onboarding: this.onboarding,
-      stamps: this.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
-      worker: publicStatus(this.lastTick),
+      stamps,
+      sync,
+      worker: publicStatus(this.lastTick, {
+        configured: this.configured,
+        paused: this.worker.controls.stopped("*"),
+      }),
       repos: this.repos,
       publish: this.publish,
       releases,

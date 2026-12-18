@@ -74,6 +74,8 @@ if (cmd === "release") {
     }),
     batches,
   );
+  const configured = Boolean(process.env.GITHUB_TOKEN && enabled.length);
+  panel.configured = configured;
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
@@ -176,7 +178,10 @@ if (cmd === "release") {
     fetch: (req) =>
       new URL(req.url).pathname.startsWith("/dashboard")
         ? panel.handle(req)
-        : statusResponse(req, panel.lastTick),
+        : statusResponse(req, panel.lastTick, {
+            configured,
+            paused: worker.controls.stopped("*"),
+          }),
   });
   console.log(
     "Batches",
@@ -199,8 +204,10 @@ if (cmd === "release") {
     running = true;
     let delay = 120_000;
     try {
-      if (!process.env.GITHUB_TOKEN || !enabled.length) {
+      if (!configured) {
         console.log("Paused: credentials or enabled repositories missing");
+      } else if (worker.controls.stopped("*")) {
+        console.log("Worker tick skipped: global pause active");
       } else {
         await releases.tick(releaseRepos);
         const current = releases.listActive();
@@ -223,7 +230,7 @@ if (cmd === "release") {
           batches.filter((r) => !publishingRepos.has(r)),
           batches,
         );
-        panel.lastTick = Date.now();
+        if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
         const budget = worker.budget(batches);
         delay = worker.delayMs(batches, releasePending, budget);
         console.log(

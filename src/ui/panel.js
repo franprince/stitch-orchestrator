@@ -1433,7 +1433,7 @@ function releaseDetail(x) {
   }
   showDetail(x.repo, ...content);
 }
-function releaseRow(repo, x) {
+function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);
   const status = x
     ? releaseStates[x.state]
@@ -1448,7 +1448,9 @@ function releaseRow(repo, x) {
   const row = x
     ? button("release-row flex", repo + " " + x.version + " · " + status[0], () => releaseDetail(x))
     : div("release-row flex");
-  row.append(project(repo, span("", subtitle)), badge(stopped(repo) ? ["En pausa", "orange"] : status));
+  const badges = div("release-badges flex", badge(status));
+  if (showPause && stopped(repo)) badges.append(span("badge orange pause-tag", "En pausa"));
+  row.append(project(repo, span("", subtitle)), badges);
   if (x) {
     row.append(icon("next"));
     row.title = date(x.start) + " · Buenos Aires";
@@ -1467,13 +1469,14 @@ function showReleases(repos) {
       releaseRow(
         repo,
         recent.find((x) => x.repo === repo),
+        true,
       ),
     ),
   );
   if (!repos.length) $("projects").append(div("empty", "No hay proyectos habilitados."));
   $("deploys").replaceChildren(
     ...(recent.length
-      ? recent.map((x) => releaseRow(x.repo, x))
+      ? recent.map((x) => releaseRow(x.repo, x, false))
       : [div("empty", "No hay releases registradas.")]),
   );
 }
@@ -1682,11 +1685,51 @@ function reviewControls() {
   return form;
 }
 function syncDetail(repo) {
-  const stamp = data.stamps.find((s) => s.repo === repo)?.stamp;
-  return (stopped(repo) ? "En pausa · " : "") + date(stamp);
+  const entry = (data.sync || []).find((s) => s.repo === repo);
+  const stamp = entry?.stamp || data.stamps.find((s) => s.repo === repo)?.stamp;
+  if (stopped(repo) || entry?.state === "paused") return "En pausa · " + date(stamp);
+  if (entry?.state === "error") {
+    return "Error: " + (entry.error || "Error de sincronización") + (stamp ? " · " + date(stamp) : "");
+  }
+  return date(stamp);
+}
+function syncStatusList() {
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  return div(
+    "sync-list",
+    ...(data.prRepos || data.repos).map((repo) => {
+      const entry = syncByRepo.get(repo);
+      const fetchedStamp = data.stamps.find((s) => s.repo === repo)?.stamp;
+      let color = "muted",
+        detail = "Sin registro",
+        title = "Sin registro";
+      if (stopped(repo) || entry?.state === "paused") {
+        const stamp = entry?.stamp || fetchedStamp;
+        color = "orange";
+        detail = stamp ? "En pausa · " + ago(stamp) : "En pausa";
+        title = stamp ? "En pausa · Última sincronización · " + date(stamp) + " · Buenos Aires" : "En pausa";
+      } else if (entry?.state === "error") {
+        const reason = entry.error || "Error de sincronización";
+        color = "pink";
+        detail = "Error: " + reason + (entry.stamp ? " · " + ago(entry.stamp) : "");
+        title = (entry.stamp ? date(entry.stamp) + " · Buenos Aires · " : "") + reason;
+      } else {
+        const stamp = entry?.stamp || fetchedStamp;
+        if (stamp) {
+          color = "green";
+          detail = "Sincronizado " + ago(stamp);
+          title = date(stamp) + " · Buenos Aires";
+        }
+      }
+      const item = div("sync-item flex " + color, span("dot"), el("strong", "", repo), span("sync-detail", detail));
+      item.title = title;
+      return item;
+    }),
+  );
 }
 function healthDetail() {
   const onboarding = onboardingEntries();
+  const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
   const alert = onboarding.some(([, info]) => info.error);
   const statusPanel = [
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
@@ -1701,7 +1744,7 @@ function healthDetail() {
       ])),
     ] : []),
     el("h3", "", "Sincronización con GitHub"),
-    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
+    syncStatusList(),
     el(
       "p",
       "",
@@ -1726,7 +1769,7 @@ function healthDetail() {
     { id: "limits", label: "Límites", alert: false, content: limitsPanel },
     { id: "pause", label: "Pausa", alert: false, content: pausePanel },
   ];
-  const initial = !data.worker.healthy
+  const initial = !data.worker.healthy || hasSyncError
     ? "status"
     : data.stopped?.length
       ? "pause"
@@ -1794,41 +1837,67 @@ function healthDetail() {
   selectTab(initial);
   showDetail("Estado del servicio", div("service-status", tablist, ...panels.values()));
 }
-const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos);
+const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
 function showStatus(repos = visibleRepos()) {
   // Full pauses freeze the saved snapshot. Review limits do not stop imports.
-  const syncing = repos.filter((repo) => !stopped(repo));
-  const paused = repos.length - syncing.length;
-  const stamps = data.stamps.filter((s) => syncing.includes(s.repo));
-  const last = stamps.map((s) => s.stamp).sort()[0];
-  const partial = stamps.length < syncing.length;
-  let label;
-  if (!repos.length) label = "Sin proyectos habilitados";
-  else if (!syncing.length) label = "Sincronización en pausa";
-  else {
+  const activeRepos = repos.filter((repo) => !stopped(repo));
+  const paused = repos.length - activeRepos.length;
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  const errors = activeRepos
+    .map((repo) => syncByRepo.get(repo))
+    .filter((s) => s?.state === "error");
+  const activeStamps = data.stamps.filter((s) => activeRepos.includes(s.repo));
+  const last = activeStamps.map((s) => s.stamp).sort()[0];
+  const partial = activeStamps.length < activeRepos.length;
+  let label,
+    stale = false,
+    hasError = false;
+  if (!repos.length) {
+    label = "Sin proyectos habilitados";
+  } else if (!activeRepos.length) {
+    label = "Sincronización en pausa";
+  } else if (errors.length) {
+    hasError = true;
+    label =
+      activeRepos.length === 1
+        ? "Error de sincronización"
+        : "Error de sincronización · " + errors.length + (errors.length === 1 ? " repo" : " repos");
+  } else {
     label = partial
-      ? "Sincronización parcial · " + stamps.length + "/" + syncing.length
+      ? "Sincronización parcial · " + activeStamps.length + "/" + activeRepos.length
       : "Sincronizado " + ago(last);
     if (paused) label += " · " + paused + " en pausa";
+    stale = !last || partial || Date.now() - Date.parse(last) > 900000;
   }
   $("stamp").textContent = label;
-  const stale = partial || (!!last && Date.now() - Date.parse(last) > 900000);
   $("refresh").classList.toggle("stale-sync", stale);
+  $("refresh").classList.toggle("sync-error", hasError);
   $("refresh").title = ["Actualizar panel", ...repos.map((repo) => repo + " · " + syncDetail(repo))].join("\n");
-  const { healthy, updated } = data.worker;
+  const { healthy, state, updated } = data.worker;
   const onboardingAlert = hasOnboardingAlert();
-  $("worker-label").textContent = healthy
-    ? stopped("*") ? "Pausa global"
-      : data.stopped?.length ? "Pausa parcial"
-      : data.quota?.paused ? "Revisiones en pausa"
-      : data.quota?.remaining === 0 ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
-      : onboardingAlert ? "Alerta de alta"
-      : "Worker activo"
-    : updated
-      ? "Sin actividad reciente"
-      : "Sin ciclos";
+  $("worker-label").textContent =
+    state === "unconfigured"
+      ? "Sin configuración"
+      : state === "paused" || stopped("*")
+        ? "Pausa global"
+        : !healthy
+          ? updated
+            ? "Sin actividad reciente"
+            : "Sin ciclos"
+          : data.stopped?.length
+            ? "Pausa parcial"
+            : data.quota?.paused
+              ? "Revisiones en pausa"
+              : data.quota?.remaining === 0
+                ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+                : onboardingAlert
+                  ? "Alerta de alta"
+                  : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
-  $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0 || onboardingAlert);
+  $("worker").classList.toggle(
+    "limited",
+    state === "paused" || !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0 || onboardingAlert,
+  );
   $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
 function display() {
@@ -1868,11 +1937,16 @@ function display() {
   $("publication").hidden = section() === "#prs" || loops;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
+  const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
   const target = $("target").value;
   $("target").replaceChildren(...canPublish.map((r) => new Option(r, r)));
   if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
-  $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
+  $("new").title = $("new").disabled
+    ? publishEnabled
+      ? "Releases en pausa"
+      : "Releases no habilitadas"
+    : "Crear release manual";
   showStatus(visible);
   if (loops) {
     loopPanel.display();

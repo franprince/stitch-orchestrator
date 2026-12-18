@@ -216,6 +216,27 @@ export function batchSummaries(history: Batch[]) {
     }),
   }));
 }
+export type SyncState = "ok" | "paused" | "error";
+export type SyncStatus = {
+  repo: string;
+  state: SyncState;
+  stamp: string;
+  error: string | null;
+};
+
+export function sanitizeSyncError(error: unknown): string {
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError")
+      return "Tiempo de espera agotado";
+    const http = error.message.match(/^GitHub metrics (\d{3})$/);
+    if (http) return "HTTP " + http[1];
+    if (error.message === "GraphQL metrics unavailable")
+      return "Error de GraphQL";
+    if (error.name === "TypeError") return "Error de red";
+  }
+  return "Error de sincronización";
+}
+
 function primarySummary(batch: Batch, pr: number) {
   const result = batch.primaryReviews?.find((v) => v.pr === pr);
   const job = batch.cloud?.jobs.find((j) => j.pr === pr);
@@ -249,11 +270,28 @@ export class Metrics {
       CREATE INDEX IF NOT EXISTS idx_metrics_updated
         ON metrics(json_extract(data, '$.updated') DESC);
       CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
+      CREATE TABLE IF NOT EXISTS sync_status(repo TEXT PRIMARY KEY,state TEXT NOT NULL,stamp TEXT NOT NULL,error TEXT);
     `);
   }
   stamps() {
     return this.db
       .query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched")
+      .all();
+  }
+  recordSync(
+    repo: Repo,
+    state: SyncState,
+    stamp = new Date().toISOString(),
+    error: string | null = null,
+  ) {
+    this.db.run(
+      "INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)",
+      [repo, state, stamp, error],
+    );
+  }
+  syncStatuses() {
+    return this.db
+      .query<SyncStatus, []>("SELECT repo,state,stamp,error FROM sync_status")
       .all();
   }
   rows() {
@@ -314,6 +352,12 @@ export class Metrics {
     let after: string | null = null;
     const pending = new Map<number, any>();
     let openOnly = false;
+    const pauseIfStopped = () => {
+      if (!stopped(repo)) return false;
+      this.recordSync(repo, "paused", start, null);
+      console.log("Dashboard sync paused", repo);
+      return true;
+    };
     const graphql = async (document: string, variables: object) => {
       const res: Response = await request("https://api.github.com/graphql", {
         method: "POST",
@@ -330,110 +374,130 @@ export class Metrics {
       });
       if (!res.ok) throw Error("GitHub metrics " + res.status);
       const json = await res.json();
-      if (json.errors?.length) throw Error("GraphQL metrics unavailable");
+      if (json.errors?.length || !json.data?.repository)
+        throw Error("GraphQL metrics unavailable");
       return json.data.repository;
     };
-    for (;;) {
-      if (stopped(repo)) return;
-      const {
-        nodes,
-        pageInfo,
-      }: {
-        nodes: any[];
-        pageInfo: { hasNextPage: boolean; endCursor: string | null };
-      } = (await graphql(query(openOnly), { after })).pullRequests;
-      for (const p of nodes)
-        if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
-          pending.set(p.number, p);
-      after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-      if (
-        !openOnly &&
-        after &&
-        prev &&
-        nodes.length &&
-        Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000
-      ) {
-        // A change to the base can introduce or resolve a conflict without
-        // touching the source PR's updatedAt. Refresh older open PRs too.
-        const open = this.db
-          .query<{ num: number }, [Repo]>(
-            "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
-          )
-          .all(repo);
-        if (open.every((r) => pending.has(r.num))) break;
-        openOnly = true;
-        after = null;
-        continue;
-      }
-      if (!after) break;
-    }
-    // Fetch the tail only for open, in-scope PRs. Never combine metadata
-    // from different revisions, or treat a truncated list as reviewable.
-    for (const p of pending.values()) {
-      const files = p.files;
-      if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles)
-        continue;
-      let page = files.pageInfo;
-      while (
-        page?.hasNextPage &&
-        page.endCursor &&
-        files.nodes.length < files.totalCount
-      ) {
-        if (stopped(repo)) return;
-        const { pullRequest: next } = await graphql(moreFiles, {
-          num: p.number,
-          cursor: page.endCursor,
-        });
+    try {
+      for (;;) {
+        if (pauseIfStopped()) return;
+        const prData:
+          | {
+              nodes: any[];
+              pageInfo: { hasNextPage: boolean; endCursor: string | null };
+            }
+          | undefined = (await graphql(query(openOnly), { after }))
+          .pullRequests;
+        if (!prData) throw Error("GraphQL metrics unavailable");
+        const { nodes, pageInfo } = prData;
+        for (const p of nodes)
+          if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
+            pending.set(p.number, p);
+        after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
         if (
-          !next ||
-          next.headRefOid !== p.headRefOid ||
-          next.baseRefOid !== p.baseRefOid ||
-          next.files?.totalCount !== files.totalCount ||
-          !next.files.nodes?.length
-        )
-          break;
-        files.nodes.push(...next.files.nodes);
-        page = next.files.pageInfo;
-      }
-    }
-    if (stopped(repo)) return;
-    const old = this.db.prepare(
-      "SELECT data FROM metrics WHERE repo=? AND num=?",
-    );
-    this.db.transaction(() => {
-      for (const p of pending.values()) {
-        const existing = old.get(repo, p.number) as { data: string } | null;
-        const previous: Row | undefined = existing
-          ? JSON.parse(existing.data)
-          : undefined;
-        // MERGED is terminal. An older sync can finish after the owner's PUT.
-        if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
-        // A confirmed close can also race an older page of open PRs. A
-        // later sync or a newer GitHub event can still report a real reopen.
-        if (
-          previous?.state === "CLOSED" &&
-          p.state === "OPEN" &&
-          Date.parse(previous.updated) >= Date.parse(start) &&
-          Date.parse(p.updatedAt) <= Date.parse(previous.updated)
-        )
+          !openOnly &&
+          after &&
+          prev &&
+          nodes.length &&
+          Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000
+        ) {
+          // A change to the base can introduce or resolve a conflict without
+          // touching the source PR's updatedAt. Refresh older open PRs too.
+          const open = this.db
+            .query<{ num: number }, [Repo]>(
+              "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
+            )
+            .all(repo);
+          if (open.every((r) => pending.has(r.num))) break;
+          openOnly = true;
+          after = null;
           continue;
-        const row = summarize(p, repo, previous);
-        this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
-          repo,
-          p.number,
-          JSON.stringify(row),
-        ]);
+        }
+        if (!after) break;
       }
-      this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
-    })();
-    console.log("Dashboard sync", repo, pending.size);
+      // Fetch the tail only for open, in-scope PRs. Never combine metadata
+      // from different revisions, or treat a truncated list as reviewable.
+      for (const p of pending.values()) {
+        const files = p.files;
+        if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles)
+          continue;
+        let page = files.pageInfo;
+        while (
+          page?.hasNextPage &&
+          page.endCursor &&
+          files.nodes.length < files.totalCount
+        ) {
+          if (pauseIfStopped()) return;
+          const { pullRequest: next } = await graphql(moreFiles, {
+            num: p.number,
+            cursor: page.endCursor,
+          });
+          if (
+            !next ||
+            next.headRefOid !== p.headRefOid ||
+            next.baseRefOid !== p.baseRefOid ||
+            next.files?.totalCount !== files.totalCount ||
+            !next.files.nodes?.length
+          )
+            break;
+          files.nodes.push(...next.files.nodes);
+          page = next.files.pageInfo;
+        }
+      }
+      if (pauseIfStopped()) return;
+      const old = this.db.prepare(
+        "SELECT data FROM metrics WHERE repo=? AND num=?",
+      );
+      this.db.transaction(() => {
+        for (const p of pending.values()) {
+          const existing = old.get(repo, p.number) as { data: string } | null;
+          const previous: Row | undefined = existing
+            ? JSON.parse(existing.data)
+            : undefined;
+          // MERGED is terminal. An older sync can finish after the owner's PUT.
+          if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+          // A confirmed close can also race an older page of open PRs. A
+          // later sync or a newer GitHub event can still report a real reopen.
+          if (
+            previous?.state === "CLOSED" &&
+            p.state === "OPEN" &&
+            Date.parse(previous.updated) >= Date.parse(start) &&
+            Date.parse(p.updatedAt) <= Date.parse(previous.updated)
+          )
+            continue;
+          const row = summarize(p, repo, previous);
+          this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+            repo,
+            p.number,
+            JSON.stringify(row),
+          ]);
+        }
+        this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [
+          repo,
+          start,
+        ]);
+        this.db.run(
+          "INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)",
+          [repo, "ok", start, null],
+        );
+      })();
+      console.log("Dashboard sync", repo, pending.size);
+    } catch (error) {
+      this.recordSync(
+        repo,
+        "error",
+        new Date().toISOString(),
+        sanitizeSyncError(error),
+      );
+      throw error;
+    }
   }
   async poll(repos: Repo[], stopped: (r: Repo) => boolean = () => false) {
     for (const r of repos)
       try {
         await this.sync(r, fetch, stopped);
-      } catch {
-        console.error("Dashboard sync failed", r);
+      } catch (error) {
+        console.error("Dashboard sync failed", r, sanitizeSyncError(error));
       }
     setTimeout(() => void this.poll(repos, stopped), 300000);
   }
