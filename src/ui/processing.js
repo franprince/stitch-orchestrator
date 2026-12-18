@@ -28,7 +28,7 @@ function setProcessing(status) {
   displayList();
 }
 
-function processingOptions(source, groups) {
+function processingOptions(source, groups, visible) {
   const options = $("processing-options");
   const { activeRepos, parallelBatches } = data.quota;
   $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
@@ -60,7 +60,7 @@ function processingOptions(source, groups) {
   }
   for (const option of options.children) {
     const status = option.dataset.status;
-    const count = status ? counts.get(status) || 0 : total;
+    const count = status ? counts.get(status) || 0 : (visible ?? total);
     option.hidden = loose && (status === "active" || status === "closed");
     option.lastElementChild.textContent = count;
     option.title = groups ? "Ver en Pull requests" : "Filtrar por procesamiento";

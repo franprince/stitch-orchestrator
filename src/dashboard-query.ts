@@ -12,6 +12,7 @@ export type ReviewAction = {
   previous?: { sha: string; commentId: number; requested: number };
 };
 export type ClassifiedRow = ReturnType<typeof classify>[number] & {
+  conflictFix?: { result?: string; [key: string]: unknown };
   resolution?: ReturnType<BlockResolutions["action"]>;
   reviewAction?: ReviewAction;
   canMerge?: boolean;
@@ -94,6 +95,25 @@ export function openPR(r: ClassifiedRow): boolean {
   return r.state === "OPEN" && !r.integrated;
 }
 
+export function discardedSource(
+  batch: BaseBatchSummary | undefined,
+  pr: number,
+): boolean {
+  return Boolean(
+    batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded"),
+  );
+}
+
+export function canUnblock(r: ClassifiedRow): boolean {
+  if (!openPR(r)) return false;
+  if (r.conflict) {
+    return ["ready", "error", "preparing", "proposed"].includes(
+      r.conflictFix?.result ?? "",
+    );
+  }
+  return r.resolution?.status === "blocked" && !r.resolution.stopped;
+}
+
 export function prStateCode(
   r: ClassifiedRow,
 ): "merged" | "closed" | "conflict" | "draft" | "open" {
@@ -124,7 +144,8 @@ export function latestBatches(
       const k = batch.repo + "/" + pr;
       if (seen.has(k)) return false;
       seen.add(k);
-      return true;
+      // A discarded source must not expose its previous attempt again.
+      return !discardedSource(batch, pr);
     });
     if (items.length)
       rows.push(
@@ -240,7 +261,7 @@ export function enrichBatch(
           ? { latestBatchId: r.batchId }
           : {}),
         ...(r &&
-        ((includeDetail && sameSha && r.batchId === batch.id) ||
+        ((includeDetail && r.batchId === batch.id) ||
           r.resolution?.batch === batch.id)
           ? { prRow: r }
           : {}),
@@ -331,11 +352,12 @@ export function computeCharts(
   const result: Record<string, RepoCharts> = { "": emptyRepo() };
   for (const repo of repos) result[repo] = emptyRepo();
 
+  const cutoff = now - 15 * 86_400_000;
   for (const r of rows) {
     let bucket = -1;
     if (r.updated) {
       const ts = Date.parse(r.updated);
-      if (!Number.isNaN(ts)) {
+      if (Number.isFinite(ts) && ts >= cutoff) {
         bucket = dayIndex.get(DAY_FORMAT.format(ts)) ?? -1;
       }
     }
@@ -378,10 +400,11 @@ export function queryBatches(
   const historyMode =
     !latestOnly ||
     stage === "superseded" ||
+    stage === "discarded" ||
     (query.length >= 7 && batches.some((b) => b.id.startsWith(query)));
   const source = historyMode ? batches : latestBatches(batches);
 
-  const filtered = source.filter((b) => {
+  const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
     if (
       !b.items.some((item) =>
@@ -429,9 +452,27 @@ export function queryBatches(
       );
     }
     return terms.join(" ").toLowerCase().includes(query);
-  });
+  };
+
+  const filtered = source.filter(matchesBatch);
 
   if (order === "old") filtered.reverse();
+
+  const filterBatches = Boolean(query || stage || level || model || verdict);
+  const unblockTargets: ClassifiedRow[] = [];
+  if (filterBatches) {
+    for (const b of filtered) {
+      for (const item of b.items) {
+        if (!matchesBatch({ ...b, items: [item] })) continue;
+        const r = byPR.get(prKey(b.repo, item.pr));
+        if (r && r.batchId === b.id && canUnblock(r)) unblockTargets.push(r);
+      }
+    }
+  } else {
+    for (const r of rows) {
+      if ((!repo || r.repo === repo) && canUnblock(r)) unblockTargets.push(r);
+    }
+  }
 
   const total = filtered.length;
   const pages = Math.max(1, Math.ceil(total / pageSize));
@@ -441,7 +482,7 @@ export function queryBatches(
     .slice(start, start + pageSize)
     .map((b) => enrichBatch(b, byPR));
 
-  return { items, total, page, pageSize, pages };
+  return { items, total, page, pageSize, pages, unblockTargets };
 }
 
 export function queryPRs(
@@ -517,19 +558,40 @@ export function queryPRs(
       .includes(query);
   });
 
-  let unmergedTotal = 0;
-  let integratedTotal = 0;
+  const unmerged: ClassifiedRow[] = [];
+  const merged: ClassifiedRow[] = [];
   for (const r of filtered) {
-    if (r.integrated) integratedTotal++;
-    else unmergedTotal++;
+    if (r.integrated) merged.push(r);
+    else unmerged.push(r);
   }
+  const hideDiscardedParam = params.get("hideDiscarded") ?? "";
+  const hideDiscarded =
+    hideDiscardedParam === "1" || hideDiscardedParam === "true";
+  const showClosed = !hideDiscarded || processing === "closed" || state === "closed";
+  const visibleUnmerged = showClosed
+    ? unmerged
+    : unmerged.filter(
+        (r) =>
+          r.state !== "CLOSED" ||
+          !discardedSource(r.batchId ? byBatch.get(r.batchId) : undefined, r.num),
+      );
+  const unmergedTotal = visibleUnmerged.length;
+  const integratedTotal = merged.length;
 
-  const scoped =
-    integratedParam === "1" || integratedParam === "true"
-      ? filtered.filter((r) => r.integrated)
-      : integratedParam === "0" || integratedParam === "false"
-        ? filtered.filter((r) => !r.integrated)
-        : filtered;
+  const isIntegratedList =
+    integratedParam === "1" || integratedParam === "true";
+  const isUnmergedList =
+    integratedParam === "0" || integratedParam === "false";
+  const scoped = isIntegratedList
+    ? merged
+    : isUnmergedList
+      ? visibleUnmerged
+      : filtered;
+  const countBase = isIntegratedList
+    ? merged
+    : isUnmergedList
+      ? unmerged
+      : filtered;
 
   const processingCounts: ProcessingCounts = {
     "": scoped.length,
@@ -539,7 +601,7 @@ export function queryPRs(
     manual: 0,
     closed: 0,
   };
-  for (const r of scoped) {
+  for (const r of countBase) {
     const status = r.processing?.status;
     if (status && status in processingCounts) processingCounts[status]++;
   }
@@ -549,6 +611,8 @@ export function queryPRs(
     : scoped;
 
   if (order === "old") results.reverse();
+
+  const unblockTargets = isIntegratedList ? [] : results.filter(canUnblock);
 
   const total = results.length;
   const pages = Math.max(1, Math.ceil(total / pageSize));
@@ -572,6 +636,7 @@ export function queryPRs(
     unmergedTotal,
     integratedTotal,
     processingCounts,
+    unblockTargets,
     page,
     pageSize,
     pages,

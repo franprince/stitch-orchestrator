@@ -449,6 +449,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     batchesTotal: baselineInitialBatches.total,
     currentBatches: baselineCurrentBatches.items,
     currentBatchesTotal: baselineCurrentBatches.total,
+    unblockTargets: baselineCurrentBatches.unblockTargets,
     summary: computeSummary(prRepos, baselineRows, baselineBatches),
     processingCounts: computeProcessingCounts(prRepos, baselineRows),
     charts: computeCharts(prRepos, baselineRows),
