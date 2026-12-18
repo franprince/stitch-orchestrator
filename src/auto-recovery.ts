@@ -8,13 +8,20 @@ import type { Batch } from "./worker";
 export type Resolution = {
   pr: number;
   sha?: string;
-  status: "queued" | "sensitive" | "waiting" | "skipped" | "sent";
+  status:
+    | "queued"
+    | "sensitive"
+    | "waiting"
+    | "skipped"
+    | "sent"
+    | "observing"
+    | "discarded";
   reason: string;
   next?: string;
 };
 
 export const held = (b: Batch) =>
-  ["hold", "recovering", "waiting"].includes(b.state);
+  ["hold", "recovering", "waiting", "observing"].includes(b.state);
 
 // A held source reserves its PR number across revisions until reconciled.
 // History is newest first. A sibling may already have a separate attempt.
@@ -25,7 +32,8 @@ export function reservations(history: Batch[], repo: string) {
     for (const { pr } of batch.items) {
       if (reserved.has(pr)) continue;
       const released = batch.recovery?.some(
-        (r) => r.pr === pr && (r.status === "skipped" || r.status === "sent"),
+        (r) =>
+          r.pr === pr && ["skipped", "sent", "discarded"].includes(r.status),
       );
       if (!released) reserved.set(pr, batch);
     }
@@ -38,6 +46,8 @@ export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
   if (rows.some((i) => i.status === "waiting")) return "waiting";
+  if (rows.some((i) => i.status === "observing")) return "observing";
+  if (rows.some((i) => i.status === "discarded")) return "discarded";
   return "superseded";
 }
 
@@ -228,7 +238,10 @@ export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
   const ready = await integrationReady(api, b);
   for (const { pr } of b.items) {
     const previous = b.recovery?.find((x) => x.pr === pr);
-    if (previous?.status === "sent" || previous?.status === "skipped") {
+    if (
+      previous &&
+      ["sent", "skipped", "observing", "discarded"].includes(previous.status)
+    ) {
       rows.push(previous);
       continue;
     }
