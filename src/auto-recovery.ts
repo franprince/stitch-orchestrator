@@ -4,6 +4,7 @@ import { changesRequested, includesRevision, inspectSource } from "./candidate";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
+import { oid } from "./review-patch";
 import { blockedReview, rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
@@ -44,6 +45,31 @@ export function reservations(history: Batch[], repo: string) {
 }
 export const sourceCIWaiting =
   "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
+export const baseChangedDuringCI =
+  "Develop avanzó durante el CI. Se requiere otra revisión sobre la base actual.";
+
+export function approvedOriginalCI(b: Batch, sha: string) {
+  return (
+    b.reviewVerdict === "ok" &&
+    !!b.session &&
+    !!b.direct?.ci &&
+    !b.direct.ci.pending &&
+    b.items.length === 1 &&
+    b.pr === b.items[0].pr &&
+    b.head === sha
+  );
+}
+
+// Only a confirmed base change on an approved original permits another
+// isolation of the same head. A failed review still consumes its one retry.
+export function canRefreshBase(b: Batch, sha: string, base: string) {
+  return (
+    b.message === baseChangedDuringCI &&
+    approvedOriginalCI(b, sha) &&
+    b.base_sha !== base &&
+    oid.test(base)
+  );
+}
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
@@ -80,9 +106,12 @@ function canReplace(b: Batch) {
   const m = b.message ?? "";
   return (
     !b.pr ||
-    ["CI failed twice", "Candidate or inputs stale", "Inputs changed"].includes(
-      m,
-    ) ||
+    [
+      "CI failed twice",
+      "Candidate or inputs stale",
+      "Inputs changed",
+      baseChangedDuringCI,
+    ].includes(m) ||
     m.startsWith("CI failed twice")
   );
 }
@@ -118,6 +147,7 @@ export function recoverable(b: Batch) {
       "Blocked or unexpected result",
       "CI failed twice",
       "Candidate or inputs stale",
+      baseChangedDuringCI,
       "Inputs changed",
       "Archivo inesperado o renombrado en el resultado.",
       "El resultado no incluye cambios.",
@@ -201,8 +231,14 @@ async function assess(
     b.primaryReviews.some(
       (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
     );
+  const base =
+    b.message === baseChangedDuringCI && approvedOriginalCI(b, sha)
+      ? (await api("branches/develop")).commit.sha
+      : undefined;
+  const refresh = base && canRefreshBase(b, sha, base);
   if (
-    prior.some((x) => x.isolatedFrom) ||
+    (base && !refresh) ||
+    prior.some((x) => x.isolatedFrom && (!refresh || x.base_sha === base)) ||
     (same && !approvedSibling && !recoverable(b)) ||
     (!same && prior.length)
   )
