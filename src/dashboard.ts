@@ -15,6 +15,7 @@ import { dashboardPage, loginPage } from "./page";
 import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
+import type { OnboardingStatus } from "./reasons";
 import { validLoopLimit, type Loops } from "./loops";
 
 const origin = "https://stitch.franprince.dev";
@@ -24,7 +25,7 @@ export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
   wake = () => {};
-  onboarding: Record<string, string> = {};
+  onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   get scopes() {
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];

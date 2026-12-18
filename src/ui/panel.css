@@ -404,6 +404,7 @@ code { color: #c9b7ff; font-size: .98em }
 .input-pr { padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--inset); margin-top: 8px; font-size: 13px }
 .input-pr span { display: block; margin-top: 6px; font-size: 12px }
 dialog .orange { color: var(--orange) }
+dialog .pink { color: var(--pink) }
 #notice { background: #142925; color: var(--green); padding: 13px 40px 13px 16px; border-radius: 12px; position: relative }
 #notice .dismiss { top: 50%; transform: translateY(-50%) }
 #notice.bad { color: var(--orange); background: #302024 }
