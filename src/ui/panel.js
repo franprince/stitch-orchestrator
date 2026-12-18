@@ -97,6 +97,15 @@ const stages = {
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
 const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex" };
+function fixingCI(batch) {
+  return batch?.state === "awaiting" &&
+    (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
+}
+function batchStage(batch) {
+  if (fixingCI(batch))
+    return ["Corrigiendo CI", "orange", "Opus está preparando una corrección. El nuevo commit debe pasar el CI de integración."];
+  return stages[batch.state] || [batch.state, "muted"];
+}
 const reviewReasons = {
   style: "Estilos",
   wording: "Textos",
@@ -106,6 +115,7 @@ const reviewReasons = {
   "external-resource": "Recursos externos",
   backend: "Código de backend",
   "ci-retry": "Reintento de CI",
+  "source-ci-failure": "Falló el CI del PR de origen",
   "isolated-recovery": "Recuperación individual",
   conflict: "Conflicto de merge",
   "incomplete-diff": "Diff incompleto o archivo eliminado",
@@ -123,8 +133,10 @@ const levels = {
   unknown: ["Sin clasificar", "muted"],
 };
 const verdicts = {
+  fixing: ["En corrección", "orange", "refresh"],
+  failed: ["CI fallido", "pink", "warning"],
   manual: ["Manual", "orange", "help"],
-  ok: ["Aprobado", "green", "check"],
+  ok: ["Revisión OK", "blue", "check"],
   blocked: ["Bloqueado", "pink", "reject"],
   pending: ["En revisión", "purple", "clock"],
   unknown: ["Sin veredicto", "muted", "help"],
@@ -141,8 +153,10 @@ function classification(item) {
   }
   return chip;
 }
+const hasCodex = (item) => item?.codexReview || item?.reviewAction?.status === "sent";
 function modelName(batch, item) {
-  if (!batch && item?.codexReview) return reviewModels.codex;
+  if (fixingCI(batch)) return reviewModels.opus;
+  if (!batch && hasCodex(item)) return reviewModels.codex;
   if (!batch?.cli && !batch?.cloud) return reviewModels[batch?.review?.model];
   if (item) return reviewModels[item.primary?.model];
   const models = new Set(batch.items.map(i => i.primary?.model).filter(Boolean));
@@ -160,13 +174,24 @@ function modelLabel(batch, item) {
   return label;
 }
 function verdictKey(batch, item) {
+  if (!batch && item?.codexReview === "RUNNING") return "pending";
+  if (fixingCI(batch)) return "fixing";
+  if (batch?.state === "retryQueued" || batch?.message === "CI failed twice") return "failed";
   if ((batch?.cli || batch?.cloud) && item) return item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown");
   return batch?.verdict || "unknown";
 }
 function verdictLabel(batch, item) {
+  if (!batch && item && outsideWorker(item.repo)) {
+    if (item.codexReview) {
+      const state = item.codexReview;
+      const color = ["CLEAN", "APPROVED"].includes(state) ? "green" : state === "RUNNING" ? "purple" : "orange";
+      return span("verdict " + color, state === "UNKNOWN" ? "Sin confirmar" : codexStates[state]);
+    }
+    if (item.reviewAction?.status === "sent") return span("verdict blue", "Solicitada");
+  }
   const [label, color, symbol] = verdicts[verdictKey(batch, item)];
   const result = span("flex verdict " + color, icon(symbol), label);
-  result.title = item?.primary ? cliDescription(item.primary) : "Veredicto del lote";
+  result.title = item?.primary ? cliDescription(item.primary) : "Revisión de código. El CI se valida por separado.";
   return result;
 }
 const codexStates = {
@@ -198,7 +223,7 @@ const key = (repo, num) => repo + "/" + num;
 const openPR = (r) => r.state === "OPEN" && !r.integrated;
 const matches = (r, category) => !category || (category === "open" ? openPR(r) : r[category]);
 const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
-const readOnly = (repo) => !!repo && !data.repos.includes(repo);
+const outsideWorker = (repo) => !!repo && !data.repos.includes(repo);
 const integratedHash = "#prs-integrados";
 const section = (hash = location.hash) => hash === integratedHash ? "#prs" : hash;
 const titleFor = () =>
@@ -379,7 +404,7 @@ function pipeline(batch) {
   );
 }
 function batchRow(b) {
-  const state = stages[b.state] || [b.state, "muted"];
+  const state = batchStage(b);
   const number = "Lote " + b.id.slice(0, 7);
   const full = byBatch.get(b.id);
   const suffix = full.items.length !== b.items.length
@@ -420,7 +445,7 @@ function prState(r) {
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
 function reason(r) {
-  if (readOnly(r.repo)) return "Solo lectura";
+  if (outsideWorker(r.repo)) return "Merge manual";
   if (r.base !== "develop") return "Destino " + r.base;
   if (r.draft) return "Borrador";
   if (!data.batchRepos.includes(r.repo)) return "Lotes desactivados";
@@ -438,7 +463,7 @@ function prRow(r) {
   const item = itemFor(b, r);
   const review = div("pr-review", classification(item), modelLabel(b, item), verdictLabel(b, item));
   if (r.githubReviewed || r.rejected || r.reviewDecision || r.codexReview) {
-    const signal = span("github-review", "GitHub · " + githubReview(r) + (r.codexReview ? " · Codex · " + codexStates[r.codexReview] : ""));
+    const signal = span("github-review", "GitHub · " + githubReview(r) + (r.codexReview && !outsideWorker(r.repo) ? " · Codex · " + codexStates[r.codexReview] : ""));
     info.append(signal);
   }
   let association = span("muted", reason(r));
@@ -454,6 +479,7 @@ function prRow(r) {
   }
   const group = div("pr-assignment", association);
   if (r.reviewAction) group.append(reviewAction(r));
+  if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
   const row = div(
     "pr-row",
@@ -473,7 +499,7 @@ function matchesReview(b, item) {
   const model = $("model").value,
     verdict = $("verdict").value,
     level = $("level").value;
-  const reviewer = !b && item?.codexReview ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
+  const reviewer = fixingCI(b) ? "opus" : !b && hasCodex(item) ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
   if (model && (reviewer || "unknown") !== model) return false;
   if (verdict && verdictKey(b,item) !== verdict) return false;
   return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
@@ -667,7 +693,7 @@ function fields(...entries) {
   return list;
 }
 function batchDetail(b) {
-  const content = [batchMap(b), el("p", "", stages[b.state]?.[2] || "")];
+  const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
   const branchName = "claude/stitch-" + b.id;
   if (b.message) {
@@ -717,6 +743,11 @@ function batchDetail(b) {
       ),
     );
     if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
+    if (item.failedRun) {
+      const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
+      run.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
+      info.append(run);
+    }
     if (item.classification)
       info.append(
         span("input-reasons", item.classification.lines + " líneas · " + selection(item.classification)),
@@ -816,11 +847,25 @@ function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
   return button("text-link related", label, () => batchDetail(b), label, icon("next"));
 }
+function requestLink(r, request, label) {
+  const receipt = link(r.repo, r.num, label, icon("external"));
+  receipt.hash = "issuecomment-" + request.commentId;
+  receipt.classList.add("review-action", "text-link");
+  receipt.title = "Solicitud de Codex · " + date(request.requested);
+  return receipt;
+}
+function previousRequest(r) {
+  const previous = r.reviewAction.previous;
+  return requestLink(r, previous, "Anterior · " + previous.sha.slice(0, 7));
+}
 function reviewAction(r) {
-  const { status, error } = r.reviewAction;
+  const { kind, status, error } = r.reviewAction;
+  if (status === "sent") return requestLink(r, r.reviewAction, "Ver solicitud");
+  if (status === "unknown")
+    return span("review-action orange", icon("warning"), "Envío sin confirmar");
   if (status === "queued") return span("review-action queued", icon("clock"), "Revisión en cola");
   if (status === "paused") return span("review-action muted", icon("pause"), "Revisiones en pausa");
-  const label = error ? "Reintentar revisión" : "Nueva revisión";
+  const label = kind === "codex" ? "Pedir a Codex" : error ? "Reintentar revisión" : "Nueva revisión";
   const action = button(
     "text-link review-action", label + " de " + r.repo + " #" + r.num,
     () => confirmReview(r), icon("refresh"), label,
@@ -831,39 +876,60 @@ function reviewAction(r) {
 }
 function confirmReview(r) {
   const pr = r.repo + " #" + r.num;
+  const codex = r.reviewAction.kind === "codex";
+  const submit = codex ? "Pedir revisión" : "Encolar revisión";
   const feedback = el("p", "orange", r.reviewAction.error || "");
   feedback.setAttribute("role", "alert");
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
-  const send = button("btn primary", "Encolar revisión", async () => {
+  const send = button("btn primary", submit, async () => {
     send.disabled = true;
     const body = new URLSearchParams({
       csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "",
     });
     try {
-      const res = await fetch("/dashboard/review", { method: "POST", body, signal: AbortSignal.timeout(15000) });
+      const res = await fetch(codex ? "/dashboard/codex-review" : "/dashboard/review", {
+        method: "POST", body, signal: AbortSignal.timeout(codex ? 45000 : 15000),
+      });
       if (res.status === 403) return location.reload();
       if (res.status === 400 || res.status === 409) {
         feedback.textContent = "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
         return;
       }
       if (!res.ok) throw Error();
-      data.csrf = (await res.json()).csrf;
+      const { csrf, result, commentId } = await res.json();
+      if (result === "refused" || result === "unavailable") {
+        feedback.textContent = result === "refused"
+          ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
+          : "No se pudo verificar el PR en GitHub. No se publicó ningún comentario.";
+        send.disabled = false;
+        return;
+      }
+      data.csrf = csrf;
       for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = data.csrf;
-      r.reviewAction = { status: "queued" };
+      r.reviewAction = codex
+        ? { kind: "codex", status: result, commentId, requested: Date.now() }
+        : { status: "queued" };
       if (send.isConnected) $("detail").close();
       display();
-      notice("Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.");
+      if (result === "unknown")
+        notice("Envío sin confirmar para " + pr + ". Revisá el PR en GitHub. Stitch no repetirá el pedido.", true);
+      else if (codex)
+        notice("Revisión solicitada a Codex para " + pr + ". El merge queda en tus manos.");
+      else notice("Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.");
     } catch {
       feedback.textContent = "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
       notice(feedback.textContent, true);
     }
-  }, icon("play"), "Encolar revisión");
+  }, icon("play"), submit);
   showDetail(
-    "Nueva revisión",
+    codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
-    el("p", "", "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop."),
-    ...(!data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
+    ...(r.reviewAction.previous ? [el("p", "", "El commit cambió desde el pedido anterior. Esta solicitud revisará la nueva versión. ", previousRequest(r))] : []),
+    el("p", "", codex
+      ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
+      : "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop."),
+    ...(!codex && !data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
     feedback,
     div("dialog-actions flex", cancel, send),
   );
@@ -883,7 +949,7 @@ function prDetail(r) {
       ...(item?.primary ? [[batch?.cloud ? "Revisión en la nube" : "Revisión por CLI", cliDescription(item.primary)]] : []),
       ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
       ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
-      ["Veredicto del lote", verdictLabel(batch)],
+      ...(!outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
       ["Revisión de GitHub", githubReview(r)],
       ...(r.modified ? [["Cambios", "Modificado"]] : []),
       ["Destino", r.base],
@@ -892,8 +958,10 @@ function prDetail(r) {
     ),
   ];
   if (r.reviewAction) content.push(reviewAction(r));
-  if (readOnly(r.repo)) {
-    content.push(el("p", "", "Proyecto de solo lectura. Podés consultar sus PRs y abrirlos en GitHub. El worker no los revisa ni los integra."));
+  if (outsideWorker(r.repo)) {
+    if (r.reviewAction?.previous)
+      content.push(el("p", "", "La solicitud anterior corresponde a otro commit. ", previousRequest(r)));
+    content.push(el("p", "", "La revisión de Codex es informativa. Stitch nunca integra ni cierra los PRs del orquestador."));
   } else if (!r.batchId) {
     if (r.preliminary)
       content.push(
@@ -1120,7 +1188,7 @@ function pauseControls() {
   form.append(action);
   for (const repo of ["*", ...data.prRepos]) {
     const paused = data.stopped.includes(repo);
-    const title = repo === "*" ? "Orquestador completo" : repo + (readOnly(repo) ? " · Loops y PRs" : "");
+    const title = repo === "*" ? "Orquestador completo" : repo + (outsideWorker(repo) ? " · Loops y PRs" : "");
     const text = paused ? "Reanudar" : "Pausar";
     const control = Object.assign(el("button", "btn", text), {
       type: "submit", name: "scope", value: repo,
@@ -1267,7 +1335,7 @@ function display() {
   $("new").hidden = loops;
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
-  $("publication").hidden = section() === "#prs" || loops || readOnly(repo);
+  $("publication").hidden = section() === "#prs" || loops || outsideWorker(repo);
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
   const target = $("target").value;
