@@ -1,15 +1,14 @@
-import { thresholds, primaryTier } from "./review-model";
-import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
-import { codexBot, codexSummary } from "./github-review";
 import type { Database } from "bun:sqlite";
-import { slug, type Repo } from "./queue";
-import type { Batch } from "./worker";
-import { sourceScope, type SourceScope } from "./candidate";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
+import { type SourceScope, sourceScope } from "./candidate";
+import { codexBot, codexSummary } from "./github-review";
 import { waitingOnPC } from "./pc-ci";
+import { type Repo, slug } from "./queue";
+import { primaryTier, thresholds } from "./review-model";
+import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
+import type { Batch } from "./worker";
 
-const filePage =
-  "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
+const filePage = "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"franprince",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
@@ -35,11 +34,7 @@ export type Row = {
   scope?: SourceScope;
   conflict?: boolean;
   reviewed: boolean;
-  codexReview?:
-    | "APPROVED"
-    | "COMMENTED"
-    | "CHANGES_REQUESTED"
-    | ReturnType<typeof codexSummary>;
+  codexReview?: "APPROVED" | "COMMENTED" | "CHANGES_REQUESTED" | ReturnType<typeof codexSummary>;
   preliminary?: ReturnType<typeof classifyPR>;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   modified: boolean;
@@ -49,12 +44,7 @@ export type Row = {
 // Retain the preliminary assessment only, never the file list in metrics.
 function preliminary(p: any) {
   const files: { path: string; changeType: string }[] = p.files?.nodes;
-  if (
-    !files?.length ||
-    files.length !== p.files.totalCount ||
-    files.some((f) => !f?.path)
-  )
-    return;
+  if (!files?.length || files.length !== p.files.totalCount || files.some((f) => !f?.path)) return;
   return classifyPR({
     lines: p.additions + p.deletions,
     paths: files.map((f) => f.path),
@@ -74,11 +64,8 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     .filter((c: any) => codexBot(c?.author?.login, c?.author?.__typename))
     .map((c: any) => codexSummary(c.body, p.headRefOid))
     .filter(Boolean);
-  const codexReview =
-    formal ?? (summaries.length > 1 ? "UNKNOWN" : summaries[0]);
-  const rejected =
-    p.reviewDecision === "CHANGES_REQUESTED" ||
-    p.labels.nodes.some(rejectionLabel);
+  const codexReview = formal ?? (summaries.length > 1 ? "UNKNOWN" : summaries[0]);
+  const rejected = p.reviewDecision === "CHANGES_REQUESTED" || p.labels.nodes.some(rejectionLabel);
   return {
     repo,
     num: p.number,
@@ -110,9 +97,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
       p.reviews.totalCount > 0 ||
       p.reviewDecision === "CHANGES_REQUESTED" ||
       p.reviewDecision === "APPROVED",
-    modified:
-      p.commits.totalCount > 1 ||
-      (!!prev && (prev.modified || prev.sha !== p.headRefOid)),
+    modified: p.commits.totalCount > 1 || (!!prev && (prev.modified || prev.sha !== p.headRefOid)),
     rejected,
   };
 }
@@ -120,8 +105,7 @@ export function classify(rows: Row[], history: Batch[]) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
-      const revisions =
-        b.direct && b.head ? [i.head_sha, b.head] : [i.head_sha];
+      const revisions = b.direct && b.head ? [i.head_sha, b.head] : [i.head_sha];
       for (const sha of revisions) {
         const key = b.repo + ":" + i.pr + ":" + sha;
         if (!batches.has(key)) batches.set(key, b);
@@ -133,8 +117,7 @@ export function classify(rows: Row[], history: Batch[]) {
     // validated batch result, never an individual vote for a different SHA.
     const verdict =
       b?.primaryReviews && !b.reviewFix && !(b.direct && b.head === r.sha)
-        ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
-            ?.verdict
+        ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)?.verdict
         : b && reviewVerdict(b);
     const integrated = b?.state === "done" || r.state === "MERGED";
     return {
@@ -167,10 +150,7 @@ export function batchSummaries(history: Batch[]) {
     pr: batch.pr,
     originalBranch: batch.direct?.branch,
     inspected:
-      batch.state === "hold" &&
-      !batch.pr &&
-      batch.head &&
-      /^[a-f0-9]{40}$/.test(batch.head)
+      batch.state === "hold" && !batch.pr && batch.head && /^[a-f0-9]{40}$/.test(batch.head)
         ? batch.head
         : undefined,
     previous_pr: batch.previous_pr,
@@ -178,9 +158,7 @@ export function batchSummaries(history: Batch[]) {
     reassess: batch.astra?.reassess,
     astra:
       batch.astra &&
-      (batch.astra.interrupted
-        ? "manual"
-        : (batch.astra.proposal?.verdict ?? "pending")),
+      (batch.astra.interrupted ? "manual" : (batch.astra.proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
@@ -204,8 +182,7 @@ export function batchSummaries(history: Batch[]) {
         pr: item.pr,
         parentBatch: item.queuedReview?.parent,
         sha: item.head_sha,
-        finalSha:
-          batch.direct && batch.head !== item.head_sha ? batch.head : undefined,
+        finalSha: batch.direct && batch.head !== item.head_sha ? batch.head : undefined,
         files: item.paths.length,
         classification,
         failedRun: batch.sourceFailures?.find(
@@ -225,8 +202,7 @@ function primarySummary(batch: Batch, pr: number) {
       tier: primaryTier(job.reasons),
       thresholds: thresholds(batch.selector),
       reasons: job.reasons,
-      verdict:
-        batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
+      verdict: batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
       validation: job.validating ? ("pending" as const) : undefined,
     };
   if (!result) return;
@@ -252,9 +228,7 @@ export class Metrics {
     `);
   }
   stamps() {
-    return this.db
-      .query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched")
-      .all();
+    return this.db.query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched").all();
   }
   rows() {
     return this.db
@@ -265,9 +239,7 @@ export class Metrics {
   }
   pullRows(repo: Repo, num: number) {
     return this.db
-      .query<{ data: string }, [Repo, number]>(
-        "SELECT data FROM metrics WHERE repo=? AND num=?",
-      )
+      .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
       .all(repo, num)
       .map((x) => JSON.parse(x.data) as Row);
   }
@@ -343,8 +315,7 @@ export class Metrics {
         pageInfo: { hasNextPage: boolean; endCursor: string | null };
       } = (await graphql(query(openOnly), { after })).pullRequests;
       for (const p of nodes)
-        if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
-          pending.set(p.number, p);
+        if (!p.isCrossRepository && p.headRefName.startsWith("stitch/")) pending.set(p.number, p);
       after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
       if (
         !openOnly &&
@@ -371,14 +342,9 @@ export class Metrics {
     // from different revisions, or treat a truncated list as reviewable.
     for (const p of pending.values()) {
       const files = p.files;
-      if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles)
-        continue;
+      if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles) continue;
       let page = files.pageInfo;
-      while (
-        page?.hasNextPage &&
-        page.endCursor &&
-        files.nodes.length < files.totalCount
-      ) {
+      while (page?.hasNextPage && page.endCursor && files.nodes.length < files.totalCount) {
         if (stopped(repo)) return;
         const { pullRequest: next } = await graphql(moreFiles, {
           num: p.number,
@@ -397,15 +363,11 @@ export class Metrics {
       }
     }
     if (stopped(repo)) return;
-    const old = this.db.prepare(
-      "SELECT data FROM metrics WHERE repo=? AND num=?",
-    );
+    const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
     this.db.transaction(() => {
       for (const p of pending.values()) {
         const existing = old.get(repo, p.number) as { data: string } | null;
-        const previous: Row | undefined = existing
-          ? JSON.parse(existing.data)
-          : undefined;
+        const previous: Row | undefined = existing ? JSON.parse(existing.data) : undefined;
         // MERGED is terminal. An older sync can finish after the owner's PUT.
         if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
         // A confirmed close can also race an older page of open PRs. A

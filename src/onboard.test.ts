@@ -1,27 +1,23 @@
 import { expect, test } from "bun:test";
+import type { API } from "./github";
 import {
-  register,
-  projectName,
-  prepareRepository,
-  retarget,
   inspectWorkflow,
+  prepareRepository,
+  projectName,
+  register,
+  retarget,
   routinesReady,
 } from "./onboard";
 import { notifyPolicy } from "./policy";
-import { stitchHeaders, feedback } from "./stitch";
-import { Queue, fullName } from "./queue";
+import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import type { API } from "./github";
+import { feedback, stitchHeaders } from "./stitch";
 
 const repo = "sample-project";
 const sha = "a".repeat(40);
 const ci =
   "on:\n  pull_request:\n    branches: [develop, main]\njobs:\n  verify:\n    name: Verify\n    if: \"!startsWith(github.head_ref, 'stitch/')\"\n";
-const pull = (
-  number: number,
-  ref = "stitch/update",
-  owner = "franprince/",
-) => ({
+const pull = (number: number, ref = "stitch/update", owner = "franprince/") => ({
   number,
   state: "open",
   base: { ref: "main" },
@@ -39,15 +35,11 @@ test("reject ambiguous targets and workflow paths, preserve the stable Brave key
     "https://other.invalid/demo",
   ])
     expect(() => projectName(raw)).toThrow();
-  expect(() =>
-    register(repo, { SAMPLE_PROJECT_CI_WORKFLOW: "../ci.yml" }),
-  ).toThrow();
-  expect(
-    projectName("https://github.com/franprince/video-downloader-plugin/"),
-  ).toBe("brave-video-downloader");
-  expect(fullName("brave-video-downloader")).toBe(
-    "franprince/video-downloader-plugin",
+  expect(() => register(repo, { SAMPLE_PROJECT_CI_WORKFLOW: "../ci.yml" })).toThrow();
+  expect(projectName("https://github.com/franprince/video-downloader-plugin/")).toBe(
+    "brave-video-downloader",
   );
+  expect(fullName("brave-video-downloader")).toBe("franprince/video-downloader-plugin");
   expect(routinesReady(repo, {})).toBeFalse();
   expect(
     routinesReady(repo, {
@@ -62,18 +54,10 @@ test("reject ambiguous targets and workflow paths, preserve the stable Brave key
 test("validate the CI gate, including other jobs and workflows that might run on Stitch", () => {
   expect(() => inspectWorkflow(ci, ["Verify"])).not.toThrow();
   expect(() => inspectWorkflow(ci, ["Other"])).toThrow();
-  expect(() =>
-    inspectWorkflow(ci.replace("develop, ", ""), ["Verify"]),
-  ).toThrow();
-  expect(() =>
-    inspectWorkflow(ci + "  other:\n    runs-on: ubuntu-latest\n"),
-  ).toThrow();
-  expect(() =>
-    inspectWorkflow(ci.replace("!startsWith", "true || !startsWith")),
-  ).toThrow();
-  expect(() =>
-    inspectWorkflow(ci.replace("pull_request:", "pull_request_target:")),
-  ).toThrow();
+  expect(() => inspectWorkflow(ci.replace("develop, ", ""), ["Verify"])).toThrow();
+  expect(() => inspectWorkflow(ci + "  other:\n    runs-on: ubuntu-latest\n")).toThrow();
+  expect(() => inspectWorkflow(ci.replace("!startsWith", "true || !startsWith"))).toThrow();
+  expect(() => inspectWorkflow(ci.replace("pull_request:", "pull_request_target:"))).toThrow();
 });
 test("collect pages before edits, exclude forks, changed sources, release and human PRs", async () => {
   const moved: number[] = [];
@@ -122,12 +106,10 @@ test("new project preflight before writes, create develop once, no automatic pro
       }
       return { full_name: fullName(repo), default_branch: defaultBranch };
     }
-    if (path === "branches/main" || path === "branches/develop")
-      return { commit: { sha } };
+    if (path === "branches/main" || path === "branches/develop") return { commit: { sha } };
     if (path.startsWith("git/matching"))
       return dev ? [{ ref: "refs/heads/develop", object: { sha } }] : [];
-    if (path.startsWith("contents/.github/workflows?"))
-      return [{ name: "ci.yml", type: "file" }];
+    if (path.startsWith("contents/.github/workflows?")) return [{ name: "ci.yml", type: "file" }];
     if (path.startsWith("contents/.github/workflows/ci.yml?"))
       return {
         encoding: "base64",
@@ -157,9 +139,7 @@ test("policy supports API key and OAuth, retries rejected authorization and neve
   let calls = 0;
   const post = (async (url: string, options: any) => {
     calls++;
-    expect(url).toBe(
-      "https://jules.googleapis.com/v2alpha/workspaces/test/contexts",
-    );
+    expect(url).toBe("https://jules.googleapis.com/v2alpha/workspaces/test/contexts");
     expect(options.headers["x-goog-api-key"]).toBe("AQ.mock");
     expect(options.headers.Authorization).toBeUndefined();
     expect(options.body).not.toContain("AQ.mock");
@@ -180,11 +160,9 @@ test("policy supports API key and OAuth, retries rejected authorization and neve
 test("Stitch recognizes pre-rename artifacts and publishes the canonical link once", async () => {
   const db = new Queue().db;
   let posts = 0;
-  const mock = (async (url: string, options: any) => {
+  const mock = (async (_url: string, options: any) => {
     if (options.method === "POST") {
-      expect(JSON.parse(options.body).data).toContain(
-        "video-downloader-plugin/pull/18",
-      );
+      expect(JSON.parse(options.body).data).toContain("video-downloader-plugin/pull/18");
       posts++;
       return Response.json({});
     }
@@ -261,11 +239,7 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
   ).rejects.toThrow("Invalid workspace ID");
   expect(invalidCalls).toBe(0);
   expect(
-    invalidDb
-      .query(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name='feedback'",
-      )
-      .get(),
+    invalidDb.query("SELECT name FROM sqlite_master WHERE type='table' AND name='feedback'").get(),
   ).toBeNull();
 
   // Retryable statuses (401, 403, 429) delete the claim row so a subsequent call retries and succeeds
@@ -275,9 +249,7 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
   let posts = 0;
   const retryMock = (async (url: string, options: any) => {
     if (options.method === "POST") {
-      expect(url).toBe(
-        "https://jules.googleapis.com/v2alpha/workspaces/test/contexts",
-      );
+      expect(url).toBe("https://jules.googleapis.com/v2alpha/workspaces/test/contexts");
       expect(options.redirect).toBe("error");
       expect(options.signal).toBeInstanceOf(AbortSignal);
       expect(JSON.parse(options.body).dataSource).toBe("Stitch Orchestrator");
@@ -291,14 +263,12 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
     await expect(
       feedback(db, doneBatch("retry-batch"), "test", "AQ.mock", retryMock),
     ).rejects.toThrow("Stitch contexts " + status);
-    expect(
-      db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch"),
-    ).toBeNull();
+    expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toBeNull();
   }
   await feedback(db, doneBatch("retry-batch"), "test", "AQ.mock", retryMock);
-  expect(
-    db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch"),
-  ).toEqual({ state: "sent" });
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toEqual({
+    state: "sent",
+  });
   expect(posts).toBe(4);
 
   // Non-retryable error marks row as unknown and prevents duplicate POSTs
@@ -313,16 +283,10 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
   await expect(
     feedback(db, doneBatch("unknown-batch"), "test", "AQ.mock", unknownMock),
   ).rejects.toThrow("Stitch contexts 500");
-  expect(
-    db.query("SELECT state FROM feedback WHERE id=?").get("unknown-batch"),
-  ).toEqual({ state: "unknown" });
-  await feedback(
-    db,
-    doneBatch("unknown-batch"),
-    "test",
-    "AQ.mock",
-    unknownMock,
-  );
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("unknown-batch")).toEqual({
+    state: "unknown",
+  });
+  await feedback(db, doneBatch("unknown-batch"), "test", "AQ.mock", unknownMock);
   expect(unknownPosts).toBe(1);
 
   // Timeout/network error leaves row in sending state and never resends an ambiguous POST
@@ -337,15 +301,9 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
   await expect(
     feedback(db, doneBatch("timeout-batch"), "test", "AQ.mock", timeoutMock),
   ).rejects.toThrow("timeout");
-  expect(
-    db.query("SELECT state FROM feedback WHERE id=?").get("timeout-batch"),
-  ).toEqual({ state: "sending" });
-  await feedback(
-    db,
-    doneBatch("timeout-batch"),
-    "test",
-    "AQ.mock",
-    timeoutMock,
-  );
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("timeout-batch")).toEqual({
+    state: "sending",
+  });
+  await feedback(db, doneBatch("timeout-batch"), "test", "AQ.mock", timeoutMock);
   expect(timeoutPosts).toBe(1);
 });

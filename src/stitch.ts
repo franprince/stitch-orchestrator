@@ -1,6 +1,6 @@
+import type { Database } from "bun:sqlite";
 import { slug } from "./queue";
 import type { Batch } from "./worker";
-import type { Database } from "bun:sqlite";
 
 export function stitchHeaders(token: string) {
   const headers: Record<string, string> = {
@@ -39,11 +39,7 @@ export async function postStitchContext(
       ...context,
     }),
   });
-  const state = res.ok
-    ? "sent"
-    : [401, 403, 429].includes(res.status)
-      ? "retry"
-      : "unknown";
+  const state = res.ok ? "sent" : [401, 403, 429].includes(res.status) ? "retry" : "unknown";
   return { state, status: res.status };
 }
 
@@ -58,41 +54,32 @@ export async function feedback(
 ) {
   if (b.state !== "done" || !b.pr || !workspace || !token) return;
   const root = stitchWorkspaceUrl(workspace);
-  db.run(
-    "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
-  );
+  db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
   if (db.query("SELECT 1 FROM feedback WHERE id=?").get(b.id)) return;
   const headers = stitchHeaders(token);
   const link = (repo: string, pr: number) =>
     "https://github.com/franprince/" + repo + "/pull/" + pr;
   const sources = b.items.map((i) => link(slug(b.repo), i.pr));
-  const aliases = new Set([
-    ...sources,
-    ...b.items.map((i) => link(b.repo, i.pr)),
-  ]);
+  const aliases = new Set([...sources, ...b.items.map((i) => link(b.repo, i.pr))]);
   const tasks = new Set<string>();
   let page = "";
   for (let n = 0; n < 20; n++) {
     if (stopped()) return;
-    const res = await request(
-      root + "/tasks?pageSize=50&pageToken=" + encodeURIComponent(page),
-      { headers, redirect: "error", signal: AbortSignal.timeout(15000) },
-    );
+    const res = await request(root + "/tasks?pageSize=50&pageToken=" + encodeURIComponent(page), {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
     if (!res.ok) throw Error("Stitch tasks " + res.status);
     const data = await res.json();
     for (const t of data.tasks || [])
-      if (t.artifacts?.some((a: any) => aliases.has(a.pullRequest?.url)))
-        tasks.add(t.name);
+      if (t.artifacts?.some((a: any) => aliases.has(a.pullRequest?.url))) tasks.add(t.name);
     page = data.nextPageToken;
     if (!page || tasks.size >= sources.length) break;
   }
   if (stopped()) return;
   if (!tasks.size) throw Error("No matching Stitch task");
-  if (
-    !db.run("INSERT OR IGNORE INTO feedback VALUES(?,?)", [b.id, "sending"])
-      .changes
-  )
-    return;
+  if (!db.run("INSERT OR IGNORE INTO feedback VALUES(?,?)", [b.id, "sending"]).changes) return;
   const { state, status } = await postStitchContext(
     root,
     token,

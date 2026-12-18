@@ -1,7 +1,7 @@
-import type { API } from "./github";
-import type { Batch } from "./worker";
-import type { TestProof } from "./recovery";
 import { createHash } from "node:crypto";
+import type { API } from "./github";
+import type { TestProof } from "./recovery";
+import type { Batch } from "./worker";
 
 export const blobLimit = 128 * 1024;
 
@@ -11,11 +11,7 @@ async function normalizeReset(path: string, text: string) {
   if (/\\u|\beval\b|\bFunction\b/.test(text)) return;
   const { default: ts } = await import("typescript");
   const file = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
-  if (
-    (file as typeof file & { parseDiagnostics: unknown[] }).parseDiagnostics
-      .length
-  )
-    return;
+  if ((file as typeof file & { parseDiagnostics: unknown[] }).parseDiagnostics.length) return;
   const hooks = new Set<string>();
   for (const s of file.statements) {
     if (
@@ -27,8 +23,7 @@ async function normalizeReset(path: string, text: string) {
       continue;
     const names = s.importClause?.namedBindings;
     if (names && ts.isNamedImports(names))
-      for (const n of names.elements)
-        if (!n.propertyName && !n.isTypeOnly) hooks.add(n.name.text);
+      for (const n of names.elements) if (!n.propertyName && !n.isTypeOnly) hooks.add(n.name.text);
   }
   if (!hooks.has("beforeEach") || !hooks.has("afterEach")) return;
   for (const [i, fn] of file.statements.entries()) {
@@ -43,20 +38,11 @@ async function normalizeReset(path: string, text: string) {
     )
       continue;
     const name = fn.name.text;
-    if (
-      !/^reset[A-Z][a-zA-Z0-9_]*$/.test(name) ||
-      text.split(name).length !== 4
-    )
-      continue;
+    if (!/^reset[A-Z][a-zA-Z0-9_]*$/.test(name) || text.split(name).length !== 4) continue;
     const refs = [fn.name];
     for (const [j, hook] of ["beforeEach", "afterEach"].entries()) {
       const stmt = file.statements[i + j + 1];
-      if (
-        !stmt ||
-        !ts.isExpressionStatement(stmt) ||
-        !ts.isCallExpression(stmt.expression)
-      )
-        break;
+      if (!stmt || !ts.isExpressionStatement(stmt) || !ts.isCallExpression(stmt.expression)) break;
       const call = stmt.expression,
         arg = call.arguments[0];
       if (
@@ -101,24 +87,16 @@ export function blobHash(raw: Buffer) {
 }
 export async function readBlob(api: API, sha: string) {
   const blob = await api("git/blobs/" + sha);
-  if (blob.encoding !== "base64" || blob.sha !== sha || blob.size > blobLimit)
-    return;
+  if (blob.encoding !== "base64" || blob.sha !== sha || blob.size > blobLimit) return;
   const raw = Buffer.from(blob.content, "base64");
-  if (raw.length !== blob.size || raw.includes(0) || blobHash(raw) !== sha)
-    return;
+  if (raw.length !== blob.size || raw.includes(0) || blobHash(raw) !== sha) return;
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      raw,
-    );
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw);
   } catch {
     return;
   }
 }
-export async function proveTest(
-  b: Batch,
-  path: string,
-  api: API,
-): Promise<TestProof | undefined> {
+export async function proveTest(b: Batch, path: string, api: API): Promise<TestProof | undefined> {
   const owners = b.items.filter((i) => i.paths.includes(path));
   if (
     owners.length !== 1 ||
@@ -136,8 +114,7 @@ export async function proveTest(
     z = await readBlob(api, base);
   if (!a || !z) return;
   try {
-    if (await sameReset(path, a, z))
-      return { path, source, base, kind: "reset-rename" };
+    if (await sameReset(path, a, z)) return { path, source, base, kind: "reset-rename" };
   } catch {
     return;
   }

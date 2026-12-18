@@ -55,9 +55,7 @@ export function matchesUIEdit(
   return (
     /^[a-f0-9]{40}$/.test(revision.head_sha) &&
     file.status === "modified" &&
-    reviewedEdits(repo, revision.pr).some(
-      (e) => e.path === file.filename && e.blob === file.sha,
-    )
+    reviewedEdits(repo, revision.pr).some((e) => e.path === file.filename && e.blob === file.sha)
   );
 }
 

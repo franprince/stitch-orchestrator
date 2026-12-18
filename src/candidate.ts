@@ -1,16 +1,11 @@
-import type { API } from "./github";
+import { filePageSize, maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import type { PreviousPC } from "./ci";
-import {
-  filePageSize,
-  maxAutoMergeLines,
-  maxBatchLines,
-  maxSourceFiles,
-} from "./batch-limits";
+import type { API } from "./github";
 import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
-import type { Batch } from "./worker";
 import { matchesUIEdit, reviewedEdits, unchangedUIBase } from "./reviewed-ui";
+import type { Batch } from "./worker";
 
 export type Item = ReviewInput & {
   pr: number;
@@ -41,10 +36,7 @@ export function eligible(p: any, r: Repo, sha: string) {
 const pathExceptions = new Map([
   [
     "nihongo-renshuu",
-    [
-      "src/components/game/session-progress.tsx",
-      "src/components/game/session-summary-card.tsx",
-    ],
+    ["src/components/game/session-progress.tsx", "src/components/game/session-summary-card.tsx"],
   ],
   [
     "spoty-stats",
@@ -87,7 +79,7 @@ export function reviewable(path: string, repo?: Repo) {
   )
     return false;
   return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
+    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
       path,
     ) &&
     !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
@@ -102,17 +94,10 @@ export function allowed(path: string, repo?: Repo) {
 
 type Exclusion = { status: "sensitive" | "waiting"; reason: string };
 export type SourceScope =
-  | Exclusion
-  | { status: "ok"; reason?: never }
-  | { status: "inspection"; reason: string };
+  Exclusion | { status: "ok"; reason?: never } | { status: "inspection"; reason: string };
 
 function sizeLimit(count: number, lines: number): Exclusion | undefined {
-  if (
-    !Number.isSafeInteger(count) ||
-    count < 1 ||
-    !Number.isSafeInteger(lines) ||
-    lines < 0
-  )
+  if (!Number.isSafeInteger(count) || count < 1 || !Number.isSafeInteger(lines) || lines < 0)
     return { status: "waiting", reason: "Faltan datos del cambio en GitHub." };
   if (count > maxSourceFiles)
     return {
@@ -128,8 +113,7 @@ function sizeLimit(count: number, lines: number): Exclusion | undefined {
 
 // Describe the restriction without putting repository paths in metrics.
 function protectedReason(path: string) {
-  if (/^(scripts|\.github)\//.test(path))
-    return "Modifica scripts o flujos de trabajo protegidos.";
+  if (/^(scripts|\.github)\//.test(path)) return "Modifica scripts o flujos de trabajo protegidos.";
   if (/(^|\/)(auth|oauth|login|sessions?)/i.test(path))
     return "Modifica archivos protegidos de autenticación o sesión.";
   if (/(^|\/)admin/i.test(path))
@@ -224,11 +208,7 @@ export async function inspectSource(
 ): Promise<Inspection> {
   const p = await api("pulls/" + pr);
   const sha = p.head?.sha;
-  if (
-    p.number !== pr ||
-    !sha?.match(/^[a-f0-9]{40}$/) ||
-    !eligible(p, r, expected ?? sha)
-  )
+  if (p.number !== pr || !sha?.match(/^[a-f0-9]{40}$/) || !eligible(p, r, expected ?? sha))
     return {
       status: p.state === "closed" ? "skipped" : "waiting",
       reason: "El PR no está listo para develop.",
@@ -239,13 +219,8 @@ export async function inspectSource(
   const path = "pulls/" + pr + "/files?per_page=" + filePageSize;
   const files: ChangedFile[] = [];
   for (let start = 0; start < p.changed_files; start += filePageSize) {
-    const page = await api(
-      start ? path + "&page=" + (start / filePageSize + 1) : path,
-    );
-    if (
-      !Array.isArray(page) ||
-      page.length !== Math.min(filePageSize, p.changed_files - start)
-    )
+    const page = await api(start ? path + "&page=" + (start / filePageSize + 1) : path);
+    if (!Array.isArray(page) || page.length !== Math.min(filePageSize, p.changed_files - start))
       return {
         status: "waiting",
         reason: "El listado de archivos de GitHub está incompleto.",
@@ -272,8 +247,7 @@ export async function inspectSource(
   if (!(await unchangedUIBase(api, r, { pr, paths }, p.base.sha)))
     return {
       status: "sensitive",
-      reason:
-        "Cambió el archivo revisado en develop. Requiere otra inspección.",
+      reason: "Cambió el archivo revisado en develop. Requiere otra inspección.",
     };
   return {
     item: {
@@ -283,9 +257,7 @@ export async function inspectSource(
       paths,
       lines,
       conflict: p.mergeable === false || p.mergeable_state === "dirty",
-      incomplete: files.some(
-        (f) => typeof f.patch !== "string" || f.status === "removed",
-      ),
+      incomplete: files.some((f) => typeof f.patch !== "string" || f.status === "removed"),
     },
   };
 }

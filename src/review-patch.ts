@@ -1,12 +1,7 @@
-import { allowed, reviewable, type Item } from "./candidate";
-import type { API } from "./github";
-import {
-  classifyReview,
-  defaults,
-  inspectionOnly,
-  primaryTier,
-} from "./review-model";
 import { maxBatchFiles, maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { allowed, type Item, reviewable } from "./candidate";
+import type { API } from "./github";
+import { classifyReview, defaults, inspectionOnly, primaryTier } from "./review-model";
 import { matchesUIEdit } from "./reviewed-ui";
 
 export type Patch = {
@@ -58,8 +53,7 @@ export async function fromGitHub(
   base_sha: string,
   item: Item,
 ): Promise<Source> {
-  if (!oid.test(base_sha) || !oid.test(item.head_sha))
-    throw Error("SHA inválido");
+  if (!oid.test(base_sha) || !oid.test(item.head_sha)) throw Error("SHA inválido");
   const compare = async (base: string, head: string) => {
     const result = await api("compare/" + base + "..." + head + "?per_page=1");
     if (
@@ -73,8 +67,7 @@ export async function fromGitHub(
   };
   const proposal = await compare(base_sha, item.head_sha);
   const fork = proposal.merge_base_commit.sha;
-  const updates: Patch[] =
-    fork === base_sha ? [] : (await compare(fork, base_sha)).files;
+  const updates: Patch[] = fork === base_sha ? [] : (await compare(fork, base_sha)).files;
   return {
     repo,
     base_sha,
@@ -139,34 +132,21 @@ function translationChange(before: string[], after: string[]) {
   function entries(lines: string[]) {
     const result = new Map<string, string>();
     for (const line of lines) {
-      let entry;
+      let entry: Record<string, unknown>;
       try {
         entry = JSON.parse("{" + line.trim().replace(/,$/, "") + "}");
       } catch {
         return;
       }
       const keys = Object.keys(entry);
-      if (
-        keys.length !== 1 ||
-        typeof entry[keys[0]] !== "string" ||
-        result.has(keys[0])
-      )
-        return;
-      result.set(
-        keys[0],
-        JSON.stringify(entry[keys[0]].match(/\{[^}]*\}|%\w/g)),
-      );
+      if (keys.length !== 1 || typeof entry[keys[0]] !== "string" || result.has(keys[0])) return;
+      result.set(keys[0], JSON.stringify(entry[keys[0]].match(/\{[^}]*\}|%\w/g)));
     }
     return result;
   }
   const old = entries(before),
     next = entries(after);
-  return (
-    old &&
-    next &&
-    next.size > 0 &&
-    [...old].every(([k, v]) => next.get(k) === v)
-  );
+  return old && next && next.size > 0 && [...old].every(([k, v]) => next.get(k) === v);
 }
 function pairKind(
   file: string,
@@ -186,8 +166,7 @@ function pairKind(
   // Only reorder specifiers within the same named import. Moving separate
   // import statements can change module side effects.
   if (/\.[jt]sx?$/.test(file)) {
-    const named =
-      /^(import(?: type)?\s*)\{([\w$,\s]+)\}(\s*from\s*["'][\w@./-]+["'];?)$/;
+    const named = /^(import(?: type)?\s*)\{([\w$,\s]+)\}(\s*from\s*["'][\w@./-]+["'];?)$/;
     const sort = (s: string) =>
       s.replace(
         named,
@@ -202,15 +181,12 @@ function pairKind(
           "}" +
           end,
       );
-    if (named.test(a) && named.test(b) && sort(a) === sort(b))
-      return "mechanical";
+    if (named.test(a) && named.test(b) && sort(a) === sort(b)) return "mechanical";
   }
   if (!/\.[jt]sx$/.test(file)) return;
   // Plain text on its own line inside a native UI element.
   if (
-    /^\s*<(?:h[1-6]|p|span|label|button)(?:\s[^<>]*)?>\s*$/.test(
-      context.at(-1) ?? "",
-    ) &&
+    /^\s*<(?:h[1-6]|p|span|label|button)(?:\s[^<>]*)?>\s*$/.test(context.at(-1) ?? "") &&
     [a, b].every((s) => /^[\p{L}\p{M}\p{N} ,.¡!¿?。！？-]+$/u.test(s))
   )
     return "wording";
@@ -221,9 +197,7 @@ function pairKind(
   ] as const) {
     const mask = (s: string) =>
       s.replace(re, (match) =>
-        match.startsWith(">")
-          ? ">…</"
-          : match.slice(0, match.indexOf("=") + 1) + "…",
+        match.startsWith(">") ? ">…</" : match.slice(0, match.indexOf("=") + 1) + "…",
       );
     if (mask(a) !== a && mask(b) !== b && mask(a) === mask(b)) return kind;
   }
@@ -238,12 +212,7 @@ function pairKind(
     return "style";
 }
 
-export function route(
-  source: Source,
-  attempt = 1,
-  selector = defaults,
-  inspection = false,
-) {
+export function route(source: Source, attempt = 1, selector = defaults, inspection = false) {
   const { repo, base_sha, item, files, concurrent } = source;
   const { paths, head_sha, pr } = item;
   if (
@@ -268,8 +237,7 @@ export function route(
   for (const f of [...files, ...concurrent]) {
     if (
       !paths.includes(f.filename) ||
-      (!inScope(f.filename, repo) &&
-        (concurrent.includes(f) || !matchesUIEdit(repo, item, f))) ||
+      (!inScope(f.filename, repo) && (concurrent.includes(f) || !matchesUIEdit(repo, item, f))) ||
       f.previous_filename ||
       !Number.isSafeInteger(f.additions) ||
       !Number.isSafeInteger(f.deletions) ||
@@ -295,8 +263,7 @@ export function route(
       continue;
     }
     if (file.filename.endsWith(".css")) {
-      if (/^[+-].*(?:@import|url\s*\()/im.test(file.patch))
-        reasons.push("external-resource");
+      if (/^[+-].*(?:@import|url\s*\()/im.test(file.patch)) reasons.push("external-resource");
       else kinds.add("style");
       continue;
     }

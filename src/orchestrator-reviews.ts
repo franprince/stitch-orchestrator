@@ -1,17 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { eligible } from "./candidate";
-import {
-  GitHubError,
-  mergeOrchestratorPR,
-  orchestratorReviewAPI,
-  type API,
-} from "./github";
+import { type API, GitHubError, mergeOrchestratorPR, orchestratorReviewAPI } from "./github";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import type { ReviewControls } from "./quota";
-import { rejectionLabel } from "./review-report";
 import { oid } from "./review-patch";
+import { rejectionLabel } from "./review-report";
 
 // Explicit Codex mentions have no batch, integration candidate or recovery path.
 // Reserve the exact revision before the POST. A missing receipt after a crash
@@ -39,10 +34,7 @@ export class OrchestratorReviews {
     // A bot can update the PR as soon as the comment lands. Keep the link
     // for context without treating an earlier request as a review of this head.
     const receipt = this.db
-      .query<
-        { sha: string; comment_id: number | null; requested: number },
-        [number, string]
-      >(
+      .query<{ sha: string; comment_id: number | null; requested: number }, [number, string]>(
         `SELECT sha,comment_id,requested FROM orchestrator_reviews
          WHERE num=? ORDER BY (sha=?) DESC, requested DESC LIMIT 1`,
       )
@@ -68,12 +60,7 @@ export class OrchestratorReviews {
     };
   }
 
-  private async check(
-    api: API,
-    num: number,
-    sha: string,
-    action: "review" | "merge",
-  ) {
+  private async check(api: API, num: number, sha: string, action: "review" | "merge") {
     try {
       const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
       const expected = action === "merge" ? "ok" : undefined;
@@ -89,10 +76,7 @@ export class OrchestratorReviews {
         pr.labels.some(rejectionLabel)
       )
         return "stale";
-      if (
-        action === "merge" &&
-        (pr.mergeable !== true || pr.mergeable_state !== "clean")
-      )
+      if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
         return "blocked";
     } catch {
       return "unavailable";
@@ -100,8 +84,7 @@ export class OrchestratorReviews {
   }
 
   async merge(num: number, sha: string, authorized: () => boolean) {
-    if (this.merging.has(num) || this.paused() || !authorized())
-      return { result: "stale" };
+    if (this.merging.has(num) || this.paused() || !authorized()) return { result: "stale" };
     this.merging.add(num);
     try {
       const api = this.controls.guard(ownRepo, this.client(num));
@@ -110,15 +93,13 @@ export class OrchestratorReviews {
       if (!authorized() || this.paused()) return { result: "stale" };
       const receipt = await this.mergePull(num, sha);
       if (receipt?.merged === false) return { result: "blocked" };
-      if (receipt?.merged !== true || !oid.test(receipt.sha))
-        return { result: "unknown" };
+      if (receipt?.merged !== true || !oid.test(receipt.sha)) return { result: "unknown" };
       return { result: "merged", commit: receipt.sha as string };
     } catch (e) {
       if (e instanceof GitHubError) {
         if (e.status === 409) return { result: "stale" };
         if (e.status === 405) return { result: "blocked" };
-        if ([401, 403, 404, 422, 429].includes(e.status))
-          return { result: "refused" };
+        if ([401, 403, 404, 422, 429].includes(e.status)) return { result: "refused" };
       }
       // No retries or background tasks. A lost reply can mean a completed merge.
       return { result: "unknown" };
@@ -139,21 +120,16 @@ export class OrchestratorReviews {
     if (!claim.changes) return { result: "stale" };
     try {
       const commentId = await postCodexReview(api, num);
-      this.db.run(
-        "UPDATE orchestrator_reviews SET comment_id=? WHERE num=? AND sha=?",
-        [commentId, num, sha],
-      );
+      this.db.run("UPDATE orchestrator_reviews SET comment_id=? WHERE num=? AND sha=?", [
+        commentId,
+        num,
+        sha,
+      ]);
       return { result: "sent", commentId };
     } catch (e) {
       // Only a definitive refusal is safe to retry by hand.
-      if (
-        e instanceof GitHubError &&
-        [401, 403, 404, 422, 429].includes(e.status)
-      ) {
-        this.db.run("DELETE FROM orchestrator_reviews WHERE num=? AND sha=?", [
-          num,
-          sha,
-        ]);
+      if (e instanceof GitHubError && [401, 403, 404, 422, 429].includes(e.status)) {
+        this.db.run("DELETE FROM orchestrator_reviews WHERE num=? AND sha=?", [num, sha]);
         return { result: "refused" };
       }
       return { result: "unknown" };

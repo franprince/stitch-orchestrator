@@ -1,4 +1,4 @@
-import { fullName, Queue, targets, type Repo } from "./queue";
+import { fullName, type Queue, type Repo, targets } from "./queue";
 
 export const triggerIdPattern = /^trig_[\w-]+$/;
 export const sessionIdPattern = /^(?:session|cse)_[\w-]+$/;
@@ -15,23 +15,19 @@ export async function fireRoutine(
   text: string,
   request: typeof fetch = fetch,
 ): Promise<string | undefined> {
-  if (!isTriggerId(id) || !token)
-    throw Error("Missing routine credentials");
-  const res = await request(
-    "https://api.anthropic.com/v1/claude_code/routines/" + id + "/fire",
-    {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(30000),
-      headers: {
-        Authorization: "Bearer " + token,
-        "content-type": "application/json",
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": "experimental-cc-routine-2026-04-01",
-      },
-      body: JSON.stringify({ text }),
+  if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
+  const res = await request("https://api.anthropic.com/v1/claude_code/routines/" + id + "/fire", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(30000),
+    headers: {
+      Authorization: "Bearer " + token,
+      "content-type": "application/json",
+      "anthropic-version": "2023-06-01",
+      "anthropic-beta": "experimental-cc-routine-2026-04-01",
     },
-  );
+    body: JSON.stringify({ text }),
+  });
   if (!res.ok) throw Error("Routine HTTP " + res.status);
   const session = (await res.json())?.claude_code_session_id;
   return isSessionId(session) ? session : undefined;
@@ -46,8 +42,7 @@ export async function dispatch(
   token: string,
   request: typeof fetch = fetch,
 ) {
-  if (!isTriggerId(id) || !token)
-    throw Error("Missing routine credentials");
+  if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
   q.claim(repo, num, sha);
   try {
     const session = await fireRoutine(

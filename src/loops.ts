@@ -1,14 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import type { Metrics } from "./metrics";
 import {
   type Board,
   type LoopAPI,
   type LoopTask,
-  type Solution,
   Refused,
+  type Solution,
   WrongProject,
 } from "./loop-api";
+import type { Metrics } from "./metrics";
 
 type Snapshot = { board: Board; at: number; error?: string };
 type Order = {
@@ -69,7 +69,8 @@ export class Loops {
   capacity() {
     const { projects, active, ...settings } = this.view(false);
     const pending = projects.reduce(
-      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length, 0,
+      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
+      0,
     );
     return { ...settings, active, pending };
   }
@@ -161,9 +162,7 @@ export class Loops {
           .filter(
             (o) =>
               o.state !== "SEEN" &&
-              !(
-                o.state === "ACCEPTED" && board?.tasks.some((t) => t.assessment === o.item.id)
-              ),
+              !(o.state === "ACCEPTED" && board?.tasks.some((t) => t.assessment === o.item.id)),
           )
           .map(local),
       ];
@@ -177,8 +176,7 @@ export class Loops {
         board?.solutions.filter(
           (s) =>
             !orders.some(
-              (o) =>
-                !["SKIPPED", "CANCELLED", "REFUSED"].includes(o.state) && overlaps(o.item, s),
+              (o) => !["SKIPPED", "CANCELLED", "REFUSED"].includes(o.state) && overlaps(o.item, s),
             ),
         ) ?? [];
       return {
@@ -200,9 +198,7 @@ export class Loops {
     const result = this.db
       .transaction(() => {
         const action = form.get("action");
-        const { projects, revision } = this.view(
-          action === "archive" || action === "restore",
-        );
+        const { projects, revision } = this.view(action === "archive" || action === "restore");
         if (form.get("revision") !== String(revision)) return "stale";
         if (action === "archive" || action === "restore") {
           const keys = form.getAll("pick");
@@ -229,8 +225,7 @@ export class Loops {
         }
         if (action === "settings") {
           const raw = form.get("limit") ?? "";
-          if (!validLoopLimit(raw) || form.get("confirm") !== "settings")
-            return "invalid";
+          if (!validLoopLimit(raw) || form.get("confirm") !== "settings") return "invalid";
           this.saveLimit(Number(raw), revision);
           return "saved";
         }
@@ -261,8 +256,7 @@ export class Loops {
           const p = projects.find((p) => p.ready && p.solutions.some((s) => s.key === key));
           const item = p?.solutions.find((s) => s.key === key);
           if (!p || !item) return "stale";
-          if (selected.some((x) => x.repo === p.repo && overlaps(x.item, item)))
-            return "invalid";
+          if (selected.some((x) => x.repo === p.repo && overlaps(x.item, item))) return "invalid";
           selected.push({ repo: p.repo, item });
         }
         for (const { repo, item } of selected) this.reserve(repo, item);

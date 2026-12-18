@@ -1,18 +1,17 @@
 import { createHash } from "node:crypto";
-import { codexCommand, type API } from "./github";
 import type { Item } from "./candidate";
-import { defaults } from "./review-model";
+import { type API, codexCommand } from "./github";
 import { prepareReview } from "./primary-review";
-import { oid } from "./review-patch";
+import { defaults } from "./review-model";
 import type { Source } from "./review-patch";
+import { oid } from "./review-patch";
 
 // GraphQL returns Bot.login without the REST [bot] suffix. Do not trust
 // display names, ordinary issue comments or text in the PR description.
 export function codexBot(login: unknown, type: unknown) {
   return (
     type === "Bot" &&
-    (login === "chatgpt-codex-connector[bot]" ||
-      login === "chatgpt-codex-connector")
+    (login === "chatgpt-codex-connector[bot]" || login === "chatgpt-codex-connector")
   );
 }
 
@@ -20,10 +19,7 @@ export function codexBot(login: unknown, type: unknown) {
 // submitted. Only accept the observed, versioned code_review header from
 // the GitHub App. Its receipt and its reactions do not bind a full SHA.
 export function codexSummary(body: unknown, head: string) {
-  if (
-    typeof body !== "string" ||
-    !body.startsWith("<!-- codex-pull-request-review-summary -->")
-  )
+  if (typeof body !== "string" || !body.startsWith("<!-- codex-pull-request-review-summary -->"))
     return;
   const header =
     /^<!-- codex-pull-request-review-summary -->\r?\n<!-- codex-review-state:v1 (\{[^\r\n]+\}) -->(?:\r?\n|$)/.exec(
@@ -36,11 +32,7 @@ export function codexSummary(body: unknown, head: string) {
     if (code.commit_sha !== head) return;
     if (code.status === "running") return "RUNNING";
     if (code.status !== "completed") return "UNKNOWN";
-    if (
-      code.has_any_findings === false &&
-      code.has_unresolved_findings === false
-    )
-      return "CLEAN";
+    if (code.has_any_findings === false && code.has_unresolved_findings === false) return "CLEAN";
     if (code.has_any_findings === true) return "FINDINGS";
     return "UNKNOWN";
   } catch {
@@ -57,14 +49,9 @@ function page(data: any): any[] {
     throw Error("Listado de reviews incompleto");
   return data;
 }
-export async function githubFeedback(
-  api: API,
-  item: Pick<Item, "pr" | "head_sha">,
-) {
+export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha">) {
   const path = "pulls/" + item.pr;
-  const summaries = page(
-    await api("issues/" + item.pr + "/comments?per_page=100"),
-  )
+  const summaries = page(await api("issues/" + item.pr + "/comments?per_page=100"))
     .filter((c) => codexBot(c.user.login, c.user.type))
     .map((c) => ({
       id: c.id as number,
@@ -90,11 +77,7 @@ export async function githubFeedback(
           codexBot(n.user.login, n.user.type),
       )
     : [];
-  if (
-    notes.some(
-      (n) => n.commit_id !== item.head_sha || !n.path || !n.body?.trim(),
-    )
-  )
+  if (notes.some((n) => n.commit_id !== item.head_sha || !n.path || !n.body?.trim()))
     throw Error("Comentario de Codex sin evidencia verificable");
   const digest = createHash("sha256")
     .update(
@@ -112,10 +95,7 @@ export async function githubFeedback(
     if (notes.length) return "block";
     // The summary may arrive just before the inline comments.
     if (summary?.state === "FINDINGS") return "pending";
-    if (
-      summary?.state === "UNKNOWN" ||
-      reviews.some((r) => r.state !== "APPROVED")
-    )
+    if (summary?.state === "UNKNOWN" || reviews.some((r) => r.state !== "APPROVED"))
       return "uncertain";
     if (summary?.state === "CLEAN" || reviews.length) return "ok";
   }
@@ -138,10 +118,7 @@ export function githubPlan(
 ) {
   const { model, reasons, sha256 } = prepareReview(source, attempt, selector);
   const item = source.item;
-  if (
-    feedback.requested ||
-    (feedback.path && !item.paths.includes(feedback.path))
-  )
+  if (feedback.requested || (feedback.path && !item.paths.includes(feedback.path)))
     throw Error("El PR requiere revisión de GitHub");
   return {
     pr: item.pr,
@@ -173,11 +150,7 @@ export async function postCodexReview(api: API, pr: number) {
   const response = await api("issues/" + pr + "/comments", "POST", {
     body,
   });
-  if (
-    !Number.isSafeInteger(response?.id) ||
-    response.id < 1 ||
-    response.body !== body
-  )
+  if (!Number.isSafeInteger(response?.id) || response.id < 1 || response.body !== body)
     throw Error("Pedido sin confirmar");
   return response.id as number;
 }

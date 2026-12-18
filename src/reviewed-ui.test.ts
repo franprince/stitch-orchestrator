@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { allowed, inspectSource, sourceScope } from "./candidate";
 import { summarize } from "./metrics";
-import { Queue, fullName } from "./queue";
+import { fullName, Queue } from "./queue";
 import { route } from "./review-patch";
-import { Worker, resultError, type Batch } from "./worker";
+import { type Batch, resultError, Worker } from "./worker";
 
 const repo = "asaichi-coffee";
 const other = "b".repeat(40),
@@ -19,9 +19,7 @@ const cases = [
 ];
 for (const { pr, head, path, blob, baseBlob } of cases) {
   test(
-    "Asaichi #" +
-      pr +
-      " admits only the reviewed change, through source, review and integration",
+    "Asaichi #" + pr + " admits only the reviewed change, through source, review and integration",
     async () => {
       const pull = {
         number: pr,
@@ -50,8 +48,7 @@ for (const { pr, head, path, blob, baseBlob } of cases) {
         if (endpoint === "branches/develop") return { commit: { sha: base } };
         if (endpoint === "pulls/" + pr) return pull;
         if (endpoint === "pulls/" + pr + "/files?per_page=100") return [file];
-        if (endpoint === "contents/" + path + "?ref=" + base)
-          return { type: "file", sha: target };
+        if (endpoint === "contents/" + path + "?ref=" + base) return { type: "file", sha: target };
         throw Error(endpoint);
       };
       const inspect = () => inspectSource(api, repo, pr, pull.head.sha);
@@ -75,16 +72,13 @@ for (const { pr, head, path, blob, baseBlob } of cases) {
       expect(metadata(other)).toBe("ok");
       expect(metadata(head, pr + 1)).toBe("sensitive");
       const revision = { pr, head_sha: head };
-      expect(sourceScope("spoty-stats", 1, 2, [file], revision).status).toBe(
+      expect(sourceScope("spoty-stats", 1, 2, [file], revision).status).toBe("sensitive");
+      expect(sourceScope(repo, 1, 2, [{ ...file, sha: undefined }], revision).status).toBe(
         "sensitive",
       );
-      expect(
-        sourceScope(repo, 1, 2, [{ ...file, sha: undefined }], revision).status,
-      ).toBe("sensitive");
-      expect(
-        sourceScope(repo, 2, 4, [file, { filename: "src/auth.ts" }], revision)
-          .status,
-      ).toBe("sensitive");
+      expect(sourceScope(repo, 2, 4, [file, { filename: "src/auth.ts" }], revision).status).toBe(
+        "sensitive",
+      );
       const changed = sourceScope(repo, 1, 2, [file], { pr, head_sha: other });
       expect(changed.status).toBe("ok");
       const { item } = await inspect();
@@ -180,8 +174,7 @@ test("both reviewed configuration blobs must match on the base, source and candi
     if (path === "pulls/294/files?per_page=100") return files;
     if (path === "contents/vite.config.ts?ref=" + base)
       return { type: "file", sha: "a288ae19bdec295c8f56be5aef8fb7e6f3d211c5" };
-    if (path === "contents/eslint.config.js?ref=" + base)
-      return { type: "file", sha: lint };
+    if (path === "contents/eslint.config.js?ref=" + base) return { type: "file", sha: lint };
     throw Error(path);
   };
   const inspect = () => inspectSource(api, repo, pr);
@@ -207,10 +200,6 @@ test("both reviewed configuration blobs must match on the base, source and candi
   expect((await inspect()).item).toBeUndefined();
   files[0].sha = other;
   expect(resultError(batch, result)).toBeDefined();
-  expect(sourceScope(repo, 2, 4, files, { pr, head_sha: other }).status).toBe(
-    "sensitive",
-  );
-  expect(
-    sourceScope(repo, 2, 4, files, { pr: 295, head_sha: other }).status,
-  ).toBe("sensitive");
+  expect(sourceScope(repo, 2, 4, files, { pr, head_sha: other }).status).toBe("sensitive");
+  expect(sourceScope(repo, 2, 4, files, { pr: 295, head_sha: other }).status).toBe("sensitive");
 });

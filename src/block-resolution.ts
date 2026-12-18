@@ -1,13 +1,12 @@
 import { changesRequested, eligible } from "./candidate";
-import type { Batch, Worker } from "./worker";
 import type { Metrics, Row } from "./metrics";
-import { reviewTarget } from "./review-requests";
 import { rejectionLabel } from "./review-report";
+import { reviewTarget } from "./review-requests";
+import type { Batch, Worker } from "./worker";
 
 type Pull = Row & { integrated: boolean; batchId?: string };
 const observation = "En observación hasta que lo retomes desde el panel.";
-const uncertain =
-  "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo.";
+const uncertain = "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo.";
 
 export class BlockResolutions {
   private closing = new Set<string>();
@@ -20,9 +19,7 @@ export class BlockResolutions {
   action(history: Batch[], row: Pull) {
     const { repo, num, sha } = row;
     if (row.integrated || row.state !== "OPEN") return;
-    const last = history.find(
-      (b) => b.repo === repo && b.items.some((i) => i.pr === num),
-    );
+    const last = history.find((b) => b.repo === repo && b.items.some((i) => i.pr === num));
     const source = last?.recovery?.find((r) => r.pr === num);
     if (last && source?.status === "observing")
       return {
@@ -41,16 +38,10 @@ export class BlockResolutions {
     const target = reviewTarget(history, { repo, num, sha, astraBatch: batch });
     if (!target) return;
     const { reassess } = target;
-    if (
-      reassess &&
-      row.scope?.status !== (reassess === "inspection" ? "inspection" : "ok")
-    )
-      return;
+    if (reassess && row.scope?.status !== (reassess === "inspection" ? "inspection" : "ok")) return;
     const request = this.worker.requests.get(row);
     if (request?.error === null)
-      return request.astraBatch === batch
-        ? { batch, status: "queued", reassess }
-        : undefined;
+      return request.astraBatch === batch ? { batch, status: "queued", reassess } : undefined;
     const controls = this.worker.controls;
     const { paused, caps } = controls.read();
     const stopped = controls.stopped(repo);
@@ -69,20 +60,13 @@ export class BlockResolutions {
     };
   }
 
-  async resolve(
-    history: Batch[],
-    row: Pull,
-    form: URLSearchParams,
-    authorized: () => boolean,
-  ) {
+  async resolve(history: Batch[], row: Pull, form: URLSearchParams, authorized: () => boolean) {
     const current = this.action(history, row);
-    if (!current || current.batch !== form.get("batch") || !authorized())
-      return "stale";
+    if (!current || current.batch !== form.get("batch") || !authorized()) return "stale";
     const action = form.get("action");
     const { repo, num: pr, sha } = row;
     if (action === "astra" || action === "reevaluate") {
-      if (current.status !== (action === "astra" ? "blocked" : "manual"))
-        return "stale";
+      if (current.status !== (action === "astra" ? "blocked" : "manual")) return "stale";
       if (action === "reevaluate" && row.conflict) return "stale";
       if (form.get("metered") !== "yes") return "invalid";
       if (current.astra) return "stale";
@@ -117,8 +101,7 @@ export class BlockResolutions {
       });
       return "observing";
     }
-    if (action !== "discard" || form.get("confirm") !== "close")
-      return "invalid";
+    if (action !== "discard" || form.get("confirm") !== "close") return "invalid";
     if (current.stopped) return "stale";
 
     // Reserve before the first await. A crash or lost PATCH response must

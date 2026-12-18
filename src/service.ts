@@ -1,22 +1,17 @@
-import { GitHubLogin } from "./oauth";
+import { mkdirSync } from "node:fs";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
-import { feedback, workspaceKey } from "./stitch";
-import { StitchLoops, ownRepo } from "./loop-api";
+import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
+import { GitHubLogin } from "./oauth";
+import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy } from "./policy";
+import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
-import {
-  prepareRepository,
-  projectName,
-  register,
-  retarget,
-  routinesReady,
-} from "./onboard";
-import { mkdirSync } from "node:fs";
-import { Queue, targets, builtins, type Repo } from "./queue";
+import { publishing, Releases } from "./releases";
+import { feedback, workspaceKey } from "./stitch";
 import { Worker } from "./worker";
-import { Releases, publishing } from "./releases";
+
 const [cmd, repo, version] = Bun.argv.slice(2);
 const dir = process.env.DATA_DIR || "./data";
 mkdirSync(dir, { recursive: true });
@@ -33,21 +28,16 @@ const list = (raw = "") => [
 ];
 const enabled = list(process.env.ENABLED_REPOS);
 const requested = list(process.env.BATCH_REPOS ?? enabled.join(","));
-if (requested.some((r) => !enabled.includes(r)))
-  throw Error("Invalid BATCH_REPOS");
+if (requested.some((r) => !enabled.includes(r))) throw Error("Invalid BATCH_REPOS");
 const batches = requested.filter((r) => Object.hasOwn(builtins, r));
 const additions = requested.filter((r) => !Object.hasOwn(builtins, r));
 const releaseRepos = list(process.env.RELEASE_REPOS);
-if (
-  releaseRepos.some((r) => !enabled.includes(r) || !Object.hasOwn(builtins, r))
-)
+if (releaseRepos.some((r) => !enabled.includes(r) || !Object.hasOwn(builtins, r)))
   throw Error("Invalid RELEASE_REPOS");
 if (cmd === "release") {
-  if (!version || !Object.hasOwn(targets, repo))
-    throw Error("Expected release REPO VERSION");
+  if (!version || !Object.hasOwn(targets, repo)) throw Error("Expected release REPO VERSION");
   if (!releaseRepos.includes(repo as Repo)) throw Error("Release not enabled");
-  if (!releases.enqueue(repo as Repo, version))
-    throw Error("Already requested or release pending");
+  if (!releases.enqueue(repo as Repo, version)) throw Error("Already requested or release pending");
   console.log("Manual release queued", repo, version);
 } else if (cmd === "status") {
   console.log(releases.list());
@@ -103,12 +93,7 @@ if (cmd === "release") {
         const ready = routinesReady(r, process.env);
         if (ready && !batches.includes(r)) batches.push(r);
         if (stopped(r)) continue;
-        const delivery = await notifyPolicy(
-          worker.q.db,
-          r,
-          workspace(r),
-          token,
-        );
+        const delivery = await notifyPolicy(worker.q.db, r, workspace(r), token);
         panel.onboarding[r] = {
           status: "ok",
           routinesReady: ready,
@@ -131,14 +116,9 @@ if (cmd === "release") {
       try {
         if (stopped(r)) continue;
         const moved = await retarget(r, worker.client(r));
-        if (moved.length)
-          console.log("Stitch fallback", r, "main -> develop", moved);
+        if (moved.length) console.log("Stitch fallback", r, "main -> develop", moved);
       } catch (e) {
-        console.warn(
-          "Cannot route Stitch PRs",
-          r,
-          e instanceof Error ? e.message : "unknown",
-        );
+        console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
       }
     }
     setTimeout(reconcileBases, 300000);
@@ -147,16 +127,9 @@ if (cmd === "release") {
     for (const b of worker.findPendingFeedback(enabled)) {
       try {
         if (stopped(b.repo)) continue;
-        await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () =>
-          stopped(b.repo),
-        );
+        await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () => stopped(b.repo));
       } catch (e) {
-        console.warn(
-          "Stitch feedback",
-          b.repo,
-          b.pr,
-          e instanceof Error ? e.message : "unknown",
-        );
+        console.warn("Stitch feedback", b.repo, b.pr, e instanceof Error ? e.message : "unknown");
       }
     }
     setTimeout(sendFeedback, 300000);
@@ -206,19 +179,11 @@ if (cmd === "release") {
         const current = releases.listActive();
         const releasePending = current.some(
           (x) =>
-            [
-              "queued",
-              "creating",
-              "checking",
-              "merging",
-              "monitoring",
-            ].includes(x.state) &&
+            ["queued", "creating", "checking", "merging", "monitoring"].includes(x.state) &&
             releaseRepos.includes(x.repo) &&
             !stopped(x.repo),
         );
-        const publishingRepos = new Set(
-          current.filter(publishing).map((x) => x.repo),
-        );
+        const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
         await worker.tick(
           batches.filter((r) => !publishingRepos.has(r)),
           batches,

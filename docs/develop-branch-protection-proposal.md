@@ -79,7 +79,7 @@ Crear un ruleset activo dirigido a `~DEFAULT_BRANCH` (`develop`) que:
      - [x] Restrict deletions
      - [x] Block force pushes
      - [x] Require a pull request before merging (Required approvals: `0`, o `1` si aplica)
-     - [ ] Require status checks to pass *(dejar desactivado hasta contar con `.github/workflows/`)*
+     - [ ] Require status checks to pass _(dejar desactivado hasta contar con `.github/workflows/`)_
 3. Guardar el ruleset.
 
 ### Opción B: CLI local autenticada (`gh`)

@@ -2,7 +2,7 @@
 import { execFileSync } from "node:child_process";
 import { allowed } from "../src/candidate";
 import { reviewPR } from "../src/primary-review";
-import { oid, route, type Patch, type Source } from "../src/review-patch";
+import { oid, type Patch, route, type Source } from "../src/review-patch";
 
 export function fromGit(
   repo: string,
@@ -22,14 +22,7 @@ export function fromGit(
   const git = (...args: string[]) =>
     execFileSync(
       "git",
-      [
-        "--no-lazy-fetch",
-        "--no-replace-objects",
-        "--literal-pathspecs",
-        "-C",
-        dir,
-        ...args,
-      ],
+      ["--no-lazy-fetch", "--no-replace-objects", "--literal-pathspecs", "-C", dir, ...args],
       {
         env: {
           PATH: process.env.PATH,
@@ -85,8 +78,7 @@ export function fromGit(
       files.push({
         filename,
         patch,
-        status:
-          status === "A" ? "added" : status === "D" ? "removed" : "modified",
+        status: status === "A" ? "added" : status === "D" ? "removed" : "modified",
         additions: patch.match(/^\+/gm)?.length ?? 0,
         deletions: patch.match(/^-/gm)?.length ?? 0,
       });

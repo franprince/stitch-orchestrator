@@ -13,9 +13,17 @@
     "review": "bun src/main.ts review",
     "review:local": "bun --no-env-file tools/review-pr.ts",
     "review:cloud": "bun --no-env-file tools/review-cloud.ts",
-    "test": "bun test"
+    "test": "bun test",
+    "lint": "biome lint --error-on-warnings .",
+    "format:check": "biome format --error-on-warnings .",
+    "format": "biome format --write .",
+    "check": "biome check --error-on-warnings .",
+    "prepare": "if git rev-parse --git-dir >/dev/null 2>&1; then git config core.hooksPath .githooks; fi"
   },
   "dependencies": {
     "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
   }
 }

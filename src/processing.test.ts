@@ -2,11 +2,11 @@ import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import { ownRepo } from "./loop-api";
 import { GitHubLogin } from "./oauth";
-import { Queue, fullName } from "./queue";
+import { pcWait } from "./pc-ci";
+import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
-import { pcWait } from "./pc-ci";
-import { Worker, type Batch } from "./worker";
+import { type Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const other = "spoty-stats";
@@ -68,9 +68,7 @@ function fixture() {
     );
   }
   function row(num: number, project = repo) {
-    return panel
-      .snapshot("csrf")
-      .rows.find((r) => r.num === num && r.repo === project)!;
+    return panel.snapshot("csrf").rows.find((r) => r.num === num && r.repo === project)!;
   }
   const status = (num: number, project = repo) => row(num, project).processing;
   return { panel, worker, pr, sync, save, row, status };
@@ -234,11 +232,9 @@ test("private snapshot explains the current revision separately from GitHub stat
     reason: expect.stringContaining("scripts"),
   });
   expect(row(271).reviewAction).toBeUndefined();
-  expect(
-    panel.requestReview(
-      new URLSearchParams({ repo, pr: "271", sha: sha(271) }),
-    ),
-  ).toBe("stale");
+  expect(panel.requestReview(new URLSearchParams({ repo, pr: "271", sha: sha(271) }))).toBe(
+    "stale",
+  );
   expect(status(272)).toMatchObject({
     status: "closed",
     reason: expect.stringContaining("sin integrar"),
@@ -297,9 +293,7 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   await sync([pr(267), pr(228), pr(226), pr(260), pr(9), pr(10)]);
   save(267, "waiting", {
     message: "La sesión de Claude no coincide.",
-    recovery: [
-      { pr: 267, status: "waiting", reason: "Se espera una nueva revisión." },
-    ],
+    recovery: [{ pr: 267, status: "waiting", reason: "Se espera una nueva revisión." }],
   });
   save(228, "waiting", { message: "CI timeout", pr: 278 });
   save(226, "waiting", {
@@ -325,15 +319,10 @@ test("inspection and the actual failed attempt take precedence over a generic wa
   });
   save(9, "recovering", {
     message: blockedReview,
-    recovery: [
-      { pr: 9, sha: sha(9), status: "queued", reason: "Revisión individual." },
-    ],
+    recovery: [{ pr: 9, sha: sha(9), status: "queued", reason: "Revisión individual." }],
   });
   expect(status(9)?.reason).toContain("reservado");
-  worker.controls.change(
-    new URLSearchParams("action=save&limit=100&revision=0"),
-    [repo, other],
-  );
+  worker.controls.change(new URLSearchParams("action=save&limit=100&revision=0"), [repo, other]);
   expect(status(267)).toMatchObject({
     status: "blocked",
     reason: expect.stringContaining("sesión de Claude"),
@@ -370,9 +359,7 @@ test("live pauses, review budgets and releases explain delays without hiding an 
   await sync([pr(1), pr(2, "scripts/check.ts")]);
   const change = (fields: string) =>
     worker.controls.change(
-      new URLSearchParams(
-        fields + "&revision=" + worker.controls.read().revision,
-      ),
+      new URLSearchParams(fields + "&revision=" + worker.controls.read().revision),
       panel.batchRepos,
     );
   change("action=pause");
@@ -389,16 +376,10 @@ test("live pauses, review budgets and releases explain delays without hiding an 
   expect(status(1)?.reason).toContain("proyecto");
   change("action=save&limit=10&cap." + repo + "=");
   panel.releases.enqueue(repo, "test");
-  panel.releases.save(
-    { repo, version: "test", state: "checking", start: Date.now() },
-    "checking",
-  );
+  panel.releases.save({ repo, version: "test", state: "checking", start: Date.now() }, "checking");
   expect(status(1)?.reason).toContain("release");
   expect(panel.snapshot("csrf").turns[0].reason).toBe(status(1)?.reason);
-  panel.releases.save(
-    { repo, version: "test", state: "checking", start: Date.now() },
-    "done",
-  );
+  panel.releases.save({ repo, version: "test", state: "checking", start: Date.now() }, "done");
   save(1, "awaiting");
   change("action=pause");
   expect(status(1)?.status).toBe("active");
@@ -467,8 +448,7 @@ test("the dashboard explains the planner's actual skips without another GitHub r
             ]
           : [],
       };
-    if (path.includes("/files?"))
-      return [{ filename: "src/demo.ts", patch: "+" }];
+    if (path.includes("/files?")) return [{ filename: "src/demo.ts", patch: "+" }];
     if (path.startsWith("pulls/")) return pulls[Number(path.split("/")[1]) - 1];
     throw Error(path);
   };

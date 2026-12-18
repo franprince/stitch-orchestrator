@@ -18,7 +18,8 @@ type Entry = {
   size: number;
 };
 type Change = { path: string; mode: string; type: "blob" } & (
-  { sha: string | null } | { content: string }
+  | { sha: string | null }
+  | { content: string }
 );
 export type Proposal = {
   branch: string;
@@ -31,11 +32,9 @@ export type Proposal = {
 };
 
 export class ConflictError extends Error {}
-const stale =
-  "Cambió el PR o develop, o GitHub ya no confirma el conflicto. Actualizá el panel.";
+const stale = "Cambió el PR o develop, o GitHub ya no confirma el conflicto. Actualizá el panel.";
 const maxContextBytes = 300000;
-const invalid =
-  "El modelo no devolvió una solución completa y válida. No se modificó el PR.";
+const invalid = "El modelo no devolvió una solución completa y válida. No se modificó el PR.";
 const markers = /^(?:<{7}|>{7}|\|{7}|={7})(?:\s|$)/m;
 
 function checkScope(...args: Parameters<typeof sourceScope>) {
@@ -62,15 +61,13 @@ async function current(
     !oid.test(pr.base.sha) ||
     (expected &&
       (pr.head.ref !== expected.branch ||
-        (pr.base.sha !== expected.base &&
-          pr.base.sha !== expected.reportedBase)))
+        (pr.base.sha !== expected.base && pr.base.sha !== expected.reportedBase)))
   )
     throw new ConflictError(stale);
   // GitHub can flag a conflict while the PR still reports an older base.
   // Pin proposals and recheck them against the branch itself.
   const base = (await api("branches/develop")).commit?.sha;
-  if (!oid.test(base) || (expected && base !== expected.base))
-    throw new ConflictError(stale);
+  if (!oid.test(base) || (expected && base !== expected.base)) throw new ConflictError(stale);
   return { pr, base };
 }
 
@@ -82,9 +79,7 @@ async function tree(api: API, ref: string) {
   const result = await api("git/trees/" + commit.tree.sha + "?recursive=1");
   if (result.truncated !== false || result.sha !== commit.tree.sha)
     throw new ConflictError(
-      "GitHub no confirmó el árbol completo de " +
-        ref.slice(0, 7) +
-        ". Actualizá el panel.",
+      "GitHub no confirmó el árbol completo de " + ref.slice(0, 7) + ". Actualizá el panel.",
     );
   const entries = new Map<string, Entry>();
   for (const entry of result.tree) {
@@ -99,12 +94,7 @@ function same(a?: Entry, b?: Entry) {
 
 // Git returns the conflict count as the exit status (capped at 127).
 // Fixed filenames in a private directory keep PR data out of argv and paths.
-async function mergeFile(
-  path: string,
-  pr: string,
-  ancestor: string,
-  develop: string,
-) {
+async function mergeFile(path: string, pr: string, ancestor: string, develop: string) {
   const cwd = mkdtempSync(join(tmpdir(), "stitch-merge-"));
   try {
     for (const [name, text] of Object.entries({ pr, ancestor, develop })) {
@@ -114,25 +104,20 @@ async function mergeFile(
         );
       writeFileSync(join(cwd, name), text);
     }
-    const proc = Bun.spawn(
-      ["git", "merge-file", "-p", "--diff3", "pr", "ancestor", "develop"],
-      {
-        cwd,
-        env: { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
-        timeout: 10000,
-        stdin: "ignore",
-        stderr: "ignore",
-        stdout: "pipe",
-      },
-    );
+    const proc = Bun.spawn(["git", "merge-file", "-p", "--diff3", "pr", "ancestor", "develop"], {
+      cwd,
+      env: { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
+      timeout: 10000,
+      stdin: "ignore",
+      stderr: "ignore",
+      stdout: "pipe",
+    });
     const [count, bytes] = await Promise.all([
       proc.exited,
       new Response(proc.stdout).arrayBuffer(),
     ]);
     if (count < 0 || count >= 127 || proc.signalCode)
-      throw new ConflictError(
-        `Git no pudo completar la combinación de ${path}.`,
-      );
+      throw new ConflictError(`Git no pudo completar la combinación de ${path}.`);
     const text = new TextDecoder("utf8", {
       fatal: true,
       ignoreBOM: true,
@@ -166,12 +151,7 @@ export async function prepareConflict(
     throw new ConflictError(
       "GitHub no confirmó la base de la comparación con develop. Actualizá el panel.",
     );
-  checkScope(
-    repo,
-    pr.changed_files,
-    pr.additions + pr.deletions,
-    comparison.files,
-  );
+  checkScope(repo, pr.changed_files, pr.additions + pr.deletions, comparison.files);
   // The merge base is already a proven ancestor of develop. For any other
   // lagging SHA, rule out a rewritten or unrelated branch before proceeding.
   if (reportedBase !== base && reportedBase !== fork) {
@@ -184,17 +164,14 @@ export async function prepareConflict(
       throw new ConflictError(stale);
     // A different merge base can change the diff even with the same file count.
     let lines = 0;
-    for (const file of comparison.files)
-      lines += file.additions + file.deletions;
+    for (const file of comparison.files) lines += file.additions + file.deletions;
     checkScope(repo, pr.changed_files, lines, comparison.files);
   }
   const [original, head, develop] = await Promise.all(
     [fork, sha, base].map((ref) => tree(api, ref)),
   );
   const paths = new Set([...original.entries.keys(), ...head.entries.keys()]);
-  const changed = [...paths].filter(
-    (p) => !same(original.entries.get(p), head.entries.get(p)),
-  );
+  const changed = [...paths].filter((p) => !same(original.entries.get(p), head.entries.get(p)));
   if (
     changed.length !== pr.changed_files ||
     changed.some((p) => !comparison.files.some((f: any) => f.filename === p))
@@ -203,9 +180,7 @@ export async function prepareConflict(
       "Los archivos del PR no coinciden con la comparación de GitHub. Actualizá el panel.",
     );
   if (changed.some((p) => !allowed(p, repo)))
-    throw new ConflictError(
-      "El PR incluye un archivo protegido. Requiere revisión manual.",
-    );
+    throw new ConflictError("El PR incluye un archivo protegido. Requiere revisión manual.");
 
   const changes: Change[] = [];
   const blocks: Conflict[] = [];
@@ -215,12 +190,7 @@ export async function prepareConflict(
       b = head.entries.get(path),
       c = develop.entries.get(path);
     for (const entry of [a, b, c]) {
-      if (
-        entry &&
-        (entry.type !== "blob" ||
-          entry.mode !== "100644" ||
-          !oid.test(entry.sha))
-      )
+      if (entry && (entry.type !== "blob" || entry.mode !== "100644" || !oid.test(entry.sha)))
         throw new ConflictError(
           `No se pudo verificar ${path} como archivo regular sin permisos de ejecución.`,
         );
@@ -239,9 +209,7 @@ export async function prepareConflict(
       throw new ConflictError(
         `${path} supera el límite de ${blobLimit / 1024} KiB. Resolvé el conflicto manualmente.`,
       );
-    const texts = await Promise.all(
-      [b, a, c].map((e) => (e ? readBlob(api, e.sha) : "")),
-    );
+    const texts = await Promise.all([b, a, c].map((e) => (e ? readBlob(api, e.sha) : "")));
     if (!texts.every((s): s is string => s !== undefined))
       throw new ConflictError(
         `No se pudo verificar el contenido de ${path} como texto UTF-8. Revisá el archivo en GitHub.`,
@@ -270,13 +238,11 @@ export async function prepareConflict(
     );
   const revision = { branch: pr.head.ref, base, reportedBase };
   await current(api, target, revision);
-  const { model, texts } = await models
-    .resolve(repo, family, blocks, authorized)
-    .catch(() => {
-      throw new ConflictError(
-        "No se pudo obtener una propuesta válida. Revisá el acceso al modelo y el cupo de la API.",
-      );
-    });
+  const { model, texts } = await models.resolve(repo, family, blocks, authorized).catch(() => {
+    throw new ConflictError(
+      "No se pudo obtener una propuesta válida. Revisá el acceso al modelo y el cupo de la API.",
+    );
+  });
   const resolved = blocks.map((block, i) => {
     let text = texts[i];
     if (
@@ -301,9 +267,7 @@ export async function prepareConflict(
       changes.push({ path, mode: "100644", type: "blob", content });
   }
   if (!changes.length)
-    throw new ConflictError(
-      "La propuesta dejaría el PR sin cambios frente a develop.",
-    );
+    throw new ConflictError("La propuesta dejaría el PR sin cambios frente a develop.");
   return {
     ...revision,
     baseTree: develop.sha,
@@ -315,12 +279,7 @@ export async function prepareConflict(
 
 // Check the actual diff against develop before moving a ref. A tree update
 // must not drop a sibling path or silently publish a different replacement.
-async function verifyCandidate(
-  api: API,
-  repo: string,
-  proposal: Proposal,
-  commit: string,
-) {
+async function verifyCandidate(api: API, repo: string, proposal: Proposal, commit: string) {
   const { base, changes } = proposal;
   const diff = await api("compare/" + base + "..." + commit + "?per_page=1");
   const expected = new Map(
@@ -339,10 +298,7 @@ async function verifyCandidate(
   let lines = 0;
   for (const file of diff.files) {
     const hash = expected.get(file.filename);
-    if (
-      hash === undefined ||
-      (hash === null ? file.status !== "removed" : file.sha !== hash)
-    )
+    if (hash === undefined || (hash === null ? file.status !== "removed" : file.sha !== hash))
       throw new ConflictError(invalid);
     expected.delete(file.filename);
     lines += file.additions + file.deletions;
@@ -350,11 +306,7 @@ async function verifyCandidate(
   checkScope(repo, changes.length, lines, diff.files);
 }
 
-export async function applyConflict(
-  api: API,
-  target: Target,
-  proposal: Proposal,
-) {
+export async function applyConflict(api: API, target: Target, proposal: Proposal) {
   const { branch, base, baseTree, changes, model } = proposal;
   await current(api, target, proposal);
   const result = await api("git/trees", "POST", {
@@ -363,11 +315,7 @@ export async function applyConflict(
   });
   if (!oid.test(result.sha)) throw Error();
   const commit = await api("git/commits", "POST", {
-    message:
-      "Resolve develop conflicts for #" +
-      target.num +
-      "\n\nStitch model: " +
-      model,
+    message: "Resolve develop conflicts for #" + target.num + "\n\nStitch model: " + model,
     tree: result.sha,
     parents: [target.sha, base],
   });
@@ -384,7 +332,6 @@ export async function applyConflict(
   // Only the final non-forced ref update is visible on the PR. A lost
   // response is ambiguous, so never retry it in the background.
   try {
-    if (await publishCorrection(api, branch, commit.sha))
-      return commit.sha as string;
+    if (await publishCorrection(api, branch, commit.sha)) return commit.sha as string;
   } catch {}
 }

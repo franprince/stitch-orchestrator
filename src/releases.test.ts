@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Queue } from "./queue";
-import { Releases, nightly, monitor, gate } from "./releases";
+import { gate, monitor, nightly, Releases } from "./releases";
+
 const repo = "nihongo-renshuu";
 const dev = "d".repeat(40),
   base = "a".repeat(40);
@@ -42,9 +43,7 @@ test("nightly belongs to local day, only once, never when unchanged", async () =
   const db = new Queue().db;
   const scheduler = new Releases(db, () => async (path, method) => {
     if (method) throw Error("unexpected write");
-    return path.startsWith("branches/")
-      ? { commit: { sha: "same" } }
-      : { ahead_by: 0 };
+    return path.startsWith("branches/") ? { commit: { sha: "same" } } : { ahead_by: 0 };
   });
   await scheduler.tick([repo], date);
   await new Releases(db).tick([repo], date);
@@ -99,10 +98,7 @@ test("manual override queues immediately and uses the same CI gate", async () =>
   expect(writes[1][1].body).toContain("## Validación y publicación");
   expect(writes[1][1].body).toContain(base + "..." + dev);
   expect(r.notes(repo, "manual-1")?.commits).toHaveLength(1);
-  expect(writes[2]).toEqual([
-    "pulls/42/merge",
-    { sha: dev, merge_method: "merge" },
-  ]);
+  expect(writes[2]).toEqual(["pulls/42/merge", { sha: dev, merge_method: "merge" }]);
   expect(r.list()[0].state).toBe("monitoring");
 });
 test("ignore unrelated CI; failed, skipped and absent jobs never pass", async () => {
@@ -112,9 +108,7 @@ test("ignore unrelated CI; failed, skipped and absent jobs never pass", async ()
     { head_sha: "other" },
     { path: "oops" },
   ])
-    expect(
-      await gate(x, async () => ({ workflow_runs: [{ ...run, ...patch }] })),
-    ).toBe("waiting");
+    expect(await gate(x, async () => ({ workflow_runs: [{ ...run, ...patch }] }))).toBe("waiting");
   expect(
     await gate(x, async () => ({
       workflow_runs: [{ ...run, conclusion: "failure" }],
@@ -153,14 +147,12 @@ test("production follows semantic release and verifies Vercel, not preview", asy
     throw Error(path);
   };
   expect(await monitor(x, api)).toBe("done");
-  expect(
-    await monitor(x, async (p) => (p.includes("deployments?") ? [] : api(p))),
-  ).toBe("monitoring");
+  expect(await monitor(x, async (p) => (p.includes("deployments?") ? [] : api(p)))).toBe(
+    "monitoring",
+  );
   expect(
     await monitor(x, async (p) =>
-      p.endsWith("/status")
-        ? { statuses: [{ context: "Vercel", state: "failure" }] }
-        : api(p),
+      p.endsWith("/status") ? { statuses: [{ context: "Vercel", state: "failure" }] } : api(p),
     ),
   ).toBe("failed");
 });
@@ -191,7 +183,7 @@ test("Asaichi needs a successful main smoke run on the merge SHA", async () => {
   }
 });
 test("a concurrent change to main blocks the release before merge", async () => {
-  const scheduler = new Releases(new Queue().db, () => async (path, method) => {
+  const scheduler = new Releases(new Queue().db, () => async (_path, method) => {
     if (method) throw Error("unexpected mutation");
     return {
       base: { ref: "main", sha: "new" },
@@ -281,8 +273,7 @@ test("retry a nightly description after restart without creating the release bra
       return { commit: { sha: path === "branches/main" ? base : dev } };
     if (path.startsWith("actions/workflows/")) return { state: "active" };
     if (path === "git/refs") return { object: { sha: dev } };
-    if (path.startsWith("compare/"))
-      return writes.length ? range : { ...range, commits: [] };
+    if (path.startsWith("compare/")) return writes.length ? range : { ...range, commits: [] };
     if (path === "pulls") {
       expect(body.body).toContain(x.version);
       expect(body.body).toContain("feat: new exercise");
@@ -298,9 +289,7 @@ test("retry a nightly description after restart without creating the release bra
   await next.tick([repo], date);
   expect(writes).toEqual(["git/refs", "pulls"]);
   expect(next.list()[0].state).toBe("checking");
-  expect(next.notes(repo, x.version)?.changes[0].title).toContain(
-    "new exercise",
-  );
+  expect(next.notes(repo, x.version)?.changes[0].title).toContain("new exercise");
 });
 test("reconstruct historical notes with reads only, once per pinned range", async () => {
   const db = new Queue().db;
@@ -314,9 +303,7 @@ test("reconstruct historical notes with reads only, once per pinned range", asyn
   scheduler.save({ ...x, main: base, dev, pr: 9 }, "done");
   await scheduler.loadHistory([repo]);
   await scheduler.loadHistory([repo]);
-  expect(reads).toEqual([
-    "compare/" + base + "..." + dev + "?per_page=100&page=1",
-  ]);
+  expect(reads).toEqual(["compare/" + base + "..." + dev + "?per_page=100&page=1"]);
   expect(scheduler.notes(repo, x.version)?.commits).toHaveLength(1);
   scheduler.save({ ...x, main: "e".repeat(40), dev, pr: 9 }, "done");
   expect(scheduler.notes(repo, x.version)).toBeNull();
@@ -325,8 +312,7 @@ test("a moving candidate blocks publication after preparing the description", as
   const writes: string[] = [];
   const release = new Releases(new Queue().db, () => async (path, method) => {
     if (method) writes.push(path);
-    if (path.startsWith("branches/release/"))
-      return { commit: { sha: "c".repeat(40) } };
+    if (path.startsWith("branches/release/")) return { commit: { sha: "c".repeat(40) } };
     if (path.startsWith("branches/"))
       return { commit: { sha: path === "branches/main" ? base : dev } };
     if (path.startsWith("compare/")) return range;
@@ -402,21 +388,17 @@ test("external fork release/ PRs and 100+ fork PRs do not block release creation
       repo: null,
     },
   };
-  const makeClient =
-    (page2: any[]) => async (path: string, method?: string) => {
-      if (path.startsWith("branches/"))
-        return { commit: { sha: path === "branches/main" ? base : dev } };
-      if (path.startsWith("compare/")) return range;
-      if (path === "pulls?base=main&state=open&per_page=100&page=1")
-        return forkPage1;
-      if (path === "pulls?base=main&state=open&per_page=100&page=2")
-        return page2;
-      if (path.startsWith("actions/workflows/")) return { state: "active" };
-      if (path === "git/refs" && method === "POST")
-        return { object: { sha: dev } };
-      if (path === "pulls" && method === "POST") return { number: 77 };
-      return [];
-    };
+  const makeClient = (page2: any[]) => async (path: string, method?: string) => {
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path === "pulls?base=main&state=open&per_page=100&page=1") return forkPage1;
+    if (path === "pulls?base=main&state=open&per_page=100&page=2") return page2;
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs" && method === "POST") return { object: { sha: dev } };
+    if (path === "pulls" && method === "POST") return { number: 77 };
+    return [];
+  };
 
   const allowed = new Releases(new Queue().db, () => makeClient([deletedFork]));
   allowed.enqueue(repo, "manual-fork-ok", date);
@@ -433,9 +415,7 @@ test("external fork release/ PRs and 100+ fork PRs do not block release creation
       repo: { full_name: "franprince/" + repo },
     },
   };
-  const blocked = new Releases(new Queue().db, () =>
-    makeClient([deletedFork, sameRepoRelease]),
-  );
+  const blocked = new Releases(new Queue().db, () => makeClient([deletedFork, sameRepoRelease]));
   blocked.enqueue(repo, "manual-same-repo", date);
   await blocked.step(blocked.list()[0], date.getTime());
   expect(blocked.list()[0]).toMatchObject({

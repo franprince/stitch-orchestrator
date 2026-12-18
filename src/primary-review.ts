@@ -1,17 +1,14 @@
 import { createHash } from "node:crypto";
-import { defaults } from "./review-model";
 import { runCLI } from "./review-cli";
-import { route, type Source, type Patch } from "./review-patch";
+import { defaults } from "./review-model";
+import { type Patch, route, type Source } from "./review-patch";
 
 export type ReviewCall = (
   model: "haiku" | "codex" | "opus" | "sonnet",
   input: string,
 ) => Promise<{ model: string; durationMs: number; review: string }>;
 
-export function reviewMode(
-  repo: string,
-  env: Record<string, string | undefined>,
-) {
+export function reviewMode(repo: string, env: Record<string, string | undefined>) {
   const key = repo.toUpperCase().replaceAll("-", "_") + "_REVIEW_MODE";
   const mode = env[key] ?? "routine";
   if (mode !== "codex" && mode !== "github" && mode !== "routine")
@@ -19,11 +16,7 @@ export function reviewMode(
   return mode;
 }
 
-export function decision<V extends string>(
-  text: string,
-  allowed: readonly V[],
-  paths: string[],
-) {
+export function decision<V extends string>(text: string, allowed: readonly V[], paths: string[]) {
   // Never infer a verdict from prose or an example embedded in a diff.
   const d = JSON.parse(text);
   if (
@@ -129,15 +122,11 @@ export async function reviewPR(
   const { review: reply, ...details } = second;
   const validation = {
     ...details,
-    ...decision(
-      reply,
-      ["confirm", "dismiss", "uncertain"] as const,
-      item.paths,
-    ),
+    ...decision(reply, ["confirm", "dismiss", "uncertain"] as const, item.paths),
   };
-  const verdict = (
-    { confirm: "blocked", dismiss: "ok", uncertain: "manual" } as const
-  )[validation.verdict];
+  const verdict = ({ confirm: "blocked", dismiss: "ok", uncertain: "manual" } as const)[
+    validation.verdict
+  ];
   return { ...base, validation, verdict };
 }
 export type PrimaryReview = Awaited<ReturnType<typeof reviewPR>>;

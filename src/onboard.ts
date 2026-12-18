@@ -1,14 +1,8 @@
-import {
-  builtins,
-  fullName,
-  targets,
-  slug,
-  type Repo,
-  type Pull,
-} from "./queue";
-import { workflows, checks } from "./ci";
+import { checks, workflows } from "./ci";
 import type { API } from "./github";
+import { builtins, fullName, type Pull, type Repo, slug, targets } from "./queue";
 import { reviewCredentials } from "./review-model";
+
 type Env = Record<string, string | undefined>;
 
 export function projectName(raw: string) {
@@ -31,13 +25,8 @@ export function register(raw: string, env: Env = process.env) {
   if (Object.hasOwn(builtins, repo)) return repo;
   const prefix = repo.toUpperCase().replaceAll("-", "_");
   const workflow = env[prefix + "_CI_WORKFLOW"] ?? "ci.yml";
-  const jobs = (env[prefix + "_CI_JOBS"] ?? "Verify")
-    .split(",")
-    .map((n) => n.trim());
-  if (
-    !/^[\w-]+\.ya?ml$/.test(workflow) ||
-    jobs.some((j) => !j || j.length > 128)
-  )
+  const jobs = (env[prefix + "_CI_JOBS"] ?? "Verify").split(",").map((n) => n.trim());
+  if (!/^[\w-]+\.ya?ml$/.test(workflow) || jobs.some((j) => !j || j.length > 128))
     throw Error("Configuración de CI inválida");
   targets[repo] = "develop";
   workflows[repo] = workflow;
@@ -63,7 +52,8 @@ const singleGuard =
   "' && github.base_ref == 'develop' " +
   "&& github.event.pull_request.head.repo.full_name == github.repository)";
 const verifyName =
-  "${{ startsWith(github.head_ref, 'stitch/') && github.event.label.name != 'stitch-ci' && 'Await integration' || 'Verify' }}";
+  "$" +
+  "{{ startsWith(github.head_ref, 'stitch/') && github.event.label.name != 'stitch-ci' && 'Await integration' || 'Verify' }}";
 
 const pcGuard = singleGuard.replace(
   "github.event.label.name == 'stitch-ci'",
@@ -85,8 +75,7 @@ export function inspectWorkflow(text: string, required?: string[]) {
       : Array.isArray(events)
         ? events.includes(e)
         : Object.hasOwn(events, e);
-  if (has("pull_request_target"))
-    throw Error("Inspeccionar pull_request_target");
+  if (has("pull_request_target")) throw Error("Inspeccionar pull_request_target");
   const trigger = events.pull_request;
   const branches = trigger?.branches;
   if (
@@ -101,9 +90,7 @@ export function inspectWorkflow(text: string, required?: string[]) {
   const labeled =
     Array.isArray(trigger?.types) &&
     trigger.types.length === 4 &&
-    ["opened", "synchronize", "reopened", "labeled"].every((t) =>
-      trigger.types.includes(t),
-    );
+    ["opened", "synchronize", "reopened", "labeled"].every((t) => trigger.types.includes(t));
   if (
     required &&
     (!Array.isArray(branches) ||
@@ -119,14 +106,11 @@ export function inspectWorkflow(text: string, required?: string[]) {
     const cond = String(job.if || "")
       .trim()
       .replace(/^\$\{\{\s*(.*?)\s*\}\}$/, "$1");
-    if (/^github\.event_name\s*==\s*'push'(?:\s*&&[^|]+)?$/.test(cond))
-      continue;
+    if (/^github\.event_name\s*==\s*'push'(?:\s*&&[^|]+)?$/.test(cond)) continue;
     if (
       labeled
         ? cond !== singleGuard && cond !== pcGuard
-        : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(
-            cond,
-          )
+        : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond)
     )
       throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
     names.push(
@@ -135,17 +119,14 @@ export function inspectWorkflow(text: string, required?: string[]) {
         : (job.name ?? id),
     );
   }
-  if (required?.some((job) => !names.includes(job)))
-    throw Error("Los jobs de CI no coinciden");
+  if (required?.some((job) => !names.includes(job))) throw Error("Los jobs de CI no coinciden");
   return labeled;
 }
 
 // Detect the capability on the pinned, trusted base. Older projects keep
 // their integration PR until their own workflow supports the label event.
 export async function singlePRWorkflow(api: API, repo: Repo, base: string) {
-  const file = await api(
-    "contents/.github/workflows/" + workflows[repo] + "?ref=" + base,
-  );
+  const file = await api("contents/.github/workflows/" + workflows[repo] + "?ref=" + base);
   if (file.encoding !== "base64" || !file.content) return "invalid";
   const text = Buffer.from(file.content, "base64").toString();
   if (!text.includes(singleLabel)) return "legacy";
@@ -160,18 +141,12 @@ async function verifyCI(api: API, repo: string, ref: string) {
   const file = workflows[repo]!;
   const dir = ".github/workflows";
   const list = await api("contents/" + dir + "?ref=" + ref);
-  if (
-    !Array.isArray(list) ||
-    list.length >= 1000 ||
-    !list.some((f) => f.name === file)
-  )
+  if (!Array.isArray(list) || list.length >= 1000 || !list.some((f) => f.name === file))
     throw Error("Falta el workflow configurado");
   for (const f of list.filter((f) => /\.ya?ml$/i.test(f.name))) {
-    if (!/^[\w.-]+$/.test(f.name) || f.type !== "file")
-      throw Error("Workflow no válido");
+    if (!/^[\w.-]+$/.test(f.name) || f.type !== "file") throw Error("Workflow no válido");
     const result = await api("contents/" + dir + "/" + f.name + "?ref=" + ref);
-    if (result.encoding !== "base64" || !result.content)
-      throw Error("No se pudo leer el workflow");
+    if (result.encoding !== "base64" || !result.content) throw Error("No se pudo leer el workflow");
     try {
       inspectWorkflow(
         Buffer.from(result.content, "base64").toString(),
@@ -203,9 +178,7 @@ export async function retarget(r: Repo, api: API) {
   const sources = new Map<number, Pull>();
   // Collect the full result before mutating the paginated query.
   for (let page = 1; ; page++) {
-    const rows = await api(
-      "pulls?state=open&base=main&per_page=100&page=" + page,
-    );
+    const rows = await api("pulls?state=open&base=main&per_page=100&page=" + page);
     if (!Array.isArray(rows)) throw Error("Respuesta de PRs inválida");
     for (const p of rows) if (ownStitch(r, p)) sources.set(p.number, p);
     if (rows.length < 100) break;

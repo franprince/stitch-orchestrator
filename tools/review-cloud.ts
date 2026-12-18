@@ -2,17 +2,12 @@
 import { execFileSync } from "node:child_process";
 import { inspectSource } from "../src/candidate";
 import type { API } from "../src/github";
-import { fullName, targets } from "../src/queue";
 import { githubFeedback, githubPlan } from "../src/github-review";
-import { fromGitHub } from "../src/review-patch";
+import { fullName, targets } from "../src/queue";
 import { defaults, inspectionOnly, primaryTier } from "../src/review-model";
+import { fromGitHub } from "../src/review-patch";
 
-export async function previewCloud(
-  api: API,
-  repo: string,
-  pr: number,
-  selector = defaults,
-) {
+export async function previewCloud(api: API, repo: string, pr: number, selector = defaults) {
   if (!Object.hasOwn(targets, repo) || !Number.isSafeInteger(pr) || pr < 1)
     throw Error("Proyecto o PR inválido");
   const read: API = (path, method = "GET") => {

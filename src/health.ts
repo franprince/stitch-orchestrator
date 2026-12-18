@@ -9,8 +9,7 @@ export function publicStatus(lastTick: number, now = Date.now()) {
 export function statusResponse(req: Request, lastTick: number) {
   const path = new URL(req.url).pathname;
   const file = asset(path);
-  if (!file && path !== "/" && path !== "/health")
-    return new Response(null, { status: 404 });
+  if (!file && path !== "/" && path !== "/health") return new Response(null, { status: 404 });
   if (!["GET", "HEAD"].includes(req.method))
     return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
   if (file) return file;
@@ -22,10 +21,7 @@ export function statusResponse(req: Request, lastTick: number) {
     "X-Content-Type-Options": "nosniff",
   };
   if (path === "/health")
-    return Response.json(
-      { healthy, updated },
-      { status: healthy ? 200 : 503, headers },
-    );
+    return Response.json({ healthy, updated }, { status: healthy ? 200 : 503, headers });
   const timestamp = updated
     ? new Intl.DateTimeFormat("es-AR", {
         timeZone: "America/Argentina/Buenos_Aires",

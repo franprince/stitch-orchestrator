@@ -1,6 +1,6 @@
-import { register, prepareRepository } from "./onboard";
-import { fullName } from "./queue";
 import type { API } from "./github";
+import { prepareRepository, register } from "./onboard";
+import { fullName } from "./queue";
 
 const repo = register(Bun.argv[2] || "");
 const local: API = async (path, method = "GET", body) => {
@@ -18,8 +18,7 @@ const local: API = async (path, method = "GET", body) => {
     stderr: "inherit",
   });
   const output = await new Response(proc.stdout).text();
-  if (await proc.exited)
-    throw Error("Error de GitHub en " + method + " " + path);
+  if (await proc.exited) throw Error("Error de GitHub en " + method + " " + path);
   return JSON.parse(output);
 };
 const moved = await prepareRepository(repo, local);

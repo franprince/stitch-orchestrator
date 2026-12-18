@@ -1,17 +1,12 @@
 import { randomBytes } from "node:crypto";
-import type { API } from "./github";
-import type { Batch } from "./worker";
-import { fullName } from "./queue";
-import { independentRoutine, astraKey } from "./review-selector";
 import { reviewAstra } from "./astra-review";
-import { decision, prepareReview, type PrimaryReview } from "./primary-review";
+import type { API } from "./github";
+import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
+import { decision, type PrimaryReview, prepareReview } from "./primary-review";
+import { fullName } from "./queue";
 import { fromGitHub, oid } from "./review-patch";
-import {
-  githubFeedback,
-  githubPlan,
-  requestCodex,
-  type CloudPlan,
-} from "./github-review";
+import { astraKey, independentRoutine } from "./review-selector";
+import type { Batch } from "./worker";
 
 type Settings = Record<string, string | undefined>;
 type Task = { id: string; session: string; started: number };
@@ -43,12 +38,7 @@ function routineRole(model: Job["reviewer"]) {
   throw Error("Modelo sin rutina de revisión");
 }
 
-async function fire(
-  ctx: Context,
-  b: CloudBatch,
-  job: Job,
-  validation: boolean,
-): Promise<Task> {
+async function fire(ctx: Context, b: CloudBatch, job: Job, validation: boolean): Promise<Task> {
   const model = job.reviewer;
   const role = validation ? ("opus-validation" as const) : routineRole(model);
   const config = independentRoutine(b.repo, role, ctx.env);
@@ -112,8 +102,7 @@ async function result(api: API, b: CloudBatch, job: Job, task: Task) {
   if (!Array.isArray(refs)) throw Error("Respuesta de GitHub inválida");
   const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch);
   if (!ref) return;
-  if (!oid.test(ref.object.sha) || ref.object.type !== "commit")
-    throw Error("Referencia inválida");
+  if (!oid.test(ref.object.sha) || ref.object.type !== "commit") throw Error("Referencia inválida");
   const commit = await api("commits/" + ref.object.sha);
   const lines = commit.commit.message.split("\n");
   if (
@@ -122,11 +111,9 @@ async function result(api: API, b: CloudBatch, job: Job, task: Task) {
     commit.parents[0].sha !== b.base_sha ||
     commit.files?.length !== 0 ||
     commit.stats?.total !== 0 ||
-    lines[0] !==
-      "Stitch-Review: " + task.id + " " + job.pr + " " + job.head_sha ||
+    lines[0] !== "Stitch-Review: " + task.id + " " + job.pr + " " + job.head_sha ||
     !lines.includes(
-      "Claude-Session: https://claude.ai/code/" +
-        task.session.replace(/^cse_/, "session_"),
+      "Claude-Session: https://claude.ai/code/" + task.session.replace(/^cse_/, "session_"),
     ) ||
     lines.filter((s: string) => s.startsWith("Claude-Session:")).length !== 1
   )
@@ -146,9 +133,7 @@ async function send(ctx: Context, b: CloudBatch, fn: () => Promise<void>) {
 }
 
 async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
-  const item = b.items.find(
-    (i) => i.pr === job.pr && i.head_sha === job.head_sha,
-  )!;
+  const item = b.items.find((i) => i.pr === job.pr && i.head_sha === job.head_sha)!;
   if (!job.primary) {
     if (job.reviewer === "codex") {
       job.feedback = await githubFeedback(ctx.api, item);
@@ -183,12 +168,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
         job.primary = b.astra.proposal;
       } else {
         await send(ctx, b, async () => {
-          job.primary = await reviewAstra(
-            ctx.request,
-            key,
-            plan.evidence,
-            item.paths,
-          );
+          job.primary = await reviewAstra(ctx.request, key, plan.evidence, item.paths);
         });
       }
     } else {
@@ -203,11 +183,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
       job.primary = {
         model: job.reviewer,
         durationMs: reply.durationMs,
-        ...decision(
-          reply.body,
-          ["ok", "block", "uncertain"] as const,
-          item.paths,
-        ),
+        ...decision(reply.body, ["ok", "block", "uncertain"] as const, item.paths),
       };
     }
     ctx.save();
@@ -218,10 +194,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
     job.feedback = await githubFeedback(ctx.api, item);
     if (job.feedback.verdict === "pending") return;
   }
-  if (
-    job.feedback.requested ||
-    (job.feedback.path && !item.paths.includes(job.feedback.path))
-  )
+  if (job.feedback.requested || (job.feedback.path && !item.paths.includes(job.feedback.path)))
     throw Error("Revisión fuera de alcance");
   const { primary, feedback, pr, head_sha, reviewer, reasons, sha256 } = job;
   if (!primary) throw Error("Revisión primaria incompleta");
@@ -235,14 +208,9 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
     feedback.ids.length > 0 &&
     feedback.summary?.state !== "UNKNOWN";
   const uncertain =
-    primary.verdict === "uncertain" ||
-    (feedback.verdict === "uncertain" && !validateComment);
+    primary.verdict === "uncertain" || (feedback.verdict === "uncertain" && !validateComment);
   let validation: PrimaryReview["validation"];
-  if (
-    primary.verdict === "block" ||
-    feedback.verdict === "block" ||
-    validateComment
-  ) {
+  if (primary.verdict === "block" || feedback.verdict === "block" || validateComment) {
     if (!job.validating) {
       await send(ctx, b, async () => {
         job.validating = await fire(ctx, b, job, true);
@@ -254,11 +222,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
     validation = {
       model: "opus",
       durationMs: reply.durationMs,
-      ...decision(
-        reply.body,
-        ["confirm", "dismiss", "uncertain"] as const,
-        item.paths,
-      ),
+      ...decision(reply.body, ["confirm", "dismiss", "uncertain"] as const, item.paths),
     };
   }
   const entry = { pr, head_sha, reviewer, reasons, sha256, primary };
@@ -296,18 +260,13 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     independentRoutine(b.repo, "opus-validation", ctx.env);
     for (const { reviewer } of jobs) {
       if (reviewer === "astra") astraKey(b.repo, ctx.env);
-      else if (reviewer !== "codex")
-        independentRoutine(b.repo, routineRole(reviewer), ctx.env);
+      else if (reviewer !== "codex") independentRoutine(b.repo, routineRole(reviewer), ctx.env);
     }
     b.cloud.jobs = jobs;
     ctx.save();
   }
   for (const job of b.cloud.jobs) {
-    if (
-      !b.primaryReviews.some(
-        (r) => r.pr === job.pr && r.head_sha === job.head_sha,
-      )
-    )
+    if (!b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha))
       await advanceJob(ctx, b, job);
   }
   return b.items.length === b.primaryReviews.length;
@@ -316,22 +275,16 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
 export async function reviewsUnchanged(b: Batch, api: API) {
   if (!b.cloud) return true;
   for (const item of b.items) {
-    const job = b.cloud.jobs.find(
-      (j) => j.pr === item.pr && j.head_sha === item.head_sha,
-    );
+    const job = b.cloud.jobs.find((j) => j.pr === item.pr && j.head_sha === item.head_sha);
     if (
       !job ||
       !b.primaryReviews?.some(
-        (r) =>
-          r.pr === item.pr &&
-          r.head_sha === item.head_sha &&
-          r.verdict === "ok",
+        (r) => r.pr === item.pr && r.head_sha === item.head_sha && r.verdict === "ok",
       )
     )
       return false;
     const current = await githubFeedback(api, item);
-    if (current.requested || current.digest !== job.feedback.digest)
-      return false;
+    if (current.requested || current.digest !== job.feedback.digest) return false;
     // Keep the primary vote pinned to its input and also check new feedback
     // on the correction now visible on the same PR.
     if (b.direct && b.head && b.head !== item.head_sha) {
@@ -339,8 +292,7 @@ export async function reviewsUnchanged(b: Batch, api: API) {
         pr: item.pr,
         head_sha: b.head,
       });
-      if (final.requested || (final.verdict && final.verdict !== "ok"))
-        return false;
+      if (final.requested || (final.verdict && final.verdict !== "ok")) return false;
     }
   }
   return true;

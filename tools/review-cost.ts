@@ -80,21 +80,15 @@ export function estimate({ model, usage }: Measurement) {
     output,
     apiNoCacheUSD: (totalInput * rate.input + generation) / 1e6,
     // Codex does not report writes. Price the remaining input at the base rate.
-    apiReportedCacheUSD:
-      (input * rate.input + read * rate.read + writeCost + generation) / 1e6,
+    apiReportedCacheUSD: (input * rate.input + read * rate.read + writeCost + generation) / 1e6,
     chatgptStandardCredits:
-      model === "gpt-6.3-astra"
-        ? (input * 200 + read * 10 + output * 1000) / 1e6
-        : undefined,
+      model === "gpt-6.3-astra" ? (input * 200 + read * 10 + output * 1000) / 1e6 : undefined,
   };
 }
 
 if (import.meta.main) {
   const files = Bun.argv.slice(2);
-  if (!files.length)
-    throw Error(
-      "Indicá los archivos JSON generados por review-local.ts --json",
-    );
+  if (!files.length) throw Error("Indicá los archivos JSON generados por review-local.ts --json");
   for (const file of files) {
     const data = await Bun.file(file).json();
     const runs = data.primary

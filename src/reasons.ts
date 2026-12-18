@@ -74,12 +74,7 @@ export type ReleaseReason = {
   params?: ReleaseReasonParams;
 };
 
-export type PolicyDeliveryState =
-  | "sent"
-  | "pending"
-  | "sending"
-  | "retry"
-  | "unknown";
+export type PolicyDeliveryState = "sent" | "pending" | "sending" | "retry" | "unknown";
 
 export type OnboardingErrorCode =
   | "invalid_workspace_id"
@@ -121,17 +116,13 @@ export function classifyOnboardingError(error: unknown): OnboardingErrorCode {
   )
     return "invalid_repo";
   if (message === "Configuración de CI inválida") return "invalid_ci_config";
-  if (message === "Verificar propietario, estado y rama inicial")
-    return "repo_not_ready";
+  if (message === "Verificar propietario, estado y rama inicial") return "repo_not_ready";
   if (message === "SHA inválido") return "invalid_sha";
   if (message === "Workflow de CI inactivo") return "ci_workflow_inactive";
   if (message === "Cambió develop durante el alta") return "develop_changed";
   if (message.startsWith("Completar el cambio de rama con bun run onboard"))
     return "default_branch_change_required";
-  if (
-    message === "Respuesta de PRs inválida" ||
-    message === "Verificar cambio de base del PR"
-  )
+  if (message === "Respuesta de PRs inválida" || message === "Verificar cambio de base del PR")
     return "retarget_failed";
   if (
     message === "Falta el workflow configurado" ||

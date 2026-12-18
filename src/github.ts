@@ -1,13 +1,8 @@
-import { fullName, targets, type Repo } from "./queue";
 import { ownRepo } from "./loop-api";
-export type API = (
-  path: string,
-  method?: string,
-  body?: object,
-) => Promise<any>;
+import { fullName, type Repo, targets } from "./queue";
+export type API = (path: string, method?: string, body?: object) => Promise<any>;
 export function github(repo: Repo): API {
-  if (repo === ownRepo || !Object.hasOwn(targets, repo))
-    throw Error("Unknown repo");
+  if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return repository(repo, fetch);
 }
 
@@ -16,11 +11,7 @@ export const codexCommand = "@codex review";
 // Manual conflict resolution never registers the orchestrator as a batch
 // target. No operation here can merge a PR or update develop.
 export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
-  if (
-    (repo !== ownRepo && !Object.hasOwn(targets, repo)) ||
-    !Number.isSafeInteger(pr) ||
-    pr < 1
-  )
+  if ((repo !== ownRepo && !Object.hasOwn(targets, repo)) || !Number.isSafeInteger(pr) || pr < 1)
     throw Error("Invalid conflict target");
   const api = repository(repo, request);
   const pull = "pulls/" + pr;
@@ -35,8 +26,7 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
         branch.startsWith("stitch/") &&
         !branch.includes("..") &&
         !branch.includes("\\")
-          ? "git/refs/heads/" +
-            branch.split("/").map(encodeURIComponent).join("/")
+          ? "git/refs/heads/" + branch.split("/").map(encodeURIComponent).join("/")
           : undefined;
       return result;
     }
@@ -91,11 +81,7 @@ export function orchestratorReviewAPI(pr: number, request = fetch): API {
 
 // Separate from the review client. Only the owner's explicit confirmation
 // can reach this operation, with GitHub enforcing the expected head atomically.
-export async function mergeOrchestratorPR(
-  pr: number,
-  sha: string,
-  request = fetch,
-) {
+export async function mergeOrchestratorPR(pr: number, sha: string, request = fetch) {
   if (!Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/.test(sha))
     throw Error("Invalid merge target");
   return repository(ownRepo, request)("pulls/" + pr + "/merge", "PUT", {
@@ -119,9 +105,7 @@ function repository(repo: Repo, request: typeof fetch): API {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
     const res = await request(
-      "https://api.github.com/repos/" +
-        fullName(repo) +
-        (path ? "/" + path : ""),
+      "https://api.github.com/repos/" + fullName(repo) + (path ? "/" + path : ""),
       {
         method,
         headers: {

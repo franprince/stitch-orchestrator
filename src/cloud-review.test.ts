@@ -1,15 +1,15 @@
-import { test, expect } from "bun:test";
-import { Worker } from "./worker";
-import { Queue, fullName } from "./queue";
-import type { API } from "./github";
-import { batchSummaries, summarize, classify } from "./metrics";
+import { expect, test } from "bun:test";
 import { previewCloud } from "../tools/review-cloud";
-import { defaults } from "./review-model";
-import { githubFeedback } from "./github-review";
-import { reviewTarget } from "./review-requests";
 import { Dashboard } from "./dashboard";
-import { Releases } from "./releases";
+import type { API } from "./github";
+import { githubFeedback } from "./github-review";
+import { batchSummaries, classify, summarize } from "./metrics";
 import { GitHubLogin } from "./oauth";
+import { fullName, Queue } from "./queue";
+import { Releases } from "./releases";
+import { defaults } from "./review-model";
+import { reviewTarget } from "./review-requests";
+import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
@@ -84,9 +84,7 @@ function sandbox(items = [code]) {
     }
     if (p.startsWith("commits/"))
       return [...results.values()].find((c) => p === "commits/" + c.sha);
-    const i = items.find(
-      (i) => p.includes(i.head_sha) || p.startsWith("pulls/" + i.pr),
-    )!;
+    const i = items.find((i) => p.includes(i.head_sha) || p.startsWith("pulls/" + i.pr))!;
     const files = [
       {
         filename: i.paths[0],
@@ -131,9 +129,7 @@ function sandbox(items = [code]) {
   const request = (async (url: string, args: RequestInit) => {
     if (url === "https://api.openai.com/v1/responses") {
       astra.requests.push(JSON.parse(String(args.body)));
-      expect(new Headers(args.headers).get("Authorization")).toBe(
-        "Bearer private-astra",
-      );
+      expect(new Headers(args.headers).get("Authorization")).toBe("Bearer private-astra");
       expect(args.redirect).toBe("error");
       if (astra.verdict === "timeout") throw Error("timeout");
       const text = JSON.stringify({
@@ -276,11 +272,7 @@ test("cloud mode sends red CI straight to Opus and still gates the repair on Git
     stats: { total: 2 },
     files: [{ filename: code.paths[0], patch: "@@ -1 +1 @@\n-x\n+fixed" }],
     commit: {
-      message:
-        "Stitch-Result: " +
-        id +
-        " ok\nClaude-Session: https://claude.ai/code/" +
-        session,
+      message: "Stitch-Result: " + id + " ok\nClaude-Session: https://claude.ai/code/" + session,
     },
   });
   await s.poll();
@@ -392,9 +384,7 @@ test("no approval from receipts, reactions, another commit, spoofing, malformed 
 });
 test("wait for the findings and prefer real inline evidence even over a clean marker", async () => {
   const s = sandbox();
-  s.issues.push(
-    summary(code, { has_any_findings: true, has_unresolved_findings: true }),
-  );
+  s.issues.push(summary(code, { has_any_findings: true, has_unresolved_findings: true }));
   await s.start();
   expect(s.calls).toHaveLength(0);
   s.submit("COMMENTED");
@@ -457,9 +447,7 @@ test("only the classifier can request Codex, even across restarts in a mixed bat
   expect(s.posts).toHaveLength(0);
   await s.start();
   await s.poll();
-  expect(s.posts).toEqual([
-    { p: "issues/2/comments", m: "POST", body: { body: "@codex review" } },
-  ]);
+  expect(s.posts).toEqual([{ p: "issues/2/comments", m: "POST", body: { body: "@codex review" } }]);
   expect(s.calls.map((x) => x.mode)).toEqual(["haiku-review"]);
   expect(s.calls[0].url).toContain("trig_HAIKU_REVIEW_test/fire");
   const [batch] = batchSummaries([s.current()]);
@@ -470,10 +458,7 @@ test("only the classifier can request Codex, even across restarts in a mixed bat
   await s.poll();
   expect(s.calls.map((x) => x.mode)).toEqual(["haiku-review", "batch"]);
   expect(s.current().session).toBe("session_r1");
-  expect(s.calls[1].primary_review.map((r: any) => r.reviewer)).toEqual([
-    "haiku",
-    "codex",
-  ]);
+  expect(s.calls[1].primary_review.map((r: any) => r.reviewer)).toEqual(["haiku", "codex"]);
   expect(JSON.stringify(batchSummaries([s.current()]))).not.toMatch(
     /private|session_r|claude\/review/,
   );
@@ -502,10 +487,8 @@ test("current Codex findings go to Opus without another mention and a confirmati
   });
   expect(s.calls).toHaveLength(1);
   expect(
-    classify(
-      [{ repo, num: 2, sha: code.head_sha, reviewed: false } as any],
-      [s.current()],
-    )[0].reviewed,
+    classify([{ repo, num: 2, sha: code.head_sha, reviewed: false } as any], [s.current()])[0]
+      .reviewed,
   ).toBeTrue();
 });
 test("a one-off Astra retry requires consent and still validates existing Codex findings", async () => {
@@ -531,11 +514,7 @@ test("a one-off Astra retry requires consent and still validates existing Codex 
     state: "OPEN",
     base: "develop",
   };
-  db.run("INSERT INTO metrics VALUES(?,?,?)", [
-    repo,
-    row.num,
-    JSON.stringify(row),
-  ]);
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [repo, row.num, JSON.stringify(row)]);
   const form = new URLSearchParams({
     repo,
     pr: String(row.num),
@@ -554,10 +533,7 @@ test("a one-off Astra retry requires consent and still validates existing Codex 
       : s.api(path, method, body);
   await worker.tick([repo]);
   expect(s.astra.requests).toHaveLength(1);
-  expect(s.calls.map((c) => c.mode)).toEqual([
-    "opus-validation",
-    "opus-validation",
-  ]);
+  expect(s.calls.map((c) => c.mode)).toEqual(["opus-validation", "opus-validation"]);
   expect(s.current().cloud?.jobs[0].reviewer).toBe("astra");
   expect(s.current().session).toBeUndefined();
   expect(s.posts).toEqual([]);
@@ -569,10 +545,7 @@ test("a preexisting Codex finding on CSS matters even though only Haiku was requ
   await s.start();
   s.answer("ok");
   await s.poll();
-  expect(s.calls.map((x) => x.mode)).toEqual([
-    "haiku-review",
-    "opus-validation",
-  ]);
+  expect(s.calls.map((x) => x.mode)).toEqual(["haiku-review", "opus-validation"]);
   s.answer("dismiss");
   await s.poll();
   expect(s.current().primaryReviews![0]).toMatchObject({
@@ -677,22 +650,13 @@ test("Astra reassessment of an inconclusive Codex comment requires a fresh Opus 
     await s.poll();
     expect(s.posts).toEqual([]);
     expect(s.astra.requests).toHaveLength(1);
-    expect(s.calls.filter((c) => c.mode === "batch")).toHaveLength(
-      verdict === "dismiss" ? 1 : 0,
-    );
+    expect(s.calls.filter((c) => c.mode === "batch")).toHaveLength(verdict === "dismiss" ? 1 : 0);
     expect(s.current().primaryReviews![0]).toMatchObject({
       reviewer: "astra",
-      verdict:
-        verdict === "dismiss"
-          ? "ok"
-          : verdict === "confirm"
-            ? "blocked"
-            : "manual",
+      verdict: verdict === "dismiss" ? "ok" : verdict === "confirm" ? "blocked" : "manual",
     });
     expect(s.worker.selectors.read(repo).settings).toEqual(defaults);
-    expect(s.worker.findById(first.id)?.recovery?.[0].next).toBe(
-      s.current().id,
-    );
+    expect(s.worker.findById(first.id)?.recovery?.[0].next).toBe(s.current().id);
     expect(JSON.stringify(panel.snapshot(""))).not.toContain("private");
   }
 });
@@ -755,14 +719,10 @@ test("fail closed on ambiguous dispatch, missing configuration, pauses, stale ba
   ]) {
     const s = sandbox();
     if (problem === "fault") s.signals.failure = true;
-    if (problem === "config")
-      delete s.env.NIHONGO_RENSHUU_OPUS_VALIDATION_ROUTINE_TOKEN;
-    if (problem === "duplicate")
-      s.env.NIHONGO_RENSHUU_OPUS_VALIDATION_ROUTINE_ID = "trig_test";
+    if (problem === "config") delete s.env.NIHONGO_RENSHUU_OPUS_VALIDATION_ROUTINE_TOKEN;
+    if (problem === "duplicate") s.env.NIHONGO_RENSHUU_OPUS_VALIDATION_ROUTINE_ID = "trig_test";
     if (problem === "pause")
-      s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [
-        repo,
-      ]);
+      s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
     if (problem === "stale") s.signals.stale = true;
     if (problem === "truncation") for (let i = 0; i < 100; i++) s.submit();
     if (problem === "request") s.submit("CHANGES_REQUESTED");
@@ -789,12 +749,9 @@ test("dashboard attributes reviews only to the Codex bot on the current SHA", ()
       repo,
     );
   expect(row(review).codexReview).toBe("COMMENTED");
+  expect(row({ ...review, commit: { oid: base_sha } }).codexReview).toBeUndefined();
   expect(
-    row({ ...review, commit: { oid: base_sha } }).codexReview,
-  ).toBeUndefined();
-  expect(
-    row({ ...review, author: { ...review.author, __typename: "User" } })
-      .codexReview,
+    row({ ...review, author: { ...review.author, __typename: "User" } }).codexReview,
   ).toBeUndefined();
 });
 test("a dashboard request cannot make a simple PR trigger Codex", async () => {
@@ -845,10 +802,7 @@ test("a missing or unconfirmed GitHub response never becomes an approval", async
   }
 });
 
-function selectModels(
-  s: ReturnType<typeof sandbox>,
-  options: Record<string, string>,
-) {
+function selectModels(s: ReturnType<typeof sandbox>, options: Record<string, string>) {
   const form = new URLSearchParams({
     repo,
     mode: "github",

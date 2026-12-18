@@ -1,16 +1,19 @@
 import { expect, test } from "bun:test";
-import { Queue } from "./queue";
-import { Worker } from "./worker";
-import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
-import { Loops } from "./loops";
 import { ownRepo, StitchLoops } from "./loop-api";
-import { summarize, classify } from "./metrics";
+import { Loops } from "./loops";
+import { classify, summarize } from "./metrics";
+import { Queue } from "./queue";
 import { classifyOnboardingError } from "./reasons";
+import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
+import { Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
+
 import { GitHubLogin } from "./oauth";
+
 function setup(owner = "42", env?: Record<string, string>) {
   const q = new Queue();
   const panel = new Dashboard(
@@ -18,19 +21,13 @@ function setup(owner = "42", env?: Record<string, string>) {
     new Releases(q.db),
     [repo, "spoty-stats"],
     [repo],
-    new GitHubLogin({ client: "test", key: "test", owner }, (async (
-      url: string,
-    ) =>
+    new GitHubLogin({ client: "test", key: "test", owner }, (async (url: string) =>
       url.endsWith("/user")
         ? Response.json({ id: 42 })
         : Response.json({ access_token: "test" })) as unknown as typeof fetch),
   );
   let cookie = "";
-  async function send(
-    path: string,
-    body?: Record<string, string>,
-    from = origin,
-  ) {
+  async function send(path: string, body?: Record<string, string>, from = origin) {
     const r = await panel.handle(
       new Request(origin + "/dashboard" + path, {
         method: body ? "POST" : "GET",
@@ -38,8 +35,7 @@ function setup(owner = "42", env?: Record<string, string>) {
         body: body ? new URLSearchParams(body) : undefined,
       }),
     );
-    if (r.headers.has("set-cookie"))
-      cookie = r.headers.getSetCookie().at(-1)!.split(";")[0];
+    if (r.headers.has("set-cookie")) cookie = r.headers.getSetCookie().at(-1)!.split(";")[0];
     return r;
   }
   async function login() {
@@ -70,18 +66,14 @@ test("private data and manual releases require authentication, same origin and C
   expect((await send("/callback?code=test&state=bad")).status).toBe(403);
   expect((await setup("123").login()).status).toBe(403);
   const auth = await login();
-  expect(auth.headers.getSetCookie().at(-1)).toContain(
-    "HttpOnly; Secure; SameSite=Lax",
-  );
+  expect(auth.headers.getSetCookie().at(-1)).toContain("HttpOnly; Secure; SameSite=Lax");
   const response = await send("");
   expect(response.headers.get("Referrer-Policy")).toBe("same-origin");
   const page = await response.text();
   const csrf = page.match(/name="csrf" value="([a-f0-9]+)"/)![1];
   const data = { csrf, repo, confirm: repo };
   expect((await send("/release", data, "null")).status).toBe(403);
-  expect((await send("/release", data, "https://example.org")).status).toBe(
-    403,
-  );
+  expect((await send("/release", data, "https://example.org")).status).toBe(403);
   expect((await send("/release", { ...data, csrf: "bad" })).status).toBe(403);
   expect(
     (
@@ -93,9 +85,7 @@ test("private data and manual releases require authentication, same origin and C
     ).status,
   ).toBe(400);
   expect(panel.releases.list().length).toBe(0);
-  expect((await send("/release", data)).headers.get("location")).toContain(
-    "queued",
-  );
+  expect((await send("/release", data)).headers.get("location")).toContain("queued");
   expect((await send("/release", data)).status).toBe(403);
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
@@ -131,12 +121,7 @@ test("only an authenticated owner can queue one review of the displayed commit",
   expect((await send("/review", form, "null")).status).toBe(403);
   expect((await send("/review", { ...form, csrf: "bad" })).status).toBe(403);
   panel.batchRepos = [repo];
-  for (const invalid of [
-    { pr: "0" },
-    { pr: "24.0" },
-    { sha: "a" },
-    { repo: "spoty-stats" },
-  ])
+  for (const invalid of [{ pr: "0" }, { pr: "24.0" }, { sha: "a" }, { repo: "spoty-stats" }])
     expect((await send("/review", { ...form, ...invalid })).status).toBe(400);
   for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }, { batch: "old" }])
     expect((await send("/review", { ...form, ...stale })).status).toBe(409);
@@ -151,8 +136,7 @@ test("only an authenticated owner can queue one review of the displayed commit",
     expect((await send("/review", form)).status).toBe(409);
   }
   save();
-  const change = (s: string) =>
-    panel.worker.controls.change(new URLSearchParams(s), [repo]);
+  const change = (s: string) => panel.worker.controls.change(new URLSearchParams(s), [repo]);
   change("action=pause&revision=0");
   expect((await send("/review", form)).status).toBe(409);
   change("action=resume&revision=1&limit=6&cap." + repo + "=0");
@@ -171,9 +155,7 @@ test("only an authenticated owner can queue one review of the displayed commit",
   expect((await send("/review", { ...form, csrf })).status).toBe(409);
   expect(wakes).toBe(1);
   expect(panel.worker.all()).toEqual([]);
-  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([
-    { repo, num: 24, sha },
-  ]);
+  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([{ repo, num: 24, sha }]);
   expect(panel.snapshot(csrf).rows[0]).toMatchObject({
     conflict: true,
     reviewAction: { status: "queued" },
@@ -192,11 +174,7 @@ test("updated refs, reviews and rejected PRs use independent signals", () => {
   const r = summarize(p, repo);
   expect(r.rejected).toBeFalse();
   expect(
-    summarize(
-      { ...p, headRefOid: "456", reviewDecision: "CHANGES_REQUESTED" },
-      repo,
-      r,
-    ),
+    summarize({ ...p, headRefOid: "456", reviewDecision: "CHANGES_REQUESTED" }, repo, r),
   ).toMatchObject({ modified: true, rejected: true, reviewed: true });
   expect(
     classify(
@@ -249,7 +227,10 @@ test("PR titles never break out of the script", async () => {
 function renderReleases(html: string) {
   const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   class Element {
-    constructor(_label = "", public value = "") {}
+    constructor(
+      _label = "",
+      public value = "",
+    ) {}
     hidden = false;
     disabled = false;
     onchange!: () => void;
@@ -291,8 +272,7 @@ function renderReleases(html: string) {
   };
   const run = new Function("document", "window", "location", "Option", "setInterval", code);
   run(document, {}, { hash: "#releases" }, Element, () => {});
-  const values = (id: string) =>
-    get(id).children.map((o) => typeof o === "string" ? o : o.value);
+  const values = (id: string) => get(id).children.map((o) => (typeof o === "string" ? o : o.value));
   return { get, values };
 }
 
@@ -302,10 +282,7 @@ test("a full project pause keeps its last import without aging the active projec
   const controls = panel.worker.controls;
   const old = new Date(Date.now() - 3600000).toISOString();
   panel.worker.q.db.run("INSERT INTO fetched VALUES(?,?)", [repo, old]);
-  controls.change(
-    new URLSearchParams("action=stop&scope=" + repo + "&revision=0"),
-    panel.repos,
-  );
+  controls.change(new URLSearchParams("action=stop&scope=" + repo + "&revision=0"), panel.repos);
   const missing = renderReleases(await (await send("")).text()).get;
   expect(missing("stamp").textContent).toBe("Sincronización parcial · 0/1 · 1 en pausa");
   expect(missing("refresh").classes.has("stale-sync")).toBeTrue();
@@ -357,10 +334,7 @@ test("missing and stale imports still warn during a review pause, but not a glob
   get = await status();
   expect(get("stamp").textContent).toBe("Sincronizado hace 1 h");
   expect(get("refresh").classes.has("stale-sync")).toBeTrue();
-  controls.change(
-    new URLSearchParams("action=stop&scope=*&revision=1"),
-    panel.repos,
-  );
+  controls.change(new URLSearchParams("action=stop&scope=*&revision=1"), panel.repos);
   get = await status();
   expect(get("stamp").textContent).toBe("Sincronización en pausa");
   expect(get("refresh").classes.has("stale-sync")).toBeFalse();
@@ -387,9 +361,7 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
 });
 
 test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(
-    uiText("batch-map.js") + "\nreturn latestBatches;",
-  )();
+  const latestBatches = new Function(uiText("batch-map.js") + "\nreturn latestBatches;")();
   const one = { pr: 226, sha: "one" };
   const two = { pr: 227, sha: "two" };
   const history = [
@@ -399,11 +371,7 @@ test("the map keeps each project's latest attempt per PR, including partially re
     { repo: "spoty-stats", id: "other", items: [one] },
     { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
   ];
-  expect(latestBatches(history)).toEqual([
-    history[0],
-    { ...history[2], items: [two] },
-    history[3],
-  ]);
+  expect(latestBatches(history)).toEqual([history[0], { ...history[2], items: [two] }, history[3]]);
   expect(history[2].items).toEqual([one, two]);
   expect(history).toHaveLength(5);
 });
@@ -446,10 +414,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
     },
     "awaiting",
   );
-  panel.worker.save(
-    { ...first, id: "inactive", repo: "asaichi-coffee" },
-    "hold",
-  );
+  panel.worker.save({ ...first, id: "inactive", repo: "asaichi-coffee" }, "hold");
   for (const [project, num, sha] of [
     [repo, 42, "original"],
     [repo, 43, "new-head"],
@@ -464,11 +429,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       state: "OPEN",
       reviewed: false,
     };
-    db.run("INSERT INTO metrics VALUES (?,?,?)", [
-      project,
-      num,
-      JSON.stringify(row),
-    ]);
+    db.run("INSERT INTO metrics VALUES (?,?,?)", [project, num, JSON.stringify(row)]);
   }
   await login();
   const res = await send("/data");
@@ -498,12 +459,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       reviewed: false,
     }),
   ]);
-  for (const value of [
-    "src/test.ts",
-    "cse_private",
-    "inactive",
-    "asaichi-coffee",
-  ])
+  for (const value of ["src/test.ts", "cse_private", "inactive", "asaichi-coffee"])
     expect(JSON.stringify(snapshot)).not.toContain(value);
   expect((await send("/logout", { csrf: snapshot.csrf })).status).toBe(303);
   expect((await send("/data")).status).toBe(401);
@@ -563,9 +519,7 @@ test("a hold is not a PR rejection and releases are capped per project", async (
 test("existing installations get five PRs per batch without resetting saved controls", () => {
   const { panel } = setup();
   const saved = { limit: 100, caps: { [repo]: 12 }, paused: true, revision: 7 };
-  panel.worker.q.db.run("UPDATE review_controls SET data=? WHERE id=1", [
-    JSON.stringify(saved),
-  ]);
+  panel.worker.q.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(saved)]);
   expect(panel.snapshot("token").quota).toMatchObject({
     ...saved,
     batchSize: 5,
@@ -577,38 +531,75 @@ test("existing installations get five PRs per batch without resetting saved cont
 });
 test("worker and Loops settings save together, reject partial or stale edits and survive restart", async () => {
   const { panel, send, login } = setup();
-  const boot = () => new Loops(
-    panel.worker.q.db, [repo], new StitchLoops("test", () => "", () => false), () => false,
-  );
+  const boot = () =>
+    new Loops(
+      panel.worker.q.db,
+      [repo],
+      new StitchLoops(
+        "test",
+        () => "",
+        () => false,
+      ),
+      () => false,
+    );
   panel.loops = boot();
   let wakes = 0;
-  panel.loops.wake = () => { wakes++; };
+  panel.loops.wake = () => {
+    wakes++;
+  };
   await login();
   const state = async () => (await send("/data")).json();
   const before = await state();
   const form = {
-    csrf: before.csrf, revision: "0", action: "save", limit: "100", batchSize: "7",
-    parallelBatches: "2", busySeconds: "45", idleSeconds: "90", singleMinutes: "0",
-    loopRevision: "0", loopLimit: "8",
+    csrf: before.csrf,
+    revision: "0",
+    action: "save",
+    limit: "100",
+    batchSize: "7",
+    parallelBatches: "2",
+    busySeconds: "45",
+    idleSeconds: "90",
+    singleMinutes: "0",
+    loopRevision: "0",
+    loopLimit: "8",
   };
   for (const invalid of [
-    { parallelBatches: "0" }, { parallelBatches: "5" }, { busySeconds: "14" },
-    { busySeconds: "91" }, { idleSeconds: "241" }, { singleMinutes: "-1" },
-    { singleMinutes: "1.5" }, { idleSeconds: "2e2" }, { loopLimit: "21" },
+    { parallelBatches: "0" },
+    { parallelBatches: "5" },
+    { busySeconds: "14" },
+    { busySeconds: "91" },
+    { idleSeconds: "241" },
+    { singleMinutes: "-1" },
+    { singleMinutes: "1.5" },
+    { idleSeconds: "2e2" },
+    { loopLimit: "21" },
   ]) {
     expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
   }
   for (const key of ["revision", "loopRevision"])
-    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain("stale");
+    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain(
+      "stale",
+    );
   expect((await state()).quota).toEqual(before.quota);
   expect((await state()).loopCapacity).toEqual(before.loopCapacity);
   expect(wakes).toBe(0);
   expect((await send("/worker", form)).status).toBe(303);
   expect(wakes).toBe(1);
   expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
-  expect((await state()).loopCapacity).toMatchObject({ revision: 1, limit: 8, active: 0, pending: 0 });
+  expect((await state()).loopCapacity).toMatchObject({
+    revision: 1,
+    limit: 8,
+    active: 0,
+    pending: 0,
+  });
   expect(new Worker(panel.worker.q).controls.read()).toMatchObject({
-    revision: 1, parallelBatches: 2, busySeconds: 45, idleSeconds: 90, singleMinutes: 0, batchSize: 7, limit: 100,
+    revision: 1,
+    parallelBatches: 2,
+    busySeconds: 45,
+    idleSeconds: 90,
+    singleMinutes: 0,
+    batchSize: 7,
+    limit: 100,
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
@@ -631,23 +622,15 @@ test("only the owner can persist limits, resume immediately or pause without tou
   const { csrf, quota } = await state();
   expect(quota.batchSize).toBe(5);
   for (const batchSize of ["0", "-1", "16", "1.5", "1e1", "", "NaN"]) {
-    expect((await send("/worker", { ...save, csrf, batchSize })).status).toBe(
-      400,
-    );
+    expect((await send("/worker", { ...save, csrf, batchSize })).status).toBe(400);
   }
   expect((await state()).quota).toEqual(quota);
-  expect(
-    (await send("/worker", { ...save, csrf }, "https://example.org")).status,
-  ).toBe(403);
+  expect((await send("/worker", { ...save, csrf }, "https://example.org")).status).toBe(403);
   expect((await send("/worker", { ...save, csrf: "wrong" })).status).toBe(403);
   for (const limit of ["0", "-1", "1.5", "1e2", "10000", "", "NaN"])
     expect((await send("/worker", { ...save, csrf, limit })).status).toBe(400);
-  expect(
-    (await send("/worker", { ...save, csrf, "cap.other": "1" })).status,
-  ).toBe(400);
-  expect(
-    (await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status,
-  ).toBe(400);
+  expect((await send("/worker", { ...save, csrf, "cap.other": "1" })).status).toBe(400);
+  expect((await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status).toBe(400);
   expect(wake).toBe(0);
   expect((await send("/worker", { ...save, csrf })).status).toBe(303);
   expect(wake).toBe(1);
@@ -661,13 +644,9 @@ test("only the owner can persist limits, resume immediately or pause without tou
     order: [repo],
     caps: { [repo]: 15, "spoty-stats": 0 },
   });
-  expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(
-    updated.quota,
-  );
+  expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(updated.quota);
   expect(
-    (await send("/worker", { ...save, csrf: updated.csrf })).headers.get(
-      "location",
-    ),
+    (await send("/worker", { ...save, csrf: updated.csrf })).headers.get("location"),
   ).toContain("stale");
   expect(
     (
@@ -810,21 +789,11 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
     status: "error",
     errorCode: "github_not_found",
   });
-  expect(classifyOnboardingError(Error("Invalid workspace ID"))).toBe(
-    "invalid_workspace_id",
-  );
-  expect(classifyOnboardingError(Error("GET pulls HTTP 403"))).toBe(
-    "github_auth_error",
-  );
-  expect(classifyOnboardingError(Error("GET pulls HTTP 429"))).toBe(
-    "github_rate_limited",
-  );
-  expect(classifyOnboardingError(Error("POST git/refs HTTP 500"))).toBe(
-    "github_api_error",
-  );
-  expect(classifyOnboardingError(Error("Workflow de CI inactivo"))).toBe(
-    "ci_workflow_inactive",
-  );
+  expect(classifyOnboardingError(Error("Invalid workspace ID"))).toBe("invalid_workspace_id");
+  expect(classifyOnboardingError(Error("GET pulls HTTP 403"))).toBe("github_auth_error");
+  expect(classifyOnboardingError(Error("GET pulls HTTP 429"))).toBe("github_rate_limited");
+  expect(classifyOnboardingError(Error("POST git/refs HTTP 500"))).toBe("github_api_error");
+  expect(classifyOnboardingError(Error("Workflow de CI inactivo"))).toBe("ci_workflow_inactive");
 });
 
 test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
@@ -944,21 +913,11 @@ test("panel formatters localize all structured reasons, legacy English rows, and
   expect(legacyHttp.text).not.toContain("HTTP 404");
 });
 
-const batchMapSource = await Bun.file(
-  new URL("./ui/batch-map.js", import.meta.url),
-).text();
-const processingSource = await Bun.file(
-  new URL("./ui/processing.js", import.meta.url),
-).text();
-const resolutionSource = await Bun.file(
-  new URL("./ui/resolution.js", import.meta.url),
-).text();
-const unblockSource = await Bun.file(
-  new URL("./ui/unblock.js", import.meta.url),
-).text();
-const panelSource = await Bun.file(
-  new URL("./ui/panel.js", import.meta.url),
-).text();
+const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
+const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
+const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
+const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
+const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
 
 function createPanelHarness(
   initialData: Record<string, any>,
@@ -977,16 +936,18 @@ function createPanelHarness(
   function makeClassList() {
     const set = new Set<string>();
     return {
-      add: (...c: string[]) => c.forEach((x) => set.add(x)),
-      remove: (...c: string[]) => c.forEach((x) => set.delete(x)),
-      toggle: (c: string, force?: boolean) =>
-        force === undefined
-          ? set.has(c)
-            ? (set.delete(c), false)
-            : (set.add(c), true)
-          : force
-            ? (set.add(c), true)
-            : (set.delete(c), false),
+      add: (...c: string[]) => {
+        for (const x of c) set.add(x);
+      },
+      remove: (...c: string[]) => {
+        for (const x of c) set.delete(x);
+      },
+      toggle: (c: string, force?: boolean) => {
+        const add = force === undefined ? !set.has(c) : Boolean(force);
+        if (add) set.add(c);
+        else set.delete(c);
+        return add;
+      },
       contains: (c: string) => set.has(c),
     };
   }
@@ -1015,7 +976,8 @@ function createPanelHarness(
       },
       get lastElementChild() {
         for (let i = this.children.length - 1; i >= 0; i--) {
-          if (typeof this.children[i] === "object" && this.children[i] !== null) return this.children[i];
+          if (typeof this.children[i] === "object" && this.children[i] !== null)
+            return this.children[i];
         }
         if (!this._last) this._last = makeElement("", "span");
         return this._last;
@@ -1304,8 +1266,13 @@ test("global capacity survives map filters and links to the exact project queue"
     quota: { ...data.quota, activeRepos: [repo] },
     rows: [
       ...data.rows,
-      { ...data.rows[0], num: 103, repo: other, batchId: undefined,
-        processing: { status: "eligible", reason: "Espera otro PR compatible." } },
+      {
+        ...data.rows[0],
+        num: 103,
+        repo: other,
+        batchId: undefined,
+        processing: { status: "eligible", reason: "Espera otro PR compatible." },
+      },
     ],
     turns: [
       { repo, status: "active", batchId: "batch-1", eligible: 0 },
@@ -1740,14 +1707,10 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
     commits: { totalCount: 1 },
   };
   const pullRequests = {
-    nodes: [
-      pr,
-      { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" },
-    ],
+    nodes: [pr, { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" }],
     pageInfo: { hasNextPage: false },
   };
-  const request = async () =>
-    Response.json({ data: { repository: { pullRequests } } });
+  const request = async () => Response.json({ data: { repository: { pullRequests } } });
   for (const project of [ownRepo, "inactive"])
     await panel.metrics.sync(project, request as unknown as typeof fetch);
 
@@ -1945,9 +1908,7 @@ test("merging from the panel requires a separate owner confirmation for the revi
     { rejected: true },
     { base: "main" },
   ]) {
-    panel.metrics.db.run("UPDATE metrics SET data=?", [
-      JSON.stringify({ ...clean, ...change }),
-    ]);
+    panel.metrics.db.run("UPDATE metrics SET data=?", [JSON.stringify({ ...clean, ...change })]);
     expect(panel.snapshot("").rows[0].canMerge).toBeFalsy();
     expect((await send(path, form)).status).toBe(409);
   }
@@ -2020,14 +1981,10 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
     pick: "key",
     confirm: "1",
   };
-  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(
-    403,
-  );
+  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(403);
   expect((await send("/loops", { ...form, csrf: "bad" })).status).toBe(403);
   expect((await send("/loops", { ...form, confirm: "0" })).status).toBe(400);
-  expect(
-    (await send("/loops", { ...form, pick: "other-workspace" })).status,
-  ).toBe(409);
+  expect((await send("/loops", { ...form, pick: "other-workspace" })).status).toBe(409);
   const response = await (await send("/loops", form)).json();
   expect(response.result).toBe("queued");
   expect(response.board.projects[0].tasks[0].state).toBe("PENDING");
@@ -2042,9 +1999,7 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
   expect((await send("/loops", { ...settings, limit: "0" })).status).toBe(400);
   const updated = await (await send("/loops", settings)).json();
   expect(updated.board.limit).toBe(2);
-  expect(
-    (await send("/loops", { ...settings, csrf: updated.csrf })).status,
-  ).toBe(409);
+  expect((await send("/loops", { ...settings, csrf: updated.csrf })).status).toBe(409);
   expect(
     (
       await send("/release", {
@@ -2101,12 +2056,8 @@ test("changing a selector requires login, same origin, current CSRF and revision
   expect(data.selectors[0].models).toContain("astra");
   expect((await send("/selector", form)).status).toBe(403);
   form.csrf = data.csrf;
-  expect((await send("/selector", form, "https://other.invalid")).status).toBe(
-    403,
-  );
-  expect((await send("/selector", { ...form, repo: ownRepo })).status).toBe(
-    400,
-  );
+  expect((await send("/selector", form, "https://other.invalid")).status).toBe(403);
+  expect((await send("/selector", { ...form, repo: ownRepo })).status).toBe(400);
   expect((await (await send("/selector", form)).json()).result).toBe("preview");
   expect((await snapshot()).selectors[0].revision).toBe(0);
   form.action = "save";
@@ -2168,9 +2119,7 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
   const data = await (await send("/data")).json();
   expect(JSON.stringify(data)).not.toContain("private-key");
   expect(
-    data.rows[0].conflictFix.models
-      .filter((m: any) => m.available)
-      .map((m: any) => m.family),
+    data.rows[0].conflictFix.models.filter((m: any) => m.available).map((m: any) => m.family),
   ).toEqual(["astra", "luna", "terra"]);
   form.csrf = data.csrf;
   expect((await send("/conflicts", form, "null")).status).toBe(403);
@@ -2185,11 +2134,7 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
     { action: "merge" },
   ])
     expect((await request(fields)).status).toBe(400);
-  for (const fields of [
-    { sha: "b".repeat(40) },
-    { model: "fable" },
-    { pr: "25" },
-  ])
+  for (const fields of [{ sha: "b".repeat(40) }, { model: "fable" }, { pr: "25" }])
     expect((await request(fields)).status).toBe(409);
   for (const changes of [
     { draft: true },
@@ -2251,12 +2196,8 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
     result: "proposed",
     model: "gpt-6.1-terra",
   });
-  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
-    "propuesta",
-  );
-  expect(JSON.stringify(await (await send("/data")).json())).not.toContain(
-    "private code",
-  );
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain("propuesta");
+  expect(JSON.stringify(await (await send("/data")).json())).not.toContain("private code");
   expect(applies).toBe(0);
   const apply = { action: "apply", id: proposal.id, confirm: "branch" };
   expect((await request({ ...apply, confirm: "" })).status).toBe(400);
@@ -2264,23 +2205,16 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
   save({ conflict: false });
   expect((await request(apply)).status).toBe(409);
   save();
-  panel.worker.controls.change(new URLSearchParams("action=pause&revision=0"), [
-    repo,
-  ]);
+  panel.worker.controls.change(new URLSearchParams("action=pause&revision=0"), [repo]);
   expect((await request(apply)).status).toBe(409);
-  panel.worker.controls.change(
-    new URLSearchParams("action=resume&revision=1&limit=6"),
-    [repo],
-  );
+  panel.worker.controls.change(new URLSearchParams("action=resume&revision=1&limit=6"), [repo]);
   expect(applies).toBe(0);
   const applying = await (await request(apply)).json();
   expect(applying.result).toBe("applying");
   form.csrf = applying.csrf;
   expect((await status()).result).toBe("applied");
   expect(panel.snapshot("csrf").rows[0].reviewAction).toBeUndefined();
-  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
-    "Rama actualizada",
-  );
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain("Rama actualizada");
   expect((await request(apply)).status).toBe(409);
   expect(applies).toBe(1);
   expect(panel.worker.requests.pending(repo)).toEqual([]);

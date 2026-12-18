@@ -1,24 +1,19 @@
 import { expect, test } from "bun:test";
-import { Queue } from "./queue";
-import { Worker, type Batch } from "./worker";
-import { Releases, publishing } from "./releases";
-import { Dashboard } from "./dashboard";
-import { GitHubLogin } from "./oauth";
-import { classify, batchSummaries } from "./metrics";
-import { processingFor } from "./processing";
 import { BlockResolutions } from "./block-resolution";
-import { preliminaryWith } from "./review-report";
-import { ownRepo } from "./loop-api";
-import { reviewTarget } from "./review-requests";
-import { quota } from "./quota";
+import { Dashboard } from "./dashboard";
 import { publicStatus } from "./health";
+import { ownRepo } from "./loop-api";
+import { batchSummaries, classify } from "./metrics";
+import { GitHubLogin } from "./oauth";
+import { processingFor } from "./processing";
+import { Queue } from "./queue";
+import { quota } from "./quota";
+import { publishing, Releases } from "./releases";
+import { preliminaryWith } from "./review-report";
+import { reviewTarget } from "./review-requests";
+import { type Batch, Worker } from "./worker";
 
-const repos = [
-  "nihongo-renshuu",
-  "asaichi-coffee",
-  "spoty-stats",
-  "brave-video-downloader",
-];
+const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
 
 function explain(db: Queue["db"], sql: string, ...params: any[]) {
   return db
@@ -49,18 +44,10 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
        AND json_extract(data, '$.state') IN ('awaiting','checking','merging','closing')
      ORDER BY rowid DESC`,
   );
-  expect(activePlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX idx_batches_active_pending",
-  );
+  expect(activePlan.join(" ")).toContain("SEARCH batches USING INDEX idx_batches_active_pending");
 
-  const byIdPlan = explain(
-    q.db,
-    "SELECT data FROM batches WHERE id = ?",
-    "b1",
-  );
-  expect(byIdPlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX sqlite_autoindex_batches_1",
-  );
+  const byIdPlan = explain(q.db, "SELECT data FROM batches WHERE id = ?", "b1");
+  expect(byIdPlan.join(" ")).toContain("SEARCH batches USING INDEX sqlite_autoindex_batches_1");
 
   const pendingPlan = explain(
     q.db,
@@ -71,9 +58,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
      ORDER BY rowid DESC LIMIT 1`,
     "nihongo-renshuu",
   );
-  expect(pendingPlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX idx_batches_active_pending",
-  );
+  expect(pendingPlan.join(" ")).toContain("SEARCH batches USING INDEX idx_batches_active_pending");
 
   const supersededPlan = explain(
     q.db,
@@ -83,9 +68,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
        AND json_extract(data, '$.pr') IS NOT NULL`,
     "nihongo-renshuu",
   );
-  expect(supersededPlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX idx_batches_repo_state",
-  );
+  expect(supersededPlan.join(" ")).toContain("SEARCH batches USING INDEX idx_batches_repo_state");
 
   const quotaRecentPlan = explain(
     q.db,
@@ -122,9 +105,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     "spoty-stats",
   );
-  expect(feedbackPlan.join(" ")).toContain(
-    "SEARCH b USING INDEX idx_batches_repo_state",
-  );
+  expect(feedbackPlan.join(" ")).toContain("SEARCH b USING INDEX idx_batches_repo_state");
   expect(feedbackPlan.join(" ")).toContain(
     "SEARCH f USING COVERING INDEX sqlite_autoindex_feedback_1",
   );
@@ -138,9 +119,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     "spoty-stats",
   );
-  expect(activeReleasesPlan.join(" ")).toContain(
-    "SEARCH releases USING INDEX idx_releases_active",
-  );
+  expect(activeReleasesPlan.join(" ")).toContain("SEARCH releases USING INDEX idx_releases_active");
 
   const allActiveReleasesPlan = explain(
     q.db,
@@ -148,9 +127,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
      WHERE json_extract(data, '$.state') NOT IN ('done','skipped','failed','blocked')
      ORDER BY rowid DESC`,
   );
-  expect(allActiveReleasesPlan.join(" ")).toContain(
-    "USING INDEX idx_releases_active",
-  );
+  expect(allActiveReleasesPlan.join(" ")).toContain("USING INDEX idx_releases_active");
 
   const recentReleasesPlan = explain(
     q.db,
@@ -158,9 +135,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     12,
   );
-  expect(recentReleasesPlan.join(" ")).toContain(
-    "SEARCH releases USING INDEX idx_releases_repo",
-  );
+  expect(recentReleasesPlan.join(" ")).toContain("SEARCH releases USING INDEX idx_releases_repo");
   expect(recentReleasesPlan.join(" ")).not.toContain("TEMP B-TREE");
 
   const singleMetricPlan = explain(
@@ -183,9 +158,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     "spoty-stats",
   );
-  expect(multiMetricPlan.join(" ")).toContain(
-    "USING INDEX idx_metrics_updated",
-  );
+  expect(multiMetricPlan.join(" ")).toContain("USING INDEX idx_metrics_updated");
   expect(multiMetricPlan.join(" ")).not.toContain("TEMP B-TREE");
 });
 
@@ -261,9 +234,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   for (const b of batchFixtures) worker.save({ ...b }, b.state, b.message);
 
   // Mark one done batch as already having feedback sent.
-  q.db.exec(
-    "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
-  );
+  q.db.exec("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
   q.db.run("INSERT INTO feedback VALUES(?,?)", ["old-nihongo", "sent"]);
 
   // Seed >12 releases per repo plus a disabled repo.
@@ -321,26 +292,16 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   const baselineSelectors = enabledRepos
     .filter((repo) => worker.selectors.configured(repo))
     .map((repo) => worker.selectors.view(repo));
-  const baselineLimits = new Map(
-    baselineSelectors.map((s) => [s.repo, s.settings]),
-  );
+  const baselineLimits = new Map(baselineSelectors.map((s) => [s.repo, s.settings]));
   const { paused, caps } = worker.controls.read();
   const allBatches = worker.all();
   const baselineQuota = {
-    ...quota(
-      allBatches,
-      enabledRepos,
-      now,
-      worker.controls.read(),
-      worker.controls.stops(),
-    ),
+    ...quota(allBatches, enabledRepos, now, worker.controls.read(), worker.controls.stops()),
     activeRepos: allBatches
       .filter((b) => ["awaiting", "checking", "merging", "closing"].includes(b.state))
       .map((b) => b.repo),
   };
-  const baselineStopped = worker.controls
-    .stops()
-    .filter((s) => s === "*" || prRepos.includes(s));
+  const baselineStopped = worker.controls.stops().filter((s) => s === "*" || prRepos.includes(s));
   const baselineResolutions = new BlockResolutions(worker, panel.metrics);
   const { processing: baselineProcessing, turns } = processingFor({
     history: baselineHistory,
@@ -360,9 +321,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
       !row.draft &&
       !row.rejected &&
       row.base === "develop";
-    let reviewAction:
-      | { status: string; error?: string | null }
-      | undefined;
+    let reviewAction: { status: string; error?: string | null } | undefined;
     if (
       activeRow &&
       enabledRepos.includes(row.repo) &&
@@ -378,11 +337,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
           (recovery?.status === "queued" && recovery.sha === row.sha)
         ) {
           reviewAction = { status: "queued" };
-        } else if (
-          paused ||
-          worker.controls.stopped(row.repo) ||
-          caps[row.repo] === 0
-        ) {
+        } else if (paused || worker.controls.stopped(row.repo) || caps[row.repo] === 0) {
           reviewAction = { status: "paused" };
         } else {
           reviewAction = { status: "ready", error: request?.error };
@@ -465,9 +420,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   ).toEqual(expectedQuota);
 
   // Verify findPendingFeedback returns only enabled, done batches without feedback rows.
-  expect(worker.findPendingFeedback(enabledRepos).map((b) => b.id)).toEqual([
-    "old-spoty",
-  ]);
+  expect(worker.findPendingFeedback(enabledRepos).map((b) => b.id)).toEqual(["old-spoty"]);
   expect(worker.supersededPRs("nihongo-renshuu")).toEqual(new Set([104]));
   expect(releases.listActive(enabledRepos).map((r) => `${r.repo}:${r.version}`)).toEqual([
     "spoty-stats:v15",
@@ -560,9 +513,7 @@ test("large dataset worker tick executes zero full-table scans and stays bounded
   (q.db as any).prepare = origPrepare;
 
   // Every query against batches or releases must use an index (no full-table SCAN).
-  const batchOrReleaseSql = executedSql.filter((sql) =>
-    /\bFROM\s+(batches|releases)\b/i.test(sql),
-  );
+  const batchOrReleaseSql = executedSql.filter((sql) => /\bFROM\s+(batches|releases)\b/i.test(sql));
   expect(batchOrReleaseSql.length).toBeGreaterThan(0);
   expect(batchOrReleaseSql.length).toBeLessThan(40);
   for (const sql of new Set(batchOrReleaseSql)) {

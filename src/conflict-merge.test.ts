@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { maxBatchLines } from "./batch-limits";
-import { prepareConflict, applyConflict } from "./conflict-merge";
-import { ConflictModels, type Conflict } from "./conflict-model";
+import { applyConflict, prepareConflict } from "./conflict-merge";
+import { type Conflict, ConflictModels } from "./conflict-model";
 import { blobLimit } from "./equivalence";
-import { conflictAPI, type API } from "./github";
+import { type API, conflictAPI } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
 
@@ -38,14 +38,8 @@ function setup() {
     });
     return sha;
   }
-  const original = entry(
-    path,
-    blob("head\none\na\nb\nc\nd\ntwo\nx\ny\nz\nend\n"),
-  );
-  const source = entry(
-    path,
-    blob("head\nONE\na\nb\nc\nd\nTWO\nx\ny\nz\nfrom PR\n"),
-  );
+  const original = entry(path, blob("head\none\na\nb\nc\nd\ntwo\nx\ny\nz\nend\n"));
+  const source = entry(path, blob("head\nONE\na\nb\nc\nd\nTWO\nx\ny\nz\nfrom PR\n"));
   const dev = entry(path, blob("head\nuno\na\nb\nc\nd\ndos\nx\ny\nz\nend\n"));
   const other = entry("src/other.ts", blob("original"));
   const added = entry("src/new.ts", blob("new"));
@@ -102,8 +96,7 @@ function setup() {
       throw Error("unconfirmed");
     }
     if (route === "pulls/18") return pull;
-    if (route === "branches/develop")
-      return { name: "develop", commit: { sha: state.develop } };
+    if (route === "branches/develop") return { name: "develop", commit: { sha: state.develop } };
     if (route === "pulls/18/reviews?per_page=100") return state.reviews;
     if (route === `compare/${pull.base.sha}...${base}?per_page=1`)
       return {
@@ -136,9 +129,7 @@ function setup() {
             deletions: 3,
             sha: state.wrongBlob
               ? result
-              : blob(
-                  "head\nONE + uno\na\nb\nc\nd\nTWO + dos\nx\ny\nz\nfrom PR\n",
-                ),
+              : blob("head\nONE + uno\na\nb\nc\nd\nTWO + dos\nx\ny\nz\nfrom PR\n"),
           },
         ],
       };
@@ -163,8 +154,7 @@ function setup() {
       const id = route.split("/")[2].split("?")[0];
       return { sha: id, tree: trees[id], truncated: state.truncated };
     }
-    if (route.startsWith("git/blobs/"))
-      return state.missing ? {} : blobs.get(route.split("/")[2]);
+    if (route.startsWith("git/blobs/")) return state.missing ? {} : blobs.get(route.split("/")[2]);
     throw Error("Unexpected " + route);
   };
   const models = new ConflictModels({}, fetch);
@@ -174,8 +164,7 @@ function setup() {
     state.blocks = blocks;
     return { model: "gpt-6-luna", texts: state.texts };
   };
-  const prepare = () =>
-    prepareConflict(api, target, "luna", models, () => true);
+  const prepare = () => prepareConflict(api, target, "luna", models, () => true);
   return { api, prepare, state, pull, source, added, other, trees, blob };
 }
 
@@ -201,8 +190,7 @@ test("real git diff3 limits the model to conflicting lines and keeps independent
             type: "blob",
             mode: "100644",
             path,
-            content:
-              "head\nONE + uno\na\nb\nc\nd\nTWO + dos\nx\ny\nz\nfrom PR\n",
+            content: "head\nONE + uno\na\nb\nc\nd\nTWO + dos\nx\ny\nz\nfrom PR\n",
           },
         ],
       },
@@ -210,8 +198,7 @@ test("real git diff3 limits the model to conflicting lines and keeps independent
     {
       path: "git/commits",
       body: {
-        message:
-          "Resolve develop conflicts for #18\n\nStitch model: gpt-6-luna",
+        message: "Resolve develop conflicts for #18\n\nStitch model: gpt-6-luna",
         tree,
         parents: [sha, base],
       },
@@ -237,18 +224,14 @@ test("unsupported scope, incomplete evidence, unsafe refs and missing conflicts 
     expect(state.blocks).toEqual([]);
   }
   for (const alter of [
-    (s: ReturnType<typeof setup>) =>
-      (s.pull.head.repo.full_name = "someone/else"),
-    (s: ReturnType<typeof setup>) =>
-      s.state.reviews.push({ state: "CHANGES_REQUESTED" }),
+    (s: ReturnType<typeof setup>) => (s.pull.head.repo.full_name = "someone/else"),
+    (s: ReturnType<typeof setup>) => s.state.reviews.push({ state: "CHANGES_REQUESTED" }),
     (s: ReturnType<typeof setup>) => (s.state.missing = true),
     (s: ReturnType<typeof setup>) => (s.state.truncated = true),
-    (s: ReturnType<typeof setup>) =>
-      (s.added.path = ".github/workflows/test.yml"),
+    (s: ReturnType<typeof setup>) => (s.added.path = ".github/workflows/test.yml"),
     (s: ReturnType<typeof setup>) => (s.source.mode = "120000"),
     (s: ReturnType<typeof setup>) => (s.source.sha = s.blob("binary\0text")),
-    (s: ReturnType<typeof setup>) =>
-      (s.source.sha = s.blob("<<<<<<< pr\ninjected")),
+    (s: ReturnType<typeof setup>) => (s.source.sha = s.blob("<<<<<<< pr\ninjected")),
     (s: ReturnType<typeof setup>) => s.trees[base].shift(),
   ]) {
     const s = setup();
@@ -297,17 +280,13 @@ test("moving develop invalidates a proposal even if the PR metadata stays frozen
   pull.base.sha = fork;
   const proposal = await prepare();
   state.develop = "7".repeat(40);
-  await expect(applyConflict(api, target, proposal)).rejects.toThrow(
-    "Cambió el PR o develop",
-  );
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow("Cambió el PR o develop");
   expect(state.writes).toEqual([]);
   state.develop = base;
   state.beforeUpdate = () => {
     state.develop = "7".repeat(40);
   };
-  await expect(applyConflict(api, target, proposal)).rejects.toThrow(
-    "Cambió el PR o develop",
-  );
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow("Cambió el PR o develop");
   expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
 });
 
@@ -340,15 +319,11 @@ test("conflict diagnostics distinguish incomplete evidence, protected changes an
 
   const protectedChange = setup();
   protectedChange.added.path = ".github/workflows/test.yml";
-  await expect(protectedChange.prepare()).rejects.toThrow(
-    "flujos de trabajo protegidos",
-  );
+  await expect(protectedChange.prepare()).rejects.toThrow("flujos de trabajo protegidos");
 
   const large = setup();
   large.pull.additions = maxBatchLines;
-  await expect(large.prepare()).rejects.toThrow(
-    `máximo por lote es ${maxBatchLines}`,
-  );
+  await expect(large.prepare()).rejects.toThrow(`máximo por lote es ${maxBatchLines}`);
 
   const oversized = setup();
   Object.assign(oversized.source, { size: blobLimit + 1 });
@@ -358,17 +333,9 @@ test("conflict diagnostics distinguish incomplete evidence, protected changes an
 
   const deleted = setup();
   deleted.trees[base].shift();
-  await expect(deleted.prepare()).rejects.toThrow(
-    `${path} se eliminó en develop`,
-  );
+  await expect(deleted.prepare()).rejects.toThrow(`${path} se eliminó en develop`);
 
-  for (const { state } of [
-    incomplete,
-    protectedChange,
-    large,
-    oversized,
-    deleted,
-  ]) {
+  for (const { state } of [incomplete, protectedChange, large, oversized, deleted]) {
     expect(state.blocks).toEqual([]);
     expect(state.writes).toEqual([]);
   }
@@ -405,9 +372,7 @@ test("an unconfirmed branch update is attempted only once", async () => {
   const { api, prepare, state } = setup();
   state.uncertain = true;
   expect(await applyConflict(api, target, await prepare())).toBeUndefined();
-  expect(
-    state.writes.filter((w) => w.path.startsWith("git/refs/")),
-  ).toHaveLength(1);
+  expect(state.writes.filter((w) => w.path.startsWith("git/refs/"))).toHaveLength(1);
 });
 
 test("an unexpected blob in the generated tree prevents publication", async () => {
@@ -435,9 +400,7 @@ test("the manual client cannot merge, force-push, or target anything except the 
     await expect(api("branches/main")).rejects.toThrow();
     await expect(api("branches/develop", "PATCH", body)).rejects.toThrow();
     await expect(api("pulls/18/merge", "PUT", { sha })).rejects.toThrow();
-    await expect(
-      api("git/refs/heads/develop", "PATCH", body),
-    ).rejects.toThrow();
+    await expect(api("git/refs/heads/develop", "PATCH", body)).rejects.toThrow();
     await expect(api(ref + "x", "PATCH", body)).rejects.toThrow();
     await expect(api(ref, "PATCH", { ...body, force: true })).rejects.toThrow();
     await api(ref, "PATCH", body);

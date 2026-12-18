@@ -184,9 +184,7 @@ export class StitchLoops implements LoopAPI {
     let workspace = this.workspace(repo);
     // The orchestrator can have a Loop workspace without being a worker target.
     if (!workspace && repo === ownRepo) {
-      const candidates = (await this.list(repo, "", "workspaces")).filter((w) =>
-        matches(repo, w),
-      );
+      const candidates = (await this.list(repo, "", "workspaces")).filter((w) => matches(repo, w));
       if (candidates.length !== 1) throw new WrongProject();
       workspace = id(candidates[0].name, "workspaces");
     }
@@ -211,8 +209,7 @@ export class StitchLoops implements LoopAPI {
       const row = task(repo, base, t);
       const a = row.assessment && assessments.get(row.assessment);
       if (a && !t.title && a.title) row.title = a.title;
-      for (const k of [...row.insights, ...refs(a?.insights, base + "/insights")])
-        taken.add(k);
+      for (const k of [...row.insights, ...refs(a?.insights, base + "/insights")]) taken.add(k);
       return row;
     });
     const solutions: Solution[] = [];

@@ -1,34 +1,22 @@
-import { pcWait } from "./pc-ci";
-import { retryWait } from "./ci-retry";
 import { changesRequested, includesRevision, inspectSource } from "./candidate";
+import { retryWait } from "./ci-retry";
 import type { API } from "./github";
+import { pcWait } from "./pc-ci";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
 import { oid } from "./review-patch";
-import {
-  blockedReview,
-  mismatchedSession,
-  rejectionLabel,
-} from "./review-report";
+import { blockedReview, mismatchedSession, rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
 export type Resolution = {
   pr: number;
   sha?: string;
-  status:
-    | "queued"
-    | "sensitive"
-    | "waiting"
-    | "skipped"
-    | "sent"
-    | "observing"
-    | "discarded";
+  status: "queued" | "sensitive" | "waiting" | "skipped" | "sent" | "observing" | "discarded";
   reason: string;
   next?: string;
 };
 
-export const held = (b: Batch) =>
-  ["hold", "recovering", "waiting", "observing"].includes(b.state);
+export const held = (b: Batch) => ["hold", "recovering", "waiting", "observing"].includes(b.state);
 
 // A held source reserves its PR number across revisions until reconciled.
 // History is newest first. A sibling may already have a separate attempt.
@@ -39,8 +27,7 @@ export function reservations(history: Batch[], repo: string) {
     for (const { pr } of batch.items) {
       if (reserved.has(pr)) continue;
       const released = batch.recovery?.some(
-        (r) =>
-          r.pr === pr && ["skipped", "sent", "discarded"].includes(r.status),
+        (r) => r.pr === pr && ["skipped", "sent", "discarded"].includes(r.status),
       );
       if (!released) reserved.set(pr, batch);
     }
@@ -70,10 +57,8 @@ export function approvedOriginalCI(b: Batch, sha: string) {
 export function staleApproval(b: Batch, sha: string) {
   if (b.message === baseChangedDuringCI) return approvedOriginalCI(b, sha);
   const stale = b.reason
-    ? b.reason.code === "inputs_changed" ||
-      b.reason.code === "candidate_or_inputs_stale"
-    : b.message === "Inputs changed" ||
-      b.message === "Candidate or inputs stale";
+    ? b.reason.code === "inputs_changed" || b.reason.code === "candidate_or_inputs_stale"
+    : b.message === "Inputs changed" || b.message === "Candidate or inputs stale";
   return (
     stale &&
     b.reviewVerdict === "ok" &&
@@ -86,22 +71,13 @@ export function staleApproval(b: Batch, sha: string) {
 }
 
 export function canRefreshBase(b: Batch, sha: string, base: string) {
-  return (
-    staleApproval(b, sha) &&
-    oid.test(b.base_sha) &&
-    b.base_sha !== base &&
-    oid.test(base)
-  );
+  return staleApproval(b, sha) && oid.test(b.base_sha) && b.base_sha !== base && oid.test(base);
 }
 // A stale approval needs an entirely new review. Other recoveries still
 // need to isolate the failed source or replace a specific integration PR.
 export function groupableRecovery(b: Batch, sha: string) {
   return (
-    staleApproval(b, sha) &&
-    !b.previous_pr &&
-    !b.sourceFailures?.length &&
-    !b.astra &&
-    !b.proof
+    staleApproval(b, sha) && !b.previous_pr && !b.sourceFailures?.length && !b.astra && !b.proof
   );
 }
 export function recoveryState(rows: Resolution[]) {
@@ -125,8 +101,7 @@ export function recheckExisting(b: Batch) {
   if (
     !b.pr &&
     b.session &&
-    (b.reason?.code === "result_timeout" ||
-      (!b.reason && b.message === "No result after 1h"))
+    (b.reason?.code === "result_timeout" || (!b.reason && b.message === "No result after 1h"))
   )
     return true;
   if (!b.pr) return false;
@@ -155,11 +130,9 @@ export function recheckExisting(b: Batch) {
 function canReplace(b: Batch) {
   if (!b.pr) return true;
   if (b.reason)
-    return [
-      "ci_failed_twice",
-      "candidate_or_inputs_stale",
-      "inputs_changed",
-    ].includes(b.reason.code);
+    return ["ci_failed_twice", "candidate_or_inputs_stale", "inputs_changed"].includes(
+      b.reason.code,
+    );
   return [
     "CI failed twice",
     "Candidate or inputs stale",
@@ -169,8 +142,7 @@ function canReplace(b: Batch) {
 }
 export async function integrationReady(api: API, b: Batch, prior?: Batch) {
   if (b.direct?.ci?.pending) return false;
-  if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
-    return false;
+  if (b.previous_pr && (await changesRequested(api, b.previous_pr))) return false;
   // A session lost while fixing a previous integration is still a CI
   // repair. Only resume a known single-source attempt against its exact PR.
   if (b.message === mismatchedSession && b.previous_pr) {
@@ -215,9 +187,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
     p.base?.ref === "develop" &&
     p.head?.repo?.full_name === fullName(b.repo) &&
     (b.direct
-      ? p.head.ref === b.direct.branch &&
-        !p.auto_merge &&
-        !p.labels?.some(rejectionLabel)
+      ? p.head.ref === b.direct.branch && !p.auto_merge && !p.labels?.some(rejectionLabel)
       : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
     !(await changesRequested(api, b.pr))
   );
@@ -255,9 +225,7 @@ export function recoverable(b: Batch) {
       !b.pr &&
       !b.reviewVerdict &&
       (!b.previous_pr ||
-        (b.attempt === 2 &&
-          b.items.length === 1 &&
-          b.previous_pr !== b.items[0].pr))
+        (b.attempt === 2 && b.items.length === 1 && b.previous_pr !== b.items[0].pr))
     );
   return (
     [
@@ -289,18 +257,14 @@ export function recoveryUsed(
   sha: string,
   freshBase?: string,
 ) {
-  const badSession =
-    parent.message === mismatchedSession && includesRevision(parent, pr, sha);
+  const badSession = parent.message === mismatchedSession && includesRevision(parent, pr, sha);
   return history.some((x) => {
     if (x.repo !== parent.repo || !includesRevision(x, pr, sha)) return false;
     if (badSession)
       return (
-        x.id !== parent.id &&
-        (x.message === mismatchedSession || x.isolatedFrom === parent.id)
+        x.id !== parent.id && (x.message === mismatchedSession || x.isolatedFrom === parent.id)
       );
-    const retried =
-      x.isolatedFrom ||
-      x.items.some((i) => i.pr === pr && i.queuedReview?.parent);
+    const retried = x.isolatedFrom || x.items.some((i) => i.pr === pr && i.queuedReview?.parent);
     return !!retried && (!freshBase || x.base_sha === freshBase);
   });
 }
@@ -329,16 +293,10 @@ export async function unchangedOpusBlock(
     };
 }
 
-async function assess(
-  api: API,
-  b: Batch,
-  history: Batch[],
-  pr: number,
-): Promise<Resolution> {
+async function assess(api: API, b: Batch, history: Batch[], pr: number): Promise<Resolution> {
   const original = b.items.find((i) => i.pr === pr)!;
   const source = await inspectSource(api, b.repo, pr);
-  if ("reason" in source)
-    return { pr, status: source.status, reason: source.reason };
+  if ("reason" in source) return { pr, status: source.status, reason: source.reason };
   const item = source.item;
   const sha = item.head_sha;
   const same = includesRevision(b, pr, sha);
@@ -359,9 +317,7 @@ async function assess(
       status: "sensitive",
       reason: "Cambio de datos o backend de gran tamaño. Requiere inspección.",
     };
-  const prior = history.filter(
-    (x) => x.repo === b.repo && includesRevision(x, pr, sha),
-  );
+  const prior = history.filter((x) => x.repo === b.repo && includesRevision(x, pr, sha));
   if (prior.some((x) => x.state === "done"))
     return {
       pr,
@@ -374,12 +330,8 @@ async function assess(
   const approvedSibling =
     !b.session &&
     b.primaryReviews?.some((r) => r.verdict !== "ok") &&
-    b.primaryReviews.some(
-      (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
-    );
-  const base = staleApproval(b, sha)
-    ? (await api("branches/develop")).commit.sha
-    : undefined;
+    b.primaryReviews.some((r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok");
+  const base = staleApproval(b, sha) ? (await api("branches/develop")).commit.sha : undefined;
   const refresh = base && canRefreshBase(b, sha, base);
   if (
     (base && !refresh) ||
@@ -391,8 +343,7 @@ async function assess(
       pr,
       sha,
       status: "waiting",
-      reason:
-        "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+      reason: "Se espera una nueva revisión del PR para evitar repetir una sesión.",
     };
   if (await changesRequested(api, pr))
     return {
@@ -427,22 +378,15 @@ export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
   const ready = await integrationReady(
     api,
     b,
-    b.previous_pr
-      ? history.find((x) => x.repo === b.repo && x.pr === b.previous_pr)
-      : undefined,
+    b.previous_pr ? history.find((x) => x.repo === b.repo && x.pr === b.previous_pr) : undefined,
   );
   for (const { pr } of b.items) {
     const previous = b.recovery?.find((x) => x.pr === pr);
-    if (
-      previous &&
-      ["sent", "skipped", "observing", "discarded"].includes(previous.status)
-    ) {
+    if (previous && ["sent", "skipped", "observing", "discarded"].includes(previous.status)) {
       rows.push(previous);
       continue;
     }
-    const next = newer.find(
-      (x) => x.repo === b.repo && x.items.some((i) => i.pr === pr),
-    );
+    const next = newer.find((x) => x.repo === b.repo && x.items.some((i) => i.pr === pr));
     if (next) {
       rows.push({
         pr,

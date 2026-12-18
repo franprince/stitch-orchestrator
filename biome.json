@@ -1,0 +1,298 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "ignoreUnknown": true,
+    "includes": ["**", "!bun.lock"]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "complexity": {
+        "noImportantStyles": "off"
+      },
+      "style": {
+        "noDescendingSpecificity": "off",
+        "noNonNullAssertion": "off",
+        "useTemplate": "off"
+      },
+      "suspicious": {
+        "noExplicitAny": "off"
+      }
+    }
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "semicolons": "always"
+    }
+  },
+  "css": {
+    "formatter": {
+      "enabled": true
+    },
+    "linter": {
+      "enabled": true
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["src/ui/batch-map.js"],
+      "javascript": {
+        "globals": [
+          "active",
+          "batchStage",
+          "button",
+          "cliDescription",
+          "div",
+          "el",
+          "icon",
+          "join",
+          "levels",
+          "link",
+          "modelName",
+          "nodeStatus",
+          "otherPRs",
+          "plural",
+          "progress",
+          "reviewModels",
+          "selection",
+          "sourceLabel",
+          "span",
+          "stages",
+          "verdictKey",
+          "verdicts"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/loops.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "ago",
+          "badge",
+          "button",
+          "data",
+          "date",
+          "div",
+          "el",
+          "fields",
+          "githubRepo",
+          "healthDetail",
+          "icon",
+          "link",
+          "notice",
+          "refresh",
+          "selectedRepo",
+          "showDetail",
+          "span",
+          "time"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/selector.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "button",
+          "data",
+          "div",
+          "el",
+          "healthDetail",
+          "reviewModels",
+          "showDetail"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/processing.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "batchDetail",
+          "batchStage",
+          "button",
+          "byBatch",
+          "data",
+          "displayList",
+          "div",
+          "el",
+          "icon",
+          "loose",
+          "overview",
+          "page",
+          "plural",
+          "span",
+          "time"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/resolution.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "batchDetail",
+          "button",
+          "byBatch",
+          "byPR",
+          "data",
+          "div",
+          "el",
+          "icon",
+          "key",
+          "link",
+          "modelLabel",
+          "notice",
+          "refresh",
+          "showDetail",
+          "span",
+          "updateCsrf",
+          "verdictLabel"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/conflicts.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "button",
+          "data",
+          "displayList",
+          "div",
+          "el",
+          "fields",
+          "githubRepo",
+          "icon",
+          "link",
+          "refresh",
+          "reviewModels",
+          "showDetail",
+          "span",
+          "updateCsrf"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/unblock.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "batchMatches",
+          "button",
+          "byPR",
+          "conflictModelSelect",
+          "conflictPreview",
+          "data",
+          "div",
+          "el",
+          "icon",
+          "key",
+          "link",
+          "openPR",
+          "refresh",
+          "reviewModels",
+          "showDetail",
+          "span",
+          "updateCsrf"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/panel.js"],
+      "javascript": {
+        "globals": [
+          "batchMap",
+          "batchSources",
+          "canUnblock",
+          "conflictAction",
+          "createLoopPanel",
+          "data",
+          "discardedSource",
+          "latestBatches",
+          "mapReason",
+          "processingFilter",
+          "processingInfo",
+          "processingOptions",
+          "processingStates",
+          "renderTurns",
+          "requestedProcessing",
+          "resolutionAction",
+          "reviewNode",
+          "selectorDetail",
+          "unblockDialog"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    }
+  ]
+}
