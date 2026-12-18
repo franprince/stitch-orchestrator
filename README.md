@@ -12,6 +12,18 @@ Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado públic
 - Solo se integra en develop con SHA comprobado, check requerido exitoso, estado clean y sin revisiones que pidan cambios. Se vuelven a comprobar las fuentes antes del squash y antes de cerrar cada PR original. GitHub no ofrece una transacción atómica para esas operaciones. La recuperación automática separa los PRs de un lote en pausa. Un PR de integración pendiente bloquea nuevos lotes del mismo repo salvo cuando se verifica que corresponde al intento que se está reemplazando. Los PRs reemplazados se conservan para diagnóstico.
 - La CLI bun run sync y bun run review conserva el piloto individual sin escritura de ramas. No usar simultáneamente con el worker.
 
+## Corrección de CI
+
+El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de abrir el PR de integración y antes del merge.
+
+Si el fallo ya existe al armar el lote, Opus recibe el PR por separado sin esperar una hora. Si aparece después, el lote pasa a **Corrección en cola** y conserva los SHA y los límites de sesiones. El pedido de corrección mantiene `mode=batch` y añade `ci_fix` con la instrucción y los PRs, SHA, ejecuciones, intentos y enlaces afectados en `source_failures`. Para corregir el CI de una integración también se conserva `previous_pr`. Los logs no se incluyen en el pedido.
+
+La corrección debe cambiar el parche dentro del alcance original. Si la solución exige otros archivos, la rutina debe devolver `blocked`. Un cambio de SHA o de numeración de líneas por sí solo no cuenta como corrección. Solo se da por atendido el intento de CI de origen enviado a Opus. Un nuevo fallo frena la integración otra vez. Siempre se exige CI exitoso sobre el candidato.
+
+En modo `codex`, la CLI revisa el parche corregido. En modo `github`, un fallo de CI también interrumpe la espera de una revisión remota. Después de comprobar la corrección de Opus, el worker exige las revisiones del SHA de cada PR original antes de abrir el PR de integración.
+
+El panel muestra **Corrigiendo CI** mientras trabaja Opus. El detalle del lote enlaza la ejecución de origen. **Revisión OK** indica el veredicto de código. El resultado de CI figura en el paso de integración.
+
 ## Alta de un proyecto
 
 El alta se inicia al incluir un nuevo repo de franprince en ENABLED_REPOS y BATCH_REPOS de stitch-worker en Dokploy y redesplegar. Si se omite BATCH_REPOS se usa ENABLED_REPOS. Un BATCH_REPOS vacío pausa el procesamiento. Dar acceso al token por sí solo no habilita el repo. Los nombres admiten minúsculas, números y guiones. Se aceptan también franprince/nombre y la URL de GitHub. El propio orquestador queda excluido. Para Brave se conserva la clave brave-video-downloader en SQLite y Dokploy y se usa video-downloader-plugin en GitHub.
@@ -113,7 +125,8 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 - Los filtros de **revisor principal** y **veredicto** usan la decisión individual si hay revisión por CLI. En los demás lotes usan la rutina y su resultado. En el detalle podés ver si intervino Opus. Un bloqueo confirmado cuenta como revisión. El CI, las pausas y las decisiones de GitHub se muestran por separado.
 - En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático.
 - **Pull requests** abre **Sin integrar**, que incluye los PRs cerrados sin merge. **Integrados** reúne los PRs que GitHub marca como integrados y los que se integraron por lote con el mismo SHA. También podés abrir esta lista desde el contador de PRs integrados de **Resumen**.
-- Con Loops habilitado, elegí `stitch-orchestrator` en el selector de **Pull requests** o **Resumen** para consultar sus PRs. Aparecen como **Solo lectura**. El worker los sincroniza sin habilitar revisiones, lotes, merges ni releases para el propio orquestador.
+- Con Loops habilitado, elegí `stitch-orchestrator` en **Pull requests** o **Resumen → Sin lote**. En la fila o el detalle del PR, elegí **Pedir a Codex**, comprobá el commit y confirmá con **Pedir revisión**. Se publica `@codex review` en GitHub y se usa el cupo de Codex. El merge es manual. Estos pedidos no crean lotes, ramas ni releases, y el worker nunca cierra el PR.
+- La revisión del orquestador requiere un PR abierto de `stitch/` del mismo repo hacia `develop`, sin borrador, rechazo ni auto-merge activo. Admite conflictos. Se respetan las pausas y se vuelve a verificar la punta antes del comentario. **Ver solicitud** abre el comentario enviado. El resultado del bot para el mismo SHA aparece en la siguiente sincronización. Si el envío queda sin confirmar, revisá GitHub antes de intervenir. El panel no repite el pedido para ese SHA.
 - **Filtros → Estado del PR → Con conflictos** muestra los PRs abiertos para los que GitHub informó un conflicto con la base en la última sincronización. También está disponible en **Sin lote**. El estado puede cambiar con la base aunque el SHA del PR siga igual. La clasificación y el veredicto del lote conservan los datos de ese intento.
 - **Nueva revisión** permite revisar un PR por separado desde la lista o el detalle del PR o lote. Verificá el commit y elegí **Encolar revisión**. El pedido queda en SQLite y despierta al worker. No espera la hora de agrupación automática. Respeta pausas, turnos, cupos y releases en curso. Cada envío consume una sesión y puede terminar en una integración en `develop` si pasa los controles habituales.
 - El botón se habilita para PRs abiertos de proyectos con lotes activos, sin rechazo ni borrador y con destino `develop`. Permite repetir un fallo recuperable, incluso después de la recuperación automática. No duplica revisiones pendientes ni reemplaza sesiones inciertas o inspecciones obligatorias. Antes de enviar, el worker vuelve a validar el PR y el SHA solicitados en GitHub. Si cambió el commit, el pedido no se traslada al nuevo.
@@ -124,6 +137,16 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 Para probar la interfaz en [localhost](http://127.0.0.1:3181/dashboard), ejecutá `bun run preview`. Usa datos de ejemplo en memoria, sin OAuth, sin consultas a GitHub y sin iniciar el worker. Las releases se simulan hasta que se cierra el proceso. La demo queda fuera de la imagen de producción.
 
 ## Modelo de revisión por lote
+
+### Piloto de Codex Cloud y Claude por GitHub
+
+Para el propio orquestador se usa únicamente el comando manual de Codex en GitHub. Requiere la integración de Codex en el repo y permiso del token para comentar en sus PRs. El botón no necesita las rutinas de Claude ni la configuración de lotes que se describe a continuación. Mantené `stitch-orchestrator` fuera de `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS`.
+
+La opción por proyecto `NIHONGO_RENSHUU_REVIEW_MODE=github` usa la API de GitHub y rutinas remotas de Claude. El servidor no necesita las CLI. La opción queda desactivada por defecto. Para comprobar qué haría sin publicar nada, ejecutá en local `bun --no-env-file run review:cloud nihongo-renshuu 274 271`. El diagnóstico solo hace GET a GitHub y requiere `gh` autenticado en tu equipo.
+
+El worker solo escribe `@codex review` cuando el clasificador elige Codex y todavía falta una review del bot para ese SHA. Haiku revisa los cambios simples. Los comentarios de revisión existentes de Codex también se tienen en cuenta en PRs asignados a Haiku. Opus comprueba las propuestas de bloqueo. El panel distingue el revisor principal, el resultado de GitHub y la integración.
+
+Consultá la [configuración y el protocolo de las rutinas](tools/cloud-review.md) antes de activarlo. Es importante desactivar las revisiones automáticas de Codex en GitHub para que los eventos del repositorio no disparen revisiones adicionales.
 
 ### Opción por proyecto con Codex CLI
 

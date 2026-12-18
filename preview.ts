@@ -230,6 +230,24 @@ addPR(2, 264, now - 5 * minute, "OPEN", false);
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
+panel.codex.client =
+  (num) =>
+  async (path, method = "GET") => {
+    if (method === "POST") return { id: 1, body: "@codex review" };
+    if (path !== "pulls/" + num) return [];
+    return {
+      number: num,
+      state: "open",
+      draft: false,
+      labels: [],
+      base: { ref: "develop" },
+      head: {
+        ref: "stitch/demo",
+        sha: sha(ownRepo + num),
+        repo: { full_name: "franprince/" + ownRepo },
+      },
+    };
+  };
 const fixtures = new Map<string, Board>();
 const examples = [
   [
@@ -381,6 +399,13 @@ const server = Bun.serve({
             );
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
+      if (pathname === "/dashboard/codex-review") {
+        const result = await panel.requestCodexReview(form, () => true);
+        return Response.json(
+          { ...result, csrf },
+          { status: result.result === "sent" ? 200 : 409 },
+        );
+      }
       if (pathname === "/dashboard/review") {
         const result = panel.requestReview(form);
         return Response.json(
