@@ -82,6 +82,87 @@ test("private data and manual releases require authentication, same origin and C
   expect((await send("/release", data)).status).toBe(403);
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
+test("only an authenticated owner can queue one review of the displayed commit", async () => {
+  const { panel, send, login } = setup();
+  const sha = "a".repeat(40);
+  const row = {
+    repo,
+    num: 24,
+    sha,
+    state: "OPEN",
+    base: "develop",
+    updated: "2026-12-18",
+    draft: false,
+    conflict: true,
+    rejected: false,
+  };
+  const save = (fields = {}) =>
+    panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      row.num,
+      JSON.stringify({ ...row, ...fields }),
+    ]);
+  save();
+  const form = { repo, pr: "24", sha, csrf: "", batch: "" };
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  expect((await send("/review", form)).status).toBe(403);
+  await login();
+  form.csrf = (await (await send("/data")).json()).csrf;
+  expect((await send("/review", form, "null")).status).toBe(403);
+  expect((await send("/review", { ...form, csrf: "bad" })).status).toBe(403);
+  panel.batchRepos = [repo];
+  for (const invalid of [
+    { pr: "0" },
+    { pr: "24.0" },
+    { sha: "a" },
+    { repo: "spoty-stats" },
+  ])
+    expect((await send("/review", { ...form, ...invalid })).status).toBe(400);
+  for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }, { batch: "old" }])
+    expect((await send("/review", { ...form, ...stale })).status).toBe(409);
+  for (const fields of [
+    { draft: true },
+    { state: "CLOSED" },
+    { state: "MERGED" },
+    { base: "main" },
+    { rejected: true },
+  ]) {
+    save(fields);
+    expect((await send("/review", form)).status).toBe(409);
+  }
+  save();
+  const change = (s: string) =>
+    panel.worker.controls.change(new URLSearchParams(s), [repo]);
+  change("action=pause&revision=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=resume&revision=1&limit=6&cap." + repo + "=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=save&revision=2&limit=6&cap." + repo + "=");
+  change("action=stop&scope=" + repo + "&revision=3");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=start&scope=" + repo + "&revision=4");
+  expect(wakes).toBe(0);
+  expect(panel.worker.requests.pending(repo)).toEqual([]);
+  const response = await send("/review", form);
+  expect(response.headers.get("content-type")).toContain("application/json");
+  const { csrf, result } = await response.json();
+  expect(result).toBe("queued");
+  expect((await send("/review", form)).status).toBe(403);
+  expect((await send("/review", { ...form, csrf })).status).toBe(409);
+  expect(wakes).toBe(1);
+  expect(panel.worker.all()).toEqual([]);
+  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([
+    { repo, num: 24, sha },
+  ]);
+  expect(panel.snapshot(csrf).rows[0]).toMatchObject({
+    conflict: true,
+    reviewAction: { status: "queued" },
+  });
+});
+
 test("updated refs, reviews and rejected PRs use independent signals", () => {
   const p = {
     headRefOid: "123",
@@ -639,6 +720,7 @@ function createPanelHarness(
     "clearTimeout",
     "setInterval",
     "batchMap",
+    "createLoopPanel",
     `${panelSource}
     return {
       refresh,
@@ -673,6 +755,7 @@ function createPanelHarness(
     opts.manualTimers ? fakeClearTimeout : clearTimeout,
     () => 0,
     () => makeElement(),
+    () => ({ reset() {}, display() {}, load: async () => {} }),
   );
 
   return {
@@ -780,6 +863,7 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     ],
     worker: { healthy: true, updated: now - 60000 },
     repos: [repo, "spoty-stats"],
+    loopRepos: [],
     publish: [repo],
     releases: [],
     csrf: "csrf-token-1",
@@ -960,17 +1044,39 @@ test("displayList() hoists DOM filter reads out of .filter() and preserves exact
   h.api.displayList();
   expect(h.elements.get("count").textContent).toBe("1–1 de 1 PR");
 
-  // Combined review + model + verdict + level + base filters on PR list.
+  // Combined review + model + verdict + level + base filters on unmerged PR list (#prs).
   h.elements.get("search").value = "";
   h.elements.get("model").value = "opus";
-  h.elements.get("verdict").value = "ok";
+  h.elements.get("verdict").value = "blocked";
   h.elements.get("level").value = "standard";
   h.elements.get("base").value = "develop";
   h.api.displayList();
-  const expectedPRs = rows.filter((r) => {
+  const expectedUnmerged = rows.filter((r) => {
     const b = batches.find((x) => x.id === r.batchId);
     const item = b ? b.items.find((x) => x.pr === r.num && x.sha === r.sha) : r;
     return (
+      !r.integrated &&
+      (b?.review?.model || "unknown") === "opus" &&
+      (b?.verdict || "unknown") === "blocked" &&
+      ((item as any)?.classification?.level || (item as any)?.preliminary?.level || "unknown") ===
+        "standard" &&
+      r.base === "develop"
+    );
+  });
+  expect(expectedUnmerged.length).toBeGreaterThan(0);
+  expect(h.elements.get("count").textContent).toContain(
+    "de " + expectedUnmerged.length + (expectedUnmerged.length === 1 ? " PR" : " PRs"),
+  );
+
+  // Same filters with verdict="ok" on integrated PR list (#prs-integrados).
+  h.location.hash = "#prs-integrados";
+  h.elements.get("verdict").value = "ok";
+  h.api.displayList();
+  const expectedIntegrated = rows.filter((r) => {
+    const b = batches.find((x) => x.id === r.batchId);
+    const item = b ? b.items.find((x) => x.pr === r.num && x.sha === r.sha) : r;
+    return (
+      r.integrated &&
       (b?.review?.model || "unknown") === "opus" &&
       (b?.verdict || "unknown") === "ok" &&
       ((item as any)?.classification?.level || (item as any)?.preliminary?.level || "unknown") ===
@@ -978,8 +1084,9 @@ test("displayList() hoists DOM filter reads out of .filter() and preserves exact
       r.base === "develop"
     );
   });
+  expect(expectedIntegrated.length).toBeGreaterThan(0);
   expect(h.elements.get("count").textContent).toContain(
-    "de " + expectedPRs.length + (expectedPRs.length === 1 ? " PR" : " PRs"),
+    "de " + expectedIntegrated.length + (expectedIntegrated.length === 1 ? " PR" : " PRs"),
   );
 
   // Batch view filtering with stage + search query.
@@ -1045,3 +1152,101 @@ test("#search input debounces displayList() by 150ms and cancels pending timers 
   expect(h.api.getSearchTimer()).toBeNull();
 });
 
+test("only a same-origin owner can queue Loop tasks or update settings, including the Loop-only project", async () => {
+  const { panel, send, login } = setup();
+  const { Loops } = await import("./loops");
+  const { ownRepo } = await import("./loop-api");
+  const example = {
+    id: "option",
+    key: "key",
+    insights: ["i"],
+    title: "private solution",
+    goals: ["g"],
+    updated: 1,
+    summary: "example",
+    problem: "problem",
+  };
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "private-workspace",
+        goals: [{ id: "g", title: "goal" }],
+        solutions: [example],
+        tasks: [],
+      }),
+      check: async () => true,
+      start: async () => {
+        throw Error("Must not start from the HTTP handler");
+      },
+    },
+    (r) => panel.worker.controls.stopped(r),
+    panel.metrics,
+  );
+  await panel.loops.tick();
+  expect((await send("/loops")).status).toBe(401);
+  await login();
+  const snapshot = await (await send("/data")).json();
+  expect(snapshot.repos).not.toContain(ownRepo);
+  expect(snapshot.publish).not.toContain(ownRepo);
+  expect(snapshot.loopRepos).toEqual([ownRepo]);
+  expect(JSON.stringify(snapshot)).not.toContain("private solution");
+  const resp = await send("/loops");
+  expect(resp.headers.get("cache-control")).toContain("no-store");
+  const text = await resp.text();
+  expect(text).toContain("private solution");
+  expect(text).not.toContain("private-workspace");
+  const form = {
+    csrf: snapshot.csrf,
+    revision: "0",
+    action: "start",
+    pick: "key",
+    confirm: "1",
+  };
+  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(
+    403,
+  );
+  expect((await send("/loops", { ...form, csrf: "bad" })).status).toBe(403);
+  expect((await send("/loops", { ...form, confirm: "0" })).status).toBe(400);
+  expect(
+    (await send("/loops", { ...form, pick: "other-workspace" })).status,
+  ).toBe(409);
+  const response = await (await send("/loops", form)).json();
+  expect(response.result).toBe("queued");
+  expect(response.board.projects[0].tasks[0].state).toBe("PENDING");
+  expect((await send("/loops", form)).status).toBe(403);
+  const settings = {
+    csrf: response.csrf,
+    action: "settings",
+    confirm: "settings",
+    revision: "0",
+    limit: "2",
+  };
+  expect((await send("/loops", { ...settings, limit: "0" })).status).toBe(400);
+  const updated = await (await send("/loops", settings)).json();
+  expect(updated.board.limit).toBe(2);
+  expect(
+    (await send("/loops", { ...settings, csrf: updated.csrf })).status,
+  ).toBe(409);
+  expect(
+    (
+      await send("/release", {
+        csrf: updated.csrf,
+        repo: ownRepo,
+        confirm: ownRepo,
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await send("/worker", {
+        csrf: updated.csrf,
+        action: "stop",
+        scope: ownRepo,
+        revision: "0",
+      })
+    ).status,
+  ).toBe(303);
+  expect(panel.loops.view().projects[0].paused).toBeTrue();
+});
