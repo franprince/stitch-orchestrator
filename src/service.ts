@@ -7,7 +7,7 @@ import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy } from "./policy";
 import { builtins, Queue, type Repo, targets } from "./queue";
-import { Releases } from "./releases";
+import { publishing, Releases } from "./releases";
 import { feedback, workspaceKey } from "./stitch";
 import { Worker } from "./worker";
 
@@ -177,13 +177,9 @@ if (cmd === "release") {
             releaseRepos.includes(x.repo) &&
             !stopped(x.repo),
         );
-        const publishing = new Set(
-          current
-            .filter((x) => ["creating", "checking", "merging"].includes(x.state))
-            .map((x) => x.repo),
-        );
+        const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
         await worker.tick(
-          batches.filter((r) => !publishing.has(r)),
+          batches.filter((r) => !publishingRepos.has(r)),
           batches,
         );
         panel.lastTick = Date.now();

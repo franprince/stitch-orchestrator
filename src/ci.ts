@@ -124,10 +124,43 @@ export async function sourceCI(
   return { pr, head_sha, run_id: run.id, run_attempt: attempt };
 }
 
-export async function actionsGate(x: RunTarget & { start: number }, api: API) {
+// A skipped run for this same SHA is normal before the worker requests CI.
+// An old successful run (including a rerun of it) cannot approve a new attempt.
+export async function runCursor(x: RunTarget & { pr: number }, api: API) {
+  const run = await latestRun(x, api);
+  if (!run) return 0;
+  if (run === "blocked" || !Number.isSafeInteger(run.id) || run.id < 1) return "blocked";
+  if (run.status !== "completed") return "waiting";
+  if (run.conclusion === "failure") return "failed";
+  if (!["success", "skipped"].includes(run.conclusion)) return "blocked";
+  return run.id as number;
+}
+
+export async function actionsGate(
+  x: RunTarget & {
+    start: number;
+    original?: { pr: number; base: string; after: number };
+  },
+  api: API,
+) {
   const run = await latestRun(x, api);
   if (run === "blocked") return "blocked";
   if (run?.status !== "completed") return "waiting";
+  if (x.original) {
+    const { pr, base, after } = x.original;
+    if (!Number.isSafeInteger(run.id) || run.id <= after) return "waiting";
+    if (
+      run.head_repository?.full_name !== fullName(x.repo) ||
+      !run.pull_requests?.some(
+        (p: any) =>
+          p.number === pr &&
+          p.base?.ref === "develop" &&
+          p.base.sha === base &&
+          p.head?.sha === x.sha,
+      )
+    )
+      return "blocked";
+  }
   if (run.conclusion === "failure") return "failed";
   if (run.conclusion !== "success") return "blocked";
   const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");

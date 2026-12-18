@@ -62,6 +62,8 @@ function sandbox(items = [code]) {
           : [],
       };
     if (p.startsWith("pulls?state=all")) return [];
+    if (p.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (/^issues\/\d+\/comments\?per_page=100$/.test(p)) return issues;
     if (p.startsWith("git/matching-refs/heads/")) {
       const ref = p.slice("git/matching-refs/".length);

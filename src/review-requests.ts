@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { held, recoverable } from "./auto-recovery";
+import { includesRevision } from "./candidate";
 import type { Repo } from "./queue";
 import type { Batch } from "./worker";
 
@@ -9,10 +10,7 @@ export type ReviewRequest = { repo: Repo; num: number; sha: string };
 // uncertain dispatches, inspections, and the original integration candidate.
 export function reviewTarget(history: Batch[], { repo, num, sha }: ReviewRequest) {
   const prior = history.filter((b) => b.repo === repo && b.items.some((i) => i.pr === num));
-  if (
-    prior.some((b) => b.state === "done" && b.items.some((i) => i.pr === num && i.head_sha === sha))
-  )
-    return;
+  if (prior.some((b) => b.state === "done" && includesRevision(b, num, sha))) return;
   const last = prior[0];
   if (!last || last.state === "done") return { parent: undefined };
   if (!held(last) || !recoverable(last)) return;

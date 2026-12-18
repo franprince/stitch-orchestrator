@@ -269,6 +269,15 @@ export async function reviewsUnchanged(b: Batch, api: API) {
       return false;
     const current = await githubFeedback(api, item);
     if (current.requested || current.digest !== job.feedback.digest) return false;
+    // Keep the primary vote pinned to its input and also check new feedback
+    // on the correction now visible on the same PR.
+    if (b.direct && b.head && b.head !== item.head_sha) {
+      const final = await githubFeedback(api, {
+        pr: item.pr,
+        head_sha: b.head,
+      });
+      if (final.requested || (final.verdict && final.verdict !== "ok")) return false;
+    }
   }
   return true;
 }

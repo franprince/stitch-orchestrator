@@ -44,6 +44,17 @@ export function routinesReady(r: Repo, env: Env) {
   }
 }
 
+export const singleLabel = "stitch-ci";
+const singleGuard =
+  "!startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled' " +
+  "&& github.event.label.name == '" +
+  singleLabel +
+  "' && github.base_ref == 'develop' " +
+  "&& github.event.pull_request.head.repo.full_name == github.repository)";
+const verifyName =
+  "$" +
+  "{{ startsWith(github.head_ref, 'stitch/') && github.event.label.name != 'stitch-ci' && 'Await integration' || 'Verify' }}";
+
 // Accept the explicit PR guards used in the projects, never evaluate Actions expressions.
 export function inspectWorkflow(text: string, required?: string[]) {
   const config = Bun.YAML.parse(text) as any;
@@ -67,13 +78,17 @@ export function inspectWorkflow(text: string, required?: string[]) {
     if (required) throw Error("Falta CI para PRs a develop");
     return;
   }
+  const labeled =
+    Array.isArray(trigger?.types) &&
+    trigger.types.length === 4 &&
+    ["opened", "synchronize", "reopened", "labeled"].every((t) => trigger.types.includes(t));
   if (
     required &&
     (!Array.isArray(branches) ||
       !branches.includes("develop") ||
       trigger.paths ||
       trigger["paths-ignore"] ||
-      trigger.types)
+      (trigger.types && !labeled))
   )
     throw Error("CI incompleto para develop");
   const jobs = Object.entries(config.jobs || {});
@@ -83,11 +98,30 @@ export function inspectWorkflow(text: string, required?: string[]) {
       .trim()
       .replace(/^\$\{\{\s*(.*?)\s*\}\}$/, "$1");
     if (/^github\.event_name\s*==\s*'push'(?:\s*&&[^|]+)?$/.test(cond)) continue;
-    if (!/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond))
+    if (
+      labeled
+        ? cond !== singleGuard
+        : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond)
+    )
       throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
-    names.push(job.name ?? id);
+    names.push(labeled && job.name === verifyName ? "Verify" : (job.name ?? id));
   }
   if (required?.some((job) => !names.includes(job))) throw Error("Los jobs de CI no coinciden");
+  return labeled;
+}
+
+// Detect the capability on the pinned, trusted base. Older projects keep
+// their integration PR until their own workflow supports the label event.
+export async function singlePRWorkflow(api: API, repo: Repo, base: string) {
+  const file = await api("contents/.github/workflows/" + workflows[repo] + "?ref=" + base);
+  if (file.encoding !== "base64" || !file.content) return "invalid";
+  const text = Buffer.from(file.content, "base64").toString();
+  if (!text.includes(singleLabel)) return "legacy";
+  try {
+    return inspectWorkflow(text, checks[repo]) ? "direct" : "invalid";
+  } catch {
+    return "invalid";
+  }
 }
 
 async function verifyCI(api: API, repo: string, ref: string) {

@@ -9,7 +9,7 @@ function policy(repo: string) {
     "",
     "El orquestador reparte el cupo configurable de revisiones entre los proyectos. Proponé cambios pequeños, independientes y con tests. Evitá duplicar trabajo que ya esté en develop o en un PR abierto. Los cambios de backend pasan por Opus. Separá los cambios de base de datos, restauración o migraciones para inspección específica.",
     "",
-    "El CI se ejecuta sobre el PR de integración. Un PR de origen cerrado puede haberse integrado en otro PR. Antes de proponer un seguimiento, comprobá el PR de integración y el contenido de develop. Un merge en develop todavía no confirma la publicación en producción.",
+    "En un lote individual el orquestador puede agregar correcciones al PR original, pedir CI con la etiqueta stitch-ci e integrar ese PR en develop. Dejá esa etiqueta al orquestador. Un PR cerrado también puede haberse integrado en otro PR. Antes de proponer un seguimiento, comprobá el PR y el contenido de develop. Un merge en develop todavía no confirma la publicación en producción.",
   ].join("\n");
 }
 
@@ -27,7 +27,7 @@ export async function notifyPolicy(
   db.exec(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
-  const key = [repo, workspace, 2];
+  const key = [repo, workspace, 3];
   if (!db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key).changes)
     return (
       db

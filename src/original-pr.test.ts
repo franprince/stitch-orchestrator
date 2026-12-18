@@ -1,0 +1,493 @@
+import { expect, test } from "bun:test";
+import { integrationReady } from "./auto-recovery";
+import { actionsGate, checks, workflows } from "./ci";
+import { type API, GitHubError } from "./github";
+import { batchSummaries, classify, type Row } from "./metrics";
+import { inspectWorkflow } from "./onboard";
+import { fullName, Queue } from "./queue";
+import { reviewTarget } from "./review-requests";
+import { type Batch, Worker } from "./worker";
+
+const sha = (c: string) => c.repeat(40);
+const base = sha("a"),
+  source = sha("b"),
+  tree = sha("c"),
+  corrected = sha("d");
+const branch = "stitch/issue-23";
+const repo = "nihongo-renshuu";
+const workflow = `on:
+  pull_request:
+    branches: [develop, main]
+    types: [opened, synchronize, reopened, labeled]
+jobs:
+  verify:
+    if: >-
+      \${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
+      && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
+      && github.event.pull_request.head.repo.full_name == github.repository) }}
+    name: "\${{ startsWith(github.head_ref, 'stitch/') && github.event.label.name != 'stitch-ci' && 'Await integration' || 'Verify' }}"
+`;
+const label = { name: "stitch-ci" };
+
+function sandbox(adjust = false) {
+  const q = new Queue();
+  const b: Batch = {
+    repo,
+    id: "first",
+    attempt: 1,
+    started: Date.now(),
+    state: "awaiting",
+    base_sha: base,
+    session: "cse_start",
+    items: [{ pr: 23, branch, head_sha: source, paths: ["src/style.css"], lines: 2 }],
+  };
+  const pr = {
+    number: 23,
+    title: "style: contrast",
+    draft: false,
+    state: "open",
+    base: { ref: "develop", sha: base },
+    head: { ref: branch, sha: source, repo: { full_name: fullName(repo) } },
+    mergeable: true as boolean | null,
+    mergeable_state: "clean",
+    merge_commit_sha: sha("f"),
+    merged: false,
+    auto_merge: null as any,
+    labels: [{ name: "keep" }],
+    additions: 1,
+    deletions: 1,
+    changed_files: 1,
+    created_at: new Date().toISOString(),
+  };
+  q.replace(repo, [pr]);
+  const config = {
+    base,
+    workflow,
+    fork: base,
+    merge: adjust ? sha("0") : tree,
+    missingLabel: false,
+    changes: false,
+    loseRef: false,
+    loseLabel: false,
+    changedAtPush: false,
+    external: false,
+    job: "success",
+    onJobs: () => {},
+    resultTree: tree,
+    proposed: "adjusted",
+    applied: "original",
+    mergedHead: source,
+  };
+  const writes: string[] = [],
+    calls: any[] = [],
+    runs: any[] = [],
+    commits: any[] = [];
+  let current = b;
+  function run(id: number, conclusion = "success") {
+    return {
+      id,
+      event: "pull_request",
+      created_at: new Date().toISOString(),
+      status: "completed",
+      conclusion,
+      run_attempt: 1,
+      path: ".github/workflows/ci.yml",
+      head_branch: branch,
+      head_sha: pr.head.sha,
+      head_repository: pr.head.repo,
+      pull_requests: [{ number: pr.number, base: { ...pr.base }, head: { sha: pr.head.sha } }],
+    };
+  }
+  const file = (value: string) => ({
+    filename: "src/style.css",
+    status: "modified",
+    additions: 1,
+    deletions: 1,
+    patch: "@@ -1 +1 @@\n-old\n+" + value,
+  });
+  const api: API = async (path, method, data: any) => {
+    if (method) writes.push(method + " " + path);
+    if (path === "branches/develop") return { commit: { sha: config.base } };
+    if (path === "pulls/23") return structuredClone(pr);
+    if (path === "pulls/23/files?per_page=100") return [file(config.applied)];
+    if (path === "pulls/23/reviews?per_page=100")
+      return config.changes ? [{ state: "CHANGES_REQUESTED" }] : [];
+    if (path.startsWith("pulls?state=all&head=")) return [];
+    if (path.startsWith("git/matching-refs/heads/claude/stitch-"))
+      return [
+        {
+          ref: "refs/heads/claude/stitch-" + current.id,
+          object: { sha: sha("e") },
+        },
+      ];
+    if (path === "commits/" + sha("e"))
+      return {
+        sha: sha("e"),
+        parents: [{ sha: base }],
+        files: [file(config.proposed)],
+        stats: { total: 2 },
+        commit: {
+          tree: { sha: config.resultTree },
+          message:
+            "Stitch-Result: " +
+            current.id +
+            " ok\nClaude-Session: https://claude.ai/code/" +
+            current.session!.replace("cse_", "session_"),
+        },
+      };
+    if (path === "contents/.github/workflows/ci.yml?ref=" + base)
+      return { encoding: "base64", content: btoa(config.workflow) };
+    if (path === "git/commits/" + pr.merge_commit_sha)
+      return {
+        sha: pr.merge_commit_sha,
+        parents: [{ sha: base }, { sha: config.mergedHead }],
+        tree: { sha: config.merge },
+      };
+    if (path === "compare/" + base + "..." + pr.head.sha + "?per_page=1")
+      return {
+        base_commit: { sha: base },
+        merge_base_commit: { sha: config.fork },
+        files: [file(config.applied)],
+      };
+    if (path === "git/commits" && method === "POST") {
+      commits.push(data);
+      if (config.changedAtPush) pr.head.sha = sha("1");
+      return {
+        sha: commits.length === 1 ? corrected : sha("2"),
+        tree: { sha: data.tree },
+        parents: data.parents.map((sha: string) => ({ sha })),
+      };
+    }
+    if (path === "git/refs/heads/" + branch && method === "PATCH") {
+      expect(data.force).toBeFalse();
+      expect(commits.at(-1).parents[0]).toBe(pr.head.sha);
+      pr.head.sha = config.mergedHead = data.sha;
+      config.applied = config.proposed;
+      config.merge = config.resultTree;
+      pr.mergeable = true;
+      pr.mergeable_state = "clean";
+      if (config.loseRef) throw Error("ref response lost");
+      return { ref: "refs/heads/" + branch, object: { sha: data.sha } };
+    }
+    if (path === "labels/stitch-ci") {
+      if (config.missingLabel) throw new GitHubError(404, "GET", path);
+      return label;
+    }
+    if (path === "labels" && method === "POST") {
+      expect(data.name).toBe(label.name);
+      return label;
+    }
+    if (path === "issues/23/labels/stitch-ci" && method === "DELETE") {
+      pr.labels = pr.labels.filter((l) => l.name !== label.name);
+      return pr.labels;
+    }
+    if (path === "issues/23/labels" && method === "POST") {
+      expect(data).toEqual({ labels: [label.name] });
+      pr.labels.push(label);
+      if (config.loseLabel) throw Error("label response lost");
+      return pr.labels;
+    }
+    if (path.startsWith("actions/runs?")) return { total_count: runs.length, workflow_runs: runs };
+    if (path.match(/^actions\/runs\/\d+\/jobs\?/)) {
+      config.onJobs();
+      return {
+        jobs: [{ name: "Verify", head_sha: pr.head.sha, conclusion: config.job }],
+      };
+    }
+    if (path === "commits/" + pr.head.sha + "/check-runs?per_page=100")
+      return {
+        total_count: 1,
+        check_runs: [
+          {
+            app: { id: 15368 },
+            name: config.external ? "other" : "Verify",
+            status: "completed",
+            conclusion: config.external ? "failure" : runs.at(-1)?.conclusion,
+          },
+        ],
+      };
+    if (path === "pulls/23/merge" && method === "PUT") {
+      expect(data).toEqual({ sha: pr.head.sha, merge_method: "squash" });
+      pr.merged = true;
+      pr.state = "closed";
+      return { merged: true };
+    }
+    throw Error("Unexpected call " + path);
+  };
+  const boot = () =>
+    new Worker(
+      q,
+      () => api,
+      (async (_: string, options: RequestInit) => {
+        calls.push(JSON.parse(JSON.parse(String(options.body)).text));
+        return Response.json({ claude_code_session_id: "cse_retry" });
+      }) as unknown as typeof fetch,
+      {
+        NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
+        NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "mock",
+      },
+    );
+  boot().save(b, "awaiting");
+  const latest = () => boot().all()[0];
+  const step = async (allow = true) => {
+    const w = boot();
+    current = w.all()[0];
+    await w.step(current, allow);
+    return latest();
+  };
+  return {
+    config,
+    runs,
+    run,
+    pr,
+    step,
+    latest,
+    boot,
+    api,
+    calls,
+    commits,
+    writes,
+  };
+}
+
+test("onboarding only accepts the scoped label event alongside ordinary PR events", () => {
+  expect(inspectWorkflow(workflow, ["Verify"])).toBeTrue();
+  for (const invalid of [
+    workflow.replace("reopened, ", ""),
+    workflow.replace("labeled]", "labeled, edited]"),
+    workflow.replace("== github.repository", "!= github.repository"),
+    workflow.replace("== 'develop'", "!= 'develop'"),
+    workflow.replace("== 'stitch-ci'", "!= 'stitch-ci'"),
+    workflow.replace("branches: [develop, main]", "branches: [main]"),
+  ])
+    expect(() => inspectWorkflow(invalid, ["Verify"])).toThrow();
+});
+
+test("equal merge trees keep the original SHA and require fresh, successful CI on that PR", async () => {
+  const s = sandbox();
+  s.runs.push(s.run(11));
+  s.config.missingLabel = true;
+  expect(await s.step()).toMatchObject({
+    state: "checking",
+    pr: 23,
+    head: source,
+    direct: { tree, branch },
+  });
+  expect(s.writes).toEqual([]);
+  await s.step();
+  expect(s.writes).toEqual(["POST labels", "POST issues/23/labels"]);
+  expect(s.pr.labels[0].name).toBe("keep");
+  expect((await s.step()).state).toBe("checking");
+  s.runs.push({ ...s.run(12), status: "in_progress" });
+  expect((await s.step()).state).toBe("checking");
+  s.runs.push(s.run(13));
+  expect((await s.step()).state).toBe("closing");
+  expect((await s.step()).state).toBe("done");
+  expect(s.writes).toEqual(["POST labels", "POST issues/23/labels", "PUT pulls/23/merge"]);
+});
+
+test("an invalid label guard pauses the attempt before writing a branch or opening another PR", async () => {
+  const s = sandbox(true);
+  s.config.workflow = workflow.replace("== github.repository", "!= github.repository");
+  expect(await s.step()).toMatchObject({ state: "hold" });
+  expect(s.writes).toEqual([]);
+});
+
+test("a failure arriving before the label cannot be hidden by starting another run", async () => {
+  const s = sandbox();
+  await s.step();
+  s.runs.push(s.run(42, "failure"));
+  expect((await s.step(false)).state).toBe("retryQueued");
+  await s.step();
+  expect(s.calls[0].ci_fix.source_failures[0]).toMatchObject({
+    run_id: 42,
+    head_sha: source,
+  });
+  expect(s.writes).toEqual([]);
+  // Even a different patch cannot be a repair when it produces the same tree.
+  expect((await s.step()).state).toBe("hold");
+  expect(s.writes).toEqual([]);
+});
+
+test("publish only the approved tree without force and recover lost write receipts after restart", async () => {
+  for (const conflict of [false, true]) {
+    const s = sandbox(true);
+    s.config.loseRef = s.config.loseLabel = true;
+    if (conflict) {
+      s.config.fork = sha("1");
+      s.pr.mergeable = false;
+      s.pr.mergeable_state = "dirty";
+    }
+    await expect(s.step()).rejects.toThrow("ref response lost");
+    expect(s.commits[0]).toMatchObject({
+      tree,
+      parents: conflict ? [source, base] : [source],
+    });
+    expect(s.latest()).toMatchObject({
+      pr: 23,
+      items: [{ head_sha: source }],
+      head: corrected,
+    });
+    await expect(s.step()).rejects.toThrow("label response lost");
+    expect((await s.step()).state).toBe("checking");
+    s.runs.push(s.run(10));
+    await s.step();
+    expect((await s.step()).state).toBe("done");
+    expect(s.writes).toEqual([
+      "POST git/commits",
+      "PATCH git/refs/heads/" + branch,
+      "POST issues/23/labels",
+      "PUT pulls/23/merge",
+    ]);
+    expect(reviewTarget([s.latest()], { repo, num: 23, sha: corrected })).toBeUndefined();
+  }
+});
+
+test("never update a changed source, trust a stale test merge or bypass review gates", async () => {
+  for (const condition of [
+    "requested",
+    "rejected",
+    "auto",
+    "stale",
+    "missing",
+    "branch",
+    "base",
+    "pending",
+  ]) {
+    const s = sandbox(true);
+    if (condition === "requested") s.config.changes = true;
+    if (condition === "rejected") s.pr.labels.push({ name: "rejected" });
+    if (condition === "auto") s.pr.auto_merge = {};
+    if (condition === "stale") s.config.mergedHead = sha("9");
+    if (condition === "missing") s.config.resultTree = "";
+    if (condition === "branch") s.pr.head.ref = "stitch/other";
+    if (condition === "base") s.config.base = sha("1");
+    if (condition === "pending") s.pr.mergeable = null;
+    await s.step();
+    expect(s.writes).toEqual([]);
+  }
+  const s = sandbox(true);
+  s.config.changedAtPush = true;
+  expect((await s.step()).state).toBe("hold");
+  expect(s.writes).toEqual(["POST git/commits"]);
+});
+
+test("stale heads, external failures, skipped jobs and new feedback prevent merge", async () => {
+  for (const condition of [
+    "base",
+    "head",
+    "run",
+    "review",
+    "job",
+    "tree",
+    "rerun",
+    "external",
+    "branch",
+  ]) {
+    const s = sandbox(true);
+    await s.step();
+    await s.step();
+    s.runs.push(s.run(21));
+    if (condition === "base") s.pr.base.sha = sha("3");
+    if (condition === "head")
+      s.config.onJobs = () => {
+        s.pr.head.sha = sha("9");
+      };
+    if (condition === "run") s.runs[0].pull_requests[0].number++;
+    if (condition === "review")
+      s.config.onJobs = () => {
+        s.config.changes = true;
+      };
+    if (condition === "job") s.config.job = "skipped";
+    if (condition === "tree") s.config.merge = sha("3");
+    if (condition === "rerun")
+      s.config.onJobs = () => {
+        s.runs[0].status = "queued";
+      };
+    if (condition === "external") s.config.external = true;
+    if (condition === "branch") s.pr.head.ref = "stitch/not-reviewed";
+    await s.step();
+    expect(s.pr.merged).toBeFalse();
+    expect(s.calls).toHaveLength(0);
+  }
+});
+
+test("a failed direct run sends the current corrected SHA to Opus and repeats CI on the same PR", async () => {
+  const s = sandbox(true);
+  await s.step();
+  await s.step();
+  s.runs.push(s.run(11, "failure"));
+  expect((await s.step(false)).state).toBe("retryQueued");
+  expect(s.calls).toHaveLength(0);
+  await s.step();
+  expect(s.calls[0]).toMatchObject({
+    previous_pr: 23,
+    attempt: 2,
+    items: [{ pr: 23, head_sha: corrected }],
+    ci_fix: { source_failures: [{ head_sha: corrected, run_id: 11 }] },
+  });
+  s.config.proposed = "repaired";
+  s.config.resultTree = sha("3");
+  expect((await s.step()).head).toBe(sha("2"));
+  await s.step();
+  expect(s.writes.slice(-2)).toEqual([
+    "DELETE issues/23/labels/stitch-ci",
+    "POST issues/23/labels",
+  ]);
+  s.runs.push(s.run(12));
+  await s.step();
+  expect((await s.step()).state).toBe("done");
+  expect(s.calls).toHaveLength(1);
+  expect(s.writes).not.toContain("POST pulls");
+});
+
+test("recovery validates the original branch and the dashboard associates the correction with its batch", async () => {
+  const s = sandbox(true);
+  const b = await s.step();
+  const held = { ...b, state: "hold", message: "CI failed twice" };
+  expect(await integrationReady(s.api, held)).toBeTrue();
+  s.config.changes = true;
+  expect(await integrationReady(s.api, held)).toBeFalse();
+  const rows = classify(
+    [corrected, sha("3")].map((sha) => ({ repo, num: 23, sha, state: "OPEN" }) as Row),
+    [b],
+  );
+  expect(rows[0].batchId).toBe(b.id);
+  expect(rows[1].batchId).toBeUndefined();
+  expect(batchSummaries([b])[0]).toMatchObject({
+    originalBranch: branch,
+    items: [{ pr: 23, sha: source, finalSha: corrected }],
+  });
+});
+
+test("the original PR gate requires all four Asaichi jobs from the right workflow, PR and base", async () => {
+  const other = "asaichi-coffee";
+  const run = {
+    ...sandbox().run(35),
+    head_repository: { full_name: fullName(other) },
+    path: ".github/workflows/" + workflows[other],
+  };
+  const jobs = checks[other].map((name) => ({
+    name,
+    conclusion: "success",
+    head_sha: source,
+  }));
+  const api: API = async (path) => (path.includes("/jobs?") ? { jobs } : { workflow_runs: [run] });
+  const gate = () =>
+    actionsGate(
+      {
+        repo: other,
+        branch,
+        sha: source,
+        start: Date.now(),
+        original: { after: 34, base, pr: 23 },
+      },
+      api,
+    );
+  expect(await gate()).toBe("green");
+  jobs[2].head_sha = sha("9");
+  expect(await gate()).toBe("blocked");
+  jobs[2].head_sha = source;
+  run.pull_requests[0].base.sha = sha("9");
+  expect(await gate()).toBe("blocked");
+});

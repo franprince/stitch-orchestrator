@@ -1,3 +1,4 @@
+import { maxAutoMergeLines } from "./batch-limits";
 import type { Repo } from "./queue";
 
 export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";
@@ -44,7 +45,8 @@ export type ReviewInput = {
 export const backendPath = (p: string) => /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
 export const inspectionOnly = (i: ReviewInput) =>
   i.paths.some(backendPath) &&
-  ((i.lines ?? Infinity) > 1250 || i.paths.some((p) => /database|backup|restore/i.test(p)));
+  ((i.lines ?? Infinity) > maxAutoMergeLines ||
+    i.paths.some((p) => /database|backup|restore/i.test(p)));
 
 export function requiresOpus(reasons: string[]) {
   return reasons.some((reason) =>

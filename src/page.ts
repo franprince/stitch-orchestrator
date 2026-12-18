@@ -3,9 +3,14 @@ import { antenna, avatar, rocket } from "./ui/art";
 import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
 
-const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css");
+const css =
+  uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
 const client =
-  uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("panel.js");
+  uiText("batch-map.js") +
+  uiText("loops.js") +
+  uiText("selector.js") +
+  uiText("processing.js") +
+  uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -72,7 +77,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     </div>
     <div class="flex tools">
       <label class="search flex">${icon("search")}
-        <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote o proyecto" aria-keyshortcuts="/" autocomplete="off">
+        <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote, proyecto o motivo" aria-keyshortcuts="/" autocomplete="off">
         <kbd>/</kbd>
       </label>
       <details id="filters" class="menu">
@@ -140,6 +145,13 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </details>
     </div>
   </div>
+  <section id="processing" aria-labelledby="processing-title" hidden>
+    <div class="processing-overview">
+      <strong id="processing-title">PRs sin integrar</strong>
+      <span id="processing-capacity"></span>
+    </div>
+    <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
+  </section>
   <div class="flex" id="filter-bar" hidden><span id="filter-label"></span><button class="text-link" id="clear">Ver todos ${icon("close")}</button></div>
   <div id="list"></div>
   <footer class="pagination flex">
@@ -186,15 +198,25 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
     </li>
     <li>${icon("workflow")}<strong>Revisión e integración</strong>
-      <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Stitch valida el resultado y comprueba los commits de origen antes de abrir el PR de integración.</p>
+      <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. En un lote de un solo PR con CI habilitado para <code>stitch-ci</code>, el worker usa el PR original y agrega un commit solo si hay ajustes. Los demás lotes usan un PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
+      <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Cada día a las 23:00 de Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
     </li>
   </ol>
+  <h3>Procesamiento de los PRs</h3>
+  <p>En <strong>Resumen</strong>, elegí un contador de PRs sin integrar para ver los motivos. En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores filtran la lista. Cada PR aparece en un solo grupo según su versión actual.</p>
+  <dl class="guide">
+    <dt>Elegible</dt><dd>Puede entrar en un lote. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
+    <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. Solo hay un lote activo por proyecto.</dd>
+    <dt>Bloqueado</dt><dd>Hay una condición pendiente. El motivo indica qué debe cambiar o qué volverá a comprobar el worker.</dd>
+    <dt>Manual</dt><dd>Requiere intervención para integrar, incluso si ya pasó la revisión.</dd>
+    <dt>Cerrado</dt><dd>Se cerró sin integrar y ya no participa en la cola.</dd>
+  </dl>
+  <p>El panel usa la última sincronización de GitHub y las decisiones del worker. Antes de enviar una revisión se vuelven a comprobar los archivos y el CI. Buscá por motivo o usá <code>#270</code> para buscar un número de PR exacto.</p>
   <h3>Clasificación y veredicto</h3>
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
   <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En Estado del servicio → Selector de modelos podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>

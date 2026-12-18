@@ -138,9 +138,44 @@
       }
     },
     {
+      "includes": ["src/ui/processing.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "data",
+          "displayList",
+          "div",
+          "el",
+          "icon",
+          "loose",
+          "overview",
+          "page",
+          "span"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
-        "globals": ["batchMap", "createLoopPanel", "data", "latestBatches", "selectorDetail"]
+        "globals": [
+          "batchMap",
+          "createLoopPanel",
+          "data",
+          "latestBatches",
+          "processingFilter",
+          "processingInfo",
+          "processingOptions",
+          "processingStates",
+          "requestedProcessing",
+          "selectorDetail"
+        ]
       },
       "linter": {
         "rules": {

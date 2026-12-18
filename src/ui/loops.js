@@ -427,7 +427,7 @@ function createLoopPanel() {
       pending: queued,
     };
     $("loop-capacity").textContent =
-      board.active + " de " + board.limit + " en curso · " + queued + " en cola local";
+      board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
     catalog(projects);
     const alerts = projects
       .filter((p) => p.paused || p.error)
