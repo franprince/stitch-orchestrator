@@ -15,26 +15,17 @@ import { dashboardPage, loginPage } from "./page";
 import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
+import type { OnboardingStatus } from "./reasons";
 import { validLoopLimit, type Loops } from "./loops";
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
 const cookie = "__Host-stitch";
-export type OnboardingStatus = { message: string; error: boolean };
-export function onboardingStatus(
-  entry: string | OnboardingStatus,
-): OnboardingStatus {
-  if (typeof entry !== "string") return entry;
-  const ok =
-    entry.startsWith("Lotes activos · ") &&
-    entry.endsWith(" · Stitch informado");
-  return { message: entry, error: !ok };
-}
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
   wake = () => {};
-  onboarding: Record<string, string | OnboardingStatus> = {};
+  onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   get scopes() {
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
@@ -98,12 +89,12 @@ export class Dashboard {
         this.batchRepos.includes(row.repo) && row.repo !== ownRepo
           ? this.resolutions.action(history, row)
           : undefined;
-      // An individually confirmed finding can block a plain retry while
-      // still allowing a conflict fix. Keep pending recoveries exclusive.
+      // Both confirmed and inconclusive votes can block a plain retry.
+      // Resolve a conflict first, unless a recovery is already pending.
       const blockedConflict =
         row.conflict &&
         !reviewAction &&
-        resolution?.status === "blocked" &&
+        (resolution?.status === "blocked" || resolution?.status === "manual") &&
         caps[row.repo] !== 0 &&
         !history.find((b) => b.id === resolution.batch)?.recovery?.some(
           (i) => i.pr === row.num && i.status === "queued",
@@ -128,7 +119,10 @@ export class Dashboard {
       return {
         ...row,
         conflictFix,
-        resolution: updating ? undefined : resolution,
+        resolution:
+          updating || (row.conflict && resolution?.status === "manual")
+            ? undefined
+            : resolution,
         reviewAction: updating ? undefined : reviewAction,
         canMerge,
       };
@@ -311,12 +305,7 @@ export class Dashboard {
       stopped,
       loopRepos: this.loops?.repos ?? [],
       loopCapacity: this.loops?.capacity(),
-      onboarding: Object.fromEntries(
-        Object.entries(this.onboarding).map(([repo, status]) => [
-          repo,
-          onboardingStatus(status),
-        ]),
-      ),
+      onboarding: this.onboarding,
       stamps: this.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
       worker: publicStatus(this.lastTick),
       repos: this.repos,

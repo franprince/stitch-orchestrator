@@ -116,6 +116,226 @@ function sandbox(r = repo) {
   };
 }
 
+test("compatible stale approvals share a fresh review after develop moves", async () => {
+  const s = sandbox();
+  for (const [pr, letter] of [
+    [329, "a"],
+    [335, "b"],
+  ] as const) {
+    s.source(pr, letter, ["src/" + pr + ".tsx"]);
+    const parent = s.original([pr], "old-" + pr);
+    parent.reviewVerdict = "ok";
+    s.worker.save(parent, "hold", "Inputs changed");
+  }
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].items.map((i: any) => i.pr).sort()).toEqual([329, 335]);
+  expect(s.calls[0].base_sha).toBe(s.base.sha);
+  expect(s.calls[0].recovery).toBeUndefined();
+  const [group, ...parents] = s.worker.all();
+  expect(group.review?.model).toBe("opus");
+  const summary = batchSummaries([group])[0];
+  for (const parent of parents) {
+    expect(
+      summary.items.find((i) => i.pr === parent.items[0].pr)?.parentBatch,
+    ).toBe(parent.id);
+    expect(parent.state).toBe("superseded");
+    expect(parent.recovery?.[0]).toMatchObject({
+      status: "sent",
+      next: group.id,
+    });
+  }
+  const restarted = s.boot();
+  await restarted.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(restarted.budget([repo]).used).toBe(3);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeTrue();
+  s.changes.add(335);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeFalse();
+});
+
+test("manual requests, a base refresh and new work fill one compatible batch", async () => {
+  const s = sandbox();
+  for (const [pr, letter, path] of [
+    [1, "a", "app"],
+    [2, "b", "app"],
+    [3, "c", "other"],
+    [4, "d", "retry"],
+    [5, "e", "fresh"],
+    [6, "f", "later"],
+  ] as const) {
+    const p = s.source(pr, letter, ["src/server/" + path + ".ts"]);
+    if (pr <= 3) s.worker.requests.enqueue({ repo, num: pr, sha: p.head.sha });
+  }
+  const parent = s.original([4]);
+  parent.reviewVerdict = "ok";
+  s.worker.save(parent, "hold", "Inputs changed");
+  s.worker.controls.change(
+    new URLSearchParams("action=save&limit=10&revision=0&batchSize=4"),
+    [repo],
+  );
+  const w = s.boot();
+  await w.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 3, 4, 5]);
+  expect(s.calls[0].recovery).toBeUndefined();
+  expect(w.requests.pending(repo).map((r) => r.num)).toEqual([2]);
+  expect(w.findById(parent.id)?.recovery?.[0].next).toBe(w.all()[0].id);
+  expect(s.q.list().find((j) => j.num === 6)?.state).toBe("queued");
+  expect(s.writes).toEqual([]);
+});
+
+test("a queued review skips oversized, conflicting and failed siblings without claiming them", async () => {
+  const s = sandbox();
+  for (const num of [1, 2, 3, 254, 5]) {
+    const p = s.source(num, num === 254 ? "a" : String(num), [
+      "src/server/" + num + ".ts",
+    ]);
+    if (num === 2) p.additions = 1300;
+    if (num === 3) Object.assign(p, { mergeable: false });
+    s.worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  s.runs.push(failedRun);
+  await s.worker.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 5]);
+  expect(s.worker.requests.pending(repo).map((r) => r.num)).toEqual([
+    2, 3, 254,
+  ]);
+  expect(s.calls[0].ci_fix).toBeUndefined();
+  expect(s.worker.budget([repo]).used).toBe(1);
+});
+
+test("claiming queued reviews is atomic if a later request changes during planning", async () => {
+  const { worker, calls, source } = sandbox();
+  for (const num of [1, 2]) {
+    const p = source(num, String(num), ["src/server/" + num + ".ts"]);
+    worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  const [first, second] = worker.requests.pending(repo);
+  const launch = worker.launch.bind(worker);
+  worker.launch = async (plan) => {
+    worker.requests.reject(second, "changed");
+    await launch(plan);
+  };
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(worker.requests.pending(repo)).toEqual([first]);
+  expect(worker.budget([repo]).used).toBe(0);
+});
+
+test("a previously isolated approval stranded before CI gets one review per new base", async () => {
+  for (const guard of [
+    "new",
+    "same",
+    "blocked",
+    "session",
+    "rejected",
+    "changes",
+    "pending",
+    "already tried",
+  ]) {
+    const s = sandbox();
+    const p = s.source(23, "a");
+    const b = s.original([23]);
+    b.isolatedFrom = "prior";
+    b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
+    if (guard === "session") delete b.session;
+    if (guard === "same") s.base.sha = b.base_sha;
+    if (guard === "rejected")
+      Object.assign(p, { labels: [{ name: "rejected" }] });
+    if (guard === "changes") s.changes.add(23);
+    if (guard === "pending") {
+      b.pr = 23;
+      b.head = p.head.sha;
+      b.direct = {
+        branch: p.head.ref,
+        result: hash("f"),
+        tree: hash("d"),
+        ci: { after: 5, start: Date.now(), pending: true },
+      };
+    }
+    if (guard === "already tried") {
+      s.worker.save({ ...b, base_sha: s.base.sha }, "superseded");
+      b.id = "newer";
+    }
+    s.worker.save(b, "hold", "Inputs changed");
+    await s.boot().tick([repo]);
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "new" ? 1 : 0);
+    if (guard === "new")
+      expect(s.calls[0]).toMatchObject({
+        base_sha: s.base.sha,
+        items: [{ pr: 23, head_sha: p.head.sha }],
+      });
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a mismatched session is discarded and replaced at most once with an independent review", async () => {
+  const s = sandbox();
+  s.source(23, "a");
+  const reason = "La sesión de Claude no coincide.";
+  s.original([23], "wrong", reason);
+  await s.boot().tick([repo]);
+  const next = s.worker.all()[0];
+  expect(next.id).not.toBe("wrong");
+  expect(next.session).toBe("cse_new");
+  expect(next.head).toBeUndefined();
+  expect(next.reviewVerdict).toBeUndefined();
+  s.worker.save(next, "hold", reason);
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.writes).toEqual([]);
+});
+
+test("isolating a failed batch does not consume the one retry for a missing session", async () => {
+  for (const guard of [
+    "fresh",
+    "already retried",
+    "no session",
+    "late",
+    "rejected",
+    "pending CI",
+  ]) {
+    const s = sandbox();
+    s.source(267, "a");
+    const reason = "La sesión de Claude no coincide.";
+    const first = s.original([267], "group");
+    s.worker.save(
+      first,
+      "superseded",
+      guard === "already retried"
+        ? reason
+        : "Archivo inesperado o renombrado en el resultado.",
+    );
+    const b = s.original([267], "individual");
+    b.isolatedFrom = first.id;
+    if (guard === "no session") delete b.session;
+    if (guard === "rejected") s.changes.add(267);
+    if (guard === "pending CI") b.previous_pr = 300;
+    s.worker.save(
+      b,
+      "hold",
+      guard === "late"
+        ? "La sesión del resultado tardío no coincide. Revisar manualmente."
+        : reason,
+    );
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "fresh" ? 1 : 0);
+    if (guard === "fresh") {
+      const next = s.worker.all()[0];
+      expect(next.isolatedFrom).toBe(b.id);
+      expect(next.session).toBe("cse_new");
+      expect(next.reviewVerdict).toBeUndefined();
+      expect(next.head).toBeUndefined();
+      s.worker.save(next, "hold", reason);
+      s.base.sha = hash("d");
+      await s.boot().tick([repo]);
+      expect(s.calls).toHaveLength(1);
+    }
+    expect(s.writes).toEqual([]);
+  }
+});
+
 const failedRun = {
   id: 50182275271,
   run_attempt: 1,
@@ -342,6 +562,65 @@ test("a failed integration requests one correction and rejects a resubmitted pat
   expect(repair.message).toContain("parche");
   expect(repair.pr).toBeUndefined();
   expect(writes).toEqual([]);
+});
+
+test("replacing a missing session preserves the verified failed integration and its repair gate", async () => {
+  for (const guard of [
+    "retry",
+    "edited",
+    "requested",
+    "closed",
+    "rejected",
+    "new head",
+    "unrelated",
+    "second mismatch",
+  ]) {
+    const { worker, boot, prs, calls, writes, base, changes, source } =
+      checkingBatch("failure");
+    await worker.tick([repo]);
+    await worker.tick([repo]);
+    const [repair, prior] = worker.all();
+    const reason = "La sesión de Claude no coincide.";
+    worker.save(repair, "hold", reason);
+    base.sha = hash("b");
+    const p = prs.get(277);
+    if (guard === "edited") p.head.sha = hash("9");
+    if (guard === "closed") p.state = "closed";
+    if (guard === "requested") changes.add(277);
+    if (guard === "rejected") p.labels = [{ name: "rejected" }];
+    if (guard === "unrelated") {
+      prior.items[0].pr = 212;
+      worker.save(prior, "superseded");
+    }
+    if (guard === "new head") source(254, "b");
+    await boot().tick([repo]);
+    if (guard === "retry" || guard === "second mismatch") {
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        attempt: 2,
+        previous_pr: 277,
+        ci_fix: { source_failures: [] },
+        base_sha: base.sha,
+      });
+      const [next, old] = worker.all();
+      expect(next.isolatedFrom).toBe(repair.id);
+      expect(old.recovery?.[0].status).toBe("sent");
+      if (guard === "retry") {
+        returnedCommit(worker, next, "@@ -1 +1 @@\n-old\n+broken", hash("f"));
+        await worker.step(next);
+        expect(next.message).toContain("parche");
+        expect(next.pr).toBeUndefined();
+      } else {
+        worker.save(next, "hold", reason);
+        await boot().tick([repo]);
+        expect(calls).toHaveLength(2);
+      }
+    } else if (guard === "new head") {
+      expect(calls[1].previous_pr).toBeUndefined();
+      expect(calls[1].items[0].head_sha).toBe(hash("b"));
+    } else expect(calls).toHaveLength(1);
+    expect(writes).toEqual([]);
+  }
 });
 
 test("a late source failure stops a positive result before it opens an integration PR, even after restart", async () => {
