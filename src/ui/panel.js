@@ -89,17 +89,23 @@ const stages = {
   ],
   hold: ["En pausa", "orange", "Consultá el motivo de la pausa en cada PR."],
   recovering: ["Recuperación en cola", "blue", "El worker revisará por separado cada PR apto sobre el develop actual."],
+  observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
+  discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],
   waiting: ["En espera automática", "muted", "El worker volverá a comprobar las condiciones sin duplicar la revisión."],
   retryQueued: ["Corrección en cola", "blue", "El CI falló. Opus retomará el lote cuando haya cupo."],
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra", luna: "Luna", terra: "Terra", fable: "Fable" };
 function fixingCI(batch) {
   return batch?.state === "awaiting" &&
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
 }
 function batchStage(batch) {
+  if (active.includes(batch.state) && stopped(batch.repo))
+    return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.state === "awaiting" && batch.verdict === "ok")
+    return ["Validando base", "blue", "La revisión terminó. El worker comprueba la base y el resultado antes de solicitar CI."];
   if (batch.originalBranch && batch.state === "checking")
     return ["Validando CI", "blue", "Los checks y el merge se verifican en el PR original."];
   if (batch.originalBranch && batch.state === "closing")
@@ -163,6 +169,7 @@ function classification(item) {
 }
 const hasCodex = (item) => item?.codexReview || item?.reviewAction?.status === "sent";
 function modelName(batch, item) {
+  if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
   if (!batch && hasCodex(item)) return reviewModels.codex;
   if (!batch?.cli && !batch?.cloud) return reviewModels[batch?.review?.model];
@@ -178,10 +185,11 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
-  label.title = !batch ? "Review de Codex en GitHub para este commit" : batch.cli || batch.cloud ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
+  label.title = batch?.astra ? "Resolución con Astra · integración con Opus" : !batch ? "Review de Codex en GitHub para este commit" : batch.cli || batch.cloud ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
   return label;
 }
 function verdictKey(batch, item) {
+  if (batch?.astra === "manual") return "manual";
   if (!batch && item?.codexReview === "RUNNING") return "pending";
   if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview)) return "ok";
   if (fixingCI(batch)) return "fixing";
@@ -397,7 +405,6 @@ function progress(batch) {
 function pipeline(batch) {
   const { ci, merge } = progress(batch);
   const { pr } = batch;
-  const claude = div("node claude", modelLabel(batch), verdictLabel(batch));
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr) integration.title = (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
@@ -407,7 +414,7 @@ function pipeline(batch) {
     div("sources", ...batch.items.map((item) => source(batch, item))),
     join(batch.items.length),
     span("mobile-join"),
-    claude,
+    reviewNode(batch),
     span("edge " + ci),
     check,
     span("edge " + merge),
@@ -476,7 +483,9 @@ function prRow(r) {
   }
   const group = div("pr-assignment");
   if (b || r.canMerge || !r.reviewAction) group.append(association);
-  if (r.reviewAction) group.append(reviewAction(r));
+  if (r.conflictFix) group.append(conflictAction(r));
+  if (r.resolution) group.append(resolutionAction(r));
+  else if (r.reviewAction) group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
   const row = div(
@@ -494,7 +503,7 @@ function matchesReview(b, item) {
   const model = $("model").value,
     verdict = $("verdict").value,
     level = $("level").value;
-  const reviewer = fixingCI(b) ? "opus" : !b && hasCodex(item) ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
+  const reviewer = b?.astra ? "astra" : fixingCI(b) ? "opus" : !b && hasCodex(item) ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
   if (model && (reviewer || "unknown") !== model) return false;
   if (verdict && verdictKey(b,item) !== verdict) return false;
   return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
@@ -502,14 +511,16 @@ function matchesReview(b, item) {
 function batchMatches(b, query) {
   if (!b.items.some((item) => matchesReview(b, item))) return false;
   const stage = $("stage").value;
-  if (stage === "active" ? !active.includes(b.state) : stage && b.state !== stage) return false;
+  if (stage === "observing" || stage === "discarded") {
+    if (!b.recovery?.some((x) => x.status === stage && b.items.some((i) => i.pr === x.pr))) return false;
+  } else if (stage === "active" ? !active.includes(b.state) || stopped(b.repo) : stage && b.state !== stage) return false;
   // Short PR numbers also occur by chance in SHAs. Match the numbered
   // inputs and integration PRs first to keep the diagram unambiguous.
   const number = parsePRQuery(query);
   if (number !== null) {
     return b.pr === number || b.previous_pr === number || b.items.some((i) => i.pr === number);
   }
-  const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
+  const terms = [b.repo, b.id, b.review?.model, b.astra && "astra", b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
   for (const i of b.items) {
     const r = byPR.get(key(b.repo, i.pr));
     terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
@@ -760,7 +771,7 @@ function batchDetail(b) {
     else if (r.batchId !== b.id) info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
     const recovery = b.recovery?.find((x) => x.pr === item.pr);
     if (recovery) {
-      const labels = { queued: "En cola", sensitive: "Inspección manual", waiting: "En espera", sent: "Reasignado", skipped: "Sin pendientes" };
+      const labels = { queued: "En cola", sensitive: "Inspección manual", waiting: "En espera", sent: "Reasignado", skipped: "Sin pendientes", observing: "En observación", discarded: "Descartado" };
       const version = recovery.sha && recovery.sha !== item.sha ? " · " + recovery.sha.slice(0, 7) : "";
       info.append(el("p", recovery.status === "sensitive" ? "orange" : "muted",
         labels[recovery.status] + version + " · " + recovery.reason));
@@ -770,8 +781,11 @@ function batchDetail(b) {
     if (current && r.batchId === b.id) {
       if (r.processing) info.append(processingInfo(r));
       if (r.conflict) info.append(el("p", "orange", "Con conflictos · base " + r.base));
-      if (r.reviewAction) info.append(reviewAction(r));
+      if (r.conflictFix) info.append(conflictAction(r));
     }
+    if (r?.resolution?.batch === b.id) info.append(resolutionAction(r));
+    if (current && r.batchId === b.id && r.reviewAction && (!r.resolution || r.reviewAction.status === "ready"))
+      info.append(reviewAction(r));
     originals.append(info);
   }
   const integration = div(
@@ -992,7 +1006,9 @@ function prDetail(r) {
       ["Actualizado", date(r.updated)],
     ),
   ];
-  if (r.reviewAction) content.push(reviewAction(r));
+  if (r.conflictFix) content.push(conflictAction(r));
+  if (r.resolution) content.push(resolutionAction(r));
+  if (r.reviewAction && (!r.resolution || r.reviewAction.status === "ready")) content.push(reviewAction(r));
   if (outsideWorker(r.repo)) {
     if (r.reviewAction?.previous)
       content.push(el("p", "", "La solicitud anterior corresponde a otro commit. ", previousRequest(r)));

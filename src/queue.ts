@@ -61,7 +61,7 @@ export class Queue {
   db: Database;
   constructor(path = ":memory:") {
     this.db = new Database(path);
-    this.db.exec(`
+    this.db.run(`
       PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS jobs(
