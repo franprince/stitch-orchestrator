@@ -1,5 +1,17 @@
 # Handoff · 18 de diciembre de 2026
 
+## Desbloqueo en lote desde el panel
+
+En **Resumen** y **Pull requests**, **Desbloquear en lote** prioriza los conflictos con `develop`. Permite aprobar varias propuestas y elegir por PR entre resolución con Astra y Opus o cierre explícito de un bloqueo de revisión. Los descartados se conservan en **Cerrados** y en el historial de lotes. Ver [Desbloquear en lote](README.md#desbloquear-en-lote).
+
+El cliente usa los POST privados existentes en serie con el CSRF de cada respuesta. Solo repite consultas de estado. El cierre del diálogo detiene los envíos pendientes. Probar con `bun --no-env-file test src/unblock.test.ts src/block-resolution.test.ts src/dashboard.test.ts` o `bun run preview`. En la demo, Brave #216 tiene conflicto y bloqueo de revisión, y #217 y Spoty #286 permiten probar la corrección y el cierre.
+
+## Resolución de conflictos desde el panel
+
+En **Pull requests → Con conflictos**, **Resolver conflictos** permite elegir Haiku, Opus, Sonnet, Astra, Luna, Terra o Fable. La versión se resuelve al pedir la propuesta. Configurá `ANTHROPIC_API_KEY` y `OPENAI_API_KEY` en el servidor para habilitar ambos proveedores. La imagen incluye Git para combinar archivos sin ejecutar código del PR. Ver [Resolver conflictos con develop](README.md#resolver-conflictos-con-develop).
+
+El POST privado `/dashboard/conflicts` separa la propuesta de la confirmación de escritura sobre `stitch/`. Si cambia la base o la punta, pedí una propuesta nueva. No se reenvían escrituras inciertas. El orquestador sigue fuera de los lotes y las releases. Para probar sin enviar código a proveedores, ejecutá `bun --no-env-file test src/conflict-model.test.ts src/conflict-merge.test.ts src/dashboard.test.ts` o usá #207 de `bun run preview`.
+
 ## Merge de lotes individuales
 
 Los cambios de CI para `develop` son Nihongo #290, Spoty #292, Asaichi #333 y Brave #229. El worker detecta el workflow por el SHA de la base. Si admite `stitch-ci`, valida el árbol que se integraría y usa el PR original. Solo agrega un commit cuando necesita aplicar ajustes. Los lotes múltiples y los PRs de integración ya abiertos conservan su flujo.
@@ -20,7 +32,15 @@ En Nihongo #270 el falso positivo era el componente de resultados `src/component
 
 El mapa muestra cada PR en su último lote por proyecto. El detalle conserva todos los integrantes originales y el filtro **Reemplazado** permite consultar los intentos previos. Si Opus ya bloqueó un PR individual, la primera recuperación automática espera un cambio en el PR o en `develop`. **Nueva revisión** sigue disponible tras corregir la causa del bloqueo.
 
-En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. La rutina de Opus todavía exigía `franprince/brave-video-downloader` y rechazó el nombre actual `franprince/video-downloader-plugin`. Corregir la validación de la rutina antes de repetir las revisiones.
+En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. Opus bloqueó esos PRs y los #231 a #234 por el nombre anterior del repo. Se verificó la identidad en GitHub y se corrigieron **Repository** e **Instructions** en las rutinas de Sonnet y Opus para usar `franprince/video-downloader-plugin`. Conservá `brave-video-downloader` en SQLite y las variables de entorno.
+
+Se verificaron en Claude las ocho rutinas de integración de Brave, Asaichi, Spoty y Nihongo. Admiten de 1 a 15 PRs y contemplan `ci_fix.source_failures` desde el primer intento. El máximo configurado en el worker sigue en 5. Para comprobar el repositorio y las instrucciones sin enviar un lote, consultá [Verificar las rutinas de integración](README.md#verificar-las-rutinas-de-integración).
+
+El 18 de diciembre Opus devolvió `ok` en las siete revisiones individuales de Brave tras corregir el nombre. Antes de repetir un pedido, revisá su último lote.
+
+- El worker frenó #226, #227, #228 y #231 por `Inputs changed`. GitHub informaba `8b5c36f` como base de sus merges de prueba y Opus revisó `08c8191`.
+- En [el CI de #232](https://github.com/franprince/video-downloader-plugin/actions/runs/50318610755) GitHub indicó un problema de facturación o límite de gasto. La corrección automática quedó bloqueada sin cambios de código. Con el repo público, el reintento de CI pasó. El panel mostraba una resolución con Astra en cola.
+- [#233](https://github.com/franprince/video-downloader-plugin/pull/233) pasó CI y se integró en `develop` como `a0674c6`. Opus revisó #234 sobre esa base, pero GitHub todavía informaba `08c8191` para el merge de prueba y el worker frenó la integración.
 
 ## Conflictos y revisiones manuales
 

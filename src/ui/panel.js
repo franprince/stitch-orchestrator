@@ -81,12 +81,16 @@ const stages = {
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra", luna: "Luna", terra: "Terra", fable: "Fable" };
 function fixingCI(batch) {
   return batch?.state === "awaiting" &&
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
 }
 function batchStage(batch) {
+  if (active.includes(batch.state) && stopped(batch.repo))
+    return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.state === "awaiting" && batch.verdict === "ok")
+    return ["Validando base", "blue", "La revisión terminó. El worker comprueba la base y el resultado antes de solicitar CI."];
   if (batch.originalBranch && batch.state === "checking")
     return ["Validando CI", "blue", "Los checks y el merge se verifican en el PR original."];
   if (batch.originalBranch && batch.state === "closing")
@@ -467,6 +471,7 @@ function prRow(r) {
   }
   const group = div("pr-assignment");
   if (b || r.canMerge || !r.reviewAction) group.append(association);
+  if (r.conflictFix) group.append(conflictAction(r));
   if (r.resolution) group.append(resolutionAction(r));
   else if (r.reviewAction) group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
@@ -499,7 +504,7 @@ function batchMatches(b, query) {
   const stage = $("stage").value;
   if (stage === "observing" || stage === "discarded") {
     if (!b.recovery?.some((x) => x.status === stage && b.items.some((i) => i.pr === x.pr))) return false;
-  } else if (stage === "active" ? !active.includes(b.state) : stage && b.state !== stage) return false;
+  } else if (stage === "active" ? !active.includes(b.state) || stopped(b.repo) : stage && b.state !== stage) return false;
   // Short PR numbers also occur by chance in SHAs. Match the numbered
   // inputs and integration PRs first to keep the diagram unambiguous.
   if (/^#?\d{1,6}$/.test(query)) {
@@ -607,11 +612,15 @@ function renderSummary(rows, unassigned) {
 function prList(rows, integrated) {
   const unmerged = [], merged = [];
   for (const r of rows) (r.integrated ? merged : unmerged).push(r);
-  $("unmerged-count").textContent = unmerged.length;
+  const showClosed = processingFilter === "closed" || $("state").value === "closed";
+  const visible = showClosed ? unmerged : unmerged.filter((r) =>
+    r.state !== "CLOSED" || !discardedSource(byBatch.get(r.batchId), r.num));
+  $("unmerged-count").textContent = visible.length;
   $("integrated-count").textContent = merged.length;
   $("unmerged").setAttribute("aria-pressed", String(!integrated));
   $("integrated").setAttribute("aria-pressed", String(integrated));
-  return integrated ? merged : unmerged;
+  if (!integrated) processingOptions(unmerged, false, visible.length);
+  return integrated ? merged : visible;
 }
 function displayList() {
   const groups = overview() && !loose;
@@ -638,16 +647,24 @@ function displayList() {
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
-  const history = $("stage").value === "superseded" ||
+  const history = ["superseded", "discarded"].includes($("stage").value) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
     ? (history ? data.batches : currentBatches).filter((b) => selectedRepo(b) && batchMatches(b, query))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, query));
   const list = overview() ? filtered : prList(filtered, integrated);
   $("processing").hidden = integrated;
-  if (!integrated) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
+  if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
   const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
   if ($("order").value) results.reverse();
+  if (!integrated) {
+    const filterBatches = query || filterKeys.some((id) => id !== "order" && $(id).value);
+    const candidates = groups ? (filterBatches ? batchSources(results, query) : all) : results;
+    const targets = candidates.filter(canUnblock);
+    $("unblock").hidden = !targets.length;
+    $("unblock").lastElementChild.textContent = targets.length;
+    $("unblock").onclick = () => unblockDialog(targets);
+  }
   const size = groups ? 6 : 10;
   const total = results.length,
     pages = Math.max(1, Math.ceil(total / size));
@@ -695,6 +712,10 @@ function fields(...entries) {
 function batchDetail(b) {
   const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  const targets = batchSources([b]).filter(canUnblock);
+  if (targets.length > 1)
+    originals.append(button("text-link", "Desbloquear en lote", () => unblockDialog(targets),
+      icon("layers"), "Desbloquear en lote", targets.length));
   if (b.inspected) {
     const result = link(b.repo, "", "Ver commit revisado", icon("external"));
     result.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + b.inspected;
@@ -764,6 +785,7 @@ function batchDetail(b) {
     if (current && r.batchId === b.id) {
       if (r.processing) info.append(processingInfo(r));
       if (r.conflict) info.append(el("p", "orange", "Con conflictos · base " + r.base));
+      if (r.conflictFix) info.append(conflictAction(r));
     }
     if (r?.resolution?.batch === b.id) info.append(resolutionAction(r));
     if (current && r.batchId === b.id && r.reviewAction && (!r.resolution || r.reviewAction.status === "ready"))
@@ -794,6 +816,7 @@ function batchDetail(b) {
         : []),
     ),
   );
+  if (b.retryHead) integration.append(ciRetryButton(b));
   content.push(div("map-details", originals, integration));
   const index = data.batches.findIndex((a) => a.id === b.id);
   const previous = b.previous_pr && data.batches.find((a, i) => i > index && a.repo === b.repo && a.pr === b.previous_pr);
@@ -805,6 +828,40 @@ function batchDetail(b) {
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));
   if (next) content.push(batchLink(next, "Siguiente intento"));
   showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
+}
+function ciRetryButton(b) {
+  const label = "Reintentar CI";
+  const send = button("text-link", label, async () => {
+    send.disabled = true;
+    send.textContent = "Comprobando el lote…";
+    const body = new URLSearchParams({ csrf: data.csrf, batch: b.id, head: b.retryHead });
+    try {
+      const res = await fetch("/dashboard/retry-ci", {
+        method: "POST", body, signal: AbortSignal.timeout(45000),
+      });
+      if (res.status === 403) return location.reload();
+      if (res.status === 409) {
+        send.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
+        return;
+      }
+      if (!res.ok) throw Error();
+      const { csrf, result } = await res.json();
+      updateCsrf(csrf);
+      if (result === "refused") {
+        send.textContent = "GitHub rechazó el pedido. Revisá los permisos y el cupo antes de reintentar.";
+        return;
+      }
+      delete b.retryHead;
+      if (send.isConnected) $("detail").close();
+      if (result === "sent") notice("Reintento solicitado en GitHub para el PR #" + b.pr + ".");
+      else notice("Envío sin confirmar. Revisá Actions antes de volver a intentar.", true);
+      void refresh();
+    } catch {
+      send.textContent = "Sin confirmación. Revisá Actions y actualizá el panel.";
+    }
+  }, icon("play"), label);
+  return div("input-pr", send, el("p", "muted",
+    "Ejecuta los checks en GitHub sobre el mismo commit revisado. Se mantienen las reglas de integración y respaldo en la PC."));
 }
 function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
@@ -986,6 +1043,7 @@ function prDetail(r) {
       ["Actualizado", date(r.updated)],
     ),
   ];
+  if (r.conflictFix) content.push(conflictAction(r));
   if (r.resolution) content.push(resolutionAction(r));
   if (r.reviewAction && (!r.resolution || r.reviewAction.status === "ready")) content.push(reviewAction(r));
   if (outsideWorker(r.repo)) {

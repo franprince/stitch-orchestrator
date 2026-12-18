@@ -25,7 +25,7 @@ export async function feedback(
 ) {
   if (b.state !== "done" || !b.pr || !workspace || !token) return;
   if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
-  db.exec(
+  db.run(
     "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
   );
   if (db.query("SELECT 1 FROM feedback WHERE id=?").get(b.id)) return;
