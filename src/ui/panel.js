@@ -256,7 +256,12 @@ const overview = () => !["#prs", "#releases", "#loops"].includes(section());
 let page = 0;
 let category = "";
 let loose = false;
-let byPR, byBatch, currentBatches;
+let byPR, byBatch, currentBatches, prSearch, batchSearch;
+let searchTimer = null;
+function clearSearchTimer() {
+  clearTimeout(searchTimer);
+  searchTimer = null;
+}
 
 function badge([label, color]) {
   return span("badge " + color, span("dot"), label);
@@ -296,10 +301,17 @@ function sparkline(counts, name) {
   return chart;
 }
 function metrics() {
-  const rows = data.rows.filter(selectedRepo);
+  const repo = $("repo").value;
+  const rows = repo ? data.rows.filter((r) => r.repo === repo) : data.rows;
   const today = Date.now();
   const days = Array.from({ length: 14 }, (_, i) => day.format(today - (13 - i) * 86400000));
-  const buckets = rows.map((r) => (r.updated ? days.indexOf(day.format(new Date(r.updated))) : -1));
+  const dayIndex = new Map(days.map((d, i) => [d, i]));
+  const cutoff = today - 15 * 86400000;
+  const buckets = rows.map((r) => {
+    const ts = r.updated ? Date.parse(r.updated) : NaN;
+    if (!Number.isFinite(ts) || ts < cutoff) return -1;
+    return dayIndex.get(day.format(ts)) ?? -1;
+  });
   $("metrics").replaceChildren(
     ...categories.map(([id, label, symbol, color]) => {
       const counts = days.map(() => 0);
@@ -506,54 +518,47 @@ function prRow(r) {
   );
   return bindRowClick(row, more);
 }
-function matchesReview(b, item) {
-  const model = $("model").value,
-    verdict = $("verdict").value,
-    level = $("level").value;
+function matchesReview(b, item, filters) {
   const reviewer = b?.astra ? "astra" : fixingCI(b) ? "opus" : !b && hasCodex(item) ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
-  if (model && (reviewer || "unknown") !== model) return false;
-  if (verdict && verdictKey(b,item) !== verdict) return false;
-  return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
+  if (filters.model && (reviewer || "unknown") !== filters.model) return false;
+  if (filters.verdict && verdictKey(b, item) !== filters.verdict) return false;
+  return !filters.level || (item?.classification?.level || item?.preliminary?.level || "unknown") === filters.level;
 }
-function batchMatches(b, query) {
-  if (!b.items.some((item) => matchesReview(b, item))) return false;
-  const stage = $("stage").value;
-  if (stage === "observing" || stage === "discarded") {
-    if (!b.recovery?.some((x) => x.status === stage && b.items.some((i) => i.pr === x.pr))) return false;
-  } else if (stage === "active" ? !active.includes(b.state) || stopped(b.repo) : stage && b.state !== stage) return false;
-  // Short PR numbers also occur by chance in SHAs. Match the numbered
-  // inputs and integration PRs first to keep the diagram unambiguous.
-  const number = parsePRQuery(query);
-  if (number !== null) {
-    return b.pr === number || b.previous_pr === number || b.items.some((i) => i.pr === number);
-  }
+function batchSearchText(b) {
   const terms = [b.repo, b.id, b.review?.model, b.astra && "astra", b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
   for (const i of b.items) {
     const r = byPR.get(key(b.repo, i.pr));
     terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
   }
-  return terms.join(" ").toLowerCase().includes(query);
+  return terms.join(" ").toLowerCase();
 }
-function prMatches(r, query) {
-  const batch = byBatch.get(r.batchId);
-  if (!matchesReview(batch, itemFor(batch, r))) return false;
-  const state = $("state").value,
-    review = $("review").value,
-    base = $("base").value;
-  if (!matches(r, category) || (base && r.base !== base)) return false;
-  if (state === "open" || state === "draft") {
-    if (!openPR(r) || !!r.draft !== (state === "draft")) return false;
-  } else if (state && prState(r)[2] !== state) return false;
-  if (review === "pending" ? r.reviewed || r.rejected : review && !r[review]) return false;
-  const number = parsePRQuery(query);
-  if (number !== null) {
-    if (r.num === number || r.batch === number) return true;
-    return !query.startsWith("#") && r.processing?.reason.match(/\d+/g)?.includes(query);
+function batchMatches(b, filters) {
+  if (!b.items.some((item) => matchesReview(b, item, filters))) return false;
+  if (filters.stage === "observing" || filters.stage === "discarded") {
+    if (!b.recovery?.some((x) => x.status === filters.stage && b.items.some((i) => i.pr === x.pr))) return false;
+  } else if (filters.stage === "active" ? !active.includes(b.state) || stopped(b.repo) : filters.stage && b.state !== filters.stage) return false;
+  if (!filters.query) return true;
+  // Short PR numbers also occur by chance in SHAs. Match the numbered
+  // inputs and integration PRs first to keep the diagram unambiguous.
+  if (filters.prNumber !== null) {
+    return b.pr === filters.prNumber || b.previous_pr === filters.prNumber || b.items.some((i) => i.pr === filters.prNumber);
   }
-  return [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch, r.processing?.reason]
-    .join(" ")
-    .toLowerCase()
-    .includes(query);
+  return (batchSearch.get(b) ?? batchSearchText(b)).includes(filters.query);
+}
+function prMatches(r, filters) {
+  const batch = byBatch.get(r.batchId);
+  if (!matchesReview(batch, itemFor(batch, r), filters)) return false;
+  if (!matches(r, category) || (filters.base && r.base !== filters.base)) return false;
+  if (filters.state === "open" || filters.state === "draft") {
+    if (!openPR(r) || !!r.draft !== (filters.state === "draft")) return false;
+  } else if (filters.state && prState(r)[2] !== filters.state) return false;
+  if (filters.review === "pending" ? r.reviewed || r.rejected : filters.review && !r[filters.review]) return false;
+  if (!filters.query) return true;
+  if (filters.prNumber !== null) {
+    if (r.num === filters.prNumber || r.batch === filters.prNumber) return true;
+    return !filters.query.startsWith("#") && r.processing?.reason.match(/\d+/g)?.includes(filters.query);
+  }
+  return (prSearch.get(key(r.repo, r.num)) || "").includes(filters.query);
 }
 function emptyList(groups, filtered, unassigned, otherCount) {
   const box = div("empty");
@@ -602,13 +607,14 @@ function emptyList(groups, filtered, unassigned, otherCount) {
 }
 const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
 function resetFilters() {
+  clearSearchTimer();
   category = "";
   processingFilter = "";
   page = 0;
   for (const id of [...filterKeys, "search"]) $(id).value = "";
   updatePressed();
 }
-function renderSummary(rows, unassigned) {
+function renderSummary(rows, unassigned, filters) {
   const count = (id, n, singular, pluralForm) =>
     $(id).replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
   count("open-pr", rows.filter(openPR).length, "PR abierto", "PRs abiertos");
@@ -616,19 +622,19 @@ function renderSummary(rows, unassigned) {
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
   $("unassigned").setAttribute("aria-pressed", String(loose));
 
-  const batches = currentBatches.filter(selectedRepo);
+  const batches = filters.repo ? currentBatches.filter((b) => b.repo === filters.repo) : currentBatches;
   for (const [id, stage, singular, plural] of [
     ["on-hold", "hold", "lote en pausa", "lotes en pausa"],
     ["integrated-batches", "done", "lote integrado", "lotes integrados"],
   ]) {
     count(id, batches.filter((b) => b.state === stage).length, singular, plural);
-    $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
+    $(id).setAttribute("aria-pressed", String(!loose && filters.stage === stage));
   }
 }
-function prList(rows, integrated) {
+function prList(rows, integrated, filters) {
   const unmerged = [], merged = [];
   for (const r of rows) (r.integrated ? merged : unmerged).push(r);
-  const showClosed = processingFilter === "closed" || $("state").value === "closed";
+  const showClosed = processingFilter === "closed" || filters.state === "closed";
   const visible = showClosed ? unmerged : unmerged.filter((r) =>
     r.state !== "CLOSED" || !discardedSource(byBatch.get(r.batchId), r.num));
   $("unmerged-count").textContent = visible.length;
@@ -641,11 +647,26 @@ function prList(rows, integrated) {
 function displayList() {
   const groups = overview() && !loose;
   const integrated = location.hash === integratedHash;
-  $("search").placeholder = groups || integrated ? "Buscar PR o lote" : "Buscar PR o motivo";
-  const all = data.rows.filter(selectedRepo);
+  const search = $("search");
+  search.placeholder = groups || integrated ? "Buscar PR o lote" : "Buscar PR o motivo";
+  const query = search.value.trim().toLowerCase();
+  const filters = {
+    repo: $("repo").value,
+    stage: $("stage").value,
+    state: $("state").value,
+    review: $("review").value,
+    base: $("base").value,
+    level: $("level").value,
+    model: $("model").value,
+    verdict: $("verdict").value,
+    order: $("order").value,
+    query,
+    prNumber: parsePRQuery(query),
+  };
+  const all = filters.repo ? data.rows.filter((r) => r.repo === filters.repo) : data.rows;
   const ungrouped = all.filter((r) => openPR(r) && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
-  if (overview()) renderSummary(all, ungrouped.length);
+  if (overview()) renderSummary(all, ungrouped.length, filters);
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
   $("groups").setAttribute("aria-pressed", String(groups));
@@ -656,26 +677,25 @@ function displayList() {
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
   $("state").parentElement.hidden = integrated;
   $("state").querySelector('[value="closed"]').hidden = loose;
-  const query = $("search").value.trim().toLowerCase();
-  const labels = filterKeys.filter((id) => $(id).value).map((id) => $(id).selectedOptions[0].text);
+  const labels = filterKeys.filter((id) => filters[id]).map((id) => $(id).selectedOptions[0].text);
   if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
   if (processingFilter) labels.push(processingStates[processingFilter][1]);
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
-  const history = ["superseded", "discarded"].includes($("stage").value) ||
+  const history = ["superseded", "discarded"].includes(filters.stage) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
-    ? (history ? data.batches : currentBatches).filter((b) => selectedRepo(b) && batchMatches(b, query))
-    : (loose ? ungrouped : all).filter((r) => prMatches(r, query));
-  const list = overview() ? filtered : prList(filtered, integrated);
+    ? (history ? data.batches : currentBatches).filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
+    : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
+  const list = overview() ? filtered : prList(filtered, integrated, filters);
   $("processing").hidden = integrated;
   if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
   const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
-  if ($("order").value) results.reverse();
+  if (filters.order) results.reverse();
   if (!integrated) {
-    const filterBatches = query || filterKeys.some((id) => id !== "order" && $(id).value);
-    const candidates = groups ? (filterBatches ? batchSources(results, query) : all) : results;
+    const filterBatches = query || filterKeys.some((id) => id !== "order" && filters[id]);
+    const candidates = groups ? (filterBatches ? batchSources(results, filters) : all) : results;
     const targets = candidates.filter(canUnblock);
     $("unblock").hidden = !targets.length;
     $("unblock").lastElementChild.textContent = targets.length;
@@ -688,7 +708,7 @@ function displayList() {
   const start = page * size;
   const headers = groups
     ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
-    : ["Pull request", "GitHub", integrated ? "Revisión" : "Procesamiento", outsideWorker($("repo").value) ? "Acciones" : "Lote y acciones", "Actualizado"];
+    : ["Pull request", "GitHub", integrated ? "Revisión" : "Procesamiento", outsideWorker(filters.repo) ? "Acciones" : "Lote y acciones", "Actualizado"];
   const labelsRow = headers.map((h) => span("", h));
   if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
   else if (integrated)
@@ -1377,9 +1397,13 @@ function reviewControls() {
   form.append(quota, actions);
   return form;
 }
+function syncDetail(repo) {
+  const stamp = data.stamps.find((s) => s.repo === repo)?.stamp;
+  return (stopped(repo) ? "En pausa · " : "") + date(stamp);
+}
 function healthDetail() {
   const sync = settingsGroup("Sincronización con GitHub", "Cada 5 min",
-    fields(...data.prRepos.map((repo) => [repo, date(data.stamps.find((s) => s.repo === repo)?.stamp)])),
+    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
     el("p", "settings-note", "El panel consulta los datos guardados cada minuto."));
   const pauses = data.stopped ? settingsGroup("Pausa completa", data.stopped.length ? "En pausa · " + data.stopped.length : "Sin pausas",
     el("p", "settings-note", "Frena revisiones, sincronización, merges, releases y envíos a Stitch. Las operaciones ya enviadas pueden terminar."),
@@ -1399,18 +1423,27 @@ function healthDetail() {
     sync,
   );
 }
-function showStatus(repos) {
-  const stamps = data.stamps.filter((s) => repos.includes(s.repo));
-  const n = repos.length;
+const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos);
+function showStatus(repos = visibleRepos()) {
+  // Full pauses freeze the saved snapshot. Review limits do not stop imports.
+  const syncing = repos.filter((repo) => !stopped(repo));
+  const paused = repos.length - syncing.length;
+  const stamps = data.stamps.filter((s) => syncing.includes(s.repo));
   const last = stamps.map((s) => s.stamp).sort()[0];
-  $("stamp").textContent = !n
-    ? "Sin proyectos habilitados"
-    : stamps.length < n
-      ? "Sincronización parcial · " + stamps.length + "/" + n
+  const partial = stamps.length < syncing.length;
+  let label;
+  if (!repos.length) label = "Sin proyectos habilitados";
+  else if (!syncing.length) label = "Sincronización en pausa";
+  else {
+    label = partial
+      ? "Sincronización parcial · " + stamps.length + "/" + syncing.length
       : "Sincronizado " + ago(last);
-  const stale = !last || stamps.length < n || Date.now() - Date.parse(last) > 900000;
+    if (paused) label += " · " + paused + " en pausa";
+  }
+  $("stamp").textContent = label;
+  const stale = partial || (!!last && Date.now() - Date.parse(last) > 900000);
   $("refresh").classList.toggle("stale-sync", stale);
-  $("refresh").title = "Actualizar panel · Última sincronización · " + date(last);
+  $("refresh").title = ["Actualizar panel", ...repos.map((repo) => repo + " · " + syncDetail(repo))].join("\n");
   const { healthy, updated } = data.worker;
   $("worker-label").textContent = healthy
     ? stopped("*") ? "Pausa global"
@@ -1430,6 +1463,15 @@ function display() {
   byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
   currentBatches = latestBatches(data.batches);
+  prSearch = new Map(
+    data.rows.map((r) => [
+      key(r.repo, r.num),
+      [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch, r.processing?.reason].join(" ").toLowerCase(),
+    ]),
+  );
+  batchSearch = new Map();
+  for (const b of data.batches) batchSearch.set(b, batchSearchText(b));
+  for (const b of currentBatches) if (!batchSearch.has(b)) batchSearch.set(b, batchSearchText(b));
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
   // The project filter follows the full GitHub sync scope across tabs.
@@ -1479,6 +1521,7 @@ function notice(message, bad = false, action = null) {
     box.insertBefore(retry, box.querySelector(".dismiss"));
   }
 }
+let lastPayload = JSON.stringify(data);
 let refreshing = false;
 let pendingRefresh = false;
 async function refresh() {
@@ -1497,12 +1540,26 @@ async function refresh() {
       return;
     }
     if (!res.ok) throw Error();
-    const fresh = await res.json();
+    const raw = await res.text();
+    if (raw === lastPayload) {
+      if (location.hash === "#loops") {
+        await loopPanel.load();
+        loopPanel.display();
+      }
+      showStatus();
+      if ($("notice").dataset.sync) {
+        $("notice").hidden = true;
+        delete $("notice").dataset.sync;
+      }
+      return;
+    }
+    const fresh = JSON.parse(raw);
     if (fresh.csrf !== data.csrf) {
       location.reload();
       return;
     }
     const focused = document.activeElement;
+    lastPayload = raw;
     data = fresh;
     if (location.hash === "#loops") await loopPanel.load();
     display();
@@ -1564,6 +1621,7 @@ $("notice").querySelector(".dismiss").onclick = () => {
   delete $("notice").dataset.sync;
 };
 function mode(unassigned) {
+  clearSearchTimer();
   const query = $("search").value;
   loose = unassigned;
   resetFilters();
@@ -1602,8 +1660,12 @@ $("clear").onclick = $("reset").onclick = () => {
   $("filters").open = false;
 };
 $("search").oninput = () => {
-  page = 0;
-  displayList();
+  clearSearchTimer();
+  searchTimer = setTimeout(() => {
+    searchTimer = null;
+    page = 0;
+    displayList();
+  }, 150);
 };
 for (const id of filterKeys)
   $(id).onchange = () => {
@@ -1617,8 +1679,9 @@ function paginate(step) {
 }
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
-window.onhashchange = ({ oldURL }) => {
-  if (section() === "#prs" && section(new URL(oldURL).hash) === "#prs") {
+window.onhashchange = ({ oldURL } = {}) => {
+  clearSearchTimer();
+  if (section() === "#prs" && oldURL && section(new URL(oldURL).hash) === "#prs") {
     page = 0;
     processingFilter = "";
     $("state").value = "";
