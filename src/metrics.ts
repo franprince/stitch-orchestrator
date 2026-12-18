@@ -3,9 +3,9 @@ import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
 
-const query = `query PRs($repo:String!,$after:String){
+const query = `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"franprince",name:$repo){
- pullRequests(first:50,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){
+ pullRequests(first:$first,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:30){totalCount nodes{path changeType}}
@@ -149,6 +149,8 @@ export class Metrics {
     stopped: (r: Repo) => boolean = () => false,
   ) {
     const prev = this.stamps().find((x) => x.repo === repo)?.stamp;
+    const cutoff = prev ? Date.parse(prev) - 300000 : null;
+    const first = prev ? 10 : 50;
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending: any[] = [];
@@ -160,7 +162,10 @@ export class Metrics {
           Authorization: "Bearer " + process.env.GITHUB_TOKEN,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ query, variables: { repo: slug(repo), after } }),
+        body: JSON.stringify({
+          query,
+          variables: { repo: slug(repo), first, after },
+        }),
         redirect: "error",
         signal: AbortSignal.timeout(30000),
       });
@@ -168,40 +173,48 @@ export class Metrics {
       const json = await res.json();
       if (json.errors?.length) throw Error("GraphQL metrics unavailable");
       const { nodes, pageInfo } = json.data.repository.pullRequests;
-      pending.push(
-        ...nodes.filter(
-          (p: any) =>
-            !p.isCrossRepository && p.headRefName.startsWith("stitch/"),
-        ),
-      );
+      let stale = false;
+      for (const p of nodes) {
+        if (cutoff !== null) {
+          const updated = Date.parse(p.updatedAt);
+          if (Number.isFinite(updated) && updated < cutoff) {
+            stale = true;
+            break;
+          }
+        }
+        if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
+          pending.push(p);
+      }
+      if (stale) break;
       after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-      if (
-        prev &&
-        nodes.length &&
-        Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000
-      )
-        break;
     } while (after);
     const old = this.db.prepare(
       "SELECT data FROM metrics WHERE repo=? AND num=?",
     );
+    let written = 0;
     this.db.transaction(() => {
       for (const p of pending) {
         const existing = old.get(repo, p.number) as { data: string } | null;
-        const row = summarize(
-          p,
-          repo,
-          existing ? JSON.parse(existing.data) : undefined,
-        );
+        const saved = existing ? (JSON.parse(existing.data) as Row) : undefined;
+        if (
+          saved &&
+          p.updatedAt &&
+          p.headRefOid &&
+          saved.updated === p.updatedAt &&
+          saved.sha === p.headRefOid
+        )
+          continue;
+        const row = summarize(p, repo, saved);
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,
           p.number,
           JSON.stringify(row),
         ]);
+        written++;
       }
       this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
     })();
-    console.log("Dashboard sync", repo, pending.length);
+    console.log("Dashboard sync", repo, written);
   }
   async poll(repos: Repo[], stopped: (r: Repo) => boolean = () => false) {
     for (const r of repos)
