@@ -42,6 +42,31 @@ type Release = {
   message?: string;
 };
 const terminal = ["done", "skipped", "failed", "blocked"];
+const defaultConcurrency = 4;
+
+async function runBounded<T>(
+  items: T[],
+  limit: number,
+  task: (item: T) => Promise<void>,
+) {
+  if (!items.length) return [];
+  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+  let cursor = 0;
+  const results: PromiseSettledResult<void>[] = new Array(items.length);
+  const workers = Array.from({ length: width }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      try {
+        await task(items[index]);
+        results[index] = { status: "fulfilled", value: undefined };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  });
+  await Promise.allSettled(workers);
+  return results;
+}
 export function gate(x: Release, api: API) {
   return actionsGate({ ...x, branch: "release/" + x.version }, api);
 }
@@ -133,6 +158,7 @@ export class Releases {
   constructor(
     public db: Database,
     public client: (r: Repo) => API = github,
+    public concurrency = defaultConcurrency,
   ) {
     this.controls = new ReviewControls(db);
     this.client = (r) => this.controls.guard(r, client(r));
@@ -173,9 +199,10 @@ export class Releases {
   }
   // Older releases retain all three pinned SHAs. Rebuild only the local
   // dashboard cache, without making edits to historical PRs on GitHub.
-  async loadHistory(repos: Repo[]) {
+  async loadHistory(repos: Repo[], concurrency = this.concurrency) {
     const all = this.list();
-    for (const repo of repos) {
+    const uniqueRepos = [...new Set(repos)];
+    await runBounded(uniqueRepos, concurrency, async (repo) => {
       for (const x of all
         .filter((x) => x.repo === repo && x.pr && x.main && x.dev && x.sha)
         .slice(0, 12)) {
@@ -186,7 +213,7 @@ export class Releases {
           console.warn("Release history unavailable", repo, x.version);
         }
       }
-    }
+    });
   }
   list() {
     return this.db
@@ -395,24 +422,32 @@ export class Releases {
     x.merge = result.sha;
     this.save(x, "monitoring");
   }
-  async tick(repos: Repo[], now = new Date()) {
+  async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
+    const uniqueRepos = [...new Set(repos)];
     const v = nightly(now);
     if (v)
-      for (const r of repos)
+      for (const r of uniqueRepos)
         if (Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
-    for (const x of this.list().filter(
-      (x) => repos.includes(x.repo) && !terminal.includes(x.state),
-    )) {
-      try {
-        await this.step(x, now.getTime());
-      } catch (e) {
-        console.error(
-          "Release",
-          x.repo,
-          x.version,
-          e instanceof Error ? e.message : "failure",
-        );
-      }
+    const byRepo = new Map<Repo, Release[]>();
+    for (const x of this.list()) {
+      if (!uniqueRepos.includes(x.repo) || terminal.includes(x.state)) continue;
+      const items = byRepo.get(x.repo);
+      if (items) items.push(x);
+      else byRepo.set(x.repo, [x]);
     }
+    await runBounded([...byRepo.values()], concurrency, async (items) => {
+      for (const x of items) {
+        try {
+          await this.step(x, now.getTime());
+        } catch (e) {
+          console.error(
+            "Release",
+            x.repo,
+            x.version,
+            e instanceof Error ? e.message : "failure",
+          );
+        }
+      }
+    });
   }
 }
