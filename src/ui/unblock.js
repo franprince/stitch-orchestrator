@@ -1,7 +1,7 @@
 // The map can contain previous attempts. Only act on the current displayed revision.
-function batchSources(batches, query) {
+function batchSources(batches, filters) {
   return batches.flatMap((b) => b.items
-    .filter((item) => query === undefined || batchMatches({ ...b, items: [item] }, query))
+    .filter((item) => filters === undefined || batchMatches({ ...b, items: [item] }, filters))
     .map((item) => byPR.get(key(b.repo, item.pr)))
     .filter((r) => r?.batchId === b.id));
 }
@@ -94,8 +94,9 @@ function unblockDialog(rows) {
   const actions = (...controls) => div("dialog-actions flex", ...controls);
   const prName = (r) => r.repo + " #" + r.num;
   const prCount = (n) => n + (n === 1 ? " PR" : " PRs");
-  const title = (r) => div("unblock-title",
-    el("strong", "", prName(r)), span("", r.title), el("code", "", r.sha.slice(0, 7)));
+  const title = (r, linked = false) => div("unblock-title",
+    linked ? link(r.repo, r.num, prName(r), icon("external")) : el("strong", "", prName(r)),
+    span("", r.title), el("code", "", r.sha.slice(0, 7)));
   const conflicts = rows.filter((r) => r.conflict);
   const reviews = rows.filter((r) => !r.conflict);
   const choices = [];
@@ -254,7 +255,7 @@ function unblockDialog(rows) {
     for (const task of tasks) {
       const status = span("muted", "Pendiente");
       states.set(task, status);
-      list.append(div("unblock-summary", title(task.r), status));
+      list.append(div("unblock-summary", title(task.r, true), status));
     }
     panel.replaceChildren(progress, list);
     showDetail("Resultado por PR", panel);

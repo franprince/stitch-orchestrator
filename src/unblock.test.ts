@@ -110,6 +110,38 @@ test("bulk actions prioritize conflicts, isolate stale decisions and only apply 
   expect(applied).toBe(1);
 });
 
+test("bulk status returns the scope failure for that PR without sending its code or writing to GitHub", async () => {
+  const { panel, calls, task, run } = fixture();
+  const reads: string[] = [];
+  panel.conflicts.client = () => async (path, method) => {
+    reads.push(method + " " + path);
+    if (path.includes("/reviews?")) return [];
+    if (path === "branches/develop") return { commit: { sha: sha(1) } };
+    if (path === "pulls/11") return {
+      number: 11, state: "open", merged: false, labels: [],
+      mergeable: false, mergeable_state: "dirty",
+      base: { ref: "develop", sha: sha(1) },
+      head: { ref: "stitch/test", sha: sha(11), repo: { full_name: fullName(repo) } },
+      changed_files: 2, additions: 10, deletions: 0,
+    };
+    return {
+      base_commit: { sha: sha(1) }, merge_base_commit: { sha: sha(2) },
+      files: [{ filename: "src/ui.ts" }],
+    };
+  };
+  const results = await run([task(11)]);
+  expect(results.get(11)).toMatchObject({
+    result: "error", error: "El listado de archivos de GitHub está incompleto.",
+  });
+  expect(calls[0]).toBe("propose/11");
+  expect(calls).toContain("status/11");
+  expect(calls.slice(1).every((call) => call === "status/11")).toBeTrue();
+  expect(reads).toEqual([
+    "GET pulls/11/reviews?per_page=100", "GET pulls/11", "GET branches/develop",
+    `GET compare/${sha(1)}...${sha(11)}?per_page=1`,
+  ]);
+});
+
 test("closing two review blockers removes only confirmed sources from the map, retaining their history", async () => {
   const { panel, writes, client, run, task } = fixture();
   await run([task(12, "discard"), task(14, "discard")]);

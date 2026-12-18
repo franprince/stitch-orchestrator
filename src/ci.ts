@@ -20,6 +20,13 @@ export const workflows: Partial<Record<Repo, string>> = {
   "spoty-stats": "deployment-persistence.yml",
 };
 type RunTarget = { repo: Repo; sha?: string; branch: string };
+export type PreviousPC = {
+  base: string;
+  head: string;
+  branch: string;
+  run: number;
+  attempt: number;
+};
 export async function latestRun(
   x: RunTarget & { start?: number; pr?: number },
   api: API,
@@ -122,6 +129,68 @@ export async function compareEdits(
   return { changed, unknown, differentLines };
 }
 
+// A PC request belongs to the reviewed base. An unstarted hosted attempt
+// or its stranded PC queue can only set a lower bound for a NEW run.
+// Never apply this exception to actionsGate or to a real test failure.
+async function obsoletePC(
+  api: API,
+  repo: Repo,
+  pr: number,
+  run: any,
+  previous?: PreviousPC,
+) {
+  if (
+    !previous ||
+    run.head_sha !== previous.head ||
+    run.head_branch !== previous.branch ||
+    run.head_repository?.full_name !== fullName(repo) ||
+    run.head_repository?.private !== true ||
+    !run.pull_requests?.some(
+      (p: any) =>
+        p.number === pr &&
+        p.base?.ref === "develop" &&
+        p.base.sha === previous.base &&
+        p.head?.sha === previous.head,
+    )
+  )
+    return false;
+  if (run.id === previous.run)
+    return (
+      run.run_attempt === previous.attempt &&
+      run.status === "completed" &&
+      run.conclusion === "failure"
+    );
+  if (
+    !Number.isSafeInteger(run.id) ||
+    run.id <= previous.run ||
+    run.run_attempt !== 1 ||
+    run.status !== "queued" ||
+    run.actor?.login !== fullName(repo).split("/")[0]
+  )
+    return false;
+  const { jobs, total_count } = await api(
+    "actions/runs/" + run.id + "/jobs?per_page=100",
+  );
+  return (
+    Array.isArray(jobs) &&
+    jobs.length === total_count &&
+    jobs.length === checks[repo].length &&
+    checks[repo].every((name) =>
+      jobs.some(
+        (j: any) =>
+          j.name === name &&
+          j.run_id === run.id &&
+          j.run_attempt === 1 &&
+          j.head_sha === previous.head &&
+          j.labels?.length === 1 &&
+          j.labels[0] === "stitch-pc-" + run.id &&
+          (j.status === "queued" ||
+            (j.status === "completed" && j.conclusion === "success")),
+      ),
+    )
+  );
+}
+
 // Stitch branches normally skip CI. A real run on the pinned source can
 // predate this batch by hours, including before a change to the workflow.
 export async function sourceCI(
@@ -129,10 +198,13 @@ export async function sourceCI(
   repo: Repo,
   { pr, head_sha }: Item,
   branch: string,
+  previous?: PreviousPC,
 ): Promise<SourceFailure | "waiting" | undefined> {
   const run = await latestRun({ repo, pr, sha: head_sha, branch }, api);
   if (!run) return;
-  if (run === "blocked" || run.status !== "completed") return "waiting";
+  if (run === "blocked") return "waiting";
+  if (await obsoletePC(api, repo, pr, run, previous)) return;
+  if (run.status !== "completed") return "waiting";
   if (run.conclusion === "success" || run.conclusion === "skipped") return;
   const attempt = run.run_attempt ?? 1;
   if (
@@ -148,11 +220,17 @@ export async function sourceCI(
 
 // A skipped run for this same SHA is normal before the worker requests CI.
 // An old successful run (including a rerun of it) cannot approve a new attempt.
-export async function runCursor(x: RunTarget & { pr: number }, api: API) {
+export async function runCursor(
+  x: RunTarget & { pr: number },
+  api: API,
+  previous?: PreviousPC,
+) {
   const run = await latestRun(x, api);
   if (!run) return 0;
   if (run === "blocked" || !Number.isSafeInteger(run.id) || run.id < 1)
     return "blocked";
+  if (await obsoletePC(api, x.repo, x.pr, run, previous))
+    return run.id as number;
   if (run.status !== "completed") return "waiting";
   if (run.conclusion === "failure") return "failed";
   if (!["success", "skipped"].includes(run.conclusion)) return "blocked";

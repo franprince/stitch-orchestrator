@@ -20,6 +20,7 @@ import {
   repairRequest,
   sourceCI,
   type Corrections,
+  type PreviousPC,
   type SourceFailure,
 } from "./ci";
 import {
@@ -80,6 +81,9 @@ import {
 } from "./candidate";
 import { matchesUIEdit, reviewedUI, unchangedUIBase } from "./reviewed-ui";
 import {
+  baseChangedDuringCI,
+  canRefreshBase,
+  approvedOriginalCI,
   held,
   reservations,
   integrationReady,
@@ -113,6 +117,7 @@ export type Batch = {
   resumedReview?: boolean;
   direct?: OriginalPR;
   pc?: PCRequest;
+  previousPC?: PreviousPC;
   retryAfter?: number;
   previous_pr?: number;
   message?: string;
@@ -134,6 +139,7 @@ type Plan = Pick<
   | "base_sha"
   | "items"
   | "sourceFailures"
+  | "previousPC"
   | "proof"
   | "recoveredFrom"
   | "isolatedFrom"
@@ -520,7 +526,12 @@ export class Worker {
       )
       .get(...unique);
   }
-  private hasIsolatedRevision(repo: Repo, pr: number, sha: string) {
+  private hasIsolatedRevision(
+    repo: Repo,
+    pr: number,
+    sha: string,
+    base?: string,
+  ) {
     return this.q.db
       .query<{ data: string }, [string]>(
         `SELECT data FROM batches
@@ -530,7 +541,7 @@ export class Worker {
       .all(repo)
       .some((row) => {
         const x = JSON.parse(row.data) as Batch;
-        return includesRevision(x, pr, sha);
+        return (!base || x.base_sha === base) && includesRevision(x, pr, sha);
       });
   }
   save(b: Batch, state: string, msg = "") {
@@ -735,46 +746,65 @@ export class Worker {
           },
           j,
         );
-    for (const j of jobs.slice(start, end)) {
-      const source = await inspectSource(api, r, j.num, j.sha);
-      if ("reason" in source) {
-        this.note(r, { status: "blocked", reason: source.reason }, j);
-        continue;
+    const candidates = jobs.slice(start, end);
+    const chunkSize = 5;
+    let done = false;
+    for (let i = 0; i < candidates.length && !done; i += chunkSize) {
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      const chunk = candidates.slice(i, i + chunkSize);
+      const settled = await Promise.allSettled(
+        chunk.map(async (j) => {
+          const source = await inspectSource(api, r, j.num, j.sha);
+          if ("reason" in source) return { j, source };
+          const branch = rows.find((p) => p.number === j.num)!.head.ref;
+          const failure = await sourceCI(api, r, source.item, branch);
+          return { j, source, failure };
+        }),
+      );
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+        const { j, source, failure } = result.value;
+        if ("reason" in source) {
+          this.note(r, { status: "blocked", reason: source.reason }, j);
+          continue;
+        }
+        const { item } = source;
+        if (failure === "waiting") {
+          this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
+          continue;
+        }
+        // A failing PR has its own repair session. Its siblings stay queued.
+        if (failure)
+          return {
+            repo: r,
+            base_sha: (await api("branches/develop")).commit.sha,
+            items: [item],
+            sourceFailures: [failure],
+          };
+        const individual = inspectionOnly(item);
+        let skip = "";
+        if (lines + item.lines > maxBatchLines)
+          skip = `Con este PR el lote superaría las ${maxBatchLines} líneas.`;
+        else if (seen.size + item.paths.length > maxBatchFiles)
+          skip = `Con este PR el lote superaría los ${maxBatchFiles} archivos.`;
+        else if (item.paths.some((path) => seen.has(path)))
+          skip =
+            "Comparte archivos con otro PR del lote. Espera un lote separado.";
+        else if (individual && items.length)
+          skip = "Este cambio necesita una revisión individual.";
+        if (skip) {
+          this.note(r, { status: "eligible", reason: skip }, j);
+          continue;
+        }
+        item.paths.forEach((path) => seen.add(path));
+        lines += item.lines;
+        items.push(item);
+        if (items.length >= batchSize || individual) {
+          done = true;
+          break;
+        }
       }
-      const { item } = source;
-      const branch = rows.find((p) => p.number === j.num)!.head.ref;
-      const failure = await sourceCI(api, r, item, branch);
-      if (failure === "waiting") {
-        this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
-        continue;
-      }
-      // A failing PR has its own repair session. Its siblings stay queued.
-      if (failure)
-        return {
-          repo: r,
-          base_sha: (await api("branches/develop")).commit.sha,
-          items: [item],
-          sourceFailures: [failure],
-        };
-      const individual = inspectionOnly(item);
-      let skip = "";
-      if (lines + item.lines > maxBatchLines)
-        skip = `Con este PR el lote superaría las ${maxBatchLines} líneas.`;
-      else if (seen.size + item.paths.length > maxBatchFiles)
-        skip = `Con este PR el lote superaría los ${maxBatchFiles} archivos.`;
-      else if (item.paths.some((path) => seen.has(path)))
-        skip =
-          "Comparte archivos con otro PR del lote. Espera un lote separado.";
-      else if (individual && items.length)
-        skip = "Este cambio necesita una revisión individual.";
-      if (skip) {
-        this.note(r, { status: "eligible", reason: skip }, j);
-        continue;
-      }
-      item.paths.forEach((path) => seen.add(path));
-      lines += item.lines;
-      items.push(item);
-      if (items.length >= batchSize || individual) break;
     }
     if (!items.length) return;
     if (items.length === 1) {
@@ -858,7 +888,39 @@ export class Worker {
       return reject("GitHub registra una etiqueta de rechazo.");
     if (latest.mergeable === false || latest.mergeable_state === "dirty")
       item.conflict = true;
-    const failure = await sourceCI(api, repo, item, latest.head.ref);
+    const refresh = parent && canRefreshBase(parent, sha, base_sha);
+    if (
+      parent &&
+      !manual &&
+      parent.message === baseChangedDuringCI &&
+      parent.head === sha &&
+      (!refresh || this.hasIsolatedRevision(repo, num, sha, base_sha))
+    )
+      return;
+    // A manual review can also recover a stale original recorded by a
+    // previous worker, which did not distinguish the cause of staleness.
+    const previousPC =
+      parent?.pc &&
+      parent.direct &&
+      approvedOriginalCI(parent, sha) &&
+      parent.base_sha !== base_sha &&
+      parent.direct.branch === latest.head.ref &&
+      (refresh || (manual && parent.message === "Candidate or inputs stale"))
+        ? {
+            base: parent.base_sha,
+            head: sha,
+            branch: parent.direct.branch,
+            run: parent.pc.run,
+            attempt: parent.pc.attempt,
+          }
+        : undefined;
+    const failure = await sourceCI(
+      api,
+      repo,
+      item,
+      latest.head.ref,
+      previousPC,
+    );
     if (failure === "waiting") {
       this.note(repo, { status: "blocked", reason: sourceCIWaiting }, request);
       return;
@@ -869,6 +931,7 @@ export class Worker {
       items: [item],
       isolatedFrom: parent?.id,
       manual,
+      previousPC,
       sourceFailures: failure ? [failure] : undefined,
     };
   }
@@ -953,6 +1016,9 @@ export class Worker {
         b.repo,
         item.pr,
         item.head_sha,
+        canRefreshBase(parent, item.head_sha, b.base_sha)
+          ? b.base_sha
+          : undefined,
       );
       if (
         parent.state !== "recovering" ||
@@ -1379,7 +1445,7 @@ export class Worker {
       if ((b.isolatedFrom || b.manual) && (await changesRequested(api, i.pr)))
         return "stale";
       if (!checkCI) continue;
-      const ci = await sourceCI(api, b.repo, i, source.head.ref);
+      const ci = await sourceCI(api, b.repo, i, source.head.ref, b.previousPC);
       if (ci === "waiting") return "waiting";
       if (ci) failures.push(ci);
     }
@@ -1478,6 +1544,14 @@ export class Worker {
     this.save(b, "checking");
     if (corrected && !(await publishCorrection(api, b.direct.branch, b.head)))
       return this.save(b, "hold", "No se pudo confirmar el cambio de rama.");
+  }
+
+  private async staleCandidate(b: Batch, api: API, p: any, reason: string) {
+    const moved =
+      approvedOriginalCI(b, p.head.sha) &&
+      originalSource(b, p, p.head.sha) &&
+      (await api("branches/develop")).commit.sha !== b.base_sha;
+    return this.save(b, "hold", moved ? baseChangedDuringCI : reason);
   }
 
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
@@ -1664,7 +1738,7 @@ export class Worker {
       return;
     const inputs = await this.inputs(b, api);
     if (inputs === "stale")
-      return this.save(b, "hold", "Candidate or inputs stale");
+      return this.staleCandidate(b, api, p, "Candidate or inputs stale");
     if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
     if (
       b.state !== "retryQueued" &&
@@ -1819,7 +1893,8 @@ export class Worker {
     if (await changesRequested(api, b.pr!))
       return this.save(b, "hold", "Review required");
     const latest = await this.inputs(b, api);
-    if (latest === "stale") return this.save(b, "hold", "Inputs changed");
+    if (latest === "stale")
+      return this.staleCandidate(b, api, p, "Inputs changed");
     if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
     if (this.needsFix(b, latest.failures))
       return this.save(
@@ -1831,7 +1906,7 @@ export class Worker {
       if (!b.direct.ci || (await originalGate(api, b)) !== "green") return;
       const current = await api("pulls/" + b.pr);
       if (!originalOpen(b, current, b.head!))
-        return this.save(b, "hold", "Inputs changed");
+        return this.staleCandidate(b, api, current, "Inputs changed");
       if (
         current.mergeable !== true ||
         current.mergeable_state !== "clean" ||
@@ -2056,7 +2131,8 @@ export class Worker {
     const waiting = this.findWaiting(enabled).filter(
       (b) =>
         recheckExisting(b) &&
-        Date.now() - (b.recoveryChecked ?? 0) >= 5 * 60000 &&
+        Date.now() - (b.recoveryChecked ?? 0) >=
+          (b.message === pcWait ? 1 : 5) * 60000 &&
         !this.hasNewerBatchForPRs(b),
     );
     const checked = new Set<Repo>();
@@ -2150,6 +2226,23 @@ export class Worker {
 
   private async dispatch(r: Repo, participants: Repo[]) {
     this.notes.delete(r);
+    // Fallback releases the global slot, but another review in this repo
+    // would target the same develop tip. Bound the wait if the PC is offline.
+    const fallback = this.findWaiting([r]).find(
+      (b) =>
+        b.message === pcWait &&
+        b.pc &&
+        b.direct?.ci &&
+        this.controls.elapsed(r, b.direct.ci.start) < 7200000 &&
+        !this.hasNewerBatchForPRs(b),
+    );
+    if (fallback) {
+      this.note(r, {
+        status: "eligible",
+        reason: `Se espera el CI del PR #${fallback.pr} antes de revisar otro lote.`,
+      });
+      return;
+    }
     const pending = this.findPending(r);
     if (pending?.state === "retryQueued" && pending.pr)
       return await this.step(pending, true, participants);

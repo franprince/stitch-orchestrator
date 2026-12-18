@@ -346,6 +346,7 @@ export class Metrics {
       for (;;) {
         if (stopped(repo)) {
           this.recordSync(repo, "paused", start, null);
+          console.log("Dashboard sync paused", repo);
           return;
         }
         const res: Response = await request("https://api.github.com/graphql", {

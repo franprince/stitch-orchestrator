@@ -1,6 +1,6 @@
 # Reintentos privados de Stitch
 
-El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obligatorio de un repo privado falla sin ejecutar pasos ni recibir un runner, guarda el intento y los identificadores en SQLite. La espera libera el turno del proyecto y se vuelve a comprobar en el PR original, incluso si la PC está apagada. Las pausas y los cambios de base o de rama siguen bloqueando la integración.
+El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obligatorio de un repo privado falla sin ejecutar pasos ni recibir un runner, guarda el intento y los identificadores en SQLite. La espera libera capacidad para otros proyectos. Cuando se usa el PR original, el proyecto espera hasta dos horas desde el pedido de CI para iniciar otro lote y el worker sigue comprobando el resultado aunque venza ese plazo. Un cambio en `develop` exige otra revisión y un CI nuevo.
 
 El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Cada lote nuevo empieza en GitHub.
 
