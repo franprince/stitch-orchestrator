@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
+import { sourceScope } from "./candidate";
 import { GitHubLogin } from "./oauth";
 import { Queue, fullName } from "./queue";
 import { Releases } from "./releases";
@@ -118,6 +119,7 @@ function setup() {
         sha: pull.head.sha,
         state: "OPEN",
         base: "develop",
+        scope: sourceScope(repo, files.length, pull.additions + pull.deletions, files),
         updated: "2026-12-18",
       }),
     ]);
@@ -158,6 +160,7 @@ function setup() {
     send,
     sync,
     pull,
+    files,
     calls,
     tickets,
     writes,
@@ -166,6 +169,160 @@ function setup() {
     data: () => panel.snapshot(session.csrf),
   };
 }
+
+function manualReview() {
+  const s = setup();
+  const { parent, worker } = s;
+  parent.recovery![1].status = "waiting";
+  parent.primaryReviews = [{
+    pr, head_sha: sha, reviewer: "haiku", sha256: "previous", reasons: ["style"],
+    primary: { model: "haiku", verdict: "uncertain", durationMs: 1, path: "", reason: "private" },
+    validation: undefined, verdict: "manual",
+  }];
+  worker.save(parent, "waiting", "Revisión pendiente de comprobación manual.");
+  return s;
+}
+
+test("a manual vote can be reassessed once without authorizing dismissal, closing or ordinary retries", async () => {
+  const s = manualReview();
+  const consent = { metered: "yes" };
+  const row = () => s.data().rows[0];
+  expect(row().processing?.status).toBe("manual");
+  expect(row().resolution).toMatchObject({ status: "manual", reassess: "manual", batch });
+  expect(row().reviewAction).toBeUndefined();
+  expect((await s.send("discard", { confirm: "close" })).status).toBe(409);
+  expect((await s.send("observe")).status).toBe(409);
+  expect((await s.send("reevaluate")).status).toBe(400);
+  expect((await s.send("reevaluate", { ...consent, batch: "old" })).status).toBe(409);
+  expect((await s.send("reevaluate", { ...consent, sha: base })).status).toBe(409);
+  expect((await s.send("reevaluate", consent)).status).toBe(200);
+  expect((await s.send("reevaluate", consent)).status).toBe(409);
+  expect(row().processing?.reason).toContain("Reevaluación");
+  await s.boot().tick([repo]);
+  await s.boot().tick([repo]);
+  expect(s.tickets).toHaveLength(1);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].url).toEndWith("/trig_opus/fire");
+  expect(s.calls[0].items).toEqual([{ pr, head_sha: sha }]);
+  const [next, prior] = s.worker.all();
+  expect(next).toMatchObject({ manual: true, isolatedFrom: batch, astra: { reassess: "manual" } });
+  expect(prior.recovery?.map((r) => r.next)).toEqual(["sibling", next.id]);
+  expect(prior.primaryReviews![0].verdict).toBe("manual");
+  expect(s.writes).toEqual([]);
+});
+
+test("never infer a manual vote from a sibling, old SHA, hold message or ambiguous dispatch", async () => {
+  for (const change of ["sibling", "old", "message", "sending", "session", "active", "closed", "protected", "conflict"]) {
+    const s = manualReview();
+    const vote = s.parent.primaryReviews![0];
+    if (change === "sibling") vote.pr--;
+    if (change === "old") vote.head_sha = base;
+    if (change === "message") s.parent.primaryReviews = [];
+    if (change === "sending") s.parent.cloud = { phase: "sending", jobs: [] };
+    if (change === "session") s.parent.session = "cse_old";
+    if (change === "closed") s.parent.recovery![1].status = "discarded";
+    if (change === "protected") s.files[0].filename = "src/auth/token.ts";
+    s.sync();
+    if (change === "conflict")
+      s.worker.q.db.run("UPDATE metrics SET data=json_set(data, '$.conflict', json('true'))");
+    s.worker.save(s.parent, change === "active" ? "awaiting" : "waiting", s.parent.message);
+    expect(s.data().rows[0].resolution).toBeUndefined();
+    if (change === "conflict") expect(s.data().rows[0].conflictFix?.result).toBe("ready");
+    expect((await s.send("reevaluate", { metered: "yes" })).status).toBe(409);
+    expect(s.worker.requests.pending(repo)).toEqual([]);
+  }
+});
+
+test("manual reassessment rechecks scope and the selected revision before any metered call", async () => {
+  for (const change of ["head", "review", "auth", "inspection", "conflict", "missing"]) {
+    const s = manualReview();
+    expect((await s.send("reevaluate", { metered: "yes" })).status).toBe(200);
+    if (change === "head") s.pull.head.sha = "b".repeat(40);
+    if (change === "review") s.config.changes = true;
+    if (change === "auth") s.files[0].filename = "src/auth/access.ts";
+    if (change === "inspection") s.files[0].filename = "src/server/database.ts";
+    if (change === "conflict") Object.assign(s.pull, { mergeable: false });
+    if (change === "missing") s.env.OPENAI_API_KEY = "";
+    await s.boot().tick([repo]);
+    expect(s.worker.requests.pending(repo)).toEqual([]);
+    expect(s.tickets).toEqual([]);
+    expect(s.calls).toEqual([]);
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a first inspection cannot turn into an ordinary review when the live scope differs", async () => {
+  const s = setup();
+  s.worker.q.db.run("DELETE FROM batches");
+  s.files[0].filename = "src/server/database.ts";
+  s.sync();
+  expect((await s.send("reevaluate", { metered: "yes", batch: "" })).status).toBe(200);
+  s.files[0].filename = "src/select.ts";
+  await s.boot().tick([repo]);
+  expect(s.worker.requests.pending(repo)).toEqual([]);
+  expect(s.worker.requests.get({ repo, num: pr, sha })?.error).toContain("alcance");
+  expect(s.tickets).toEqual([]);
+  expect(s.calls).toEqual([]);
+});
+
+test("uncertainty requires explicit resume and keeps manual reassessment separate from discard", async () => {
+  const s = manualReview();
+  s.config.astra = "uncertain";
+  await s.send("reevaluate", { metered: "yes" });
+  await s.worker.tick([repo]);
+  const current = s.data().rows[0].resolution!;
+  expect(current.status).toBe("observing");
+  expect((await s.send("resume", { batch: current.batch })).status).toBe(200);
+  expect(s.data().rows[0].resolution?.status).toBe("manual");
+  expect((await s.send("discard", { batch: current.batch, confirm: "close" })).status).toBe(409);
+  await s.boot().tick([repo]);
+  expect(s.tickets).toHaveLength(1);
+  expect(s.calls).toEqual([]);
+  expect(s.writes).toEqual([]);
+});
+
+test("an explicit backend inspection with or without a prior candidate always stops before integration", async () => {
+  for (const previous of [false, true]) {
+    const s = setup();
+    const path = "src/server/database.ts";
+    s.files[0].filename = path;
+    s.sync();
+    if (previous) {
+      Object.assign(s.parent, {
+        session: "cse_test", reviewVerdict: "ok", head: "f".repeat(40),
+        items: [{ pr, head_sha: sha, paths: [path], lines: 2 }],
+        recovery: [{ pr, sha, status: "sensitive", reason: "Requiere inspección." }],
+      });
+      s.worker.save(s.parent, "hold", "Requiere inspección antes de integrar.");
+    } else s.worker.q.db.run("DELETE FROM batches");
+    const id = previous ? batch : "";
+    expect(s.data().rows[0].resolution).toMatchObject({ status: "manual", reassess: "inspection", batch: id });
+    expect((await s.send("reevaluate", { metered: "yes", batch: id })).status).toBe(200);
+    const worker = s.boot();
+    expect(worker.requests.pending(repo)[0].astraBatch).toBe(id);
+    await worker.tick([repo]);
+    expect(s.tickets).toHaveLength(1);
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].url).toEndWith("/trig_opus/fire");
+    const [b] = worker.all();
+    const api = worker.client(repo);
+    const head = "e".repeat(40);
+    worker.client = () => async (route, method, body) => {
+      if (route.startsWith("git/matching-refs/"))
+        return [{ ref: "refs/heads/claude/stitch-" + b.id, object: { sha: head } }];
+      if (route === "commits/" + head)
+        return {
+          sha: head, parents: [{ sha: base }], files: s.files, stats: { total: 2 },
+          commit: { message: "Stitch-Result: " + b.id + " ok\nClaude-Session: https://claude.ai/code/session_mock" },
+        };
+      return api(route, method, body);
+    };
+    await worker.tick([repo]);
+    expect(worker.all()[0]).toMatchObject({ state: "hold", head, reviewVerdict: "ok" });
+    expect(s.data().rows[0].processing?.status).toBe("manual");
+    expect(s.writes).toEqual([]);
+  }
+});
 
 test("a mixed batch can hand only its remaining PR to Astra once, preserving Opus integration", async () => {
   const s = setup();
