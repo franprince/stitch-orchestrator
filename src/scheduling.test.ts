@@ -204,8 +204,7 @@ test("large backlogs paginate and advance past an ineligible window", async () =
   list[101].head.ref = "claude/stitch-active";
   expect(await w.plan(repo)).toBeUndefined();
 });
-function batchQueue(count: number) {
-  const repo = repos[0];
+function batchQueue(count: number, repo = repos[0]) {
   const pulls = Array.from({ length: count }, (_, i) => ({
     number: i + 1,
     state: "open",
@@ -287,6 +286,19 @@ test("the configured maximum applies to new batches without waiting to fill them
   configure(5);
   pulls.splice(2);
   expect(await plan()).toEqual([1, 2]);
+});
+test("a shared test file keeps three PRs separate even when all fit the batch limit", async () => {
+  const { worker, repo, pulls } = batchQueue(3, "brave-video-downloader");
+  const plan = async () => (await worker.plan(repo))?.items.map((i) => i.pr);
+  for (const p of pulls) {
+    p.paths.push("helper/tests/test_downloads.py");
+    p.changed_files = p.paths.length;
+  }
+  expect(await plan()).toBeUndefined();
+  for (const p of pulls) p.created_at = new Date(now - 3600001).toISOString();
+  expect(await plan()).toEqual([1]);
+  for (const p of pulls) p.paths[1] = "helper/tests/test_downloads_" + p.number + ".py";
+  expect(await plan()).toEqual([1, 2, 3]);
 });
 test("oversized combinations skip only the PR that does not fit", async () => {
   const { worker, repo, pulls } = batchQueue(5);

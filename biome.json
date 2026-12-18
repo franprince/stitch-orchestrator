@@ -115,7 +115,7 @@
     {
       "includes": ["src/ui/panel.js"],
       "javascript": {
-        "globals": ["batchMap", "createLoopPanel", "data"]
+        "globals": ["batchMap", "createLoopPanel", "data", "latestBatches"]
       },
       "linter": {
         "rules": {

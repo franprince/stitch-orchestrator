@@ -174,6 +174,66 @@ test("a sensitive source remains held, independently of an eligible sibling", as
   await worker.tick([r]);
   expect(calls).toHaveLength(1);
 });
+test("a blocked solo Opus review waits for different inputs or an explicit retry", async () => {
+  for (const change of ["base", "source", "manual"]) {
+    const { worker, boot, base, source, original, calls } = sandbox();
+    source(9, "a");
+    const b = original([9]);
+    b.base_sha = base.sha;
+    b.review = { model: "opus", reasons: ["conflict"], lines: 15, files: 1 };
+    worker.save(b, "hold", blockedReview);
+    await worker.tick([repo]);
+    expect(calls).toHaveLength(0);
+    const [waiting] = worker.all();
+    expect(waiting.state).toBe("waiting");
+    expect(waiting.recovery?.[0].reason).toContain("Opus");
+    expect(worker.budget([repo]).used).toBe(1);
+
+    if (change === "base") base.sha = hash("d");
+    if (change === "source") source(9, "b");
+    if (change === "manual") worker.requests.enqueue({ repo, num: 9, sha: hash("a") });
+    worker.save({ ...waiting, recoveryChecked: 0 }, "waiting", waiting.message);
+    await boot().tick([repo]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      base_sha: base.sha,
+      items: [{ pr: 9, head_sha: hash(change === "source" ? "b" : "a") }],
+    });
+    expect(worker.all()[0].manual).toBe(change === "manual");
+  }
+});
+test("a queued recovery cannot repeat an unchanged solo Opus review after restart", async () => {
+  const { worker, boot, source, original, calls, base } = sandbox();
+  source(9, "a");
+  const b = original([9]);
+  b.base_sha = base.sha;
+  b.review = { model: "opus", reasons: ["conflict"], lines: 15, files: 1 };
+  b.recoveryChecked = Date.now();
+  b.recovery = [{ pr: 9, sha: hash("a"), status: "queued", reason: "" }];
+  worker.save(b, "recovering", blockedReview);
+  await boot().tick([repo]);
+  expect(calls).toHaveLength(0);
+});
+test("a blocked group still splits and a single Sonnet review can escalate to Opus", async () => {
+  for (const group of [true, false]) {
+    const { worker, source, original, calls, base } = sandbox();
+    source(9, "a");
+    if (group) source(10, "b", ["src/other.ts"]);
+    const b = original(group ? [9, 10] : [9]);
+    b.base_sha = base.sha;
+    b.review = {
+      model: group ? "opus" : "sonnet",
+      reasons: [],
+      lines: 15,
+      files: b.items.length,
+    };
+    worker.save(b, "hold", blockedReview);
+    await worker.tick([repo]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].items).toEqual([{ pr: 9, head_sha: hash("a") }]);
+    expect(worker.all()[0].review?.model).toBe("opus");
+  }
+});
 test("same revision is isolated at most once, even if the isolated run fails or restarts", async () => {
   const { worker, source, original, calls, boot } = sandbox();
   source(9, "a");
