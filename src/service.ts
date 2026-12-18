@@ -95,17 +95,20 @@ if (cmd === "release") {
           workspace(r),
           token,
         );
-        panel.onboarding[r] = [
-          ready ? "Lotes activos" : "Faltan rutinas de Sonnet u Opus",
-          prepared.get(r) + " PRs redirigidos",
-          delivery === "sent"
-            ? "Stitch informado"
-            : "Revisar conexión de Stitch · " + delivery,
-        ].join(" · ");
+        panel.onboarding[r] = {
+          message: [
+            ready ? "Lotes activos" : "Faltan rutinas de Sonnet u Opus",
+            prepared.get(r) + " PRs redirigidos",
+            delivery === "sent"
+              ? "Stitch informado"
+              : "Revisar conexión de Stitch · " + delivery,
+          ].join(" · "),
+          error: !ready || delivery !== "sent",
+        };
       } catch (e) {
-        panel.onboarding[r] =
-          e instanceof Error ? e.message : "Error en el alta";
-        console.warn("Onboarding", r, panel.onboarding[r]);
+        const message = e instanceof Error ? e.message : "Error en el alta";
+        panel.onboarding[r] = { message, error: true };
+        console.warn("Onboarding", r, message);
       }
     }
     setTimeout(onboard, 600000);

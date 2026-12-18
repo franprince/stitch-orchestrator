@@ -11,11 +11,21 @@ import type { Repo } from "./queue";
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
 const cookie = "__Host-stitch";
+export type OnboardingStatus = { message: string; error: boolean };
+export function onboardingStatus(
+  entry: string | OnboardingStatus,
+): OnboardingStatus {
+  if (typeof entry !== "string") return entry;
+  const ok =
+    entry.startsWith("Lotes activos · ") &&
+    entry.endsWith(" · Stitch informado");
+  return { message: entry, error: !ok };
+}
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
   wake = () => {};
-  onboarding: Record<string, string> = {};
+  onboarding: Record<string, string | OnboardingStatus> = {};
   metrics: Metrics;
   constructor(
     public worker: Worker,
@@ -46,7 +56,12 @@ export class Dashboard {
       stopped: this.worker.controls
         .stops()
         .filter((s) => s === "*" || enabled.has(s)),
-      onboarding: this.onboarding,
+      onboarding: Object.fromEntries(
+        Object.entries(this.onboarding).map(([repo, status]) => [
+          repo,
+          onboardingStatus(status),
+        ]),
+      ),
       stamps: this.metrics.stamps().filter((r) => enabled.has(r.repo)),
       worker: publicStatus(this.lastTick),
       repos: this.repos,

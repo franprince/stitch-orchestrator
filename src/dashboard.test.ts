@@ -461,3 +461,39 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
+
+test("onboarding statuses are normalized with structured error flags in dashboard snapshots", async () => {
+  const { panel, send, login } = setup();
+  panel.onboarding["healthy-repo"] = {
+    message: "Lotes activos · 2 PRs redirigidos · Stitch informado",
+    error: false,
+  };
+  panel.onboarding["missing-routines"] =
+    "Faltan rutinas de Sonnet u Opus · 0 PRs redirigidos · Stitch informado";
+  panel.onboarding["stitch-error"] =
+    "Lotes activos · 1 PRs redirigidos · Revisar conexión de Stitch · 401";
+  panel.onboarding["thrown-error"] = "GitHub API timeout";
+  await login();
+  const snapshot = await (await send("/data")).json();
+  expect(snapshot.onboarding).toEqual({
+    "healthy-repo": {
+      message: "Lotes activos · 2 PRs redirigidos · Stitch informado",
+      error: false,
+    },
+    "missing-routines": {
+      message:
+        "Faltan rutinas de Sonnet u Opus · 0 PRs redirigidos · Stitch informado",
+      error: true,
+    },
+    "stitch-error": {
+      message:
+        "Lotes activos · 1 PRs redirigidos · Revisar conexión de Stitch · 401",
+      error: true,
+    },
+    "thrown-error": {
+      message: "GitHub API timeout",
+      error: true,
+    },
+  });
+});
+
