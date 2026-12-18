@@ -11,6 +11,7 @@ export type ReviewAction = {
 };
 export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   reviewAction?: ReviewAction;
+  canMerge?: boolean;
 };
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number];
 export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
@@ -134,12 +135,22 @@ function verdictKey(
   b: BaseBatchSummary | BatchSummary | undefined,
   item:
     | {
+        repo?: string;
         codexReview?: string;
         primary?: { verdict?: string };
       }
     | undefined,
+  enabledRepos?: ReadonlySet<string>,
 ): string {
   if (!b && item?.codexReview === "RUNNING") return "pending";
+  if (
+    !b &&
+    item?.repo &&
+    enabledRepos &&
+    !enabledRepos.has(item.repo) &&
+    (item.codexReview === "CLEAN" || item.codexReview === "APPROVED")
+  )
+    return "ok";
   if (fixingCI(b)) return "fixing";
   if (b?.state === "retryQueued" || b?.message === "CI failed twice")
     return "failed";
@@ -155,6 +166,7 @@ function matchesReview(
   b: BaseBatchSummary | BatchSummary | undefined,
   item:
     | {
+        repo?: string;
         codexReview?: string;
         reviewAction?: { status?: string };
         classification?: { level?: string };
@@ -163,6 +175,7 @@ function matchesReview(
       }
     | undefined,
   filters: { model: string; verdict: string; level: string },
+  enabledRepos?: ReadonlySet<string>,
 ): boolean {
   const reviewer = fixingCI(b)
     ? "opus"
@@ -172,7 +185,8 @@ function matchesReview(
         ? item?.primary?.model
         : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
-  if (filters.verdict && verdictKey(b, item) !== filters.verdict) return false;
+  if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict)
+    return false;
   return (
     !filters.level ||
     (item?.classification?.level || item?.preliminary?.level || "unknown") ===
@@ -372,6 +386,7 @@ export function queryPRs(
   rows: ClassifiedRow[],
   batches: BaseBatchSummary[],
   params: URLSearchParams,
+  enabledRepos?: ReadonlySet<string>,
 ) {
   const byBatch = new Map<string, BaseBatchSummary>();
   for (const b of batches) byBatch.set(b.id, b);
@@ -402,7 +417,8 @@ export function queryPRs(
     const item = batch
       ? batch.items.find((i) => i.pr === r.num && i.sha === r.sha)
       : r;
-    if (!matchesReview(batch, item, { model, verdict, level })) return false;
+    if (!matchesReview(batch, item, { model, verdict, level }, enabledRepos))
+      return false;
     if (!matchesCategory(r, category) || (base && r.base !== base))
       return false;
     if (state === "open" || state === "draft") {

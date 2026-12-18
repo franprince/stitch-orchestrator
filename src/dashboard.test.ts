@@ -10,10 +10,10 @@ import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
 import { GitHubLogin } from "./oauth";
-function setup(owner = "42") {
+function setup(owner = "42", env?: Record<string, string>) {
   const q = new Queue();
   const panel = new Dashboard(
-    new Worker(q),
+    new Worker(q, undefined, undefined, env),
     new Releases(q.db),
     [repo, "spoty-stats"],
     [repo],
@@ -48,6 +48,19 @@ function setup(owner = "42") {
     return send("/callback?code=test&state=" + url.searchParams.get("state"));
   }
   return { panel, send, login };
+}
+function setupWithLoops(repos: string[]) {
+  const app = setup();
+  const { panel } = app;
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    repos,
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  return app;
 }
 test("private data and manual releases require authentication, same origin and CSRF", async () => {
   const { panel, send, login } = setup();
@@ -231,6 +244,71 @@ test("PR titles never break out of the script", async () => {
   expect(() => new Function(code)).not.toThrow();
 });
 
+// Run the served script on #releases, retaining the option values and row text.
+function renderReleases(html: string) {
+  const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  class Element {
+    constructor(_label = "", public value = "") {}
+    hidden = false;
+    disabled = false;
+    onchange!: () => void;
+    children: (Element | string)[] = [];
+    classList = { toggle() {} };
+    setAttribute() {}
+    querySelector() {
+      return new Element();
+    }
+    append(...nodes: (Element | string)[]) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes: Element[]) {
+      this.children = nodes;
+      // A select defaults to the first option when its options are replaced.
+      this.value = nodes[0]?.value ?? "";
+    }
+    toString(): string {
+      return this.children.join(" ");
+    }
+  }
+  const elements = new Map<string, Element>();
+  const get = (id: string) => {
+    if (!elements.has(id)) elements.set(id, new Element());
+    return elements.get(id)!;
+  };
+  const document = {
+    getElementById: get,
+    querySelectorAll: () => [],
+    createElement: () => new Element(),
+    createElementNS: () => new Element(),
+    addEventListener() {},
+  };
+  const run = new Function("document", "window", "location", "Option", "setInterval", code);
+  run(document, {}, { hash: "#releases" }, Element, () => {});
+  const values = (id: string) =>
+    get(id).children.map((o) => typeof o === "string" ? o : o.value);
+  return { get, values };
+}
+
+test("Releases keeps Loop projects visible and selectable without enabling publication", async () => {
+  const { login, send } = setupWithLoops([repo, ownRepo]);
+  await login();
+  const { get, values } = renderReleases(await (await send("")).text());
+  const choices = ["", repo, "spoty-stats", ownRepo];
+  expect(values("repo")).toEqual(choices);
+  expect(values("target")).toEqual([repo]);
+  expect(get("projects").children).toHaveLength(3);
+  expect(String(get("projects"))).toContain(ownRepo);
+  get("repo").value = ownRepo;
+  get("repo").onchange();
+  expect(values("repo")).toEqual(choices);
+  expect(get("repo").value).toBe(ownRepo);
+  expect(get("publication").hidden).toBeFalse();
+  expect(get("projects").children).toHaveLength(1);
+  expect(String(get("projects"))).toContain(ownRepo);
+  expect(String(get("projects"))).toContain("Releases desactivadas");
+  expect(get("new").disabled).toBeTrue();
+});
+
 test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
   const latestBatches = new Function(
     uiText("batch-map.js") + "\nreturn latestBatches;",
@@ -340,7 +418,6 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       repo,
       num: 42,
       batchId: "second",
-      batchState: "awaiting",
       reviewed: false,
     }),
   ]);
@@ -415,6 +492,46 @@ test("existing installations get five PRs per batch without resetting saved cont
   expect(panel.snapshot("token").quota).toMatchObject({
     ...saved,
     batchSize: 5,
+    parallelBatches: 4,
+    busySeconds: 30,
+    idleSeconds: 120,
+    singleMinutes: 60,
+  });
+});
+test("worker and Loops settings save together, reject partial or stale edits and survive restart", async () => {
+  const { panel, send, login } = setup();
+  const boot = () => new Loops(
+    panel.worker.q.db, [repo], new StitchLoops("test", () => "", () => false), () => false,
+  );
+  panel.loops = boot();
+  let wakes = 0;
+  panel.loops.wake = () => { wakes++; };
+  await login();
+  const state = async () => (await send("/data")).json();
+  const before = await state();
+  const form = {
+    csrf: before.csrf, revision: "0", action: "save", limit: "100", batchSize: "7",
+    parallelBatches: "2", busySeconds: "45", idleSeconds: "90", singleMinutes: "0",
+    loopRevision: "0", loopLimit: "8",
+  };
+  for (const invalid of [
+    { parallelBatches: "0" }, { parallelBatches: "5" }, { busySeconds: "14" },
+    { busySeconds: "91" }, { idleSeconds: "241" }, { singleMinutes: "-1" },
+    { singleMinutes: "1.5" }, { idleSeconds: "2e2" }, { loopLimit: "21" },
+  ]) {
+    expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
+  }
+  for (const key of ["revision", "loopRevision"])
+    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain("stale");
+  expect((await state()).quota).toEqual(before.quota);
+  expect((await state()).loopCapacity).toEqual(before.loopCapacity);
+  expect(wakes).toBe(0);
+  expect((await send("/worker", form)).status).toBe(303);
+  expect(wakes).toBe(1);
+  expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
+  expect((await state()).loopCapacity).toMatchObject({ revision: 1, limit: 8, active: 0, pending: 0 });
+  expect(new Worker(panel.worker.q).controls.read()).toMatchObject({
+    revision: 1, parallelBatches: 2, busySeconds: 45, idleSeconds: 90, singleMinutes: 0, batchSize: 7, limit: 100,
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
@@ -1002,16 +1119,8 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
   expect(Math.abs(sizes[1000].prs - sizes[50].prs)).toBeLessThan(1_000);
 });
 
-test("the orchestrator offers only a manual Codex review and never queues integration", async () => {
-  const { panel, send, login } = setup();
-  const stopped = () => false;
-  panel.loops = new Loops(
-    panel.worker.q.db,
-    [repo, ownRepo],
-    new StitchLoops("test", () => "", stopped),
-    stopped,
-    panel.metrics,
-  );
+test("requesting Codex never queues integration or authorizes a merge", async () => {
+  const { panel, send, login } = setupWithLoops([repo, ownRepo]);
   const sha = "a".repeat(40);
   const pr = {
     number: 32,
@@ -1125,6 +1234,153 @@ test("the orchestrator offers only a manual Codex review and never queues integr
   expect(panel.releases.list()).toEqual([]);
 });
 
+test("merging from the panel requires a separate owner confirmation for the reviewed revision", async () => {
+  const { panel, send, login } = setupWithLoops([ownRepo]);
+  const sha = "a".repeat(40);
+  const bot = "chatgpt-codex-connector";
+  const body =
+    "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+    JSON.stringify({
+      code_review: {
+        status: "completed",
+        commit_sha: sha,
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      },
+    }) +
+    " -->";
+  const pr = {
+    number: 5,
+    title: "Remove dead symbols",
+    headRefName: "stitch/cleanup",
+    headRefOid: sha,
+    baseRefName: "develop",
+    state: "OPEN",
+    isDraft: false,
+    updatedAt: new Date().toISOString(),
+    labels: { nodes: [] },
+    reviews: { totalCount: 0 },
+    commits: { totalCount: 2 },
+    comments: { nodes: [{ author: { login: bot, __typename: "Bot" }, body }] },
+  };
+  const sync = () =>
+    panel.metrics.sync(ownRepo, (async () =>
+      Response.json({
+        data: {
+          repository: {
+            pullRequests: {
+              nodes: [pr],
+              pageInfo: { hasNextPage: false },
+            },
+          },
+        },
+      })) as unknown as typeof fetch);
+  const writes: unknown[] = [];
+  panel.codex.client =
+    () =>
+    async (route, method = "GET") => {
+      if (method !== "GET") throw Error("Unexpected write");
+      if (route === "issues/5/comments?per_page=100")
+        return [{ id: 1, user: { login: bot + "[bot]", type: "Bot" }, body }];
+      if (route === "pulls/5")
+        return {
+          number: 5,
+          state: "open",
+          draft: false,
+          merged: false,
+          labels: [],
+          base: { ref: "develop" },
+          mergeable: true,
+          mergeable_state: "clean",
+          head: {
+            ref: pr.headRefName,
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      return [];
+    };
+  panel.codex.mergePull = async (num, head) => {
+    writes.push([num, head]);
+    return { merged: true, sha: "b".repeat(40) };
+  };
+  let wakes = 0;
+  panel.wake = () => wakes++;
+  await sync();
+  await login();
+  const { csrf, rows } = await (await send("/data")).json();
+  expect(rows[0]).toMatchObject({
+    canMerge: true,
+    codexReview: "CLEAN",
+    githubReviewed: false,
+    integrated: false,
+  });
+  const path = "/orchestrator-merge";
+  const form = {
+    csrf,
+    repo: ownRepo,
+    pr: "5",
+    sha,
+    confirm: "develop",
+    batch: "",
+  };
+  expect((await setup().send(path, form)).status).toBe(403);
+  expect((await send(path, form, "null")).status).toBe(403);
+  expect((await send(path, { ...form, csrf: "bad" })).status).toBe(403);
+  for (const bad of [
+    { repo },
+    { pr: "0" },
+    { sha: "a" },
+    { confirm: "" },
+    { confirm: "main" },
+    { batch: "id" },
+  ])
+    expect((await send(path, { ...form, ...bad })).status).toBe(400);
+  expect((await send("/codex-review", form)).status).toBe(409);
+  expect((await send(path, { ...form, sha: "f".repeat(40) })).status).toBe(409);
+  const clean = panel.metrics.rows()[0];
+  for (const change of [
+    { codexReview: "FINDINGS" },
+    { codexReview: "RUNNING" },
+    { codexReview: "COMMENTED" },
+    { codexReview: "UNKNOWN" },
+    { codexReview: undefined },
+    { reviewDecision: "REVIEW_REQUIRED" },
+    { draft: true },
+    { state: "CLOSED" },
+    { conflict: true },
+    { rejected: true },
+    { base: "main" },
+  ]) {
+    panel.metrics.db.run("UPDATE metrics SET data=?", [
+      JSON.stringify({ ...clean, ...change }),
+    ]);
+    expect(panel.snapshot("").rows[0].canMerge).toBeFalsy();
+    expect((await send(path, form)).status).toBe(409);
+  }
+  await sync();
+  expect(writes).toEqual([]);
+  const result = await (await send(path, form)).json();
+  expect(result.result).toBe("merged");
+  expect(result.csrf).not.toBe(csrf);
+  expect((await send(path, form)).status).toBe(403);
+  expect((await send(path, { ...form, csrf: result.csrf })).status).toBe(409);
+  // An overlapping metrics poll can return a stale OPEN snapshot after the PUT.
+  await sync();
+  expect(panel.snapshot("").rows).toEqual([]);
+  expect(panel.snapshot("").integratedTotal).toBe(1);
+  expect(
+    panel.listPRs(new URLSearchParams({ integrated: "1" })).items[0],
+  ).toMatchObject({
+    state: "MERGED",
+    integrated: true,
+  });
+  expect(writes).toEqual([[5, sha]]);
+  expect(wakes).toBe(0);
+  expect(panel.worker.all()).toEqual([]);
+  expect(panel.releases.list()).toEqual([]);
+});
+
 test("only a same-origin owner can queue Loop tasks or update settings, including the orchestrator", async () => {
   const { panel, send, login } = setup();
   const example = {
@@ -1220,4 +1476,66 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
     ).status,
   ).toBe(303);
   expect(panel.loops.view().projects[0].paused).toBeTrue();
+});
+
+test("changing a selector requires login, same origin, current CSRF and revision; preview is read-only", async () => {
+  const env: Record<string, string> = {
+    NIHONGO_RENSHUU_REVIEW_MODE: "github",
+    NIHONGO_RENSHUU_ASTRA_API_KEY: "private-project-key",
+  };
+  for (const role of ["", "OPUS_", "OPUS_VALIDATION_", "HAIKU_REVIEW_"]) {
+    const key = "NIHONGO_RENSHUU_" + role + "ROUTINE_";
+    env[key + "ID"] = "trig_private_" + role;
+    env[key + "TOKEN"] = "private-routine";
+  }
+  const { login, send } = setup("42", env);
+  const form = {
+    action: "preview",
+    repo,
+    mode: "github",
+    simple: "haiku",
+    standard: "codex",
+    complex: "astra",
+    metered: "yes",
+    standardBatch: "sonnet",
+    complexBatch: "opus",
+    revision: "0",
+    lines: "250",
+    files: "7",
+    csrf: "",
+  };
+  expect((await send("/selector", form)).status).toBe(403);
+  await login();
+  const snapshot = async () => await (await send("/data")).json();
+  const data = await snapshot();
+  expect(JSON.stringify(data)).not.toContain("private");
+  expect(data.selectors[0].models).toContain("astra");
+  expect((await send("/selector", form)).status).toBe(403);
+  form.csrf = data.csrf;
+  expect((await send("/selector", form, "https://other.invalid")).status).toBe(
+    403,
+  );
+  expect((await send("/selector", { ...form, repo: ownRepo })).status).toBe(
+    400,
+  );
+  expect((await (await send("/selector", form)).json()).result).toBe("preview");
+  expect((await snapshot()).selectors[0].revision).toBe(0);
+  form.action = "save";
+  const result = await (await send("/selector", form)).json();
+  expect(result.selector.settings).toMatchObject({
+    complex: "astra",
+    lines: 250,
+    files: 7,
+  });
+  expect(JSON.stringify(result)).not.toContain("private");
+  expect((await send("/selector", form)).status).toBe(403);
+  form.csrf = result.csrf;
+  expect((await send("/selector", form)).status).toBe(409);
+  expect((await snapshot()).selectors[1].settings.lines).toBe(400);
+});
+
+test("a broken review mode cannot prevent access to the other selectors", () => {
+  const { panel } = setup("42", { NIHONGO_RENSHUU_REVIEW_MODE: "invalid" });
+  expect(panel.snapshot("csrf").selectors.map((s) => s.repo)).toEqual(["spoty-stats"]);
+  expect(() => panel.worker.selectors.read(repo)).toThrow();
 });
