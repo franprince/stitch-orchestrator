@@ -15,8 +15,19 @@ import { ownRepo, type Board } from "./src/loop-api";
 const repos = Object.keys(targets) as Repo[];
 const loopRepos = [...repos, ownRepo];
 const queue = new Queue();
+const previewEnv: Record<string, string> = {
+  NIHONGO_RENSHUU_REVIEW_MODE: "github",
+};
+for (const repo of repos) {
+  for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
+    const key =
+      repo.toUpperCase().replaceAll("-", "_") + "_" + routine + "ROUTINE_";
+    previewEnv[key + "ID"] = "trig_preview_" + routine;
+    previewEnv[key + "TOKEN"] = "fixture";
+  }
+}
 const panel = new Dashboard(
-  new Worker(queue),
+  new Worker(queue, undefined, undefined, previewEnv),
   new Releases(queue.db),
   repos,
   repos,
@@ -373,12 +384,31 @@ const server = Bun.serve({
         [
           "/dashboard/loops",
           "/dashboard/worker",
+          "/dashboard/selector",
           "/dashboard/review",
           "/dashboard/codex-review",
         ].includes(pathname)
       ) {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
+        if (pathname === "/dashboard/selector") {
+          const change = panel.worker.selectors.change(
+            fields,
+            repos,
+            panel.worker.all(),
+          );
+          return Response.json(
+            { ...change, csrf },
+            {
+              status:
+                change.result === "invalid"
+                  ? 400
+                  : change.result === "stale"
+                    ? 409
+                    : 200,
+            },
+          );
+        }
         if (pathname === "/dashboard/codex-review") {
           const result = await panel.requestCodexReview(fields, () => true);
           return Response.json(

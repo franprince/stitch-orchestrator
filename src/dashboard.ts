@@ -3,6 +3,7 @@ import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
 import { Metrics, classify, batchSummaries } from "./metrics";
+import { preliminaryWith } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
@@ -150,11 +151,19 @@ export class Dashboard {
         error: null,
       };
     });
+    const selectors = this.batchRepos
+      .filter((repo) => this.worker.selectors.configured(repo))
+      .map((repo) => this.worker.selectors.view(repo));
+    const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
     return {
       prRepos,
-      rows: this.reviewRows(history, prRepos),
+      rows: this.reviewRows(history, prRepos).map((row) => ({
+        ...row,
+        preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+      })),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
+      selectors,
       quota: this.worker.budget(this.batchRepos),
       stopped: this.worker.controls
         .stops()
@@ -312,6 +321,18 @@ export class Dashboard {
         cookie + "=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
       );
       return redirect("/dashboard");
+    }
+    if (path === "/dashboard/selector") {
+      const change = this.worker.selectors.change(
+        form,
+        this.batchRepos,
+        form.get("action") === "preview" ? this.worker.all() : [],
+      );
+      if (change.result === "invalid") return respond("", 400);
+      if (change.result === "stale") return respond("", 409);
+      if (change.result === "saved") session.csrf = random();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json({ ...change, csrf: session.csrf }, { headers });
     }
     if (path === "/dashboard/worker") {
       const result = this.worker.controls.change(

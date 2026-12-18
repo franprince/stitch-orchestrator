@@ -28,23 +28,36 @@ export class OrchestratorReviews {
 
   action(row: Row) {
     if (row.codexReview) return;
+    // A bot can update the PR as soon as the comment lands. Keep the link
+    // for context without treating an earlier request as a review of this head.
     const receipt = this.db
       .query<
-        { comment_id: number | null; requested: number },
+        { sha: string; comment_id: number | null; requested: number },
         [number, string]
       >(
-        "SELECT comment_id,requested FROM orchestrator_reviews WHERE num=? AND sha=?",
+        `SELECT sha,comment_id,requested FROM orchestrator_reviews
+         WHERE num=? ORDER BY (sha=?) DESC, requested DESC LIMIT 1`,
       )
       .get(row.num, row.sha);
     const kind = "codex" as const;
-    if (receipt)
+    if (receipt && receipt.sha === row.sha)
       return {
         kind,
         status: receipt.comment_id ? "sent" : "unknown",
         commentId: receipt.comment_id ?? undefined,
         requested: receipt.requested,
       };
-    return { kind, status: this.paused() ? "paused" : "ready" };
+    return {
+      kind,
+      status: this.paused() ? "paused" : "ready",
+      previous: receipt?.comment_id
+        ? {
+            sha: receipt.sha,
+            commentId: receipt.comment_id,
+            requested: receipt.requested,
+          }
+        : undefined,
+    };
   }
 
   async send(num: number, sha: string, authorized: () => boolean) {
