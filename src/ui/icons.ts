@@ -3,6 +3,7 @@ import { projects } from "./art";
 // Reuse the same stroke icons in the HTML and in rows created on the client.
 const paths = {
   dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  stitch: "M2 7h4c6 0 6 10 12 10h4M2 17h4c6 0 6-10 12-10h4",
   workflow:
     "M3 3h5v5H3zm0 13h5v5H3zm13-7h5v6h-5zM8 5h1c5 0 1 7 7 7M8 19h1c5 0 1-7 7-7",
   info: "M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0ZM12 11v5m0-9h.01",

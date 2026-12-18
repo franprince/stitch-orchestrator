@@ -1,10 +1,10 @@
 import type { Dashboard } from "./dashboard";
 import { brand, frame, gatePage, uiText } from "./ui/frame";
-import { avatar, rocket } from "./ui/art";
+import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
-const css = uiText("panel.css");
-const client = uiText("panel.js");
+const css = uiText("panel.css") + uiText("batch-map.css");
+const client = uiText("batch-map.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -26,7 +26,7 @@ const navigation = `<nav aria-label="Panel">
 const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
     <div class="flex">
-      <h2 id="heading">Flujo de integración</h2>
+      <h2 id="heading">Mapa de lotes</h2>
       <button class="quiet" data-help aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
     </div>
     <div class="switch flex" id="modes">
@@ -138,7 +138,7 @@ const close = `<button class="quiet dismiss" type="button" aria-label="Cerrar">$
 const help = `<dialog id="help" aria-labelledby="guide">
   ${close}
   <h2 id="guide">Cómo funciona Stitch</h2>
-  <p>En cada fila, las líneas unen los PRs que comparten lote. Abrí el detalle para ver sus commits y los intentos anteriores.</p>
+  <p>Cada fila une los PRs de un intento. Abrí la fila para ampliar el mapa y elegí un PR para seguir su recorrido. Los números de PR en la lista abren GitHub.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
       <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. Agrupa dos PRs sin archivos en común. Después de una hora, uno puede ir solo. Omite borradores y cambios fuera de los límites permitidos.</p>
@@ -183,7 +183,7 @@ export function dashboardPage(
     ${navigation}
     <div class="account flex">
       ${preview ? '<span class="demo" title="Datos de ejemplo">Demo</span>' : ""}
-      <button class="flex" id="worker"><i class="dot beacon"></i><span id="worker-label"></span></button>
+      <button class="flex" id="worker">${antenna}<span id="worker-label"></span></button>
       <button class="quiet" data-help title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
@@ -198,9 +198,14 @@ export function dashboardPage(
 </header>
 <main class="wrap">
   <div id="notice" role="status" class="flex" hidden><span></span>${close}</div>
-  <section class="hero landscape" id="hero">
+  <section class="hero" id="hero">
     <div class="intro">
-      <h1 id="title">Panel de control</h1>
+      <h1 id="title">Mapa de lotes</h1>
+      <div id="summary" aria-label="Actividad del proyecto" role="group" hidden>
+        <button id="open-pr"></button>
+        <button id="unassigned"></button>
+        <button id="on-hold"></button>
+      </div>
       <button class="flex" id="refresh" title="Actualizar datos del panel">${icon("refresh")}<span id="stamp"></span></button>
     </div>
     <div class="actions flex">

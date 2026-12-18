@@ -4,6 +4,11 @@ export const mark = `<svg viewBox="0 0 18 16" fill="currentColor" class="mark" a
   <path fill="#18152c" d="M5 7h2v3H5zm6 0h2v3h-2z"/>
 </svg>`;
 
+export const antenna = `<svg class="antenna" viewBox="0 0 48 32" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+  <path d="M2 30h40v2H2zm8-2h24v2H10zm6-2h13v2H16zm3-2h8v2h-8zm2-6h4v6h-4zM12 6h2v2h2v2h2v2h2v2h2v2h2v2h2v2H16v-2h-2v-2h-2zm10 5h2v2h-2zm2-2h2v2h-2zm2-3h3v3h-3z"/>
+  <path class="signal" d="M30 4h4v2h2v2h2v4h-2V9h-2V7h-2V6h-2zM33 0h4v2h2v2h2v2h2v5h-2V7h-2V5h-2V3h-2V2h-2z"/>
+</svg>`;
+
 export const avatar = `<svg aria-hidden="true" viewBox="0 0 20 20" class="avatar" shape-rendering="crispEdges">
   <path fill="#9182e9" d="M0 0h20v20H0z"/>
   <path fill="#272044" d="M3 20v-3h2v-2h2v-2H5v-2H4V5h2V3h2V2h6v2h2v3h1v3h-1v4h-2v2h2v1h2v3"/>

@@ -151,7 +151,7 @@ const key = (repo, num) => repo + "/" + num;
 const matches = (r, category) => !category || (category === "open" ? r.state === "OPEN" : r[category]);
 const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
 const titleFor = () =>
-  ({ "#prs": "Pull requests", "#releases": "Releases" })[location.hash] || "Panel de control";
+  ({ "#prs": "Pull requests", "#releases": "Releases" })[location.hash] || "Mapa de lotes";
 const overview = () => !["#prs", "#releases"].includes(location.hash);
 let page = 0;
 let category = "";
@@ -271,10 +271,13 @@ function mobileJoin(count) {
   );
   return edge;
 }
-function source(batch, item) {
+function sourceLabel(batch, item) {
   const row = byPR.get(key(batch.repo, item.pr));
   const changed = row && row.sha !== item.sha;
-  const label = changed ? "Versión anterior" : row?.title || item.sha.slice(0, 7);
+  return { changed, label: changed ? "Versión anterior" : row?.title || item.sha.slice(0, 7) };
+}
+function source(batch, item) {
+  const { changed, label } = sourceLabel(batch, item);
   const a = link(
     batch.repo,
     item.pr,
@@ -295,7 +298,7 @@ function nodeStatus(status) {
   if (status === "replaced") return icon("reject");
   return span("idle-dot");
 }
-function pipeline(batch) {
+function progress(batch) {
   const { state, pr } = batch;
   const validated = ["merging", "closing", "done"].includes(state);
   const merged = ["closing", "done"].includes(state);
@@ -309,6 +312,11 @@ function pipeline(batch) {
           ? "stopped"
           : "current";
   const merge = merged ? "complete" : state === "merging" ? "current" : "waiting";
+  return { ci, merge };
+}
+function pipeline(batch) {
+  const { ci, merge } = progress(batch);
+  const { pr } = batch;
   const claude = div("node claude", modelLabel(batch), verdictLabel(batch));
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr) integration.title = "Abrir PR de integración #" + pr;
@@ -329,7 +337,14 @@ function pipeline(batch) {
 function batchRow(b) {
   const state = stages[b.state] || [b.state, "muted"];
   const number = "Lote " + b.id.slice(0, 7);
-  const more = button("quiet more", "Ver " + number + " de " + b.repo, () => batchDetail(b), icon("next"));
+  const more = button(
+    "quiet more",
+    "Ampliar mapa · " + number + " de " + b.repo,
+    () => batchDetail(b),
+    icon("next"),
+  );
+  more.title = "Ampliar mapa y ver detalle";
+  more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "batch-row",
     project(b.repo, span("batch-id", number, b.attempt > 1 ? " · Reintento" : "")),
@@ -479,15 +494,24 @@ function resetFilters() {
   for (const id of [...filterKeys, "search"]) $(id).value = "";
   updatePressed();
 }
+function renderSummary(open, unassigned) {
+  const held = data.batches.filter((b) => selectedRepo(b) && b.state === "hold").length;
+  $("open-pr").replaceChildren(el("strong", "", open), open === 1 ? " PR abierto" : " PRs abiertos");
+  $("unassigned").replaceChildren(el("strong", "", unassigned), " sin lote");
+  $("on-hold").replaceChildren(el("strong", "", held), held === 1 ? " lote en pausa" : " lotes en pausa");
+  $("unassigned").setAttribute("aria-pressed", String(loose));
+  $("on-hold").setAttribute("aria-pressed", String(!loose && $("stage").value === "hold"));
+}
 function displayList() {
   const groups = overview() && !loose;
   const all = data.rows.filter(selectedRepo);
   const ungrouped = all.filter((r) => r.state === "OPEN" && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
+  if (overview()) renderSummary(all.filter((r) => r.state === "OPEN").length, ungrouped.length);
   $("modes").hidden = !overview();
   $("groups").setAttribute("aria-pressed", String(groups));
   $("loose").setAttribute("aria-pressed", String(loose));
-  $("heading").textContent = overview() ? "Flujo de integración" : "Actividad de Stitch";
+  $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
@@ -534,7 +558,9 @@ function displayList() {
 }
 
 function showDetail(title, ...content) {
-  $("detail-content").replaceChildren(el("h2", "", title), ...content);
+  const heading = el("h2", "", title);
+  heading.id = "detail-title";
+  $("detail-content").replaceChildren(heading, ...content);
   if (!$("detail").open) $("detail").showModal();
   $("detail").scrollTop = 0;
 }
@@ -544,12 +570,8 @@ function fields(...entries) {
   return list;
 }
 function batchDetail(b) {
-  const [label, color, explanation] = stages[b.state] || [b.state, "muted", ""];
-  const content = [
-    div("flex", badge([label, color]), span("muted", b.repo)),
-    el("p", "", explanation),
-    el("h3", "", "PRs de origen"),
-  ];
+  const content = [batchMap(b), el("p", "", stages[b.state]?.[2] || "")];
+  const originals = div("originals", el("h3", "", "PRs de origen"));
   if (b.inspected) {
     const result = link(b.repo, "", "Ver commit revisado", icon("external"));
     result.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + b.inspected;
@@ -591,45 +613,40 @@ function batchDetail(b) {
         ),
       );
     else if (r.batchId !== b.id) info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
-    content.push(info);
+    originals.append(info);
   }
-  content.push(
-    el("h3", "", "Revisión de Claude"),
+  const integration = div(
+    "integration",
+    el("h3", "", "Integración"),
     fields(
-      ["Modelo del lote", modelLabel(b)],
-      ["Veredicto", verdictLabel(b)],
+      ["PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
+      ["Destino", "develop · squash"],
+      ["Inicio", date(b.started)],
+      ["Intento", b.attempt + " de 2"],
+      ["Rama", "claude/stitch-" + b.id],
       ...(b.review
         ? [
-            ["Criterio del lote", selection(b.review)],
             [
               "Cambios",
               b.review.files +
                 (b.review.files === 1 ? " archivo" : " archivos") +
                 " · " +
                 b.review.lines +
-                " líneas",
+                (b.review.lines === 1 ? " línea" : " líneas"),
             ],
+            ["Criterio del lote", selection(b.review)],
           ]
         : []),
     ),
   );
-  content.push(
-    el("h3", "", "Integración"),
-    fields(
-      ["Rama", "claude/stitch-" + b.id],
-      ["PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
-      ["Destino", "develop · squash"],
-      ["Inicio", date(b.started)],
-      ["Intento", b.attempt + " de 2"],
-    ),
-  );
+  content.push(div("map-details", originals, integration));
   const previous = b.previous_pr && data.batches.find((a) => a.repo === b.repo && a.pr === b.previous_pr);
   const next = b.pr && data.batches.find((a) => a.repo === b.repo && a.previous_pr === b.pr);
   if (previous) content.push(batchLink(previous, "Intento anterior"));
   else if (b.previous_pr)
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));
   if (next) content.push(batchLink(next, "Siguiente intento"));
-  showDetail("Lote " + b.id.slice(0, 7), ...content);
+  showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
 }
 function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
@@ -892,9 +909,10 @@ function display() {
     else nav.removeAttribute("aria-current");
   }
   $("title").textContent = titleFor();
-  $("hero").classList.toggle("compact", !overview());
+  $("hero").classList.toggle("overview", overview());
+  $("summary").hidden = !overview();
   $("workspace").hidden = releases;
-  $("metrics").hidden = releases;
+  $("metrics").hidden = location.hash !== "#prs";
   $("publication").hidden = location.hash === "#prs";
   const repo = $("repo").value;
   $("repo-label").textContent = repo || "Todos los proyectos";
@@ -906,7 +924,7 @@ function display() {
   $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
   showStatus();
   if (!releases) {
-    metrics();
+    if (!overview()) metrics();
     displayList();
   }
   if (!$("publication").hidden) showReleases();
@@ -983,6 +1001,22 @@ function mode(unassigned) {
   $("search").value = query;
   displayList();
 }
+$("open-pr").onclick = () => {
+  category = "open";
+  location.hash = "prs";
+};
+$("unassigned").onclick = () => {
+  resetFilters();
+  loose = !loose;
+  displayList();
+};
+$("on-hold").onclick = () => {
+  const held = $("stage").value === "hold";
+  resetFilters();
+  loose = false;
+  if (!held) $("stage").value = "hold";
+  displayList();
+};
 $("groups").onclick = () => mode(false);
 $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
