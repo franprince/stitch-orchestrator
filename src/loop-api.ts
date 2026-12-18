@@ -1,0 +1,260 @@
+import { createHash } from "node:crypto";
+import { fullName } from "./queue";
+import { stitchHeaders } from "./stitch";
+
+export const ownRepo = "stitch-orchestrator";
+export type Goal = { id: string; title: string };
+export type Solution = {
+  id: string;
+  key: string;
+  title: string;
+  summary: string;
+  problem: string;
+  goals: string[];
+  insights: string[];
+  rank?: number;
+  risk?: string;
+  size?: string;
+  updated: number;
+};
+export type LoopTask = {
+  id: string;
+  title: string;
+  assessment?: string;
+  state: string;
+  goals: string[];
+  insights: string[];
+  updated: number;
+  pr?: number;
+  ambiguousPR?: boolean;
+};
+export type Board = {
+  workspace: string;
+  goals: Goal[];
+  solutions: Solution[];
+  tasks: LoopTask[];
+};
+export interface LoopAPI {
+  read(repo: string): Promise<Board>;
+  check(repo: string, board: Board, item: Solution): Promise<boolean>;
+  start(repo: string, board: Board, item: Solution): Promise<LoopTask>;
+}
+export class Refused extends Error {}
+export class WrongProject extends Error {}
+
+const root = "https://jules.googleapis.com/v2alpha/";
+const masks = {
+  goals: "name,title,objective",
+  insights: "name,title,state,goals,updateTime",
+  assessments:
+    "name,insights,title,spec(summary),taskCreated,solutionSetInfo(recommendedRank),comparisonData(axes(risk(level),scope(level))),updateTime",
+  tasks: "name,title,assessment,goals,insights,state,updateTime,artifacts(pullRequest(url))",
+  workspaces: "name,repositories(url,config(baseBranch))",
+};
+const hash = (...parts: unknown[]) =>
+  createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const valid = (s: unknown) => typeof s === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(s);
+// Task associations are short IDs in v2alpha. The other collections use names.
+function id(value: string, prefix: string): string {
+  if (valid(value)) return value;
+  const short = value?.startsWith(prefix + "/") ? value.slice(prefix.length + 1) : "";
+  if (!valid(short)) throw Error("Invalid Stitch reference");
+  return short;
+}
+const refs = (values: string[] = [], prefix: string) => [
+  ...new Set(values.map((v) => id(v, prefix))),
+];
+function matches(repo: string, ws: any) {
+  const url = ws.repositories?.[0]?.url;
+  return (
+    ws.repositories?.length === 1 &&
+    (url === fullName(repo) || url === "https://github.com/" + fullName(repo))
+  );
+}
+
+function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
+  const names = [fullName(repo), "franprince/" + repo];
+  if (repo === "nihongo-renshuu") names.push("franprince/japanese-practice");
+  let pr: number | undefined;
+  let ambiguousPR = false;
+  for (const artifact of t.artifacts ?? []) {
+    if (!artifact.pullRequest) continue;
+    const m = artifact.pullRequest?.url?.match(
+      /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)$/,
+    );
+    if (
+      m &&
+      names.includes(m[1]) &&
+      Number.isSafeInteger(Number(m[2])) &&
+      (!pr || pr === Number(m[2]))
+    )
+      pr = Number(m[2]);
+    else ambiguousPR = true;
+  }
+  return {
+    id: id(t.name, base + "/tasks"),
+    title: t.title || fallback || "Tarea de Stitch",
+    state: t.state || "STATE_UNSPECIFIED",
+    goals: refs(t.goals, base + "/goals"),
+    insights: refs(t.insights, base + "/insights"),
+    assessment: t.assessment ? id(t.assessment, base + "/assessments") : undefined,
+    updated: Date.parse(t.updateTime) || 0,
+    pr,
+    ambiguousPR: ambiguousPR || undefined,
+  };
+}
+
+function solution(base: string, a: any, issues: Map<string, any>, goals: Goal[]) {
+  const assessment = id(a.name, base + "/assessments");
+  const insights = refs(a.insights, base + "/insights").sort();
+  const rows = insights.map((k) => issues.get(k));
+  if (a.taskCreated || !rows.length || rows.some((i) => i?.state !== "ACTIVE")) return;
+  const links = refs(
+    rows.flatMap((i) => i.goals ?? []),
+    base + "/goals",
+  ).sort();
+  if (!links.length || !links.every((g) => goals.some((v) => v.id === g))) return;
+  const axes = a.comparisonData?.axes ?? [];
+  const level = (name: string) => axes.find((axis: any) => axis[name])?.[name].level;
+  const item = {
+    id: assessment,
+    goals: links,
+    insights,
+    title: a.title || rows[0].title,
+    summary: a.spec?.summary || "",
+    problem: rows.map((i) => i.title).join(" · "),
+    rank: a.solutionSetInfo?.recommendedRank,
+    risk: level("risk"),
+    size: level("scope"),
+    updated: Date.parse(a.updateTime) || 0,
+  };
+  return { ...item, key: hash(base, item, a.updateTime) };
+}
+
+export class StitchLoops implements LoopAPI {
+  constructor(
+    private token: string,
+    private workspace: (repo: string) => string,
+    private stopped: (repo: string) => boolean,
+    private request: typeof fetch = fetch,
+  ) {}
+
+  private async call(repo: string, path: string, body?: { assessment: string }) {
+    if (this.stopped(repo)) throw Error("Paused");
+    const res = await this.request(root + path, {
+      headers: stitchHeaders(this.token),
+      method: body ? "POST" : "GET",
+      body: body && JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (body && [400, 401, 403, 404, 422, 429].includes(res.status))
+      throw new Refused("Stitch " + res.status);
+    if (!res.ok) throw Error("Stitch " + res.status);
+    return res.json();
+  }
+
+  private async list(repo: string, base: string, key: keyof typeof masks, filter = "") {
+    const rows: any[] = [];
+    const query = new URLSearchParams({
+      pageSize: "100",
+      fields: "nextPageToken," + key + "(" + masks[key] + ")",
+    });
+    if (filter) query.set("filter", filter);
+    for (let n = 0; n < 100; n++) {
+      const page = await this.call(repo, base + key + "?" + query);
+      rows.push(...(page[key] ?? []));
+      if (!page.nextPageToken) return rows;
+      query.set("pageToken", page.nextPageToken);
+    }
+    throw Error("Incomplete Stitch results");
+  }
+
+  private async verify(repo: string, base: string) {
+    const ws = await this.call(repo, base + "?fields=" + masks.workspaces);
+    if (
+      ws.name !== base ||
+      !matches(repo, ws) ||
+      ws.repositories[0].config?.baseBranch !== "develop"
+    )
+      throw new WrongProject();
+  }
+
+  async read(repo: string): Promise<Board> {
+    let workspace = this.workspace(repo);
+    // The orchestrator can have a Loop workspace without being a worker target.
+    if (!workspace && repo === ownRepo) {
+      const candidates = (await this.list(repo, "", "workspaces")).filter((w) =>
+        matches(repo, w),
+      );
+      if (candidates.length !== 1) throw new WrongProject();
+      workspace = id(candidates[0].name, "workspaces");
+    }
+    if (!valid(workspace)) throw new WrongProject();
+    const base = "workspaces/" + workspace;
+    await this.verify(repo, base);
+    const [loops, insights, options, jobs] = await Promise.all(
+      (["goals", "insights", "assessments", "tasks"] as const).map((key) =>
+        this.list(repo, base + "/", key),
+      ),
+    );
+    const goals = loops.map((g) => ({
+      id: id(g.name, base + "/goals"),
+      title: g.title || g.objective,
+    }));
+    const issues = new Map(insights.map((i) => [id(i.name, base + "/insights"), i]));
+    const assessments = new Map(options.map((a) => [id(a.name, base + "/assessments"), a]));
+    const taken = new Set<string>();
+    for (const a of assessments.values())
+      if (a.taskCreated) for (const k of refs(a.insights, base + "/insights")) taken.add(k);
+    const tasks = jobs.map((t) => {
+      const row = task(repo, base, t);
+      const a = row.assessment && assessments.get(row.assessment);
+      if (a && !t.title && a.title) row.title = a.title;
+      for (const k of [...row.insights, ...refs(a?.insights, base + "/insights")])
+        taken.add(k);
+      return row;
+    });
+    const solutions: Solution[] = [];
+    for (const a of assessments.values()) {
+      const item = solution(base, a, issues, goals);
+      if (item && !item.insights.some((k) => taken.has(k))) solutions.push(item);
+    }
+    return { workspace, goals, solutions, tasks };
+  }
+
+  async check(repo: string, board: Board, item: Solution) {
+    const base = "workspaces/" + board.workspace;
+    await this.verify(repo, base);
+    const [a, ...issues] = await Promise.all([
+      this.call(repo, base + "/assessments/" + item.id + "?fields=" + masks.assessments),
+      ...item.insights.map((k) =>
+        this.call(repo, base + "/insights/" + k + "?fields=" + masks.insights),
+      ),
+    ]);
+    const map = new Map(issues.map((i) => [id(i.name, base + "/insights"), i]));
+    if (solution(base, a, map, board.goals)?.key !== item.key) return false;
+    const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
+    return (await this.list(repo, base + "/", "tasks", filter)).length === 0;
+  }
+
+  async start(repo: string, board: Board, item: Solution) {
+    const base = "workspaces/" + board.workspace;
+    // A resource name here returns HTTP 400. The API accepts the bare ID.
+    const row = task(
+      repo,
+      base,
+      await this.call(repo, base + "/tasks", {
+        assessment: item.id,
+      }),
+      item.title,
+    );
+    if (
+      row.assessment !== item.id ||
+      !item.insights.every((k) => row.insights.includes(k)) ||
+      !item.goals.every((k) => row.goals.includes(k))
+    )
+      throw Error("Unconfirmed association");
+    return row;
+  }
+}
