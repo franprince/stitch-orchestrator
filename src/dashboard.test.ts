@@ -3,6 +3,8 @@ import { Queue } from "./queue";
 import { Worker } from "./worker";
 import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
+import { Loops } from "./loops";
+import { ownRepo, StitchLoops } from "./loop-api";
 import { summarize, classify } from "./metrics";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
@@ -82,6 +84,87 @@ test("private data and manual releases require authentication, same origin and C
   expect((await send("/release", data)).status).toBe(403);
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
+test("only an authenticated owner can queue one review of the displayed commit", async () => {
+  const { panel, send, login } = setup();
+  const sha = "a".repeat(40);
+  const row = {
+    repo,
+    num: 24,
+    sha,
+    state: "OPEN",
+    base: "develop",
+    updated: "2026-12-18",
+    draft: false,
+    conflict: true,
+    rejected: false,
+  };
+  const save = (fields = {}) =>
+    panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      row.num,
+      JSON.stringify({ ...row, ...fields }),
+    ]);
+  save();
+  const form = { repo, pr: "24", sha, csrf: "", batch: "" };
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  expect((await send("/review", form)).status).toBe(403);
+  await login();
+  form.csrf = (await (await send("/data")).json()).csrf;
+  expect((await send("/review", form, "null")).status).toBe(403);
+  expect((await send("/review", { ...form, csrf: "bad" })).status).toBe(403);
+  panel.batchRepos = [repo];
+  for (const invalid of [
+    { pr: "0" },
+    { pr: "24.0" },
+    { sha: "a" },
+    { repo: "spoty-stats" },
+  ])
+    expect((await send("/review", { ...form, ...invalid })).status).toBe(400);
+  for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }, { batch: "old" }])
+    expect((await send("/review", { ...form, ...stale })).status).toBe(409);
+  for (const fields of [
+    { draft: true },
+    { state: "CLOSED" },
+    { state: "MERGED" },
+    { base: "main" },
+    { rejected: true },
+  ]) {
+    save(fields);
+    expect((await send("/review", form)).status).toBe(409);
+  }
+  save();
+  const change = (s: string) =>
+    panel.worker.controls.change(new URLSearchParams(s), [repo]);
+  change("action=pause&revision=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=resume&revision=1&limit=6&cap." + repo + "=0");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=save&revision=2&limit=6&cap." + repo + "=");
+  change("action=stop&scope=" + repo + "&revision=3");
+  expect((await send("/review", form)).status).toBe(409);
+  change("action=start&scope=" + repo + "&revision=4");
+  expect(wakes).toBe(0);
+  expect(panel.worker.requests.pending(repo)).toEqual([]);
+  const response = await send("/review", form);
+  expect(response.headers.get("content-type")).toContain("application/json");
+  const { csrf, result } = await response.json();
+  expect(result).toBe("queued");
+  expect((await send("/review", form)).status).toBe(403);
+  expect((await send("/review", { ...form, csrf })).status).toBe(409);
+  expect(wakes).toBe(1);
+  expect(panel.worker.all()).toEqual([]);
+  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([
+    { repo, num: 24, sha },
+  ]);
+  expect(panel.snapshot(csrf).rows[0]).toMatchObject({
+    conflict: true,
+    reviewAction: { status: "queued" },
+  });
+});
+
 test("updated refs, reviews and rejected PRs use independent signals", () => {
   const p = {
     headRefOid: "123",
@@ -460,4 +543,154 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(r.headers.get("cache-control")).toContain("no-store");
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
+});
+
+test("the private PR list includes the orchestrator without enabling reviews or releases", async () => {
+  const { panel, send, login } = setup();
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  const sha = "a".repeat(40);
+  const pr = {
+    number: 32,
+    title: "Improve project filters",
+    headRefName: "stitch/filters",
+    headRefOid: sha,
+    baseRefName: "develop",
+    updatedAt: "2026-12-18T04:00:00Z",
+    state: "OPEN",
+    labels: { nodes: [] },
+    reviews: { totalCount: 0 },
+    commits: { totalCount: 1 },
+  };
+  const pullRequests = {
+    nodes: [
+      pr,
+      { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" },
+    ],
+    pageInfo: { hasNextPage: false },
+  };
+  const request = async () =>
+    Response.json({ data: { repository: { pullRequests } } });
+  for (const project of [ownRepo, "inactive"])
+    await panel.metrics.sync(project, request as unknown as typeof fetch);
+
+  expect(await (await send("")).text()).not.toContain(pr.title);
+  await login();
+  const data = await (await send("/data")).json();
+  expect(data.rows).toMatchObject([
+    { repo: ownRepo, num: 32, integrated: false },
+    { repo: ownRepo, num: 25, integrated: true },
+  ]);
+  expect(data.rows[0].reviewAction).toBeUndefined();
+  expect(data.prRepos).toEqual([repo, "spoty-stats", ownRepo]);
+  expect(data.stamps).toMatchObject([{ repo: ownRepo }]);
+  expect(data.batchRepos).not.toContain(ownRepo);
+  expect(data.publish).not.toContain(ownRepo);
+  expect(await (await send("")).text()).toContain(pr.title);
+  const review = { csrf: data.csrf, repo: ownRepo, pr: "32", sha };
+  expect((await send("/review", review)).status).toBe(400);
+  expect(panel.worker.requests.pending(ownRepo)).toEqual([]);
+});
+
+test("only a same-origin owner can queue Loop tasks or update settings, including the orchestrator", async () => {
+  const { panel, send, login } = setup();
+  const example = {
+    id: "option",
+    key: "key",
+    insights: ["i"],
+    title: "private solution",
+    goals: ["g"],
+    updated: 1,
+    summary: "example",
+    problem: "problem",
+  };
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "private-workspace",
+        goals: [{ id: "g", title: "goal" }],
+        solutions: [example],
+        tasks: [],
+      }),
+      check: async () => true,
+      start: async () => {
+        throw Error("Must not start from the HTTP handler");
+      },
+    },
+    (r) => panel.worker.controls.stopped(r),
+    panel.metrics,
+  );
+  await panel.loops.tick();
+  expect((await send("/loops")).status).toBe(401);
+  await login();
+  const snapshot = await (await send("/data")).json();
+  expect(snapshot.repos).not.toContain(ownRepo);
+  expect(snapshot.publish).not.toContain(ownRepo);
+  expect(snapshot.loopRepos).toEqual([ownRepo]);
+  expect(JSON.stringify(snapshot)).not.toContain("private solution");
+  const resp = await send("/loops");
+  expect(resp.headers.get("cache-control")).toContain("no-store");
+  const text = await resp.text();
+  expect(text).toContain("private solution");
+  expect(text).not.toContain("private-workspace");
+  const form = {
+    csrf: snapshot.csrf,
+    revision: "0",
+    action: "start",
+    pick: "key",
+    confirm: "1",
+  };
+  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(
+    403,
+  );
+  expect((await send("/loops", { ...form, csrf: "bad" })).status).toBe(403);
+  expect((await send("/loops", { ...form, confirm: "0" })).status).toBe(400);
+  expect(
+    (await send("/loops", { ...form, pick: "other-workspace" })).status,
+  ).toBe(409);
+  const response = await (await send("/loops", form)).json();
+  expect(response.result).toBe("queued");
+  expect(response.board.projects[0].tasks[0].state).toBe("PENDING");
+  expect((await send("/loops", form)).status).toBe(403);
+  const settings = {
+    csrf: response.csrf,
+    action: "settings",
+    confirm: "settings",
+    revision: "0",
+    limit: "2",
+  };
+  expect((await send("/loops", { ...settings, limit: "0" })).status).toBe(400);
+  const updated = await (await send("/loops", settings)).json();
+  expect(updated.board.limit).toBe(2);
+  expect(
+    (await send("/loops", { ...settings, csrf: updated.csrf })).status,
+  ).toBe(409);
+  expect(
+    (
+      await send("/release", {
+        csrf: updated.csrf,
+        repo: ownRepo,
+        confirm: ownRepo,
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await send("/worker", {
+        csrf: updated.csrf,
+        action: "stop",
+        scope: ownRepo,
+        revision: "0",
+      })
+    ).status,
+  ).toBe(303);
+  expect(panel.loops.view().projects[0].paused).toBeTrue();
 });
