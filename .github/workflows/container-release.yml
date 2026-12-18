@@ -1,0 +1,264 @@
+name: Container release
+
+on:
+  pull_request:
+    branches:
+      - develop
+  push:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: franprince/stitch-orchestrator
+
+jobs:
+  verify:
+    name: Build and smoke test container
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install dependencies and run tests
+        run: |
+          bun install --frozen-lockfile
+          bun --no-env-file test
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build container image for smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: stitch-orchestrator:smoke
+
+      - name: Run container runtime smoke check
+        env:
+          SMOKE_IMAGE: stitch-orchestrator:smoke
+          CONTAINER_NAME: stitch-orchestrator-smoke
+        run: |
+          set -euo pipefail
+
+          SMOKE_DATA_DIR="$(mktemp -d)"
+          chmod 0777 "$SMOKE_DATA_DIR"
+          TMP_OUT="$(mktemp -d)"
+
+          cleanup() {
+            docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+            rm -rf "$SMOKE_DATA_DIR" "$TMP_OUT"
+          }
+          trap cleanup EXIT
+
+          docker run -d \
+            --name "$CONTAINER_NAME" \
+            -p 127.0.0.1:3180:3180 \
+            -v "$SMOKE_DATA_DIR:/tmp/stitch-smoke" \
+            -e DATA_DIR=/tmp/stitch-smoke \
+            "$SMOKE_IMAGE"
+
+          READY=0
+          for _ in $(seq 1 30); do
+            STATUS="$(docker inspect -f '{{.State.Status}}' "$CONTAINER_NAME" 2>/dev/null || echo missing)"
+            if [ "$STATUS" != "running" ]; then
+              echo "Container exited unexpectedly (status: $STATUS)" >&2
+              docker logs "$CONTAINER_NAME" >&2 || true
+              exit 1
+            fi
+            if curl -sS -o /dev/null http://127.0.0.1:3180/health 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "Container did not start listening on 127.0.0.1:3180 in time" >&2
+            docker logs "$CONTAINER_NAME" >&2 || true
+            exit 1
+          fi
+
+          LOGS="$(docker logs "$CONTAINER_NAME" 2>&1)"
+          printf '%s\n' "$LOGS"
+          if printf '%s\n' "$LOGS" | grep -Eiq 'ENOENT|No such file or directory|Cannot find module'; then
+            echo "Container logs indicate a missing runtime file" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$LOGS" | grep -Fq 'Paused: credentials or enabled repositories missing'; then
+            echo "Expected paused startup log without production secrets" >&2
+            exit 1
+          fi
+
+          HEALTH_STATUS="$(curl -sS -D "$TMP_OUT/health.headers" -o "$TMP_OUT/health.body" -w '%{http_code}' http://127.0.0.1:3180/health)"
+          if [ "$HEALTH_STATUS" != "503" ]; then
+            echo "Expected /health HTTP 503 when paused, got $HEALTH_STATUS" >&2
+            cat "$TMP_OUT/health.body" >&2
+            exit 1
+          fi
+          if ! grep -iq '^content-type: application/json' "$TMP_OUT/health.headers"; then
+            echo "Expected JSON Content-Type from /health" >&2
+            cat "$TMP_OUT/health.headers" >&2
+            exit 1
+          fi
+          if ! jq -e '. == {"healthy": false, "updated": null}' "$TMP_OUT/health.body" >/dev/null; then
+            echo "Unexpected /health JSON payload:" >&2
+            cat "$TMP_OUT/health.body" >&2
+            exit 1
+          fi
+
+          ROOT_STATUS="$(curl -sS -o "$TMP_OUT/root.html" -w '%{http_code}' http://127.0.0.1:3180/)"
+          if [ "$ROOT_STATUS" != "200" ] || [ ! -s "$TMP_OUT/root.html" ]; then
+            echo "Expected / HTTP 200 with non-empty body, got $ROOT_STATUS" >&2
+            exit 1
+          fi
+
+          PNG_STATUS="$(curl -sS -o "$TMP_OUT/observatory.png" -w '%{http_code}' http://127.0.0.1:3180/assets/observatory.png)"
+          if [ "$PNG_STATUS" != "200" ] || [ ! -s "$TMP_OUT/observatory.png" ]; then
+            echo "Expected /assets/observatory.png HTTP 200 with non-empty body, got $PNG_STATUS" >&2
+            exit 1
+          fi
+
+          FONT_STATUS="$(curl -sS -o "$TMP_OUT/inter.woff2" -w '%{http_code}' http://127.0.0.1:3180/assets/inter.woff2)"
+          if [ "$FONT_STATUS" != "200" ] || [ ! -s "$TMP_OUT/inter.woff2" ]; then
+            echo "Expected /assets/inter.woff2 HTTP 200 with non-empty body, got $FONT_STATUS" >&2
+            exit 1
+          fi
+
+          if [ ! -f "$SMOKE_DATA_DIR/queue.sqlite" ]; then
+            echo "Expected SQLite database to be initialized in temporary DATA_DIR" >&2
+            exit 1
+          fi
+
+          # Verify the image HEALTHCHECK probe runs inside the container and reports unhealthy (exit 1) while paused
+          if docker exec "$CONTAINER_NAME" bun -e "fetch('http://127.0.0.1:3180/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"; then
+            echo "Expected HEALTHCHECK probe to exit non-zero while /health returns 503" >&2
+            exit 1
+          fi
+
+          echo "Container smoke check passed."
+
+  publish:
+    name: Publish attested GHCR image
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=develop
+            type=sha,prefix=,format=long
+
+      - name: Build and push container image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record digest and checksum summary
+        env:
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+
+          CHECKSUM_DIR="artifacts"
+          mkdir -p "$CHECKSUM_DIR"
+          CHECKSUM_FILE="${CHECKSUM_DIR}/container-checksums-${RUN_ID}-${RUN_ATTEMPT}.txt"
+
+          {
+            printf 'image=%s\n' "$FULL_IMAGE"
+            printf 'digest=%s\n' "$IMAGE_DIGEST"
+            printf 'immutable_ref=%s@%s\n' "$FULL_IMAGE" "$IMAGE_DIGEST"
+            printf 'tags=%s:develop,%s:%s\n' "$FULL_IMAGE" "$FULL_IMAGE" "$COMMIT_SHA"
+            printf 'commit=%s\n' "$COMMIT_SHA"
+            printf 'run_id=%s\n' "$RUN_ID"
+            printf 'run_attempt=%s\n' "$RUN_ATTEMPT"
+            printf '\n# Packaging file SHA-256 checksums\n'
+            sha256sum Dockerfile .dockerignore package.json bun.lock
+          } > "$CHECKSUM_FILE"
+
+          {
+            echo "## Published GHCR Container Image"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            printf '| Image | `%s` |\n' "$FULL_IMAGE"
+            printf '| Immutable reference | `%s@%s` |\n' "$FULL_IMAGE" "$IMAGE_DIGEST"
+            printf '| Tags | `%s:develop`, `%s:%s` |\n' "$FULL_IMAGE" "$FULL_IMAGE" "$COMMIT_SHA"
+            printf '| Digest | `%s` |\n' "$IMAGE_DIGEST"
+            printf '| Run | `%s` (attempt `%s`) |\n' "$RUN_ID" "$RUN_ATTEMPT"
+            echo ""
+            echo "### Verify SLSA build provenance"
+            echo ""
+            echo '```sh'
+            printf 'gh attestation verify "oci://%s@%s" --owner "%s"\n' "$FULL_IMAGE" "$IMAGE_DIGEST" "$REPO_OWNER"
+            echo '```'
+            echo ""
+            echo "### Packaging file SHA-256 checksums"
+            echo ""
+            echo '```text'
+            sha256sum Dockerfile .dockerignore package.json bun.lock
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload checksum artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: container-checksums-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/container-checksums-${{ github.run_id }}-${{ github.run_attempt }}.txt
+          if-no-files-found: error
+          retention-days: 90
