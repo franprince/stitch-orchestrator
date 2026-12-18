@@ -688,6 +688,9 @@ test("release notes are loaded on demand within the signed-in project's scope", 
 const batchMapSource = await Bun.file(
   new URL("./ui/batch-map.js", import.meta.url),
 ).text();
+const processingSource = await Bun.file(
+  new URL("./ui/processing.js", import.meta.url),
+).text();
 const panelSource = await Bun.file(
   new URL("./ui/panel.js", import.meta.url),
 ).text();
@@ -744,6 +747,12 @@ function createPanelHarness(
       get firstElementChild() {
         if (!this._first) this._first = makeElement("", "span");
         return this._first;
+      },
+      get lastElementChild() {
+        for (let i = this.children.length - 1; i >= 0; i--) {
+          if (typeof this.children[i] === "object" && this.children[i] !== null) return this.children[i];
+        }
+        return null;
       },
       get selectedOptions() {
         const match = options.find((o) => o.value === this.value);
@@ -866,6 +875,7 @@ function createPanelHarness(
     "setInterval",
     "createLoopPanel",
     `${batchMapSource}
+    ${processingSource}
     ${panelSource}
     return {
       refresh,
@@ -996,6 +1006,8 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
       revision: 1,
       batchSize: 5,
       maxBatchSize: 15,
+      parallelBatches: 2,
+      activeRepos: [],
       caps: {},
       counts: {},
     },
