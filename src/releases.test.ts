@@ -339,6 +339,46 @@ test("a moving candidate blocks publication after preparing the description", as
   expect(release.list()[0]).toMatchObject({
     state: "blocked",
     message: "Branches moved while preparing notes",
+    reason: { code: "branches_moved_preparing_notes" },
+  });
+});
+
+test("releases persist structured reason codes and parameters for timeouts, CI, and production deployment", async () => {
+  const db = new Queue().db;
+  const r = new Releases(db, () => async (path) => {
+    if (path.startsWith("actions/runs?"))
+      return {
+        workflow_runs: [
+          {
+            event: "push",
+            head_branch: "main",
+            head_sha: "merged",
+            path: ".github/workflows/ci.yml",
+            conclusion: "failure",
+          },
+        ],
+      };
+    throw Error(path);
+  });
+  r.enqueue(repo, "v-timeout", date);
+  const timedOut = r.list()[0];
+  await r.step(timedOut, date.getTime() + 4 * 3600000);
+  expect(r.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Timeout in queued",
+    reason: { code: "timeout", params: { state: "queued" } },
+  });
+
+  r.enqueue(repo, "v-prod-fail", date);
+  const prod = r.list()[0];
+  prod.merge = "merged";
+  r.save(prod, "monitoring");
+  expect(r.list()[0].reason).toBeUndefined();
+  await r.step(prod, date.getTime());
+  expect(r.list()[0]).toMatchObject({
+    state: "failed",
+    message: "Production deployment failed",
+    reason: { code: "production_deployment", params: { state: "failed" } },
   });
 });
 

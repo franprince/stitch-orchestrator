@@ -12,6 +12,13 @@ Worker Bun para franprince. Una réplica, SQLite en DATA_DIR, con estado públic
 - Solo se integra en develop con SHA comprobado, check requerido exitoso, estado clean y sin revisiones que pidan cambios. Se vuelven a comprobar las fuentes antes del squash y antes de cerrar cada PR original. GitHub no ofrece una transacción atómica para esas operaciones. La recuperación automática separa los PRs de un lote fallido. Los PRs aprobados individualmente que esperan una revisión por cambio de base pueden compartir lote. Un PR de integración pendiente bloquea nuevos lotes del mismo repo salvo cuando se verifica que corresponde al intento que se está reemplazando. Los PRs reemplazados se conservan para diagnóstico.
 - La CLI bun run sync y bun run review conserva el piloto individual sin escritura de ramas. No usar simultáneamente con el worker.
 
+## Rama develop y despliegue del orquestador
+
+`develop` es la rama predeterminada de `franprince/stitch-orchestrator` y la rama desde la cual se despliega manualmente `stitch-worker` en Dokploy. Los cambios del propio orquestador se integran únicamente mediante pull request hacia `develop`, sin push directo, sin force-push, sin borrado de rama y sin auto-merge habilitado en este repositorio.
+
+- **Flujo de despliegue manual:** ejecutar `bun test`, abrir e integrar el pull request en `develop` y luego disparar el despliegue manual de `stitch-worker` en Dokploy. Mantener `Auto deploy` apagado en Dokploy y preservar las variables de entorno existentes y el volumen `/var/lib/stitch`. No se utiliza un pipeline de promoción `develop` → `main` para el propio orquestador.
+- **Protección de rama y propuesta administrativa:** el cambio de `default_branch` desde `codex/stitch-queue` hacia `develop`, el retiro de `codex/stitch-queue` tras confirmar cero dependencias y la activación del Repository Ruleset sobre `~DEFAULT_BRANCH` (`develop`) se ejecutan fuera del VPS con credenciales del propietario (nunca otorgar permisos `Administration` ni `Workflows` al token fine-grained de producción). Mantener deshabilitados los `required_status_checks` en el ruleset hasta que exista un workflow en `.github/workflows/` que reporte en eventos `pull_request`, para evitar bloquear merges; luego agregar el job correspondiente (por ejemplo `Verify`). Ver pasos y comandos propuestos en [docs/develop-branch-protection-proposal.md](docs/develop-branch-protection-proposal.md).
+
 ## Merge del PR original
 
 En un lote de un solo PR, el worker sigue validando la sesión de Claude, el commit sobre `develop`, los archivos y las revisiones. Si el proyecto admite CI por etiqueta y todavía no hay un PR de integración para ese intento, hace squash del **PR original**. GitHub lo marca como integrado. Se conservan su título, su descripción y la conversación.
@@ -158,8 +165,19 @@ En **Resumen** o **Pull requests → Sin integrar**, elegí **Desbloquear en lot
 
 - **Conflictos con develop** tiene prioridad cuando un PR también está bloqueado por revisión. Elegí el modelo para generar las propuestas. Si ya hay una en curso o lista, el panel la recupera. Compará los cambios, seleccioná las propuestas que quieras aplicar y confirmá **Aplicar a…**. Cada rama se verifica y actualiza por separado. El nuevo commit pasa por los controles habituales.
 - **Revisión bloqueada** ofrece **Corregir con Astra y Opus** o **Cerrar y quitar de la lista**. En la confirmación podés cambiar la acción de cada PR. Revisá los commits y autorizá por separado el uso de las API y los cierres sin merge. Si el modelo no encuentra una solución segura, el PR sigue abierto.
+- **Manuales** permite reevaluar los PRs seleccionados con Astra y Opus. Cada PR se revisa por separado. La confirmación identifica los que seguirán requiriendo inspección. Este grupo solo admite reevaluaciones.
 
 Mantené el diálogo abierto durante el envío. Si lo cerrás, los pedidos enviados siguen su curso y los pendientes se detienen. Un PR desactualizado se omite. Si se pierde la respuesta de una operación, comprobá su estado antes de repetirla. Los cierres confirmados salen del mapa y la lista habitual. Consultalos en **Pull requests → Cerrados** o **Resumen → Filtros → Estado del lote → Descartado**.
+
+### Reevaluar PRs manuales
+
+En **Pull requests → Sin integrar → Manuales**, elegí **Reevaluar con Astra** en la fila o el detalle del PR. Para varios PRs, usá **Desbloquear en lote → Manuales**. Verificá los commits y autorizá el envío de los diffs a la API de OpenAI con facturación por uso. El servidor necesita la clave de Astra y la rutina de Opus del proyecto.
+
+- Si la revisión del commit quedó sin una decisión, Astra lo vuelve a revisar sobre el `develop` actual. También podés usar esta opción si pasó una hora sin respuesta a un pedido confirmado a Codex. El worker consulta los comentarios y hallazgos vigentes en GitHub. Si Codex comentó sin indicar una línea y Astra aprueba, Opus tiene que revisar el comentario y descartar el bloqueo antes de continuar.
+- Si el PR requiere inspección por cambios de datos o backend, podés pedir la segunda opinión antes o después de la revisión de Opus. El candidato queda disponible en **Ver commit revisado** en el detalle del lote. La inspección sigue siendo obligatoria y el worker no lo integra automáticamente.
+- Las rutas protegidas, los envíos sin confirmar y el propio orquestador quedan fuera de esta acción. Resolvé primero los conflictos con `develop`. Si Astra no puede decidir, el PR queda **En observación** hasta que elijas **Retomar**.
+
+El pedido conserva el historial y el selector del proyecto. Respeta las pausas, los cupos y los turnos. El worker comprueba de nuevo el SHA antes de enviar el diff. La integración requiere la verificación de Opus, las revisiones del proyecto y el CI habitual.
 
 ### Resolver un bloqueo
 
