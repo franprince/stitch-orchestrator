@@ -97,15 +97,19 @@ export function classify(rows: Row[], history: Batch[]) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
-      const key = b.repo + ":" + i.pr + ":" + i.head_sha;
-      if (!batches.has(key)) batches.set(key, b);
+      const revisions =
+        b.direct && b.head ? [i.head_sha, b.head] : [i.head_sha];
+      for (const sha of revisions) {
+        const key = b.repo + ":" + i.pr + ":" + sha;
+        if (!batches.has(key)) batches.set(key, b);
+      }
     }
   return rows.map((r) => {
     const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
     // Deferred CLI reviews are pinned to the repair commit. Report the
     // validated batch result, never an individual vote for a different SHA.
     const verdict =
-      b?.primaryReviews && !b.reviewFix
+      b?.primaryReviews && !b.reviewFix && !(b.direct && b.head === r.sha)
         ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
             ?.verdict
         : b && reviewVerdict(b);
@@ -137,6 +141,7 @@ export function batchSummaries(history: Batch[]) {
     state: batch.state,
     attempt: batch.attempt,
     pr: batch.pr,
+    originalBranch: batch.direct?.branch,
     inspected:
       batch.state === "hold" &&
       !batch.pr &&
@@ -167,6 +172,8 @@ export function batchSummaries(history: Batch[]) {
       return {
         pr: item.pr,
         sha: item.head_sha,
+        finalSha:
+          batch.direct && batch.head !== item.head_sha ? batch.head : undefined,
         files: item.paths.length,
         classification,
         failedRun: batch.sourceFailures?.find(
@@ -256,6 +263,13 @@ export class Metrics {
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
   }
+  markMerged(row: Row) {
+    this.db.run(
+      `UPDATE metrics SET data=json_set(data,'$.state','MERGED','$.updated',?)
+       WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
+      [new Date().toISOString(), row.repo, row.num, row.sha],
+    );
+  }
   async sync(
     repo: Repo,
     request: typeof fetch = fetch,
@@ -321,11 +335,12 @@ export class Metrics {
       this.db.transaction(() => {
         for (const p of pending.values()) {
           const existing = old.get(repo, p.number) as { data: string } | null;
-          const row = summarize(
-            p,
-            repo,
-            existing ? JSON.parse(existing.data) : undefined,
-          );
+          const previous: Row | undefined = existing
+            ? JSON.parse(existing.data)
+            : undefined;
+          // MERGED is terminal. An older sync can finish after the owner's PUT.
+          if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+          const row = summarize(p, repo, previous);
           this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
             repo,
             p.number,
