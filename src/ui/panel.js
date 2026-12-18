@@ -157,8 +157,8 @@ const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
 const integratedHash = "#prs-integrados";
 const section = (hash = location.hash) => hash === integratedHash ? "#prs" : hash;
 const titleFor = () =>
-  ({ "#prs": "Pull requests", "#releases": "Releases" })[section()] || "Mapa de lotes";
-const overview = () => !["#prs", "#releases"].includes(section());
+  ({ "#prs": "Pull requests", "#releases": "Releases", "#loops": "Loops" })[section()] || "Mapa de lotes";
+const overview = () => !["#prs", "#releases", "#loops"].includes(section());
 let page = 0;
 let category = "";
 let loose = false;
@@ -878,9 +878,9 @@ function pauseControls() {
   }
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
   form.append(action);
-  for (const repo of ["*", ...data.repos]) {
+  for (const repo of new Set(["*", ...data.repos, ...data.loopRepos])) {
     const paused = data.stopped.includes(repo);
-    const title = repo === "*" ? "Orquestador completo" : repo;
+    const title = repo === "*" ? "Orquestador completo" : repo + (data.repos.includes(repo) ? "" : " · Loops");
     const text = paused ? "Reanudar" : "Pausar";
     const control = Object.assign(el("button", "btn", text), {
       type: "submit", name: "scope", value: repo,
@@ -1009,6 +1009,11 @@ function display() {
   byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
   const releases = location.hash === "#releases";
+  const loops = location.hash === "#loops";
+  const choices = loops ? data.loopRepos : data.repos;
+  const previous = $("repo").value;
+  $("repo").replaceChildren(new Option("Todos los proyectos", ""), ...choices.map(r => new Option(r, r)));
+  if (choices.includes(previous)) $("repo").value = previous;
   for (const nav of document.querySelectorAll("nav a")) {
     if (nav.hash === (overview() ? "#resumen" : section())) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
@@ -1016,9 +1021,11 @@ function display() {
   $("title").textContent = titleFor();
   $("hero").classList.toggle("overview", overview());
   $("summary").hidden = !overview();
-  $("workspace").hidden = releases;
+  $("workspace").hidden = releases || loops;
+  $("loop-panel").hidden = $("loop-settings").hidden = !loops;
+  $("new").hidden = loops;
   $("metrics").hidden = section() !== "#prs";
-  $("publication").hidden = section() === "#prs";
+  $("publication").hidden = section() === "#prs" || loops;
   const repo = $("repo").value;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
@@ -1028,7 +1035,9 @@ function display() {
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
   $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
   showStatus();
-  if (!releases) {
+  if (loops) {
+    loopPanel.display();
+  } else if (!releases) {
     if (!overview()) metrics();
     displayList();
   }
@@ -1058,6 +1067,7 @@ async function refresh() {
     }
     const focused = document.activeElement;
     data = fresh;
+    if (location.hash === "#loops") await loopPanel.load();
     display();
     // A live update should not drop keyboard focus from a row or chart.
     if (!focused.isConnected) {
@@ -1077,11 +1087,12 @@ async function refresh() {
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
   }
 }
-for (const repo of data.repos) $("repo").add(new Option(repo, repo));
+const loopPanel = createLoopPanel();
 $("worker").onclick = healthDetail;
 $("refresh").onclick = () => refresh();
 $("repo").onchange = () => {
   page = 0;
+  loopPanel.reset();
   display();
 };
 $("target").onchange = confirmRepo;
@@ -1162,6 +1173,7 @@ window.onhashchange = ({ oldURL }) => {
     displayList();
     return;
   }
+  loopPanel.reset();
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
   category = filter;

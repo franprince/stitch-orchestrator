@@ -87,6 +87,18 @@ Guardar STITCH_ACCESS_TOKEN en Environment de stitch-worker en Dokploy y el ID d
 
 https://stitch.google.com/loop/docs/api-reference
 
+### Loops del panel privado
+
+Abrí [Loops](https://stitch.franprince.dev/dashboard#loops) y seleccioná un proyecto o un objetivo. La lista incluye los proyectos habilitados con workspace y al propio `stitch-orchestrator`. Para este último se busca una única coincidencia por repositorio en Google, o se usa `STITCH_ORCHESTRATOR_STITCH_WORKSPACE` si ya está configurado. Su acceso a GitHub es de consulta para el historial de Loops. El orquestador sigue excluido de los lotes y releases.
+
+- **Pendientes** agrupa las soluciones por sugerencia activa. Se puede elegir una alternativa al confirmar. Seleccionar todas incluye los resultados filtrados, hasta 50 por operación. Los inicios son manuales y consumen cupo de Stitch. El worker no selecciona propuestas futuras ni modifica la autonomía en Google.
+- **En curso** incluye solicitudes locales y tareas de Google. Se puede quitar una solicitud mientras espera en la cola local. Configuración permite elegir de 1 a 20 tareas simultáneas entre todos los proyectos. El valor inicial es 1. Las tareas bloqueadas, en espera de respuesta, en cola de Stitch y los envíos sin confirmar ocupan turno. El límite controla nuevos envíos del panel y es independiente de las sesiones de Claude. Las pausas completas también detienen la consulta y los envíos del proyecto.
+- **Historial** muestra resultados y enlaces a PRs. El botón Archivar previsualiza hasta 50 tareas de la selección actual. Solo se admiten tareas cerradas o canceladas sin PR, o tareas finalizadas cuyo único PR aparece cerrado o integrado en la sincronización de GitHub de los últimos 15 minutos. Una tarea completada puede tener un PR todavía abierto. En Archivadas podés restaurarlas. Si se reabre el PR, cambia el estado de la tarea o falta información fiable, vuelve a mostrarse. El archivo es local y conserva los registros que evitan duplicados.
+
+El panel consulta `GET /dashboard/loops` con sesión y cambia la cola, el límite y el archivo por `POST` con origen y CSRF. SQLite conserva `loop_orders`, `loop_settings` y `loop_archive`. El proceso consulta Google al arrancar y cada cinco minutos, o cada minuto con trabajo pendiente. Enviar un pedido adelanta la consulta. Antes del envío valida el repositorio, la rama `develop`, la versión de la solución y las tareas de la sugerencia. Registra la reserva antes del POST. Ante un resultado incierto consulta las tareas en ciclos posteriores sin repetir el POST.
+
+La API v2alpha acepta `POST /workspaces/{workspace}/tasks` con `{"assessment":"ID_CORTO"}`. La ruta completa del assessment devolvió HTTP 400 en la prueba. Los campos de asociación de la tarea pueden venir como IDs o como nombres de recurso. Se comprueban solución, sugerencia y loop. Para probar sin servicios externos usá `bun --no-env-file test src/loops.test.ts src/dashboard.test.ts` y `bun run preview`.
+
 ## Panel privado
 
 https://stitch.franprince.dev/dashboard usa OAuth de GitHub sin solicitar permisos sobre repositorios. Registrar https://stitch.franprince.dev/dashboard/callback y configurar GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET y DASHBOARD_OWNER_ID con el ID numérico de GitHub del único usuario admitido. La aplicación comprueba el ID y descarta el token de acceso. El reinicio invalida las sesiones. La cookie es privada, Secure y HttpOnly y vence a las 12 horas. Los POST validan el origen exacto y las acciones requieren CSRF de sesión.

@@ -3,8 +3,8 @@ import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
-const css = uiText("panel.css") + uiText("batch-map.css");
-const client = uiText("batch-map.js") + uiText("panel.js");
+const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css");
+const client = uiText("batch-map.js") + uiText("loops.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -19,9 +19,41 @@ export function loginPage(error: boolean) {
 
 const navigation = `<nav aria-label="Panel">
   <a href="#resumen">${icon("dashboard")}Resumen</a>
+  <a href="#loops">${icon("loops")}Loops</a>
   <a href="#prs">${icon("pull")}Pull requests</a>
   <a href="#releases">${icon("rocket")}Releases</a>
 </nav>`;
+
+const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
+  <aside class="card">
+    <div class="loop-overview">
+      <h2>Loops por proyecto</h2>
+      <p id="loop-capacity"></p>
+    </div>
+    <div id="loop-groups"></div>
+    <select id="loop-select" aria-label="Loop"></select>
+  </aside>
+  <section class="card loop-work">
+    <div class="toolbar flex">
+      <div class="switch flex" id="loop-tabs" aria-label="Estado de las tareas"></div>
+      <label class="search flex">${icon("search")}
+        <input type="search" id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" autocomplete="off">
+      </label>
+    </div>
+    <div id="loop-alerts" role="status"></div>
+    <div id="loop-history" class="flex" hidden></div>
+    <div id="loop-selection" class="flex" hidden></div>
+    <div id="loop-list" aria-live="polite"></div>
+    <footer class="pagination flex">
+      <span id="loop-count"></span>
+      <div class="flex">
+        <button class="btn" id="loop-prev" aria-label="Página anterior de loops">${icon("prev")}</button>
+        <span id="loop-page"></span>
+        <button class="btn" id="loop-next" aria-label="Página siguiente de loops">${icon("next")}</button>
+      </div>
+    </footer>
+  </section>
+</section>`;
 
 const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
@@ -225,9 +257,11 @@ export function dashboardPage(
         <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
       </label>
       <button class="btn primary" id="new">${icon("plus")}Crear release</button>
+      <button class="btn" id="loop-settings" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>
+  ${loops}
   ${flow}
   ${releases}
   <footer class="bottom flex">
