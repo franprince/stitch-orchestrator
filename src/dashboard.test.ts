@@ -1296,6 +1296,44 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   };
 }
 
+test("global capacity survives map filters and links to the exact project queue", () => {
+  const data = sampleSnapshot();
+  const other = "spoty-stats";
+  const h = createPanelHarness({
+    ...data,
+    quota: { ...data.quota, activeRepos: [repo] },
+    rows: [
+      ...data.rows,
+      { ...data.rows[0], num: 103, repo: other, batchId: undefined,
+        processing: { status: "eligible", reason: "Espera otro PR compatible." } },
+    ],
+    turns: [
+      { repo, status: "active", batchId: "batch-1", eligible: 0 },
+      { repo: other, status: "waiting", eligible: 1, reason: "#103 · Espera otro PR compatible." },
+    ],
+  });
+  const get = (id: string) => h.elements.get(id);
+  get("search").value = "missing";
+  get("repo").value = repo;
+  get("repo").onchange();
+  expect(get("count").textContent).toBe("0 resultados");
+  expect(get("turn-count").textContent).toContain("1/2 lotes activos");
+  expect(get("turn-free").textContent).toContain("1 turno libre");
+  const [active, waiting] = get("turns").children;
+  expect(active.children[1].getAttribute("aria-label")).toContain("Validando CI");
+  expect(waiting.lastElementChild.children[0]).toContain("compatible");
+  waiting.children[0].lastElementChild.click();
+  expect(h.location.hash).toBe("prs");
+  // The browser normalizes location.hash before delivering hashchange.
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  expect(get("repo").value).toBe(other);
+  expect(get("search").value).toBe("");
+  expect(get("filter-label").textContent).toBe("Elegibles");
+  expect(get("count").textContent).toBe("1–1 de 1 PR");
+  expect(get("batch-capacity").hidden).toBeTrue();
+});
+
 test("refresh() skips display() on unchanged payloads, updates status, and clears sync error notices", async () => {
   const initial = sampleSnapshot();
   let nextResponse: Response = new Response(JSON.stringify(initial));
