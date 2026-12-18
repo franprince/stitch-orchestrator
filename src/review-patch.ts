@@ -20,6 +20,29 @@ export type Source = {
 };
 export const oid = /^[a-f0-9]{40}$/;
 
+// The worker already verified the parent, session and scope of this commit.
+// Partition the actual repair by source PR for the configured CLI reviewers.
+export function correctedSource(
+  repo: string,
+  base_sha: string,
+  item: Item,
+  commit: { sha: string; files: Patch[] },
+): Source {
+  const files = commit.files.filter((f) => item.paths.includes(f.filename));
+  return {
+    repo,
+    base_sha,
+    item: {
+      ...item,
+      head_sha: commit.sha,
+      paths: files.map((f) => f.filename),
+      lines: files.reduce((n, f) => n + f.additions + f.deletions, 0),
+    },
+    files,
+    concurrent: [],
+  };
+}
+
 // Each CLI sees the proposal and changes on the target branch to the same
 // paths. Never use a moving branch name, title or PR description as evidence.
 export async function fromGitHub(

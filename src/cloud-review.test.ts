@@ -29,7 +29,7 @@ function sandbox(items = [code]) {
     env[prefix + "ID"] = "trig_" + role + "test";
     env[prefix + "TOKEN"] = "private";
   }
-  const signals = { stale: false, failure: false };
+  const signals = { stale: false, failure: false, red: false };
   const reviews: any[] = [],
     comments: any[] = [],
     issues: any[] = [],
@@ -44,6 +44,23 @@ function sandbox(items = [code]) {
     }
     if (p === "branches/develop")
       return { commit: { sha: signals.stale ? "7".repeat(40) : base_sha } };
+    if (p.startsWith("actions/runs?"))
+      return {
+        workflow_runs: signals.red
+          ? [
+              {
+                id: 1234,
+                head_sha: code.head_sha,
+                head_branch: "stitch/test",
+                path: ".github/workflows/ci.yml",
+                event: "pull_request",
+                status: "completed",
+                conclusion: "failure",
+              },
+            ]
+          : [],
+      };
+    if (p.startsWith("pulls?state=all")) return [];
     if (/^issues\/\d+\/comments\?per_page=100$/.test(p)) return issues;
     if (p.startsWith("git/matching-refs/heads/")) {
       const ref = p.slice("git/matching-refs/".length);
@@ -168,6 +185,7 @@ function sandbox(items = [code]) {
     issues,
     posts,
     calls,
+    results,
     answer,
     submit,
     current,
@@ -175,6 +193,59 @@ function sandbox(items = [code]) {
     poll: () => boot().tick([repo]),
   };
 }
+
+test("a failed run interrupts even a pending cloud review", async () => {
+  const s = sandbox();
+  await s.start();
+  expect(s.posts).toHaveLength(1);
+  s.signals.red = true;
+  await s.poll();
+  expect(s.current().state).toBe("retryQueued");
+  expect(s.current().reviewVerdict).toBeUndefined();
+  expect(s.calls).toHaveLength(0);
+  expect(s.posts).toHaveLength(1);
+});
+
+test("cloud mode sends red CI straight to Opus and still gates the repair on GitHub review", async () => {
+  const s = sandbox();
+  s.signals.red = true;
+  const failure = {
+    pr: code.pr,
+    head_sha: code.head_sha,
+    run_id: 1234,
+    run_attempt: 1,
+  };
+  await s.worker.launch({
+    repo,
+    base_sha,
+    items: [code],
+    sourceFailures: [failure],
+  });
+  expect(s.posts).toHaveLength(0);
+  expect(s.calls[0].url).toContain("trig_OPUS_test");
+  expect(s.calls[0].ci_fix.source_failures[0]).toMatchObject(failure);
+  expect(s.calls[0].primary_review).toBeUndefined();
+  const { id, session } = s.current();
+  s.results.set("heads/claude/stitch-" + id, {
+    sha: "d".repeat(40),
+    parents: [{ sha: base_sha }],
+    stats: { total: 2 },
+    files: [{ filename: code.paths[0], patch: "@@ -1 +1 @@\n-x\n+fixed" }],
+    commit: {
+      message: "Stitch-Result: " + id + " ok\nClaude-Session: https://claude.ai/code/" + session,
+    },
+  });
+  await s.poll();
+  expect(s.current().reviewVerdict).toBeUndefined();
+  expect(s.posts.map((p) => p.p)).toEqual(["issues/2/comments"]);
+  s.submit();
+  await s.poll();
+  expect(s.current().state).toBe("checking");
+  expect(s.posts.map((p) => p.p)).toEqual(["issues/2/comments", "pulls"]);
+  expect(s.calls).toHaveLength(1);
+  s.submit("CHANGES_REQUESTED");
+  expect(await s.worker.fresh(s.current(), s.api)).toBeFalse();
+});
 
 // The v1 summary is edited in place. The separate receipt and reactions
 // are intentionally absent from the clean fixture.

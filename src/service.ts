@@ -132,7 +132,7 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
-    // The additional Loop project is read-only in GitHub. It is never a batch target.
+    // The orchestrator accepts explicit Codex mentions only, never batches.
     void panel.metrics.poll(panel.scopes, stopped);
     void releases.loadHistory(releaseRepos);
   }

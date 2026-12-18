@@ -6,6 +6,7 @@ import {
   recheckExisting,
   recoveryState,
   resolveBatch,
+  sourceCIWaiting,
   unchangedOpusBlock,
 } from "./auto-recovery";
 import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
@@ -17,16 +18,26 @@ import {
   inspectSource,
   reviewable,
 } from "./candidate";
+import {
+  actionsGate,
+  type Corrections,
+  checks,
+  compareEdits,
+  repairRequest,
+  type SourceFailure,
+  sourceCI,
+} from "./ci";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
+import { integrationBody, noteInstruction, type Proposal } from "./integration-notes";
 import { type PrimaryReview, type ReviewCall, reviewMode, reviewPR } from "./primary-review";
 import { collect, fullName as name, type Queue, type Repo, targets } from "./queue";
 import { quota, ReviewControls } from "./quota";
 import { type TestProof, verifyTest } from "./recovery";
 import { runCLI } from "./review-cli";
 import { backendPath, classifyReview, inspectionOnly, reviewCredentials } from "./review-model";
-import { fromGitHub } from "./review-patch";
+import { correctedSource, fromGitHub, type Patch } from "./review-patch";
 import { blockedReview, classifyPR, rejectionLabel } from "./review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 
@@ -39,7 +50,9 @@ export type Batch = {
   review?: ReturnType<typeof classifyReview>;
   primaryReviews?: PrimaryReview[];
   cloud?: CloudState;
+  reviewFix?: boolean;
   reviewVerdict?: "ok" | "blocked";
+  sourceFailures?: SourceFailure[];
   attempt: number;
   started: number;
   state: string;
@@ -57,11 +70,15 @@ export type Batch = {
 };
 type Plan = Pick<
   Batch,
-  "repo" | "base_sha" | "items" | "proof" | "recoveredFrom" | "isolatedFrom" | "manual"
+  | "repo"
+  | "base_sha"
+  | "items"
+  | "sourceFailures"
+  | "proof"
+  | "recoveredFrom"
+  | "isolatedFrom"
+  | "manual"
 >;
-
-import { actionsGate, checks } from "./ci";
-
 const active = ["awaiting", "checking", "merging", "closing"];
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
@@ -290,8 +307,19 @@ export class Worker {
     this.offset.set(r, end < jobs.length ? end : 0);
     for (const j of jobs.slice(start, end)) {
       const { item } = await inspectSource(api, r, j.num, j.sha);
+      if (!item) continue;
+      const branch = rows.find((p) => p.number === j.num)!.head.ref;
+      const failure = await sourceCI(api, r, item, branch);
+      if (failure === "waiting") continue;
+      // A failing PR has its own repair session. Its siblings stay queued.
+      if (failure)
+        return {
+          repo: r,
+          base_sha: (await api("branches/develop")).commit.sha,
+          items: [item],
+          sourceFailures: [failure],
+        };
       if (
-        !item ||
         lines + item.lines > maxBatchLines ||
         seen.size + item.paths.length > maxBatchFiles ||
         item.paths.some((path) => seen.has(path))
@@ -346,7 +374,16 @@ export class Worker {
     if (manual && latest.labels?.some(rejectionLabel))
       return reject("GitHub registra una etiqueta de rechazo.");
     if (latest.mergeable === false || latest.mergeable_state === "dirty") item.conflict = true;
-    return { repo, base_sha, items: [item], isolatedFrom: parent?.id, manual };
+    const failure = await sourceCI(api, repo, item, latest.head.ref);
+    if (failure === "waiting") return;
+    return {
+      repo,
+      base_sha,
+      items: [item],
+      isolatedFrom: parent?.id,
+      manual,
+      sourceFailures: failure ? [failure] : undefined,
+    };
   }
 
   private async nextPlan(r: Repo): Promise<Plan | undefined> {
@@ -438,7 +475,7 @@ export class Worker {
 
   // Primary decisions apply to individual immutable PRs. A positive review is
   // never a substitute for the integrator's correlated commit or the CI gate.
-  private async reviewSources(b: Batch) {
+  private async reviewSources(b: Batch, fix?: { sha: string; files: Patch[] }) {
     const api = this.client(b.repo);
     const reviews = b.primaryReviews!;
     // A second poll may have resumed the same persisted request. Only the
@@ -470,8 +507,14 @@ export class Worker {
           return false;
         }
         const beforeSend = async () => {
-          if (reviewMode(b.repo, this.env) !== "github" || !(await this.fresh(b, api)) || stopped())
+          const inputs = await this.inputs(b, api);
+          if (reviewMode(b.repo, this.env) !== "github" || inputs === "stale" || stopped())
             throw Error("Revisión interrumpida");
+          if (inputs === "waiting") throw superseded;
+          if (this.needsFix(b, inputs.failures)) {
+            this.queueSourceFix(b, checkpoint);
+            throw superseded;
+          }
         };
         await beforeSend();
         if (
@@ -484,20 +527,28 @@ export class Worker {
           }))
         )
           return false;
-      } else
+      } else {
         for (const item of b.items) {
-          const source = await fromGitHub(api, b.repo, b.base_sha, item);
+          const previous = reviews.find((r) => r.pr === item.pr);
+          if (previous) {
+            if (previous.head_sha !== fix?.sha) throw Error("Changed repair");
+            continue;
+          }
+          const source = fix
+            ? correctedSource(b.repo, b.base_sha, item, fix)
+            : await fromGitHub(api, b.repo, b.base_sha, item);
           const review = await reviewPR(
             source,
             (model, input) => {
               if (stopped()) throw Error("paused");
               return this.cli(model, input);
             },
-            b.attempt,
+            fix ? 2 : b.attempt,
           );
           reviews.push(review);
           this.save(b, "awaiting");
         }
+      }
       const blocked = reviews.filter((r) => r.verdict === "blocked");
       if (blocked.length) {
         b.reviewVerdict = "blocked";
@@ -512,13 +563,22 @@ export class Worker {
         return false;
       }
       if (!(await reviewsUnchanged(b, api))) throw Error("Cambió la revisión");
-      if (!(await this.fresh(b, api))) {
+      const inputs = await this.inputs(b, api);
+      if (inputs === "stale") {
         checkpoint("hold", "Inputs changed");
+        return false;
+      }
+      if (inputs === "waiting" && (fix || b.cloud)) {
+        if (fix) checkpoint("hold", sourceCIWaiting);
+        return false;
+      }
+      if (inputs !== "waiting" && this.needsFix(b, inputs.failures)) {
+        this.queueSourceFix(b, checkpoint);
         return false;
       }
       if (stopped()) throw Error("paused");
       if (b.cloud) {
-        b.cloud.phase = "sending";
+        b.cloud.phase = fix ? "integration" : "sending";
         checkpoint("awaiting");
       }
       return true;
@@ -552,6 +612,11 @@ export class Worker {
       state: "awaiting",
     };
     b.review = classifyReview(b.items, b.attempt);
+    const fix = b.sourceFailures?.length || previous_pr;
+    if (b.sourceFailures?.length) {
+      b.review.model = "opus";
+      b.review.reasons.push("source-ci-failure");
+    }
     if (b.isolatedFrom) {
       b.review.model = "opus";
       b.review.reasons.push("isolated-recovery");
@@ -568,8 +633,9 @@ export class Worker {
       throw error;
     }
     if (mode !== "routine" && !b.items.some(inspectionOnly)) {
-      b.primaryReviews = [];
-      if (mode === "github") b.cloud = { phase: "review", jobs: [] };
+      if (fix) b.reviewFix = true;
+      if (!fix || mode === "github") b.primaryReviews = [];
+      if (mode === "github") b.cloud = { phase: fix ? "sending" : "review", jobs: [] };
     }
     console.log(
       b.primaryReviews ? mode + " review · integration routine" : "Review",
@@ -586,13 +652,17 @@ export class Worker {
           this.claimIndividual(b, request);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.all().find((x) => x.id === b.recoveredFrom);
-          if (prior?.state !== "requeued") throw Error("Recovery already claimed");
+          const repair = prior?.state === "retryQueued" && !prior.pr;
+          if (!prior || (!repair && prior.state !== "requeued"))
+            throw Error("Recovery already claimed");
           this.save(
             prior,
             "superseded",
-            "Test equivalente verificado. Nuevo lote " +
-              b.id.slice(0, 7) +
-              " sobre develop actualizado.",
+            repair
+              ? "Falló el CI de origen. Corrección en el lote " + b.id.slice(0, 7) + "."
+              : "Test equivalente verificado. Nuevo lote " +
+                  b.id.slice(0, 7) +
+                  " sobre develop actualizado.",
           );
         }
         this.save(b, "awaiting");
@@ -602,7 +672,7 @@ export class Worker {
   }
 
   private async continueReview(b: Batch) {
-    if (b.primaryReviews && !(await this.reviewSources(b))) return;
+    if (!b.reviewFix && b.primaryReviews && !(await this.reviewSources(b))) return;
     const { id, token } = reviewCredentials(b.repo, b.review!.model, this.env);
     const text = JSON.stringify({
       mode: "batch",
@@ -613,7 +683,9 @@ export class Worker {
       items: b.items.map(({ pr, head_sha }) => ({ pr, head_sha })),
       attempt: b.attempt,
       previous_pr: b.previous_pr,
-      ...(b.primaryReviews
+      ci_fix: repairRequest(b.repo, b.sourceFailures, b.previous_pr),
+      integration_notes: noteInstruction,
+      ...(b.primaryReviews && !b.reviewFix
         ? {
             primary_review: b.primaryReviews.map((r) => ({
               pr: r.pr,
@@ -651,25 +723,81 @@ export class Worker {
     const session = (await res.json()).claude_code_session_id;
     if (typeof session === "string" && /^(cse|session)_[\w-]+$/.test(session)) {
       b.session = session;
-      if (b.cloud) b.cloud.phase = "integration";
+      if (b.cloud) b.cloud.phase = b.reviewFix ? "review" : "integration";
       this.save(b, "awaiting");
     } else if (b.cloud) {
       this.save(b, "hold", "Claude no confirmó el ID de sesión.");
     }
   }
   async fresh(b: Batch, api: API) {
-    if ((await api("branches/develop")).commit.sha !== b.base_sha) return false;
+    return (await this.inputs(b, api, false)) !== "stale";
+  }
+  private async inputs(
+    b: Batch,
+    api: API,
+    checkCI = true,
+  ): Promise<"stale" | "waiting" | { failures: SourceFailure[]; sources: Map<number, Proposal> }> {
+    if ((await api("branches/develop")).commit.sha !== b.base_sha) return "stale";
     if (b.isolatedFrom) {
       const parent = this.all().find((x) => x.repo === b.repo && x.id === b.isolatedFrom);
-      if (!parent || !(await integrationReady(api, parent))) return false;
+      if (!parent || !(await integrationReady(api, parent))) return "stale";
     }
+    const failures: SourceFailure[] = [];
+    const sources = new Map<number, Proposal>();
     for (const i of b.items) {
       const source = await api("pulls/" + i.pr);
-      if (!eligible(source, b.repo, i.head_sha)) return false;
-      if ((b.cloud || b.manual) && source.labels?.some(rejectionLabel)) return false;
-      if ((b.isolatedFrom || b.manual) && (await changesRequested(api, i.pr))) return false;
+      if (!eligible(source, b.repo, i.head_sha)) return "stale";
+      sources.set(i.pr, { title: source.title, body: source.body });
+      if ((b.cloud || b.manual) && source.labels?.some(rejectionLabel)) return "stale";
+      if ((b.isolatedFrom || b.manual) && (await changesRequested(api, i.pr))) return "stale";
+      if (!checkCI) continue;
+      const ci = await sourceCI(api, b.repo, i, source.head.ref);
+      if (ci === "waiting") return "waiting";
+      if (ci) failures.push(ci);
     }
-    return b.cloud?.phase === "integration" ? reviewsUnchanged(b, api) : true;
+    if (b.cloud?.phase === "integration" && !(await reviewsUnchanged(b, api))) return "stale";
+    return { failures, sources };
+  }
+  // A repair is tested on the candidate. The source branch still points to
+  // the failing SHA. Only the particular run attempt sent to Opus is covered.
+  private needsFix(b: Batch, failures: SourceFailure[]) {
+    return failures.some(
+      (f) =>
+        !b.sourceFailures?.some(
+          (known) =>
+            known.pr === f.pr &&
+            known.head_sha === f.head_sha &&
+            known.run_id === f.run_id &&
+            known.run_attempt === f.run_attempt,
+        ),
+    );
+  }
+  private queueSourceFix(
+    b: Batch,
+    save = (state: string, message: string) => this.save(b, state, message),
+  ) {
+    if (b.attempt >= 2 || b.sourceFailures?.length) return save("hold", "CI failed twice");
+    save("retryQueued", "Falló el CI de origen. Corrección con Opus en cola.");
+  }
+  private async verifyCorrections(b: Batch, api: API, files: Patch[]) {
+    const corrections: Corrections = { sources: new Map() };
+    const compare = (sha: string, paths: string[]) =>
+      compareEdits(api, b.base_sha, sha, paths, files);
+    for (const failure of b.sourceFailures ?? []) {
+      const item = b.items.find((i) => i.pr === failure.pr && i.head_sha === failure.head_sha);
+      if (!item) return;
+      const diff = await compare(item.head_sha, item.paths);
+      if (!diff.differentLines) return;
+      corrections.sources.set(item.pr, diff);
+    }
+    if (!b.previous_pr) return corrections;
+    const prior = this.all().find((p) => p.repo === b.repo && p.pr === b.previous_pr);
+    if (!prior?.head) return;
+    const previous = await compare(
+      prior.head,
+      b.items.flatMap((i) => i.paths),
+    );
+    if (previous.differentLines) return { ...corrections, previous };
   }
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
     if (this.controls.stopped(b.repo)) return;
@@ -678,7 +806,9 @@ export class Worker {
       if (b.cloud && b.cloud.phase !== "integration") {
         if (b.cloud.phase === "sending")
           return this.save(b, "hold", "Envío remoto sin confirmar. Revisar antes de repetir.");
-        return this.continueReview(b);
+        // A repair already has an Opus session. Confirm the corrected commit
+        // before resuming the mandatory GitHub reviews on the pinned PRs.
+        if (!b.reviewFix) return this.continueReview(b);
       }
       const refs = await api("git/matching-refs/heads/" + branch(b));
       const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch(b));
@@ -712,9 +842,23 @@ export class Worker {
       }
       if (b.proof && !(await verifyTest(b, b.proof, api)))
         return this.save(b, "hold", "Cambió el test cuya equivalencia se había verificado.");
-      // Keep the validated verdict even if the inputs or CI later change.
+      const inputs = await this.inputs(b, api);
+      if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
+      if (inputs !== "stale" && this.needsFix(b, inputs.failures)) return this.queueSourceFix(b);
+      const corrections = await this.verifyCorrections(b, api, c.files);
+      if (!corrections)
+        return this.save(
+          b,
+          "hold",
+          "No se pudo verificar un cambio en el parche tras el fallo de CI.",
+        );
+      if (b.reviewFix && b.cloud?.phase !== "integration") {
+        if (inputs === "stale") return this.save(b, "hold", "Inputs changed");
+        b.primaryReviews ??= [];
+        if (!(await this.reviewSources(b, c))) return;
+      }
       b.reviewVerdict = "ok";
-      if (!(await this.fresh(b, api))) {
+      if (inputs === "stale") {
         if (b.proof?.kind && !b.recoveredFrom && b.attempt === 1) {
           const base_sha = (await api("branches/develop")).commit.sha;
           const updated = { ...b, base_sha };
@@ -750,30 +894,7 @@ export class Worker {
           head: branch(b),
           base: "develop",
           title: "feat: integrate Stitch " + b.items.map((i) => "#" + i.pr).join(", "),
-          body:
-            "Stitch batch " +
-            b.id +
-            (b.proof
-              ? "\nTest equivalente en develop · " +
-                b.proof.path +
-                " (" +
-                (b.proof.kind ?? "manual") +
-                ")"
-              : "") +
-            (b.primaryReviews
-              ? "\nRevisión · " +
-                b.primaryReviews
-                  .map((r) => "#" + r.pr + " " + r.reviewer + (r.validation ? " + Opus" : ""))
-                  .join(", ")
-              : "") +
-            (b.review
-              ? (b.primaryReviews ? "\nIntegración · " : "\nReview · ") +
-                b.review.model +
-                " · " +
-                (b.review.reasons.join(", ") || "standard")
-              : "") +
-            "\n\n" +
-            b.items.map((i) => "#" + i.pr + " " + i.head_sha).join("\n"),
+          body: await integrationBody(b, c, inputs.sources, corrections, api),
         }));
       b.pr = pr.number;
       return this.save(b, "checking");
@@ -800,16 +921,20 @@ export class Worker {
           await api("pulls/" + i.pr, "PATCH", { state: "closed" });
       return this.save(b, "done");
     }
-    if (p.state !== "open" || p.draft || !(await this.fresh(b, api)))
-      return this.save(b, "hold", "Candidate or inputs stale");
+    if (p.state !== "open" || p.draft) return this.save(b, "hold", "Candidate or inputs stale");
+    const inputs = await this.inputs(b, api);
+    if (inputs === "stale") return this.save(b, "hold", "Candidate or inputs stale");
+    if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
     if (
       b.state !== "retryQueued" &&
       b.state !== "waiting" &&
       this.controls.elapsed(b.repo, b.started) > 7200000
     )
       return this.save(b, "hold", "CI timeout");
-    let verdict: string;
-    if (b.repo === "nihongo-renshuu") {
+    let verdict: "green" | "failed" | "waiting" | "blocked";
+    if (this.needsFix(b, inputs.failures)) {
+      verdict = "failed";
+    } else if (b.repo === "nihongo-renshuu") {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
       if (runs.total_count > 100) return this.save(b, "hold", "Too many checks");
       verdict = status(b.repo, runs.check_runs);
@@ -830,6 +955,7 @@ export class Worker {
     }
     if (verdict === "failed") {
       if (b.attempt >= 2) return this.save(b, "hold", "CI failed twice");
+      if (await changesRequested(api, b.pr!)) return this.save(b, "hold", "Review required");
       try {
         reviewCredentials(b.repo, "opus", this.env);
       } catch {
@@ -851,6 +977,7 @@ export class Worker {
           recoveredFrom: b.recoveredFrom,
           isolatedFrom: b.isolatedFrom,
           manual: b.manual,
+          sourceFailures: inputs.failures.length ? inputs.failures : undefined,
         },
         b.pr,
       );
@@ -862,7 +989,11 @@ export class Worker {
       return;
     }
     if (await changesRequested(api, b.pr!)) return this.save(b, "hold", "Review required");
-    if (!(await this.fresh(b, api))) return this.save(b, "hold", "Inputs changed");
+    const latest = await this.inputs(b, api);
+    if (latest === "stale") return this.save(b, "hold", "Inputs changed");
+    if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
+    if (this.needsFix(b, latest.failures))
+      return this.save(b, "retryQueued", "Falló el CI de origen antes del merge.");
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,
@@ -991,8 +1122,9 @@ export class Worker {
         const pending = this.all().find(
           (b) => b.repo === r && ["retryQueued", "requeued"].includes(b.state),
         );
-        if (pending?.state === "retryQueued") return await this.step(pending, true, participants);
-        if (!pending?.proof) {
+        if (pending?.state === "retryQueued" && pending.pr)
+          return await this.step(pending, true, participants);
+        if (!pending) {
           const plan = await this.nextPlan(r);
           if (!plan) continue;
           // A request may arrive while the ordinary planner is reading GitHub.
@@ -1010,19 +1142,34 @@ export class Worker {
         }
         const b = pending;
         const api = this.client(b.repo);
-        const base_sha = (await api("branches/develop")).commit.sha;
+        const base_sha =
+          b.state === "retryQueued" ? b.base_sha : (await api("branches/develop")).commit.sha;
         const updated = { ...b, base_sha };
-        if (!(await this.fresh(updated, api)) || !(await verifyTest(updated, pending.proof, api))) {
+        const inputs = await this.inputs(updated, api);
+        if (inputs === "waiting") continue;
+        if (
+          inputs === "stale" ||
+          (b.proof && !(await verifyTest(updated, b.proof, api))) ||
+          (b.state === "requeued" && !b.proof)
+        ) {
           this.save(b, "hold", "Cambió un PR o el test revisado. Se requiere otra inspección.");
           continue;
         }
-        if ((await this.openPRs(b.repo, api)).integrating) continue;
+        if (b.state === "retryQueued" && !inputs.failures.length && b.session) {
+          // A successful rerun while queued lets the original correlated
+          // result go through all the same checks again without a new session.
+          this.save(b, "awaiting");
+          return;
+        }
+        const parent = b.isolatedFrom && this.all().find((x) => x.id === b.isolatedFrom);
+        if ((await this.openPRs(b.repo, api, parent ? parent.pr : undefined)).integrating) continue;
         if (!this.budget(participants).order.includes(r)) return;
         await this.launch({
           repo: b.repo,
           base_sha,
           items: b.items,
           proof: b.proof,
+          sourceFailures: inputs.failures.length ? inputs.failures : undefined,
           recoveredFrom: b.id,
           isolatedFrom: b.isolatedFrom,
           manual: b.manual,

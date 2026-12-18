@@ -91,6 +91,7 @@ async function run(
     }
     if (p.startsWith("git/matching"))
       return [{ ref: "refs/heads/claude/stitch-cbce499", object: { sha: "result" } }];
+    if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (p === "commits/result")
       return {
         sha: "result",

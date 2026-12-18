@@ -52,6 +52,7 @@
       "javascript": {
         "globals": [
           "active",
+          "batchStage",
           "button",
           "cliDescription",
           "div",
@@ -69,6 +70,7 @@
           "sourceLabel",
           "span",
           "stages",
+          "verdictKey",
           "verdicts"
         ]
       },

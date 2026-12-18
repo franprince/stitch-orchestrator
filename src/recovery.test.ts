@@ -37,6 +37,7 @@ function setup() {
   };
   const state = { base: proof.base, head: "source", requests: 0 };
   const api = async (path: string) => {
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("commits/")) return original;
     if (path.startsWith("contents/"))
       return {

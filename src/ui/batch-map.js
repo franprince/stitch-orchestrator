@@ -86,10 +86,10 @@ function batchMap(b) {
       "map-nodes",
       mapNode(
         "review",
-        b.verdict,
+        verdictKey(b),
         modelName(b) || "Sin registro",
         icon("stitch"),
-        verdicts[b.verdict || "unknown"][0],
+        verdicts[verdictKey(b)][0],
       ),
       mapNode("checks", ci, pr, nodeStatus(ci), ciStatus[ci]),
       mapNode("destination", merge, "develop", icon("branch"), destination),
@@ -157,7 +157,7 @@ function batchMap(b) {
     sources.append(control);
   });
   describe(-1);
-  const state = stages[b.state]?.[0] || b.state;
+  const state = batchStage(b)[0];
   diagram.setAttribute("role", "group");
   diagram.setAttribute("aria-label", "PRs de origen, revisión, CI y destino");
   const tone = b.state === "hold" ? "paused" : active.includes(b.state) ? "live" : "past";

@@ -87,9 +87,12 @@ export function classify(rows: Row[], history: Batch[]) {
     }
   return rows.map((r) => {
     const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
-    const verdict = b?.primaryReviews
-      ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)?.verdict
-      : b && reviewVerdict(b);
+    // Deferred CLI reviews are pinned to the repair commit. Report the
+    // validated batch result, never an individual vote for a different SHA.
+    const verdict =
+      b?.primaryReviews && !b.reviewFix
+        ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)?.verdict
+        : b && reviewVerdict(b);
     const integrated = b?.state === "done" || r.state === "MERGED";
     return {
       ...r,
@@ -138,6 +141,8 @@ export function batchSummaries(history: Batch[]) {
       sha: item.head_sha,
       files: item.paths.length,
       classification: item.classification ?? classifyPR(item),
+      failedRun: batch.sourceFailures?.find((f) => f.pr === item.pr && f.head_sha === item.head_sha)
+        ?.run_id,
       primary: primarySummary(batch, item.pr),
     })),
   }));

@@ -14,6 +14,8 @@ export type Resolution = {
 };
 
 export const held = (b: Batch) => ["hold", "recovering", "waiting"].includes(b.state);
+export const sourceCIWaiting =
+  "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
@@ -24,6 +26,7 @@ export function recoveryState(rows: Resolution[]) {
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
+  if (b.message === sourceCIWaiting) return !!(b.pr || b.session);
   if (!b.pr && b.session && b.message === "No result after 1h") return true;
   return (
     !!b.pr &&
