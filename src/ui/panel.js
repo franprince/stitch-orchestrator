@@ -188,7 +188,7 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
-  label.title = batch?.astra ? "Resolución con Astra · integración con Opus" : !batch ? "Review de Codex en GitHub para este commit" : batch.cli || batch.cloud ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
+  label.title = batch?.astra ? mapReason(batch) : !batch ? "Review de Codex en GitHub para este commit" : batch.cli || batch.cloud ? (item?.primary ? cliDescription(item.primary) : "Revisión por PR") : "Rutina de Claude " + name + " · " + selection(batch.review);
   return label;
 }
 function verdictKey(batch, item) {
@@ -500,7 +500,8 @@ function prRow(r) {
   if (b || r.canMerge || !r.reviewAction) group.append(association);
   if (r.conflictFix) group.append(conflictAction(r));
   if (r.resolution) group.append(resolutionAction(r));
-  else if (r.reviewAction) group.append(reviewAction(r));
+  if (r.reviewAction && (!r.resolution || (r.resolution.reassess === "inspection" && r.reviewAction.status === "ready")))
+    group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
   const row = div(

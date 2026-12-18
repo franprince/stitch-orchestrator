@@ -30,6 +30,7 @@ import {
   blockedReview,
   classifyPR,
   mismatchedSession,
+  remoteReviewTimeout,
   rejectionLabel,
 } from "./review-report";
 import { proveTest } from "./equivalence";
@@ -138,6 +139,7 @@ export type Batch = {
   manual?: boolean;
   astra?: {
     interrupted?: boolean;
+    reassess?: "manual" | "inspection";
     sha256?: string;
     proposal?: Awaited<ReturnType<typeof reviewAstra>>;
   };
@@ -912,7 +914,7 @@ export class Worker {
     const source = await inspectSource(api, repo, num, sha);
     if ("reason" in source) return reject(source.reason);
     const { item } = source;
-    if (parent && inspectionOnly(item))
+    if (parent && inspectionOnly(item) && request.astraBatch === undefined)
       return reject("Este cambio requiere inspección manual.");
     if (await changesRequested(api, num))
       return reject("GitHub registra cambios solicitados.");
@@ -1199,10 +1201,7 @@ export class Worker {
       if (b.cloud) {
         if (stopped()) return false;
         if (this.controls.elapsed(b.repo, b.started) > 3600000) {
-          checkpoint(
-            "hold",
-            "Sin veredicto remoto verificable después de una hora. Revisar manualmente.",
-          );
+          checkpoint("hold", remoteReviewTimeout);
           return false;
         }
         const beforeSend = async () => {
@@ -1307,11 +1306,8 @@ export class Worker {
     if (this.controls.stopped(plan.repo)) return;
     const previous_pr = failedPR ?? resumeRepair;
     const { settings: selector, mode } = this.selectors.read(plan.repo);
-    if (astraBatch && mode === "github")
-      selector.simple = selector.standard = selector.complex = "astra";
     const b: Batch = {
       ...plan,
-      astra: astraBatch ? {} : undefined,
       selector,
       items: plan.items.map((item) => ({
         ...item,
@@ -1349,15 +1345,32 @@ export class Worker {
                     }
                   : undefined,
             }));
-    if (astraBatch) {
+    if (astraBatch !== undefined) {
       const request = claims[0]?.request;
       if (
         !request ||
-        b.isolatedFrom !== astraBatch ||
-        b.items.length !== 1 ||
-        b.items.some(inspectionOnly)
+        (b.isolatedFrom ?? "") !== astraBatch ||
+        b.items.length !== 1
       )
         throw Error("Invalid Astra request");
+      const target = reviewTarget(this.listForRepos([b.repo]), request);
+      if (!target) throw Error("Review target changed");
+      if (
+        inspectionOnly(b.items[0]) !== (target.reassess === "inspection") ||
+        b.review.model !== "opus" ||
+        (target.reassess && b.items[0].conflict)
+      )
+        return this.rejectRequest(
+          request,
+          "Cambió el alcance del PR o tiene conflictos con develop.",
+        );
+      b.astra = { reassess: target.reassess };
+      // Override the primary gate for this attempt only. The GitHub gate
+      // reuses Astra's pinned result, while the CLI supports Opus directly.
+      if (mode === "github")
+        selector.simple = selector.standard = selector.complex = "astra";
+      else if (mode === "codex" && target.reassess === "manual")
+        selector.simple = selector.standard = selector.complex = "opus";
       const unavailable = this.selectors.astraUnavailable(b.repo);
       if (unavailable) return this.rejectRequest(request, unavailable);
     }
@@ -1425,7 +1438,7 @@ export class Worker {
 
   private pauseResolution(b: Batch, reason: string) {
     const { pr, head_sha: sha } = b.items[0];
-    b.astra = { interrupted: true };
+    b.astra = { reassess: b.astra?.reassess, interrupted: true };
     b.recovery = [{ pr, sha, status: "observing", reason }];
     this.save(b, "observing", reason);
     return false;
@@ -1445,7 +1458,12 @@ export class Worker {
     };
     try {
       const source = await fromGitHub(api, b.repo, b.base_sha, item);
-      const { sha256, evidence } = prepareReview(source, b.attempt, b.selector);
+      const { sha256, evidence } = prepareReview(
+        source,
+        b.attempt,
+        b.selector,
+        b.astra?.reassess === "inspection",
+      );
       if (!(await ready())) throw Error("Review interrupted");
       const proposal = await reviewAstra(
         this.request,
@@ -1454,7 +1472,7 @@ export class Worker {
         item.paths,
         true,
       );
-      b.astra = { sha256, proposal };
+      b.astra = { ...b.astra, sha256, proposal };
       if (proposal.verdict === "uncertain")
         return this.pauseResolution(
           b,
@@ -1584,6 +1602,11 @@ export class Worker {
         continue;
       }
       if (!eligible(source, b.repo, i.head_sha)) return "stale";
+      if (
+        b.astra?.reassess &&
+        (source.mergeable === false || source.mergeable_state === "dirty")
+      )
+        return "stale";
       sources.set(i.pr, { title: source.title, body: source.body });
       if ((b.cloud || queued) && source.labels?.some(rejectionLabel))
         return "stale";

@@ -1,5 +1,11 @@
 # Handoff · 18 de diciembre de 2026
 
+## Reevaluar PRs manuales
+
+En **Pull requests → Sin integrar → Manuales** podés elegir **Reevaluar con Astra** o **Desbloquear en lote**. En la demo, Nihongo #272 tiene una revisión inconclusa, Spoty #287 requiere inspección de datos y Nihongo #271 conserva la protección de scripts. Ver [Reevaluar PRs manuales](README.md#reevaluar-prs-manuales).
+
+El POST privado `/dashboard/resolve` con `action=reevaluate` exige consentimiento de facturación. En `review_requests.astraBatch`, una cadena vacía identifica una inspección sin lote previo y NULL conserva la revisión habitual. Para probar con servicios simulados, ejecutá `bun --no-env-file test src/block-resolution.test.ts src/cloud-review.test.ts src/unblock.test.ts`.
+
 ## Desbloqueo en lote desde el panel
 
 En **Resumen** y **Pull requests**, **Desbloquear en lote** prioriza los conflictos con `develop`. Permite aprobar varias propuestas y elegir por PR entre resolución con Astra y Opus o cierre explícito de un bloqueo de revisión. Los descartados se conservan en **Cerrados** y en el historial de lotes. Ver [Desbloquear en lote](README.md#desbloquear-en-lote).

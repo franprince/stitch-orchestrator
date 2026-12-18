@@ -175,6 +175,7 @@ export function batchSummaries(history: Batch[]) {
         : undefined,
     previous_pr: batch.previous_pr,
     manual: batch.manual,
+    reassess: batch.astra?.reassess,
     astra:
       batch.astra &&
       (batch.astra.interrupted

@@ -16,7 +16,7 @@ type Pull = Row & {
   integrated: boolean;
   batchId?: string;
   reviewAction?: { status: string; error?: string | null };
-  resolution?: { status: string };
+  resolution?: { status: string; reassess?: string };
   conflictFix?: { result: string };
   canMerge: boolean;
 };
@@ -131,10 +131,14 @@ function previousAttempt(batch: Batch, row: Pull): Processing {
     return blocked(message + " Se descartó el resultado para este commit.");
   if (
     batch.primaryReviews?.some(
-      (v) => v.pr === row.num && v.verdict === "manual",
-    ) ||
-    /manual|inspección/i.test(message)
+      (v) =>
+        v.pr === row.num && v.head_sha === row.sha && v.verdict === "manual",
+    )
   )
+    return manual(
+      "La revisión de este commit quedó sin una decisión concluyente.",
+    );
+  if (/manual|inspección/i.test(message))
     return manual(recovery?.reason ?? message);
   return blocked(
     holdReasons[message] ||
@@ -261,6 +265,8 @@ export function processingFor({
         (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued",
       );
     if (!queued && previous) return previousAttempt(previous, row);
+    if (scope?.status === "inspection" && row.resolution?.status !== "queued")
+      return manual(scope.reason);
     if (!queued && row.reviewAction?.error)
       return blocked(row.reviewAction.error);
     if (stop) return blocked(stop);
@@ -282,7 +288,6 @@ export function processingFor({
       return blocked("El cupo restante está reservado para otros proyectos.");
     const note = worker.planningNote(row);
     if (note?.status === "blocked") return note;
-    if (scope?.status === "inspection") return manual(scope.reason);
     if (!queued && note?.until)
       return eligible(
         note.reason + " las " + localTime.format(note.until) + " ART.",
@@ -300,7 +305,11 @@ export function processingFor({
       );
     if (queued) {
       if (row.resolution?.status === "queued")
-        return eligible("Resolución con Astra en cola.");
+        return eligible(
+          row.resolution.reassess
+            ? "Reevaluación con Astra en cola."
+            : "Resolución con Astra en cola.",
+        );
       if (note) return eligible(note.reason);
       const size = row.preliminary;
       const priorItem = batch?.items.find((i) => i.pr === row.num);
