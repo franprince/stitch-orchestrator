@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { github, githubCli } from "./github";
+import { github, githubCli, GitHubError } from "./github";
+import { ownRepo } from "./loop-api";
 
 const originalToken = process.env.GITHUB_TOKEN;
 const spies: Array<{ mockRestore(): void }> = [];
@@ -32,8 +33,8 @@ function mockSpawn(stdout: string, exitCode = 0) {
   return calls;
 }
 
-test("github and githubCli reject unknown repos and prototype keys", () => {
-  for (const invalid of ["unknown-repo", "constructor", "toString"]) {
+test("github and githubCli reject unknown repos, ownRepo and prototype keys", () => {
+  for (const invalid of ["unknown-repo", ownRepo, "constructor", "toString"]) {
     expect(() => github(invalid)).toThrow("Unknown repo");
     expect(() => githubCli(invalid)).toThrow("Unknown repo");
   }
@@ -81,9 +82,10 @@ test("github requires GITHUB_TOKEN, maps fullName, sends JSON bodies, handles 20
   expect(await api("git/refs/heads/tmp", "DELETE")).toBeNull();
 
   nextResponse = () => new Response("nope", { status: 403 });
-  await expect(api("pulls?state=open&page=1")).rejects.toThrow(
-    "GET pulls HTTP 403",
-  );
+  const err = await api("pulls?state=open&page=1").catch((e) => e);
+  expect(err).toBeInstanceOf(GitHubError);
+  expect(err.status).toBe(403);
+  expect(err.message).toBe("GET pulls HTTP 403");
 });
 
 test("githubCli maps fullName, pipes JSON body only when present, handles empty stdout and throws on failure", async () => {
