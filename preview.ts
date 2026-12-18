@@ -74,8 +74,15 @@ function addPR(
       state,
       base,
       reviewed,
-      preliminary: classifyPR({ paths: ["src/ui.ts"], lines: num % 3 ? 81 : 408 }),
-      reviewDecision: rejected ? "CHANGES_REQUESTED" : reviewed && num % 2 ? "APPROVED" : null,
+      preliminary: classifyPR({
+        paths: ["src/ui.ts"],
+        lines: num % 3 ? 81 : 408,
+      }),
+      reviewDecision: rejected
+        ? "CHANGES_REQUESTED"
+        : reviewed && num % 2
+          ? "APPROVED"
+          : null,
       rejected,
       modified,
       draft: false,
@@ -180,7 +187,7 @@ batch(0, 252, 12, "checking");
 
 const csrf = crypto.randomUUID();
 const server = Bun.serve({
-  port: 3181,
+  port: Number(process.env.PREVIEW_PORT || 3181),
   hostname: "127.0.0.1",
   async fetch(req) {
     const { pathname, origin } = new URL(req.url);
@@ -194,6 +201,12 @@ const server = Bun.serve({
       if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
+      if (pathname === "/dashboard/worker") {
+        const fields = new URLSearchParams();
+        for (const [key, value] of form) fields.append(key, String(value));
+        const result = panel.worker.controls.change(fields, repos);
+        return Response.redirect(origin + "/dashboard?worker=" + result, 303);
+      }
       const repo = form.get("repo") as Repo;
       if (
         pathname !== "/dashboard/release" ||

@@ -216,3 +216,39 @@ for (const [name, file, verify, publish] of [
       expect(result).toBe(status === "success" ? "done" : "blocked");
     }
   });
+test("a pause between branch creation and release PR does not repeat the write, and a long pause preserves the timeout", async () => {
+  const db = new Queue().db;
+  const writes: string[] = [];
+  const release = new Releases(db, () => async (path, method) => {
+    if (method) writes.push(path);
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? "main" : "dev" } };
+    if (path.startsWith("compare/")) return { ahead_by: 1, behind_by: 0 };
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") {
+      release.controls.change(
+        new URLSearchParams({ action: "stop", scope: repo, revision: "0" }),
+        [repo],
+        [repo],
+        +date,
+      );
+      return { object: { sha: "dev" } };
+    }
+    if (path === "pulls") return { number: 9 };
+    return [];
+  });
+  await release.tick([repo], date);
+  expect(writes).toEqual(["git/refs"]);
+  await release.tick([repo], new Date(+date + 3600000));
+  expect(writes).toEqual(["git/refs"]);
+  const later = +date + 14400000;
+  release.controls.change(
+    new URLSearchParams({ action: "start", scope: repo, revision: "1" }),
+    [repo],
+    [repo],
+    later,
+  );
+  await release.tick([repo], new Date(later));
+  expect(writes).toEqual(["git/refs", "pulls"]);
+  expect(release.list()[0].state).toBe("checking");
+});

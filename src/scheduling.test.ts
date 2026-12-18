@@ -217,3 +217,89 @@ test("large backlogs paginate and advance past an ineligible window", async () =
   list[101].head.ref = "claude/stitch-active";
   expect(await w.plan(repo)).toBeUndefined();
 });
+test("raising the budget wakes Spoty, lowering it keeps history, pausing during planning prevents dispatch", async () => {
+  const w = new Worker(new Queue());
+  for (let n = 0; n < 6; n++)
+    w.save(
+      {
+        repo: repos[0],
+        attempt: 1,
+        id: String(n),
+        started: now + n,
+        items: [],
+        base_sha: "base",
+        state: "done",
+      },
+      "done",
+    );
+  let dispatched: string[] = [];
+  const plan = (repo: string) => ({
+    repo,
+    base_sha: "base",
+    items: [{ pr: 1, paths: ["src/x.ts"], head_sha: "head" }],
+  });
+  w.plan = async (r) => plan(r);
+  w.launch = async (p) => {
+    dispatched.push(p.repo);
+  };
+  await w.tick(repos);
+  expect(dispatched).toHaveLength(0);
+  const change = (s: string) =>
+    w.controls.change(new URLSearchParams(s), repos);
+  change("action=resume&revision=0&limit=100");
+  expect(w.budget(repos)).toMatchObject({ remaining: 94, used: 6 });
+  await w.tick(repos);
+  expect(dispatched).toEqual([repos[1]]);
+  change("action=save&revision=1&limit=2");
+  expect(w.budget(repos)).toMatchObject({
+    used: 6,
+    nextAt: now + 4 + day,
+    order: [],
+  });
+  change("action=resume&revision=2&limit=100");
+  w.plan = async (r) => {
+    change("action=pause&revision=3");
+    return plan(r);
+  };
+  await w.tick(repos);
+  expect(dispatched).toHaveLength(1);
+  expect(w.budget(repos).paused).toBeTrue();
+});
+test("overlapping full pauses stop active jobs and network writes without changing real quota or timestamps", async () => {
+  let calls = 0;
+  const w = new Worker(new Queue(), () => async () => {
+    calls++;
+    return [];
+  });
+  const repo = repos[0];
+  const change = (s: string, t: number) =>
+    w.controls.change(new URLSearchParams(s), repos, repos, t);
+  const client = w.client(repo);
+  w.save(
+    {
+      repo,
+      attempt: 1,
+      id: "batch",
+      started: now,
+      items: [],
+      base_sha: "a",
+      state: "awaiting",
+    },
+    "awaiting",
+  );
+  change("action=stop&scope=" + repo + "&revision=0", now + 10);
+  change("action=stop&scope=*&revision=1", now + 15);
+  await w.tick(repos);
+  await expect(client("pulls", "POST", {})).rejects.toThrow("pausa");
+  expect(calls).toBe(0);
+  change("action=start&scope=*&revision=2", now + 25);
+  await w.tick([repo]);
+  expect(calls).toBe(0);
+  change("action=start&scope=" + repo + "&revision=3", now + 35);
+  expect(w.controls.elapsed(repo, now, now + 50)).toBe(25);
+  expect(w.controls.elapsed(repos[1], now, now + 50)).toBe(40);
+  await w.tick(repos);
+  expect(calls).toBe(1);
+  expect(w.budget(repos).used).toBe(1);
+  expect(w.all()[0].started).toBe(now);
+});

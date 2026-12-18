@@ -1,4 +1,3 @@
-import { quota } from "./quota";
 import { publicStatus } from "./health";
 import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
@@ -15,6 +14,7 @@ const cookie = "__Host-stitch";
 export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
+  wake = () => {};
   onboarding: Record<string, string> = {};
   metrics: Metrics;
   constructor(
@@ -42,7 +42,10 @@ export class Dashboard {
       ),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
-      quota: quota(this.worker.all(), this.batchRepos),
+      quota: this.worker.budget(this.batchRepos),
+      stopped: this.worker.controls
+        .stops()
+        .filter((s) => s === "*" || enabled.has(s)),
       onboarding: this.onboarding,
       stamps: this.metrics.stamps().filter((r) => enabled.has(r.repo)),
       worker: publicStatus(this.lastTick),
@@ -142,10 +145,24 @@ export class Dashboard {
       );
       return redirect("/dashboard");
     }
+    if (path === "/dashboard/worker") {
+      const result = this.worker.controls.change(
+        form,
+        this.batchRepos,
+        this.repos,
+      );
+      if (result === "invalid") return respond("Límites inválidos", 400);
+      if (result === "stale") return redirect("/dashboard?worker=stale");
+      session.csrf = random();
+      if (result === "resume" || result === "start") this.wake();
+      return redirect("/dashboard?worker=" + result);
+    }
     if (path !== "/dashboard/release") return respond("", 404);
     const repo = form.get("repo") as Repo;
     if (!this.publish.includes(repo) || form.get("confirm") !== repo)
       return respond("Proyecto no habilitado", 400);
+    if (this.worker.controls.stopped(repo))
+      return redirect("/dashboard?worker=blocked");
     const version =
       "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
     const ok = this.releases.enqueue(repo, version);

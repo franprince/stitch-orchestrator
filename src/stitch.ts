@@ -21,6 +21,7 @@ export async function feedback(
   workspace: string,
   token: string,
   request: typeof fetch = fetch,
+  stopped = () => false,
 ) {
   if (b.state !== "done" || !b.pr || !workspace || !token) return;
   if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
@@ -40,6 +41,7 @@ export async function feedback(
   const tasks = new Set<string>();
   let page = "";
   for (let n = 0; n < 20; n++) {
+    if (stopped()) return;
     const res = await request(
       root + "/tasks?pageSize=50&pageToken=" + encodeURIComponent(page),
       { headers, redirect: "error", signal: AbortSignal.timeout(15000) },
@@ -52,6 +54,7 @@ export async function feedback(
     page = data.nextPageToken;
     if (!page || tasks.size >= sources.length) break;
   }
+  if (stopped()) return;
   if (!tasks.size) throw Error("No matching Stitch task");
   if (
     !db.run("INSERT OR IGNORE INTO feedback VALUES(?,?)", [b.id, "sending"])

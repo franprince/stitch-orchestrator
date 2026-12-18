@@ -141,12 +141,17 @@ export class Metrics {
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
   }
-  async sync(repo: Repo, request: typeof fetch = fetch) {
+  async sync(
+    repo: Repo,
+    request: typeof fetch = fetch,
+    stopped: (r: Repo) => boolean = () => false,
+  ) {
     const prev = this.stamps().find((x) => x.repo === repo)?.stamp;
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending: any[] = [];
     do {
+      if (stopped(repo)) return;
       const res: Response = await request("https://api.github.com/graphql", {
         method: "POST",
         headers: {
@@ -196,13 +201,13 @@ export class Metrics {
     })();
     console.log("Dashboard sync", repo, pending.length);
   }
-  async poll(repos: Repo[]) {
+  async poll(repos: Repo[], stopped: (r: Repo) => boolean = () => false) {
     for (const r of repos)
       try {
-        await this.sync(r);
+        await this.sync(r, fetch, stopped);
       } catch {
         console.error("Dashboard sync failed", r);
       }
-    setTimeout(() => void this.poll(repos), 300000);
+    setTimeout(() => void this.poll(repos, stopped), 300000);
   }
 }

@@ -3,8 +3,6 @@ import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
 import { feedback, workspaceKey } from "./stitch";
 import { notifyPolicy } from "./policy";
-import { github } from "./github";
-import { quota } from "./quota";
 import {
   prepareRepository,
   projectName,
@@ -73,21 +71,24 @@ if (cmd === "release") {
     }),
     batches,
   );
+  const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
   // Background work is independent from the two-minute release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
     for (const r of additions) {
+      if (stopped(r)) continue;
       try {
         if (!prepared.has(r)) {
           register(r);
-          const moved = await prepareRepository(r, github(r));
+          const moved = await prepareRepository(r, worker.client(r));
           prepared.set(r, moved.length);
           console.log("Onboarded", r, moved);
         }
         const ready = routinesReady(r, process.env);
         if (ready && !batches.includes(r)) batches.push(r);
+        if (stopped(r)) continue;
         const delivery = await notifyPolicy(
           worker.q.db,
           r,
@@ -112,7 +113,8 @@ if (cmd === "release") {
   async function reconcileBases() {
     for (const r of [...batches]) {
       try {
-        const moved = await retarget(r, github(r));
+        if (stopped(r)) continue;
+        const moved = await retarget(r, worker.client(r));
         if (moved.length)
           console.log("Stitch fallback", r, "main -> develop", moved);
       } catch (e) {
@@ -130,7 +132,10 @@ if (cmd === "release") {
       .all()
       .filter((b) => b.state === "done" && enabled.includes(b.repo))) {
       try {
-        await feedback(worker.q.db, b, workspace(b.repo), token);
+        if (stopped(b.repo)) continue;
+        await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () =>
+          stopped(b.repo),
+        );
       } catch (e) {
         console.warn(
           "Stitch feedback",
@@ -146,7 +151,7 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready)
-    void panel.metrics.poll(enabled);
+    void panel.metrics.poll(enabled, stopped);
   Bun.serve({
     maxRequestBodySize: 4096,
     hostname: "0.0.0.0",
@@ -162,7 +167,19 @@ if (cmd === "release") {
     "Nightly 23:00 America/Argentina/Buenos_Aires",
     releaseRepos.join(","),
   );
+  let running = false,
+    requestedWake = false;
+  let timer: ReturnType<typeof setTimeout>;
+  panel.wake = () => {
+    if (running) {
+      requestedWake = true;
+      return;
+    }
+    clearTimeout(timer);
+    void run();
+  };
   async function run() {
+    running = true;
     try {
       if (!process.env.GITHUB_TOKEN || !enabled.length) {
         console.log("Paused: credentials or enabled repositories missing");
@@ -183,13 +200,15 @@ if (cmd === "release") {
         panel.lastTick = Date.now();
         console.log(
           "Worker tick complete",
-          JSON.stringify(quota(worker.all(), batches)),
+          JSON.stringify(worker.budget(batches)),
         );
       }
     } catch (e) {
       console.error(e instanceof Error ? e.message : "worker error");
     } finally {
-      setTimeout(run, 120000);
+      running = false;
+      timer = setTimeout(run, requestedWake ? 0 : 120000);
+      requestedWake = false;
     }
   }
   await run();

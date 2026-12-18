@@ -17,6 +17,7 @@ nav a[aria-current]::after { content: ""; position: absolute; bottom: -1px; heig
 .account { gap: 18px; margin-left: auto }
 #worker { font-size: 13px; font-weight: 500; color: var(--soft); gap: 11px; white-space: nowrap }
 #worker::after { content: ""; height: 21px; margin-left: 10px; border-right: 1px solid var(--border) }
+#worker.limited .dot { background: var(--orange); box-shadow: 0 0 8px #fba96355 }
 #worker:hover, .quiet:hover, summary:hover { color: white }
 .quiet { color: var(--muted); width: 28px; height: 28px; border-radius: 7px; flex: none }
 .quiet:hover { background: #ffffff0b }
@@ -249,6 +250,33 @@ dialog select { height: 44px; font-size: 14px }
 dialog a { font-weight: 550 }
 dialog a .icon { width: 16px }
 .dialog-actions { margin-top: 26px; justify-content: flex-end }
+.pause-controls { margin-top: 12px }
+.pause-controls > .flex { font-size: 13px; justify-content: space-between; padding: 6px 0; border-top: 1px solid var(--line) }
+.pause-controls > .flex:first-of-type { color: var(--purple); font-weight: 650 }
+.pause-controls span { overflow-wrap: anywhere }
+.pause-controls .btn { font-size: 12px; height: 30px; min-width: 90px; padding-inline: 8px }
+.pause-controls .btn:not(:disabled)[aria-label^="Reanudar"] { color: var(--green) }
+.review-controls { margin-top: 16px; font-size: 13px }
+.review-controls label, .limit-heading {
+  display: grid; grid-template-columns: minmax(0, 1fr) 53px 79px; margin: 0;
+  align-items: center; column-gap: 10px; padding: 6px 0; text-align: center;
+}
+.limit-heading { color: var(--muted); font-size: 12px }
+.review-controls label { border-top: 1px solid var(--line) }
+.review-controls span:first-child { overflow-wrap: anywhere; text-align: left }
+.review-controls label:first-of-type { color: var(--text); font-weight: 650 }
+.review-controls input { width: 100%; min-width: 0; height: 35px; padding: 0 6px; border: 1px solid #434357;
+  background: var(--inset); border-radius: 7px; text-align: center; font-size: 16px; color: var(--text) }
+.review-controls input::placeholder { color: var(--muted); font-size: 13px }
+.review-controls .limit-hint:not(.orange) { color: var(--green) }
+.review-controls .dialog-actions { flex-wrap: wrap; margin-top: 14px; gap: 7px }
+.review-controls .btn { padding-inline: 9px; font-size: 12px }
+.review-controls button[value="pause"] { order: -1; margin-right: auto; color: var(--orange) }
+@media (max-width: 440px) {
+  .review-controls .dialog-actions { display: grid; grid-template-columns: 1fr 1fr }
+  .review-controls button[value="pause"] { width: 100% }
+  .review-controls .primary { grid-column: 1/-1 }
+}
 .route { margin-top: 14px; padding: 12px; background: var(--inset); color: var(--soft); border-radius: 8px; justify-content: center }
 .route .icon { color: var(--purple); width: 16px }
 #warning { color: var(--orange); font-size: 13px }

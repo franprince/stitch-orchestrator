@@ -1,4 +1,4 @@
-import { quota } from "./quota";
+import { quota, ReviewControls } from "./quota";
 import { blockedReview, classifyPR } from "./review-report";
 import { proveTest } from "./equivalence";
 import { verifyTest, type TestProof } from "./recovery";
@@ -91,8 +91,7 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
     return "La sesión de Claude no coincide.";
   if (c.parents?.length !== 1 || c.parents[0].sha !== b.base_sha)
     return "El commit no parte de la base esperada.";
-  if (lines[0] === "Stitch-Result: " + b.id + " blocked")
-    return blockedReview;
+  if (lines[0] === "Stitch-Result: " + b.id + " blocked") return blockedReview;
   if (lines[0] !== "Stitch-Result: " + b.id + " ok")
     return "El identificador o el resultado del lote no coincide.";
   if (!c.files?.length) return "El resultado no incluye cambios.";
@@ -143,12 +142,24 @@ export function status(repo: Repo, runs: any[]) {
     : "waiting";
 }
 export class Worker {
+  readonly controls: ReviewControls;
+  budget(repos: Repo[]) {
+    return quota(
+      this.all(),
+      repos,
+      Date.now(),
+      this.controls.read(),
+      this.controls.stops(),
+    );
+  }
   constructor(
     public q: Queue,
     public client: (r: Repo) => API = github,
     public request: typeof fetch = fetch,
     private env: Record<string, string | undefined> = process.env,
   ) {
+    this.controls = new ReviewControls(q.db);
+    this.client = (r) => this.controls.guard(r, client(r));
     q.db.exec(
       "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
     );
@@ -274,6 +285,7 @@ export class Worker {
     >,
     previous_pr?: number,
   ) {
+    if (this.controls.stopped(plan.repo)) return;
     const b: Batch = {
       ...plan,
       items: plan.items.map((item) => ({
@@ -351,13 +363,14 @@ export class Worker {
         return false;
     return true;
   }
-  async step(b: Batch, allowRetry = true) {
+  async step(b: Batch, allowRetry = true, participants = [b.repo]) {
+    if (this.controls.stopped(b.repo)) return;
     const api = this.client(b.repo);
     if (b.state === "awaiting") {
       const refs = await api("git/matching-refs/heads/" + branch(b));
       const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch(b));
       if (!ref) {
-        if (Date.now() - b.started > 3600000)
+        if (this.controls.elapsed(b.repo, b.started) > 3600000)
           this.save(b, "hold", "No result after 1h");
         return;
       }
@@ -486,7 +499,10 @@ export class Worker {
     }
     if (p.state !== "open" || p.draft || !(await this.fresh(b, api)))
       return this.save(b, "hold", "Candidate or inputs stale");
-    if (b.state !== "retryQueued" && Date.now() - b.started > 7200000)
+    if (
+      b.state !== "retryQueued" &&
+      this.controls.elapsed(b.repo, b.started) > 7200000
+    )
       return this.save(b, "hold", "CI timeout");
     let verdict;
     if (b.repo === "nihongo-renshuu") {
@@ -519,7 +535,7 @@ export class Worker {
       } catch {
         return this.save(b, "hold", "Missing Opus routine");
       }
-      if (!allowRetry || !quota(this.all(), [b.repo]).remaining)
+      if (!allowRetry || !this.budget(participants).order.includes(b.repo))
         return this.save(
           b,
           "retryQueued",
@@ -601,7 +617,11 @@ export class Worker {
   }
   async tick(enabled: Repo[], participants = enabled) {
     const history = this.all();
-    const current = history.find((b) => active.includes(b.state));
+    enabled = enabled.filter((r) => !this.controls.stopped(r));
+    if (!enabled.length) return;
+    const current = history.find(
+      (b) => active.includes(b.state) && !this.controls.stopped(b.repo),
+    );
     if (current) {
       if (enabled.includes(current.repo)) await this.step(current, false);
       return;
@@ -627,7 +647,7 @@ export class Worker {
         }
       }
     }
-    const budget = quota(this.all(), participants);
+    const budget = this.budget(participants);
     for (const r of budget.order) {
       if (
         !enabled.includes(r) ||
@@ -639,10 +659,12 @@ export class Worker {
         const pending = this.all().find(
           (b) => b.repo === r && ["retryQueued", "requeued"].includes(b.state),
         );
-        if (pending?.state === "retryQueued") return await this.step(pending);
+        if (pending?.state === "retryQueued")
+          return await this.step(pending, true, participants);
         if (!pending?.proof) {
           const plan = await this.plan(r);
           if (!plan) continue;
+          if (!this.budget(participants).order.includes(r)) return;
           await this.launch(plan);
           return;
         }
@@ -662,6 +684,7 @@ export class Worker {
           continue;
         }
         if ((await this.openPRs(b.repo, api)).integrating) continue;
+        if (!this.budget(participants).order.includes(r)) return;
         await this.launch({
           repo: b.repo,
           base_sha,

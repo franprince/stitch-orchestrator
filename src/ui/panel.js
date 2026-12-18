@@ -717,7 +717,7 @@ function releaseRow(repo, x) {
   const row = x
     ? button("release-row flex", repo + " " + x.version + " · " + status[0], () => releaseDetail(x))
     : div("release-row flex");
-  row.append(project(repo, span("", subtitle)), badge(status));
+  row.append(project(repo, span("", subtitle)), badge(stopped(repo) ? ["En pausa", "orange"] : status));
   if (x) {
     row.append(icon("next"));
     row.title = date(x.start) + " · Buenos Aires";
@@ -755,16 +755,95 @@ function confirmRepo() {
     (busy ? "Ya hay una release en curso para " : "Publicar en producción · ") + repo;
   $("submit").disabled = !!busy || !repo;
 }
+const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
+function pauseControls() {
+  const form = el("form", "pause-controls");
+  form.method = "post";
+  form.action = "/dashboard/worker";
+  for (const [name, value] of [["csrf", data.csrf], ["revision", data.quota.revision]]) {
+    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+  }
+  const action = Object.assign(el("input"), { type: "hidden", name: "action" });
+  form.append(action);
+  for (const repo of ["*", ...data.repos]) {
+    const paused = data.stopped.includes(repo);
+    const title = repo === "*" ? "Orquestador completo" : repo;
+    const text = paused ? "Reanudar" : "Pausar";
+    const control = Object.assign(el("button", "btn", text), {
+      type: "submit", name: "scope", value: repo,
+      disabled: repo !== "*" && stopped("*"),
+    });
+    control.setAttribute("aria-label", text + " " + title);
+    form.append(div("flex", span("", title), control));
+  }
+  form.onsubmit = (event) => {
+    if (!event.submitter) return event.preventDefault();
+    action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
+  };
+  return form;
+}
+function reviewControls() {
+  const { limit, caps, counts, used, paused, revision } = data.quota;
+  const form = el("form", "review-controls");
+  form.method = "post";
+  form.action = "/dashboard/worker";
+  for (const [name, value] of [["csrf", data.csrf], ["revision", revision]]) {
+    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+  }
+  const row = (label, name, value, count, required) => {
+    const input = Object.assign(el("input"), {
+      type: "number", name, value, required, min: required ? 1 : 0,
+      max: 9999, step: 1, inputMode: "numeric", placeholder: "Auto",
+    });
+    input.setAttribute("aria-label", label);
+    form.append(el("label", "", span("", label), span("muted", String(count)), input));
+    return input;
+  };
+  form.append(div("limit-heading", span("", "Últimas 24 h"), span("", "Usadas"), span("", "Límite")));
+  const global = row("Límite global", "limit", limit, used, true);
+  for (const [repo, count] of Object.entries(counts)) row(repo, "cap." + repo, caps[repo] ?? "", count, false);
+  const hint = el("p", "limit-hint");
+  hint.setAttribute("aria-live", "polite");
+  const calculate = () => {
+    const left = global.valueAsNumber - used;
+    hint.classList.toggle("orange", !(left > 0));
+    hint.textContent = !global.validity.valid ? "Elegí un límite entero entre 1 y 9999."
+      : left > 0 ? "Cupo global disponible al guardar · " + left
+      : "Cupo agotado. Para revisar ahora, subí el límite a " + (used + 1) + " o más.";
+  };
+  form.oninput = calculate;
+  calculate();
+  const submit = (value, label, primary = false) =>
+    Object.assign(el("button", primary ? "btn primary" : "btn", label), {
+      type: "submit", name: "action", value, formNoValidate: value === "pause",
+    });
+  const actions = div("dialog-actions flex", submit("save", "Guardar"), submit("resume", "Guardar y reanudar", true));
+  if (!paused) actions.append(submit("pause", "Pausar reviews"));
+  if (stopped("*")) {
+    actions.querySelector('[value="resume"]').disabled = true;
+    actions.querySelector('[value="resume"]').title = "Primero reanudá el orquestador";
+  }
+  form.append(hint, actions, el("p", "", "Auto reparte el cupo entre los proyectos. Un 0 pausa ese repo. La pausa frena nuevas revisiones y conserva los lotes en curso y las releases."));
+  return form;
+}
 function healthDetail() {
   showDetail(
     "Estado del servicio",
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.stopped ? [
+      button("text-link", "Editar límites de revisión", () => {
+        $("detail").querySelector(".review-controls input[name=limit]").focus();
+      }, "Editar límites de revisión", icon("down")),
+      el("h3", "", "Pausa completa"),
+      el("p", "", "Frena sincronización, revisiones, merges, releases y avisos a Stitch. Las operaciones ya enviadas pueden terminar."),
+      pauseControls(),
+      ...(stopped("*") ? [el("p", "orange", "Pausa global activa. Al reanudar se conservan las pausas individuales.")] : []),
+    ] : []),
     ...(data.quota ? [
-      el("h3", "", "Revisiones en las últimas 24 horas"),
-      fields(["Cupo usado", data.quota.used + " de " + data.quota.limit],
-        ...(data.quota.nextAt ? [["Próximo cupo", date(data.quota.nextAt)]] : []),
-        ...Object.entries(data.quota.counts).map(([repo, count]) => [repo, String(count)])),
-      el("p", "", "Los reintentos cuentan. Cada proyecto tiene prioridad para su primer turno. El resto se reparte por uso y antigüedad."),
+      el("h3", "", "Límites de revisión"),
+      el("p", "", "Cupo local del orquestador. Cada sesión de Claude cuenta, incluidos los reintentos."),
+      ...(data.quota.nextAt ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))] : []),
+      reviewControls(),
     ] : []),
     ...(Object.keys(data.onboarding || {}).length ? [
       el("h3", "", "Alta de proyectos"), fields(...Object.entries(data.onboarding)),
@@ -792,12 +871,17 @@ function showStatus() {
   $("refresh").title = "Actualizar panel · Última sincronización · " + date(last);
   const { healthy, updated } = data.worker;
   $("worker-label").textContent = healthy
-    ? "Worker activo"
+    ? stopped("*") ? "Pausa global"
+      : data.stopped?.length ? "Pausa parcial"
+      : data.quota?.paused ? "Revisiones en pausa"
+      : data.quota?.remaining === 0 ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+      : "Worker activo"
     : updated
       ? "Sin actividad reciente"
       : "Sin ciclos";
   $("worker").classList.toggle("offline", !healthy);
-  $("worker").title = "Estado del servicio · Último ciclo · " + date(updated);
+  $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0);
+  $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
 function display() {
   byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
@@ -814,7 +898,11 @@ function display() {
   $("publication").hidden = location.hash === "#prs";
   const repo = $("repo").value;
   $("repo-label").textContent = repo || "Todos los proyectos";
-  $("new").disabled = repo ? !data.publish.includes(repo) : !data.publish.length;
+  const canPublish = data.publish.filter((r) => !stopped(r));
+  const target = $("target").value;
+  $("target").replaceChildren(...canPublish.map((r) => new Option(r, r)));
+  if (canPublish.includes(target)) $("target").value = target;
+  $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
   $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
   showStatus();
   if (!releases) {
@@ -867,7 +955,6 @@ async function refresh() {
   }
 }
 for (const repo of data.repos) $("repo").add(new Option(repo, repo));
-for (const repo of data.publish) $("target").add(new Option(repo, repo));
 $("worker").onclick = healthDetail;
 $("refresh").onclick = () => refresh();
 $("repo").onchange = () => {
@@ -952,6 +1039,20 @@ document.addEventListener("keydown", (event) => {
     $("search").focus();
   }
 });
+const workerResult = new URLSearchParams(location.search).get("worker");
+if (workerResult) {
+  const messages = {
+    save: "Límites guardados. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
+    resume: "Revisiones reanudadas. " + (data.quota.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
+    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
+    start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
+    stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
+    blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
+    stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
+  };
+  if (Object.hasOwn(messages, workerResult)) notice(messages[workerResult], workerResult === "stale" || workerResult === "blocked");
+  history.replaceState(null, "", "/dashboard" + location.hash);
+}
 const result = new URLSearchParams(location.search).get("release");
 if (result) {
   notice(

@@ -297,3 +297,108 @@ test("a hold is not a PR rejection and releases are capped per project", async (
   expect(data.releases).toHaveLength(13);
   expect(data.releases.at(-1)?.repo).toBe("spoty-stats");
 });
+test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
+  const { panel, send, login } = setup();
+  const state = async () => await (await send("/data")).json();
+  let wake = 0;
+  panel.wake = () => {
+    wake++;
+  };
+  const save = {
+    action: "resume",
+    limit: "100",
+    revision: "0",
+    "cap.spoty-stats": "0",
+    ["cap." + repo]: "15",
+  };
+  expect((await send("/worker", save)).status).toBe(403);
+  await login();
+  const { csrf } = await state();
+  expect(
+    (await send("/worker", { ...save, csrf }, "https://example.org")).status,
+  ).toBe(403);
+  expect((await send("/worker", { ...save, csrf: "wrong" })).status).toBe(403);
+  for (const limit of ["0", "-1", "1.5", "1e2", "10000", "", "NaN"])
+    expect((await send("/worker", { ...save, csrf, limit })).status).toBe(400);
+  expect(
+    (await send("/worker", { ...save, csrf, "cap.other": "1" })).status,
+  ).toBe(400);
+  expect(
+    (await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status,
+  ).toBe(400);
+  expect(wake).toBe(0);
+  expect((await send("/worker", { ...save, csrf })).status).toBe(303);
+  expect(wake).toBe(1);
+  expect((await send("/worker", { ...save, csrf })).status).toBe(403);
+  const updated = await state();
+  expect(updated.quota).toMatchObject({
+    revision: 1,
+    limit: 100,
+    paused: false,
+    order: [repo],
+    caps: { [repo]: 15, "spoty-stats": 0 },
+  });
+  expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(
+    updated.quota,
+  );
+  expect(
+    (await send("/worker", { ...save, csrf: updated.csrf })).headers.get(
+      "location",
+    ),
+  ).toContain("stale");
+  expect(
+    (
+      await send("/worker", {
+        action: "pause",
+        revision: "1",
+        csrf: updated.csrf,
+      })
+    ).status,
+  ).toBe(303);
+  const paused = await state();
+  expect(paused.quota).toMatchObject({ order: [], paused: true, limit: 100 });
+  await send("/worker", {
+    action: "save",
+    limit: "90",
+    revision: "2",
+    csrf: paused.csrf,
+    "cap.spoty-stats": "",
+  });
+  const edited = await state();
+  expect(edited.quota.paused).toBeTrue();
+  expect(edited.quota.caps).toEqual({ [repo]: 15 });
+  expect(edited.quota.limit).toBe(90);
+  expect(wake).toBe(1);
+  expect(panel.releases.list()).toEqual([]);
+});
+test("full pause persists, blocks manual releases, and respects individual scopes on global resume", async () => {
+  const { panel, send, login } = setup();
+  await login();
+  const state = async () => await (await send("/data")).json();
+  async function control(action: string, scope: string) {
+    const { csrf, quota } = await state();
+    return send("/worker", {
+      csrf,
+      scope,
+      action,
+      revision: String(quota.revision),
+    });
+  }
+  expect((await control("stop", "other")).status).toBe(400);
+  expect((await control("stop", repo)).status).toBe(303);
+  expect((await state()).quota.order).toEqual(["spoty-stats"]);
+  const { csrf } = await state();
+  const result = await send("/release", { repo, confirm: repo, csrf });
+  expect(result.headers.get("location")).toBe("/dashboard?worker=blocked");
+  expect(panel.releases.enqueue(repo, "cli-1")).toBeFalse();
+  await control("stop", "*");
+  expect((await state()).quota.order).toEqual([]);
+  expect(new Worker(panel.worker.q).controls.stopped("spoty-stats")).toBeTrue();
+  await control("start", "*");
+  expect((await state()).stopped).toEqual([repo]);
+  expect(panel.worker.controls.stopped(repo)).toBeTrue();
+  expect(panel.worker.controls.stopped("spoty-stats")).toBeFalse();
+  expect(panel.releases.list()).toEqual([]);
+  await control("start", repo);
+  expect((await state()).stopped).toEqual([]);
+});

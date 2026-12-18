@@ -1,3 +1,4 @@
+import { ReviewControls } from "./quota";
 import type { Database } from "bun:sqlite";
 import { github, type API } from "./github";
 import { fullName, builtins, type Repo } from "./queue";
@@ -31,6 +32,7 @@ type Release = {
   sha?: string;
   pr?: number;
   merge?: string;
+  resumeCreation?: "sync" | "pull";
   message?: string;
 };
 const terminal = ["done", "skipped", "failed", "blocked"];
@@ -121,10 +123,13 @@ export async function monitor(x: Release, api: API) {
     : "monitoring";
 }
 export class Releases {
+  readonly controls: ReviewControls;
   constructor(
     public db: Database,
     public client: (r: Repo) => API = github,
   ) {
+    this.controls = new ReviewControls(db);
+    this.client = (r) => this.controls.guard(r, client(r));
     db.exec(
       "CREATE TABLE IF NOT EXISTS releases(repo TEXT,version TEXT,data TEXT,PRIMARY KEY(repo,version))",
     );
@@ -145,6 +150,7 @@ export class Releases {
       version.length > 80
     )
       throw Error("Invalid release or repository without CI");
+    if (this.controls.stopped(repo)) return false;
     const x = { repo, version, state: "queued", start: now.getTime() };
     const r = this.db.run(
       "INSERT OR IGNORE INTO releases SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM releases WHERE repo=? AND json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked'))",
@@ -171,10 +177,11 @@ export class Releases {
     );
   }
   async step(x: Release, now: number) {
+    if (this.controls.stopped(x.repo)) return;
     const api = this.client(x.repo),
       branch = "release/" + x.version,
       repo = fullName(x.repo);
-    if (now - x.start > 3 * 3600000)
+    if (this.controls.elapsed(x.repo, x.start, now) > 3 * 3600000)
       return this.save(x, "blocked", "Timeout in " + x.state);
     if (x.state === "queued") {
       const dev = (await api("branches/develop")).commit.sha,
@@ -199,6 +206,7 @@ export class Releases {
         return this.save(x, "blocked", "Existing branch");
       x.dev = dev;
       x.main = main;
+      if (this.controls.stopped(x.repo)) return;
       this.save(x, "creating");
       const ref = await api("git/refs", "POST", {
         ref: "refs/heads/" + branch,
@@ -207,7 +215,21 @@ export class Releases {
       if (ref.object.sha !== dev)
         return this.save(x, "blocked", "Unexpected branch");
       x.sha = dev;
-      if (diff.behind_by) {
+      x.resumeCreation = diff.behind_by ? "sync" : "pull";
+    } else if (x.state === "creating" && x.resumeCreation) {
+      if (
+        (await api("branches/develop")).commit.sha !== x.dev ||
+        (await api("branches/main")).commit.sha !== x.main ||
+        (await api("branches/" + branch)).commit.sha !== x.sha
+      )
+        return this.save(x, "blocked", "Branches moved during pause");
+    }
+    if (x.state === "creating" && x.resumeCreation) {
+      const { dev, main } = x;
+      if (this.controls.stopped(x.repo)) return this.save(x, "creating");
+      if (x.resumeCreation === "sync") {
+        delete x.resumeCreation;
+        this.save(x, "creating");
         const synced = await api("merges", "POST", {
           base: branch,
           head: main,
@@ -220,7 +242,12 @@ export class Releases {
         )
           return this.save(x, "blocked", "Cannot reconcile main");
         x.sha = synced.sha;
+        x.resumeCreation = "pull";
+        if (this.controls.stopped(x.repo)) return this.save(x, "creating");
       }
+      // Persist an ambiguous in-flight write as non-retryable.
+      delete x.resumeCreation;
+      this.save(x, "creating");
       const p = await api("pulls", "POST", {
         base: "main",
         head: branch,
@@ -279,6 +306,7 @@ export class Releases {
       (await api("branches/develop")).commit.sha !== x.dev
     )
       return this.save(x, "blocked", "Branches moved");
+    if (this.controls.stopped(x.repo)) return;
     this.save(x, "merging");
     const result = await api("pulls/" + x.pr + "/merge", "PUT", {
       sha: x.sha,
