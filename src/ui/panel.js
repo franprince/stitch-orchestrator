@@ -79,7 +79,7 @@ const stages = {
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra" };
 function fixingCI(batch) {
   return batch?.state === "awaiting" &&
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
@@ -107,9 +107,15 @@ const reviewReasons = {
   "shared-state-or-native": "Estado compartido o código nativo",
 };
 function selection(review) {
-  return review.reasons.map((k) => reviewReasons[k] || k).join(" · ") || "Revisión estándar";
+  const labels = { ...reviewReasons };
+  if (review.thresholds) {
+    labels["large-diff"] = review.thresholds.lines + " o más líneas";
+    labels["many-files"] = review.thresholds.files + " o más archivos";
+  }
+  return review.reasons.map((k) => labels[k] || k).join(" · ") || "Revisión estándar";
 }
 const levels = {
+  simple: ["Simple", "blue"],
   standard: ["Estándar", "blue"],
   complex: ["Complejo", "purple"],
   backend: ["Backend", "orange"],
@@ -147,7 +153,7 @@ function modelName(batch, item) {
 }
 function cliDescription(primary) {
   const validation = { pending: "Esperando a Opus", confirm: "Opus confirmó", dismiss: "Opus descartó", uncertain: "Opus pidió revisión manual" };
-  return [reviewModels[primary.model], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
+  return [reviewModels[primary.model], levels[primary.tier]?.[0], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
 }
 function modelLabel(batch, item) {
   const name = modelName(batch, item);
@@ -158,6 +164,7 @@ function modelLabel(batch, item) {
 }
 function verdictKey(batch, item) {
   if (!batch && item?.codexReview === "RUNNING") return "pending";
+  if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview)) return "ok";
   if (fixingCI(batch)) return "fixing";
   if (batch?.state === "retryQueued" || batch?.message === "CI failed twice") return "failed";
   if ((batch?.cli || batch?.cloud) && item) return item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown");
@@ -420,6 +427,7 @@ function prState(r) {
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
 function reason(r) {
+  if (outsideWorker(r.repo) && r.integrated) return "En " + r.base;
   if (outsideWorker(r.repo)) return "Merge manual";
   if (r.base !== "develop") return "Destino " + r.base;
   if (r.draft) return "Borrador";
@@ -441,7 +449,7 @@ function prRow(r) {
     const signal = span("github-review", "GitHub · " + githubReview(r) + (r.codexReview && !outsideWorker(r.repo) ? " · Codex · " + codexStates[r.codexReview] : ""));
     info.append(signal);
   }
-  let association = span("muted", reason(r));
+  let association = r.canMerge ? mergeAction(r) : span("muted", reason(r));
   if (b) {
     const others = otherPRs(b, r.num);
     association = button(
@@ -454,6 +462,7 @@ function prRow(r) {
   }
   const group = div("pr-assignment", association);
   if (r.reviewAction) group.append(reviewAction(r));
+  if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
   const row = div(
     "pr-row",
@@ -630,7 +639,7 @@ function displayList() {
   const start = page * size;
   const headers = groups
     ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
-    : ["Pull request", "Estado", "Revisión", "Agrupación", "Actualizado"];
+    : ["Pull request", "Estado", "Revisión", outsideWorker($("repo").value) ? "Acciones" : "Agrupación", "Actualizado"];
   const labelsRow = headers.map((h) => span("", h));
   if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
   else
@@ -775,15 +784,85 @@ function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
   return button("text-link related", label, () => batchDetail(b), label, icon("next"));
 }
+function requestLink(r, request, label) {
+  const receipt = link(r.repo, r.num, label, icon("external"));
+  receipt.hash = "issuecomment-" + request.commentId;
+  receipt.classList.add("review-action", "text-link");
+  receipt.title = "Solicitud de Codex · " + date(request.requested);
+  return receipt;
+}
+function previousRequest(r) {
+  const previous = r.reviewAction.previous;
+  return requestLink(r, previous, "Anterior · " + previous.sha.slice(0, 7));
+}
+function updateCsrf(csrf) {
+  data.csrf = csrf;
+  for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = csrf;
+}
+function mergeAction(r) {
+  const action = button(
+    "btn merge-action", "Mergear " + r.repo + " #" + r.num,
+    () => confirmMerge(r), icon("merge"), "Mergear",
+  );
+  action.setAttribute("aria-haspopup", "dialog");
+  return action;
+}
+function confirmMerge(r) {
+  const pr = r.repo + " #" + r.num;
+  const feedback = el("p", "orange");
+  feedback.setAttribute("role", "alert");
+  const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
+  const submit = button("btn primary", "Confirmar merge", async () => {
+    submit.disabled = cancel.disabled = true;
+    feedback.textContent = "Verificando el PR en GitHub…";
+    const errors = {
+      stale: "El PR, el veredicto o los permisos cambiaron. Actualizá el panel antes de continuar.",
+      blocked: "GitHub bloqueó el merge. Revisá si hay conflictos, checks pendientes o aprobaciones requeridas.",
+      unavailable: "No se pudo verificar el PR en GitHub. No se envió el merge.",
+      refused: "GitHub rechazó el merge. Revisá las reglas de la rama y los permisos del worker.",
+      unknown: "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
+    };
+    function failed(message) {
+      cancel.disabled = false;
+      cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar aviso");
+      feedback.textContent = message;
+      if (!submit.isConnected || !$("detail").open) notice(pr + " · " + message, true);
+    }
+    try {
+      const res = await fetch("/dashboard/orchestrator-merge", {
+        method: "POST",
+        body: new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base }),
+        signal: AbortSignal.timeout(60000),
+      });
+      if (res.status === 403) return location.reload();
+      if (res.status === 400 || res.status === 409) return failed(errors.stale);
+      if (!res.ok) throw Error();
+      const { result, csrf, commit } = await res.json();
+      updateCsrf(csrf);
+      if (result !== "merged") return failed(errors[result] || errors.unknown);
+      if (submit.isConnected) $("detail").close();
+      const current = byPR.get(key(r.repo, r.num));
+      if (current?.sha === r.sha)
+        Object.assign(current, { state: "MERGED", integrated: true, canMerge: false, updated: new Date().toISOString() });
+      display();
+      notice(pr + " integrado en develop · " + commit.slice(0, 7));
+    } catch {
+      failed(errors.unknown);
+    }
+  }, icon("merge"), "Confirmar merge");
+  showDetail(
+    "Mergear en develop",
+    link(r.repo, r.num, pr + " · " + r.title, icon("external")),
+    fields(["Commit revisado", r.sha.slice(0, 7)], ["Codex", codexStates[r.codexReview]], ["Destino", r.base]),
+    el("p", "", "Al confirmar, GitHub integrará este PR en develop con un commit de merge. Si cambió el commit revisado o hay controles pendientes, la operación se detendrá."),
+    feedback,
+    div("dialog-actions flex", cancel, submit),
+  );
+}
 function reviewAction(r) {
-  const { kind, status, error, commentId, requested } = r.reviewAction;
-  if (status === "sent") {
-    const receipt = link(r.repo, r.num, "Ver solicitud", icon("external"));
-    receipt.hash = "issuecomment-" + commentId;
-    receipt.classList.add("review-action", "text-link");
-    receipt.title = "Solicitud de Codex · " + date(requested);
-    return receipt;
-  }
+  const { kind, status, error } = r.reviewAction;
+  if (status === "sent") return requestLink(r, r.reviewAction, "Ver solicitud");
   if (status === "unknown")
     return span("review-action orange", icon("warning"), "Envío sin confirmar");
   if (status === "queued") return span("review-action queued", icon("clock"), "Revisión en cola");
@@ -827,8 +906,7 @@ function confirmReview(r) {
         send.disabled = false;
         return;
       }
-      data.csrf = csrf;
-      for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = data.csrf;
+      updateCsrf(csrf);
       r.reviewAction = codex
         ? { kind: "codex", status: result, commentId, requested: Date.now() }
         : { status: "queued" };
@@ -848,6 +926,7 @@ function confirmReview(r) {
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
+    ...(r.reviewAction.previous ? [el("p", "", "El commit cambió desde el pedido anterior. Esta solicitud revisará la nueva versión. ", previousRequest(r))] : []),
     el("p", "", codex
       ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
       : "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop."),
@@ -881,7 +960,11 @@ function prDetail(r) {
   ];
   if (r.reviewAction) content.push(reviewAction(r));
   if (outsideWorker(r.repo)) {
-    content.push(el("p", "", "La revisión de Codex es informativa. Stitch nunca integra ni cierra los PRs del orquestador."));
+    if (r.reviewAction?.previous)
+      content.push(el("p", "", "La solicitud anterior corresponde a otro commit. ", previousRequest(r)));
+    if (r.canMerge) content.push(mergeAction(r));
+    if (r.state === "OPEN")
+      content.push(el("p", "", "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos."));
   } else if (!r.batchId) {
     if (r.preliminary)
       content.push(
@@ -1118,6 +1201,7 @@ function healthDetail() {
   showDetail(
     "Estado del servicio",
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    ...(data.selectors?.length ? [div("selector-entry", button("text-link", "Selector de modelos", selectorDetail, "Selector de modelos", icon("down")))] : []),
     ...(data.stopped ? [
       button("text-link", "Editar límites de revisión", () => {
         $("detail").querySelector(".review-controls [name=batchSize]").focus();

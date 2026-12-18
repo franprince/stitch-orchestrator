@@ -1,6 +1,7 @@
 import { fullName, type Repo } from "./queue";
 import type { API } from "./github";
 import type { Item } from "./candidate";
+import type { Patch } from "./review-patch";
 export const checks: Record<Repo, string[]> = {
   "nihongo-renshuu": ["Verify"],
   "spoty-stats": ["verify"],
@@ -70,30 +71,55 @@ export function repairRequest(
 
 // A new commit SHA alone says nothing about a repair. A squash onto a newer
 // develop can also shift the hunk offsets and change surrounding context.
-type FilePatch = { filename: string; patch?: string };
-function edits(file?: FilePatch) {
-  return file?.patch
-    ?.split("\n")
-    .filter((s) => /^[+-]/.test(s))
-    .join("\n");
+function edits(file?: Patch) {
+  if (!file?.patch) return;
+  const lines = file.patch.split("\n").filter((s) => /^[+-]/.test(s));
+  const added = lines.filter((s) => s.startsWith("+")).length;
+  return {
+    text: lines.join("\n"),
+    complete:
+      added === file.additions && lines.length - added === file.deletions,
+  };
 }
-export async function changedSinceFailure(
+export type Comparison = { changed: string[]; unknown: string[] };
+export type Corrections = {
+  sources: Map<number, Comparison>;
+  previous?: Comparison;
+};
+
+export async function compareEdits(
   api: API,
   base: string,
-  failed: string,
+  head: string,
   paths: string[],
-  result: FilePatch[],
+  result: Patch[],
 ) {
-  const diff = await api("compare/" + base + "..." + failed + "?per_page=1");
+  const diff = await api("compare/" + base + "..." + head + "?per_page=1");
   if (diff.base_commit?.sha !== base || !Array.isArray(diff.files))
-    return false;
-  return paths.some((path) => {
-    const before = edits(
-      diff.files.find((f: FilePatch) => f.filename === path),
-    );
-    const after = edits(result.find((f) => f.filename === path));
-    return !!before && !!after && before !== after;
-  });
+    return { changed: [], unknown: paths, differentLines: false };
+  const changed: string[] = [],
+    unknown: string[] = [];
+  let differentLines = false;
+  for (const path of paths) {
+    const original = diff.files.find((f: Patch) => f.filename === path);
+    const candidate = result.find((f) => f.filename === path);
+    const before = edits(original),
+      after = edits(candidate);
+    if (!before?.text || !after?.text) {
+      unknown.push(path);
+      continue;
+    }
+    // Preserve the CI gate's line comparison. For the description only,
+    // distinguish file operations and avoid claims about truncated patches.
+    if (before.text !== after.text) differentLines = true;
+    if (!before.complete || !after.complete) unknown.push(path);
+    else if (
+      before.text !== after.text ||
+      original.status !== candidate?.status
+    )
+      changed.push(path);
+  }
+  return { changed, unknown, differentLines };
 }
 
 // Stitch branches normally skip CI. A real run on the pinned source can
