@@ -163,7 +163,7 @@ test("bulk status returns the scope failure for that PR without sending its code
   expect(calls).toContain("status/11");
   expect(calls.slice(1).every((call) => call === "status/11")).toBeTrue();
   expect(reads).toEqual([
-    "GET pulls/11/reviews?per_page=100", "GET pulls/11", "GET branches/develop",
+    "GET pulls/11/reviews?per_page=100&page=1", "GET pulls/11", "GET branches/develop",
     `GET compare/${sha(1)}...${sha(11)}?per_page=1`,
   ]);
 });

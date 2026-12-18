@@ -867,7 +867,9 @@ export class Worker {
             !eligible(latest, r, item.head_sha) ||
             latest.auto_merge ||
             latest.labels?.some(rejectionLabel) ||
-            (await changesRequested(api, item.pr))
+            (await changesRequested(api, item.pr, {
+              ownerId: this.env.DASHBOARD_OWNER_ID,
+            }))
           )
             continue;
         }
@@ -960,7 +962,11 @@ export class Worker {
     const { item } = source;
     if (parent && inspectionOnly(item) && request.astraBatch === undefined)
       return reject("Este cambio requiere inspección manual.");
-    if (await changesRequested(api, num))
+    if (
+      await changesRequested(api, num, {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      })
+    )
       return reject("GitHub registra cambios solicitados.");
     const base_sha = base ?? (await api("branches/develop")).commit.sha;
     // The recovery may have been queued before a restart or a base change.
@@ -1644,7 +1650,13 @@ export class Worker {
       sources.set(i.pr, { title: source.title, body: source.body });
       if ((b.cloud || queued) && source.labels?.some(rejectionLabel))
         return "stale";
-      if (queued && (source.auto_merge || (await changesRequested(api, i.pr))))
+      if (
+        queued &&
+        (source.auto_merge ||
+          (await changesRequested(api, i.pr, {
+            ownerId: this.env.DASHBOARD_OWNER_ID,
+          })))
+      )
         return "stale";
       if (!checkCI) continue;
       const ci = await sourceCI(
@@ -1740,7 +1752,11 @@ export class Worker {
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
         });
-      if (await changesRequested(api, item.pr))
+      if (
+        await changesRequested(api, item.pr, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        })
+      )
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });
@@ -2062,7 +2078,11 @@ export class Worker {
         }
         const request = await unstarted(api, b.repo, b.head!, run);
         if (request) {
-          if (await changesRequested(api, b.pr!))
+          if (
+            await changesRequested(api, b.pr!, {
+              ownerId: this.env.DASHBOARD_OWNER_ID,
+            })
+          )
             return this.save(b, "hold", "Review required", {
               code: "review_required",
             });
@@ -2106,7 +2126,11 @@ export class Worker {
         return this.save(b, "hold", "CI failed twice", {
           code: "ci_failed_twice",
         });
-      if (await changesRequested(api, b.pr!))
+      if (
+        await changesRequested(api, b.pr!, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        })
+      )
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });
@@ -2179,7 +2203,11 @@ export class Worker {
         );
       return;
     }
-    if (await changesRequested(api, b.pr!))
+    if (
+      await changesRequested(api, b.pr!, {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      })
+    )
       return this.save(b, "hold", "Review required", {
         code: "review_required",
       });
@@ -2208,7 +2236,11 @@ export class Worker {
         current.merge_commit_sha !== p.merge_commit_sha
       )
         return;
-      if (await changesRequested(api, b.pr!))
+      if (
+        await changesRequested(api, b.pr!, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        })
+      )
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });

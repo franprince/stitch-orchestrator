@@ -205,6 +205,7 @@ function sandbox(items = [code]) {
       id: reviews.length + 1,
       commit_id: item.head_sha,
       user: bot,
+      author_association: "NONE",
       state,
     });
     if (state === "COMMENTED")
