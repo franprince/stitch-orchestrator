@@ -25,12 +25,27 @@ function button(c, label, click, ...content) {
   return b;
 }
 const githubRepo = (r) => r === "brave-video-downloader" ? "video-downloader-plugin" : r;
-function link(repo, pr, ...content) {
-  const a = el("a", "flex", ...content);
-  a.href = "https://github.com/franprince/" + githubRepo(repo) + "/pull/" + pr;
+function githubLink(repo, path, className, ...content) {
+  const a = el("a", className, ...content);
+  a.href = "https://github.com/franprince/" + githubRepo(repo) + path;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
   return a;
+}
+function link(repo, pr, ...content) {
+  return githubLink(repo, "/pull/" + pr, "flex", ...content);
+}
+function plural(count, singular, pluralForm = singular) {
+  return count === 1 ? singular : pluralForm;
+}
+function bindRowClick(row, target) {
+  row.onclick = (event) => {
+    if (!event.target.closest("a,button")) target.click();
+  };
+  return row;
+}
+function parsePRQuery(query) {
+  return /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 }
 const timeZone = "America/Argentina/Buenos_Aires";
 const localDate = new Intl.DateTimeFormat("es-AR", { timeZone, dateStyle: "medium", timeStyle: "short" });
@@ -346,10 +361,7 @@ function batchRow(b) {
     div("outcome", badge(state), time(b.started)),
     more,
   );
-  row.onclick = (event) => {
-    if (!event.target.closest("a,button")) more.click();
-  };
-  return row;
+  return bindRowClick(row, more);
 }
 function prState(r) {
   if (r.integrated) return ["Integrado", "green", "merged"];
@@ -397,10 +409,7 @@ function prRow(r) {
     time(r.updated),
     more,
   );
-  row.onclick = (event) => {
-    if (!event.target.closest("a,button")) more.click();
-  };
-  return row;
+  return bindRowClick(row, more);
 }
 function matchesReview(b, item) {
   const model = $("model").value,
@@ -416,8 +425,8 @@ function batchMatches(b, query) {
   if (stage === "active" ? !active.includes(b.state) : stage && b.state !== stage) return false;
   // Short PR numbers also occur by chance in SHAs. Match the numbered
   // inputs and integration PRs first to keep the diagram unambiguous.
-  if (/^#?\d{1,6}$/.test(query)) {
-    const number = Number(query.replace("#", ""));
+  const number = parsePRQuery(query);
+  if (number !== null) {
     return b.pr === number || b.previous_pr === number || b.items.some((i) => i.pr === number);
   }
   const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
@@ -436,10 +445,8 @@ function prMatches(r, query) {
   if (!matches(r, category) || (state && prState(r)[2] !== state) || (base && r.base !== base))
     return false;
   if (review === "pending" ? r.reviewed || r.rejected : review && !r[review]) return false;
-  if (/^#?\d{1,6}$/.test(query)) {
-    const number = Number(query.replace("#", ""));
-    return r.num === number || r.batch === number;
-  }
+  const number = parsePRQuery(query);
+  if (number !== null) return r.num === number || r.batch === number;
   return [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch]
     .join(" ")
     .toLowerCase()
@@ -489,8 +496,8 @@ function resetFilters() {
   updatePressed();
 }
 function renderSummary(rows, unassigned) {
-  const count = (id, n, singular, plural = singular) =>
-    $(id).replaceChildren(el("strong", "", n), " " + (n === 1 ? singular : plural));
+  const count = (id, n, singular, pluralForm) =>
+    $(id).replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
   count("open-pr", rows.filter((r) => r.state === "OPEN").length, "PR abierto", "PRs abiertos");
   count("unassigned", unassigned, "sin lote");
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
@@ -553,7 +560,8 @@ function displayList() {
       Math.min(start + size, total) +
       " de " +
       total +
-      (groups ? (total === 1 ? " lote" : " lotes") : total === 1 ? " PR" : " PRs")
+      " " +
+      (groups ? plural(total, "lote", "lotes") : plural(total, "PR", "PRs"))
     : "0 resultados";
   $("page").textContent = page + 1 + " / " + pages;
   $("prev").disabled = page === 0;
@@ -576,9 +584,11 @@ function batchDetail(b) {
   const content = [batchMap(b), el("p", "", stages[b.state]?.[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
   if (b.inspected) {
-    const result = link(b.repo, "", "Ver commit revisado", icon("external"));
-    result.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + b.inspected;
-    content.splice(2, 0, result);
+    content.splice(
+      2,
+      0,
+      githubLink(b.repo, "/commit/" + b.inspected, "flex", "Ver commit revisado", icon("external")),
+    );
   }
   if (b.message) {
     const cause = b.message === "Blocked or unexpected result"
@@ -603,7 +613,7 @@ function batchDetail(b) {
       classification(item),
       span(
         "muted",
-        item.sha.slice(0, 7) + " · " + item.files + (item.files === 1 ? " archivo" : " archivos"),
+        item.sha.slice(0, 7) + " · " + item.files + " " + plural(item.files, "archivo", "archivos"),
       ),
     );
     if (item.classification)
@@ -646,10 +656,12 @@ function batchDetail(b) {
             [
               "Cambios",
               b.review.files +
-                (b.review.files === 1 ? " archivo" : " archivos") +
+                " " +
+                plural(b.review.files, "archivo", "archivos") +
                 " · " +
                 b.review.lines +
-                (b.review.lines === 1 ? " línea" : " líneas"),
+                " " +
+                plural(b.review.lines, "línea", "líneas"),
             ],
             ["Criterio del lote", selection(b.review)],
           ]
@@ -726,14 +738,7 @@ function prDetail(r) {
   showDetail(r.repo + " #" + r.num, ...content);
 }
 async function releaseNotes(x, target) {
-  const base = "https://github.com/franprince/" + githubRepo(x.repo);
-  function ref(path, title) {
-    const a = el("a", "", title);
-    a.href = base + path;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-    return a;
-  }
+  const ref = (path, title) => githubLink(x.repo, path, "", title);
   const commit = sha => ref("/commit/" + sha, sha.slice(0, 8));
   const pull = n => ref("/pull/" + n, "#" + n);
   try {
@@ -845,13 +850,17 @@ function confirmRepo() {
   $("submit").disabled = !!busy || !repo;
 }
 const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
-function pauseControls() {
-  const form = el("form", "pause-controls");
+function workerForm(className) {
+  const form = el("form", className);
   form.method = "post";
   form.action = "/dashboard/worker";
   for (const [name, value] of [["csrf", data.csrf], ["revision", data.quota.revision]]) {
     form.append(Object.assign(el("input"), { type: "hidden", name, value }));
   }
+  return form;
+}
+function pauseControls() {
+  const form = workerForm("pause-controls");
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
   form.append(action);
   for (const repo of ["*", ...data.repos]) {
@@ -872,13 +881,8 @@ function pauseControls() {
   return form;
 }
 function reviewControls() {
-  const { limit, caps, counts, used, paused, revision, batchSize, maxBatchSize } = data.quota;
-  const form = el("form", "review-controls");
-  form.method = "post";
-  form.action = "/dashboard/worker";
-  for (const [name, value] of [["csrf", data.csrf], ["revision", revision]]) {
-    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
-  }
+  const { limit, caps, counts, used, paused, batchSize, maxBatchSize } = data.quota;
+  const form = workerForm("review-controls");
   const row = (label, name, value, count, required) => {
     const input = Object.assign(el("input"), {
       type: "number", name, value, required, min: required ? 1 : 0,
@@ -1162,7 +1166,8 @@ document.addEventListener("keydown", (event) => {
     $("search").focus();
   }
 });
-const workerResult = new URLSearchParams(location.search).get("worker");
+const params = new URLSearchParams(location.search);
+const workerResult = params.get("worker");
 if (workerResult) {
   const messages = {
     save: "Límites guardados. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
@@ -1174,18 +1179,17 @@ if (workerResult) {
     stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
   };
   if (Object.hasOwn(messages, workerResult)) notice(messages[workerResult], workerResult === "stale" || workerResult === "blocked");
-  history.replaceState(null, "", "/dashboard" + location.hash);
 }
-const result = new URLSearchParams(location.search).get("release");
-if (result) {
+const releaseResult = params.get("release");
+if (releaseResult) {
   notice(
-    result === "queued"
+    releaseResult === "queued"
       ? "Release en cola. El worker la procesará en el próximo ciclo."
       : "Ya hay una release pendiente para ese proyecto.",
-    result !== "queued",
+    releaseResult !== "queued",
   );
-  history.replaceState(null, "", "/dashboard" + location.hash);
 }
+if (workerResult || releaseResult) history.replaceState(null, "", "/dashboard" + location.hash);
 display();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {
