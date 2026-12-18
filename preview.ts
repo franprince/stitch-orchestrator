@@ -4,6 +4,7 @@ import { sourceScope } from "./src/candidate";
 import { classifyReview } from "./src/review-model";
 import { fullName, targets, Queue, type Repo } from "./src/queue";
 import { Worker, type Batch } from "./src/worker";
+import { pcWait } from "./src/pc-ci";
 import { Dashboard } from "./src/dashboard";
 import { Releases } from "./src/releases";
 import { GitHubLogin } from "./src/oauth";
@@ -177,6 +178,7 @@ function batch(
     head: sha(repo + first + "head"),
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
+    reason: state === "hold" ? { code: "review_required" } : undefined,
   };
   if (count === 1 && state === "done") {
     b.pr = first;
@@ -184,10 +186,24 @@ function batch(
     b.head = items[0].head_sha;
     items[0].head_sha = sha(repo + first + "original");
   }
+  if (state === "awaiting") {
+    delete b.pr;
+    delete b.head;
+  }
+  if (state === "waiting") {
+    b.pr = first;
+    b.head = items[0].head_sha;
+    b.reviewVerdict = "ok";
+    b.session = "fixture";
+    b.pc = { run: 1, attempt: 1, checkIds: [1] };
+    b.direct = { branch: "stitch/demo", tree: sha(repo + "tree"), result: b.head, ci: { start: started, after: 0 } };
+    b.message = pcWait;
+  }
   if (first === 216 || state === "recovering") {
     delete b.pr;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
+    b.reason = { code: "review_blocked" };
   }
   if (first === 260) {
     b.attempt = 2;
@@ -223,22 +239,35 @@ for (const repo of loopRepos) {
 for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
+  const releaseState = i === 1 ? "blocked" : i === 2 ? "skipped" : i === 3 ? "failed" : "done";
+  const failedDetail = "Falló post-deploy-smoke.yml en Smoke check (failure).";
+  const releaseReason =
+    i === 1
+      ? { code: "timeout", params: { state: "checking" } }
+      : i === 2
+        ? { code: "no_changes" }
+        : i === 3
+          ? {
+              code: "production_deployment",
+              params: { state: "failed", detail: failedDetail },
+            }
+          : { code: "production_deployment", params: { state: "done" } };
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
     repos[i],
     version,
     JSON.stringify({
       repo: repos[i],
       version,
-      state: i === 2 ? "skipped" : i === 1 ? "failed" : "done",
+      state: releaseState,
       start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
       pr: i === 2 ? undefined : 210 + i,
       main: sha("base" + i),
       dev: sha("head" + i),
       sha: sha("head" + i),
-      ...(i === 1
+      reason: releaseReason,
+      ...(i === 3
         ? {
-            message:
-              "Falló post-deploy-smoke.yml en Smoke check (failure).",
+            message: failedDetail,
             ciUrl:
               "https://github.com/franprince/" +
               repos[i] +
@@ -302,7 +331,9 @@ batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(3, 223, 45, "done", 1);
+batch(3, 230, 23, "awaiting", 1);
 batch(0, 252, 12, "checking", 5);
+batch(1, 332, 12, "waiting", 1);
 batch(2, 286, 7, "recovering", 1);
 batch(0, 272, 61, "hold", 1);
 addPR(2, 287, now - 3 * minute, "OPEN", false);
@@ -310,6 +341,16 @@ addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);
 addPR(0, 273, now - 6 * minute, "OPEN", false);
+panel.onboarding["sample-project"] = {
+  status: "ok",
+  routinesReady: true,
+  redirectedPRs: 2,
+  policyDelivery: "retry",
+};
+panel.onboarding["pending-project"] = {
+  status: "error",
+  errorCode: "invalid_workspace_id",
+};
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);

@@ -6,6 +6,7 @@ import { Dashboard } from "./dashboard";
 import { Loops } from "./loops";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { summarize, classify } from "./metrics";
+import { classifyOnboardingError } from "./reasons";
 import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
@@ -778,6 +779,7 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
     },
     "hold",
     "Review required",
+    { code: "review_required" },
   );
   expect((await send("/batch-recover", { id: "held1" })).status).toBe(403);
   await login();
@@ -812,6 +814,188 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   const paused = await send("/batch-recover", { csrf: second.csrf, id: "held1" });
   expect(paused.status).toBe(303);
   expect(paused.headers.get("location")).toBe("/dashboard?recover=paused");
+});
+
+test("snapshot serializes structured batch, release, and onboarding reasons", () => {
+  const { panel } = setup();
+  panel.worker.save(
+    {
+      repo,
+      id: "held-reason",
+      attempt: 1,
+      base_sha: "base",
+      started: 1,
+      state: "hold",
+      items: [{ pr: 7, head_sha: "sha7", paths: ["src/a.ts"] }],
+    },
+    "hold",
+    "No result after 1h",
+    { code: "result_timeout" },
+  );
+  panel.releases.enqueue(repo, "v2", new Date(1000));
+  const rel = panel.releases.list()[0];
+  panel.releases.save(rel, "blocked", "Timeout in checking", {
+    code: "timeout",
+    params: { state: "checking" },
+  });
+  panel.onboarding["sample-project"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  };
+  panel.onboarding["broken-project"] = {
+    status: "error",
+    errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
+  };
+  const data = panel.snapshot("token");
+  expect(data.batches[0].reason).toEqual({ code: "result_timeout" });
+  expect(data.releases[0].reason).toEqual({
+    code: "timeout",
+    params: { state: "checking" },
+  });
+  expect(data.onboarding["sample-project"]).toEqual({
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  });
+  expect(data.onboarding["broken-project"]).toEqual({
+    status: "error",
+    errorCode: "github_not_found",
+  });
+  expect(classifyOnboardingError(Error("Invalid workspace ID"))).toBe(
+    "invalid_workspace_id",
+  );
+  expect(classifyOnboardingError(Error("GET pulls HTTP 403"))).toBe(
+    "github_auth_error",
+  );
+  expect(classifyOnboardingError(Error("GET pulls HTTP 429"))).toBe(
+    "github_rate_limited",
+  );
+  expect(classifyOnboardingError(Error("POST git/refs HTTP 500"))).toBe(
+    "github_api_error",
+  );
+  expect(classifyOnboardingError(Error("Workflow de CI inactivo"))).toBe(
+    "ci_workflow_inactive",
+  );
+});
+
+test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
+  const source = uiText("panel.js");
+  const start = source.indexOf("const releaseStates = {");
+  const end = source.indexOf("const active = [");
+  const slice = source.slice(start, end);
+  const helpers = new Function(
+    "span",
+    `${slice}
+    return {
+      batchReasons,
+      legacyBatchMessages,
+      formatBatchReason,
+      releaseReasons,
+      legacyReleaseMessages,
+      formatReleaseReason,
+      policyDeliveryStates,
+      onboardingErrors,
+      formatOnboarding,
+    };`,
+  )((cls: string, text: string) => ({ cls, text }));
+
+  // Every structured batch reason produces localized Spanish copy
+  for (const code of Object.keys(helpers.batchReasons)) {
+    const text = helpers.formatBatchReason({
+      reason: { code, params: { path: "a.ts", paths: ["a.ts"], limit: 2500, next: "1234567" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
+
+  // All 14 legacy English batch hold messages map to Spanish
+  for (const legacy of [
+    "No result after 1h",
+    "Blocked or unexpected result",
+    "Inputs changed",
+    "Candidate changed",
+    "Externally merged",
+    "Candidate or inputs stale",
+    "CI timeout",
+    "Too many checks",
+    "External or infrastructure failure",
+    "Required CI unavailable",
+    "CI failed twice",
+    "Missing Opus routine",
+    "Review required",
+    "Merge declined",
+  ]) {
+    const text = helpers.formatBatchReason({ message: legacy });
+    expect(text).not.toBe(legacy);
+    expect(text.length).toBeGreaterThan(15);
+  }
+
+  // Every structured release reason produces localized Spanish copy
+  for (const code of Object.keys(helpers.releaseReasons)) {
+    const text = helpers.formatReleaseReason({
+      state: "blocked",
+      reason: { code, params: { state: "checking" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
+
+  // All 17 legacy English release messages map to Spanish
+  for (const [legacy, state] of [
+    ["Timeout in checking", "blocked"],
+    ["No changes", "skipped"],
+    ["Open release", "blocked"],
+    ["CI disabled", "blocked"],
+    ["Existing branch", "blocked"],
+    ["Unexpected branch", "blocked"],
+    ["Branches moved during pause", "blocked"],
+    ["Cannot reconcile main", "blocked"],
+    ["Branches moved while preparing notes", "blocked"],
+    ["Creation interrupted. Inspect branch before retrying.", "blocked"],
+    ["Production deployment done", "done"],
+    ["Production deployment failed", "failed"],
+    ["Production deployment blocked", "blocked"],
+    ["Candidate changed", "blocked"],
+    ["Base or PR changed", "blocked"],
+    ["Release CI", "failed"],
+    ["Release CI", "blocked"],
+    ["Review requested", "blocked"],
+    ["Branches moved", "blocked"],
+    ["Merge rejected", "blocked"],
+  ] as const) {
+    const text = helpers.formatReleaseReason({ state, message: legacy });
+    expect(text).not.toBe(legacy);
+    expect(text.length).toBeGreaterThan(15);
+  }
+  expect(
+    helpers.formatReleaseReason({ state: "blocked", message: "Timeout in checking" }),
+  ).toContain("Validando CI");
+  expect(
+    helpers.formatReleaseReason({ state: "failed", message: "Production deployment failed" }),
+  ).toContain("Falló el despliegue");
+
+  // Onboarding delivery tokens and errors render in Spanish without raw tokens/HTTP traces
+  for (const token of ["sent", "pending", "sending", "retry", "unknown"]) {
+    const rendered = helpers.formatOnboarding({
+      status: "ok",
+      routinesReady: true,
+      redirectedPRs: 2,
+      policyDelivery: token,
+    });
+    expect(rendered).toContain("Lotes activos");
+    expect(rendered).toContain("2 PRs redirigidos");
+    expect(rendered).not.toContain(token);
+  }
+  const invalidWorkspace = helpers.formatOnboarding({
+    status: "error",
+    errorCode: "invalid_workspace_id",
+  });
+  expect(invalidWorkspace.cls).toBe("orange");
+  expect(invalidWorkspace.text).not.toContain("Invalid workspace ID");
+  const legacyHttp = helpers.formatOnboarding("GET branches/main HTTP 404");
+  expect(legacyHttp.cls).toBe("orange");
+  expect(legacyHttp.text).not.toContain("HTTP 404");
 });
 
 const batchMapSource = await Bun.file(
@@ -1166,6 +1350,44 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   };
 }
 
+test("global capacity survives map filters and links to the exact project queue", () => {
+  const data = sampleSnapshot();
+  const other = "spoty-stats";
+  const h = createPanelHarness({
+    ...data,
+    quota: { ...data.quota, activeRepos: [repo] },
+    rows: [
+      ...data.rows,
+      { ...data.rows[0], num: 103, repo: other, batchId: undefined,
+        processing: { status: "eligible", reason: "Espera otro PR compatible." } },
+    ],
+    turns: [
+      { repo, status: "active", batchId: "batch-1", eligible: 0 },
+      { repo: other, status: "waiting", eligible: 1, reason: "#103 · Espera otro PR compatible." },
+    ],
+  });
+  const get = (id: string) => h.elements.get(id);
+  get("search").value = "missing";
+  get("repo").value = repo;
+  get("repo").onchange();
+  expect(get("count").textContent).toBe("0 resultados");
+  expect(get("turn-count").textContent).toContain("1/2 lotes activos");
+  expect(get("turn-free").textContent).toContain("1 turno libre");
+  const [active, waiting] = get("turns").children;
+  expect(active.children[1].getAttribute("aria-label")).toContain("Validando CI");
+  expect(waiting.lastElementChild.children[0]).toContain("compatible");
+  waiting.children[0].lastElementChild.click();
+  expect(h.location.hash).toBe("prs");
+  // The browser normalizes location.hash before delivering hashchange.
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  expect(get("repo").value).toBe(other);
+  expect(get("search").value).toBe("");
+  expect(get("filter-label").textContent).toBe("Elegibles");
+  expect(get("count").textContent).toBe("1–1 de 1 PR");
+  expect(get("batch-capacity").hidden).toBeTrue();
+});
+
 test("refresh() skips display() on unchanged payloads, updates status, and clears sync error notices", async () => {
   const initial = sampleSnapshot();
   let nextResponse: Response = new Response(JSON.stringify(initial));
@@ -1507,6 +1729,53 @@ test("#search input debounces displayList() by 150ms and cancels pending timers 
   h.window.onhashchange();
   expect(h.timers.size).toBe(0);
   expect(h.api.getSearchTimer()).toBeNull();
+});
+
+test("onboarding statuses report structured alert flags for ok, incomplete, error, and legacy entries", async () => {
+  const { panel, send, login } = setup();
+  panel.onboarding["healthy-repo"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 2,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["missing-routines"] = {
+    status: "ok",
+    routinesReady: false,
+    redirectedPRs: 0,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["stitch-error"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  };
+  panel.onboarding["thrown-error"] = {
+    status: "error",
+    errorCode: "github_api_error",
+  };
+  await login();
+  const snapshot = await (await send("/data")).json();
+  const source = uiText("panel.js");
+  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtEnd = source.indexOf("const active = [");
+  const infoStart = source.indexOf("function onboardingInfo(entry)");
+  const infoEnd = source.indexOf("function workerForm(");
+  const helpers = new Function(
+    "span",
+    "data",
+    `${source.slice(fmtStart, fmtEnd)}
+    ${source.slice(infoStart, infoEnd)}
+    return { onboardingInfo, hasOnboardingAlert };`,
+  )((cls: string, text: string) => ({ cls, text }), snapshot);
+
+  expect(helpers.onboardingInfo(snapshot.onboarding["healthy-repo"]).error).toBe(false);
+  expect(helpers.onboardingInfo(snapshot.onboarding["missing-routines"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["stitch-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["thrown-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo("GitHub API timeout").error).toBe(true);
+  expect(helpers.hasOnboardingAlert()).toBe(true);
 });
 
 test("requesting Codex never queues integration or authorizes a merge", async () => {

@@ -185,6 +185,7 @@ export function batchSummaries(history: Batch[]) {
     recovery: batch.recovery,
     message: batch.message,
     ciUrl: batch.ciUrl,
+    reason: batch.reason,
     review: batch.review && {
       ...batch.review,
       thresholds: thresholds(batch.selector),
