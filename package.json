@@ -13,9 +13,13 @@
     "review": "bun src/main.ts review",
     "review:local": "bun --no-env-file tools/review-pr.ts",
     "review:cloud": "bun --no-env-file tools/review-cloud.ts",
-    "test": "bun test"
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5"
   }
 }
