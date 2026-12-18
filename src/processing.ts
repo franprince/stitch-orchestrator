@@ -14,6 +14,7 @@ type Pull = Row & {
   integrated: boolean;
   batchId?: string;
   reviewAction?: { status: string; error?: string | null };
+  resolution?: { status: string };
   canMerge: boolean;
 };
 type Context = {
@@ -177,6 +178,16 @@ export function processingFor({
       );
     if (!batchRepos.includes(repo))
       return manual("Este proyecto tiene los lotes automáticos desactivados.");
+    if (row.resolution?.status === "closing")
+      return manual("Verificando el cierre en GitHub.");
+    if (row.resolution?.status === "observing")
+      return manual(
+        held
+          .get(repo)
+          ?.get(row.num)
+          ?.recovery?.find((i) => i.pr === row.num)?.reason ??
+          "En observación.",
+      );
     const batch = row.batchId ? byId.get(row.batchId) : undefined;
     const stop = stopped.includes("*")
       ? "El orquestador está en pausa global."
@@ -203,6 +214,7 @@ export function processingFor({
       return blocked(scope.reason);
     const previous = held.get(repo)?.get(row.num);
     const queued =
+      row.resolution?.status === "queued" ||
       row.reviewAction?.status === "queued" ||
       previous?.recovery?.some(
         (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued",
@@ -247,7 +259,9 @@ export function processingFor({
       );
     if (queued)
       return eligible(
-        "Revisión individual en cola. El worker verificará el commit antes de enviarlo.",
+        row.resolution?.status === "queued"
+          ? "Resolución con Astra en cola."
+          : "Revisión individual en cola. El worker verificará el commit antes de enviarlo.",
       );
     if (batch?.state === "retryQueued")
       return eligible("Falló el CI. La corrección está en cola.");

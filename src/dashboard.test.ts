@@ -691,6 +691,9 @@ const batchMapSource = await Bun.file(
 const processingSource = await Bun.file(
   new URL("./ui/processing.js", import.meta.url),
 ).text();
+const resolutionSource = await Bun.file(
+  new URL("./ui/resolution.js", import.meta.url),
+).text();
 const panelSource = await Bun.file(
   new URL("./ui/panel.js", import.meta.url),
 ).text();
@@ -876,6 +879,7 @@ function createPanelHarness(
     "createLoopPanel",
     `${batchMapSource}
     ${processingSource}
+    ${resolutionSource}
     ${panelSource}
     return {
       refresh,
