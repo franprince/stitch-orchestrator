@@ -219,6 +219,13 @@ export class Metrics {
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
   }
+  markMerged(row: Row) {
+    this.db.run(
+      `UPDATE metrics SET data=json_set(data,'$.state','MERGED','$.updated',?)
+       WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
+      [new Date().toISOString(), row.repo, row.num, row.sha],
+    );
+  }
   async sync(
     repo: Repo,
     request: typeof fetch = fetch,
@@ -279,11 +286,12 @@ export class Metrics {
     this.db.transaction(() => {
       for (const p of pending.values()) {
         const existing = old.get(repo, p.number) as { data: string } | null;
-        const row = summarize(
-          p,
-          repo,
-          existing ? JSON.parse(existing.data) : undefined,
-        );
+        const previous: Row | undefined = existing
+          ? JSON.parse(existing.data)
+          : undefined;
+        // MERGED is terminal. An older sync can finish after the owner's PUT.
+        if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+        const row = summarize(p, repo, previous);
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,
           p.number,

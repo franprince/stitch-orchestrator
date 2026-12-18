@@ -164,6 +164,7 @@ function modelLabel(batch, item) {
 }
 function verdictKey(batch, item) {
   if (!batch && item?.codexReview === "RUNNING") return "pending";
+  if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview)) return "ok";
   if (fixingCI(batch)) return "fixing";
   if (batch?.state === "retryQueued" || batch?.message === "CI failed twice") return "failed";
   if ((batch?.cli || batch?.cloud) && item) return item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown");
@@ -426,6 +427,7 @@ function prState(r) {
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
 function reason(r) {
+  if (outsideWorker(r.repo) && r.integrated) return "En " + r.base;
   if (outsideWorker(r.repo)) return "Merge manual";
   if (r.base !== "develop") return "Destino " + r.base;
   if (r.draft) return "Borrador";
@@ -447,7 +449,7 @@ function prRow(r) {
     const signal = span("github-review", "GitHub · " + githubReview(r) + (r.codexReview && !outsideWorker(r.repo) ? " · Codex · " + codexStates[r.codexReview] : ""));
     info.append(signal);
   }
-  let association = span("muted", reason(r));
+  let association = r.canMerge ? mergeAction(r) : span("muted", reason(r));
   if (b) {
     const others = otherPRs(b, r.num);
     association = button(
@@ -637,7 +639,7 @@ function displayList() {
   const start = page * size;
   const headers = groups
     ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
-    : ["Pull request", "Estado", "Revisión", "Agrupación", "Actualizado"];
+    : ["Pull request", "Estado", "Revisión", outsideWorker($("repo").value) ? "Acciones" : "Agrupación", "Actualizado"];
   const labelsRow = headers.map((h) => span("", h));
   if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
   else
@@ -793,6 +795,71 @@ function previousRequest(r) {
   const previous = r.reviewAction.previous;
   return requestLink(r, previous, "Anterior · " + previous.sha.slice(0, 7));
 }
+function updateCsrf(csrf) {
+  data.csrf = csrf;
+  for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = csrf;
+}
+function mergeAction(r) {
+  const action = button(
+    "btn merge-action", "Mergear " + r.repo + " #" + r.num,
+    () => confirmMerge(r), icon("merge"), "Mergear",
+  );
+  action.setAttribute("aria-haspopup", "dialog");
+  return action;
+}
+function confirmMerge(r) {
+  const pr = r.repo + " #" + r.num;
+  const feedback = el("p", "orange");
+  feedback.setAttribute("role", "alert");
+  const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
+  const submit = button("btn primary", "Confirmar merge", async () => {
+    submit.disabled = cancel.disabled = true;
+    feedback.textContent = "Verificando el PR en GitHub…";
+    const errors = {
+      stale: "El PR, el veredicto o los permisos cambiaron. Actualizá el panel antes de continuar.",
+      blocked: "GitHub bloqueó el merge. Revisá si hay conflictos, checks pendientes o aprobaciones requeridas.",
+      unavailable: "No se pudo verificar el PR en GitHub. No se envió el merge.",
+      refused: "GitHub rechazó el merge. Revisá las reglas de la rama y los permisos del worker.",
+      unknown: "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
+    };
+    function failed(message) {
+      cancel.disabled = false;
+      cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar aviso");
+      feedback.textContent = message;
+      if (!submit.isConnected || !$("detail").open) notice(pr + " · " + message, true);
+    }
+    try {
+      const res = await fetch("/dashboard/orchestrator-merge", {
+        method: "POST",
+        body: new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base }),
+        signal: AbortSignal.timeout(60000),
+      });
+      if (res.status === 403) return location.reload();
+      if (res.status === 400 || res.status === 409) return failed(errors.stale);
+      if (!res.ok) throw Error();
+      const { result, csrf, commit } = await res.json();
+      updateCsrf(csrf);
+      if (result !== "merged") return failed(errors[result] || errors.unknown);
+      if (submit.isConnected) $("detail").close();
+      const current = byPR.get(key(r.repo, r.num));
+      if (current?.sha === r.sha)
+        Object.assign(current, { state: "MERGED", integrated: true, canMerge: false, updated: new Date().toISOString() });
+      display();
+      notice(pr + " integrado en develop · " + commit.slice(0, 7));
+    } catch {
+      failed(errors.unknown);
+    }
+  }, icon("merge"), "Confirmar merge");
+  showDetail(
+    "Mergear en develop",
+    link(r.repo, r.num, pr + " · " + r.title, icon("external")),
+    fields(["Commit revisado", r.sha.slice(0, 7)], ["Codex", codexStates[r.codexReview]], ["Destino", r.base]),
+    el("p", "", "Al confirmar, GitHub integrará este PR en develop con un commit de merge. Si cambió el commit revisado o hay controles pendientes, la operación se detendrá."),
+    feedback,
+    div("dialog-actions flex", cancel, submit),
+  );
+}
 function reviewAction(r) {
   const { kind, status, error } = r.reviewAction;
   if (status === "sent") return requestLink(r, r.reviewAction, "Ver solicitud");
@@ -839,8 +906,7 @@ function confirmReview(r) {
         send.disabled = false;
         return;
       }
-      data.csrf = csrf;
-      for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = data.csrf;
+      updateCsrf(csrf);
       r.reviewAction = codex
         ? { kind: "codex", status: result, commentId, requested: Date.now() }
         : { status: "queued" };
@@ -896,7 +962,9 @@ function prDetail(r) {
   if (outsideWorker(r.repo)) {
     if (r.reviewAction?.previous)
       content.push(el("p", "", "La solicitud anterior corresponde a otro commit. ", previousRequest(r)));
-    content.push(el("p", "", "La revisión de Codex es informativa. Stitch nunca integra ni cierra los PRs del orquestador."));
+    if (r.canMerge) content.push(mergeAction(r));
+    if (r.state === "OPEN")
+      content.push(el("p", "", "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos."));
   } else if (!r.batchId) {
     if (r.preliminary)
       content.push(

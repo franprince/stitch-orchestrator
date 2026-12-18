@@ -211,6 +211,10 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .pr-info a:hover { color: var(--purple) }
 .pr-row .flex { min-width: 0 }
 .pr-assignment { display: grid; justify-items: start; gap: 6px }
+.btn.merge-action { height: 32px; padding: 0 12px; font-size: 13px; gap: 6px; color: var(--green); background: #142826; border-color: #265248 }
+.btn.merge-action:not(:disabled):hover { background: #193935; border-color: var(--green) }
+.merge-action .icon { width: 15px; height: 15px }
+dialog .merge-action { margin-top: 16px }
 .review-action, .input-pr .review-action { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 550 }
 .review-action .icon { width: 14px; height: 14px }
 .review-action.queued { color: var(--blue) }

@@ -567,7 +567,7 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
 
-test("the orchestrator offers only a manual Codex review and never queues integration", async () => {
+test("requesting Codex never queues integration or authorizes a merge", async () => {
   const { panel, send, login } = setup();
   const stopped = () => false;
   panel.loops = new Loops(
@@ -674,6 +674,157 @@ test("the orchestrator offers only a manual Codex review and never queues integr
   });
   expect(wakes).toBe(0);
   expect(panel.worker.requests.pending(ownRepo)).toEqual([]);
+  expect(panel.worker.all()).toEqual([]);
+  expect(panel.releases.list()).toEqual([]);
+});
+
+test("merging from the panel requires a separate owner confirmation for the reviewed revision", async () => {
+  const { panel, send, login } = setup();
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  const sha = "a".repeat(40);
+  const bot = "chatgpt-codex-connector";
+  const body =
+    "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+    JSON.stringify({
+      code_review: {
+        status: "completed",
+        commit_sha: sha,
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      },
+    }) +
+    " -->";
+  const pr = {
+    number: 5,
+    title: "Remove dead symbols",
+    headRefName: "stitch/cleanup",
+    headRefOid: sha,
+    baseRefName: "develop",
+    state: "OPEN",
+    isDraft: false,
+    updatedAt: new Date().toISOString(),
+    labels: { nodes: [] },
+    reviews: { totalCount: 0 },
+    commits: { totalCount: 2 },
+    comments: { nodes: [{ author: { login: bot, __typename: "Bot" }, body }] },
+  };
+  const sync = () =>
+    panel.metrics.sync(ownRepo, (async () =>
+      Response.json({
+        data: {
+          repository: {
+            pullRequests: {
+              nodes: [pr],
+              pageInfo: { hasNextPage: false },
+            },
+          },
+        },
+      })) as unknown as typeof fetch);
+  const writes: unknown[] = [];
+  panel.codex.client =
+    () =>
+    async (route, method = "GET") => {
+      if (method !== "GET") throw Error("Unexpected write");
+      if (route === "issues/5/comments?per_page=100")
+        return [{ id: 1, user: { login: bot + "[bot]", type: "Bot" }, body }];
+      if (route === "pulls/5")
+        return {
+          number: 5,
+          state: "open",
+          draft: false,
+          merged: false,
+          labels: [],
+          base: { ref: "develop" },
+          mergeable: true,
+          mergeable_state: "clean",
+          head: {
+            ref: pr.headRefName,
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      return [];
+    };
+  panel.codex.mergePull = async (num, head) => {
+    writes.push([num, head]);
+    return { merged: true, sha: "b".repeat(40) };
+  };
+  let wakes = 0;
+  panel.wake = () => wakes++;
+  await sync();
+  await login();
+  const { csrf, rows } = await (await send("/data")).json();
+  expect(rows[0]).toMatchObject({
+    canMerge: true,
+    codexReview: "CLEAN",
+    githubReviewed: false,
+    integrated: false,
+  });
+  const path = "/orchestrator-merge";
+  const form = {
+    csrf,
+    repo: ownRepo,
+    pr: "5",
+    sha,
+    confirm: "develop",
+    batch: "",
+  };
+  expect((await setup().send(path, form)).status).toBe(403);
+  expect((await send(path, form, "null")).status).toBe(403);
+  expect((await send(path, { ...form, csrf: "bad" })).status).toBe(403);
+  for (const bad of [
+    { repo },
+    { pr: "0" },
+    { sha: "a" },
+    { confirm: "" },
+    { confirm: "main" },
+    { batch: "id" },
+  ])
+    expect((await send(path, { ...form, ...bad })).status).toBe(400);
+  expect((await send("/codex-review", form)).status).toBe(409);
+  expect((await send(path, { ...form, sha: "f".repeat(40) })).status).toBe(409);
+  const clean = panel.metrics.rows()[0];
+  for (const change of [
+    { codexReview: "FINDINGS" },
+    { codexReview: "RUNNING" },
+    { codexReview: "COMMENTED" },
+    { codexReview: "UNKNOWN" },
+    { codexReview: undefined },
+    { reviewDecision: "REVIEW_REQUIRED" },
+    { draft: true },
+    { state: "CLOSED" },
+    { conflict: true },
+    { rejected: true },
+    { base: "main" },
+  ]) {
+    panel.metrics.db.run("UPDATE metrics SET data=?", [
+      JSON.stringify({ ...clean, ...change }),
+    ]);
+    expect(panel.snapshot("").rows[0].canMerge).toBeFalsy();
+    expect((await send(path, form)).status).toBe(409);
+  }
+  await sync();
+  expect(writes).toEqual([]);
+  const result = await (await send(path, form)).json();
+  expect(result.result).toBe("merged");
+  expect(result.csrf).not.toBe(csrf);
+  expect((await send(path, form)).status).toBe(403);
+  expect((await send(path, { ...form, csrf: result.csrf })).status).toBe(409);
+  // An overlapping metrics poll can return a stale OPEN snapshot after the PUT.
+  await sync();
+  expect(panel.snapshot("").rows[0]).toMatchObject({
+    state: "MERGED",
+    integrated: true,
+  });
+  expect(writes).toEqual([[5, sha]]);
+  expect(wakes).toBe(0);
   expect(panel.worker.all()).toEqual([]);
   expect(panel.releases.list()).toEqual([]);
 });

@@ -95,6 +95,7 @@ function addPR(
       state,
       base,
       reviewed,
+      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
       preliminary: classifyPR({
         paths: ["src/ui.ts"],
@@ -241,15 +242,38 @@ addPR(2, 264, now - 5 * minute, "OPEN", false);
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
+addPR(loopRepos.indexOf(ownRepo), 206, now - 2 * minute, "OPEN", false, true);
+panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
 panel.codex.client =
   (num) =>
   async (path, method = "GET") => {
     if (method === "POST") return { id: 1, body: "@codex review" };
+    if (num === 206 && path === "issues/206/comments?per_page=100") {
+      const code_review = {
+        status: "completed",
+        commit_sha: sha(ownRepo + num),
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      };
+      return [
+        {
+          id: 2,
+          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+          body:
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+            JSON.stringify({ code_review }) +
+            " -->",
+        },
+      ];
+    }
     if (path !== "pulls/" + num) return [];
     return {
       number: num,
       state: "open",
       draft: false,
+      merged: false,
+      mergeable: true,
+      mergeable_state: "clean",
       labels: [],
       base: { ref: "develop" },
       head: {
@@ -384,6 +408,7 @@ const server = Bun.serve({
           "/dashboard/selector",
           "/dashboard/review",
           "/dashboard/codex-review",
+          "/dashboard/orchestrator-merge",
         ].includes(pathname)
       ) {
         const fields = new URLSearchParams();
@@ -406,11 +431,18 @@ const server = Bun.serve({
             },
           );
         }
-        if (pathname === "/dashboard/codex-review") {
-          const result = await panel.requestCodexReview(fields, () => true);
+        if (
+          pathname === "/dashboard/codex-review" ||
+          pathname === "/dashboard/orchestrator-merge"
+        ) {
+          const result = await panel.orchestratorAction(
+            pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
+            fields,
+            () => true,
+          );
           return Response.json(
             { ...result, csrf },
-            { status: result.result === "sent" ? 200 : 409 },
+            { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
           );
         }
         if (pathname === "/dashboard/review") {
