@@ -25,28 +25,49 @@ export function recoveryState(rows: Resolution[]) {
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
-  if (!b.pr && b.session && b.message === "No result after 1h") return true;
-  return (
-    !!b.pr &&
-    [
-      "CI timeout",
-      "Too many checks",
-      "External or infrastructure failure",
-      "Required CI unavailable",
-      "Review required",
-      "Missing Opus routine",
-      "Merge declined",
-      "Cambió el estado del CI durante la espera. Revisar el PR.",
-    ].includes(b.message ?? "")
-  );
+  if (
+    !b.pr &&
+    b.session &&
+    (b.reason?.code === "result_timeout" ||
+      (!b.reason && b.message === "No result after 1h"))
+  )
+    return true;
+  if (!b.pr) return false;
+  if (b.reason)
+    return [
+      "ci_timeout",
+      "too_many_checks",
+      "external_ci_failure",
+      "required_ci_unavailable",
+      "review_required",
+      "missing_opus_routine",
+      "merge_declined",
+      "ci_state_changed",
+    ].includes(b.reason.code);
+  return [
+    "CI timeout",
+    "Too many checks",
+    "External or infrastructure failure",
+    "Required CI unavailable",
+    "Review required",
+    "Missing Opus routine",
+    "Merge declined",
+    "Cambió el estado del CI durante la espera. Revisar el PR.",
+  ].includes(b.message ?? "");
 }
 function canReplace(b: Batch) {
-  return (
-    !b.pr ||
-    ["CI failed twice", "Candidate or inputs stale", "Inputs changed"].includes(
-      b.message ?? "",
-    )
-  );
+  if (!b.pr) return true;
+  if (b.reason)
+    return [
+      "ci_failed_twice",
+      "candidate_or_inputs_stale",
+      "inputs_changed",
+    ].includes(b.reason.code);
+  return [
+    "CI failed twice",
+    "Candidate or inputs stale",
+    "Inputs changed",
+  ].includes(b.message ?? "");
 }
 export async function integrationReady(api: API, b: Batch) {
   if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
@@ -70,6 +91,22 @@ export async function integrationReady(api: API, b: Batch) {
 // Retry known validation failures using only current source PRs. Never replay
 // a timeout with an unknown dispatch outcome or accept a mismatched result.
 function recoverable(b: Batch) {
+  if (b.reason)
+    return [
+      "review_blocked",
+      "ci_failed_twice",
+      "candidate_or_inputs_stale",
+      "inputs_changed",
+      "unexpected_file",
+      "empty_result",
+      "unexpected_base",
+      "diff_too_large",
+      "verified_test_changed",
+      "recovery_inputs_changed",
+      "missing_files",
+      "missing_files_unverified",
+      "incomplete_patch",
+    ].includes(b.reason.code);
   const m = b.message ?? "";
   return (
     [
@@ -107,8 +144,11 @@ async function assess(
     (same &&
       ((inspectionOnly(original) && original.lines !== undefined) ||
         (b.items.length === 1 &&
-          (b.message?.includes("Requiere inspección") ||
-            b.message === "Se requiere inspección del backend."))))
+          (b.reason?.code === "inspection_required" ||
+            b.reason?.code === "backend_inspection_required" ||
+            (!b.reason &&
+              (b.message?.includes("Requiere inspección") ||
+                b.message === "Se requiere inspección del backend."))))))
   )
     return {
       pr,

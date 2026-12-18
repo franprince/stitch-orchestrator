@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Worker, type Batch, resultError } from "./worker";
 import { Queue } from "./queue";
 import { verifyTest } from "./recovery";
+import { blockedReview, reviewVerdict } from "./review-report";
 const repo = "nihongo-renshuu";
 const proof = {
   path: "src/theme.test.tsx",
@@ -121,4 +122,45 @@ test("no waiver for missing production code, wrong session or explicit block", a
   expect(resultError(b, original)).toContain("bloqueó");
   b.session = "cse_wrong";
   expect(resultError(b, original)).toContain("sesión");
+});
+
+test("recovery and reviewVerdict use structured reason codes while keeping legacy fallback", async () => {
+  const { w, b } = setup();
+  // Structured reason code works even without matching legacy message text
+  w.save(b, "hold", "", {
+    code: "missing_files",
+    params: { paths: [proof.path] },
+  });
+  await w.recover(b, proof);
+  expect(b.state).toBe("requeued");
+  expect(b.reason).toEqual({
+    code: "requeued_equivalent_test",
+    params: { path: proof.path },
+  });
+
+  // Non-recoverable structured reason is rejected even if message looks legacy
+  const { w: w2, b: b2 } = setup();
+  w2.save(b2, "hold", "Blocked or unexpected result", {
+    code: "review_blocked",
+  });
+  await w2.recover(b2, proof);
+  expect(b2.state).toBe("hold");
+
+  // reviewVerdict checks structured reason code first and falls back to legacy message
+  expect(
+    reviewVerdict({
+      ...b2,
+      reviewVerdict: undefined,
+      message: "",
+      reason: { code: "review_blocked" },
+    }),
+  ).toBe("blocked");
+  expect(
+    reviewVerdict({
+      ...b2,
+      reviewVerdict: undefined,
+      reason: undefined,
+      message: blockedReview,
+    }),
+  ).toBe("blocked");
 });

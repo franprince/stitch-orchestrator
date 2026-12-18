@@ -7,6 +7,7 @@ import { dashboardPage, loginPage } from "./page";
 import type { Releases } from "./releases";
 import type { Worker } from "./worker";
 import type { Repo } from "./queue";
+import type { OnboardingStatus } from "./reasons";
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
@@ -15,7 +16,7 @@ export class Dashboard {
   sessions = new Map<string, { expires: number; csrf: string }>();
   lastTick = 0;
   wake = () => {};
-  onboarding: Record<string, string> = {};
+  onboarding: Record<string, OnboardingStatus> = {};
   metrics: Metrics;
   constructor(
     public worker: Worker,

@@ -3,6 +3,7 @@ import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
 import { feedback, workspaceKey } from "./stitch";
 import { notifyPolicy } from "./policy";
+import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import {
   prepareRepository,
   projectName,
@@ -95,17 +96,19 @@ if (cmd === "release") {
           workspace(r),
           token,
         );
-        panel.onboarding[r] = [
-          ready ? "Lotes activos" : "Faltan rutinas de Sonnet u Opus",
-          prepared.get(r) + " PRs redirigidos",
-          delivery === "sent"
-            ? "Stitch informado"
-            : "Revisar conexión de Stitch · " + delivery,
-        ].join(" · ");
+        panel.onboarding[r] = {
+          status: "ok",
+          routinesReady: ready,
+          redirectedPRs: prepared.get(r) ?? 0,
+          policyDelivery: delivery as PolicyDeliveryState,
+        };
       } catch (e) {
-        panel.onboarding[r] =
-          e instanceof Error ? e.message : "Error en el alta";
-        console.warn("Onboarding", r, panel.onboarding[r]);
+        const raw = e instanceof Error ? e.message : "unknown";
+        panel.onboarding[r] = {
+          status: "error",
+          errorCode: classifyOnboardingError(e),
+        };
+        console.warn("Onboarding", r, raw);
       }
     }
     setTimeout(onboard, 600000);

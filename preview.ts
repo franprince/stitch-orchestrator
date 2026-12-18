@@ -127,12 +127,14 @@ function batch(
     head: sha(repo + first + "head"),
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
+    reason: state === "hold" ? { code: "review_required" } : undefined,
   };
   if (first === 216) {
     delete b.pr;
     delete b.head;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
+    b.reason = { code: "review_blocked" };
   }
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
@@ -143,18 +145,28 @@ for (let i = 0; i < repos.length; i++) {
   ]);
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
+  const releaseState = i === 1 ? "blocked" : i === 2 ? "skipped" : i === 3 ? "failed" : "done";
+  const releaseReason =
+    i === 1
+      ? { code: "timeout", params: { state: "checking" } }
+      : i === 2
+        ? { code: "no_changes" }
+        : i === 3
+          ? { code: "production_deployment", params: { state: "failed" } }
+          : { code: "production_deployment", params: { state: "done" } };
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
     repos[i],
     version,
     JSON.stringify({
       repo: repos[i],
       version,
-      state: i === 2 ? "skipped" : "done",
+      state: releaseState,
       start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
       pr: i === 2 ? undefined : 210 + i,
       main: sha("base" + i),
       dev: sha("head" + i),
       sha: sha("head" + i),
+      reason: releaseReason,
     }),
   ]);
   if (i !== 2) {
@@ -212,6 +224,16 @@ batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(0, 252, 12, "checking", 5);
+panel.onboarding["sample-project"] = {
+  status: "ok",
+  routinesReady: true,
+  redirectedPRs: 2,
+  policyDelivery: "retry",
+};
+panel.onboarding["pending-project"] = {
+  status: "error",
+  errorCode: "invalid_workspace_id",
+};
 
 const csrf = crypto.randomUUID();
 const server = Bun.serve({

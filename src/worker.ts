@@ -1,4 +1,5 @@
 import { quota, ReviewControls } from "./quota";
+import type { BatchReason } from "./reasons";
 import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
 import { blockedReview, classifyPR } from "./review-report";
 import { proveTest } from "./equivalence";
@@ -45,6 +46,7 @@ export type Batch = {
   head?: string;
   previous_pr?: number;
   message?: string;
+  reason?: BatchReason;
   proof?: TestProof;
   recoveredFrom?: string;
   isolatedFrom?: string;
@@ -54,12 +56,19 @@ export type Batch = {
 import { checks, actionsGate } from "./ci";
 const active = ["awaiting", "checking", "merging", "closing"];
 const branch = (b: Batch) => "claude/stitch-" + b.id;
-export function resultError(b: Batch, c: any, verifiedPath?: string) {
+function resultCheck(
+  b: Batch,
+  c: any,
+  verifiedPath?: string,
+): { message: string; reason: BatchReason } | undefined {
   if (
     b.items.some((i) => i.paths.some(backendPath)) &&
     b.review?.model !== "opus"
   )
-    return "El backend requiere revisión con Opus.";
+    return {
+      message: "El backend requiere revisión con Opus.",
+      reason: { code: "backend_requires_opus" },
+    };
   const paths = new Set(b.items.flatMap((i) => i.paths));
   const lines = c.commit.message.split("\n");
   if (
@@ -69,27 +78,59 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
         b.session.replace(/^cse_/, "session_"),
     )
   )
-    return "La sesión de Claude no coincide.";
+    return {
+      message: "La sesión de Claude no coincide.",
+      reason: { code: "session_mismatch" },
+    };
   if (c.parents?.length !== 1 || c.parents[0].sha !== b.base_sha)
-    return "El commit no parte de la base esperada.";
-  if (lines[0] === "Stitch-Result: " + b.id + " blocked") return blockedReview;
+    return {
+      message: "El commit no parte de la base esperada.",
+      reason: { code: "unexpected_base" },
+    };
+  if (lines[0] === "Stitch-Result: " + b.id + " blocked")
+    return { message: blockedReview, reason: { code: "review_blocked" } };
   if (lines[0] !== "Stitch-Result: " + b.id + " ok")
-    return "El identificador o el resultado del lote no coincide.";
-  if (!c.files?.length) return "El resultado no incluye cambios.";
+    return {
+      message: "El identificador o el resultado del lote no coincide.",
+      reason: { code: "invalid_result_header" },
+    };
+  if (!c.files?.length)
+    return {
+      message: "El resultado no incluye cambios.",
+      reason: { code: "empty_result" },
+    };
   for (const f of c.files) {
     if (
       !paths.delete(f.filename) ||
       !reviewable(f.filename, b.repo) ||
       f.previous_filename
     )
-      return "Archivo inesperado o renombrado en el resultado.";
+      return {
+        message: "Archivo inesperado o renombrado en el resultado.",
+        reason: { code: "unexpected_file" },
+      };
     if (typeof f.patch !== "string")
-      return "Parche incompleto en " + f.filename;
+      return {
+        message: "Parche incompleto en " + f.filename,
+        reason: { code: "incomplete_patch", params: { path: f.filename } },
+      };
   }
   if (verifiedPath) paths.delete(verifiedPath);
-  if (paths.size) return "Faltan archivos del lote · " + [...paths].join(", ");
+  if (paths.size) {
+    const missing = [...paths];
+    return {
+      message: "Faltan archivos del lote · " + missing.join(", "),
+      reason: { code: "missing_files", params: { paths: missing } },
+    };
+  }
   if (!(c.stats?.total <= maxBatchLines))
-    return `Tamaño del cambio inválido o superior a ${maxBatchLines} líneas.`;
+    return {
+      message: `Tamaño del cambio inválido o superior a ${maxBatchLines} líneas.`,
+      reason: { code: "diff_too_large", params: { limit: maxBatchLines } },
+    };
+}
+export function resultError(b: Batch, c: any, verifiedPath?: string) {
+  return resultCheck(b, c, verifiedPath)?.message;
 }
 export function validResult(b: Batch, c: any) {
   return !resultError(b, c);
@@ -153,13 +194,15 @@ export class Worker {
       .all()
       .map((x) => JSON.parse(x.data) as Batch);
   }
-  save(b: Batch, state: string, msg = "") {
+  save(b: Batch, state: string, msg = "", reason?: BatchReason) {
     if (b.state === "waiting" && state !== "waiting") {
       delete b.recovery;
       delete b.recoveryChecked;
     }
     b.state = state;
     b.message = msg;
+    if (reason) b.reason = reason;
+    else delete b.reason;
     this.q.db.transaction(() => {
       this.q.db.run(
         "INSERT INTO batches VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
@@ -483,6 +526,10 @@ export class Worker {
             "Test equivalente verificado. Nuevo lote " +
               b.id.slice(0, 7) +
               " sobre develop actualizado.",
+            {
+              code: "superseded_equivalent_test",
+              params: { next: b.id.slice(0, 7) },
+            },
           );
         }
         this.save(b, "awaiting");
@@ -549,18 +596,22 @@ export class Worker {
       const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch(b));
       if (!ref) {
         if (this.controls.elapsed(b.repo, b.started) > 3600000)
-          this.save(b, "hold", "No result after 1h");
+          this.save(b, "hold", "No result after 1h", {
+            code: "result_timeout",
+          });
         return;
       }
       const c = await api("commits/" + ref.object.sha);
       if (!b.session)
-        return this.save(b, "hold", "Claude no confirmó el ID de sesión.");
-      const error = resultError(b, c, b.proof?.path);
-      if (error === blockedReview) {
+        return this.save(b, "hold", "Claude no confirmó el ID de sesión.", {
+          code: "missing_session_id",
+        });
+      const check = resultCheck(b, c, b.proof?.path);
+      if (check?.reason.code === "review_blocked") {
         b.reviewVerdict = "blocked";
-        return this.save(b, "hold", error);
+        return this.save(b, "hold", check.message, check.reason);
       }
-      if (error) {
+      if (check) {
         const returned = new Set(c.files?.map((f: any) => f.filename));
         const missing = b.items
           .flatMap((i) => i.paths)
@@ -571,13 +622,14 @@ export class Worker {
           !allowed(missing[0], b.repo) ||
           resultError(b, c, missing[0])
         )
-          return this.save(b, "hold", error);
+          return this.save(b, "hold", check.message, check.reason);
         const proof = await proveTest(b, missing[0], api);
         if (!proof)
           return this.save(
             b,
             "hold",
-            error + " · No se pudo demostrar equivalencia con develop.",
+            check.message + " · No se pudo demostrar equivalencia con develop.",
+            { code: "missing_files_unverified", params: { paths: missing } },
           );
         b.proof = proof;
         console.log("Verified equivalent test", b.id, proof.kind, proof.path);
@@ -587,6 +639,7 @@ export class Worker {
           b,
           "hold",
           "Cambió el test cuya equivalencia se había verificado.",
+          { code: "verified_test_changed" },
         );
       // Keep the validated verdict even if the inputs or CI later change.
       b.reviewVerdict = "ok";
@@ -603,9 +656,12 @@ export class Worker {
               b,
               "requeued",
               "Test equivalente verificado. Develop avanzó durante la revisión y el lote volverá a revisarse una vez.",
+              { code: "requeued_develop_advanced" },
             );
         }
-        return this.save(b, "hold", "Inputs changed");
+        return this.save(b, "hold", "Inputs changed", {
+          code: "inputs_changed",
+        });
       }
       b.head = c.sha;
       if (
@@ -618,6 +674,7 @@ export class Worker {
           b,
           "hold",
           "Revisado por Opus. Cambio de datos o de gran tamaño. Requiere inspección antes de integrar.",
+          { code: "inspection_required" },
         );
       const existing = await api(
         "pulls?state=all&head=franprince:" + branch(b),
@@ -657,7 +714,9 @@ export class Worker {
       (b.items.some((i) => i.paths.some(backendPath)) &&
         b.review?.model !== "opus")
     )
-      return this.save(b, "hold", "Se requiere inspección del backend.");
+      return this.save(b, "hold", "Se requiere inspección del backend.", {
+        code: "backend_inspection_required",
+      });
     const p = await api("pulls/" + b.pr);
     if (
       p.base.ref !== "develop" ||
@@ -665,10 +724,14 @@ export class Worker {
       p.head.ref !== branch(b) ||
       p.head.repo?.full_name !== name(b.repo)
     )
-      return this.save(b, "hold", "Candidate changed");
+      return this.save(b, "hold", "Candidate changed", {
+        code: "candidate_changed",
+      });
     if (p.merged) {
       if (!["closing", "merging"].includes(b.state))
-        return this.save(b, "hold", "Externally merged");
+        return this.save(b, "hold", "Externally merged", {
+          code: "externally_merged",
+        });
       this.save(b, "closing");
       for (const i of b.items)
         if (eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
@@ -676,18 +739,22 @@ export class Worker {
       return this.save(b, "done");
     }
     if (p.state !== "open" || p.draft || !(await this.fresh(b, api)))
-      return this.save(b, "hold", "Candidate or inputs stale");
+      return this.save(b, "hold", "Candidate or inputs stale", {
+        code: "candidate_or_inputs_stale",
+      });
     if (
       b.state !== "retryQueued" &&
       b.state !== "waiting" &&
       this.controls.elapsed(b.repo, b.started) > 7200000
     )
-      return this.save(b, "hold", "CI timeout");
+      return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     let verdict;
     if (b.repo === "nihongo-renshuu") {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
       if (runs.total_count > 100)
-        return this.save(b, "hold", "Too many checks");
+        return this.save(b, "hold", "Too many checks", {
+          code: "too_many_checks",
+        });
       verdict = status(b.repo, runs.check_runs);
       if (
         verdict === "failed" &&
@@ -698,27 +765,37 @@ export class Worker {
             x.conclusion === "failure",
         )
       )
-        return this.save(b, "hold", "External or infrastructure failure");
+        return this.save(b, "hold", "External or infrastructure failure", {
+          code: "external_ci_failure",
+        });
     } else {
       verdict = await actionsGate(
         { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
         api,
       );
       if (verdict === "blocked")
-        return this.save(b, "hold", "Required CI unavailable");
+        return this.save(b, "hold", "Required CI unavailable", {
+          code: "required_ci_unavailable",
+        });
     }
     if (verdict === "failed") {
-      if (b.attempt >= 2) return this.save(b, "hold", "CI failed twice");
+      if (b.attempt >= 2)
+        return this.save(b, "hold", "CI failed twice", {
+          code: "ci_failed_twice",
+        });
       try {
         reviewCredentials(b.repo, "opus", this.env);
       } catch {
-        return this.save(b, "hold", "Missing Opus routine");
+        return this.save(b, "hold", "Missing Opus routine", {
+          code: "missing_opus_routine",
+        });
       }
       if (!allowRetry || !this.budget(participants).order.includes(b.repo))
         return this.save(
           b,
           "retryQueued",
           "Falló el CI. La corrección con Opus espera el turno del proyecto.",
+          { code: "ci_retry_queued" },
         );
       this.save(b, "superseded");
       await this.launch(
@@ -744,30 +821,39 @@ export class Worker {
           b,
           "hold",
           "Cambió el estado del CI durante la espera. Revisar el PR.",
+          { code: "ci_state_changed" },
         );
       return;
     }
     if (await changesRequested(api, b.pr!))
-      return this.save(b, "hold", "Review required");
+      return this.save(b, "hold", "Review required", {
+        code: "review_required",
+      });
     if (!(await this.fresh(b, api)))
-      return this.save(b, "hold", "Inputs changed");
+      return this.save(b, "hold", "Inputs changed", { code: "inputs_changed" });
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,
       merge_method: "squash",
     });
     if (m.merged) this.save(b, "closing");
-    else this.save(b, "hold", "Merge declined");
+    else this.save(b, "hold", "Merge declined", { code: "merge_declined" });
   }
   async recover(b: Batch, proof: TestProof) {
     const api = this.client(b.repo);
+    const recoverableReason =
+      b.reason?.code === "missing_files" ||
+      b.reason?.code === "missing_files_unverified";
+    const legacyRecoverable =
+      !b.reason &&
+      (b.message === "Blocked or unexpected result" ||
+        !!b.message?.startsWith("Faltan archivos del lote"));
     if (
       b.state !== "hold" ||
       b.pr ||
       !b.session ||
       b.attempt !== 1 ||
-      (b.message !== "Blocked or unexpected result" &&
-        !b.message?.startsWith("Faltan archivos del lote")) ||
+      (!recoverableReason && !legacyRecoverable) ||
       !allowed(proof.path, b.repo)
     )
       return;
@@ -789,6 +875,7 @@ export class Worker {
       "El test " +
         proof.path +
         " ya contenía el cambio. Se verificó su equivalencia. Pendiente de revisión sobre develop actualizado.",
+      { code: "requeued_equivalent_test", params: { path: proof.path } },
     );
   }
   async tick(enabled: Repo[], participants = enabled) {
@@ -845,7 +932,7 @@ export class Worker {
         (a, b) => (a.recoveryChecked ?? 0) - (b.recoveryChecked ?? 0),
       )[0];
       b.recoveryChecked = Date.now();
-      this.save(b, "waiting", b.message);
+      this.save(b, "waiting", b.message, b.reason);
       try {
         if (!b.pr) {
           const api = this.client(b.repo);
@@ -855,7 +942,7 @@ export class Worker {
               changed = true;
           }
           if (changed) {
-            this.save(b, "hold", "Inputs changed");
+            this.save(b, "hold", "Inputs changed", { code: "inputs_changed" });
           } else {
             const refs = await api("git/matching-refs/heads/" + branch(b));
             if (refs.some((x: any) => x.ref === "refs/heads/" + branch(b))) {
@@ -918,6 +1005,7 @@ export class Worker {
             b,
             "hold",
             "Cambió un PR o el test revisado. Se requiere otra inspección.",
+            { code: "recovery_inputs_changed" },
           );
           continue;
         }
