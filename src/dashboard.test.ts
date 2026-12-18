@@ -26,11 +26,12 @@ function setup(owner = "42") {
     path: string,
     body?: Record<string, string>,
     from = origin,
+    extraHeaders: Record<string, string> = {},
   ) {
     const r = await panel.handle(
       new Request(origin + "/dashboard" + path, {
         method: body ? "POST" : "GET",
-        headers: { cookie, origin: from },
+        headers: { cookie, origin: from, ...extraHeaders },
         body: body ? new URLSearchParams(body) : undefined,
       }),
     );
@@ -61,25 +62,32 @@ test("private data and manual releases require authentication, same origin and C
   const page = await response.text();
   const csrf = page.match(/name="csrf" value="([a-f0-9]+)"/)![1];
   const data = { csrf, repo, confirm: repo };
-  expect((await send("/release", data, "null")).status).toBe(403);
+  const invalidOrigin = await send("/release", data, "null");
+  expect(invalidOrigin.status).toBe(403);
+  expect(await invalidOrigin.text()).toContain('href="/dashboard"');
   expect((await send("/release", data, "https://example.org")).status).toBe(
     403,
   );
-  expect((await send("/release", { ...data, csrf: "bad" })).status).toBe(403);
-  expect(
-    (
-      await send("/release", {
-        ...data,
-        repo: "spoty-stats",
-        confirm: "spoty-stats",
-      })
-    ).status,
-  ).toBe(400);
+  const badCsrf = await send("/release", { ...data, csrf: "bad" });
+  expect(badCsrf.status).toBe(403);
+  expect(await badCsrf.text()).toContain('href="/dashboard"');
+  const invalidRepo = await send("/release", {
+    ...data,
+    repo: "spoty-stats",
+    confirm: "spoty-stats",
+  });
+  expect(invalidRepo.status).toBe(400);
+  const invalidRepoHtml = await invalidRepo.text();
+  expect(invalidRepoHtml).toContain("Proyecto no habilitado");
+  expect(invalidRepoHtml).toContain('href="/dashboard"');
   expect(panel.releases.list().length).toBe(0);
   expect((await send("/release", data)).headers.get("location")).toContain(
     "queued",
   );
-  expect((await send("/release", data)).status).toBe(403);
+  // Session-scoped CSRF stays valid across consecutive requests in the same session.
+  expect((await send("/release", data)).headers.get("location")).toContain(
+    "busy",
+  );
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
 test("updated refs, reviews and rejected PRs use independent signals", () => {
@@ -351,8 +359,12 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect(wake).toBe(0);
   expect((await send("/worker", { ...save, csrf })).status).toBe(303);
   expect(wake).toBe(1);
-  expect((await send("/worker", { ...save, csrf })).status).toBe(403);
+  // Replaying an outdated revision with the same session-scoped CSRF returns stale instead of 403.
+  expect(
+    (await send("/worker", { ...save, csrf })).headers.get("location"),
+  ).toContain("stale");
   const updated = await state();
+  expect(updated.csrf).toBe(csrf);
   expect(updated.quota).toMatchObject({
     revision: 1,
     limit: 100,
@@ -364,11 +376,6 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(
     updated.quota,
   );
-  expect(
-    (await send("/worker", { ...save, csrf: updated.csrf })).headers.get(
-      "location",
-    ),
-  ).toContain("stale");
   expect(
     (
       await send("/worker", {
@@ -460,4 +467,173 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(r.headers.get("cache-control")).toContain("no-store");
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
+});
+
+test("JSON fetch mutations return snapshots, preserve session CSRF, report conflicts, and handle expired sessions", async () => {
+  const { panel, send, login } = setup();
+  const acceptJson = { accept: "application/json" };
+  let wake = 0;
+  panel.wake = () => {
+    wake++;
+  };
+
+  // Expired/missing session returns 401 JSON for fetch mutations.
+  const unauth = await send("/worker", { action: "pause", revision: "0" }, origin, acceptJson);
+  expect(unauth.status).toBe(401);
+  expect(unauth.headers.get("content-type")).toContain("application/json");
+
+  await login();
+  const initial = await (await send("/data")).json();
+  const csrf = initial.csrf;
+
+  // Invalid worker mutation returns 400 JSON with error text and snapshot.
+  const invalidWorker = await send(
+    "/worker",
+    { action: "save", limit: "0", batchSize: "3", revision: "0", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(invalidWorker.status).toBe(400);
+  expect(invalidWorker.headers.get("content-type")).toContain("application/json");
+  expect(await invalidWorker.json()).toMatchObject({
+    result: "invalid",
+    error: "Límites inválidos",
+    snapshot: { csrf, quota: { revision: 0 } },
+  });
+
+  // Valid worker mutation returns 200 JSON with updated snapshot and stable CSRF.
+  const saved = await send(
+    "/worker",
+    { action: "resume", limit: "50", batchSize: "4", revision: "0", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(saved.status).toBe(200);
+  expect(wake).toBe(1);
+  const savedBody = await saved.json();
+  expect(savedBody).toMatchObject({
+    result: "resume",
+    snapshot: {
+      csrf,
+      quota: { revision: 1, limit: 50, batchSize: 4, paused: false },
+    },
+  });
+
+  // Stale revision returns 409 JSON with the latest server snapshot.
+  const stale = await send(
+    "/worker",
+    { action: "save", limit: "25", batchSize: "2", revision: "0", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({
+    result: "stale",
+    snapshot: {
+      csrf,
+      quota: { revision: 1, limit: 50, batchSize: 4 },
+    },
+  });
+
+  // Pause repo and verify release returns 409 blocked JSON with snapshot.
+  const stopped = await send(
+    "/worker",
+    { action: "stop", scope: repo, revision: "1", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(stopped.status).toBe(200);
+  expect((await stopped.json()).snapshot.stopped).toEqual([repo]);
+
+  const blocked = await send(
+    "/release",
+    { repo, confirm: repo, csrf },
+    origin,
+    acceptJson,
+  );
+  expect(blocked.status).toBe(409);
+  expect(await blocked.json()).toMatchObject({
+    result: "blocked",
+    snapshot: { csrf, stopped: [repo] },
+  });
+
+  // Resume repo, enqueue release (queued), then enqueue again (busy) with same session CSRF.
+  const resumed = await send(
+    "/worker",
+    { action: "start", scope: repo, revision: "2", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(resumed.status).toBe(200);
+  expect(wake).toBe(2);
+
+  const queued = await send(
+    "/release",
+    { repo, confirm: repo, csrf },
+    origin,
+    acceptJson,
+  );
+  expect(queued.status).toBe(200);
+  expect(await queued.json()).toMatchObject({
+    result: "queued",
+    snapshot: {
+      csrf,
+      releases: [expect.objectContaining({ repo, state: "queued" })],
+    },
+  });
+
+  const busy = await send(
+    "/release",
+    { repo, confirm: repo, csrf },
+    origin,
+    acceptJson,
+  );
+  expect(busy.status).toBe(200);
+  expect(await busy.json()).toMatchObject({
+    result: "busy",
+    snapshot: { csrf },
+  });
+
+  // Invalid release project returns 400 JSON with error and snapshot.
+  const invalidRelease = await send(
+    "/release",
+    { repo: "spoty-stats", confirm: "spoty-stats", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(invalidRelease.status).toBe(400);
+  expect(await invalidRelease.json()).toMatchObject({
+    result: "invalid",
+    error: "Proyecto no habilitado",
+    snapshot: { csrf },
+  });
+
+  // Bad CSRF still returns 403 JSON.
+  const badCsrf = await send(
+    "/release",
+    { repo, confirm: repo, csrf: "wrong" },
+    origin,
+    acceptJson,
+  );
+  expect(badCsrf.status).toBe(403);
+  expect(badCsrf.headers.get("content-type")).toContain("application/json");
+
+  // Non-JSON worker validation error returns styled gatePage HTML with link to /dashboard.
+  const htmlInvalid = await send("/worker", {
+    action: "save",
+    limit: "0",
+    revision: "3",
+    csrf,
+  });
+  expect(htmlInvalid.status).toBe(400);
+  const html = await htmlInvalid.text();
+  expect(html).toContain("Límites inválidos");
+  expect(html).toContain('href="/dashboard"');
+  expect(html).toContain('class="gate"');
+
+  // Logout remains a full-page 303 redirect and invalidates the session.
+  expect((await send("/logout", { csrf })).status).toBe(303);
+  expect(
+    (await send("/worker", { action: "pause", revision: "3", csrf }, origin, acceptJson)).status,
+  ).toBe(401);
 });

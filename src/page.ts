@@ -17,6 +17,16 @@ export function loginPage(error: boolean) {
   );
 }
 
+export function errorPage(title: string, heading: string, message: string) {
+  return gatePage(
+    title,
+    `<h1>${heading}</h1>
+    <p role="alert">${message}</p>
+    <a class="btn primary" href="/dashboard">Volver al panel →</a>`,
+    '<a href="/">← Estado del servicio</a>',
+  );
+}
+
 const navigation = `<nav aria-label="Panel">
   <a href="#resumen">${icon("dashboard")}Resumen</a>
   <a href="#prs">${icon("pull")}Pull requests</a>

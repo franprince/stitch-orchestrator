@@ -866,8 +866,10 @@ function pauseControls() {
     form.append(div("flex", span("", title), control));
   }
   form.onsubmit = (event) => {
-    if (!event.submitter) return event.preventDefault();
+    event.preventDefault();
+    if (!event.submitter) return;
     action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
+    void submitMutation(form, event.submitter, "worker");
   };
   return form;
 }
@@ -921,11 +923,21 @@ function reviewControls() {
     actions.querySelector('[value="resume"]').title = "Primero reanudá el orquestador";
   }
   form.append(hint, actions, el("p", "", "Auto reparte el cupo entre los proyectos. Un 0 pausa ese repo. La pausa frena nuevas revisiones y conserva los lotes en curso y las releases."));
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    const submitter = event.submitter || form.querySelector('button[type="submit"]:not(:disabled)');
+    if (!submitter) return;
+    void submitMutation(form, submitter, "worker");
+  };
   return form;
 }
-function healthDetail() {
+function healthDetail(feedback = null) {
+  const status = feedback
+    ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
+    : [];
   showDetail(
     "Estado del servicio",
+    ...status,
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
     ...(data.stopped ? [
       button("text-link", "Editar límites de revisión", () => {
@@ -1015,6 +1027,105 @@ function notice(message, bad = false) {
   $("notice").classList.toggle("bad", bad);
   $("notice").firstElementChild.textContent = message;
 }
+function syncCsrf(csrf) {
+  if (!csrf) return;
+  for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = csrf;
+}
+function workerFeedback(result, fallback = "") {
+  const messages = {
+    save: "Límites guardados. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
+    resume: "Revisiones reanudadas. " + (data.quota.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
+    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
+    start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
+    stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
+    blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
+    stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
+  };
+  if (Object.hasOwn(messages, result)) {
+    return { message: messages[result], bad: result === "stale" || result === "blocked" };
+  }
+  return fallback ? { message: fallback, bad: true } : null;
+}
+function releaseFeedback(result) {
+  return {
+    message:
+      result === "queued"
+        ? "Release en cola. El worker la procesará en el próximo ciclo."
+        : "Ya hay una release pendiente para ese proyecto.",
+    bad: result !== "queued",
+  };
+}
+async function submitMutation(form, submitter, kind) {
+  if (form.dataset.busy === "1") return;
+  const body = new URLSearchParams();
+  for (const [name, value] of new FormData(form, submitter || undefined)) body.append(name, String(value));
+  const controls = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
+  const previous = controls.map((control) => control.disabled);
+  let refreshedModal = false;
+  form.dataset.busy = "1";
+  for (const control of controls) control.disabled = true;
+  try {
+    const res = await fetch(form.getAttribute("action"), {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status === 401) {
+      location.replace("/dashboard");
+      return;
+    }
+    const payload = res.headers.get("content-type")?.includes("application/json")
+      ? await res.json()
+      : null;
+    if (payload?.snapshot) {
+      data = payload.snapshot;
+      syncCsrf(data.csrf);
+      display();
+    }
+    if (kind === "worker") {
+      const feedback = workerFeedback(
+        payload?.result,
+        payload?.error || (res.ok ? "" : "No se pudieron guardar los cambios. Intentá de nuevo."),
+      );
+      if (feedback) notice(feedback.message, feedback.bad);
+      if ($("detail").open) healthDetail(feedback);
+      return;
+    }
+    if (payload?.result === "queued" || payload?.result === "busy") {
+      $("modal").close();
+      const feedback = releaseFeedback(payload.result);
+      notice(feedback.message, feedback.bad);
+      return;
+    }
+    const message =
+      workerFeedback(payload?.result)?.message ||
+      payload?.error ||
+      "No se pudo crear la release. Intentá de nuevo.";
+    if (payload?.snapshot) {
+      confirmRepo();
+      refreshedModal = true;
+    }
+    $("warning").textContent = message;
+    notice(message, true);
+  } catch {
+    const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
+    notice(message, true);
+    if (kind === "worker" && $("detail").open) healthDetail({ message, bad: true });
+    if (kind === "release" && $("modal").open) $("warning").textContent = message;
+  } finally {
+    delete form.dataset.busy;
+    if (form.isConnected && !refreshedModal) {
+      controls.forEach((control, index) => {
+        control.disabled = previous[index];
+      });
+    }
+  }
+}
 let refreshing = false;
 async function refresh() {
   if (refreshing || document.hidden || document.querySelector("dialog[open]")) return;
@@ -1028,12 +1139,10 @@ async function refresh() {
     }
     if (!res.ok) throw Error();
     const fresh = await res.json();
-    if (fresh.csrf !== data.csrf) {
-      location.reload();
-      return;
-    }
+    const csrfChanged = fresh.csrf !== data.csrf;
     const focused = document.activeElement;
     data = fresh;
+    if (csrfChanged) syncCsrf(data.csrf);
     display();
     // A live update should not drop keyboard focus from a row or chart.
     if (!focused.isConnected) {
@@ -1054,7 +1163,7 @@ async function refresh() {
   }
 }
 for (const repo of data.repos) $("repo").add(new Option(repo, repo));
-$("worker").onclick = healthDetail;
+$("worker").onclick = () => healthDetail();
 $("refresh").onclick = () => refresh();
 $("repo").onchange = () => {
   page = 0;
@@ -1067,8 +1176,9 @@ $("new").onclick = () => {
   $("modal").showModal();
 };
 $("cancel").onclick = () => $("modal").close();
-$("modal").querySelector("form").onsubmit = () => {
-  $("submit").disabled = true;
+$("modal").querySelector("form").onsubmit = (event) => {
+  event.preventDefault();
+  void submitMutation(event.currentTarget, event.submitter || $("submit"), "release");
 };
 for (const b of document.querySelectorAll("dialog .dismiss")) b.onclick = () => b.closest("dialog").close();
 for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => $("help").showModal();
@@ -1164,26 +1274,14 @@ document.addEventListener("keydown", (event) => {
 });
 const workerResult = new URLSearchParams(location.search).get("worker");
 if (workerResult) {
-  const messages = {
-    save: "Límites guardados. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
-    resume: "Revisiones reanudadas. " + (data.quota.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
-    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
-    start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
-    stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
-    blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
-    stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
-  };
-  if (Object.hasOwn(messages, workerResult)) notice(messages[workerResult], workerResult === "stale" || workerResult === "blocked");
+  const feedback = workerFeedback(workerResult);
+  if (feedback) notice(feedback.message, feedback.bad);
   history.replaceState(null, "", "/dashboard" + location.hash);
 }
 const result = new URLSearchParams(location.search).get("release");
 if (result) {
-  notice(
-    result === "queued"
-      ? "Release en cola. El worker la procesará en el próximo ciclo."
-      : "Ya hay una release pendiente para ese proyecto.",
-    result !== "queued",
-  );
+  const feedback = releaseFeedback(result);
+  notice(feedback.message, feedback.bad);
   history.replaceState(null, "", "/dashboard" + location.hash);
 }
 display();
