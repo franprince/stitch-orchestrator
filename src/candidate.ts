@@ -176,7 +176,8 @@ export async function inspectSource(
   const lines = p.additions + p.deletions;
   const limit = sizeLimit(p.changed_files, lines);
   if (limit) return limit;
-  const files = await api("pulls/" + pr + "/files?per_page=100");
+  const files: { filename: string; patch?: string; status?: string }[] =
+    await api("pulls/" + pr + "/files?per_page=100");
   const scope = sourceScope(r, p.changed_files, lines, files);
   if (scope.status === "waiting" || scope.status === "sensitive") return scope;
   const paths: string[] = files.map((f) => f.filename);

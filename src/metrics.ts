@@ -166,6 +166,11 @@ export function batchSummaries(history: Batch[]) {
         : undefined,
     previous_pr: batch.previous_pr,
     manual: batch.manual,
+    astra:
+      batch.astra &&
+      (batch.astra.interrupted
+        ? "manual"
+        : (batch.astra.proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
@@ -242,10 +247,13 @@ export class Metrics {
       .sort((a, b) => b.updated.localeCompare(a.updated));
   }
   markMerged(row: Row) {
+    this.markClosed(row, "MERGED");
+  }
+  markClosed(row: Row, state: "CLOSED" | "MERGED" = "CLOSED") {
     this.db.run(
-      `UPDATE metrics SET data=json_set(data,'$.state','MERGED','$.updated',?)
+      `UPDATE metrics SET data=json_set(data,'$.state',?,'$.updated',?)
        WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
-      [new Date().toISOString(), row.repo, row.num, row.sha],
+      [state, new Date().toISOString(), row.repo, row.num, row.sha],
     );
   }
   async sync(
