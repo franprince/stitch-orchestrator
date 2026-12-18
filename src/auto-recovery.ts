@@ -90,6 +90,30 @@ export function recoverable(b: Batch) {
   );
 }
 
+// Isolation and escalation add nothing if Opus already blocked this PR
+// alone against the same base. A manual request can still retry it.
+export async function unchangedOpusBlock(
+  api: API,
+  b: Batch,
+  sha: string,
+  base?: string,
+): Promise<Resolution | undefined> {
+  if (
+    b.message === blockedReview &&
+    b.review?.model === "opus" &&
+    b.items.length === 1 &&
+    b.items[0].head_sha === sha &&
+    b.base_sha === (base ?? (await api("branches/develop")).commit.sha)
+  )
+    return {
+      pr: b.items[0].pr,
+      sha,
+      status: "waiting",
+      reason:
+        "Opus ya bloqueó este PR por separado. Se espera un cambio en el PR o en develop, o una revisión manual.",
+    };
+}
+
 async function assess(
   api: API,
   b: Batch,
@@ -155,6 +179,8 @@ async function assess(
       status: "waiting",
       reason: "GitHub registra cambios solicitados.",
     };
+  const blocked = await unchangedOpusBlock(api, b, sha);
+  if (blocked) return blocked;
   return {
     pr,
     sha,

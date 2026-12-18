@@ -25,6 +25,12 @@ import {
   type ReviewCall,
 } from "./primary-review";
 import { runCLI } from "./review-cli";
+import {
+  advanceCloud,
+  reviewsUnchanged,
+  type CloudState,
+  type CloudBatch,
+} from "./cloud-review";
 
 import {
   eligible,
@@ -40,6 +46,7 @@ import {
   resolveBatch,
   recoveryState,
   recheckExisting,
+  unchangedOpusBlock,
   type Resolution,
 } from "./auto-recovery";
 export { allowed, eligible } from "./candidate";
@@ -50,6 +57,7 @@ export type Batch = {
   items: Item[];
   review?: ReturnType<typeof classifyReview>;
   primaryReviews?: PrimaryReview[];
+  cloud?: CloudState;
   reviewVerdict?: "ok" | "blocked";
   attempt: number;
   started: number;
@@ -412,6 +420,11 @@ export class Worker {
     )
       return reject("GitHub registra cambios solicitados.");
     const base_sha = (await api("branches/develop")).commit.sha;
+    // The recovery may have been queued before a restart or a base change.
+    if (parent && !manual) {
+      const blocked = await unchangedOpusBlock(api, parent, sha, base_sha);
+      if (blocked) return this.recordRecovery(parent, [blocked]);
+    }
     const latest = await api("pulls/" + num);
     if (!eligible(latest, repo, sha)) return reject(stale);
     if (manual && latest.labels?.some(rejectionLabel))
@@ -520,32 +533,79 @@ export class Worker {
     );
   }
 
-  // CLI decisions apply to individual immutable PRs. A positive review is
+  // Primary decisions apply to individual immutable PRs. A positive review is
   // never a substitute for the integrator's correlated commit or the CI gate.
   private async reviewSources(b: Batch) {
     const api = this.client(b.repo);
     const reviews = b.primaryReviews!;
+    // A second poll may have resumed the same persisted request. Only the
+    // holder of the current snapshot can reserve the next external action.
+    const superseded = Symbol();
+    let snapshot = JSON.stringify(b);
+    const checkpoint = (state: string, message = "") => {
+      if (!b.cloud) return this.save(b, state, message);
+      this.q.db
+        .transaction(() => {
+          const row = this.q.db
+            .query<{ data: string }, [string]>(
+              "SELECT data FROM batches WHERE id=?",
+            )
+            .get(b.id);
+          if (row?.data !== snapshot) throw superseded;
+          this.save(b, state, message);
+          snapshot = JSON.stringify(b);
+        })
+        .immediate();
+    };
     const stopped = () =>
       this.controls.stopped(b.repo) || this.controls.read().paused;
     try {
-      for (const item of b.items) {
-        const source = await fromGitHub(api, b.repo, b.base_sha, item);
-        const review = await reviewPR(
-          source,
-          (model, input) => {
-            if (stopped()) throw Error("paused");
-            return this.cli(model, input);
-          },
-          b.attempt,
-        );
-        reviews.push(review);
-        this.save(b, "awaiting");
-      }
+      if (b.cloud) {
+        if (stopped()) return false;
+        if (this.controls.elapsed(b.repo, b.started) > 3600000) {
+          checkpoint(
+            "hold",
+            "Sin veredicto remoto verificable después de una hora. Revisar manualmente.",
+          );
+          return false;
+        }
+        const beforeSend = async () => {
+          if (
+            reviewMode(b.repo, this.env) !== "github" ||
+            !(await this.fresh(b, api)) ||
+            stopped()
+          )
+            throw Error("Revisión interrumpida");
+        };
+        await beforeSend();
+        if (
+          !(await advanceCloud(b as CloudBatch, {
+            api,
+            request: this.request,
+            env: this.env,
+            beforeSend,
+            save: () => checkpoint("awaiting"),
+          }))
+        )
+          return false;
+      } else
+        for (const item of b.items) {
+          const source = await fromGitHub(api, b.repo, b.base_sha, item);
+          const review = await reviewPR(
+            source,
+            (model, input) => {
+              if (stopped()) throw Error("paused");
+              return this.cli(model, input);
+            },
+            b.attempt,
+          );
+          reviews.push(review);
+          this.save(b, "awaiting");
+        }
       const blocked = reviews.filter((r) => r.verdict === "blocked");
       if (blocked.length) {
         b.reviewVerdict = "blocked";
-        this.save(
-          b,
+        checkpoint(
           "hold",
           "Opus confirmó el bloqueo de " +
             blocked.map((r) => "#" + r.pr).join(", ") +
@@ -554,23 +614,30 @@ export class Worker {
         return false;
       }
       if (reviews.some((r) => r.verdict !== "ok")) {
-        this.save(b, "hold", "Revisión pendiente de comprobación manual.");
+        checkpoint("hold", "Revisión pendiente de comprobación manual.");
         return false;
       }
+      if (!(await reviewsUnchanged(b, api))) throw Error("Cambió la revisión");
       if (!(await this.fresh(b, api))) {
-        this.save(b, "hold", "Inputs changed");
+        checkpoint("hold", "Inputs changed");
         return false;
       }
       if (stopped()) throw Error("paused");
+      if (b.cloud) {
+        b.cloud.phase = "sending";
+        checkpoint("awaiting");
+      }
       return true;
-    } catch {
+    } catch (error) {
+      if (error === superseded) return false;
       // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
-      this.save(
-        b,
+      checkpoint(
         "hold",
         stopped()
           ? "Revisión interrumpida por una pausa."
-          : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
+          : b.cloud
+            ? "No se pudo verificar la revisión remota. Revisar manualmente."
+            : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
       );
       return false;
     }
@@ -599,22 +666,20 @@ export class Worker {
       b.manual && !previous_pr && !b.recoveredFrom
         ? { repo: b.repo, num: b.items[0].pr, sha: b.items[0].head_sha }
         : undefined;
-    let credentials;
+    const mode = reviewMode(b.repo, this.env);
     try {
-      credentials = reviewCredentials(b.repo, b.review.model, this.env);
+      reviewCredentials(b.repo, b.review.model, this.env);
     } catch (error) {
       if (request)
         this.requests.reject(request, "Falta configurar la rutina de Claude.");
       throw error;
     }
-    const { id, token } = credentials;
-    if (
-      reviewMode(b.repo, this.env) === "codex" &&
-      !b.items.some(inspectionOnly)
-    )
+    if (mode !== "routine" && !b.items.some(inspectionOnly)) {
       b.primaryReviews = [];
+      if (mode === "github") b.cloud = { phase: "review", jobs: [] };
+    }
     console.log(
-      b.primaryReviews ? "CLI review · integration routine" : "Review",
+      b.primaryReviews ? mode + " review · integration routine" : "Review",
       b.repo,
       b.id,
       b.review.model,
@@ -641,7 +706,12 @@ export class Worker {
         this.save(b, "awaiting");
       })
       .immediate();
+    await this.continueReview(b);
+  }
+
+  private async continueReview(b: Batch) {
     if (b.primaryReviews && !(await this.reviewSources(b))) return;
+    const { id, token } = reviewCredentials(b.repo, b.review!.model, this.env);
     const text = JSON.stringify({
       mode: "batch",
       repository: name(b.repo),
@@ -650,7 +720,7 @@ export class Worker {
       id: b.id,
       items: b.items.map(({ pr, head_sha }) => ({ pr, head_sha })),
       attempt: b.attempt,
-      previous_pr,
+      previous_pr: b.previous_pr,
       ...(b.primaryReviews
         ? {
             primary_review: b.primaryReviews.map((r) => ({
@@ -687,9 +757,12 @@ export class Worker {
     );
     if (!res.ok) throw Error("Claude HTTP " + res.status);
     const session = (await res.json()).claude_code_session_id;
-    if (typeof session === "string" && /^(cse|session)_\w+$/.test(session)) {
+    if (typeof session === "string" && /^(cse|session)_[\w-]+$/.test(session)) {
       b.session = session;
+      if (b.cloud) b.cloud.phase = "integration";
       this.save(b, "awaiting");
+    } else if (b.cloud) {
+      this.save(b, "hold", "Claude no confirmó el ID de sesión.");
     }
   }
   async fresh(b: Batch, api: API) {
@@ -703,7 +776,8 @@ export class Worker {
     for (const i of b.items) {
       const source = await api("pulls/" + i.pr);
       if (!eligible(source, b.repo, i.head_sha)) return false;
-      if (b.manual && source.labels?.some(rejectionLabel)) return false;
+      if ((b.cloud || b.manual) && source.labels?.some(rejectionLabel))
+        return false;
       if (
         (b.isolatedFrom || b.manual) &&
         (await changesRequested(api, i.pr, {
@@ -712,12 +786,21 @@ export class Worker {
       )
         return false;
     }
-    return true;
+    return b.cloud?.phase === "integration" ? reviewsUnchanged(b, api) : true;
   }
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
     if (this.controls.stopped(b.repo)) return;
     const api = this.client(b.repo);
     if (b.state === "awaiting") {
+      if (b.cloud && b.cloud.phase !== "integration") {
+        if (b.cloud.phase === "sending")
+          return this.save(
+            b,
+            "hold",
+            "Envío remoto sin confirmar. Revisar antes de repetir.",
+          );
+        return this.continueReview(b);
+      }
       const refs = await api("git/matching-refs/heads/" + branch(b));
       const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch(b));
       if (!ref) {
