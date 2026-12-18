@@ -1,0 +1,38 @@
+--- a/.github/workflows/checks.yml
++++ b/.github/workflows/checks.yml
+@@ -6,2 +6,3 @@
+     branches: [develop, main]
++    types: [opened, synchronize, reopened, labeled]
+   push:
+@@ -20,3 +21,6 @@
+   verify:
+-    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
++    if: >-
++      ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
++      && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
++      && github.event.pull_request.head.repo.full_name == github.repository) }}
+     name: Verify
+@@ -44,3 +48,6 @@
+   audit:
+-    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
++    if: >-
++      ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
++      && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
++      && github.event.pull_request.head.repo.full_name == github.repository) }}
+     name: Security audit
+@@ -64,3 +71,6 @@
+   integration:
+-    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
++    if: >-
++      ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
++      && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
++      && github.event.pull_request.head.repo.full_name == github.repository) }}
+     name: Integration tests
+@@ -99,3 +109,6 @@
+   docker:
+-    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
++    if: >-
++      ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
++      && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
++      && github.event.pull_request.head.repo.full_name == github.repository) }}
+     name: Container image

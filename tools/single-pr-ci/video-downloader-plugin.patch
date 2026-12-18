@@ -1,0 +1,14 @@
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -4,2 +4,3 @@
+     branches: [develop, main]
++    types: [opened, synchronize, reopened, labeled]
+   push:
+@@ -17,3 +18,6 @@
+     name: Koma tests
+-    if: ${{ !startsWith(github.head_ref, 'stitch/') }}
++    if: >-
++      ${{ !startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled'
++      && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop'
++      && github.event.pull_request.head.repo.full_name == github.repository) }}
+     runs-on: ubuntu-24.04
