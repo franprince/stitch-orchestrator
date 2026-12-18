@@ -352,3 +352,83 @@ test("nodes omitting updatedAt do not falsely trigger cutoff", async () => {
   expect(metrics.rows()).toHaveLength(1);
   expect(metrics.rows()[0]).toMatchObject({ num: 12, sha: "sha-12" });
 });
+
+test("incremental sync refreshes older open PRs when conflict status changes without touching updatedAt", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const olderUpdated = new Date(baseTime - 3_600_000).toISOString();
+  const openPR1 = makePR(41, {
+    updatedAt: olderUpdated,
+    headRefOid: "sha-41",
+    mergeable: "MERGEABLE",
+  });
+  const openPR2 = makePR(42, {
+    updatedAt: olderUpdated,
+    headRefOid: "sha-42",
+    mergeable: "MERGEABLE",
+  });
+
+  // Initial backfill stores both open PRs with conflict: false
+  await metrics.sync(repo, (async () =>
+    pageResponse([openPR1, openPR2], false, null)) as unknown as typeof fetch);
+  expect(metrics.rows().map((r) => ({ num: r.num, conflict: r.conflict }))).toEqual([
+    { num: 41, conflict: false },
+    { num: 42, conflict: false },
+  ]);
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [
+    repo,
+    new Date(baseTime).toISOString(),
+  ]);
+
+  const tracker = trackDbWrites(db);
+  const calls: { openOnly: boolean; first: number; after: string | null }[] = [];
+
+  await metrics.sync(repo, (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    const openOnly = body.query.includes("states:[OPEN]");
+    calls.push({
+      openOnly,
+      first: body.variables.first,
+      after: body.variables.after,
+    });
+    if (!openOnly) {
+      // Page 1 hits a stale node before reaching the older open PRs
+      return pageResponse(
+        [
+          makePR(90, {
+            state: "MERGED",
+            updatedAt: new Date(baseTime - 600_000).toISOString(),
+          }),
+        ],
+        true,
+        "cursor-1",
+      );
+    }
+    // openOnly pass returns both open PRs: #41 now conflicts (same updatedAt/sha), #42 unchanged
+    return pageResponse(
+      [
+        makePR(41, {
+          updatedAt: olderUpdated,
+          headRefOid: "sha-41",
+          mergeable: "CONFLICTING",
+        }),
+        openPR2,
+      ],
+      false,
+      null,
+    );
+  }) as unknown as typeof fetch);
+
+  expect(calls).toEqual([
+    { openOnly: false, first: 10, after: null },
+    { openOnly: true, first: 50, after: null },
+  ]);
+  // Only #41 changed conflict status; #42 was skipped
+  expect(tracker.metricsWrites).toBe(1);
+  expect(tracker.fetchedWrites).toBe(1);
+  const rowsByNum = new Map(metrics.rows().map((r) => [r.num, r]));
+  expect(rowsByNum.get(41)?.conflict).toBeTrue();
+  expect(rowsByNum.get(41)?.preliminary?.reasons).toContain("conflict");
+  expect(rowsByNum.get(42)?.conflict).toBeFalse();
+});
