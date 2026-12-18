@@ -151,11 +151,14 @@ const releaseStates = {
 };
 const active = ["awaiting", "checking", "merging", "closing"];
 const key = (repo, num) => repo + "/" + num;
-const matches = (r, category) => !category || (category === "open" ? r.state === "OPEN" : r[category]);
+const openPR = (r) => r.state === "OPEN" && !r.integrated;
+const matches = (r, category) => !category || (category === "open" ? openPR(r) : r[category]);
 const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
+const integratedHash = "#prs-integrados";
+const section = (hash = location.hash) => hash === integratedHash ? "#prs" : hash;
 const titleFor = () =>
-  ({ "#prs": "Pull requests", "#releases": "Releases" })[location.hash] || "Mapa de lotes";
-const overview = () => !["#prs", "#releases"].includes(location.hash);
+  ({ "#prs": "Pull requests", "#releases": "Releases" })[section()] || "Mapa de lotes";
+const overview = () => !["#prs", "#releases"].includes(section());
 let page = 0;
 let category = "";
 let loose = false;
@@ -219,7 +222,7 @@ function metrics() {
           const next = category === id ? "" : id;
           resetFilters();
           category = next;
-          if (overview()) location.hash = "prs";
+          if (next === "open" && location.hash !== "#prs") location.hash = "prs";
           else {
             displayList();
             updatePressed();
@@ -445,9 +448,15 @@ function prMatches(r, query) {
     .toLowerCase()
     .includes(query);
 }
-function emptyList(groups, filtered, n) {
+function emptyList(groups, filtered, unassigned, otherCount) {
   const box = div("empty");
-  if (filtered) {
+  const integrated = location.hash === integratedHash;
+  if (filtered && otherCount) {
+    const jump = el("a", "text-link", integrated ? "Ver PRs sin integrar" : "Ver PRs integrados", icon("arrow"));
+    jump.href = integrated ? "#prs" : integratedHash;
+    const count = otherCount === 1 ? "un resultado" : otherCount + " resultados";
+    box.append(icon("search"), el("h3", "", "Hay " + count + " en la otra lista."), jump);
+  } else if (filtered) {
     box.append(
       icon("search"),
       el("h3", "", "No hay resultados con estos filtros."),
@@ -466,7 +475,7 @@ function emptyList(groups, filtered, n) {
         icon("arrow"),
         "develop",
       ),
-      n
+      unassigned
         ? button(
             "text-link",
             "Ver PRs sin lote",
@@ -477,7 +486,10 @@ function emptyList(groups, filtered, n) {
         : button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help")),
     );
   } else {
-    box.append(icon("pull"), el("h3", "", loose ? "No hay PRs abiertos sin lote." : "Todavía no hay PRs."));
+    const message = loose
+      ? "No hay PRs abiertos sin lote."
+      : integrated ? "Todavía no hay PRs integrados." : "No hay PRs sin integrar.";
+    box.append(icon("pull"), el("h3", "", message));
   }
   return box;
 }
@@ -491,7 +503,7 @@ function resetFilters() {
 function renderSummary(rows, unassigned) {
   const count = (id, n, singular, plural = singular) =>
     $(id).replaceChildren(el("strong", "", n), " " + (n === 1 ? singular : plural));
-  count("open-pr", rows.filter((r) => r.state === "OPEN").length, "PR abierto", "PRs abiertos");
+  count("open-pr", rows.filter(openPR).length, "PR abierto", "PRs abiertos");
   count("unassigned", unassigned, "sin lote");
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
   $("unassigned").setAttribute("aria-pressed", String(loose));
@@ -505,29 +517,41 @@ function renderSummary(rows, unassigned) {
     $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
   }
 }
+function prList(rows, integrated) {
+  const unmerged = [], merged = [];
+  for (const r of rows) (r.integrated ? merged : unmerged).push(r);
+  $("unmerged-count").textContent = unmerged.length;
+  $("integrated-count").textContent = merged.length;
+  $("unmerged").setAttribute("aria-pressed", String(!integrated));
+  $("integrated").setAttribute("aria-pressed", String(integrated));
+  return integrated ? merged : unmerged;
+}
 function displayList() {
   const groups = overview() && !loose;
+  const integrated = location.hash === integratedHash;
   const all = data.rows.filter(selectedRepo);
-  const ungrouped = all.filter((r) => r.state === "OPEN" && !r.batchId);
+  const ungrouped = all.filter((r) => openPR(r) && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
   if (overview()) renderSummary(all, ungrouped.length);
   $("modes").hidden = !overview();
+  $("pr-lists").hidden = overview();
   $("groups").setAttribute("aria-pressed", String(groups));
   $("loose").setAttribute("aria-pressed", String(loose));
   $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
-  $("state").parentElement.hidden = loose;
+  $("state").parentElement.hidden = loose || integrated;
   const query = $("search").value.trim().toLowerCase();
   const labels = filterKeys.filter((id) => $(id).value).map((id) => $(id).selectedOptions[0].text);
   if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
-  const results = groups
+  const filtered = groups
     ? data.batches.filter((b) => selectedRepo(b) && batchMatches(b, query))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, query));
+  const results = overview() ? filtered : prList(filtered, integrated);
   if ($("order").value) results.reverse();
   const size = groups ? 6 : 10;
   const total = results.length,
@@ -544,7 +568,7 @@ function displayList() {
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = results.slice(start, start + size).map(groups ? batchRow : prRow);
   $("list").replaceChildren(
-    ...(total ? [head, ...rows] : [emptyList(groups, labels.length || query, ungrouped.length)]),
+    ...(total ? [head, ...rows] : [emptyList(groups, labels.length || query, ungrouped.length, filtered.length)]),
   );
   $("count").textContent = total
     ? start +
@@ -986,15 +1010,15 @@ function display() {
   byBatch = new Map(data.batches.map((b) => [b.id, b]));
   const releases = location.hash === "#releases";
   for (const nav of document.querySelectorAll("nav a")) {
-    if (nav.hash === (overview() ? "#resumen" : location.hash)) nav.setAttribute("aria-current", "page");
+    if (nav.hash === (overview() ? "#resumen" : section())) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
   }
   $("title").textContent = titleFor();
   $("hero").classList.toggle("overview", overview());
   $("summary").hidden = !overview();
   $("workspace").hidden = releases;
-  $("metrics").hidden = location.hash !== "#prs";
-  $("publication").hidden = location.hash === "#prs";
+  $("metrics").hidden = section() !== "#prs";
+  $("publication").hidden = section() === "#prs";
   const repo = $("repo").value;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
@@ -1086,9 +1110,11 @@ $("open-pr").onclick = () => {
   category = "open";
   location.hash = "prs";
 };
-$("integrated-pr").onclick = () => {
-  $("state").value = "merged";
+$("unmerged").onclick = () => {
   location.hash = "prs";
+};
+$("integrated").onclick = $("integrated-pr").onclick = () => {
+  location.hash = integratedHash;
 };
 $("unassigned").onclick = () => {
   resetFilters();
@@ -1127,12 +1153,18 @@ function paginate(step) {
 }
 $("prev").onclick = () => paginate(-1);
 $("next").onclick = () => paginate(1);
-window.onhashchange = () => {
+window.onhashchange = ({ oldURL }) => {
+  if (section() === "#prs" && section(new URL(oldURL).hash) === "#prs") {
+    page = 0;
+    $("state").value = "";
+    if (location.hash === integratedHash && category === "open") category = "";
+    updatePressed();
+    displayList();
+    return;
+  }
   const filter = location.hash === "#prs" ? category : "";
-  const state = location.hash === "#prs" ? $("state").value : "";
   resetFilters();
   category = filter;
-  $("state").value = state;
   loose = false;
   display();
   window.scrollTo(0, 0);
