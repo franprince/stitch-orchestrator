@@ -1,5 +1,29 @@
 # Handoff · 18 de diciembre de 2026
 
+## Desbloqueo en lote desde el panel
+
+En **Resumen** y **Pull requests**, **Desbloquear en lote** prioriza los conflictos con `develop`. Permite aprobar varias propuestas y elegir por PR entre resolución con Astra y Opus o cierre explícito de un bloqueo de revisión. Los descartados se conservan en **Cerrados** y en el historial de lotes. Ver [Desbloquear en lote](README.md#desbloquear-en-lote).
+
+El cliente usa los POST privados existentes en serie con el CSRF de cada respuesta. Solo repite consultas de estado. El cierre del diálogo detiene los envíos pendientes. Probar con `bun --no-env-file test src/unblock.test.ts src/block-resolution.test.ts src/dashboard.test.ts` o `bun run preview`. En la demo, Brave #216 tiene conflicto y bloqueo de revisión, y #217 y Spoty #286 permiten probar la corrección y el cierre.
+
+## Resolución de conflictos desde el panel
+
+En **Pull requests → Con conflictos**, **Resolver conflictos** permite elegir Haiku, Opus, Sonnet, Astra, Luna, Terra o Fable. La versión se resuelve al pedir la propuesta. Configurá `ANTHROPIC_API_KEY` y `OPENAI_API_KEY` en el servidor para habilitar ambos proveedores. La imagen incluye Git para combinar archivos sin ejecutar código del PR. Ver [Resolver conflictos con develop](README.md#resolver-conflictos-con-develop).
+
+El POST privado `/dashboard/conflicts` separa la propuesta de la confirmación de escritura sobre `stitch/`. Si cambia la base o la punta, pedí una propuesta nueva. No se reenvían escrituras inciertas. El orquestador sigue fuera de los lotes y las releases. Para probar sin enviar código a proveedores, ejecutá `bun --no-env-file test src/conflict-model.test.ts src/conflict-merge.test.ts src/dashboard.test.ts` o usá #207 de `bun run preview`.
+
+## Merge de lotes individuales
+
+Los cambios de CI para `develop` son Nihongo #290, Spoty #292, Asaichi #333 y Brave #229. El worker detecta el workflow por el SHA de la base. Si admite `stitch-ci`, valida el árbol que se integraría y usa el PR original. Solo agrega un commit cuando necesita aplicar ajustes. Los lotes múltiples y los PRs de integración ya abiertos conservan su flujo.
+
+En el panel, **PR original** identifica esta ruta. Si hay una corrección, el detalle enlaza el nuevo SHA. En SQLite, `direct` conserva el resultado de Claude, la rama, el árbol y los datos de la solicitud de CI. Dejá al worker gestionar la etiqueta y los reintentos. Para probar sin publicar, ejecutá `bun --no-env-file test src/original-pr.test.ts`.
+
+## Procesamiento de PRs
+
+En **Resumen** y **Pull requests** los contadores separan PRs elegibles, en curso, bloqueados, manuales y cerrados. Para diagnosticar un PR, buscá su número con `#` y leé el motivo junto al estado de GitHub. Las decisiones del planificador sobre CI, solapamiento y plazo individual duran hasta el próximo ciclo del proyecto o cinco minutos. Las reglas de archivos y tamaño se comparten con la sincronización. El panel no necesita nuevas llamadas a GitHub.
+
+En Nihongo #270 el falso positivo era el componente de resultados `src/components/game/session-summary-card.tsx`. Solo se admite esa ruta adicional en ese proyecto. Para verificar ambos cambios, ejecutá `bun --no-env-file test src/processing.test.ts src/auto-recovery.test.ts src/review-report.test.ts`.
+
 ## Concurrencia y tiempos de espera
 
 **Worker** y **Loops → Configuración** comparten el formulario de límites. Una sola réplica puede avanzar hasta cuatro lotes en proyectos distintos. El límite de Loops se ajustó a cinco tareas en producción desde el panel. Se conservan los límites y pausas de SQLite. En los logs de Dokploy, `Worker tick complete` incluye `activeRepos`, `parallelBatches`, `busySeconds`, `idleSeconds` y `singleMinutes`. Los valores iniciales y rangos figuran en README.md. Para verificar los turnos, pausas, recuperaciones y guardado conjunto, ejecutá `bun --no-env-file test src/scheduling.test.ts src/auto-recovery.test.ts src/dashboard.test.ts src/loops.test.ts`.
@@ -8,7 +32,15 @@
 
 El mapa muestra cada PR en su último lote por proyecto. El detalle conserva todos los integrantes originales y el filtro **Reemplazado** permite consultar los intentos previos. Si Opus ya bloqueó un PR individual, la primera recuperación automática espera un cambio en el PR o en `develop`. **Nueva revisión** sigue disponible tras corregir la causa del bloqueo.
 
-En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. La rutina de Opus todavía exigía `franprince/brave-video-downloader` y rechazó el nombre actual `franprince/video-downloader-plugin`. Corregir la validación de la rutina antes de repetir las revisiones.
+En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. Opus bloqueó esos PRs y los #231 a #234 por el nombre anterior del repo. Se verificó la identidad en GitHub y se corrigieron **Repository** e **Instructions** en las rutinas de Sonnet y Opus para usar `franprince/video-downloader-plugin`. Conservá `brave-video-downloader` en SQLite y las variables de entorno.
+
+Se verificaron en Claude las ocho rutinas de integración de Brave, Asaichi, Spoty y Nihongo. Admiten de 1 a 15 PRs y contemplan `ci_fix.source_failures` desde el primer intento. El máximo configurado en el worker sigue en 5. Para comprobar el repositorio y las instrucciones sin enviar un lote, consultá [Verificar las rutinas de integración](README.md#verificar-las-rutinas-de-integración).
+
+El 18 de diciembre Opus devolvió `ok` en las siete revisiones individuales de Brave tras corregir el nombre. Antes de repetir un pedido, revisá su último lote.
+
+- El worker frenó #226, #227, #228 y #231 por `Inputs changed`. GitHub informaba `8b5c36f` como base de sus merges de prueba y Opus revisó `08c8191`.
+- En [el CI de #232](https://github.com/franprince/video-downloader-plugin/actions/runs/50318610755) GitHub indicó un problema de facturación o límite de gasto. La corrección automática quedó bloqueada sin cambios de código. Con el repo público, el reintento de CI pasó. El panel mostraba una resolución con Astra en cola.
+- [#233](https://github.com/franprince/video-downloader-plugin/pull/233) pasó CI y se integró en `develop` como `a0674c6`. Opus revisó #234 sobre esa base, pero GitHub todavía informaba `08c8191` para el merge de prueba y el worker frenó la integración.
 
 ## Conflictos y revisiones manuales
 
@@ -43,7 +75,7 @@ El valor inicial es 5. Se cambia desde Worker → Capacidad → Máximo de PRs p
 - Los PRs de release nocturnos y manuales usan src/release-template.md y src/release-notes.ts. La tabla release_notes guarda en SQLite el detalle de la comparación por SHA que se consulta al abrir una fila en Releases. La reconstrucción del historial al arrancar solo realiza lecturas en GitHub. Ver Notas de release en README.md.
 - Los cuatro repos tienen develop como predeterminada en GitHub y como Base Branch explícita en Stitch Loop. Se verificó la regla en Context → Code y hay un archivo de política en Context → Files en cada espacio. Spoty #251–264 y Nihongo #260, #261, #263, #264, #266, #267 y #269–274 se redirigieron a develop sin cerrar PRs. La regla cubre todo PR de stitch/ del mismo repo hacia main y se reconcilia cada cinco minutos. La producción sigue en main mediante release/*.
 - Brave cambió de nombre en GitHub a franprince/video-downloader-plugin. Se verificó la identidad por ID. Conservar brave-video-downloader en las variables, el panel y SQLite. La API y las rutinas reciben el nombre canónico.
-- Dokploy tiene STITCH_ACCESS_TOKEN con clave de Google y los cuatro IDs de workspace. La API de Loop respondió con x-goog-api-key. El worker busca tareas por URL de PR y avisa tras integración en develop. Revisar en logs Stitch delivered y las tablas feedback y policies antes de reenviar un POST ambiguo. OPENAI_API_KEY queda sin uso. No copiar valores a los logs.
+- Dokploy tiene STITCH_ACCESS_TOKEN con clave de Google y los cuatro IDs de workspace. La API de Loop respondió con x-goog-api-key. El worker busca tareas por URL de PR y avisa tras integración en develop. Revisar en logs Stitch delivered y las tablas feedback y policies antes de reenviar un POST ambiguo. Astra usa OPENAI_API_KEY en el servidor cuando se autoriza una revisión por API. No copiar valores a los logs.
 - El propietario pidió 100 sesiones de Claude cada 24 horas para la instalación en producción. El límite vigente está en SQLite, tabla review_controls. Cambiarlo desde Worker → Cupo de revisiones. Pausar reviews solo detiene sesiones nuevas. Pausa completa permite detener toda la automatización globalmente o por proyecto. La tabla pauses conserva los intervalos. El panel sigue operativo y se respetan las pausas individuales al reanudar globalmente. Ver en el panel el estado del worker, los turnos por repo y próxima disponibilidad. Los lotes antiguos cuentan hasta vencer. No realimentar manualmente el lote cbce499 ni reenviar la sesión. Los cambios de backend usan Opus. Spoty #255 y #260 incluyen persistencia y van a inspección tras la revisión.
 - Para un nuevo proyecto revisar Alta de un proyecto en README.md. La CLI local puede completar el cambio de rama predeterminada con gh si el token del VPS carece de administración. La publicación en producción de repos nuevos queda fuera del alta automática hasta disponer de monitor.
 - Se confirmó HTTPS y se verificaron en Google los avisos de integración de Nihongo #256 y #257. En cada despliegue comprobar una sola réplica, salud, el registro del cupo y las sincronizaciones. Las secciones siguientes son el historial previo.
