@@ -4,7 +4,7 @@ import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
 const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
-const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("processing.js") + uiText("resolution.js") + uiText("conflicts.js") + uiText("panel.js");
+const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("processing.js") + uiText("resolution.js") + uiText("conflicts.js") + uiText("unblock.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -146,6 +146,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <strong id="processing-title">PRs sin integrar</strong>
       <span id="processing-capacity"></span>
     </div>
+    <button class="btn" id="unblock" aria-haspopup="dialog" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
     <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
   </section>
   <div class="flex" id="filter-bar" hidden><span id="filter-label"></span><button class="text-link" id="clear">Ver todos ${icon("close")}</button></div>
@@ -220,6 +221,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
   <p><strong>Nueva revisión</strong> encola el commit seleccionado para revisarlo por separado. El envío respeta las pausas, el cupo y los controles de integración.</p>
   <p><strong>Resolver</strong> permite pedir a Astra una propuesta para un PR bloqueado, pasarlo a observación hasta que lo retomes o descartarlo cerrándolo en GitHub sin integrarlo.</p>
+  <p><strong>Desbloquear en lote</strong> reúne los PRs de todas las páginas que coinciden con los filtros. Si hay conflictos, revisá las propuestas antes de aplicarlas. Para los bloqueos de revisión, podés pedir una corrección a Astra y Opus o confirmar el cierre en GitHub. Consultá los descartados en <strong>Cerrados</strong>.</p>
   <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>
   <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>

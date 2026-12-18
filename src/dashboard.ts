@@ -84,6 +84,20 @@ export class Dashboard {
         !paused &&
         !controls.stopped(ownRepo);
       const reviewAction = active ? action(row) : undefined;
+      const resolution =
+        this.batchRepos.includes(row.repo) && row.repo !== ownRepo
+          ? this.resolutions.action(history, row)
+          : undefined;
+      // An individually confirmed finding can block a plain retry while
+      // still allowing a conflict fix. Keep pending recoveries exclusive.
+      const blockedConflict =
+        row.conflict &&
+        !reviewAction &&
+        resolution?.status === "blocked" &&
+        caps[row.repo] !== 0 &&
+        !history.find((b) => b.id === resolution.batch)?.recovery?.some(
+          (i) => i.pr === row.num && i.status === "queued",
+        );
       const canFix =
         active &&
         row.conflict &&
@@ -91,7 +105,7 @@ export class Dashboard {
         !paused &&
         !controls.stopped(row.repo) &&
         row.reviewDecision !== "CHANGES_REQUESTED" &&
-        (row.repo === ownRepo || reviewAction?.status === "ready");
+        (row.repo === ownRepo || reviewAction?.status === "ready" || blockedConflict);
       const conflictFix = canFix
         ? {
             ...this.conflicts.status(row),
@@ -104,12 +118,7 @@ export class Dashboard {
       return {
         ...row,
         conflictFix,
-        resolution:
-          !updating &&
-          this.batchRepos.includes(row.repo) &&
-          row.repo !== ownRepo
-            ? this.resolutions.action(history, row)
-            : undefined,
+        resolution: updating ? undefined : resolution,
         reviewAction: updating ? undefined : reviewAction,
         canMerge,
       };
@@ -178,7 +187,10 @@ export class Dashboard {
     const row = this.reviewRows(history, this.metrics.pullRows(repo, num)).find(
       (r) => r.repo === repo && r.num === num && r.sha === sha,
     );
-    if (!row?.resolution) return "stale";
+    // A bulk decision for a review block must not carry over to a conflict
+    // introduced by develop while the owner's selection dialog was open.
+    if (!row?.resolution || (form.get("cause") === "review" && row.conflict))
+      return "stale";
     return this.resolutions.resolve(history, row, form, authorized);
   }
   async orchestratorAction(
@@ -275,7 +287,14 @@ export class Dashboard {
           };
         },
       ),
-      batches: batchSummaries(history),
+      batches: batchSummaries(history).map((batch, i) => ({
+        ...batch,
+        retryHead:
+          this.batchRepos.includes(batch.repo) &&
+          this.worker.canRetryCI(history[i])
+            ? history[i].head
+            : undefined,
+      })),
       batchRepos: this.batchRepos,
       selectors,
       quota,
@@ -396,6 +415,23 @@ export class Dashboard {
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
       form.get("csrf") === session.csrf;
+    if (path === "/dashboard/retry-ci") {
+      const batch = form.get("batch") ?? "";
+      const head = form.get("head") ?? "";
+      if (!batch || !oid.test(head)) return respond("", 400);
+      const result = await this.worker.retryCI(
+        batch,
+        head,
+        this.batchRepos.filter((r) => this.repos.includes(r)),
+        authorized,
+      );
+      if (result === "stale") return respond("", 409);
+      if (result === "unavailable") return respond("", 502);
+      session.csrf = random();
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      this.wake();
+      return Response.json({ result, csrf: session.csrf }, { headers });
+    }
     if (path === "/dashboard/conflicts") {
       const response = this.fixConflict(
         form,
