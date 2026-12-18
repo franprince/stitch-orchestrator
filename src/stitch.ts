@@ -14,6 +14,39 @@ export function stitchHeaders(token: string) {
 export const workspaceKey = (repo: string) =>
   repo.toUpperCase().replaceAll("-", "_") + "_STITCH_WORKSPACE";
 
+export function stitchWorkspaceUrl(workspace: string) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
+  return "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
+}
+
+export async function postStitchContext(
+  root: string,
+  token: string,
+  context: {
+    description: string;
+    annotations: Record<string, string>;
+    data: string;
+  },
+  request: typeof fetch = fetch,
+): Promise<{ state: "sent" | "retry" | "unknown"; status: number }> {
+  const res = await request(root + "/contexts", {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+    headers: stitchHeaders(token),
+    body: JSON.stringify({
+      dataSource: "Stitch Orchestrator",
+      ...context,
+    }),
+  });
+  const state = res.ok
+    ? "sent"
+    : [401, 403, 429].includes(res.status)
+      ? "retry"
+      : "unknown";
+  return { state, status: res.status };
+}
+
 // A context informs future analyses. It never marks a task complete or deployed.
 export async function feedback(
   db: Database,
@@ -24,12 +57,11 @@ export async function feedback(
   stopped = () => false,
 ) {
   if (b.state !== "done" || !b.pr || !workspace || !token) return;
-  if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
+  const root = stitchWorkspaceUrl(workspace);
   db.exec(
     "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
   );
   if (db.query("SELECT 1 FROM feedback WHERE id=?").get(b.id)) return;
-  const root = "https://jules.googleapis.com/v2alpha/workspaces/" + workspace;
   const headers = stitchHeaders(token);
   const link = (repo: string, pr: number) =>
     "https://github.com/franprince/" + repo + "/pull/" + pr;
@@ -61,37 +93,29 @@ export async function feedback(
       .changes
   )
     return;
-  const body = {
-    dataSource: "Stitch Orchestrator",
-    description:
-      "Integración en develop · " +
-      slug(b.repo) +
-      " #" +
-      b.pr +
-      " · Producción pendiente de verificación",
-    annotations: { batch: b.id },
-    data: JSON.stringify({
-      sources,
-      tasks: [...tasks],
-      integration: link(slug(b.repo), b.pr),
-      branch: "develop",
-      status: "merged",
-    }),
-  };
-  const res = await request(root + "/contexts", {
-    headers,
-    method: "POST",
-    body: JSON.stringify(body),
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-  });
-  if ([401, 403, 429].includes(res.status))
-    db.run("DELETE FROM feedback WHERE id=?", [b.id]);
-  else
-    db.run("UPDATE feedback SET state=? WHERE id=?", [
-      res.ok ? "sent" : "unknown",
-      b.id,
-    ]);
-  if (res.ok) console.log("Stitch delivered", b.repo, b.pr, tasks.size);
-  if (!res.ok) throw Error("Stitch contexts " + res.status);
+  const { state, status } = await postStitchContext(
+    root,
+    token,
+    {
+      description:
+        "Integración en develop · " +
+        slug(b.repo) +
+        " #" +
+        b.pr +
+        " · Producción pendiente de verificación",
+      annotations: { batch: b.id },
+      data: JSON.stringify({
+        sources,
+        tasks: [...tasks],
+        integration: link(slug(b.repo), b.pr),
+        branch: "develop",
+        status: "merged",
+      }),
+    },
+    request,
+  );
+  if (state === "retry") db.run("DELETE FROM feedback WHERE id=?", [b.id]);
+  else db.run("UPDATE feedback SET state=? WHERE id=?", [state, b.id]);
+  if (state === "sent") console.log("Stitch delivered", b.repo, b.pr, tasks.size);
+  else throw Error("Stitch contexts " + status);
 }
