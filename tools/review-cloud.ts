@@ -5,9 +5,14 @@ import type { API } from "../src/github";
 import { fullName, targets } from "../src/queue";
 import { githubFeedback, githubPlan } from "../src/github-review";
 import { fromGitHub } from "../src/review-patch";
-import { inspectionOnly } from "../src/review-model";
+import { defaults, inspectionOnly, primaryTier } from "../src/review-model";
 
-export async function previewCloud(api: API, repo: string, pr: number) {
+export async function previewCloud(
+  api: API,
+  repo: string,
+  pr: number,
+  selector = defaults,
+) {
   if (!Object.hasOwn(targets, repo) || !Number.isSafeInteger(pr) || pr < 1)
     throw Error("Proyecto o PR inválido");
   const read: API = (path, method = "GET") => {
@@ -22,7 +27,7 @@ export async function previewCloud(api: API, repo: string, pr: number) {
   const base_sha = (await read("branches/develop")).commit.sha;
   const source = await fromGitHub(read, repo, base_sha, item);
   const feedback = await githubFeedback(read, item);
-  const plan = githubPlan(source, feedback);
+  const plan = githubPlan(source, feedback, 1, selector);
   return {
     repo,
     pr,
@@ -30,14 +35,15 @@ export async function previewCloud(api: API, repo: string, pr: number) {
     base_sha,
     sha256: plan.sha256,
     model: plan.reviewer,
+    tier: primaryTier(plan.reasons),
     reasons: plan.reasons,
     codexReviews: feedback.ids.length,
     codexSummary: feedback.summary,
     action: plan.requestCodex
       ? "request-codex"
-      : plan.reviewer === "haiku"
-        ? "haiku"
-        : "reuse-codex",
+      : plan.reviewer === "codex"
+        ? "reuse-codex"
+        : plan.reviewer,
     codexVerdict: feedback.verdict,
   };
 }
