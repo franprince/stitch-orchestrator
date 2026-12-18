@@ -13,9 +13,21 @@ import { Loops } from "./src/loops";
 import { ownRepo, type Board } from "./src/loop-api";
 
 const repos = Object.keys(targets) as Repo[];
+const loopRepos = [...repos, ownRepo];
 const queue = new Queue();
+const previewEnv: Record<string, string> = {
+  NIHONGO_RENSHUU_REVIEW_MODE: "github",
+};
+for (const repo of repos) {
+  for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
+    const key =
+      repo.toUpperCase().replaceAll("-", "_") + "_" + routine + "ROUTINE_";
+    previewEnv[key + "ID"] = "trig_preview_" + routine;
+    previewEnv[key + "TOKEN"] = "fixture";
+  }
+}
 const panel = new Dashboard(
-  new Worker(queue),
+  new Worker(queue, undefined, undefined, previewEnv),
   new Releases(queue.db),
   repos,
   repos,
@@ -52,6 +64,11 @@ const titles = [
     "Ajustes de calidad",
     "Validar nombres de archivo",
   ],
+  [
+    "Ajustar el contraste del panel",
+    "Reducir consultas de historial",
+    "Verificar la rama de integración",
+  ],
 ];
 function addPR(
   index: number,
@@ -63,7 +80,7 @@ function addPR(
   rejected = false,
   base = "develop",
 ) {
-  const repo = repos[index],
+  const repo = loopRepos[index],
     revision = sha(repo + num),
     conflict = num === 216 || num === 264;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
@@ -78,6 +95,7 @@ function addPR(
       state,
       base,
       reviewed,
+      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
       preliminary: classifyPR({
         paths: ["src/ui.ts"],
@@ -142,11 +160,13 @@ function batch(
   }
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
-for (let i = 0; i < repos.length; i++) {
+for (const repo of loopRepos) {
   queue.db.run("INSERT INTO fetched VALUES(?,?)", [
-    repos[i],
+    repo,
     new Date(now - 2 * minute).toISOString(),
   ]);
+}
+for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
@@ -220,7 +240,49 @@ batch(1, 316, 96, "done");
 batch(0, 252, 12, "checking", 5);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 
-const loopRepos = [...repos, ownRepo];
+addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
+addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
+addPR(loopRepos.indexOf(ownRepo), 206, now - 2 * minute, "OPEN", false, true);
+panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
+panel.codex.client =
+  (num) =>
+  async (path, method = "GET") => {
+    if (method === "POST") return { id: 1, body: "@codex review" };
+    if (num === 206 && path === "issues/206/comments?per_page=100") {
+      const code_review = {
+        status: "completed",
+        commit_sha: sha(ownRepo + num),
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      };
+      return [
+        {
+          id: 2,
+          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+          body:
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+            JSON.stringify({ code_review }) +
+            " -->",
+        },
+      ];
+    }
+    if (path !== "pulls/" + num) return [];
+    return {
+      number: num,
+      state: "open",
+      draft: false,
+      merged: false,
+      mergeable: true,
+      mergeable_state: "clean",
+      labels: [],
+      base: { ref: "develop" },
+      head: {
+        ref: "stitch/demo",
+        sha: sha(ownRepo + num),
+        repo: { full_name: "franprince/" + ownRepo },
+      },
+    };
+  };
 const fixtures = new Map<string, Board>();
 const examples = [
   [
@@ -289,13 +351,7 @@ for (const [i, repo] of loopRepos.entries()) {
       updated: now - (i + n + 1) * day,
       state: i === 2 && n === 0 ? "FAILED" : "COMPLETED",
       pr: 200 + i + n,
-      title:
-        titles[i]?.[n] ||
-        [
-          "Ajustar el contraste del panel",
-          "Reducir consultas de historial",
-          "Verificar la rama de integración",
-        ][n],
+      title: titles[i][n],
     })),
   });
 }
@@ -346,12 +402,49 @@ const server = Bun.serve({
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
       if (
-        ["/dashboard/loops", "/dashboard/worker", "/dashboard/review"].includes(
-          pathname,
-        )
+        [
+          "/dashboard/loops",
+          "/dashboard/worker",
+          "/dashboard/selector",
+          "/dashboard/review",
+          "/dashboard/codex-review",
+          "/dashboard/orchestrator-merge",
+        ].includes(pathname)
       ) {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
+        if (pathname === "/dashboard/selector") {
+          const change = panel.worker.selectors.change(
+            fields,
+            repos,
+            panel.worker.all(),
+          );
+          return Response.json(
+            { ...change, csrf },
+            {
+              status:
+                change.result === "invalid"
+                  ? 400
+                  : change.result === "stale"
+                    ? 409
+                    : 200,
+            },
+          );
+        }
+        if (
+          pathname === "/dashboard/codex-review" ||
+          pathname === "/dashboard/orchestrator-merge"
+        ) {
+          const result = await panel.orchestratorAction(
+            pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
+            fields,
+            () => true,
+          );
+          return Response.json(
+            { ...result, csrf },
+            { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
+          );
+        }
         if (pathname === "/dashboard/review") {
           const result = panel.requestReview(fields);
           return Response.json(

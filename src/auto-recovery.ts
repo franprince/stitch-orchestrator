@@ -15,6 +15,8 @@ export type Resolution = {
 
 export const held = (b: Batch) =>
   ["hold", "recovering", "waiting"].includes(b.state);
+export const sourceCIWaiting =
+  "El CI de origen sigue pendiente o no se pudo confirmar. Se volverá a consultar GitHub.";
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
@@ -25,6 +27,7 @@ export function recoveryState(rows: Resolution[]) {
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
+  if (b.message === sourceCIWaiting) return !!(b.pr || b.session);
   if (!b.pr && b.session && b.message === "No result after 1h") return true;
   return (
     !!b.pr &&
@@ -90,6 +93,30 @@ export function recoverable(b: Batch) {
   );
 }
 
+// Isolation and escalation add nothing if Opus already blocked this PR
+// alone against the same base. A manual request can still retry it.
+export async function unchangedOpusBlock(
+  api: API,
+  b: Batch,
+  sha: string,
+  base?: string,
+): Promise<Resolution | undefined> {
+  if (
+    b.message === blockedReview &&
+    b.review?.model === "opus" &&
+    b.items.length === 1 &&
+    b.items[0].head_sha === sha &&
+    b.base_sha === (base ?? (await api("branches/develop")).commit.sha)
+  )
+    return {
+      pr: b.items[0].pr,
+      sha,
+      status: "waiting",
+      reason:
+        "Opus ya bloqueó este PR por separado. Se espera un cambio en el PR o en develop, o una revisión manual.",
+    };
+}
+
 async function assess(
   api: API,
   b: Batch,
@@ -128,9 +155,17 @@ async function assess(
       status: "skipped",
       reason: "Esta revisión ya se integró.",
     };
+  // A sibling's confirmed blocker must neither requeue the blocked SHA
+  // nor strand a separately approved PR in the same batch.
+  const approvedSibling =
+    !b.session &&
+    b.primaryReviews?.some((r) => r.verdict !== "ok") &&
+    b.primaryReviews.some(
+      (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
+    );
   if (
     prior.some((x) => x.isolatedFrom) ||
-    (same && !recoverable(b)) ||
+    (same && !approvedSibling && !recoverable(b)) ||
     (!same && prior.length)
   )
     return {
@@ -147,6 +182,8 @@ async function assess(
       status: "waiting",
       reason: "GitHub registra cambios solicitados.",
     };
+  const blocked = await unchangedOpusBlock(api, b, sha);
+  if (blocked) return blocked;
   return {
     pr,
     sha,
