@@ -162,6 +162,38 @@
       }
     },
     {
+      "includes": ["src/ui/resolution.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "batchDetail",
+          "button",
+          "byBatch",
+          "byPR",
+          "data",
+          "div",
+          "el",
+          "icon",
+          "key",
+          "link",
+          "modelLabel",
+          "notice",
+          "refresh",
+          "showDetail",
+          "span",
+          "updateCsrf",
+          "verdictLabel"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
         "globals": [
@@ -174,6 +206,8 @@
           "processingOptions",
           "processingStates",
           "requestedProcessing",
+          "resolutionAction",
+          "reviewNode",
           "selectorDetail"
         ]
       },

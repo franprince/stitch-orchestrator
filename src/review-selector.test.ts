@@ -3,7 +3,7 @@ import { reviewAstra } from "./astra-review";
 import { Queue } from "./queue";
 import { defaults, integrationReview, primaryTier } from "./review-model";
 import { classifyPR, preliminaryWith } from "./review-report";
-import { ReviewSelectors } from "./review-selector";
+import { astraKey, ReviewSelectors } from "./review-selector";
 import type { Batch } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -52,7 +52,7 @@ test("independent selector per project and mode, with optimistic concurrency", (
 test("reject missing credentials, incorrect modes, unsupported tiers and invalid thresholds", () => {
   const selectors = new ReviewSelectors(new Queue().db, {
     ...env,
-    OPENAI_API_KEY: "private",
+    OPENAI_API_KEY: "   ",
     NIHONGO_RENSHUU_OPUS_REVIEW_ROUTINE_ID: "trig_o",
     NIHONGO_RENSHUU_OPUS_REVIEW_ROUTINE_TOKEN: "private",
   });
@@ -74,11 +74,17 @@ test("reject missing credentials, incorrect modes, unsupported tiers and invalid
   expect(selectors.read(repo).revision).toBe(0);
   const api = new ReviewSelectors(new Queue().db, {
     ...env,
-    NIHONGO_RENSHUU_ASTRA_API_KEY: "private",
+    OPENAI_API_KEY: "private",
   });
   expect(api.change(form({ complex: "astra" }), [repo]).result).toBe("invalid");
   expect(api.change(form({ complex: "astra", metered: "yes" }), [repo]).result).toBe("saved");
   expect(JSON.stringify(api.view(repo))).not.toContain("private");
+});
+test("Astra prefers the server key and supports existing per-repository credentials", () => {
+  const legacy = { NIHONGO_RENSHUU_ASTRA_API_KEY: "legacy" };
+  expect(astraKey(repo, { ...legacy, OPENAI_API_KEY: " server " })).toBe("server");
+  expect(astraKey(repo, legacy)).toBe("legacy");
+  expect(() => astraKey("spoty-stats", legacy)).toThrow("OPENAI_API_KEY");
 });
 test("simulation is scoped and read-only and applies the same forced Opus decisions", () => {
   const selectors = new ReviewSelectors(new Queue().db, env);

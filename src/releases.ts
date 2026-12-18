@@ -34,7 +34,6 @@ type Release = {
   resumeCreation?: "sync" | "pull";
   message?: string;
 };
-const terminal = ["done", "skipped", "failed", "blocked"];
 export const publishing = (release: Release) =>
   ["creating", "checking", "merging"].includes(release.state);
 export function gate(x: Release, api: API) {
@@ -110,12 +109,15 @@ export class Releases {
   ) {
     this.controls = new ReviewControls(db);
     this.client = (r) => this.controls.guard(r, client(r));
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS releases(repo TEXT,version TEXT,data TEXT,PRIMARY KEY(repo,version))",
-    );
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS release_notes(repo TEXT,version TEXT,base TEXT,head TEXT,notes TEXT NOT NULL,PRIMARY KEY(repo,version))",
-    );
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS releases(repo TEXT,version TEXT,data TEXT,PRIMARY KEY(repo,version));
+      CREATE INDEX IF NOT EXISTS idx_releases_active
+        ON releases(repo)
+        WHERE json_extract(data, '$.state') NOT IN ('done','skipped','failed','blocked');
+      CREATE INDEX IF NOT EXISTS idx_releases_repo
+        ON releases(repo);
+      CREATE TABLE IF NOT EXISTS release_notes(repo TEXT,version TEXT,base TEXT,head TEXT,notes TEXT NOT NULL,PRIMARY KEY(repo,version));
+    `);
   }
   notes(repo: Repo, version: string) {
     const row = this.db
@@ -144,12 +146,21 @@ export class Releases {
   // Older releases retain all three pinned SHAs. Rebuild only the local
   // dashboard cache, without making edits to historical PRs on GitHub.
   async loadHistory(repos: Repo[]) {
-    const all = this.list();
+    const query = this.db.prepare<{ data: string }, [string, number]>(
+      `SELECT data FROM releases
+       WHERE repo = ?
+         AND json_extract(data, '$.pr') IS NOT NULL
+         AND json_extract(data, '$.pr') != 0
+         AND coalesce(json_extract(data, '$.main'), '') != ''
+         AND coalesce(json_extract(data, '$.dev'), '') != ''
+         AND coalesce(json_extract(data, '$.sha'), '') != ''
+       ORDER BY rowid DESC
+       LIMIT ?`,
+    );
     for (const repo of repos) {
-      for (const x of all
-        .filter((x) => x.repo === repo && x.pr && x.main && x.dev && x.sha)
-        .slice(0, 12)) {
+      for (const row of query.all(repo, 12)) {
         if (this.controls.stopped(repo)) break;
+        const x = JSON.parse(row.data) as Release;
         try {
           await this.describe(x, this.client(repo));
         } catch {
@@ -164,6 +175,41 @@ export class Releases {
       .all()
       .map((row) => JSON.parse(row.data) as Release);
   }
+  listActive(repos?: Repo[]) {
+    if (repos) {
+      const unique = [...new Set(repos)];
+      if (!unique.length) return [];
+      const qs = unique.map(() => "?").join(",");
+      return this.db
+        .query<{ data: string }, string[]>(
+          `SELECT data FROM releases INDEXED BY idx_releases_active
+           WHERE repo IN (${qs})
+             AND json_extract(data, '$.state') NOT IN ('done','skipped','failed','blocked')
+           ORDER BY rowid DESC`,
+        )
+        .all(...unique)
+        .map((row) => JSON.parse(row.data) as Release);
+    }
+    return this.db
+      .query<{ data: string }, []>(
+        `SELECT data FROM releases INDEXED BY idx_releases_active
+         WHERE json_extract(data, '$.state') NOT IN ('done','skipped','failed','blocked')
+         ORDER BY rowid DESC`,
+      )
+      .all()
+      .map((row) => JSON.parse(row.data) as Release);
+  }
+  listRecentPerRepo(repos: Repo[], limit = 12) {
+    if (!repos.length || limit <= 0) return [];
+    const query = this.db.prepare<{ data: string }, [string, number]>(
+      "SELECT data FROM releases WHERE repo = ? ORDER BY rowid DESC LIMIT ?",
+    );
+    const out: Release[] = [];
+    for (const repo of repos) {
+      for (const row of query.all(repo, limit)) out.push(JSON.parse(row.data) as Release);
+    }
+    return out;
+  }
   enqueue(repo: Repo, version: string, now = new Date()) {
     if (
       !Object.hasOwn(builtins, repo) ||
@@ -175,7 +221,7 @@ export class Releases {
     if (this.controls.stopped(repo)) return false;
     const x = { repo, version, state: "queued", start: now.getTime() };
     const r = this.db.run(
-      "INSERT OR IGNORE INTO releases SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM releases WHERE repo=? AND json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked'))",
+      "INSERT OR IGNORE INTO releases SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM releases INDEXED BY idx_releases_active WHERE repo=? AND json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked'))",
       [repo, version, JSON.stringify(x), repo],
     );
     return r.changes === 1;
@@ -206,9 +252,17 @@ export class Releases {
         throw Error("Invalid release comparison");
       if (!diff.behind_by) first = diff;
       if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes");
-      const open = await api("pulls?base=main&state=open&per_page=100");
-      if (open.length >= 100 || open.some((p: any) => p.head.ref.startsWith("release/")))
-        return this.save(x, "blocked", "Open release");
+      for (let page = 1; ; page++) {
+        const open = await api("pulls?base=main&state=open&per_page=100&page=" + page);
+        if (!Array.isArray(open)) throw Error("Invalid GitHub response");
+        if (
+          open.some(
+            (p: any) => p.head.repo?.full_name === repo && p.head.ref.startsWith("release/"),
+          )
+        )
+          return this.save(x, "blocked", "Open release");
+        if (open.length < 100) break;
+      }
       if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
         return this.save(x, "blocked", "CI disabled");
       if (
@@ -337,9 +391,7 @@ export class Releases {
   async tick(repos: Repo[], now = new Date()) {
     const v = nightly(now);
     if (v) for (const r of repos) if (Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
-    for (const x of this.list().filter(
-      (x) => repos.includes(x.repo) && !terminal.includes(x.state),
-    )) {
+    for (const x of this.listActive(repos)) {
       try {
         await this.step(x, now.getTime());
       } catch (e) {

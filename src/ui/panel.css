@@ -802,6 +802,92 @@ time {
   border-color: #774357;
   background: #31202c;
 }
+.node.claude:has(.retry-label) {
+  height: auto;
+  padding: 7px 0 0;
+  gap: 2px;
+  overflow: hidden;
+}
+.retry-label {
+  color: #cbb6ff;
+  background: #272035;
+  border-top: 1px solid #614564;
+  font-size: 11px;
+  width: 100%;
+  padding: 4px 0;
+  gap: 4px;
+  justify-content: center;
+  text-align: center;
+}
+.retry-label .icon {
+  width: 12px;
+  height: 12px;
+}
+.retry-node:is(:hover, :focus-visible) {
+  border-color: var(--purple);
+}
+.retry-node:is(:hover, :focus-visible) .retry-label {
+  background: #3a2b53;
+  color: #fff;
+}
+.retry-label.queued {
+  color: var(--blue);
+  background: #1c2539;
+}
+.resolution-panel .resolution-meta {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 6px;
+}
+.resolution-options {
+  display: grid;
+  gap: 10px;
+  margin-top: 22px;
+}
+.resolution-option {
+  padding: 14px;
+  text-align: left;
+  border: 1px solid #38394b;
+  border-radius: 10px;
+  gap: 12px;
+  background: #1d1e2b;
+}
+.resolution-option:first-child {
+  background: #252038;
+  border-color: #59447e;
+}
+.resolution-option:not(:disabled):hover {
+  border-color: var(--purple);
+  background: #2c273f;
+}
+.resolution-option .icon {
+  color: var(--purple);
+}
+.resolution-option div {
+  flex: 1;
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.resolution-option span {
+  color: var(--soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.resolution-options .resolution-option:last-child :is(strong, .icon),
+.btn.discard {
+  color: var(--pink);
+}
+.resolution-panel .dialog-actions {
+  flex-wrap: wrap;
+}
+.resolution-panel > a {
+  overflow-wrap: anywhere;
+}
+dialog .review-action + .review-action {
+  margin-left: 14px;
+}
 .claude:has(.purple) {
   border-color: #6f58a7;
   background: #28203f;
@@ -2582,7 +2668,7 @@ dialog .orange {
 .selector-panel .selector-actions .text-link {
   margin-right: auto;
 }
-.selector-panel .selector-consent:not([hidden]) {
+dialog .selector-consent:not([hidden]) {
   display: flex;
   align-items: flex-start;
   color: var(--orange);

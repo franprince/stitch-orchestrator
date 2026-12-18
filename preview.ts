@@ -7,7 +7,7 @@ import { type Board, ownRepo } from "./src/loop-api";
 import { Loops } from "./src/loops";
 import { GitHubLogin } from "./src/oauth";
 import { dashboardPage, loginPage } from "./src/page";
-import { Queue, type Repo, targets } from "./src/queue";
+import { fullName, Queue, type Repo, targets } from "./src/queue";
 import { Releases } from "./src/releases";
 import { classifyReview } from "./src/review-model";
 import { blockedReview, classifyPR } from "./src/review-report";
@@ -19,6 +19,7 @@ const loopRepos = [...repos, ownRepo];
 const queue = new Queue();
 const previewEnv: Record<string, string> = {
   NIHONGO_RENSHUU_REVIEW_MODE: "github",
+  OPENAI_API_KEY: "fixture",
 };
 for (const repo of repos) {
   for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
@@ -38,6 +39,17 @@ const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
 const sha = (id: string) => new Bun.CryptoHasher("sha1").update(id).digest("hex");
+panel.worker.client = (repo) => async (path, method) => {
+  if (path.includes("/reviews?")) return [];
+  const number = Number(path.split("/")[1]);
+  return {
+    number,
+    state: method === "PATCH" ? "closed" : "open",
+    merged: false,
+    base: { ref: "develop" },
+    head: { ref: "stitch/demo", sha: sha(repo + number), repo: { full_name: fullName(repo) } },
+  };
+};
 const titles = [
   [
     "Mejorar repaso de kanji",
@@ -121,7 +133,7 @@ function addPR(
     head_sha: revision,
     conflict,
     paths: [num === 260 ? "src/server/chart.ts" : "src/demo-" + num + ".ts"],
-    lines: index === 1 ? 231 : num === 216 ? 429 : 85,
+    lines: index === 1 ? 231 : num === 216 || num === 286 ? 429 : 85,
   };
 }
 function batch(index: number, first: number, age: number, state: string, count = 2) {
@@ -156,12 +168,19 @@ function batch(index: number, first: number, age: number, state: string, count =
     b.head = items[0].head_sha;
     items[0].head_sha = sha(repo + first + "original");
   }
-  if (first === 216) {
+  if (first === 216 || state === "recovering") {
     delete b.pr;
     delete b.head;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
   }
+  if (state === "recovering")
+    b.recovery = items.map((item) => ({
+      pr: item.pr,
+      sha: item.head_sha,
+      status: "queued",
+      reason: "Revisión individual sobre develop actualizado.",
+    }));
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
 for (const repo of loopRepos) {
@@ -237,6 +256,7 @@ batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(3, 223, 45, "done", 1);
 batch(0, 252, 12, "checking", 5);
+batch(2, 286, 7, "recovering", 1);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);
@@ -408,6 +428,7 @@ const server = Bun.serve({
           "/dashboard/worker",
           "/dashboard/selector",
           "/dashboard/review",
+          "/dashboard/resolve",
           "/dashboard/codex-review",
           "/dashboard/orchestrator-merge",
         ].includes(pathname)
@@ -437,9 +458,15 @@ const server = Bun.serve({
             { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
           );
         }
-        if (pathname === "/dashboard/review") {
-          const result = panel.requestReview(fields);
-          return Response.json({ result, csrf }, { status: result === "queued" ? 200 : 409 });
+        if (pathname === "/dashboard/review" || pathname === "/dashboard/resolve") {
+          const result =
+            pathname === "/dashboard/review"
+              ? panel.requestReview(fields)
+              : await panel.resolveBlock(fields, () => true);
+          return Response.json(
+            { result, csrf },
+            { status: result === "invalid" ? 400 : result === "stale" ? 409 : 200 },
+          );
         }
         if (pathname === "/dashboard/loops") {
           const result = loops.change(fields);

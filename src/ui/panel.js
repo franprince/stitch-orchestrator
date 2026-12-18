@@ -86,6 +86,8 @@ const stages = {
     "blue",
     "El worker revisará por separado cada PR apto sobre el develop actual.",
   ],
+  observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
+  discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],
   waiting: [
     "En espera automática",
     "muted",
@@ -188,6 +190,7 @@ function classification(item) {
 }
 const hasCodex = (item) => item?.codexReview || item?.reviewAction?.status === "sent";
 function modelName(batch, item) {
+  if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
   if (!batch && hasCodex(item)) return reviewModels.codex;
   if (!batch?.cli && !batch?.cloud) return reviewModels[batch?.review?.model];
@@ -218,16 +221,19 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
-  label.title = !batch
-    ? "Review de Codex en GitHub para este commit"
-    : batch.cli || batch.cloud
-      ? item?.primary
-        ? cliDescription(item.primary)
-        : "Revisión por PR"
-      : "Rutina de Claude " + name + " · " + selection(batch.review);
+  label.title = batch?.astra
+    ? "Resolución con Astra · integración con Opus"
+    : !batch
+      ? "Review de Codex en GitHub para este commit"
+      : batch.cli || batch.cloud
+        ? item?.primary
+          ? cliDescription(item.primary)
+          : "Revisión por PR"
+        : "Rutina de Claude " + name + " · " + selection(batch.review);
   return label;
 }
 function verdictKey(batch, item) {
+  if (batch?.astra === "manual") return "manual";
   if (!batch && item?.codexReview === "RUNNING") return "pending";
   if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview))
     return "ok";
@@ -468,7 +474,6 @@ function progress(batch) {
 function pipeline(batch) {
   const { ci, merge } = progress(batch);
   const { pr } = batch;
-  const claude = div("node claude", modelLabel(batch), verdictLabel(batch));
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
   if (pr)
     integration.title =
@@ -480,7 +485,7 @@ function pipeline(batch) {
     div("sources", ...batch.items.map((item) => source(batch, item))),
     join(batch.items.length),
     span("mobile-join"),
-    claude,
+    reviewNode(batch),
     span("edge " + ci),
     check,
     span("edge " + merge),
@@ -571,7 +576,8 @@ function prRow(r) {
   }
   const group = div("pr-assignment");
   if (b || r.canMerge || !r.reviewAction) group.append(association);
-  if (r.reviewAction) group.append(reviewAction(r));
+  if (r.resolution) group.append(resolutionAction(r));
+  else if (r.reviewAction) group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button(
     "quiet more",
@@ -597,13 +603,15 @@ function matchesReview(b, item) {
   const model = $("model").value,
     verdict = $("verdict").value,
     level = $("level").value;
-  const reviewer = fixingCI(b)
-    ? "opus"
-    : !b && hasCodex(item)
-      ? "codex"
-      : b?.cli || b?.cloud
-        ? item?.primary?.model
-        : b?.review?.model;
+  const reviewer = b?.astra
+    ? "astra"
+    : fixingCI(b)
+      ? "opus"
+      : !b && hasCodex(item)
+        ? "codex"
+        : b?.cli || b?.cloud
+          ? item?.primary?.model
+          : b?.review?.model;
   if (model && (reviewer || "unknown") !== model) return false;
   if (verdict && verdictKey(b, item) !== verdict) return false;
   return !level || (item?.classification?.level || item?.preliminary?.level || "unknown") === level;
@@ -611,7 +619,11 @@ function matchesReview(b, item) {
 function batchMatches(b, query) {
   if (!b.items.some((item) => matchesReview(b, item))) return false;
   const stage = $("stage").value;
-  if (stage === "active" ? !active.includes(b.state) : stage && b.state !== stage) return false;
+  if (stage === "observing" || stage === "discarded") {
+    if (!b.recovery?.some((x) => x.status === stage && b.items.some((i) => i.pr === x.pr)))
+      return false;
+  } else if (stage === "active" ? !active.includes(b.state) : stage && b.state !== stage)
+    return false;
   // Short PR numbers also occur by chance in SHAs. Match the numbered
   // inputs and integration PRs first to keep the diagram unambiguous.
   if (/^#?\d{1,6}$/.test(query)) {
@@ -622,6 +634,7 @@ function batchMatches(b, query) {
     b.repo,
     b.id,
     b.review?.model,
+    b.astra && "astra",
     b.pr && "#" + b.pr,
     b.previous_pr && "#" + b.previous_pr,
   ];
@@ -934,6 +947,8 @@ function batchDetail(b) {
         waiting: "En espera",
         sent: "Reasignado",
         skipped: "Sin pendientes",
+        observing: "En observación",
+        discarded: "Descartado",
       };
       const version =
         recovery.sha && recovery.sha !== item.sha ? " · " + recovery.sha.slice(0, 7) : "";
@@ -950,8 +965,15 @@ function batchDetail(b) {
     if (current && r.batchId === b.id) {
       if (r.processing) info.append(processingInfo(r));
       if (r.conflict) info.append(el("p", "orange", "Con conflictos · base " + r.base));
-      if (r.reviewAction) info.append(reviewAction(r));
     }
+    if (r?.resolution?.batch === b.id) info.append(resolutionAction(r));
+    if (
+      current &&
+      r.batchId === b.id &&
+      r.reviewAction &&
+      (!r.resolution || r.reviewAction.status === "ready")
+    )
+      info.append(reviewAction(r));
     originals.append(info);
   }
   const integration = div(
@@ -1259,7 +1281,9 @@ function prDetail(r) {
       ["Actualizado", date(r.updated)],
     ),
   ];
-  if (r.reviewAction) content.push(reviewAction(r));
+  if (r.resolution) content.push(resolutionAction(r));
+  if (r.reviewAction && (!r.resolution || r.reviewAction.status === "ready"))
+    content.push(reviewAction(r));
   if (outsideWorker(r.repo)) {
     if (r.reviewAction?.previous)
       content.push(

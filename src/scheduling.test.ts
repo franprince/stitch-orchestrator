@@ -452,6 +452,69 @@ test("overlapping full pauses stop active jobs and network writes without changi
   expect(w.budget(repos).used).toBe(1);
   expect(w.all()[0].started).toBe(now);
 });
+test("external and deleted fork claude/stitch- PRs do not block batch planning or tick", async () => {
+  const { worker, repo, pulls, calls } = batchQueue(5);
+  const forkPRs = [
+    {
+      number: 999,
+      state: "open",
+      title: "Fork integration",
+      created_at: new Date(now - 60000).toISOString(),
+      draft: false,
+      base: { ref: "develop" },
+      head: {
+        ref: "claude/stitch-marker",
+        sha: "b".repeat(40),
+        repo: { full_name: "external-user/" + repo },
+      },
+    },
+    {
+      number: 1000,
+      state: "open",
+      title: "Deleted fork integration",
+      created_at: new Date(now - 60000).toISOString(),
+      draft: false,
+      base: { ref: "develop" },
+      head: {
+        ref: "claude/stitch-deleted",
+        sha: "c".repeat(40),
+        repo: null,
+      },
+    },
+  ];
+  const baseClient = worker.client(repo);
+  let sameRepoIntegration = false;
+  worker.client = () => async (path, method, body) => {
+    if (path.startsWith("pulls?")) {
+      const extra = sameRepoIntegration
+        ? [
+            {
+              number: 1001,
+              state: "open",
+              title: "Real integration",
+              created_at: new Date(now - 60000).toISOString(),
+              draft: false,
+              base: { ref: "develop" },
+              head: {
+                ref: "claude/stitch-active",
+                sha: "d".repeat(40),
+                repo: { full_name: fullName(repo) },
+              },
+            },
+          ]
+        : [];
+      return [...pulls, ...forkPRs, ...extra];
+    }
+    return baseClient(path, method, body);
+  };
+  expect((await worker.plan(repo))?.items.map((i) => i.pr)).toEqual([1, 2, 3, 4, 5]);
+  sameRepoIntegration = true;
+  expect(await worker.plan(repo)).toBeUndefined();
+  sameRepoIntegration = false;
+  await worker.tick([repo]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].items.map((i) => i.pr)).toEqual([1, 2, 3, 4, 5]);
+});
 
 function projects() {
   const dispatched: string[] = [];

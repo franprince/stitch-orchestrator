@@ -274,7 +274,17 @@ test("the dashboard explains the planner's actual skips without another GitHub r
     checks++;
     if (path.startsWith("pulls?"))
       return integration
-        ? [...pulls, { number: 90, head: { ref: "claude/stitch-blocking" } }]
+        ? [
+            ...pulls,
+            {
+              number: 90,
+              base: { ref: "develop" },
+              head: {
+                ref: "claude/stitch-blocking",
+                repo: { full_name: fullName(repo) },
+              },
+            },
+          ]
         : pulls;
     if (path.startsWith("actions/runs?"))
       return {

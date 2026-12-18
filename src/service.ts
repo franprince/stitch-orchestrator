@@ -118,7 +118,7 @@ if (cmd === "release") {
     setTimeout(reconcileBases, 300000);
   }
   async function sendFeedback() {
-    for (const b of worker.all().filter((b) => b.state === "done" && enabled.includes(b.repo))) {
+    for (const b of worker.findPendingFeedback(enabled)) {
       try {
         if (stopped(b.repo)) continue;
         await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () => stopped(b.repo));
@@ -170,7 +170,7 @@ if (cmd === "release") {
         console.log("Paused: credentials or enabled repositories missing");
       } else {
         await releases.tick(releaseRepos);
-        const current = releases.list();
+        const current = releases.listActive();
         const releasePending = current.some(
           (x) =>
             ["queued", "creating", "checking", "merging", "monitoring"].includes(x.state) &&

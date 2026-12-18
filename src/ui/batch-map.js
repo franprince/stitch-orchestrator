@@ -18,6 +18,9 @@ function latestBatches(history) {
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
+  if (b.astra === "manual")
+    return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
+  if (b.astra) return "Resolución con Astra · integración con Opus.";
   if (b.cli || b.cloud)
     return (
       (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
@@ -69,15 +72,17 @@ function batchMap(b) {
       ? "Integrado"
       : merge === "current"
         ? "Integrando"
-        : b.state === "hold"
-          ? "En pausa"
-          : b.state === "waiting"
-            ? "En espera"
-            : b.state === "recovering"
-              ? "En cola"
-              : b.state === "superseded"
-                ? "Sin integrar"
-                : "Pendiente";
+        : b.state === "observing"
+          ? "En observación"
+          : b.state === "hold"
+            ? "En pausa"
+            : b.state === "waiting"
+              ? "En espera"
+              : b.state === "recovering"
+                ? "En cola"
+                : b.state === "superseded" || b.state === "discarded"
+                  ? "Sin integrar"
+                  : "Pendiente";
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
   const sources = div("map-sources");
   const wires = join(b.items.length);

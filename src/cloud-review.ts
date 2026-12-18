@@ -162,9 +162,15 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
       const plan = prepareReview(source, b.attempt, b.selector);
       if (plan.sha256 !== job.sha256 || plan.model !== "astra")
         throw Error("Cambió la revisión de Astra");
-      await send(ctx, b, async () => {
-        job.primary = await reviewAstra(ctx.request, key, plan.evidence, item.paths);
-      });
+      if (b.astra) {
+        if (b.astra.sha256 !== plan.sha256 || !b.astra.proposal)
+          throw Error("Cambió la propuesta de Astra");
+        job.primary = b.astra.proposal;
+      } else {
+        await send(ctx, b, async () => {
+          job.primary = await reviewAstra(ctx.request, key, plan.evidence, item.paths);
+        });
+      }
     } else {
       if (!job.task) {
         await send(ctx, b, async () => {
