@@ -36,6 +36,12 @@ Los pasos administrativos en Dokploy quedan como propuesta manual para el manten
 4. Actualizar la referencia de imagen de `stitch-worker` en Dokploy al tag del SHA verificado o al digest inmutable `@sha256:<DIGEST>` y ejecutar el despliegue manual.
 5. Preservar en cada actualización las variables de entorno existentes, una sola réplica, el puerto interno `3180` y el volumen persistente `/var/lib/stitch` (`queue.sqlite`). Confirmar luego el `HEALTHCHECK` en verde, `Worker tick complete` en logs y HTTPS en `https://stitch.franprince.dev`.
 
+## Mapa de lotes y revisiones repetidas
+
+El mapa muestra cada PR en su último lote por proyecto. El detalle conserva todos los integrantes originales y el filtro **Reemplazado** permite consultar los intentos previos. Si Opus ya bloqueó un PR individual, la primera recuperación automática espera un cambio en el PR o en `develop`. **Nueva revisión** sigue disponible tras corregir la causa del bloqueo.
+
+En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. La rutina de Opus todavía exigía `franprince/brave-video-downloader` y rechazó el nombre actual `franprince/video-downloader-plugin`. Corregir la validación de la rutina antes de repetir las revisiones.
+
 ## Conflictos y revisiones manuales
 
 En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** solicita una revisión individual sobre el SHA mostrado. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.
@@ -97,7 +103,7 @@ Los cuatro PRs de CI se integraron en develop con checks exitosos. Spoty pasó c
 
 ## Panel de control por lotes
 
-La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa por intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
+La vista privada usa `src/page.ts` y los recursos locales de `src/ui/`. El mapa agrupa los PRs por su último intento con los datos de `batches` y cruza cada entrada con el repositorio, número de PR y SHA exactos. El detalle conserva intentos anteriores y muestra el modelo seleccionado si el worker lo registró. Una integración en develop y una release a main son operaciones separadas.
 
 Pull requests separa **Sin integrar** (`#prs`) de **Integrados** (`#prs-integrados`) antes de paginar. El contador de PRs integrados de Resumen abre la segunda lista. Ambas usan `integrated` de `src/metrics.ts`, que identifica el merge en GitHub o un lote terminado para la misma revisión. Un cierre por sí solo queda en Sin integrar.
 
