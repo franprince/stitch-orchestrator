@@ -53,6 +53,10 @@ export type Batch = {
 };
 import { checks, actionsGate } from "./ci";
 const active = ["awaiting", "checking", "merging", "closing"];
+const activeSql = "'awaiting','checking','merging','closing'";
+const pendingSql = "'retryQueued','requeued'";
+const activePendingSql = `${activeSql},${pendingSql}`;
+const heldSql = "'hold','recovering','waiting'";
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
   if (
@@ -125,10 +129,11 @@ export function status(repo: Repo, runs: any[]) {
 export class Worker {
   readonly controls: ReviewControls;
   budget(repos: Repo[]) {
+    const now = Date.now();
     return quota(
-      this.all(),
+      this.quotaInputs(now - 86_400_000, repos),
       repos,
-      Date.now(),
+      now,
       this.controls.read(),
       this.controls.stops(),
     );
@@ -141,9 +146,18 @@ export class Worker {
   ) {
     this.controls = new ReviewControls(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
-    q.db.exec(
-      "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
-    );
+    q.db.exec(`
+      CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS idx_batches_repo_state
+        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
+      CREATE INDEX IF NOT EXISTS idx_batches_started
+        ON batches(json_extract(data, '$.started'), json_extract(data, '$.repo'));
+      CREATE INDEX IF NOT EXISTS idx_batches_repo_started
+        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.started') DESC);
+      CREATE INDEX IF NOT EXISTS idx_batches_active_pending
+        ON batches(json_extract(data, '$.state'), json_extract(data, '$.repo'))
+        WHERE json_extract(data, '$.state') IN (${activePendingSql});
+    `);
   }
   all() {
     return this.q.db
@@ -152,6 +166,189 @@ export class Worker {
       )
       .all()
       .map((x) => JSON.parse(x.data) as Batch);
+  }
+  listForRepos(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    const qs = unique.map(() => "?").join(",");
+    return this.q.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM batches WHERE json_extract(data, '$.repo') IN (${qs}) ORDER BY rowid DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Batch);
+  }
+  findActive() {
+    return this.q.db
+      .query<{ data: string }, []>(
+        `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+         WHERE json_extract(data, '$.state') IN (${activePendingSql})
+           AND json_extract(data, '$.state') IN (${activeSql})
+         ORDER BY rowid DESC`,
+      )
+      .all()
+      .map((x) => JSON.parse(x.data) as Batch);
+  }
+  findById(id: string) {
+    const row = this.q.db
+      .query<{ data: string }, [string]>(
+        "SELECT data FROM batches WHERE id = ?",
+      )
+      .get(id);
+    return row ? (JSON.parse(row.data) as Batch) : undefined;
+  }
+  findPending(repo: Repo) {
+    const row = this.q.db
+      .query<{ data: string }, [string]>(
+        `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+         WHERE json_extract(data, '$.state') IN (${activePendingSql})
+           AND json_extract(data, '$.state') IN (${pendingSql})
+           AND json_extract(data, '$.repo') = ?
+         ORDER BY rowid DESC
+         LIMIT 1`,
+      )
+      .get(repo);
+    return row ? (JSON.parse(row.data) as Batch) : undefined;
+  }
+  supersededPRs(repo: Repo) {
+    const rows = this.q.db
+      .query<{ pr: number }, [string]>(
+        `SELECT json_extract(data, '$.pr') AS pr FROM batches
+         WHERE json_extract(data, '$.repo') = ?
+           AND json_extract(data, '$.state') = 'superseded'
+           AND json_extract(data, '$.pr') IS NOT NULL`,
+      )
+      .all(repo);
+    return new Set(rows.map((x) => x.pr));
+  }
+  quotaInputs(windowStart: number, repos?: Repo[]) {
+    const recent = this.q.db
+      .query<{ repo: Repo; started: number }, [number]>(
+        `SELECT json_extract(data, '$.repo') AS repo, json_extract(data, '$.started') AS started
+         FROM batches
+         WHERE json_extract(data, '$.started') > ?`,
+      )
+      .all(windowStart);
+    const seen = new Set(recent.map((x) => x.repo));
+    if (repos) {
+      const latest = this.q.db.prepare<{ started: number | null }, [string]>(
+        `SELECT json_extract(data, '$.started') AS started
+         FROM batches
+         WHERE json_extract(data, '$.repo') = ?
+         ORDER BY json_extract(data, '$.started') DESC
+         LIMIT 1`,
+      );
+      for (const r of new Set(repos)) {
+        if (seen.has(r)) continue;
+        const row = latest.get(r);
+        if (row && typeof row.started === "number" && row.started <= windowStart)
+          recent.push({ repo: r, started: row.started });
+      }
+    } else {
+      const older = this.q.db
+        .query<{ repo: Repo; started: number | null }, []>(
+          `SELECT json_extract(data, '$.repo') AS repo, MAX(json_extract(data, '$.started')) AS started
+           FROM batches
+           GROUP BY json_extract(data, '$.repo')`,
+        )
+        .all();
+      for (const row of older) {
+        if (
+          !seen.has(row.repo) &&
+          typeof row.started === "number" &&
+          row.started <= windowStart
+        )
+          recent.push({ repo: row.repo, started: row.started });
+      }
+    }
+    return recent;
+  }
+  findHeld(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    const qs = unique.map(() => "?").join(",");
+    return this.q.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM batches
+         WHERE json_extract(data, '$.repo') IN (${qs})
+           AND json_extract(data, '$.state') IN (${heldSql})
+         ORDER BY rowid DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Batch);
+  }
+  findRecovering(repo: Repo) {
+    return this.q.db
+      .query<{ data: string }, [string]>(
+        `SELECT data FROM batches
+         WHERE json_extract(data, '$.repo') = ?
+           AND json_extract(data, '$.state') = 'recovering'
+         ORDER BY rowid DESC`,
+      )
+      .all(repo)
+      .map((x) => JSON.parse(x.data) as Batch);
+  }
+  findWaiting(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    const qs = unique.map(() => "?").join(",");
+    return this.q.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM batches
+         WHERE json_extract(data, '$.repo') IN (${qs})
+           AND json_extract(data, '$.state') = 'waiting'
+         ORDER BY rowid DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Batch);
+  }
+  findPendingFeedback(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    this.q.db.exec(
+      "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
+    );
+    const qs = unique.map(() => "?").join(",");
+    return this.q.db
+      .query<{ data: string }, string[]>(
+        `SELECT b.data FROM batches b
+         WHERE json_extract(b.data, '$.repo') IN (${qs})
+           AND json_extract(b.data, '$.state') = 'done'
+           AND json_extract(b.data, '$.pr') IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)
+         ORDER BY b.rowid DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Batch);
+  }
+  private hasNewerBatchForPRs(b: Batch) {
+    const prs = new Set(b.items.map((i) => i.pr));
+    if (!prs.size) return false;
+    const rows = this.q.db
+      .query<{ data: string }, [string, string]>(
+        `SELECT data FROM batches
+         WHERE json_extract(data, '$.repo') = ?
+           AND rowid > (SELECT rowid FROM batches WHERE id = ?)
+         ORDER BY rowid DESC`,
+      )
+      .all(b.repo, b.id);
+    return rows.some((row) => {
+      const other = JSON.parse(row.data) as Batch;
+      return other.items.some((i) => prs.has(i.pr));
+    });
+  }
+  private hasIsolatedRevision(repo: Repo, pr: number, sha: string) {
+    return this.q.db
+      .query<{ data: string }, [string]>(
+        `SELECT data FROM batches
+         WHERE json_extract(data, '$.repo') = ?
+           AND json_extract(data, '$.isolatedFrom') IS NOT NULL`,
+      )
+      .all(repo)
+      .some((row) => {
+        const x = JSON.parse(row.data) as Batch;
+        return x.items.some((i) => i.pr === pr && i.head_sha === sha);
+      });
   }
   save(b: Batch, state: string, msg = "") {
     if (b.state === "waiting" && state !== "waiting") {
@@ -204,21 +401,26 @@ export class Worker {
   }
 
   private async reconcileHolds(enabled: Repo[]) {
-    const history = this.all();
-    for (const b of history) {
-      if (
-        !enabled.includes(b.repo) ||
-        !held(b) ||
-        !b.items.length ||
-        this.controls.stopped(b.repo)
-      )
-        continue;
+    const holds = this.findHeld(enabled);
+    const repoHistory = new Map<Repo, Batch[]>();
+    const historyFor = (repo: Repo) => {
+      let rows = repoHistory.get(repo);
+      if (!rows) {
+        rows = this.listForRepos([repo]);
+        repoHistory.set(repo, rows);
+      }
+      return rows;
+    };
+    for (const b of holds) {
+      if (!b.items.length || this.controls.stopped(b.repo)) continue;
       if (b.recoveryChecked && Date.now() - b.recoveryChecked < 5 * 60000)
         continue;
       try {
+        const history = historyFor(b.repo);
         if (recheckExisting(b)) {
           // A historical check must never write over a later attempt.
-          const newer = history.slice(0, history.indexOf(b));
+          const idx = history.findIndex((x) => x.id === b.id);
+          const newer = idx >= 0 ? history.slice(0, idx) : [];
           if (
             newer.some(
               (x) =>
@@ -260,11 +462,7 @@ export class Worker {
   }
 
   private async openPRs(r: Repo, api: API, ignore?: number) {
-    const replaced = new Set(
-      this.all()
-        .filter((b) => b.repo === r && b.state === "superseded")
-        .map((b) => b.pr),
-    );
+    const replaced = this.supersededPRs(r);
     let integrating = false;
     const rows = await collect(r, async (n) => {
       const page = await api(
@@ -293,19 +491,17 @@ export class Worker {
     // A new SHA normally creates a queued job. Keep it out of ordinary
     // batches while its prior batch is being recovered or awaiting a guard.
     const reserved = new Set(
-      this.all()
-        .filter((b) => b.repo === r && held(b))
-        .flatMap((b) =>
-          b.items
-            .filter(
-              (i) =>
-                !b.recovery?.some(
-                  (x) =>
-                    x.pr === i.pr && ["skipped", "sent"].includes(x.status),
-                ),
-            )
-            .map((i) => i.pr),
-        ),
+      this.findHeld([r]).flatMap((b) =>
+        b.items
+          .filter(
+            (i) =>
+              !b.recovery?.some(
+                (x) =>
+                  x.pr === i.pr && ["skipped", "sent"].includes(x.status),
+              ),
+          )
+          .map((i) => i.pr),
+      ),
     );
     const jobs = this.q
       .list()
@@ -355,11 +551,9 @@ export class Worker {
     };
   }
   private async isolatedPlan(r: Repo) {
-    const history = this.all();
     const api = this.client(r);
     // Prefer the unaffected sibling of a mixed batch, then the oldest recovery.
-    const queue = history
-      .filter((b) => b.repo === r && b.state === "recovering")
+    const queue = this.findRecovering(r)
       .flatMap((b) =>
         (b.recovery ?? [])
           .filter((row) => row.status === "queued")
@@ -435,28 +629,17 @@ export class Worker {
     this.q.db
       .transaction(() => {
         if (b.isolatedFrom && !previous_pr) {
-          const history = this.all();
-          const parent = history.find(
-            (x) => x.repo === b.repo && x.id === b.isolatedFrom,
-          );
+          const parent = this.findById(b.isolatedFrom);
           const item = b.items[0];
           const row = parent?.recovery?.find((x) => x.pr === item.pr);
           if (
+            parent?.repo !== b.repo ||
             parent?.state !== "recovering" ||
             b.items.length !== 1 ||
-            history.some(
-              (x) => active.includes(x.state) && !this.controls.stopped(x.repo),
-            ) ||
+            this.findActive().some((x) => !this.controls.stopped(x.repo)) ||
             row?.status !== "queued" ||
             row.sha !== item.head_sha ||
-            history.some(
-              (x) =>
-                x.repo === b.repo &&
-                x.isolatedFrom &&
-                x.items.some(
-                  (i) => i.pr === item.pr && i.head_sha === item.head_sha,
-                ),
-            )
+            this.hasIsolatedRevision(b.repo, item.pr, item.head_sha)
           )
             throw Error("Recovery already claimed");
           this.recordRecovery(
@@ -474,7 +657,7 @@ export class Worker {
           );
         }
         if (b.recoveredFrom && !previous_pr) {
-          const prior = this.all().find((x) => x.id === b.recoveredFrom);
+          const prior = this.findById(b.recoveredFrom);
           if (prior?.state !== "requeued")
             throw Error("Recovery already claimed");
           this.save(
@@ -529,10 +712,13 @@ export class Worker {
   async fresh(b: Batch, api: API) {
     if ((await api("branches/develop")).commit.sha !== b.base_sha) return false;
     if (b.isolatedFrom) {
-      const parent = this.all().find(
-        (x) => x.repo === b.repo && x.id === b.isolatedFrom,
-      );
-      if (!parent || !(await integrationReady(api, parent))) return false;
+      const parent = this.findById(b.isolatedFrom);
+      if (
+        !parent ||
+        parent.repo !== b.repo ||
+        !(await integrationReady(api, parent))
+      )
+        return false;
     }
     for (const i of b.items) {
       if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
@@ -792,11 +978,10 @@ export class Worker {
     );
   }
   async tick(enabled: Repo[], participants = enabled) {
-    const history = this.all();
     enabled = enabled.filter((r) => !this.controls.stopped(r));
     if (!enabled.length) return;
-    const current = history.find(
-      (b) => active.includes(b.state) && !this.controls.stopped(b.repo),
+    const current = this.findActive().find(
+      (b) => !this.controls.stopped(b.repo),
     );
     if (current) {
       if (enabled.includes(current.repo)) await this.step(current, false);
@@ -806,16 +991,12 @@ export class Worker {
     const config = this.env.RECHECK_BATCH?.split(":");
     if (config?.length === 4) {
       const [id, path, source, base] = config;
-      const old = history.find((b) => b.id === id && enabled.includes(b.repo));
+      const old = this.findById(id);
       if (
-        old?.state === "hold" &&
-        !history
-          .slice(0, history.indexOf(old))
-          .some(
-            (other) =>
-              other.repo === old.repo &&
-              other.items.some((i) => old.items.some((j) => i.pr === j.pr)),
-          )
+        old &&
+        enabled.includes(old.repo) &&
+        old.state === "hold" &&
+        !this.hasNewerBatchForPRs(old)
       ) {
         try {
           await this.recover(old, { path, source, base });
@@ -825,20 +1006,11 @@ export class Worker {
       }
     }
     await this.reconcileHolds(enabled);
-    const updatedHistory = this.all();
-    const waiting = updatedHistory.filter(
-      (b, index) =>
-        b.state === "waiting" &&
-        enabled.includes(b.repo) &&
+    const waiting = this.findWaiting(enabled).filter(
+      (b) =>
         recheckExisting(b) &&
-        !updatedHistory
-          .slice(0, index)
-          .some(
-            (x) =>
-              x.repo === b.repo &&
-              x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
-          ) &&
-        Date.now() - (b.recoveryChecked ?? 0) >= 5 * 60000,
+        Date.now() - (b.recoveryChecked ?? 0) >= 5 * 60000 &&
+        !this.hasNewerBatchForPRs(b),
     );
     if (waiting.length) {
       const b = waiting.sort(
@@ -875,12 +1047,7 @@ export class Worker {
           error instanceof Error ? error.message : "check error",
         );
       }
-      if (
-        this.all().some(
-          (x) => active.includes(x.state) && !this.controls.stopped(x.repo),
-        )
-      )
-        return;
+      if (this.findActive().some((x) => !this.controls.stopped(x.repo))) return;
       if (b.state === "hold") await this.reconcileHolds(enabled);
     }
     const budget = this.budget(participants);
@@ -892,9 +1059,7 @@ export class Worker {
       )
         continue;
       try {
-        const pending = this.all().find(
-          (b) => b.repo === r && ["retryQueued", "requeued"].includes(b.state),
-        );
+        const pending = this.findPending(r);
         if (pending?.state === "retryQueued")
           return await this.step(pending, true, participants);
         if (!pending?.proof) {
@@ -933,7 +1098,7 @@ export class Worker {
         return;
       } catch (error) {
         // A failed dispatch has already reserved a session. Never start another.
-        if (this.all().some((b) => active.includes(b.state))) throw error;
+        if (this.findActive().length) throw error;
         console.warn(
           "Cannot prepare batch",
           r,

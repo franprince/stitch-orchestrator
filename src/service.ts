@@ -128,9 +128,7 @@ if (cmd === "release") {
     setTimeout(reconcileBases, 300000);
   }
   async function sendFeedback() {
-    for (const b of worker
-      .all()
-      .filter((b) => b.state === "done" && enabled.includes(b.repo))) {
+    for (const b of worker.findPendingFeedback(enabled)) {
       try {
         if (stopped(b.repo)) continue;
         await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () =>
@@ -189,7 +187,7 @@ if (cmd === "release") {
         await releases.tick(releaseRepos);
         const publishing = new Set(
           releases
-            .list()
+            .listActive()
             .filter((x) =>
               ["creating", "checking", "merging"].includes(x.state),
             )

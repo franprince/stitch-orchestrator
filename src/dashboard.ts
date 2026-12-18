@@ -29,17 +29,13 @@ export class Dashboard {
   }
   snapshot(csrf: string) {
     const enabled = new Set<string>(this.repos);
-    const recent = this.releases.list().filter((r) => enabled.has(r.repo));
     // A busy project should not hide another project's most recent release.
-    const releases = this.repos
-      .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
+    const releases = this.releases
+      .listRecentPerRepo(this.repos, 12)
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
     return {
-      rows: classify(
-        this.metrics.rows().filter((r) => enabled.has(r.repo)),
-        history,
-      ),
+      rows: classify(this.metrics.rowsForRepos(this.repos), history),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
       quota: this.worker.budget(this.batchRepos),

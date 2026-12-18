@@ -127,9 +127,14 @@ export function batchSummaries(history: Batch[]) {
 }
 export class Metrics {
   constructor(public db: Database) {
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT)",
-    );
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
+      CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
+        ON metrics(repo, json_extract(data, '$.updated') DESC);
+      CREATE INDEX IF NOT EXISTS idx_metrics_updated
+        ON metrics(json_extract(data, '$.updated') DESC);
+      CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
+    `);
   }
   stamps() {
     return this.db
@@ -142,6 +147,29 @@ export class Metrics {
       .all()
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
+  }
+  rowsForRepos(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    if (unique.length === 1) {
+      return this.db
+        .query<{ data: string }, [string]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_updated
+           WHERE repo = ?
+           ORDER BY json_extract(data, '$.updated') DESC`,
+        )
+        .all(unique[0])
+        .map((x) => JSON.parse(x.data) as Row);
+    }
+    const qs = unique.map(() => "?").join(",");
+    return this.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM metrics INDEXED BY idx_metrics_updated
+         WHERE repo IN (${qs})
+         ORDER BY json_extract(data, '$.updated') DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Row);
   }
   async sync(
     repo: Repo,
