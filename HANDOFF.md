@@ -6,6 +6,10 @@
 - No habilitar auto-merge en `franprince/stitch-orchestrator` ni otorgar permisos `Administration` o `Workflows` al token fine-grained del VPS. No se implementa promoción `develop` → `main` para el propio orquestador.
 - Los pasos administrativos pendientes (cambiar `default_branch` de `codex/stitch-queue` a `develop`, confirmar cero dependencias y retirar `codex/stitch-queue`, crear el Repository Ruleset activo sobre `~DEFAULT_BRANCH` sin `required_status_checks` hasta que exista CI en `.github/workflows/`) están documentados como propuesta ejecutable fuera del VPS en `docs/develop-branch-protection-proposal.md`.
 
+## Concurrencia y tiempos de espera
+
+**Worker** y **Loops → Configuración** comparten el formulario de límites. Una sola réplica puede avanzar hasta cuatro lotes en proyectos distintos. El límite de Loops se ajustó a cinco tareas en producción desde el panel. Se conservan los límites y pausas de SQLite. En los logs de Dokploy, `Worker tick complete` incluye `activeRepos`, `parallelBatches`, `busySeconds`, `idleSeconds` y `singleMinutes`. Los valores iniciales y rangos figuran en README.md. Para verificar los turnos, pausas, recuperaciones y guardado conjunto, ejecutá `bun --no-env-file test src/scheduling.test.ts src/auto-recovery.test.ts src/dashboard.test.ts src/loops.test.ts`.
+
 ## Mapa de lotes y revisiones repetidas
 
 El mapa muestra cada PR en su último lote por proyecto. El detalle conserva todos los integrantes originales y el filtro **Reemplazado** permite consultar los intentos previos. Si Opus ya bloqueó un PR individual, la primera recuperación automática espera un cambio en el PR o en `develop`. **Nueva revisión** sigue disponible tras corregir la causa del bloqueo.
@@ -13,6 +17,8 @@ El mapa muestra cada PR en su último lote por proyecto. El detalle conserva tod
 En Brave, los PRs #226, #227 y #228 modifican `helper/tests/test_downloads.py`, por eso se procesan por separado. La rutina de Opus todavía exigía `franprince/brave-video-downloader` y rechazó el nombre actual `franprince/video-downloader-plugin`. Corregir la validación de la rutina antes de repetir las revisiones.
 
 ## Conflictos y revisiones manuales
+
+**Mergear** requiere una confirmación independiente del propietario por `POST /dashboard/orchestrator-merge`. El panel vuelve a comprobar en GitHub el resultado de Codex sobre el SHA exacto y las condiciones de merge de la rama `stitch/` hacia `develop`. Solo entonces solicita un merge con ese SHA. Una respuesta incierta requiere verificar el estado en la siguiente sincronización. No hay reintentos automáticos ni se habilita el repo en el worker. Probar con el PR simulado #206 de `bun run preview`.
 
 En `stitch-orchestrator`, **Pedir a Codex** pasa por el POST autenticado `/dashboard/codex-review`. Se comprueba el PR y se reserva su número y SHA en `orchestrator_reviews` antes de publicar `@codex review`. Un recibo sin `comment_id` indica un envío en curso o sin confirmar. No reenviar automáticamente. La sincronización de GitHub recoge el resultado. Este flujo queda fuera de la cola de integración, del cupo de lotes y de las releases.
 
@@ -26,7 +32,7 @@ El quinto proyecto, `stitch-orchestrator`, aparece en Loops y en las listas de P
 
 ## Máximo de PRs por lote · 18 de diciembre
 
-El valor inicial es 5. Se cambia desde Worker → Límites de revisión → Máximo de PRs por lote. El campo `batchSize` de `review_controls` admite de 1 a 15. Si falta en una instalación anterior, el worker toma 5 sin modificar el cupo ni las pausas. Verificar `batchSize` en el registro `Worker tick complete` de Dokploy. El mapa y las notas de release conservan todos los PRs de cada lote aunque después baje el máximo.
+El valor inicial es 5. Se cambia desde Worker → Capacidad → Máximo de PRs por lote. El campo `batchSize` de `review_controls` admite de 1 a 15. Si falta en una instalación anterior, el worker toma 5 sin modificar el cupo ni las pausas. Verificar `batchSize` en el registro `Worker tick complete` de Dokploy. El mapa y las notas de release conservan todos los PRs de cada lote aunque después baje el máximo.
 
 ## Recuperación de lotes · 18 de diciembre
 
@@ -44,7 +50,7 @@ El valor inicial es 5. Se cambia desde Worker → Límites de revisión → Máx
 - Los cuatro repos tienen develop como predeterminada en GitHub y como Base Branch explícita en Stitch Loop. Se verificó la regla en Context → Code y hay un archivo de política en Context → Files en cada espacio. Spoty #251–264 y Nihongo #260, #261, #263, #264, #266, #267 y #269–274 se redirigieron a develop sin cerrar PRs. La regla cubre todo PR de stitch/ del mismo repo hacia main y se reconcilia cada cinco minutos. La producción sigue en main mediante release/*.
 - Brave cambió de nombre en GitHub a franprince/video-downloader-plugin. Se verificó la identidad por ID. Conservar brave-video-downloader en las variables, el panel y SQLite. La API y las rutinas reciben el nombre canónico.
 - Dokploy tiene STITCH_ACCESS_TOKEN con clave de Google y los cuatro IDs de workspace. La API de Loop respondió con x-goog-api-key. El worker busca tareas por URL de PR y avisa tras integración en develop. Revisar en logs Stitch delivered y las tablas feedback y policies antes de reenviar un POST ambiguo. OPENAI_API_KEY queda sin uso. No copiar valores a los logs.
-- El propietario pidió 100 sesiones de Claude cada 24 horas para la instalación en producción. El límite vigente está en SQLite, tabla review_controls. Cambiarlo desde Worker → Límites de revisión → Guardar y reanudar. Pausar reviews solo detiene sesiones nuevas. Pausa completa permite detener toda la automatización globalmente o por proyecto. La tabla pauses conserva los intervalos. El panel sigue operativo y se respetan las pausas individuales al reanudar globalmente. Ver en el panel el estado del worker, los turnos por repo y próxima disponibilidad. Los lotes antiguos cuentan hasta vencer. No realimentar manualmente el lote cbce499 ni reenviar la sesión. Los cambios de backend usan Opus. Spoty #255 y #260 incluyen persistencia y van a inspección tras la revisión.
+- El propietario pidió 100 sesiones de Claude cada 24 horas para la instalación en producción. El límite vigente está en SQLite, tabla review_controls. Cambiarlo desde Worker → Cupo de revisiones. Pausar reviews solo detiene sesiones nuevas. Pausa completa permite detener toda la automatización globalmente o por proyecto. La tabla pauses conserva los intervalos. El panel sigue operativo y se respetan las pausas individuales al reanudar globalmente. Ver en el panel el estado del worker, los turnos por repo y próxima disponibilidad. Los lotes antiguos cuentan hasta vencer. No realimentar manualmente el lote cbce499 ni reenviar la sesión. Los cambios de backend usan Opus. Spoty #255 y #260 incluyen persistencia y van a inspección tras la revisión.
 - Para un nuevo proyecto revisar Alta de un proyecto en README.md. La CLI local puede completar el cambio de rama predeterminada con gh si el token del VPS carece de administración. La publicación en producción de repos nuevos queda fuera del alta automática hasta disponer de monitor.
 - Se confirmó HTTPS y se verificaron en Google los avisos de integración de Nihongo #256 y #257. En cada despliegue comprobar una sola réplica, salud, el registro del cupo y las sincronizaciones. Las secciones siguientes son el historial previo.
 
