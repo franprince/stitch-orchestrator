@@ -18,6 +18,7 @@ export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
 };
 export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
   items: EnrichedBatchItem[];
+  totalItems?: number;
 };
 export type SummaryCounts = {
   open: number;
@@ -88,15 +89,60 @@ function matchesCategory(r: ClassifiedRow, category: string): boolean {
   return false;
 }
 
+// History arrives newest first. A retry can move just one PR out of a group.
+// Project the compact rows without changing the full attempts used in detail.
+export function latestBatches(
+  history: BaseBatchSummary[],
+): Array<BaseBatchSummary & { totalItems?: number }> {
+  const seen = new Set<string>();
+  const rows: Array<BaseBatchSummary & { totalItems?: number }> = [];
+  for (const batch of history) {
+    const items = batch.items.filter(({ pr }) => {
+      const k = batch.repo + "/" + pr;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+    if (items.length)
+      rows.push(
+        items.length === batch.items.length
+          ? batch
+          : { ...batch, items, totalItems: batch.items.length },
+      );
+  }
+  return rows;
+}
+
+function verdictKey(
+  b: BaseBatchSummary | BatchSummary | undefined,
+  item: { primary?: { verdict?: string } } | undefined,
+): string {
+  if (b?.cli && item) {
+    return (
+      item.primary?.verdict || (b.state === "awaiting" ? "pending" : "unknown")
+    );
+  }
+  return b?.verdict || "unknown";
+}
+
 function matchesReview(
   b: BaseBatchSummary | BatchSummary | undefined,
-  item: { classification?: { level?: string }; preliminary?: { level?: string } } | undefined,
+  item:
+    | {
+        classification?: { level?: string };
+        preliminary?: { level?: string };
+        primary?: { model?: string; verdict?: string };
+      }
+    | undefined,
   filters: { model: string; verdict: string; level: string },
 ): boolean {
-  if (filters.model && (b?.review?.model || "unknown") !== filters.model)
+  if (
+    filters.model &&
+    ((b?.cli ? item?.primary?.model : b?.review?.model) || "unknown") !==
+      filters.model
+  )
     return false;
-  if (filters.verdict && (b?.verdict || "unknown") !== filters.verdict)
-    return false;
+  if (filters.verdict && verdictKey(b, item) !== filters.verdict) return false;
   return (
     !filters.level ||
     (item?.classification?.level || item?.preliminary?.level || "unknown") ===
@@ -111,7 +157,7 @@ export function indexRows(rows: ClassifiedRow[]) {
 }
 
 export function enrichBatch(
-  batch: BaseBatchSummary,
+  batch: BaseBatchSummary & { totalItems?: number },
   byPR: Map<string, ClassifiedRow>,
   includeDetail = false,
 ): BatchSummary {
@@ -161,7 +207,7 @@ export function computeSummary(
       if (r.integrated) bucket.integrated++;
     }
   }
-  for (const b of batches) {
+  for (const b of latestBatches(batches)) {
     const targets = [result[""], result[b.repo]].filter(Boolean);
     for (const bucket of targets) {
       if (b.state === "hold") bucket.onHold++;
@@ -230,7 +276,15 @@ export function queryBatches(
     ? Number(query.replace("#", ""))
     : null;
 
-  const filtered = batches.filter((b) => {
+  const latestParam = params.get("latest") ?? "";
+  const latestOnly = latestParam === "1" || latestParam === "true";
+  const historyMode =
+    !latestOnly ||
+    stage === "superseded" ||
+    (query.length >= 7 && batches.some((b) => b.id.startsWith(query)));
+  const source = historyMode ? batches : latestBatches(batches);
+
+  const filtered = source.filter((b) => {
     if (repo && b.repo !== repo) return false;
     if (
       !b.items.some((item) =>
@@ -261,7 +315,12 @@ export function queryBatches(
     ];
     for (const i of b.items) {
       const r = byPR.get(prKey(b.repo, i.pr));
-      terms.push("#" + i.pr, i.sha, r?.sha === i.sha ? r.title || "" : "");
+      terms.push(
+        "#" + i.pr,
+        i.sha,
+        i.primary?.model,
+        r?.sha === i.sha ? r.title || "" : "",
+      );
     }
     return terms.join(" ").toLowerCase().includes(query);
   });
