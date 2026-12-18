@@ -6,6 +6,16 @@
 - No habilitar auto-merge en `franprince/stitch-orchestrator` ni otorgar permisos `Administration` o `Workflows` al token fine-grained del VPS. No se implementa promoción `develop` → `main` para el propio orquestador.
 - Los pasos administrativos pendientes (cambiar `default_branch` de `codex/stitch-queue` a `develop`, confirmar cero dependencias y retirar `codex/stitch-queue`, crear el Repository Ruleset activo sobre `~DEFAULT_BRANCH` sin `required_status_checks` hasta que exista CI en `.github/workflows/`) están documentados como propuesta ejecutable fuera del VPS en `docs/develop-branch-protection-proposal.md`.
 
+## Conflictos y revisiones manuales
+
+En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la última sincronización de GitHub. **Nueva revisión** solicita una revisión individual sobre el SHA mostrado. La tabla `review_requests` guarda los pedidos por proyecto, número y SHA. El worker consume cada pedido en la transacción que registra el lote manual, antes de contactar a Claude. Los intentos previos se conservan. Ver Panel privado en README.md. La vista previa simula la cola sin enviar sesiones.
+
+## Loops del panel · 18 de diciembre
+
+Se verificó la creación de una tarea con el ID corto de una solución y se comprobó su asociación en Google. La prueba abrió el PR #1 a develop. Se iniciaron las otras 33 sugerencias del orquestador, una tarea por sugerencia. El inventario posterior confirmó 34 asociaciones distintas. No reenviar esas solicitudes. La selección de nuevas propuestas desde el panel es manual.
+
+El quinto proyecto, `stitch-orchestrator`, aparece en Loops y en las listas de PRs de solo lectura. El filtro de Resumen y Pull requests, las filas y las fechas de sincronización usan `prRepos`, que corresponde a los mismos proyectos de `panel.scopes` que se consultan en GitHub. Mantenerlo fuera de ENABLED_REPOS, BATCH_REPOS y RELEASE_REPOS. La tabla loop_orders conserva los pedidos incluso si un envío quedó sin confirmar. Consultar Google antes de intervenir. El archivo de tareas es reversible y solo afecta al panel. Ver Loops del panel privado en README.md.
+
 ## Máximo de PRs por lote · 18 de diciembre
 
 El valor inicial es 5. Se cambia desde Worker → Límites de revisión → Máximo de PRs por lote. El campo `batchSize` de `review_controls` admite de 1 a 15. Si falta en una instalación anterior, el worker toma 5 sin modificar el cupo ni las pausas. Verificar `batchSize` en el registro `Worker tick complete` de Dokploy. El mapa y las notas de release conservan todos los PRs de cada lote aunque después baje el máximo.
