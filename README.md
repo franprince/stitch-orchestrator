@@ -87,11 +87,23 @@ Guardar STITCH_ACCESS_TOKEN en Environment de stitch-worker en Dokploy y el ID d
 
 https://stitch.google.com/loop/docs/api-reference
 
+### Loops del panel privado
+
+Abrí [Loops](https://stitch.franprince.dev/dashboard#loops) y seleccioná un proyecto o un objetivo. La lista incluye los proyectos habilitados con workspace y al propio `stitch-orchestrator`. Para este último se busca una única coincidencia por repositorio en Google, o se usa `STITCH_ORCHESTRATOR_STITCH_WORKSPACE` si ya está configurado. Su acceso a GitHub es de consulta para el historial de Loops. El orquestador sigue excluido de los lotes y releases.
+
+- **Pendientes** agrupa las soluciones por sugerencia activa. Se puede elegir una alternativa al confirmar. Seleccionar todas incluye los resultados filtrados, hasta 50 por operación. Los inicios son manuales y consumen cupo de Stitch. El worker no selecciona propuestas futuras ni modifica la autonomía en Google.
+- **En curso** incluye solicitudes locales y tareas de Google. Se puede quitar una solicitud mientras espera en la cola local. Configuración permite elegir de 1 a 20 tareas simultáneas entre todos los proyectos. El valor inicial es 1. Las tareas bloqueadas, en espera de respuesta, en cola de Stitch y los envíos sin confirmar ocupan turno. El límite controla nuevos envíos del panel y es independiente de las sesiones de Claude. Las pausas completas también detienen la consulta y los envíos del proyecto.
+- **Historial** muestra resultados y enlaces a PRs. El botón Archivar previsualiza hasta 50 tareas de la selección actual. Solo se admiten tareas cerradas o canceladas sin PR, o tareas finalizadas cuyo único PR aparece cerrado o integrado en la sincronización de GitHub de los últimos 15 minutos. Una tarea completada puede tener un PR todavía abierto. En Archivadas podés restaurarlas. Si se reabre el PR, cambia el estado de la tarea o falta información fiable, vuelve a mostrarse. El archivo es local y conserva los registros que evitan duplicados.
+
+El panel consulta `GET /dashboard/loops` con sesión y cambia la cola, el límite y el archivo por `POST` con origen y CSRF. SQLite conserva `loop_orders`, `loop_settings` y `loop_archive`. El proceso consulta Google al arrancar y cada cinco minutos, o cada minuto con trabajo pendiente. Enviar un pedido adelanta la consulta. Antes del envío valida el repositorio, la rama `develop`, la versión de la solución y las tareas de la sugerencia. Registra la reserva antes del POST. Ante un resultado incierto consulta las tareas en ciclos posteriores sin repetir el POST.
+
+La API v2alpha acepta `POST /workspaces/{workspace}/tasks` con `{"assessment":"ID_CORTO"}`. La ruta completa del assessment devolvió HTTP 400 en la prueba. Los campos de asociación de la tarea pueden venir como IDs o como nombres de recurso. Se comprueban solución, sugerencia y loop. Para probar sin servicios externos usá `bun --no-env-file test src/loops.test.ts src/dashboard.test.ts` y `bun run preview`.
+
 ## Panel privado
 
 https://stitch.franprince.dev/dashboard usa OAuth de GitHub sin solicitar permisos sobre repositorios. Registrar https://stitch.franprince.dev/dashboard/callback y configurar GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET y DASHBOARD_OWNER_ID con el ID numérico de GitHub del único usuario admitido. La aplicación comprueba el ID y descarta el token de acceso. El reinicio invalida las sesiones. La cookie es privada, Secure y HttpOnly y vence a las 12 horas. Los POST validan el origen exacto y las acciones requieren CSRF de sesión.
 
-El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los que esperan un cambio de base a develop. Las tarjetas de Pull requests filtran la lista. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
+El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluidos los que esperan un cambio de base a develop. Las tarjetas de Pull requests filtran ambas listas. Las métricas se superponen y la definición de cada una se puede consultar en el panel. Las revisiones fuera del orquestador que no quedan registradas en GitHub no son observables. La acción Crear release usa RELEASE_REPOS y la misma cola de producción que la CLI.
 
 ### Cómo leer el flujo
 
@@ -99,7 +111,9 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 - Abrí una fila para ampliar el mapa. Elegí un PR para seguir su recorrido y ver el commit y el criterio de revisión. Tocá el mismo PR para volver al criterio del lote. El detalle incluye las pausas y vínculos a los reintentos. Al cerrar volvés a la misma lista con sus filtros. Los números de PR de la vista compacta abren GitHub.
 - La **clasificación** se calcula por PR. El borde punteado indica una estimación con los metadatos de GitHub. Al iniciar una revisión se registra la clasificación con el diff del worker. En lotes históricos se reconstruye si se guardaron los datos necesarios.
 - El **modelo** corresponde a la rutina elegida para el lote y el **veredicto** al resultado de Claude en ese intento. Varios PRs estándar pueden ir juntos a Opus por el tamaño combinado. Un bloqueo explícito cuenta como revisión. Un fallo de CI, una pausa o una decisión de GitHub se muestran por separado. Podés filtrar por los tres datos y abrir el detalle para ver los motivos.
-- En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático. En **Pull requests**, la columna Agrupación indica los demás PRs del lote y el PR de integración. Tocá una métrica para filtrar. Las curvas agrupan los PRs actuales por su última actualización durante 14 días en Buenos Aires.
+- En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático.
+- **Pull requests** abre **Sin integrar**, que incluye los PRs cerrados sin merge. **Integrados** reúne los PRs que GitHub marca como integrados y los que se integraron por lote con el mismo SHA. También podés abrir esta lista desde el contador de PRs integrados de **Resumen**.
+- La columna **Agrupación** indica los demás PRs del lote y el PR de integración. La búsqueda y los filtros comunes se conservan al cambiar de lista. Cada contador muestra las coincidencias de su lista. Las curvas agrupan los PRs actuales por su última actualización durante 14 días en Buenos Aires.
 - En **Releases** se ven la última solicitud y el historial de hasta 12 solicitudes por proyecto. La publicación de `develop` a `main` tiene su propio PR y sus propios controles.
 - El panel consulta la copia local cada minuto mediante `GET /dashboard/data`, con la misma sesión privada. El indicador del worker permite comprobar por separado la hora del último ciclo y la última sincronización de GitHub de cada proyecto.
 
