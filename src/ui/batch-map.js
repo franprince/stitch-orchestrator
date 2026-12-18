@@ -19,7 +19,7 @@ function latestBatches(history) {
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
-  if (b.cli) return "Revisión individual por CLI. " +
+  if (b.cli || b.cloud) return (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
     (b.integrationSent || b.pr || b.inspected ? "Integración con " + reviewModels[b.review.model] + "." : "Elegí un PR para ver su revisión.");
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
@@ -142,7 +142,7 @@ function batchMap(b) {
   describe(-1);
   const state = stages[b.state]?.[0] || b.state;
   diagram.setAttribute("role", "group");
-  diagram.setAttribute("aria-label", "PRs de origen, revisión de Claude, CI y destino");
+  diagram.setAttribute("aria-label", "PRs de origen, revisión, CI y destino");
   const tone = b.state === "hold" ? "paused" : active.includes(b.state) ? "live" : "past";
   return div(
     "batch-map " + tone,
