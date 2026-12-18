@@ -6,7 +6,11 @@ function mapReason(b) {
   if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
     const thresholds = { "large-diff": "400 líneas", "many-files": "8 archivos" };
     if (reasons.length && reasons.every((r) => Object.hasOwn(thresholds, r)))
-      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + " para pasar a Opus.";
+      return (
+        "Todos los PRs son estándar. Juntos alcanzan " +
+        reasons.map((r) => thresholds[r]).join(" y ") +
+        " para pasar a Opus."
+      );
   }
   if (!reasons.length && model === "sonnet")
     return "Stitch eligió Sonnet porque el lote cumple los criterios de revisión estándar.";
@@ -27,7 +31,8 @@ function batchMap(b) {
   const ciStatus = {
     current: "Validando CI",
     waiting: "Sin abrir",
-    stopped: b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
+    stopped:
+      b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
     replaced: "Reemplazado",
   };
@@ -38,11 +43,13 @@ function batchMap(b) {
         ? "Integrando"
         : b.state === "hold"
           ? "En pausa"
-          : b.state === "waiting" ? "En espera"
-          : b.state === "recovering" ? "En cola"
-          : b.state === "superseded"
-            ? "Sin integrar"
-            : "Pendiente";
+          : b.state === "waiting"
+            ? "En espera"
+            : b.state === "recovering"
+              ? "En cola"
+              : b.state === "superseded"
+                ? "Sin integrar"
+                : "Pendiente";
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
   const sources = div("map-sources");
   const wires = join(b.items.length);
@@ -81,7 +88,9 @@ function batchMap(b) {
       control.setAttribute("aria-pressed", String(i === selected));
     const item = b.items[index];
     if (!item) {
-      const count = b.review ? b.review.lines + (b.review.lines === 1 ? " línea" : " líneas") : "Modelo";
+      const count = b.review
+        ? b.review.lines + (b.review.lines === 1 ? " línea" : " líneas")
+        : "Modelo";
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }
@@ -131,3 +140,4 @@ function batchMap(b) {
     note,
   );
 }
+globalThis.batchMap = batchMap;

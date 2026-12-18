@@ -1,5 +1,5 @@
-import { stitchHeaders } from "./stitch";
 import type { Database } from "bun:sqlite";
+import { stitchHeaders } from "./stitch";
 
 export function policy(repo: string) {
   return [
@@ -28,21 +28,13 @@ export async function notifyPolicy(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
   const key = [repo, workspace, 2];
-  if (
-    !db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key)
-      .changes
-  )
+  if (!db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key).changes)
     return (
       db
-        .query(
-          "SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?",
-        )
+        .query("SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?")
         .get(...key) as { state: string }
     ).state;
-  const url =
-    "https://jules.googleapis.com/v2alpha/workspaces/" +
-    workspace +
-    "/contexts";
+  const url = "https://jules.googleapis.com/v2alpha/workspaces/" + workspace + "/contexts";
   const res = await request(url, {
     method: "POST",
     redirect: "error",
@@ -55,20 +47,13 @@ export async function notifyPolicy(
       data: policy(repo),
     }),
   });
-  const state = res.ok
-    ? "sent"
-    : [401, 403, 429].includes(res.status)
-      ? "retry"
-      : "unknown";
+  const state = res.ok ? "sent" : [401, 403, 429].includes(res.status) ? "retry" : "unknown";
   if (state === "retry")
-    db.run(
-      "DELETE FROM policies WHERE repo=? AND workspace=? AND version=?",
-      key,
-    );
+    db.run("DELETE FROM policies WHERE repo=? AND workspace=? AND version=?", key);
   else
-    db.run(
-      "UPDATE policies SET state=? WHERE repo=? AND workspace=? AND version=?",
-      [state, ...key],
-    );
+    db.run("UPDATE policies SET state=? WHERE repo=? AND workspace=? AND version=?", [
+      state,
+      ...key,
+    ]);
   return state;
 }

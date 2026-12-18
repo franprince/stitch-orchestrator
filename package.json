@@ -11,9 +11,17 @@
     "release": "bun src/service.ts release",
     "status": "bun src/service.ts status",
     "review": "bun src/main.ts review",
-    "test": "bun test"
+    "test": "bun test",
+    "lint": "biome lint --error-on-warnings .",
+    "format:check": "biome format --error-on-warnings .",
+    "format": "biome format --write .",
+    "check": "biome check --error-on-warnings .",
+    "prepare": "if git rev-parse --git-dir >/dev/null 2>&1; then git config core.hooksPath .githooks; fi"
   },
   "dependencies": {
     "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
   }
 }

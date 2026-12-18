@@ -1,15 +1,10 @@
-import { test, expect } from "bun:test";
+import { expect, test } from "bun:test";
+import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
-import { Worker, allowed, type Batch } from "./worker";
-import { Queue, fullName } from "./queue";
 import { classifyReview, inspectionOnly } from "./review-model";
+import { allowed, type Batch, Worker } from "./worker";
 
-const repos = [
-  "nihongo-renshuu",
-  "spoty-stats",
-  "asaichi-coffee",
-  "brave-video-downloader",
-];
+const repos = ["nihongo-renshuu", "spoty-stats", "asaichi-coffee", "brave-video-downloader"];
 const now = Date.now(),
   day = 86400000;
 test("one first turn per project, two flex slots, then a rolling wait", () => {
@@ -81,8 +76,7 @@ test("a failed integration waits for its turn and does not spend a seventh sessi
     head: "head",
     base_sha: "base",
   };
-  for (let n = 0; n < 5; n++)
-    worker.save({ ...b, id: String(n), started: now - 1000 }, "done");
+  for (let n = 0; n < 5; n++) worker.save({ ...b, id: String(n), started: now - 1000 }, "done");
   worker.save(b, "checking");
   let launches = 0;
   worker.launch = async () => {
@@ -120,9 +114,7 @@ test("ordinary backend goes to Opus even on tiny patches, protected files stay o
     "src/server/secrets.ts",
   ])
     expect(allowed(path, repos[1])).toBeFalse();
-  expect(
-    inspectionOnly({ paths: ["src/server/foo.ts"], lines: 1251 }),
-  ).toBeTrue();
+  expect(inspectionOnly({ paths: ["src/server/foo.ts"], lines: 1251 })).toBeTrue();
 });
 test("isolate data PRs, validate their result and stop before any GitHub mutation", async () => {
   const repo = repos[1],
@@ -152,15 +144,12 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
     if (path.includes("/files?")) return files;
     if (path === "branches/develop") return { commit: { sha: "base" } };
     if (path.startsWith("git/"))
-      return [
-        { ref: "refs/heads/claude/stitch-id", object: { sha: "reviewed" } },
-      ];
+      return [{ ref: "refs/heads/claude/stitch-id", object: { sha: "reviewed" } }];
     if (path === "commits/reviewed")
       return {
         sha: "reviewed",
         commit: {
-          message:
-            "Stitch-Result: id ok\nClaude-Session: https://claude.ai/code/session_123",
+          message: "Stitch-Result: id ok\nClaude-Session: https://claude.ai/code/session_123",
         },
         parents: [{ sha: "base" }],
         stats: { total: 1560 },
@@ -208,14 +197,10 @@ test("large backlogs paginate and advance past an ineligible window", async () =
       return path.endsWith("page=1") ? list.slice(0, 100) : list.slice(100);
     if (path === "branches/develop") return { commit: { sha: "base" } };
     const n = Number(path.split("/")[1]);
-    return path.includes("files?")
-      ? [{ filename: "src/" + n + ".ts", patch: "+" }]
-      : list[n - 1];
+    return path.includes("files?") ? [{ filename: "src/" + n + ".ts", patch: "+" }] : list[n - 1];
   });
   expect(await w.plan(repo)).toBeUndefined();
-  expect((await w.plan(repo))?.items.map((i) => i.pr)).toEqual([
-    16, 17, 18, 19, 20,
-  ]);
+  expect((await w.plan(repo))?.items.map((i) => i.pr)).toEqual([16, 17, 18, 19, 20]);
   list[101].head.ref = "claude/stitch-active";
   expect(await w.plan(repo)).toBeUndefined();
 });
@@ -245,9 +230,7 @@ function batchQueue(count: number) {
       if (path.startsWith("pulls?")) return pulls;
       if (path === "branches/develop") return { commit: { sha: "base" } };
       const p = pulls[Number(path.split("/")[1]) - 1];
-      return path.includes("/files?")
-        ? p.paths.map((filename) => ({ filename, patch: "+" }))
-        : p;
+      return path.includes("/files?") ? p.paths.map((filename) => ({ filename, patch: "+" })) : p;
     },
     (async (_: string, options: RequestInit) => {
       calls.push(JSON.parse(JSON.parse(String(options.body)).text));
@@ -345,9 +328,7 @@ test("lowering the size leaves every original SHA on the existing CI retry", asy
       };
     if (path.includes("check-runs"))
       return {
-        check_runs: [
-          { app: { id: 15368 }, name: "Verify", conclusion: "failure" },
-        ],
+        check_runs: [{ app: { id: 15368 }, name: "Verify", conclusion: "failure" }],
       };
     return api(path);
   };
@@ -384,7 +365,7 @@ test("raising the budget wakes Spoty, lowering it keeps history, pausing during 
       },
       "done",
     );
-  let dispatched: string[] = [];
+  const dispatched: string[] = [];
   const plan = (repo: string) => ({
     repo,
     base_sha: "base",
@@ -396,8 +377,7 @@ test("raising the budget wakes Spoty, lowering it keeps history, pausing during 
   };
   await w.tick(repos);
   expect(dispatched).toHaveLength(0);
-  const change = (s: string) =>
-    w.controls.change(new URLSearchParams(s), repos);
+  const change = (s: string) => w.controls.change(new URLSearchParams(s), repos);
   change("action=resume&revision=0&limit=100");
   expect(w.budget(repos)).toMatchObject({ remaining: 94, used: 6 });
   await w.tick(repos);

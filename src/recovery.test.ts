@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { Worker, type Batch, resultError } from "./worker";
 import { Queue } from "./queue";
 import { verifyTest } from "./recovery";
+import { type Batch, resultError, Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const proof = {
   path: "src/theme.test.tsx",
@@ -28,8 +29,7 @@ function setup() {
   };
   const original = {
     commit: {
-      message:
-        "Stitch-Result: abc ok\nClaude-Session: https://claude.ai/code/session_one",
+      message: "Stitch-Result: abc ok\nClaude-Session: https://claude.ai/code/session_one",
     },
     parents: [{ sha: "old" }],
     stats: { total: 709 },
@@ -101,21 +101,15 @@ test("recovery keeps cap and stops on changed test or source", async () => {
     expect(state.requests).toBe(0);
   }
   const { w, b, state } = setup();
-  for (let i = 0; i < 5; i++)
-    w.save({ ...b, id: "other" + i, items: [] }, "done");
+  for (let i = 0; i < 5; i++) w.save({ ...b, id: "other" + i, items: [] }, "done");
   await w.tick([repo]);
   expect(state.requests).toBe(0);
   expect(w.all().at(-1)?.state).toBe("requeued");
 });
 test("no waiver for missing production code, wrong session or explicit block", async () => {
   const { w, b, original, api } = setup();
-  expect(
-    await verifyTest(b, { ...proof, path: "src/main.ts" }, api),
-  ).toBeFalse();
-  original.commit.message = original.commit.message.replace(
-    "abc ok",
-    "abc blocked",
-  );
+  expect(await verifyTest(b, { ...proof, path: "src/main.ts" }, api)).toBeFalse();
+  original.commit.message = original.commit.message.replace("abc ok", "abc blocked");
   await w.recover(b, proof);
   expect(b.state).toBe("hold");
   expect(resultError(b, original)).toContain("bloqueó");

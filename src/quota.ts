@@ -1,7 +1,8 @@
-import type { API } from "./github";
-import type { Repo } from "./queue";
 import type { Database } from "bun:sqlite";
 import { maxBatchSize } from "./batch-limits";
+import type { API } from "./github";
+import type { Repo } from "./queue";
+
 const windowMs = 86_400_000;
 export type Controls = {
   limit: number;
@@ -26,32 +27,24 @@ export class ReviewControls {
     db.exec(
       "CREATE TABLE IF NOT EXISTS pauses(scope TEXT NOT NULL,started INTEGER NOT NULL,ended INTEGER); CREATE UNIQUE INDEX IF NOT EXISTS active_pause ON pauses(scope) WHERE ended IS NULL;",
     );
-    db.run("INSERT OR IGNORE INTO review_controls VALUES(1,?)", [
-      JSON.stringify(defaults),
-    ]);
+    db.run("INSERT OR IGNORE INTO review_controls VALUES(1,?)", [JSON.stringify(defaults)]);
   }
   read(): Controls {
     const row = this.db
-      .query<{ data: string }, []>(
-        "SELECT data FROM review_controls WHERE id=1",
-      )
+      .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
       .get()!;
     // Older installations already have quotas and pauses in this record.
     return { batchSize: defaults.batchSize, ...JSON.parse(row.data) };
   }
   stops() {
     return this.db
-      .query<{ scope: string }, []>(
-        "SELECT scope FROM pauses WHERE ended IS NULL",
-      )
+      .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
       .all()
       .map((x) => x.scope);
   }
   stopped(r: string) {
     return !!this.db
-      .query(
-        "SELECT 1 FROM pauses WHERE scope IN ('*',?) AND ended IS NULL LIMIT 1",
-      )
+      .query("SELECT 1 FROM pauses WHERE scope IN ('*',?) AND ended IS NULL LIMIT 1")
       .get(r);
   }
   guard(r: string, api: API): API {
@@ -64,10 +57,7 @@ export class ReviewControls {
   // timestamps intact for matching CI runs and computing the rolling quota.
   elapsed(r: string, start: number, now = Date.now()) {
     const periods = this.db
-      .query<
-        { started: number; ended: number | null },
-        [string, number, number]
-      >(
+      .query<{ started: number; ended: number | null }, [string, number, number]>(
         "SELECT started,ended FROM pauses WHERE scope IN ('*',?) AND started<? AND (ended IS NULL OR ended>?) ORDER BY started",
       )
       .all(r, now, start);
@@ -79,64 +69,43 @@ export class ReviewControls {
     }
     return total + Math.max(0, now - cursor);
   }
-  change(
-    form: URLSearchParams,
-    repos: Repo[],
-    scopes = repos,
-    now = Date.now(),
-  ) {
+  change(form: URLSearchParams, repos: Repo[], scopes = repos, now = Date.now()) {
     return this.db
       .transaction(() => {
         const current = this.read();
         if (form.get("revision") !== String(current.revision)) return "stale";
         const action = form.get("action");
-        if (
-          !action ||
-          !["pause", "save", "resume", "stop", "start"].includes(action)
-        )
+        if (!action || !["pause", "save", "resume", "stop", "start"].includes(action))
           return "invalid";
         if (action === "stop" || action === "start") {
           const scope = form.get("scope");
-          if (!scope || (scope !== "*" && !scopes.includes(scope)))
-            return "invalid";
+          if (!scope || (scope !== "*" && !scopes.includes(scope))) return "invalid";
           if (action === "stop")
-            this.db.run(
-              "INSERT OR IGNORE INTO pauses(scope,started) VALUES (?,?)",
-              [scope, now],
-            );
+            this.db.run("INSERT OR IGNORE INTO pauses(scope,started) VALUES (?,?)", [scope, now]);
           else
-            this.db.run(
-              "UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL",
-              [now, scope],
-            );
+            this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
         } else if (action !== "pause") {
           const limit = form.get("limit") ?? "";
           if (!/^[1-9]\d{0,3}$/.test(limit)) return "invalid";
           current.limit = Number(limit);
           const size = form.get("batchSize");
           if (size !== null) {
-            if (!/^[1-9]\d*$/.test(size) || Number(size) > maxBatchSize)
-              return "invalid";
+            if (!/^[1-9]\d*$/.test(size) || Number(size) > maxBatchSize) return "invalid";
             current.batchSize = Number(size);
           }
           for (const k of form.keys())
-            if (k.startsWith("cap.") && !repos.includes(k.slice(4)))
-              return "invalid";
+            if (k.startsWith("cap.") && !repos.includes(k.slice(4))) return "invalid";
           for (const r of repos) {
             const raw = form.get("cap." + r);
             if (raw === null) continue;
             if (raw === "") delete current.caps[r];
-            else if (/^(0|[1-9]\d{0,3})$/.test(raw))
-              current.caps[r] = Number(raw);
+            else if (/^(0|[1-9]\d{0,3})$/.test(raw)) current.caps[r] = Number(raw);
             else return "invalid";
           }
         }
-        if (action === "pause" || action === "resume")
-          current.paused = action === "pause";
+        if (action === "pause" || action === "resume") current.paused = action === "pause";
         current.revision++;
-        this.db.run("UPDATE review_controls SET data=? WHERE id=1", [
-          JSON.stringify(current),
-        ]);
+        this.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(current)]);
         return action;
       })
       .immediate();
@@ -153,17 +122,13 @@ export function quota(
   const { limit, paused, revision } = settings;
   const repos = [...new Set(participants)];
   const caps = Object.fromEntries(
-    repos
-      .filter((r) => Object.hasOwn(settings.caps, r))
-      .map((r) => [r, settings.caps[r]]),
+    repos.filter((r) => Object.hasOwn(settings.caps, r)).map((r) => [r, settings.caps[r]]),
   );
   const recent = history
     .filter((b) => b.started > now - windowMs)
     .sort((a, b) => a.started - b.started);
   const remaining = Math.max(0, limit - recent.length);
-  const nextAt = remaining
-    ? null
-    : recent[recent.length - limit].started + windowMs;
+  const nextAt = remaining ? null : recent[recent.length - limit].started + windowMs;
   const counts = Object.fromEntries(
     repos.map((r) => [r, recent.filter((b) => b.repo === r).length]),
   );
@@ -171,16 +136,11 @@ export function quota(
     history.reduce((t, b) => (b.repo === r ? Math.max(t, b.started) : t), 0);
   // A repo can use a flex slot only if everyone still waiting keeps a first turn.
   const available = repos.filter(
-    (r) =>
-      !stopped.includes("*") &&
-      !stopped.includes(r) &&
-      counts[r] < (caps[r] ?? limit),
+    (r) => !stopped.includes("*") && !stopped.includes(r) && counts[r] < (caps[r] ?? limit),
   );
   const waiting = available.filter((r) => counts[r] === 0).length;
   const order = available
-    .filter(
-      (r) => !paused && remaining > 0 && (!counts[r] || remaining > waiting),
-    )
+    .filter((r) => !paused && remaining > 0 && (!counts[r] || remaining > waiting))
     .sort((a, b) => counts[a] - counts[b] || last(a) - last(b));
   return {
     limit,

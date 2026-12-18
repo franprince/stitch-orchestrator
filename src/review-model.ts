@@ -6,12 +6,10 @@ export type ReviewInput = {
   conflict?: boolean;
   incomplete?: boolean;
 };
-export const backendPath = (p: string) =>
-  /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
+export const backendPath = (p: string) => /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
 export const inspectionOnly = (i: ReviewInput) =>
   i.paths.some(backendPath) &&
-  ((i.lines ?? Infinity) > 1250 ||
-    i.paths.some((p) => /database|backup|restore/i.test(p)));
+  ((i.lines ?? Infinity) > 1250 || i.paths.some((p) => /database|backup|restore/i.test(p)));
 
 export function classifyReview(items: ReviewInput[], attempt: number) {
   const paths = items.flatMap((i) => i.paths);
@@ -20,11 +18,7 @@ export function classifyReview(items: ReviewInput[], attempt: number) {
   if (paths.some(backendPath)) reasons.push("backend");
   if (attempt > 1) reasons.push("ci-retry");
   if (items.some((i) => i.conflict)) reasons.push("conflict");
-  if (
-    items.some(
-      (i) => i.incomplete || !Number.isSafeInteger(i.lines) || i.lines! < 0,
-    )
-  )
+  if (items.some((i) => i.incomplete || !Number.isSafeInteger(i.lines) || i.lines! < 0))
     reasons.push("incomplete-diff");
   if (lines >= 400) reasons.push("large-diff");
   if (paths.length >= 8) reasons.push("many-files");
@@ -46,11 +40,9 @@ export function reviewCredentials(
   env: Record<string, string | undefined>,
 ) {
   const prefix =
-    repo.toUpperCase().replaceAll("-", "_") +
-    (model === "opus" ? "_OPUS_ROUTINE_" : "_ROUTINE_");
+    repo.toUpperCase().replaceAll("-", "_") + (model === "opus" ? "_OPUS_ROUTINE_" : "_ROUTINE_");
   const id = env[prefix + "ID"],
     token = env[prefix + "TOKEN"];
-  if (!id?.match(/^trig_\w+$/) || !token)
-    throw Error("Missing " + model + " routine for " + repo);
+  if (!id?.match(/^trig_\w+$/) || !token) throw Error("Missing " + model + " routine for " + repo);
   return { id, token };
 }

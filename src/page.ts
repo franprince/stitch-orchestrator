@@ -1,6 +1,6 @@
 import type { Dashboard } from "./dashboard";
-import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { antenna, avatar, rocket } from "./ui/art";
+import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
 
 const css = uiText("panel.css") + uiText("batch-map.css");

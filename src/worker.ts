@@ -1,34 +1,29 @@
-import { quota, ReviewControls } from "./quota";
-import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
-import { blockedReview, classifyPR } from "./review-report";
-import { proveTest } from "./equivalence";
-import { verifyTest, type TestProof } from "./recovery";
-import {
-  backendPath,
-  inspectionOnly,
-  classifyReview,
-  reviewCredentials,
-} from "./review-model";
-import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
-import { github, type API } from "./github";
 import { randomBytes } from "node:crypto";
-
-import {
-  eligible,
-  reviewable,
-  allowed,
-  inspectSource,
-  changesRequested,
-  type Item,
-} from "./candidate";
 import {
   held,
   integrationReady,
-  resolveBatch,
-  recoveryState,
-  recheckExisting,
   type Resolution,
+  recheckExisting,
+  recoveryState,
+  resolveBatch,
 } from "./auto-recovery";
+import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
+import {
+  allowed,
+  changesRequested,
+  eligible,
+  type Item,
+  inspectSource,
+  reviewable,
+} from "./candidate";
+import { proveTest } from "./equivalence";
+import { type API, github } from "./github";
+import { collect, fullName as name, type Queue, type Repo, targets } from "./queue";
+import { quota, ReviewControls } from "./quota";
+import { type TestProof, verifyTest } from "./recovery";
+import { backendPath, classifyReview, inspectionOnly, reviewCredentials } from "./review-model";
+import { blockedReview, classifyPR } from "./review-report";
+
 export { allowed, eligible } from "./candidate";
 export type Batch = {
   id: string;
@@ -51,22 +46,20 @@ export type Batch = {
   recovery?: Resolution[];
   recoveryChecked?: number;
 };
-import { checks, actionsGate } from "./ci";
+
+import { actionsGate, checks } from "./ci";
+
 const active = ["awaiting", "checking", "merging", "closing"];
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 export function resultError(b: Batch, c: any, verifiedPath?: string) {
-  if (
-    b.items.some((i) => i.paths.some(backendPath)) &&
-    b.review?.model !== "opus"
-  )
+  if (b.items.some((i) => i.paths.some(backendPath)) && b.review?.model !== "opus")
     return "El backend requiere revisión con Opus.";
   const paths = new Set(b.items.flatMap((i) => i.paths));
   const lines = c.commit.message.split("\n");
   if (
     b.session &&
     !lines.includes(
-      "Claude-Session: https://claude.ai/code/" +
-        b.session.replace(/^cse_/, "session_"),
+      "Claude-Session: https://claude.ai/code/" + b.session.replace(/^cse_/, "session_"),
     )
   )
     return "La sesión de Claude no coincide.";
@@ -77,14 +70,9 @@ export function resultError(b: Batch, c: any, verifiedPath?: string) {
     return "El identificador o el resultado del lote no coincide.";
   if (!c.files?.length) return "El resultado no incluye cambios.";
   for (const f of c.files) {
-    if (
-      !paths.delete(f.filename) ||
-      !reviewable(f.filename, b.repo) ||
-      f.previous_filename
-    )
+    if (!paths.delete(f.filename) || !reviewable(f.filename, b.repo) || f.previous_filename)
       return "Archivo inesperado o renombrado en el resultado.";
-    if (typeof f.patch !== "string")
-      return "Parche incompleto en " + f.filename;
+    if (typeof f.patch !== "string") return "Parche incompleto en " + f.filename;
   }
   if (verifiedPath) paths.delete(verifiedPath);
   if (paths.size) return "Faltan archivos del lote · " + [...paths].join(", ");
@@ -99,25 +87,18 @@ export function status(repo: Repo, runs: any[]) {
   if (!required.length) return "hold";
   if (
     runs.some((x) =>
-      ["failure", "timed_out", "action_required", "startup_failure"].includes(
-        x.conclusion,
-      ),
+      ["failure", "timed_out", "action_required", "startup_failure"].includes(x.conclusion),
     )
   )
     return "failed";
   if (
     runs.some(
-      (x) =>
-        x.status !== "completed" ||
-        !["success", "skipped", "neutral"].includes(x.conclusion),
+      (x) => x.status !== "completed" || !["success", "skipped", "neutral"].includes(x.conclusion),
     )
   )
     return "waiting";
   return required.every((key) =>
-    runs.some(
-      (x) =>
-        x.app?.id === 15368 && x.name === key && x.conclusion === "success",
-    ),
+    runs.some((x) => x.app?.id === 15368 && x.name === key && x.conclusion === "success"),
   )
     ? "green"
     : "waiting";
@@ -125,13 +106,7 @@ export function status(repo: Repo, runs: any[]) {
 export class Worker {
   readonly controls: ReviewControls;
   budget(repos: Repo[]) {
-    return quota(
-      this.all(),
-      repos,
-      Date.now(),
-      this.controls.read(),
-      this.controls.stops(),
-    );
+    return quota(this.all(), repos, Date.now(), this.controls.read(), this.controls.stops());
   }
   constructor(
     public q: Queue,
@@ -141,15 +116,11 @@ export class Worker {
   ) {
     this.controls = new ReviewControls(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
-    q.db.exec(
-      "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
-    );
+    q.db.exec("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
   }
   all() {
     return this.q.db
-      .query<{ data: string }, []>(
-        "SELECT data FROM batches ORDER BY rowid DESC",
-      )
+      .query<{ data: string }, []>("SELECT data FROM batches ORDER BY rowid DESC")
       .all()
       .map((x) => JSON.parse(x.data) as Batch);
   }
@@ -166,10 +137,13 @@ export class Worker {
         [b.id, JSON.stringify(b)],
       );
       for (const i of b.items)
-        this.q.db.run(
-          "UPDATE jobs SET state=?,session=? WHERE repo=? AND num=? AND sha=?",
-          [state, b.session || null, b.repo, i.pr, i.head_sha],
-        );
+        this.q.db.run("UPDATE jobs SET state=?,session=? WHERE repo=? AND num=? AND sha=?", [
+          state,
+          b.session || null,
+          b.repo,
+          i.pr,
+          i.head_sha,
+        ]);
     })();
     console.log(b.repo, b.id, state, b.pr || "", msg);
   }
@@ -179,10 +153,11 @@ export class Worker {
     const original = JSON.stringify(b);
     const state = recoveryState(rows);
     const next = { ...b, state, recovery: rows, recoveryChecked: Date.now() };
-    const result = this.q.db.run(
-      "UPDATE batches SET data=? WHERE id=? AND data=?",
-      [JSON.stringify(next), b.id, original],
-    );
+    const result = this.q.db.run("UPDATE batches SET data=? WHERE id=? AND data=?", [
+      JSON.stringify(next),
+      b.id,
+      original,
+    ]);
     if (!result.changes) throw Error("Recovery already claimed");
     if (JSON.stringify(b.recovery) !== JSON.stringify(rows))
       console.log(
@@ -191,14 +166,7 @@ export class Worker {
         b.id,
         state,
         rows
-          .map(
-            (i) =>
-              "#" +
-              i.pr +
-              " " +
-              i.status +
-              (i.sha ? " " + i.sha.slice(0, 7) : ""),
-          )
+          .map((i) => "#" + i.pr + " " + i.status + (i.sha ? " " + i.sha.slice(0, 7) : ""))
           .join(", "),
       );
   }
@@ -206,24 +174,16 @@ export class Worker {
   private async reconcileHolds(enabled: Repo[]) {
     const history = this.all();
     for (const b of history) {
-      if (
-        !enabled.includes(b.repo) ||
-        !held(b) ||
-        !b.items.length ||
-        this.controls.stopped(b.repo)
-      )
+      if (!enabled.includes(b.repo) || !held(b) || !b.items.length || this.controls.stopped(b.repo))
         continue;
-      if (b.recoveryChecked && Date.now() - b.recoveryChecked < 5 * 60000)
-        continue;
+      if (b.recoveryChecked && Date.now() - b.recoveryChecked < 5 * 60000) continue;
       try {
         if (recheckExisting(b)) {
           // A historical check must never write over a later attempt.
           const newer = history.slice(0, history.indexOf(b));
           if (
             newer.some(
-              (x) =>
-                x.repo === b.repo &&
-                x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
+              (x) => x.repo === b.repo && x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
             )
           ) {
             const rows = await resolveBatch(this.client(b.repo), b, history);
@@ -267,9 +227,7 @@ export class Worker {
     );
     let integrating = false;
     const rows = await collect(r, async (n) => {
-      const page = await api(
-        "pulls?state=open&base=develop&per_page=100&page=" + n,
-      );
+      const page = await api("pulls?state=open&base=develop&per_page=100&page=" + n);
       if (
         page.some(
           (p: any) =>
@@ -299,23 +257,14 @@ export class Worker {
           b.items
             .filter(
               (i) =>
-                !b.recovery?.some(
-                  (x) =>
-                    x.pr === i.pr && ["skipped", "sent"].includes(x.status),
-                ),
+                !b.recovery?.some((x) => x.pr === i.pr && ["skipped", "sent"].includes(x.status)),
             )
             .map((i) => i.pr),
         ),
     );
     const jobs = this.q
       .list()
-      .filter(
-        (j) =>
-          j.repo === r &&
-          j.state === "queued" &&
-          !j.draft &&
-          !reserved.has(j.num),
-      );
+      .filter((j) => j.repo === r && j.state === "queued" && !j.draft && !reserved.has(j.num));
     const { batchSize } = this.controls.read();
     const seen = new Set<string>();
     let lines = 0;
@@ -334,7 +283,7 @@ export class Worker {
         continue;
       const individual = inspectionOnly(item);
       if (individual && items.length) continue;
-      item.paths.forEach((path) => seen.add(path));
+      for (const path of item.paths) seen.add(path);
       lines += item.lines;
       items.push(item);
       if (items.length >= batchSize || individual) break;
@@ -342,9 +291,7 @@ export class Worker {
     if (
       !items.length ||
       (items.length === 1 &&
-        Date.now() -
-          Date.parse(rows.find((p) => p.number === items[0].pr)!.created_at) <
-          3600000)
+        Date.now() - Date.parse(rows.find((p) => p.number === items[0].pr)!.created_at) < 3600000)
     )
       return;
     this.offset.set(r, 0);
@@ -369,28 +316,18 @@ export class Worker {
             changed: b.items.find((i) => i.pr === row.pr)?.head_sha !== row.sha,
           })),
       )
-      .sort(
-        (a, b) =>
-          Number(a.changed) - Number(b.changed) || a.b.started - b.b.started,
-      );
+      .sort((a, b) => Number(a.changed) - Number(b.changed) || a.b.started - b.b.started);
     for (const { b, row } of queue) {
       if (!row.sha || !(await integrationReady(api, b))) continue;
       const { rows, integrating } = await this.openPRs(r, api, b.pr);
       this.q.replace(r, rows);
       if (
         integrating ||
-        !rows.some(
-          (p) => p.number === row.pr && p.head.sha === row.sha && !p.draft,
-        )
+        !rows.some((p) => p.number === row.pr && p.head.sha === row.sha && !p.draft)
       )
         continue;
       const { item } = await inspectSource(api, r, row.pr, row.sha);
-      if (
-        !item ||
-        inspectionOnly(item) ||
-        (await changesRequested(api, item.pr))
-      )
-        continue;
+      if (!item || inspectionOnly(item) || (await changesRequested(api, item.pr))) continue;
       const base_sha = (await api("branches/develop")).commit.sha;
       if (!eligible(await api("pulls/" + item.pr), r, item.head_sha)) continue;
       return { repo: r, base_sha, items: [item], isolatedFrom: b.id };
@@ -398,10 +335,7 @@ export class Worker {
   }
 
   async launch(
-    plan: Pick<
-      Batch,
-      "repo" | "base_sha" | "items" | "proof" | "recoveredFrom" | "isolatedFrom"
-    >,
+    plan: Pick<Batch, "repo" | "base_sha" | "items" | "proof" | "recoveredFrom" | "isolatedFrom">,
     previous_pr?: number,
   ) {
     if (this.controls.stopped(plan.repo)) return;
@@ -436,26 +370,20 @@ export class Worker {
       .transaction(() => {
         if (b.isolatedFrom && !previous_pr) {
           const history = this.all();
-          const parent = history.find(
-            (x) => x.repo === b.repo && x.id === b.isolatedFrom,
-          );
+          const parent = history.find((x) => x.repo === b.repo && x.id === b.isolatedFrom);
           const item = b.items[0];
           const row = parent?.recovery?.find((x) => x.pr === item.pr);
           if (
             parent?.state !== "recovering" ||
             b.items.length !== 1 ||
-            history.some(
-              (x) => active.includes(x.state) && !this.controls.stopped(x.repo),
-            ) ||
+            history.some((x) => active.includes(x.state) && !this.controls.stopped(x.repo)) ||
             row?.status !== "queued" ||
             row.sha !== item.head_sha ||
             history.some(
               (x) =>
                 x.repo === b.repo &&
                 x.isolatedFrom &&
-                x.items.some(
-                  (i) => i.pr === item.pr && i.head_sha === item.head_sha,
-                ),
+                x.items.some((i) => i.pr === item.pr && i.head_sha === item.head_sha),
             )
           )
             throw Error("Recovery already claimed");
@@ -475,8 +403,7 @@ export class Worker {
         }
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.all().find((x) => x.id === b.recoveredFrom);
-          if (prior?.state !== "requeued")
-            throw Error("Recovery already claimed");
+          if (prior?.state !== "requeued") throw Error("Recovery already claimed");
           this.save(
             prior,
             "superseded",
@@ -529,14 +456,11 @@ export class Worker {
   async fresh(b: Batch, api: API) {
     if ((await api("branches/develop")).commit.sha !== b.base_sha) return false;
     if (b.isolatedFrom) {
-      const parent = this.all().find(
-        (x) => x.repo === b.repo && x.id === b.isolatedFrom,
-      );
+      const parent = this.all().find((x) => x.repo === b.repo && x.id === b.isolatedFrom);
       if (!parent || !(await integrationReady(api, parent))) return false;
     }
     for (const i of b.items) {
-      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
-        return false;
+      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha)) return false;
       if (b.isolatedFrom && (await changesRequested(api, i.pr))) return false;
     }
     return true;
@@ -553,8 +477,7 @@ export class Worker {
         return;
       }
       const c = await api("commits/" + ref.object.sha);
-      if (!b.session)
-        return this.save(b, "hold", "Claude no confirmó el ID de sesión.");
+      if (!b.session) return this.save(b, "hold", "Claude no confirmó el ID de sesión.");
       const error = resultError(b, c, b.proof?.path);
       if (error === blockedReview) {
         b.reviewVerdict = "blocked";
@@ -562,9 +485,7 @@ export class Worker {
       }
       if (error) {
         const returned = new Set(c.files?.map((f: any) => f.filename));
-        const missing = b.items
-          .flatMap((i) => i.paths)
-          .filter((path) => !returned.has(path));
+        const missing = b.items.flatMap((i) => i.paths).filter((path) => !returned.has(path));
         if (
           b.proof ||
           missing.length !== 1 ||
@@ -574,20 +495,12 @@ export class Worker {
           return this.save(b, "hold", error);
         const proof = await proveTest(b, missing[0], api);
         if (!proof)
-          return this.save(
-            b,
-            "hold",
-            error + " · No se pudo demostrar equivalencia con develop.",
-          );
+          return this.save(b, "hold", error + " · No se pudo demostrar equivalencia con develop.");
         b.proof = proof;
         console.log("Verified equivalent test", b.id, proof.kind, proof.path);
       }
       if (b.proof && !(await verifyTest(b, b.proof, api)))
-        return this.save(
-          b,
-          "hold",
-          "Cambió el test cuya equivalencia se había verificado.",
-        );
+        return this.save(b, "hold", "Cambió el test cuya equivalencia se había verificado.");
       // Keep the validated verdict even if the inputs or CI later change.
       b.reviewVerdict = "ok";
       if (!(await this.fresh(b, api))) {
@@ -619,17 +532,13 @@ export class Worker {
           "hold",
           "Revisado por Opus. Cambio de datos o de gran tamaño. Requiere inspección antes de integrar.",
         );
-      const existing = await api(
-        "pulls?state=all&head=franprince:" + branch(b),
-      );
+      const existing = await api("pulls?state=all&head=franprince:" + branch(b));
       const pr =
         existing[0] ||
         (await api("pulls", "POST", {
           head: branch(b),
           base: "develop",
-          title:
-            "feat: integrate Stitch " +
-            b.items.map((i) => "#" + i.pr).join(", "),
+          title: "feat: integrate Stitch " + b.items.map((i) => "#" + i.pr).join(", "),
           body:
             "Stitch batch " +
             b.id +
@@ -641,10 +550,7 @@ export class Worker {
                 ")"
               : "") +
             (b.review
-              ? "\nReview · " +
-                b.review.model +
-                " · " +
-                (b.review.reasons.join(", ") || "standard")
+              ? "\nReview · " + b.review.model + " · " + (b.review.reasons.join(", ") || "standard")
               : "") +
             "\n\n" +
             b.items.map((i) => "#" + i.pr + " " + i.head_sha).join("\n"),
@@ -654,8 +560,7 @@ export class Worker {
     }
     if (
       b.items.some(inspectionOnly) ||
-      (b.items.some((i) => i.paths.some(backendPath)) &&
-        b.review?.model !== "opus")
+      (b.items.some((i) => i.paths.some(backendPath)) && b.review?.model !== "opus")
     )
       return this.save(b, "hold", "Se requiere inspección del backend.");
     const p = await api("pulls/" + b.pr);
@@ -683,19 +588,16 @@ export class Worker {
       this.controls.elapsed(b.repo, b.started) > 7200000
     )
       return this.save(b, "hold", "CI timeout");
-    let verdict;
+    let verdict: ReturnType<typeof status> | Awaited<ReturnType<typeof actionsGate>>;
     if (b.repo === "nihongo-renshuu") {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
-      if (runs.total_count > 100)
-        return this.save(b, "hold", "Too many checks");
+      if (runs.total_count > 100) return this.save(b, "hold", "Too many checks");
       verdict = status(b.repo, runs.check_runs);
       if (
         verdict === "failed" &&
         !runs.check_runs.some(
           (x: any) =>
-            x.app?.id === 15368 &&
-            checks[b.repo].includes(x.name) &&
-            x.conclusion === "failure",
+            x.app?.id === 15368 && checks[b.repo].includes(x.name) && x.conclusion === "failure",
         )
       )
         return this.save(b, "hold", "External or infrastructure failure");
@@ -704,8 +606,7 @@ export class Worker {
         { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
         api,
       );
-      if (verdict === "blocked")
-        return this.save(b, "hold", "Required CI unavailable");
+      if (verdict === "blocked") return this.save(b, "hold", "Required CI unavailable");
     }
     if (verdict === "failed") {
       if (b.attempt >= 2) return this.save(b, "hold", "CI failed twice");
@@ -734,23 +635,13 @@ export class Worker {
       );
       return;
     }
-    if (
-      verdict !== "green" ||
-      p.mergeable !== true ||
-      p.mergeable_state !== "clean"
-    ) {
+    if (verdict !== "green" || p.mergeable !== true || p.mergeable_state !== "clean") {
       if (b.state === "retryQueued")
-        this.save(
-          b,
-          "hold",
-          "Cambió el estado del CI durante la espera. Revisar el PR.",
-        );
+        this.save(b, "hold", "Cambió el estado del CI durante la espera. Revisar el PR.");
       return;
     }
-    if (await changesRequested(api, b.pr!))
-      return this.save(b, "hold", "Review required");
-    if (!(await this.fresh(b, api)))
-      return this.save(b, "hold", "Inputs changed");
+    if (await changesRequested(api, b.pr!)) return this.save(b, "hold", "Review required");
+    if (!(await this.fresh(b, api))) return this.save(b, "hold", "Inputs changed");
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,
@@ -795,9 +686,7 @@ export class Worker {
     const history = this.all();
     enabled = enabled.filter((r) => !this.controls.stopped(r));
     if (!enabled.length) return;
-    const current = history.find(
-      (b) => active.includes(b.state) && !this.controls.stopped(b.repo),
-    );
+    const current = history.find((b) => active.includes(b.state) && !this.controls.stopped(b.repo));
     if (current) {
       if (enabled.includes(current.repo)) await this.step(current, false);
       await this.reconcileHolds(enabled);
@@ -834,16 +723,12 @@ export class Worker {
         !updatedHistory
           .slice(0, index)
           .some(
-            (x) =>
-              x.repo === b.repo &&
-              x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
+            (x) => x.repo === b.repo && x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
           ) &&
         Date.now() - (b.recoveryChecked ?? 0) >= 5 * 60000,
     );
     if (waiting.length) {
-      const b = waiting.sort(
-        (a, b) => (a.recoveryChecked ?? 0) - (b.recoveryChecked ?? 0),
-      )[0];
+      const b = waiting.sort((a, b) => (a.recoveryChecked ?? 0) - (b.recoveryChecked ?? 0))[0];
       b.recoveryChecked = Date.now();
       this.save(b, "waiting", b.message);
       try {
@@ -851,8 +736,7 @@ export class Worker {
           const api = this.client(b.repo);
           let changed = false;
           for (const i of b.items) {
-            if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
-              changed = true;
+            if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha)) changed = true;
           }
           if (changed) {
             this.save(b, "hold", "Inputs changed");
@@ -875,34 +759,23 @@ export class Worker {
           error instanceof Error ? error.message : "check error",
         );
       }
-      if (
-        this.all().some(
-          (x) => active.includes(x.state) && !this.controls.stopped(x.repo),
-        )
-      )
+      if (this.all().some((x) => active.includes(x.state) && !this.controls.stopped(x.repo)))
         return;
       if (b.state === "hold") await this.reconcileHolds(enabled);
     }
     const budget = this.budget(participants);
     for (const r of budget.order) {
-      if (
-        !enabled.includes(r) ||
-        !Object.hasOwn(targets, r) ||
-        !checks[r]?.length
-      )
-        continue;
+      if (!enabled.includes(r) || !Object.hasOwn(targets, r) || !checks[r]?.length) continue;
       try {
         const pending = this.all().find(
           (b) => b.repo === r && ["retryQueued", "requeued"].includes(b.state),
         );
-        if (pending?.state === "retryQueued")
-          return await this.step(pending, true, participants);
+        if (pending?.state === "retryQueued") return await this.step(pending, true, participants);
         if (!pending?.proof) {
           const plan = (await this.isolatedPlan(r)) ?? (await this.plan(r));
           if (!plan) continue;
           const latest = this.budget(participants);
-          if (!latest.order.includes(r) || plan.items.length > latest.batchSize)
-            return;
+          if (!latest.order.includes(r) || plan.items.length > latest.batchSize) return;
           await this.launch(plan);
           return;
         }
@@ -910,15 +783,8 @@ export class Worker {
         const api = this.client(b.repo);
         const base_sha = (await api("branches/develop")).commit.sha;
         const updated = { ...b, base_sha };
-        if (
-          !(await this.fresh(updated, api)) ||
-          !(await verifyTest(updated, pending.proof, api))
-        ) {
-          this.save(
-            b,
-            "hold",
-            "Cambió un PR o el test revisado. Se requiere otra inspección.",
-          );
+        if (!(await this.fresh(updated, api)) || !(await verifyTest(updated, pending.proof, api))) {
+          this.save(b, "hold", "Cambió un PR o el test revisado. Se requiere otra inspección.");
           continue;
         }
         if ((await this.openPRs(b.repo, api)).integrating) continue;
@@ -934,11 +800,7 @@ export class Worker {
       } catch (error) {
         // A failed dispatch has already reserved a session. Never start another.
         if (this.all().some((b) => active.includes(b.state))) throw error;
-        console.warn(
-          "Cannot prepare batch",
-          r,
-          error instanceof Error ? error.message : "unknown",
-        );
+        console.warn("Cannot prepare batch", r, error instanceof Error ? error.message : "unknown");
       }
     }
   }

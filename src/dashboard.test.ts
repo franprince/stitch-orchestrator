@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
-import { Queue } from "./queue";
-import { Worker } from "./worker";
-import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
-import { summarize, classify } from "./metrics";
+import { classify, summarize } from "./metrics";
+import { Queue } from "./queue";
+import { Releases } from "./releases";
+import { Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
+
 import { GitHubLogin } from "./oauth";
+
 function setup(owner = "42") {
   const q = new Queue();
   const panel = new Dashboard(
@@ -14,19 +17,13 @@ function setup(owner = "42") {
     new Releases(q.db),
     [repo, "spoty-stats"],
     [repo],
-    new GitHubLogin({ client: "test", key: "test", owner }, (async (
-      url: string,
-    ) =>
+    new GitHubLogin({ client: "test", key: "test", owner }, (async (url: string) =>
       url.endsWith("/user")
         ? Response.json({ id: 42 })
         : Response.json({ access_token: "test" })) as unknown as typeof fetch),
   );
   let cookie = "";
-  async function send(
-    path: string,
-    body?: Record<string, string>,
-    from = origin,
-  ) {
+  async function send(path: string, body?: Record<string, string>, from = origin) {
     const r = await panel.handle(
       new Request(origin + "/dashboard" + path, {
         method: body ? "POST" : "GET",
@@ -34,8 +31,7 @@ function setup(owner = "42") {
         body: body ? new URLSearchParams(body) : undefined,
       }),
     );
-    if (r.headers.has("set-cookie"))
-      cookie = r.headers.getSetCookie().at(-1)!.split(";")[0];
+    if (r.headers.has("set-cookie")) cookie = r.headers.getSetCookie().at(-1)!.split(";")[0];
     return r;
   }
   async function login() {
@@ -53,18 +49,14 @@ test("private data and manual releases require authentication, same origin and C
   expect((await send("/callback?code=test&state=bad")).status).toBe(403);
   expect((await setup("123").login()).status).toBe(403);
   const auth = await login();
-  expect(auth.headers.getSetCookie().at(-1)).toContain(
-    "HttpOnly; Secure; SameSite=Lax",
-  );
+  expect(auth.headers.getSetCookie().at(-1)).toContain("HttpOnly; Secure; SameSite=Lax");
   const response = await send("");
   expect(response.headers.get("Referrer-Policy")).toBe("same-origin");
   const page = await response.text();
   const csrf = page.match(/name="csrf" value="([a-f0-9]+)"/)![1];
   const data = { csrf, repo, confirm: repo };
   expect((await send("/release", data, "null")).status).toBe(403);
-  expect((await send("/release", data, "https://example.org")).status).toBe(
-    403,
-  );
+  expect((await send("/release", data, "https://example.org")).status).toBe(403);
   expect((await send("/release", { ...data, csrf: "bad" })).status).toBe(403);
   expect(
     (
@@ -76,9 +68,7 @@ test("private data and manual releases require authentication, same origin and C
     ).status,
   ).toBe(400);
   expect(panel.releases.list().length).toBe(0);
-  expect((await send("/release", data)).headers.get("location")).toContain(
-    "queued",
-  );
+  expect((await send("/release", data)).headers.get("location")).toContain("queued");
   expect((await send("/release", data)).status).toBe(403);
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
@@ -94,11 +84,7 @@ test("updated refs, reviews and rejected PRs use independent signals", () => {
   const r = summarize(p, repo);
   expect(r.rejected).toBeFalse();
   expect(
-    summarize(
-      { ...p, headRefOid: "456", reviewDecision: "CHANGES_REQUESTED" },
-      repo,
-      r,
-    ),
+    summarize({ ...p, headRefOid: "456", reviewDecision: "CHANGES_REQUESTED" }, repo, r),
   ).toMatchObject({ modified: true, rejected: true, reviewed: true });
   expect(
     classify(
@@ -185,10 +171,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
     },
     "awaiting",
   );
-  panel.worker.save(
-    { ...first, id: "inactive", repo: "asaichi-coffee" },
-    "hold",
-  );
+  panel.worker.save({ ...first, id: "inactive", repo: "asaichi-coffee" }, "hold");
   for (const [project, num, sha] of [
     [repo, 42, "original"],
     [repo, 43, "new-head"],
@@ -203,11 +186,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       state: "OPEN",
       reviewed: false,
     };
-    db.run("INSERT INTO metrics VALUES (?,?,?)", [
-      project,
-      num,
-      JSON.stringify(row),
-    ]);
+    db.run("INSERT INTO metrics VALUES (?,?,?)", [project, num, JSON.stringify(row)]);
   }
   await login();
   const res = await send("/data");
@@ -238,12 +217,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       reviewed: false,
     }),
   ]);
-  for (const value of [
-    "src/test.ts",
-    "cse_private",
-    "inactive",
-    "asaichi-coffee",
-  ])
+  for (const value of ["src/test.ts", "cse_private", "inactive", "asaichi-coffee"])
     expect(JSON.stringify(snapshot)).not.toContain(value);
   expect((await send("/logout", { csrf: snapshot.csrf })).status).toBe(303);
   expect((await send("/data")).status).toBe(401);
@@ -303,9 +277,7 @@ test("a hold is not a PR rejection and releases are capped per project", async (
 test("existing installations get five PRs per batch without resetting saved controls", () => {
   const { panel } = setup();
   const saved = { limit: 100, caps: { [repo]: 12 }, paused: true, revision: 7 };
-  panel.worker.q.db.run("UPDATE review_controls SET data=? WHERE id=1", [
-    JSON.stringify(saved),
-  ]);
+  panel.worker.q.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(saved)]);
   expect(panel.snapshot("token").quota).toMatchObject({
     ...saved,
     batchSize: 5,
@@ -331,23 +303,15 @@ test("only the owner can persist limits, resume immediately or pause without tou
   const { csrf, quota } = await state();
   expect(quota.batchSize).toBe(5);
   for (const batchSize of ["0", "-1", "16", "1.5", "1e1", "", "NaN"]) {
-    expect((await send("/worker", { ...save, csrf, batchSize })).status).toBe(
-      400,
-    );
+    expect((await send("/worker", { ...save, csrf, batchSize })).status).toBe(400);
   }
   expect((await state()).quota).toEqual(quota);
-  expect(
-    (await send("/worker", { ...save, csrf }, "https://example.org")).status,
-  ).toBe(403);
+  expect((await send("/worker", { ...save, csrf }, "https://example.org")).status).toBe(403);
   expect((await send("/worker", { ...save, csrf: "wrong" })).status).toBe(403);
   for (const limit of ["0", "-1", "1.5", "1e2", "10000", "", "NaN"])
     expect((await send("/worker", { ...save, csrf, limit })).status).toBe(400);
-  expect(
-    (await send("/worker", { ...save, csrf, "cap.other": "1" })).status,
-  ).toBe(400);
-  expect(
-    (await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status,
-  ).toBe(400);
+  expect((await send("/worker", { ...save, csrf, "cap.other": "1" })).status).toBe(400);
+  expect((await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status).toBe(400);
   expect(wake).toBe(0);
   expect((await send("/worker", { ...save, csrf })).status).toBe(303);
   expect(wake).toBe(1);
@@ -361,13 +325,9 @@ test("only the owner can persist limits, resume immediately or pause without tou
     order: [repo],
     caps: { [repo]: 15, "spoty-stats": 0 },
   });
-  expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(
-    updated.quota,
-  );
+  expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(updated.quota);
   expect(
-    (await send("/worker", { ...save, csrf: updated.csrf })).headers.get(
-      "location",
-    ),
+    (await send("/worker", { ...save, csrf: updated.csrf })).headers.get("location"),
   ).toContain("stale");
   expect(
     (

@@ -1,14 +1,9 @@
-import {
-  buildNotes,
-  comparison,
-  renderNotes,
-  type Notes,
-} from "./release-notes";
-import { ReviewControls } from "./quota";
 import type { Database } from "bun:sqlite";
-import { github, type API } from "./github";
-import { fullName, builtins, type Repo } from "./queue";
 import { actionsGate, workflows } from "./ci";
+import { type API, github } from "./github";
+import { builtins, fullName, type Repo } from "./queue";
+import { ReviewControls } from "./quota";
+import { buildNotes, comparison, type Notes, renderNotes } from "./release-notes";
 
 const zone = "America/Argentina/Buenos_Aires";
 export function nightly(now: Date) {
@@ -24,9 +19,7 @@ export function nightly(now: Date) {
       .formatToParts(now)
       .map((p) => [p.type, p.value]),
   );
-  return parts.hour === "23"
-    ? "nightly-" + parts.year + "-" + parts.month + "-" + parts.day
-    : null;
+  return parts.hour === "23" ? "nightly-" + parts.year + "-" + parts.month + "-" + parts.day : null;
 }
 type Release = {
   repo: Repo;
@@ -47,33 +40,22 @@ export function gate(x: Release, api: API) {
 }
 export async function monitor(x: Release, api: API) {
   const merged = x.merge!;
-  const list = await api(
-    "actions/runs?event=push&head_sha=" + merged + "&per_page=100",
-  );
+  const list = await api("actions/runs?event=push&head_sha=" + merged + "&per_page=100");
   const runs = list.workflow_runs.filter(
-    (r: any) =>
-      r.head_sha === merged && r.event === "push" && r.head_branch === "main",
+    (r: any) => r.head_sha === merged && r.event === "push" && r.head_branch === "main",
   );
-  if (
-    runs.some((r: any) =>
-      ["failure", "cancelled", "timed_out"].includes(r.conclusion),
-    )
-  )
+  if (runs.some((r: any) => ["failure", "cancelled", "timed_out"].includes(r.conclusion)))
     return "failed";
   if (x.repo === "asaichi-coffee")
     return ["checks.yml", "post-deploy-smoke.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
+      runs.some((r: any) => r.path === ".github/workflows/" + file && r.conclusion === "success"),
     )
       ? "done"
       : "monitoring";
   if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
     const file = workflows[x.repo];
     const run = runs.find(
-      (r: any) =>
-        r.path === ".github/workflows/" + file && r.conclusion === "success",
+      (r: any) => r.path === ".github/workflows/" + file && r.conclusion === "success",
     );
     if (!run) return "monitoring";
     const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
@@ -83,10 +65,7 @@ export async function monitor(x: Release, api: API) {
         : ["verify", "Production health"];
     return expected.every((name) =>
       jobs.jobs.some(
-        (j: any) =>
-          j.head_sha === merged &&
-          j.name === name &&
-          j.conclusion === "success",
+        (j: any) => j.head_sha === merged && j.name === name && j.conclusion === "success",
       ),
     )
       ? "done"
@@ -108,19 +87,12 @@ export async function monitor(x: Release, api: API) {
   if (["failure", "error"].includes(vercel?.state)) return "failed";
   if (
     !["ci.yml", "release.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
+      runs.some((r: any) => r.path === ".github/workflows/" + file && r.conclusion === "success"),
     )
   )
     return "monitoring";
-  const deployments = await api(
-    "deployments?environment=Production&sha=" + tip.sha,
-  );
-  const prod = deployments.find(
-    (d: any) => d.sha === tip.sha && d.environment === "Production",
-  );
+  const deployments = await api("deployments?environment=Production&sha=" + tip.sha);
+  const prod = deployments.find((d: any) => d.sha === tip.sha && d.environment === "Production");
   if (!prod) return "monitoring";
   const [latest] = await api("deployments/" + prod.id + "/statuses");
   if (["error", "failure"].includes(latest?.state)) return "failed";
@@ -156,11 +128,7 @@ export class Releases {
     if (!dev || !main || !sha) throw Error("Missing release references");
     const cached = this.notes(repo, version);
     if (cached) return cached;
-    const notes = await buildNotes(
-      { repo, version, main, dev, sha },
-      api,
-      first,
-    );
+    const notes = await buildNotes({ repo, version, main, dev, sha }, api, first);
     this.db.run("INSERT OR REPLACE INTO release_notes VALUES(?,?,?,?,?)", [
       repo,
       version,
@@ -190,9 +158,7 @@ export class Releases {
   }
   list() {
     return this.db
-      .query<{ data: string }, []>(
-        "SELECT data FROM releases ORDER BY rowid DESC",
-      )
+      .query<{ data: string }, []>("SELECT data FROM releases ORDER BY rowid DESC")
       .all()
       .map((row) => JSON.parse(row.data) as Release);
   }
@@ -220,15 +186,7 @@ export class Releases {
       x.repo,
       x.version,
     ]);
-    console.log(
-      "Release",
-      x.repo,
-      x.version,
-      state,
-      x.pr || "",
-      x.merge || "",
-      message,
-    );
+    console.log("Release", x.repo, x.version, state, x.pr || "", x.merge || "", message);
   }
   async step(x: Release, now: number) {
     if (this.controls.stopped(x.repo)) return;
@@ -237,7 +195,7 @@ export class Releases {
       repo = fullName(x.repo);
     if (this.controls.elapsed(x.repo, x.start, now) > 3 * 3600000)
       return this.save(x, "blocked", "Timeout in " + x.state);
-    let first;
+    let first: any;
     if (x.state === "queued") {
       const dev = (await api("branches/develop")).commit.sha,
         main = (await api("branches/main")).commit.sha;
@@ -247,14 +205,9 @@ export class Releases {
       if (!diff.behind_by) first = diff;
       if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes");
       const open = await api("pulls?base=main&state=open&per_page=100");
-      if (
-        open.length >= 100 ||
-        open.some((p: any) => p.head.ref.startsWith("release/"))
-      )
+      if (open.length >= 100 || open.some((p: any) => p.head.ref.startsWith("release/")))
         return this.save(x, "blocked", "Open release");
-      if (
-        (await api("actions/workflows/" + workflows[x.repo])).state !== "active"
-      )
+      if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
         return this.save(x, "blocked", "CI disabled");
       if (
         (await api("git/matching-refs/heads/" + branch)).some(
@@ -270,8 +223,7 @@ export class Releases {
         ref: "refs/heads/" + branch,
         sha: dev,
       });
-      if (ref.object.sha !== dev)
-        return this.save(x, "blocked", "Unexpected branch");
+      if (ref.object.sha !== dev) return this.save(x, "blocked", "Unexpected branch");
       x.sha = dev;
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
@@ -339,15 +291,10 @@ export class Releases {
       return this.save(x, "checking");
     }
     if (x.state === "creating")
-      return this.save(
-        x,
-        "blocked",
-        "Creation interrupted. Inspect branch before retrying.",
-      );
+      return this.save(x, "blocked", "Creation interrupted. Inspect branch before retrying.");
     if (x.state === "monitoring") {
       const state = await monitor(x, api);
-      if (state !== "monitoring")
-        this.save(x, state, "Production deployment " + state);
+      if (state !== "monitoring") this.save(x, state, "Production deployment " + state);
       return;
     }
     const p = await api("pulls/" + x.pr);
@@ -365,19 +312,10 @@ export class Releases {
     if (p.state !== "open" || p.draft || p.base.sha !== x.main)
       return this.save(x, "blocked", "Base or PR changed");
     const verdict = await gate(x, api);
-    if (verdict === "failed" || verdict === "blocked")
-      return this.save(x, verdict, "Release CI");
-    if (
-      verdict !== "green" ||
-      p.mergeable !== true ||
-      p.mergeable_state !== "clean"
-    )
-      return;
+    if (verdict === "failed" || verdict === "blocked") return this.save(x, verdict, "Release CI");
+    if (verdict !== "green" || p.mergeable !== true || p.mergeable_state !== "clean") return;
     const reviews = await api("pulls/" + x.pr + "/reviews?per_page=100");
-    if (
-      reviews.length >= 100 ||
-      reviews.some((r: any) => r.state === "CHANGES_REQUESTED")
-    )
+    if (reviews.length >= 100 || reviews.some((r: any) => r.state === "CHANGES_REQUESTED"))
       return this.save(x, "blocked", "Review requested");
     if (
       (await api("branches/main")).commit.sha !== x.main ||
@@ -390,28 +328,20 @@ export class Releases {
       sha: x.sha,
       merge_method: "merge",
     });
-    if (!result.merged || !result.sha)
-      return this.save(x, "blocked", "Merge rejected");
+    if (!result.merged || !result.sha) return this.save(x, "blocked", "Merge rejected");
     x.merge = result.sha;
     this.save(x, "monitoring");
   }
   async tick(repos: Repo[], now = new Date()) {
     const v = nightly(now);
-    if (v)
-      for (const r of repos)
-        if (Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
+    if (v) for (const r of repos) if (Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
     for (const x of this.list().filter(
       (x) => repos.includes(x.repo) && !terminal.includes(x.state),
     )) {
       try {
         await this.step(x, now.getTime());
       } catch (e) {
-        console.error(
-          "Release",
-          x.repo,
-          x.version,
-          e instanceof Error ? e.message : "failure",
-        );
+        console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");
       }
     }
   }

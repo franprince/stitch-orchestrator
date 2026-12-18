@@ -31,10 +31,7 @@ export type Job = {
   draft: number;
 };
 
-export async function collect(
-  repo: Repo,
-  page: (n: number) => Promise<Pull[]>,
-) {
+export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) {
   const pulls: Pull[] = [];
   for (let n = 1; ; n++) {
     const rows = await page(n);
@@ -45,10 +42,7 @@ export async function collect(
         p.base.ref === targets[repo] &&
         p.head.ref.startsWith("stitch/")
       ) {
-        if (
-          !Number.isSafeInteger(p.number) ||
-          !/^[a-f0-9]{40}$/.test(p.head.sha)
-        )
+        if (!Number.isSafeInteger(p.number) || !/^[a-f0-9]{40}$/.test(p.head.sha))
           throw Error("Invalid PR identity");
         pulls.push(p);
       }
@@ -75,23 +69,12 @@ export class Queue {
   replace(repo: Repo, rows: Pull[]) {
     this.db.transaction(() => {
       this.db.run("UPDATE jobs SET active=0 WHERE repo=?", [repo]);
-      const add = this.db
-        .prepare(`INSERT INTO jobs(repo,num,sha,title,created,draft,active)
+      const add = this.db.prepare(`INSERT INTO jobs(repo,num,sha,title,created,draft,active)
         VALUES(?,?,?,?,?,?,1) ON CONFLICT(repo,num,sha) DO UPDATE SET
         active=1,title=excluded.title,draft=excluded.draft`);
       for (const p of rows)
-        add.run(
-          repo,
-          p.number,
-          p.head.sha,
-          p.title,
-          p.created_at,
-          Number(p.draft),
-        );
-      this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [
-        repo,
-        new Date().toISOString(),
-      ]);
+        add.run(repo, p.number, p.head.sha, p.title, p.created_at, Number(p.draft));
+      this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [repo, new Date().toISOString()]);
     })();
   }
   list() {
@@ -109,8 +92,7 @@ export class Queue {
       AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown'))`,
       [repo, num, sha],
     );
-    if (!result.changes)
-      throw Error("Busy, draft, stale or already dispatched");
+    if (!result.changes) throw Error("Busy, draft, stale or already dispatched");
   }
   finish(
     repo: Repo,
@@ -119,8 +101,7 @@ export class Queue {
     state: "running" | "unknown" | "done",
     session: string | null = null,
   ) {
-    const allowed =
-      state === "done" ? "('running','unknown','starting')" : "('starting')";
+    const allowed = state === "done" ? "('running','unknown','starting')" : "('starting')";
     const r = this.db.run(
       `UPDATE jobs SET state=?,session=coalesce(?,session)
       WHERE repo=? AND num=? AND sha=? AND state IN ${allowed}`,

@@ -1,14 +1,12 @@
-import { mark } from "./art";
 import { readFileSync } from "node:fs";
+import { mark } from "./art";
 
 export const uiText = (
   file: "common.css" | "panel.css" | "panel.js" | "batch-map.css" | "batch-map.js",
-) =>
-  readFileSync(import.meta.dir + "/" + file, "utf8");
+) => readFileSync(import.meta.dir + "/" + file, "utf8");
 const common = uiText("common.css");
 
-export const assetPolicy =
-  "style-src 'unsafe-inline'; img-src 'self'; font-src 'self';";
+export const assetPolicy = "style-src 'unsafe-inline'; img-src 'self'; font-src 'self';";
 
 export function asset(path: string) {
   const file =
@@ -28,12 +26,7 @@ export function asset(path: string) {
 
 export const brand = `<span class="brand">${mark}Stitch <span>Orchestrator</span></span>`;
 
-export function frame(
-  title: string,
-  body: string,
-  styles = "",
-  refresh = false,
-) {
+export function frame(title: string, body: string, styles = "", refresh = false) {
   return `<!doctype html>
 <html lang="es-AR">
 <head>
@@ -48,12 +41,7 @@ ${refresh ? '<meta http-equiv="refresh" content="60">' : ""}
 </html>`;
 }
 
-export function gatePage(
-  title: string,
-  content: string,
-  footer: string,
-  refresh = false,
-) {
+export function gatePage(title: string, content: string, footer: string, refresh = false) {
   const body = `<main class="gate">
     ${brand}
     <section class="card">

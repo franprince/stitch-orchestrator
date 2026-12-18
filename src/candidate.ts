@@ -1,7 +1,7 @@
-import type { API } from "./github";
 import { maxBatchLines } from "./batch-limits";
+import type { API } from "./github";
 import { fullName as name, type Repo } from "./queue";
-import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
+import { backendPath, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
 
 export type Item = ReviewInput & {
@@ -21,10 +21,7 @@ export function eligible(p: any, r: Repo, sha: string) {
 }
 export function reviewable(path: string, repo?: Repo) {
   // This component renders a practice progress bar, not a login session.
-  if (
-    repo === "nihongo-renshuu" &&
-    path === "src/components/game/session-progress.tsx"
-  )
+  if (repo === "nihongo-renshuu" && path === "src/components/game/session-progress.tsx")
     return true;
   if (backendPath(path) && !repo) return false;
   if (
@@ -38,7 +35,7 @@ export function reviewable(path: string, repo?: Repo) {
   )
     return false;
   return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
+    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
       path,
     ) &&
     !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
@@ -67,11 +64,7 @@ export async function inspectSource(
 ): Promise<Inspection> {
   const p = await api("pulls/" + pr);
   const sha = p.head?.sha;
-  if (
-    p.number !== pr ||
-    !sha?.match(/^[a-f0-9]{40}$/) ||
-    !eligible(p, r, expected ?? sha)
-  )
+  if (p.number !== pr || !sha?.match(/^[a-f0-9]{40}$/) || !eligible(p, r, expected ?? sha))
     return {
       status: p.state === "closed" ? "skipped" : "waiting",
       reason: "El PR no está listo para develop.",
@@ -97,10 +90,7 @@ export async function inspectSource(
     };
   if (
     files.some(
-      (f) =>
-        typeof f.filename !== "string" ||
-        !reviewable(f.filename, r) ||
-        f.previous_filename,
+      (f) => typeof f.filename !== "string" || !reviewable(f.filename, r) || f.previous_filename,
     )
   )
     return {
@@ -120,9 +110,7 @@ export async function inspectSource(
       paths,
       lines,
       conflict: p.mergeable === false || p.mergeable_state === "dirty",
-      incomplete: files.some(
-        (f) => typeof f.patch !== "string" || f.status === "removed",
-      ),
+      incomplete: files.some((f) => typeof f.patch !== "string" || f.status === "removed"),
     },
   };
 }

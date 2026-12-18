@@ -1,5 +1,5 @@
-import { test, expect } from "bun:test";
-import { collect, Queue, type Pull } from "./queue";
+import { expect, test } from "bun:test";
+import { collect, type Pull, Queue } from "./queue";
 import { dispatch } from "./routine";
 
 const repo = "nihongo-renshuu";
@@ -17,11 +17,7 @@ test("pagination ignores forks, other targets and non-Stitch branches", async ()
   const rows = await collect(repo, async (n) =>
     n === 1
       ? Array(100).fill({ ...p, head: { ...p.head, repo: null } })
-      : [
-          p,
-          { ...p, base: { ref: "main" } },
-          { ...p, head: { ...p.head, ref: "fix/x" } },
-        ],
+      : [p, { ...p, base: { ref: "main" } }, { ...p, head: { ...p.head, ref: "fix/x" } }],
   );
   expect(rows).toEqual([p]);
 });
@@ -46,9 +42,7 @@ test("one session across repos, including after closing the active PR", async ()
   q.replace("spoty-stats", [p]);
   const mock = (async () =>
     Response.json({ claude_code_session_id: "session_123" })) as unknown as typeof fetch;
-  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe(
-    "session_123",
-  );
+  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe("session_123");
   q.replace(repo, []);
   expect(() => q.claim("spoty-stats", 1, sha)).toThrow();
   q.finish(repo, 1, sha, "done");
@@ -62,9 +56,7 @@ test("ambiguous delivery blocks duplicate review", async () => {
   const mock = (async () => {
     throw Error("timeout");
   }) as unknown as typeof fetch;
-  await expect(
-    dispatch(q, repo, 1, sha, "trig_test", "mock", mock),
-  ).rejects.toThrow();
+  await expect(dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).rejects.toThrow();
   q.replace(repo, [p]);
   expect(q.list()[0].state).toBe("unknown");
   expect(() => q.claim(repo, 1, sha)).toThrow();
@@ -79,8 +71,6 @@ test("accepts Claude cloud cse IDs and records the run", async () => {
       claude_code_session_id: "cse_123",
       claude_code_session_url: "https://claude.ai/code/cse_123",
     })) as unknown as typeof fetch;
-  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe(
-    "cse_123",
-  );
+  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe("cse_123");
   expect(q.list()[0]).toMatchObject({ state: "running", session: "cse_123" });
 });

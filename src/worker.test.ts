@@ -1,13 +1,7 @@
 import { expect, test } from "bun:test";
 import { Queue, targets } from "./queue";
-import {
-  Worker,
-  eligible,
-  status,
-  validResult,
-  allowed,
-  type Batch,
-} from "./worker";
+import { allowed, type Batch, eligible, status, validResult, Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
   repo,
@@ -37,9 +31,7 @@ const check = {
 };
 test("only develop and exact source commits", () => {
   expect(new Set(Object.values(targets))).toEqual(new Set(["develop"]));
-  expect(
-    eligible({ ...pull("one"), base: { ref: "main" } }, repo, "one"),
-  ).toBeFalse();
+  expect(eligible({ ...pull("one"), base: { ref: "main" } }, repo, "one")).toBeFalse();
   expect(eligible(pull("stale"), repo, "one")).toBeFalse();
 });
 test("reject unexpected files, parent, blocked verdict and risky paths", () => {
@@ -53,9 +45,7 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     stats: { total: 5 },
   };
   expect(validResult(batch(), c)).toBeTrue();
-  expect(
-    validResult(batch(), { ...c, parents: [{ sha: "wrong" }] }),
-  ).toBeFalse();
+  expect(validResult(batch(), { ...c, parents: [{ sha: "wrong" }] })).toBeFalse();
   expect(validResult(batch(), { ...c, files: c.files.slice(1) })).toBeFalse();
   expect(
     validResult(batch(), {
@@ -101,8 +91,7 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
     if (path === "pulls/1") return pull("one");
     if (path === "pulls/2") return pull(merged ? "changed" : "two");
     if (path.startsWith("branches")) return { commit: { sha: "base" } };
-    if (path.includes("check-runs"))
-      return { check_runs: [check], total_count: 1 };
+    if (path.includes("check-runs")) return { check_runs: [check], total_count: 1 };
     if (path.includes("reviews")) return [];
     throw Error(path);
   });
@@ -115,6 +104,7 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
 });
 
 import { feedback } from "./stitch";
+
 test("Stitch context only after merge, deduplicated by batch", async () => {
   const b = batch(),
     q = new Queue();
@@ -164,8 +154,7 @@ test("failed check schedules one reconstruction, second failure stops", async ()
     () => async (path) => {
       if (path === "pulls/3") return pull("head", "claude/stitch-abc");
       if (path === "branches/develop") return { commit: { sha: "base" } };
-      if (path.startsWith("commits"))
-        return { check_runs: [{ ...check, conclusion: "failure" }] };
+      if (path.startsWith("commits")) return { check_runs: [{ ...check, conclusion: "failure" }] };
       return pull(path === "pulls/1" ? "one" : "two");
     },
     fetch,
@@ -175,7 +164,7 @@ test("failed check schedules one reconstruction, second failure stops", async ()
     },
   );
   let retries = 0;
-  w.launch = async (plan, prev) => {
+  w.launch = async (_plan, prev) => {
     expect(prev).toBe(3);
     retries++;
   };
@@ -190,8 +179,6 @@ test("failed check schedules one reconstruction, second failure stops", async ()
 });
 test("native helper paths are scoped to Brave", () => {
   expect(allowed("helper/bvd/render.py", "brave-video-downloader")).toBeTrue();
-  expect(
-    allowed("extension/manifest.json", "brave-video-downloader"),
-  ).toBeFalse();
+  expect(allowed("extension/manifest.json", "brave-video-downloader")).toBeFalse();
   expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeFalse();
 });

@@ -1,6 +1,6 @@
-import { classifyPR, reviewVerdict } from "./review-report";
 import type { Database } from "bun:sqlite";
-import { slug, type Repo } from "./queue";
+import { type Repo, slug } from "./queue";
+import { classifyPR, reviewVerdict } from "./review-report";
 import type { Batch } from "./worker";
 
 const query = `query PRs($repo:String!,$after:String){
@@ -31,12 +31,7 @@ export type Row = {
 // Retain the preliminary assessment only, never the file list in metrics.
 function preliminary(p: any) {
   const files: { path: string; changeType: string }[] = p.files?.nodes;
-  if (
-    !files?.length ||
-    files.length !== p.files.totalCount ||
-    files.some((f) => !f?.path)
-  )
-    return;
+  if (!files?.length || files.length !== p.files.totalCount || files.some((f) => !f?.path)) return;
   return classifyPR({
     lines: p.additions + p.deletions,
     paths: files.map((f) => f.path),
@@ -48,9 +43,7 @@ function preliminary(p: any) {
 export function summarize(p: any, repo: Repo, prev?: Row): Row {
   const rejected =
     p.reviewDecision === "CHANGES_REQUESTED" ||
-    p.labels.nodes.some((x: any) =>
-      /^(rejected|rechazado|stitch:rejected)$/i.test(x.name),
-    );
+    p.labels.nodes.some((x: any) => /^(rejected|rechazado|stitch:rejected)$/i.test(x.name));
   return {
     repo,
     num: p.number,
@@ -66,9 +59,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
       p.reviews.totalCount > 0 ||
       p.reviewDecision === "CHANGES_REQUESTED" ||
       p.reviewDecision === "APPROVED",
-    modified:
-      p.commits.totalCount > 1 ||
-      (!!prev && (prev.modified || prev.sha !== p.headRefOid)),
+    modified: p.commits.totalCount > 1 || (!!prev && (prev.modified || prev.sha !== p.headRefOid)),
     rejected,
   };
 }
@@ -105,10 +96,7 @@ export function batchSummaries(history: Batch[]) {
     attempt: batch.attempt,
     pr: batch.pr,
     inspected:
-      batch.state === "hold" &&
-      !batch.pr &&
-      batch.head &&
-      /^[a-f0-9]{40}$/.test(batch.head)
+      batch.state === "hold" && !batch.pr && batch.head && /^[a-f0-9]{40}$/.test(batch.head)
         ? batch.head
         : undefined,
     previous_pr: batch.previous_pr,
@@ -132,9 +120,7 @@ export class Metrics {
     );
   }
   stamps() {
-    return this.db
-      .query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched")
-      .all();
+    return this.db.query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched").all();
   }
   rows() {
     return this.db
@@ -169,30 +155,17 @@ export class Metrics {
       if (json.errors?.length) throw Error("GraphQL metrics unavailable");
       const { nodes, pageInfo } = json.data.repository.pullRequests;
       pending.push(
-        ...nodes.filter(
-          (p: any) =>
-            !p.isCrossRepository && p.headRefName.startsWith("stitch/"),
-        ),
+        ...nodes.filter((p: any) => !p.isCrossRepository && p.headRefName.startsWith("stitch/")),
       );
       after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-      if (
-        prev &&
-        nodes.length &&
-        Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000
-      )
+      if (prev && nodes.length && Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000)
         break;
     } while (after);
-    const old = this.db.prepare(
-      "SELECT data FROM metrics WHERE repo=? AND num=?",
-    );
+    const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
     this.db.transaction(() => {
       for (const p of pending) {
         const existing = old.get(repo, p.number) as { data: string } | null;
-        const row = summarize(
-          p,
-          repo,
-          existing ? JSON.parse(existing.data) : undefined,
-        );
+        const row = summarize(p, repo, existing ? JSON.parse(existing.data) : undefined);
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,
           p.number,

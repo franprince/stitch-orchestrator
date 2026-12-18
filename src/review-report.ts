@@ -8,11 +8,7 @@ export const blockedReview = "Claude bloqueó el lote durante la revisión.";
 export function classifyPR(item: ReviewInput) {
   if (!Number.isSafeInteger(item.lines) || item.lines! < 0) return;
   const { reasons, lines } = classifyReview([item], 1);
-  const level = reasons.includes("backend")
-    ? "backend"
-    : reasons.length
-      ? "complex"
-      : "standard";
+  const level = reasons.includes("backend") ? "backend" : reasons.length ? "complex" : "standard";
   return { level, reasons, lines };
 }
 

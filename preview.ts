@@ -1,14 +1,15 @@
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
-import { blockedReview, classifyPR } from "./src/review-report";
-import { classifyReview } from "./src/review-model";
-import { targets, Queue, type Repo } from "./src/queue";
-import { Worker, type Batch } from "./src/worker";
+
 import { Dashboard } from "./src/dashboard";
-import { Releases } from "./src/releases";
+import { statusResponse } from "./src/health";
 import { GitHubLogin } from "./src/oauth";
 import { dashboardPage, loginPage } from "./src/page";
-import { statusResponse } from "./src/health";
+import { Queue, type Repo, targets } from "./src/queue";
+import { Releases } from "./src/releases";
+import { classifyReview } from "./src/review-model";
+import { blockedReview, classifyPR } from "./src/review-report";
 import { assetPolicy } from "./src/ui/frame";
+import { type Batch, Worker } from "./src/worker";
 
 const repos = Object.keys(targets) as Repo[];
 const queue = new Queue();
@@ -22,8 +23,7 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
-const sha = (id: string) =>
-  new Bun.CryptoHasher("sha1").update(id).digest("hex");
+const sha = (id: string) => new Bun.CryptoHasher("sha1").update(id).digest("hex");
 const titles = [
   [
     "Mejorar repaso de kanji",
@@ -79,11 +79,7 @@ function addPR(
         paths: ["src/ui.ts"],
         lines: num % 3 ? 81 : 408,
       }),
-      reviewDecision: rejected
-        ? "CHANGES_REQUESTED"
-        : reviewed && num % 2
-          ? "APPROVED"
-          : null,
+      reviewDecision: rejected ? "CHANGES_REQUESTED" : reviewed && num % 2 ? "APPROVED" : null,
       rejected,
       modified,
       draft: false,
@@ -96,13 +92,7 @@ function addPR(
     lines: index === 1 ? 231 : num === 216 ? 429 : 85,
   };
 }
-function batch(
-  index: number,
-  first: number,
-  age: number,
-  state: string,
-  count = 2,
-) {
+function batch(index: number, first: number, age: number, state: string, count = 2) {
   const repo = repos[index],
     started = now - age * minute;
   const items = Array.from({ length: count }, (_, i) =>
@@ -141,8 +131,7 @@ for (let i = 0; i < repos.length; i++) {
     repos[i],
     new Date(now - 2 * minute).toISOString(),
   ]);
-  const version =
-    "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
+  const version = "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
     repos[i],
     version,
@@ -167,9 +156,7 @@ for (let i = 0; i < repos.length; i++) {
       JSON.stringify({
         stats: "1 commit · 1 archivo · +12 / −3 líneas",
         commits: [entry],
-        changes: [
-          { ...entry, section: "Funcionalidades", pr: 165 + i, batch: 203 + i },
-        ],
+        changes: [{ ...entry, section: "Funcionalidades", pr: 165 + i, batch: 203 + i }],
         files: [
           {
             filename: "src/example.ts",
@@ -220,11 +207,9 @@ const server = Bun.serve({
   async fetch(req) {
     const { pathname, origin } = new URL(req.url);
     panel.lastTick = Date.now() - minute;
-    if (!pathname.startsWith("/dashboard"))
-      return statusResponse(req, panel.lastTick);
+    if (!pathname.startsWith("/dashboard")) return statusResponse(req, panel.lastTick);
     if (req.method === "POST") {
-      if (req.headers.get("origin") !== origin)
-        return new Response(null, { status: 403 });
+      if (req.headers.get("origin") !== origin) return new Response(null, { status: 403 });
       const form = await req.formData();
       if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
       if (pathname === "/dashboard/logout")
@@ -243,26 +228,18 @@ const server = Bun.serve({
       )
         return new Response(null, { status: 400 });
       const ok = panel.releases.enqueue(repo, "demo-" + Date.now());
-      return Response.redirect(
-        origin + "/dashboard?release=" + (ok ? "queued" : "busy"),
-        303,
-      );
+      return Response.redirect(origin + "/dashboard?release=" + (ok ? "queued" : "busy"), 303);
     }
     if (pathname === "/dashboard/release-notes") {
       const q = new URL(req.url).searchParams;
-      const notes = panel.releases.notes(
-        q.get("repo") ?? "",
-        q.get("version") ?? "",
-      );
+      const notes = panel.releases.notes(q.get("repo") ?? "", q.get("version") ?? "");
       return Response.json(notes, { status: notes ? 200 : 404 });
     }
     const data = panel.snapshot(csrf);
     if (pathname === "/dashboard/data") return Response.json(data);
     const nonce = crypto.randomUUID();
     const html =
-      pathname === "/dashboard/signed-out"
-        ? loginPage(false)
-        : dashboardPage(data, nonce, true);
+      pathname === "/dashboard/signed-out" ? loginPage(false) : dashboardPage(data, nonce, true);
     return new Response(html, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",

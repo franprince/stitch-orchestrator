@@ -13,8 +13,7 @@ export type Resolution = {
   next?: string;
 };
 
-export const held = (b: Batch) =>
-  ["hold", "recovering", "waiting"].includes(b.state);
+export const held = (b: Batch) => ["hold", "recovering", "waiting"].includes(b.state);
 export function recoveryState(rows: Resolution[]) {
   if (rows.some((i) => i.status === "queued")) return "recovering";
   if (rows.some((i) => i.status === "sensitive")) return "hold";
@@ -43,14 +42,11 @@ export function recheckExisting(b: Batch) {
 function canReplace(b: Batch) {
   return (
     !b.pr ||
-    ["CI failed twice", "Candidate or inputs stale", "Inputs changed"].includes(
-      b.message ?? "",
-    )
+    ["CI failed twice", "Candidate or inputs stale", "Inputs changed"].includes(b.message ?? "")
   );
 }
 export async function integrationReady(api: API, b: Batch) {
-  if (b.previous_pr && (await changesRequested(api, b.previous_pr)))
-    return false;
+  if (b.previous_pr && (await changesRequested(api, b.previous_pr))) return false;
   if (!b.pr) return true;
   if (!canReplace(b) || !b.head) return false;
   const p = await api("pulls/" + b.pr);
@@ -90,12 +86,7 @@ function recoverable(b: Batch) {
   );
 }
 
-async function assess(
-  api: API,
-  b: Batch,
-  history: Batch[],
-  pr: number,
-): Promise<Resolution> {
+async function assess(api: API, b: Batch, history: Batch[], pr: number): Promise<Resolution> {
   const original = b.items.find((i) => i.pr === pr)!;
   const source = await inspectSource(api, b.repo, pr);
   const item = source.item;
@@ -117,9 +108,7 @@ async function assess(
       reason: "Cambio de datos o backend de gran tamaño. Requiere inspección.",
     };
   const prior = history.filter(
-    (x) =>
-      x.repo === b.repo &&
-      x.items.some((i) => i.pr === pr && i.head_sha === sha),
+    (x) => x.repo === b.repo && x.items.some((i) => i.pr === pr && i.head_sha === sha),
   );
   if (prior.some((x) => x.state === "done"))
     return {
@@ -128,17 +117,12 @@ async function assess(
       status: "skipped",
       reason: "Esta revisión ya se integró.",
     };
-  if (
-    prior.some((x) => x.isolatedFrom) ||
-    (same && !recoverable(b)) ||
-    (!same && prior.length)
-  )
+  if (prior.some((x) => x.isolatedFrom) || (same && !recoverable(b)) || (!same && prior.length))
     return {
       pr,
       sha,
       status: "waiting",
-      reason:
-        "Se espera una nueva revisión del PR para evitar repetir una sesión.",
+      reason: "Se espera una nueva revisión del PR para evitar repetir una sesión.",
     };
   if (await changesRequested(api, pr))
     return {
@@ -171,9 +155,7 @@ export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
       rows.push(previous);
       continue;
     }
-    const next = newer.find(
-      (x) => x.repo === b.repo && x.items.some((i) => i.pr === pr),
-    );
+    const next = newer.find((x) => x.repo === b.repo && x.items.some((i) => i.pr === pr));
     if (next) {
       rows.push({
         pr,

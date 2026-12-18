@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { Worker, allowed, type Batch } from "./worker";
-import { Queue, fullName } from "./queue";
 import { batchSummaries } from "./metrics";
+import { fullName, Queue } from "./queue";
 import { blockedReview } from "./review-report";
+import { allowed, type Batch, Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const hash = (letter: string) => letter.repeat(40);
 function sandbox(r = repo) {
@@ -35,11 +36,7 @@ function sandbox(r = repo) {
     prs.set(n, p);
     return p;
   }
-  function original(
-    ns: number[],
-    id = "first",
-    reason = "Blocked or unexpected result",
-  ) {
+  function original(ns: number[], id = "first", reason = "Blocked or unexpected result") {
     const b: Batch = {
       id,
       repo: r,
@@ -64,16 +61,14 @@ function sandbox(r = repo) {
       writes.push(path);
       throw Error("Unexpected mutation");
     }
-    if (path.startsWith("pulls?"))
-      return [...prs.values()].filter((p) => p.state === "open");
+    if (path.startsWith("pulls?")) return [...prs.values()].filter((p) => p.state === "open");
     if (path === "branches/develop") return { commit: base };
     if (path.startsWith("git/matching-refs/")) return [];
     if (path.startsWith("pulls/")) {
       const n = Number(path.split("/")[1]);
       if (path.includes("/files?"))
         return files.get(n)!.map((filename) => ({ filename, patch: "+" }));
-      if (path.includes("/reviews?"))
-        return changes.has(n) ? [{ state: "CHANGES_REQUESTED" }] : [];
+      if (path.includes("/reviews?")) return changes.has(n) ? [{ state: "CHANGES_REQUESTED" }] : [];
       return prs.get(n);
     }
     throw Error(path);
@@ -87,8 +82,7 @@ function sandbox(r = repo) {
         return Response.json({ claude_code_session_id: "cse_new" });
       }) as unknown as typeof fetch,
       {
-        [r.toUpperCase().replaceAll("-", "_") + "_OPUS_ROUTINE_ID"]:
-          "trig_test",
+        [r.toUpperCase().replaceAll("-", "_") + "_OPUS_ROUTINE_ID"]: "trig_test",
         [r.toUpperCase().replaceAll("-", "_") + "_OPUS_ROUTINE_TOKEN"]: "mock",
       },
     );
@@ -124,9 +118,7 @@ test("split a historical mixed batch, using the new head and latest base, withou
   });
   expect(old.state).toBe("recovering");
   expect(calls[0].items).toEqual([{ pr: 242, head_sha: hash("b") }]);
-  expect(
-    batchSummaries([old])[0].recovery?.find((x) => x.pr === 242)?.next,
-  ).toBe(first.id);
+  expect(batchSummaries([old])[0].recovery?.find((x) => x.pr === 242)?.next).toBe(first.id);
   await expect(boot().launch(first)).rejects.toThrow("already claimed");
   await boot().tick([repo]);
   expect(calls).toHaveLength(1);
@@ -200,8 +192,7 @@ test("never bypass user pauses, rolling quota, or already dispatched work", asyn
   const { worker, source, original, calls } = sandbox();
   source(8, "a");
   original([8]);
-  const change = (s: string) =>
-    worker.controls.change(new URLSearchParams(s), [repo]);
+  const change = (s: string) => worker.controls.change(new URLSearchParams(s), [repo]);
   change("action=stop&scope=*&revision=0");
   await worker.tick([repo]);
   expect(worker.all()[0].recovery).toBeUndefined();
@@ -230,11 +221,7 @@ test("review requests, stale dispatches, protected updates, drafts, closed PRs a
   ]) {
     const { worker, source, original, calls, changes, writes } = sandbox();
     const p = source(5, "a");
-    const b = original(
-      [5],
-      "old",
-      mode === "unknown" ? "No result after 1h" : blockedReview,
-    );
+    const b = original([5], "old", mode === "unknown" ? "No result after 1h" : blockedReview);
     if (mode === "review") changes.add(5);
     if (mode === "draft") p.draft = true;
     if (mode === "closed") p.state = "closed";
@@ -245,8 +232,7 @@ test("review requests, stale dispatches, protected updates, drafts, closed PRs a
     await worker.tick([repo]);
     expect(calls).toHaveLength(0);
     expect(writes).toEqual([]);
-    if (mode === "protected")
-      expect(worker.all()[0].recovery?.[0].status).toBe("sensitive");
+    if (mode === "protected") expect(worker.all()[0].recovery?.[0].status).toBe("sensitive");
   }
 });
 test("a failed integration can be replaced only if the same untouched PR is still open and unopposed", async () => {
@@ -254,11 +240,7 @@ test("a failed integration can be replaced only if the same untouched PR is stil
     const { worker, source, original, calls, changes, prs } = sandbox();
     source(1, "a");
     const b = original([1], "old");
-    worker.save(
-      { ...b, attempt: 2, pr: 45, head: hash("d") },
-      "hold",
-      "CI failed twice",
-    );
+    worker.save({ ...b, attempt: 2, pr: 45, head: hash("d") }, "hold", "CI failed twice");
     const integration = source(45, mode === "different" ? "f" : "d");
     integration.head.ref = "claude/stitch-old";
     if (mode === "merged") integration.merged = true;
@@ -292,8 +274,7 @@ test("a late routine result is checked using the original session without a seco
     if (path === "commits/late-result")
       return {
         commit: {
-          message:
-            "Stitch-Result: late ok\nClaude-Session: https://claude.ai/code/session_other",
+          message: "Stitch-Result: late ok\nClaude-Session: https://claude.ai/code/session_other",
         },
       };
     return api(path, method, body);
@@ -307,11 +288,7 @@ test("a deferred CI gate polls its original candidate and never bypasses request
   const { worker, source, original, calls, base, changes } = sandbox();
   source(1, "a");
   const b = original([1], "old");
-  worker.save(
-    { ...b, pr: 22, head: hash("d"), base_sha: base.sha },
-    "hold",
-    "CI timeout",
-  );
+  worker.save({ ...b, pr: 22, head: hash("d"), base_sha: base.sha }, "hold", "CI timeout");
   const p = source(22, "d");
   p.head.ref = "claude/stitch-old";
   Object.assign(p, { mergeable: true, mergeable_state: "clean" });

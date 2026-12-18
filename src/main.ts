@@ -1,5 +1,5 @@
 import { mkdirSync } from "node:fs";
-import { slug, collect, Queue, targets, type Repo } from "./queue";
+import { collect, Queue, type Repo, slug, targets } from "./queue";
 import { dispatch } from "./routine";
 
 const dir = process.env.DATA_DIR || "./data";
@@ -65,8 +65,7 @@ if (action === "sync") {
     port: Number(process.env.PORT || 3180),
     fetch(req) {
       const path = new URL(req.url).pathname;
-      if (path === "/health")
-        return Response.json({ healthy }, { status: healthy ? 200 : 503 });
+      if (path === "/health") return Response.json({ healthy }, { status: healthy ? 200 : 503 });
       if (path === "/queue")
         return Response.json(
           {
@@ -80,13 +79,7 @@ if (action === "sync") {
   });
 } else if (action === "list") {
   for (const j of q.list())
-    console.log(
-      j.repo,
-      j.num,
-      j.sha,
-      j.draft ? "draft" : j.state,
-      j.session || "",
-    );
+    console.log(j.repo, j.num, j.sha, j.draft ? "draft" : j.state, j.session || "");
 } else if (
   action === "review" &&
   repos.includes(repo) &&
@@ -108,7 +101,4 @@ if (action === "sync") {
     );
     console.log("https://claude.ai/code/" + session);
   } else throw Error("Expected --fire or --done");
-} else
-  throw Error(
-    "Expected sync, serve, list or review REPO NUMBER SHA --fire|--done",
-  );
+} else throw Error("Expected sync, serve, list or review REPO NUMBER SHA --fire|--done");

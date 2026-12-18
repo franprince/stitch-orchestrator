@@ -3,7 +3,7 @@ import { batchSummaries, classify, summarize } from "./metrics";
 import { Queue } from "./queue";
 import { classifyReview } from "./review-model";
 import { blockedReview, classifyPR, reviewVerdict } from "./review-report";
-import { Worker, type Batch } from "./worker";
+import { type Batch, Worker } from "./worker";
 
 const item = { pr: 42, head_sha: "src", paths: ["src/button.ts"], lines: 214 };
 const batch: Batch = {
@@ -33,14 +33,9 @@ const pr = {
 };
 test("standard PRs can share an Opus batch without inheriting each other's criteria", () => {
   const items = [item, { ...item, pr: 43, paths: ["src/tooltip.ts"] }];
-  const [report] = batchSummaries([
-    { ...batch, items, review: classifyReview(items, 1) },
-  ]);
+  const [report] = batchSummaries([{ ...batch, items, review: classifyReview(items, 1) }]);
   expect(report.review?.model).toBe("opus");
-  expect(report.items.map((i) => i.classification?.level)).toEqual([
-    "standard",
-    "standard",
-  ]);
+  expect(report.items.map((i) => i.classification?.level)).toEqual(["standard", "standard"]);
   expect(report.verdict).toBe("pending");
   expect(classifyPR({ ...item, lines: 400 })).toMatchObject({
     level: "complex",
@@ -65,13 +60,11 @@ test("unbatched classification uses complete GitHub metadata and stays prelimina
   expect(row.reviewDecision).toBe("APPROVED");
   expect(JSON.stringify(row)).not.toContain("src/button.ts");
   expect(
-    summarize({ ...pr, files: { ...pr.files, totalCount: 33 } }, batch.repo)
-      .preliminary,
+    summarize({ ...pr, files: { ...pr.files, totalCount: 33 } }, batch.repo).preliminary,
   ).toBeUndefined();
-  expect(
-    summarize({ ...pr, mergeable: "CONFLICTING" }, batch.repo).preliminary
-      ?.level,
-  ).toBe("complex");
+  expect(summarize({ ...pr, mergeable: "CONFLICTING" }, batch.repo).preliminary?.level).toBe(
+    "complex",
+  );
   expect(classify([row], [batch])[0].preliminary).toBeUndefined();
 });
 test("history never equates a hold to a verdict or infers a missing model", () => {
@@ -85,16 +78,12 @@ test("history never equates a hold to a verdict or infers a missing model", () =
   expect(report.review).toBeUndefined();
   expect(report.verdict).toBe("unknown");
   expect(reviewVerdict({ ...old, message: blockedReview })).toBe("blocked");
-  expect(
-    reviewVerdict({ ...old, head: "accepted", message: "CI timeout" }),
-  ).toBe("ok");
+  expect(reviewVerdict({ ...old, head: "accepted", message: "CI timeout" })).toBe("ok");
 });
 async function review(outcome: string, session = "abc") {
   const worker = new Worker(new Queue(), () => async (path) => {
     if (path.startsWith("git/matching-refs/"))
-      return [
-        { ref: "refs/heads/claude/stitch-demo", object: { sha: "result" } },
-      ];
+      return [{ ref: "refs/heads/claude/stitch-demo", object: { sha: "result" } }];
     if (path === "commits/result")
       return {
         sha: "result",
@@ -144,8 +133,5 @@ test("a later stale input holds integration without discarding a validated verdi
   const [row] = classify([summarize(pr, batch.repo)], [newer, held]);
   expect(row.batchId).toBe("retry");
   expect(row.reviewed).toBeFalse();
-  expect(batchSummaries([newer, held]).map((b) => b.verdict)).toEqual([
-    "pending",
-    "ok",
-  ]);
+  expect(batchSummaries([newer, held]).map((b) => b.verdict)).toEqual(["pending", "ok"]);
 });
