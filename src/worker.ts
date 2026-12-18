@@ -653,44 +653,63 @@ export class Worker {
           },
           j,
         );
-    for (const j of jobs.slice(start, end)) {
-      const source = await inspectSource(api, r, j.num, j.sha);
-      if ("reason" in source) {
-        this.note(r, { status: "blocked", reason: source.reason }, j);
-        continue;
+    const candidates = jobs.slice(start, end);
+    const chunkSize = 5;
+    let done = false;
+    for (let i = 0; i < candidates.length && !done; i += chunkSize) {
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      const chunk = candidates.slice(i, i + chunkSize);
+      const settled = await Promise.allSettled(
+        chunk.map(async (j) => {
+          const source = await inspectSource(api, r, j.num, j.sha);
+          if ("reason" in source) return { j, source };
+          const branch = rows.find((p) => p.number === j.num)!.head.ref;
+          const failure = await sourceCI(api, r, source.item, branch);
+          return { j, source, failure };
+        }),
+      );
+      if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+        const { j, source, failure } = result.value;
+        if ("reason" in source) {
+          this.note(r, { status: "blocked", reason: source.reason }, j);
+          continue;
+        }
+        const { item } = source;
+        if (failure === "waiting") {
+          this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
+          continue;
+        }
+        // A failing PR has its own repair session. Its siblings stay queued.
+        if (failure)
+          return {
+            repo: r,
+            base_sha: (await api("branches/develop")).commit.sha,
+            items: [item],
+            sourceFailures: [failure],
+          };
+        const individual = inspectionOnly(item);
+        let skip = "";
+        if (lines + item.lines > maxBatchLines)
+          skip = `Con este PR el lote superaría las ${maxBatchLines} líneas.`;
+        else if (seen.size + item.paths.length > maxBatchFiles)
+          skip = `Con este PR el lote superaría los ${maxBatchFiles} archivos.`;
+        else if (item.paths.some((path) => seen.has(path)))
+          skip = "Comparte archivos con otro PR del lote. Espera un lote separado.";
+        else if (individual && items.length) skip = "Este cambio necesita una revisión individual.";
+        if (skip) {
+          this.note(r, { status: "eligible", reason: skip }, j);
+          continue;
+        }
+        for (const path of item.paths) seen.add(path);
+        lines += item.lines;
+        items.push(item);
+        if (items.length >= batchSize || individual) {
+          done = true;
+          break;
+        }
       }
-      const { item } = source;
-      const branch = rows.find((p) => p.number === j.num)!.head.ref;
-      const failure = await sourceCI(api, r, item, branch);
-      if (failure === "waiting") {
-        this.note(r, { status: "blocked", reason: sourceCIWaiting }, j);
-        continue;
-      }
-      // A failing PR has its own repair session. Its siblings stay queued.
-      if (failure)
-        return {
-          repo: r,
-          base_sha: (await api("branches/develop")).commit.sha,
-          items: [item],
-          sourceFailures: [failure],
-        };
-      const individual = inspectionOnly(item);
-      let skip = "";
-      if (lines + item.lines > maxBatchLines)
-        skip = `Con este PR el lote superaría las ${maxBatchLines} líneas.`;
-      else if (seen.size + item.paths.length > maxBatchFiles)
-        skip = `Con este PR el lote superaría los ${maxBatchFiles} archivos.`;
-      else if (item.paths.some((path) => seen.has(path)))
-        skip = "Comparte archivos con otro PR del lote. Espera un lote separado.";
-      else if (individual && items.length) skip = "Este cambio necesita una revisión individual.";
-      if (skip) {
-        this.note(r, { status: "eligible", reason: skip }, j);
-        continue;
-      }
-      for (const path of item.paths) seen.add(path);
-      lines += item.lines;
-      items.push(item);
-      if (items.length >= batchSize || individual) break;
     }
     if (!items.length) return;
     if (items.length === 1) {

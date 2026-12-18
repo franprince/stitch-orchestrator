@@ -32,7 +32,8 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
     }
     if (
       method === "GET" &&
-      (path === pull + "/reviews?per_page=100" ||
+      (path === "branches/develop" ||
+        path === pull + "/reviews?per_page=100" ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
         /^git\/(commits|blobs)\/[a-f0-9]{40}$/.test(path) ||
         /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path))

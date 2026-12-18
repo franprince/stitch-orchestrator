@@ -1145,6 +1145,7 @@ dialog .review-action {
   justify-items: start;
   text-align: left;
   font-size: 12px;
+  color: var(--muted);
 }
 .pr-review {
   display: grid;
@@ -1157,9 +1158,6 @@ dialog .review-action {
 .association .icon {
   width: 15px;
   height: 15px;
-}
-.association {
-  color: var(--muted);
 }
 .association .flex {
   color: var(--purple);
@@ -1923,6 +1921,7 @@ dialog .orange {
   }
   .pr-row {
     grid-template-columns: minmax(0, 1fr) 116px 145px 90px 24px;
+    row-gap: 8px;
   }
   .pr-row .pr-review {
     display: flex;
@@ -1932,9 +1931,6 @@ dialog .orange {
   }
   .pr-row.columns .pr-review {
     display: none;
-  }
-  .pr-row {
-    row-gap: 8px;
   }
 }
 @media (max-width: 1080px) {
@@ -2064,9 +2060,6 @@ dialog .orange {
     width: 168px;
     gap: 6px;
   }
-  .search kbd {
-    display: none;
-  }
   #worker {
     font-size: 12px;
   }
@@ -2122,9 +2115,6 @@ dialog .orange {
   .account .demo,
   .account .quiet {
     display: inline-flex;
-  }
-  .account .demo {
-    font-size: 9px;
   }
   #worker::after {
     display: none;
@@ -2576,7 +2566,6 @@ dialog .orange {
 }
 @media (max-width: 412px) {
   .tools summary span,
-  .account .quiet,
   .ci a .icon {
     display: none;
   }

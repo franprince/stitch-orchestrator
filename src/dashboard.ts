@@ -79,6 +79,20 @@ export class Dashboard {
         !paused &&
         !controls.stopped(ownRepo);
       const reviewAction = active ? action(row) : undefined;
+      const resolution =
+        this.batchRepos.includes(row.repo) && row.repo !== ownRepo
+          ? this.resolutions.action(history, row)
+          : undefined;
+      // An individually confirmed finding can block a plain retry while
+      // still allowing a conflict fix. Keep pending recoveries exclusive.
+      const blockedConflict =
+        row.conflict &&
+        !reviewAction &&
+        resolution?.status === "blocked" &&
+        caps[row.repo] !== 0 &&
+        !history
+          .find((b) => b.id === resolution.batch)
+          ?.recovery?.some((i) => i.pr === row.num && i.status === "queued");
       const canFix =
         active &&
         row.conflict &&
@@ -86,7 +100,7 @@ export class Dashboard {
         !paused &&
         !controls.stopped(row.repo) &&
         row.reviewDecision !== "CHANGES_REQUESTED" &&
-        (row.repo === ownRepo || reviewAction?.status === "ready");
+        (row.repo === ownRepo || reviewAction?.status === "ready" || blockedConflict);
       const conflictFix = canFix
         ? {
             ...this.conflicts.status(row),
@@ -98,10 +112,7 @@ export class Dashboard {
       return {
         ...row,
         conflictFix,
-        resolution:
-          !updating && this.batchRepos.includes(row.repo) && row.repo !== ownRepo
-            ? this.resolutions.action(history, row)
-            : undefined,
+        resolution: updating ? undefined : resolution,
         reviewAction: updating ? undefined : reviewAction,
         canMerge,
       };
@@ -164,7 +175,9 @@ export class Dashboard {
     const row = this.reviewRows(history, this.metrics.pullRows(repo, num)).find(
       (r) => r.repo === repo && r.num === num && r.sha === sha,
     );
-    if (!row?.resolution) return "stale";
+    // A bulk decision for a review block must not carry over to a conflict
+    // introduced by develop while the owner's selection dialog was open.
+    if (!row?.resolution || (form.get("cause") === "review" && row.conflict)) return "stale";
     return this.resolutions.resolve(history, row, form, authorized);
   }
   async orchestratorAction(

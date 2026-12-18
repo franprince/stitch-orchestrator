@@ -24,6 +24,7 @@ type Change = { path: string; mode: string; type: "blob" } & (
 export type Proposal = {
   branch: string;
   base: string;
+  reportedBase?: string;
   baseTree: string;
   model: string;
   changes: Change[];
@@ -32,12 +33,20 @@ export type Proposal = {
 
 export class ConflictError extends Error {}
 const stale = "Cambió el PR o develop, o GitHub ya no confirma el conflicto. Actualizá el panel.";
-const manual =
-  "El conflicto requiere una resolución manual. Revisá los archivos y los límites del proyecto.";
+const maxContextBytes = 300000;
 const invalid = "El modelo no devolvió una solución completa y válida. No se modificó el PR.";
 const markers = /^(?:<{7}|>{7}|\|{7}|={7})(?:\s|$)/m;
 
-async function current(api: API, target: Target, expected?: Pick<Proposal, "branch" | "base">) {
+function checkScope(...args: Parameters<typeof sourceScope>) {
+  const scope = sourceScope(...args);
+  if (scope.status !== "ok") throw new ConflictError(scope.reason);
+}
+
+async function current(
+  api: API,
+  target: Target,
+  expected?: Pick<Proposal, "branch" | "base" | "reportedBase">,
+) {
   const { repo, num, sha } = target;
   if (await changesRequested(api, num)) throw new ConflictError(stale);
   const pr = await api("pulls/" + num);
@@ -50,10 +59,16 @@ async function current(api: API, target: Target, expected?: Pick<Proposal, "bran
     pr.mergeable !== false ||
     pr.mergeable_state !== "dirty" ||
     !oid.test(pr.base.sha) ||
-    (expected && (pr.head.ref !== expected.branch || pr.base.sha !== expected.base))
+    (expected &&
+      (pr.head.ref !== expected.branch ||
+        (pr.base.sha !== expected.base && pr.base.sha !== expected.reportedBase)))
   )
     throw new ConflictError(stale);
-  return pr;
+  // GitHub can flag a conflict while the PR still reports an older base.
+  // Pin proposals and recheck them against the branch itself.
+  const base = (await api("branches/develop")).commit?.sha;
+  if (!oid.test(base) || (expected && base !== expected.base)) throw new ConflictError(stale);
+  return { pr, base };
 }
 
 // Compare immutable trees, including modes, instead of replaying a possibly
@@ -62,7 +77,10 @@ async function tree(api: API, ref: string) {
   const commit = await api("git/commits/" + ref);
   if (commit.sha !== ref || !oid.test(commit.tree.sha)) throw Error();
   const result = await api("git/trees/" + commit.tree.sha + "?recursive=1");
-  if (result.truncated !== false || result.sha !== commit.tree.sha) throw new ConflictError(manual);
+  if (result.truncated !== false || result.sha !== commit.tree.sha)
+    throw new ConflictError(
+      "GitHub no confirmó el árbol completo de " + ref.slice(0, 7) + ". Actualizá el panel.",
+    );
   const entries = new Map<string, Entry>();
   for (const entry of result.tree) {
     if (entry.type !== "tree") entries.set(entry.path, entry);
@@ -76,11 +94,14 @@ function same(a?: Entry, b?: Entry) {
 
 // Git returns the conflict count as the exit status (capped at 127).
 // Fixed filenames in a private directory keep PR data out of argv and paths.
-async function mergeFile(pr: string, ancestor: string, develop: string) {
+async function mergeFile(path: string, pr: string, ancestor: string, develop: string) {
   const cwd = mkdtempSync(join(tmpdir(), "stitch-merge-"));
   try {
     for (const [name, text] of Object.entries({ pr, ancestor, develop })) {
-      if (markers.test(text)) throw new ConflictError(manual);
+      if (markers.test(text))
+        throw new ConflictError(
+          `${path} ya contiene marcadores de conflicto. Revisá el archivo manualmente.`,
+        );
       writeFileSync(join(cwd, name), text);
     }
     const proc = Bun.spawn(["git", "merge-file", "-p", "--diff3", "pr", "ancestor", "develop"], {
@@ -95,7 +116,8 @@ async function mergeFile(pr: string, ancestor: string, develop: string) {
       proc.exited,
       new Response(proc.stdout).arrayBuffer(),
     ]);
-    if (count < 0 || count >= 127 || proc.signalCode) throw new ConflictError(manual);
+    if (count < 0 || count >= 127 || proc.signalCode)
+      throw new ConflictError(`Git no pudo completar la combinación de ${path}.`);
     const text = new TextDecoder("utf8", {
       fatal: true,
       ignoreBOM: true,
@@ -104,7 +126,9 @@ async function mergeFile(pr: string, ancestor: string, develop: string) {
       /^<<<<<<< pr\r?\n([\s\S]*?)^\|{7} ancestor\r?\n([\s\S]*?)^=======\r?\n([\s\S]*?)^>>>>>>> develop\r?\n/gm,
     );
     if (parts.length !== 1 + 4 * count || parts.some((p) => markers.test(p)))
-      throw new ConflictError(manual);
+      throw new ConflictError(
+        `No se pudieron identificar todos los bloques en conflicto de ${path}. Revisá el archivo manualmente.`,
+      );
     return parts;
   } finally {
     rmSync(cwd, { recursive: true, force: true });
@@ -119,17 +143,30 @@ export async function prepareConflict(
   authorized: () => boolean,
 ): Promise<Proposal> {
   const { repo, sha } = target;
-  const pr = await current(api, target);
-  const base = pr.base.sha;
+  const { pr, base } = await current(api, target);
+  const reportedBase = pr.base.sha;
   const comparison = await api("compare/" + base + "..." + sha + "?per_page=1");
   const fork = comparison.merge_base_commit?.sha;
-  if (
-    comparison.base_commit?.sha !== base ||
-    !oid.test(fork) ||
-    sourceScope(repo, pr.changed_files, pr.additions + pr.deletions, comparison.files).status !==
-      "ok"
-  )
-    throw new ConflictError(manual);
+  if (comparison.base_commit?.sha !== base || !oid.test(fork))
+    throw new ConflictError(
+      "GitHub no confirmó la base de la comparación con develop. Actualizá el panel.",
+    );
+  checkScope(repo, pr.changed_files, pr.additions + pr.deletions, comparison.files);
+  // The merge base is already a proven ancestor of develop. For any other
+  // lagging SHA, rule out a rewritten or unrelated branch before proceeding.
+  if (reportedBase !== base && reportedBase !== fork) {
+    const history = await api(`compare/${reportedBase}...${base}?per_page=1`);
+    if (
+      history.status !== "ahead" ||
+      history.base_commit?.sha !== reportedBase ||
+      history.merge_base_commit?.sha !== reportedBase
+    )
+      throw new ConflictError(stale);
+    // A different merge base can change the diff even with the same file count.
+    let lines = 0;
+    for (const file of comparison.files) lines += file.additions + file.deletions;
+    checkScope(repo, pr.changed_files, lines, comparison.files);
+  }
   const [original, head, develop] = await Promise.all(
     [fork, sha, base].map((ref) => tree(api, ref)),
   );
@@ -137,9 +174,13 @@ export async function prepareConflict(
   const changed = [...paths].filter((p) => !same(original.entries.get(p), head.entries.get(p)));
   if (
     changed.length !== pr.changed_files ||
-    changed.some((p) => !allowed(p, repo) || !comparison.files.some((f: any) => f.filename === p))
+    changed.some((p) => !comparison.files.some((f: any) => f.filename === p))
   )
-    throw new ConflictError(manual);
+    throw new ConflictError(
+      "Los archivos del PR no coinciden con la comparación de GitHub. Actualizá el panel.",
+    );
+  if (changed.some((p) => !allowed(p, repo)))
+    throw new ConflictError("El PR incluye un archivo protegido. Requiere revisión manual.");
 
   const changes: Change[] = [];
   const blocks: Conflict[] = [];
@@ -150,7 +191,9 @@ export async function prepareConflict(
       c = develop.entries.get(path);
     for (const entry of [a, b, c]) {
       if (entry && (entry.type !== "blob" || entry.mode !== "100644" || !oid.test(entry.sha)))
-        throw new ConflictError(manual);
+        throw new ConflictError(
+          `No se pudo verificar ${path} como archivo regular sin permisos de ejecución.`,
+        );
     }
     if (same(b, c)) continue;
     if (same(a, c)) {
@@ -158,10 +201,20 @@ export async function prepareConflict(
       continue;
     }
     // A delete/modify or rename conflict needs a decision about file identity.
-    if (!b || !c || [a, b, c].some((e) => e && e.size > blobLimit)) throw new ConflictError(manual);
+    if (!b || !c)
+      throw new ConflictError(
+        `${path} se eliminó en ${b ? "develop" : "el PR"} y se modificó en la otra rama. Decidí manualmente si conservarlo.`,
+      );
+    if ([a, b, c].some((e) => e && e.size > blobLimit))
+      throw new ConflictError(
+        `${path} supera el límite de ${blobLimit / 1024} KiB. Resolvé el conflicto manualmente.`,
+      );
     const texts = await Promise.all([b, a, c].map((e) => (e ? readBlob(api, e.sha) : "")));
-    if (!texts.every((s): s is string => s !== undefined)) throw new ConflictError(manual);
-    const parts = await mergeFile(texts[0], texts[1], texts[2]);
+    if (!texts.every((s): s is string => s !== undefined))
+      throw new ConflictError(
+        `No se pudo verificar el contenido de ${path} como texto UTF-8. Revisá el archivo en GitHub.`,
+      );
+    const parts = await mergeFile(path, texts[0], texts[1], texts[2]);
     pending.push({ path, parts, start: blocks.length });
     for (let i = 0; i + 4 < parts.length; i += 4) {
       blocks.push({
@@ -175,10 +228,16 @@ export async function prepareConflict(
       });
     }
   }
-  if (!blocks.length || Buffer.byteLength(JSON.stringify(blocks)) > 300000)
-    throw new ConflictError(manual);
-  const branch = pr.head.ref;
-  await current(api, target, { branch, base });
+  if (!blocks.length)
+    throw new ConflictError(
+      `Git no encontró bloques de texto en conflicto con develop (${base.slice(0, 7)}). Actualizá el panel y revisá el PR en GitHub.`,
+    );
+  if (Buffer.byteLength(JSON.stringify(blocks)) > maxContextBytes)
+    throw new ConflictError(
+      `Los conflictos y su contexto superan el límite de ${maxContextBytes} bytes. Resolvelos manualmente.`,
+    );
+  const revision = { branch: pr.head.ref, base, reportedBase };
+  await current(api, target, revision);
   const { model, texts } = await models.resolve(repo, family, blocks, authorized).catch(() => {
     throw new ConflictError(
       "No se pudo obtener una propuesta válida. Revisá el acceso al modelo y el cupo de la API.",
@@ -210,8 +269,7 @@ export async function prepareConflict(
   if (!changes.length)
     throw new ConflictError("La propuesta dejaría el PR sin cambios frente a develop.");
   return {
-    branch,
-    base,
+    ...revision,
     baseTree: develop.sha,
     changes,
     model,
@@ -245,8 +303,7 @@ async function verifyCandidate(api: API, repo: string, proposal: Proposal, commi
     expected.delete(file.filename);
     lines += file.additions + file.deletions;
   }
-  if (sourceScope(repo, changes.length, lines, diff.files).status !== "ok")
-    throw new ConflictError(manual);
+  checkScope(repo, changes.length, lines, diff.files);
 }
 
 export async function applyConflict(api: API, target: Target, proposal: Proposal) {

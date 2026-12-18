@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { stitchHeaders } from "./stitch";
+import { postStitchContext, stitchWorkspaceUrl } from "./stitch";
 
 function policy(repo: string) {
   return [
@@ -23,7 +23,7 @@ export async function notifyPolicy(
   request: typeof fetch = fetch,
 ) {
   if (!workspace || !token) return "pending";
-  if (!/^[a-zA-Z0-9_-]+$/.test(workspace)) throw Error("Invalid workspace ID");
+  const root = stitchWorkspaceUrl(workspace);
   db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
@@ -34,20 +34,16 @@ export async function notifyPolicy(
         .query("SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?")
         .get(...key) as { state: string }
     ).state;
-  const url = "https://jules.googleapis.com/v2alpha/workspaces/" + workspace + "/contexts";
-  const res = await request(url, {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-    headers: stitchHeaders(token),
-    body: JSON.stringify({
-      dataSource: "Stitch Orchestrator",
+  const { state } = await postStitchContext(
+    root,
+    token,
+    {
       description: "Política de integración para franprince/" + repo,
       annotations: { repository: "franprince/" + repo },
       data: policy(repo),
-    }),
-  });
-  const state = res.ok ? "sent" : [401, 403, 429].includes(res.status) ? "retry" : "unknown";
+    },
+    request,
+  );
   if (state === "retry")
     db.run("DELETE FROM policies WHERE repo=? AND workspace=? AND version=?", key);
   else

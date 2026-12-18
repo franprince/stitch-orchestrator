@@ -200,3 +200,110 @@ test("Stitch recognizes pre-rename artifacts and publishes the canonical link on
     );
   expect(posts).toBe(1);
 });
+test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/429, and never resends unknown or timed-out POSTs", async () => {
+  const doneBatch = (id: string) => ({
+    repo: "brave-video-downloader",
+    id,
+    pr: 18,
+    state: "done" as const,
+    attempt: 1,
+    started: 1,
+    base_sha: sha,
+    items: [{ pr: 11, head_sha: sha, paths: [] }],
+  });
+  const tasksResponse = () =>
+    Response.json({
+      tasks: [
+        {
+          name: "task-1",
+          artifacts: [
+            {
+              pullRequest: {
+                url: "https://github.com/franprince/video-downloader-plugin/pull/11",
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+  // Invalid workspace ID fails before creating the feedback table or making requests
+  const invalidDb = new Queue().db;
+  let invalidCalls = 0;
+  const invalidMock = (async () => {
+    invalidCalls++;
+    return Response.json({});
+  }) as unknown as typeof fetch;
+  await expect(
+    feedback(invalidDb, doneBatch("bad"), "../evil", "AQ.mock", invalidMock),
+  ).rejects.toThrow("Invalid workspace ID");
+  expect(invalidCalls).toBe(0);
+  expect(
+    invalidDb.query("SELECT name FROM sqlite_master WHERE type='table' AND name='feedback'").get(),
+  ).toBeNull();
+
+  // Retryable statuses (401, 403, 429) delete the claim row so a subsequent call retries and succeeds
+  const db = new Queue().db;
+  const retryStatuses = [401, 403, 429];
+  let postIndex = 0;
+  let posts = 0;
+  const retryMock = (async (url: string, options: any) => {
+    if (options.method === "POST") {
+      expect(url).toBe("https://jules.googleapis.com/v2alpha/workspaces/test/contexts");
+      expect(options.redirect).toBe("error");
+      expect(options.signal).toBeInstanceOf(AbortSignal);
+      expect(JSON.parse(options.body).dataSource).toBe("Stitch Orchestrator");
+      posts++;
+      const status = retryStatuses[postIndex++];
+      return status ? new Response(null, { status }) : Response.json({});
+    }
+    return tasksResponse();
+  }) as unknown as typeof fetch;
+  for (const status of retryStatuses) {
+    await expect(
+      feedback(db, doneBatch("retry-batch"), "test", "AQ.mock", retryMock),
+    ).rejects.toThrow("Stitch contexts " + status);
+    expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toBeNull();
+  }
+  await feedback(db, doneBatch("retry-batch"), "test", "AQ.mock", retryMock);
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toEqual({
+    state: "sent",
+  });
+  expect(posts).toBe(4);
+
+  // Non-retryable error marks row as unknown and prevents duplicate POSTs
+  let unknownPosts = 0;
+  const unknownMock = (async (_url: string, options: any) => {
+    if (options.method === "POST") {
+      unknownPosts++;
+      return new Response(null, { status: 500 });
+    }
+    return tasksResponse();
+  }) as unknown as typeof fetch;
+  await expect(
+    feedback(db, doneBatch("unknown-batch"), "test", "AQ.mock", unknownMock),
+  ).rejects.toThrow("Stitch contexts 500");
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("unknown-batch")).toEqual({
+    state: "unknown",
+  });
+  await feedback(db, doneBatch("unknown-batch"), "test", "AQ.mock", unknownMock);
+  expect(unknownPosts).toBe(1);
+
+  // Timeout/network error leaves row in sending state and never resends an ambiguous POST
+  let timeoutPosts = 0;
+  const timeoutMock = (async (_url: string, options: any) => {
+    if (options.method === "POST") {
+      timeoutPosts++;
+      throw Error("timeout");
+    }
+    return tasksResponse();
+  }) as unknown as typeof fetch;
+  await expect(
+    feedback(db, doneBatch("timeout-batch"), "test", "AQ.mock", timeoutMock),
+  ).rejects.toThrow("timeout");
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("timeout-batch")).toEqual({
+    state: "sending",
+  });
+  await feedback(db, doneBatch("timeout-batch"), "test", "AQ.mock", timeoutMock);
+  expect(timeoutPosts).toBe(1);
+});

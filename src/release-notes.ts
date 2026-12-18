@@ -69,6 +69,59 @@ function change(sha: string, title: string, pr?: number, body?: string, batch?: 
   };
 }
 
+const maxConcurrency = 8;
+
+function createLimiter(concurrency: number) {
+  let active = 0;
+  let aborted = false;
+  let abortError: unknown;
+  const queue: Array<{
+    fn: () => Promise<any>;
+    resolve: (value: any) => void;
+    reject: (reason: any) => void;
+  }> = [];
+
+  const drain = () => {
+    while (active < concurrency && queue.length > 0) {
+      const task = queue.shift()!;
+      if (aborted) {
+        task.reject(abortError);
+        continue;
+      }
+      active++;
+      Promise.resolve()
+        .then(task.fn)
+        .then(
+          (value) => {
+            active--;
+            task.resolve(value);
+            drain();
+          },
+          (err) => {
+            active--;
+            if (!aborted) {
+              aborted = true;
+              abortError = err;
+            }
+            task.reject(err);
+            while (queue.length > 0) queue.shift()!.reject(abortError);
+          },
+        );
+    }
+  };
+
+  return {
+    run<T>(fn: () => Promise<T>): Promise<T> {
+      if (aborted) return Promise.reject(abortError);
+      return new Promise<T>((resolve, reject) => {
+        queue.push({ fn, resolve, reject });
+        drain();
+      });
+    },
+    isAborted: () => aborted,
+  };
+}
+
 async function getPull(api: API, n: number) {
   try {
     return await api("pulls/" + n);
@@ -78,13 +131,17 @@ async function getPull(api: API, n: number) {
   }
 }
 
-async function explain(repo: Repo, entry: Entry, api: API): Promise<Change[]> {
+async function explain(
+  repo: Repo,
+  entry: Entry,
+  fetchPull: (n: number) => Promise<any>,
+): Promise<Change[]> {
   const { sha, title } = entry;
   const ref = title.match(/^Merge pull request #(\d+)\b/i) ?? title.match(/\(#(\d+)\)$/);
   const number = Number(ref?.[1]);
   const direct = [change(sha, title)];
   if (!Number.isSafeInteger(number) || number <= 0) return direct;
-  const pr = await getPull(api, number);
+  const pr = await fetchPull(number);
   if (
     !pr?.merged ||
     pr.number !== number ||
@@ -102,12 +159,20 @@ async function explain(repo: Repo, entry: Entry, api: API): Promise<Change[]> {
     return [change(sha, pr.title, number, pr.body)];
   const sources = [...pr.body.matchAll(/^#(\d+) ([a-f0-9]{40})\r?$/gm)];
   if (!sources.length || sources.length > maxBatchSize) return [change(sha, pr.title, number)];
-  const children: Change[] = [];
+  const refs: { n: number; head: string }[] = [];
+  const seenSources = new Set<number>();
   for (const [, num, head] of sources) {
     const n = Number(num);
-    if (!Number.isSafeInteger(n) || n <= 0 || n === number || children.some((c) => c.pr === n))
+    if (!Number.isSafeInteger(n) || n <= 0 || n === number || seenSources.has(n))
       return [change(sha, pr.title, number)];
-    const source = await getPull(api, n);
+    seenSources.add(n);
+    refs.push({ n, head });
+  }
+  const fetched = await Promise.all(refs.map(({ n }) => fetchPull(n)));
+  const children: Change[] = [];
+  for (let i = 0; i < refs.length; i++) {
+    const { n, head } = refs[i];
+    const source = fetched[i];
     if (
       source?.number !== n ||
       source.head?.sha !== head ||
@@ -127,6 +192,7 @@ export function comparison(main: string, head: string, page = 1) {
 export async function buildNotes(x: Candidate, api: API, first?: any): Promise<Notes> {
   const { repo, main, dev, sha } = x;
   if (![main, dev, sha].every((s) => shaPattern.test(s))) throw Error("Invalid release range");
+  const limiter = createLimiter(maxConcurrency);
   const diff = first ?? (await api(comparison(main, sha)));
   const total = diff.ahead_by;
   if (
@@ -137,8 +203,7 @@ export async function buildNotes(x: Candidate, api: API, first?: any): Promise<N
   )
     throw Error("Incomplete release comparison");
   const seen = new Map<string, { entry: Entry; parent?: string }>();
-  for (let page = 1; seen.size < total; page++) {
-    const part = page === 1 ? diff : await api(comparison(main, sha, page));
+  const addPage = (part: any) => {
     if (part.ahead_by !== total || !part.commits?.length) throw Error("Missing release commits");
     for (const c of part.commits) {
       if (
@@ -156,7 +221,19 @@ export async function buildNotes(x: Candidate, api: API, first?: any): Promise<N
         parent: c.parents[0]?.sha,
       });
     }
+  };
+  addPage(diff);
+  const expectedPages = Math.ceil(total / 100);
+  if (seen.size < total && expectedPages > 1) {
+    const pages = await Promise.all(
+      Array.from({ length: expectedPages - 1 }, (_, i) =>
+        limiter.run(() => api(comparison(main, sha, i + 2))),
+      ),
+    );
+    for (const part of pages) addPage(part);
   }
+  for (let page = Math.max(2, expectedPages + 1); seen.size < total; page++)
+    addPage(await limiter.run(() => api(comparison(main, sha, page))));
   if (seen.size !== total || !seen.has(sha) || !seen.has(dev))
     throw Error("Release range mismatch");
   const commits = [...seen.values()].map((c) => c.entry);
@@ -170,8 +247,38 @@ export async function buildNotes(x: Candidate, api: API, first?: any): Promise<N
     spine.push(c.entry);
     cursor = c.parent;
   }
-  const changes: Change[] = [];
-  for (const entry of spine.reverse()) changes.push(...(await explain(repo, entry, api)));
+  const pulls = new Map<number, Promise<any>>();
+  const fetchPull = (n: number) => {
+    let pending = pulls.get(n);
+    if (!pending) {
+      pending = limiter.run(() => getPull(api, n));
+      pulls.set(n, pending);
+    }
+    return pending;
+  };
+  const entries = spine.reverse();
+  const results: Change[][] = new Array(entries.length);
+  let next = 0;
+  let failure: unknown;
+  let failed = false;
+  const workers = Array.from({ length: Math.min(maxConcurrency, entries.length) }, async () => {
+    while (!failed && !limiter.isAborted()) {
+      const i = next++;
+      if (i >= entries.length) return;
+      try {
+        results[i] = await explain(repo, entries[i], fetchPull);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          failure = err;
+        }
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (failed) throw failure;
+  const changes = results.flat();
   const files: FileChange[] = diff.files.map(
     ({ filename, previous_filename, status, additions, deletions }: FileChange) => {
       if (!filename || ![additions, deletions].every((n) => Number.isSafeInteger(n) && n >= 0))

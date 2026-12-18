@@ -64,6 +64,7 @@
           "modelName",
           "nodeStatus",
           "otherPRs",
+          "plural",
           "progress",
           "reviewModels",
           "selection",
@@ -223,13 +224,48 @@
       }
     },
     {
+      "includes": ["src/ui/unblock.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "batchMatches",
+          "button",
+          "byPR",
+          "conflictModelSelect",
+          "conflictPreview",
+          "data",
+          "div",
+          "el",
+          "icon",
+          "key",
+          "link",
+          "openPR",
+          "refresh",
+          "reviewModels",
+          "showDetail",
+          "span",
+          "updateCsrf"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
         "globals": [
           "batchMap",
+          "batchSources",
+          "canUnblock",
           "conflictAction",
           "createLoopPanel",
           "data",
+          "discardedSource",
           "latestBatches",
           "processingFilter",
           "processingInfo",
@@ -238,7 +274,8 @@
           "requestedProcessing",
           "resolutionAction",
           "reviewNode",
-          "selectorDetail"
+          "selectorDetail",
+          "unblockDialog"
         ]
       },
       "linter": {
