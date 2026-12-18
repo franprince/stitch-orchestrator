@@ -73,7 +73,7 @@ export async function integrationReady(api: API, b: Batch) {
 
 // Retry known validation failures using only current source PRs. Never replay
 // a timeout with an unknown dispatch outcome or accept a mismatched result.
-function recoverable(b: Batch) {
+export function recoverable(b: Batch) {
   const m = b.message ?? "";
   return (
     [
