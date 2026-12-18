@@ -19,7 +19,7 @@
   margin: 16px calc(-1 * var(--map-pad)) 0; padding: 10px var(--map-pad);
   background: radial-gradient(circle at 1px 1px, #9295b03d .7px, transparent 1px) 0 0/16px 16px;
 }
-.map-sources { display: grid; align-items: center; grid-auto-rows: 86px; min-width: 0 }
+.map-sources { display: grid; align-items: center; grid-auto-rows: minmax(86px, 1fr); min-width: 0 }
 .map-pr {
   position: relative; text-align: left; display: grid; gap: 4px; color: var(--text); min-width: 0;
   border-left: 2px solid var(--thread); padding: 8px 12px; background: #111219;
@@ -33,7 +33,7 @@
   content: ""; position: absolute; top: 50%; right: -4px; transform: translateY(-50%); z-index: 1;
   width: 5px; height: 5px; background: var(--inset); border: 2px solid var(--thread); border-radius: 50%;
 }
-.map-track .join { color: var(--thread); stroke-width: 2 }
+.map-track .join { color: var(--thread); stroke-width: 2; height: 100%; align-self: stretch }
 .map-track .join path { transition: opacity .15s }
 .following .join path:not(.highlight), .following .map-pr:not(.highlight)::before { opacity: .25 }
 .following .join path.highlight {
