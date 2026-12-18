@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { checks, compareEdits, type Comparison, type Corrections } from "./ci";
 import type { API } from "./github";
 import { description, fold, markdown, plain } from "./pr-markdown";
+import { defaults } from "./review-model";
 import { fullName } from "./queue";
 import type { Patch } from "./review-patch";
 import type { Batch } from "./worker";
@@ -33,8 +34,6 @@ const criteria: Record<string, string> = {
   "isolated-recovery": "recuperación individual",
   conflict: "conflicto de merge",
   "incomplete-diff": "parche incompleto o archivo eliminado",
-  "large-diff": "400 o más líneas",
-  "many-files": "8 o más archivos",
   "shared-state-or-native": "estado compartido o código nativo",
 };
 
@@ -111,7 +110,13 @@ function validation(b: Batch) {
     );
   }
   if (b.review) {
-    const reasons = b.review.reasons.map((r) => criteria[r] ?? markdown(r));
+    const limits = b.selector ?? defaults;
+    const labels: Record<string, string> = {
+      ...criteria,
+      "large-diff": limits.lines + " o más líneas",
+      "many-files": limits.files + " o más archivos",
+    };
+    const reasons = b.review.reasons.map((r) => labels[r] ?? markdown(r));
     const selected = b.review.model === "opus" ? "Opus" : "Sonnet";
     rows.push(
       `- Rutina de integración · ${selected} · ${reasons.join(", ") || "revisión estándar"}`,

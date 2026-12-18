@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
 import { Queue } from "./queue";
 import { ReviewControls } from "./quota";
-import { github, GitHubError, orchestratorReviewAPI, type API } from "./github";
+import {
+  github,
+  GitHubError,
+  mergeOrchestratorPR,
+  orchestratorReviewAPI,
+  type API,
+} from "./github";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import type { Row } from "./metrics";
@@ -49,6 +55,131 @@ function setup(
   const restart = () => new OrchestratorReviews(db, controls, () => api);
   return { state, controls, restart, manual: restart() };
 }
+
+function readyToMerge() {
+  const { manual, state, controls } = setup();
+  const user = { login: "chatgpt-codex-connector[bot]", type: "Bot" };
+  const ok = { id: 1, user, state: "APPROVED", commit_id: sha };
+  state.reviews = [ok];
+  const clean = {
+    ...pr,
+    merged: false,
+    mergeable: true,
+    mergeable_state: "clean",
+  };
+  state.pull = clean;
+  manual.mergePull = async (n, head) => {
+    state.writes.push([n, head]);
+    return { merged: true, sha: other };
+  };
+  return { manual, controls, state, clean, ok };
+}
+
+test("manual merge only accepts live Codex approval of the actual head and a clean GitHub check", async () => {
+  const { manual, state, clean, ok } = readyToMerge();
+  const merge = () => manual.merge(num, sha, authorized);
+  for (const reviews of [
+    [],
+    [{ ...ok, commit_id: other }],
+    [{ ...ok, user: { ...ok.user, type: "User" } }],
+    [{ ...ok, state: "COMMENTED" }],
+    [ok, { id: 2, user: { login: "owner" }, state: "CHANGES_REQUESTED" }],
+  ]) {
+    state.reviews = reviews;
+    expect((await merge()).result).toBe("stale");
+  }
+  state.reviews = [ok];
+  for (const change of [
+    { number: 3 },
+    { base: { ref: "main" } },
+    { state: "closed" },
+    { draft: true },
+    { merged: true },
+    { auto_merge: {} },
+    { labels: [{ name: "rejected" }] },
+    { head: { ...clean.head, ref: "topic" } },
+    { head: { ...clean.head, sha: other } },
+    { head: { ...clean.head, repo: { full_name: "fork/" + ownRepo } } },
+  ]) {
+    state.pull = { ...clean, ...change };
+    expect((await merge()).result).toBe("stale");
+  }
+  for (const change of [
+    { mergeable: false },
+    { mergeable: null },
+    { mergeable_state: "unstable" },
+    { mergeable_state: "blocked" },
+    { mergeable_state: "unknown" },
+  ]) {
+    state.pull = { ...clean, ...change };
+    expect((await merge()).result).toBe("blocked");
+  }
+  expect(state.writes).toEqual([]);
+  state.pull = clean;
+  const concurrent = await Promise.all([merge(), merge()]);
+  expect(concurrent).toEqual([
+    { result: "merged", commit: other },
+    { result: "stale" },
+  ]);
+  expect(state.writes).toEqual([[num, sha]]);
+});
+
+test("a session change or pause during verification prevents the merge", async () => {
+  const { manual, state, controls } = readyToMerge();
+  let live = true;
+  const pending = manual.merge(num, sha, () => live);
+  live = false;
+  expect((await pending).result).toBe("stale");
+  const second = manual.merge(num, sha, authorized);
+  controls.change(new URLSearchParams("action=pause&revision=0"), []);
+  expect((await second).result).toBe("stale");
+  expect(state.writes).toEqual([]);
+});
+
+test("GitHub refusals and uncertain merge responses never cause an automatic retry", async () => {
+  const { manual } = readyToMerge();
+  for (const [status, result] of [
+    [403, "refused"],
+    [405, "blocked"],
+    [409, "stale"],
+    [500, "unknown"],
+    [0, "unknown"],
+  ] as const) {
+    let attempts = 0;
+    manual.mergePull = async () => {
+      attempts++;
+      if (status) throw new GitHubError(status, "PUT", "pulls/32/merge");
+      return { merged: true };
+    };
+    expect((await manual.merge(num, sha, authorized)).result).toBe(result);
+    expect(attempts).toBe(1);
+  }
+});
+
+test("the explicit merge client can only PUT the pinned revision on the orchestrator", async () => {
+  const old = process.env.GITHUB_TOKEN;
+  const calls: unknown[] = [];
+  const request = (async (url: string, init: RequestInit) => {
+    calls.push([url, init.method, JSON.parse(String(init.body))]);
+    return Response.json({ merged: true, sha: other });
+  }) as unknown as typeof fetch;
+  try {
+    process.env.GITHUB_TOKEN = "fixture";
+    await expect(mergeOrchestratorPR(0, sha, request)).rejects.toThrow();
+    await expect(mergeOrchestratorPR(num, "abc", request)).rejects.toThrow();
+    await mergeOrchestratorPR(num, sha, request);
+    expect(calls).toEqual([
+      [
+        "https://api.github.com/repos/franprince/stitch-orchestrator/pulls/32/merge",
+        "PUT",
+        { sha, merge_method: "merge" },
+      ],
+    ]);
+  } finally {
+    if (old === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = old;
+  }
+});
 
 test("even concurrent requests and restarts deliver only one command per SHA", async () => {
   const { manual, restart, state } = setup();
