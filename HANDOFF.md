@@ -36,6 +36,12 @@ Los pasos administrativos en Dokploy quedan como propuesta manual para el manten
 4. Actualizar la referencia de imagen de `stitch-worker` en Dokploy al tag del SHA verificado o al digest inmutable `@sha256:<DIGEST>` y ejecutar el despliegue manual.
 5. Preservar en cada actualización las variables de entorno existentes, una sola réplica, el puerto interno `3180` y el volumen persistente `/var/lib/stitch` (`queue.sqlite`). Confirmar luego el `HEALTHCHECK` en verde, `Worker tick complete` en logs y HTTPS en `https://stitch.franprince.dev`.
 
+## Merge de lotes individuales
+
+Los cambios de CI para `develop` son Nihongo #290, Spoty #292, Asaichi #333 y Brave #229. El worker detecta el workflow por el SHA de la base. Si admite `stitch-ci`, valida el árbol que se integraría y usa el PR original. Solo agrega un commit cuando necesita aplicar ajustes. Los lotes múltiples y los PRs de integración ya abiertos conservan su flujo.
+
+En el panel, **PR original** identifica esta ruta. Si hay una corrección, el detalle enlaza el nuevo SHA. En SQLite, `direct` conserva el resultado de Claude, la rama, el árbol y los datos de la solicitud de CI. Dejá al worker gestionar la etiqueta y los reintentos. Para probar sin publicar, ejecutá `bun --no-env-file test src/original-pr.test.ts`.
+
 ## Concurrencia y tiempos de espera
 
 **Worker** y **Loops → Configuración** comparten el formulario de límites. Una sola réplica puede avanzar hasta cuatro lotes en proyectos distintos. El límite de Loops se ajustó a cinco tareas en producción desde el panel. Se conservan los límites y pausas de SQLite. En los logs de Dokploy, `Worker tick complete` incluye `activeRepos`, `parallelBatches`, `busySeconds`, `idleSeconds` y `singleMinutes`. Los valores iniciales y rangos figuran en README.md. Para verificar los turnos, pausas, recuperaciones y guardado conjunto, ejecutá `bun --no-env-file test src/scheduling.test.ts src/auto-recovery.test.ts src/dashboard.test.ts src/loops.test.ts`.
@@ -58,7 +64,7 @@ En Pull requests → Filtros → Estado del PR, **Con conflictos** refleja la ú
 
 Se verificó la creación de una tarea con el ID corto de una solución y se comprobó su asociación en Google. La prueba abrió el PR #1 a develop. Se iniciaron las otras 33 sugerencias del orquestador, una tarea por sugerencia. El inventario posterior confirmó 34 asociaciones distintas. No reenviar esas solicitudes. La selección de nuevas propuestas desde el panel es manual.
 
-El quinto proyecto, `stitch-orchestrator`, aparece en Loops y en las listas de PRs con merge manual. El filtro de Resumen y Pull requests, las filas y las fechas de sincronización usan `prRepos`, que corresponde a los mismos proyectos de `panel.scopes` que se consultan en GitHub. Mantenerlo fuera de ENABLED_REPOS, BATCH_REPOS y RELEASE_REPOS. La tabla loop_orders conserva los pedidos incluso si un envío quedó sin confirmar. Consultar Google antes de intervenir. El archivo de tareas es reversible y solo afecta al panel. Ver Loops del panel privado en README.md.
+El filtro de las cuatro pestañas, las filas de Releases y las fechas de sincronización usan `prRepos`, la lista sin duplicados de `panel.scopes` que se consulta en GitHub. Con Loops habilitado, `stitch-orchestrator` aparece con merge manual y releases desactivadas. Mantenerlo fuera de ENABLED_REPOS, BATCH_REPOS y RELEASE_REPOS. La tabla loop_orders conserva los pedidos incluso si un envío quedó sin confirmar. Consultar Google antes de intervenir. El archivo de tareas es reversible y solo afecta al panel. Ver Loops del panel privado en README.md.
 
 ## Máximo de PRs por lote · 18 de diciembre
 

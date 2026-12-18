@@ -32,6 +32,15 @@ import {
 } from "./review-model";
 import { Queue, fullName as name, targets, type Repo, collect } from "./queue";
 import { github, type API } from "./github";
+import { singlePRWorkflow } from "./onboard";
+import {
+  checkOriginal,
+  originalGate,
+  originalOpen,
+  prepareOriginal,
+  publishCorrection,
+  type OriginalPR,
+} from "./original-pr";
 import { randomBytes } from "node:crypto";
 import { correctedSource, fromGitHub, type Patch } from "./review-patch";
 import {
@@ -50,6 +59,7 @@ import {
 
 import {
   eligible,
+  includesRevision,
   reviewable,
   allowed,
   inspectSource,
@@ -85,6 +95,7 @@ export type Batch = {
   session?: string;
   pr?: number;
   head?: string;
+  direct?: OriginalPR;
   previous_pr?: number;
   message?: string;
   proof?: TestProof;
@@ -255,8 +266,15 @@ export class Worker {
       );
       for (const i of b.items)
         this.q.db.run(
-          "UPDATE jobs SET state=?,session=? WHERE repo=? AND num=? AND sha=?",
-          [state, b.session || null, b.repo, i.pr, i.head_sha],
+          "UPDATE jobs SET state=?,session=? WHERE repo=? AND num=? AND sha IN (?,?)",
+          [
+            state,
+            b.session || null,
+            b.repo,
+            i.pr,
+            i.head_sha,
+            b.direct ? b.head! : null,
+          ],
         );
     })();
     console.log(b.repo, b.id, state, b.pr || "", msg);
@@ -526,7 +544,7 @@ export class Worker {
           .map((row) => ({
             b,
             row,
-            changed: b.items.find((i) => i.pr === row.pr)?.head_sha !== row.sha,
+            changed: !row.sha || !includesRevision(b, row.pr, row.sha),
           })),
       )
       .sort(
@@ -569,7 +587,7 @@ export class Worker {
         (x) =>
           x.repo === b.repo &&
           x.isolatedFrom &&
-          x.items.some((i) => i.pr === item.pr && i.head_sha === item.head_sha),
+          includesRevision(x, item.pr, item.head_sha),
       );
       if (
         parent.state !== "recovering" ||
@@ -886,6 +904,12 @@ export class Worker {
     const sources = new Map<number, Proposal>();
     for (const i of b.items) {
       const source = await api("pulls/" + i.pr);
+      if (b.direct) {
+        // The reviewed input stays immutable even if we put the validated
+        // correction on its branch. That new head has its own CI gate.
+        if (!originalOpen(b, source, b.head!)) return "stale";
+        continue;
+      }
       if (!eligible(source, b.repo, i.head_sha)) return "stale";
       sources.set(i.pr, { title: source.title, body: source.body });
       if ((b.cloud || b.manual) && source.labels?.some(rejectionLabel))
@@ -947,6 +971,40 @@ export class Worker {
     );
     if (previous.differentLines) return { ...corrections, previous };
   }
+  private async useOriginal(b: Batch, api: API, result: any) {
+    const prepared = await prepareOriginal(api, b, result);
+    if (prepared === "waiting") {
+      if (this.controls.elapsed(b.repo, b.started) > 7200000)
+        this.save(b, "hold", "No se pudo verificar el merge de GitHub.");
+      return;
+    }
+    if (typeof prepared === "string") return this.save(b, "hold", prepared);
+    const item = b.items[0];
+    const corrected = prepared.head !== item.head_sha;
+    if (corrected) {
+      const latest = await this.inputs(b, api);
+      if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
+      if (latest === "stale") return this.save(b, "hold", "Inputs changed");
+      if (this.needsFix(b, latest.failures)) return this.queueSourceFix(b);
+      const p = await api("pulls/" + item.pr);
+      if (
+        !originalOpen(b, p, item.head_sha) ||
+        p.head.ref !== prepared.direct.branch
+      )
+        return this.save(b, "hold", "Inputs changed");
+      if (await changesRequested(api, item.pr))
+        return this.save(b, "hold", "Review required");
+    }
+    b.pr = item.pr;
+    b.head = prepared.head;
+    b.direct = prepared.direct;
+    // Persist the exact expected SHA before the ref update. After a lost
+    // response the next tick observes the PR, never creates another commit.
+    this.save(b, "checking");
+    if (corrected && !(await publishCorrection(api, b.direct.branch, b.head)))
+      return this.save(b, "hold", "No se pudo confirmar el cambio de rama.");
+  }
+
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
     if (this.controls.stopped(b.repo)) return;
     const api = this.client(b.repo);
@@ -1054,6 +1112,18 @@ export class Worker {
       const existing = await api(
         "pulls?state=all&head=franprince:" + branch(b),
       );
+      if (!existing.length && b.items.length === 1) {
+        if (c.sha !== ref.object.sha)
+          return this.save(b, "hold", "Candidate changed");
+        const workflow = await singlePRWorkflow(api, b.repo, b.base_sha);
+        if (workflow === "invalid")
+          return this.save(
+            b,
+            "hold",
+            "Revisar la configuración de CI para stitch-ci.",
+          );
+        if (workflow === "direct") return this.useOriginal(b, api, c);
+      }
       const pr =
         existing[0] ||
         (await api("pulls", "POST", {
@@ -1077,19 +1147,29 @@ export class Worker {
     if (
       p.base.ref !== "develop" ||
       p.head.sha !== b.head ||
-      p.head.ref !== branch(b) ||
+      p.head.ref !== (b.direct?.branch ?? branch(b)) ||
+      (b.direct &&
+        (b.items.length !== 1 ||
+          p.number !== b.pr ||
+          b.pr !== b.items[0].pr)) ||
       p.head.repo?.full_name !== name(b.repo)
     )
-      return this.save(b, "hold", "Candidate changed");
+      return this.save(
+        b,
+        "hold",
+        b.direct ? "Inputs changed" : "Candidate changed",
+      );
     if (p.merged) {
       if (!["closing", "merging"].includes(b.state))
         return this.save(b, "hold", "Externally merged");
+      if (b.direct) return this.save(b, "done");
       this.save(b, "closing");
       for (const i of b.items)
         if (eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
           await api("pulls/" + i.pr, "PATCH", { state: "closed" });
       return this.save(b, "done");
     }
+    if (b.direct && b.state === "closing") return;
     if (p.state !== "open" || p.draft)
       return this.save(b, "hold", "Candidate or inputs stale");
     const inputs = await this.inputs(b, api);
@@ -1103,13 +1183,34 @@ export class Worker {
     )
       return this.save(b, "hold", "CI timeout");
     let verdict;
-    if (this.needsFix(b, inputs.failures)) {
+    if (b.direct) {
+      verdict = await checkOriginal(api, b, p, () => this.save(b, "checking"));
+      if (verdict === "review") return this.save(b, "hold", "Review required");
+      if (verdict === "stale")
+        return this.save(b, "hold", "Candidate or inputs stale");
+    } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
-    } else if (b.repo === "nihongo-renshuu") {
+    } else if (b.repo !== "nihongo-renshuu") {
+      verdict = await actionsGate(
+        { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
+        api,
+      );
+    }
+    if (verdict === "blocked")
+      return this.save(b, "hold", "Required CI unavailable");
+    if (
+      b.repo === "nihongo-renshuu" &&
+      (!verdict ||
+        verdict === "green" ||
+        (b.direct?.ci && verdict === "failed"))
+    ) {
       const runs = await api("commits/" + b.head + "/check-runs?per_page=100");
       if (runs.total_count > 100)
         return this.save(b, "hold", "Too many checks");
-      verdict = status(b.repo, runs.check_runs);
+      const checksStatus = status(b.repo, runs.check_runs);
+      if (verdict === "failed" && checksStatus !== "failed")
+        return this.save(b, "hold", "External or infrastructure failure");
+      verdict = checksStatus;
       if (
         verdict === "failed" &&
         !runs.check_runs.some(
@@ -1120,13 +1221,6 @@ export class Worker {
         )
       )
         return this.save(b, "hold", "External or infrastructure failure");
-    } else {
-      verdict = await actionsGate(
-        { repo: b.repo, sha: b.head, start: b.started, branch: branch(b) },
-        api,
-      );
-      if (verdict === "blocked")
-        return this.save(b, "hold", "Required CI unavailable");
     }
     if (verdict === "failed") {
       if (b.attempt >= 2) return this.save(b, "hold", "CI failed twice");
@@ -1147,13 +1241,32 @@ export class Worker {
           "retryQueued",
           "Falló el CI. La corrección con Opus espera el turno del proyecto.",
         );
+      let items = b.items;
+      if (b.direct) {
+        const source = await inspectSource(api, b.repo, b.pr!, b.head);
+        if (
+          !source.item ||
+          inspectionOnly(source.item) ||
+          source.item.paths.some((path) => !b.items[0].paths.includes(path))
+        )
+          return this.save(b, "hold", "Candidate or inputs stale");
+        items = [source.item];
+        const failure = await sourceCI(
+          api,
+          b.repo,
+          source.item,
+          b.direct.branch,
+        );
+        if (!failure || failure === "waiting") return;
+        inputs.failures.push(failure);
+      }
       this.save(b, "superseded");
       await this.launch(
         {
           repo: b.repo,
           base_sha: b.base_sha,
-          items: b.items,
-          proof: b.proof,
+          items,
+          proof: b.direct ? undefined : b.proof,
           recoveredFrom: b.recoveredFrom,
           isolatedFrom: b.isolatedFrom,
           manual: b.manual,
@@ -1187,6 +1300,20 @@ export class Worker {
         "retryQueued",
         "Falló el CI de origen antes del merge.",
       );
+    if (b.direct) {
+      if (!b.direct.ci || (await originalGate(api, b)) !== "green") return;
+      const current = await api("pulls/" + b.pr);
+      if (!originalOpen(b, current, b.head!))
+        return this.save(b, "hold", "Inputs changed");
+      if (
+        current.mergeable !== true ||
+        current.mergeable_state !== "clean" ||
+        current.merge_commit_sha !== p.merge_commit_sha
+      )
+        return;
+      if (await changesRequested(api, b.pr!))
+        return this.save(b, "hold", "Review required");
+    }
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,
