@@ -81,12 +81,16 @@ const stages = {
   requeued: ["En cola", "blue", "La revisión se retomará cuando haya capacidad disponible."],
   superseded: ["Reemplazado", "muted", "Otro lote continúa la integración. Se conserva este intento para diagnóstico."],
 };
-const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra" };
+const reviewModels = { sonnet: "Sonnet", opus: "Opus", haiku: "Haiku", codex: "Codex", astra: "Astra", luna: "Luna", terra: "Terra", fable: "Fable" };
 function fixingCI(batch) {
   return batch?.state === "awaiting" &&
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
 }
 function batchStage(batch) {
+  if (active.includes(batch.state) && stopped(batch.repo))
+    return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.state === "awaiting" && batch.verdict === "ok")
+    return ["Validando base", "blue", "La revisión terminó. El worker comprueba la base y el resultado antes de solicitar CI."];
   if (batch.originalBranch && batch.state === "checking")
     return ["Validando CI", "blue", "Los checks y el merge se verifican en el PR original."];
   if (batch.originalBranch && batch.state === "closing")
@@ -479,6 +483,7 @@ function prRow(r) {
   }
   const group = div("pr-assignment");
   if (b || r.canMerge || !r.reviewAction) group.append(association);
+  if (r.conflictFix) group.append(conflictAction(r));
   if (r.resolution) group.append(resolutionAction(r));
   else if (r.reviewAction) group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
@@ -507,7 +512,7 @@ function batchMatches(b, filters) {
   if (!b.items.some((item) => matchesReview(b, item, filters))) return false;
   if (filters.stage === "observing" || filters.stage === "discarded") {
     if (!b.recovery?.some((x) => x.status === filters.stage && b.items.some((i) => i.pr === x.pr))) return false;
-  } else if (filters.stage === "active" ? !active.includes(b.state) : filters.stage && b.state !== filters.stage) return false;
+  } else if (filters.stage === "active" ? !active.includes(b.state) || stopped(b.repo) : filters.stage && b.state !== filters.stage) return false;
   if (!filters.query) return true;
   // Short PR numbers also occur by chance in SHAs. Match the numbered
   // inputs and integration PRs first to keep the diagram unambiguous.
@@ -776,6 +781,7 @@ function batchDetail(b) {
     if (current && r.batchId === b.id) {
       if (r.processing) info.append(processingInfo(r));
       if (r.conflict) info.append(el("p", "orange", "Con conflictos · base " + r.base));
+      if (r.conflictFix) info.append(conflictAction(r));
     }
     if (r?.resolution?.batch === b.id) info.append(resolutionAction(r));
     if (current && r.batchId === b.id && r.reviewAction && (!r.resolution || r.reviewAction.status === "ready"))
@@ -998,6 +1004,7 @@ function prDetail(r) {
       ["Actualizado", date(r.updated)],
     ),
   ];
+  if (r.conflictFix) content.push(conflictAction(r));
   if (r.resolution) content.push(resolutionAction(r));
   if (r.reviewAction && (!r.resolution || r.reviewAction.status === "ready")) content.push(reviewAction(r));
   if (outsideWorker(r.repo)) {
