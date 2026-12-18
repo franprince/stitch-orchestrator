@@ -8,6 +8,7 @@ import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { defaults } from "./review-model";
+import { reviewTarget } from "./review-requests";
 import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu",
@@ -65,6 +66,8 @@ function sandbox(items = [code]) {
           : [],
       };
     if (p.startsWith("pulls?state=all")) return [];
+    if (p.startsWith("pulls?state=open"))
+      return Promise.all(items.map((i) => api("pulls/" + i.pr)));
     if (p.startsWith("contents/.github/workflows/"))
       return { encoding: "base64", content: btoa("on: pull_request") };
     if (/^issues\/\d+\/comments\?per_page=100$/.test(p)) return issues;
@@ -103,6 +106,9 @@ function sandbox(items = [code]) {
     if (p === "pulls/" + i.pr)
       return {
         number: i.pr,
+        title: "Test PR",
+        draft: false,
+        created_at: "2026-01-01T00:00:00Z",
         state: "open",
         head: {
           sha: i.head_sha,
@@ -585,6 +591,103 @@ test("ignore spoofed, dismissed and unrelated reviews and never interpret silenc
   expect(s.current().state).toBe("waiting");
   expect(s.current().primaryReviews![0].verdict).toBe("manual");
 });
+test("Astra reassessment of an inconclusive Codex comment requires a fresh Opus decision", async () => {
+  for (const verdict of ["dismiss", "confirm", "uncertain"]) {
+    const s = sandbox();
+    s.env.OPENAI_API_KEY = "private-astra";
+    s.submit("COMMENTED");
+    s.comments.length = 0;
+    await s.start();
+    const first = s.current();
+    expect(first.primaryReviews![0].verdict).toBe("manual");
+    const panel = new Dashboard(
+      s.worker,
+      new Releases(s.worker.q.db),
+      [repo],
+      [],
+      new GitHubLogin({ client: "", key: "", owner: "" }),
+    );
+    s.worker.q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      repo,
+      code.pr,
+      JSON.stringify({
+        repo,
+        num: code.pr,
+        sha: code.head_sha,
+        state: "OPEN",
+        base: "develop",
+        updated: "2026-12-18",
+        scope: { status: "ok" },
+      }),
+    ]);
+    const row = () => panel.snapshot("").rows[0];
+    expect(row().processing?.status).toBe("manual");
+    expect(row().resolution?.status).toBe("manual");
+    const form = new URLSearchParams({
+      repo,
+      pr: String(code.pr),
+      sha: code.head_sha,
+      batch: first.id,
+      action: "reevaluate",
+      metered: "yes",
+    });
+    expect(await panel.resolveBlock(form, () => true)).toBe("queued");
+    expect(row().resolution?.status).toBe("queued");
+    await s.poll();
+    expect(s.current()).toMatchObject({
+      isolatedFrom: first.id,
+      review: { model: "opus" },
+      primaryReviews: [],
+      astra: { reassess: "manual" },
+    });
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0]).toMatchObject({
+      mode: "opus-validation",
+      codex_reviews: [1],
+      primary_model: "gpt-6.3-astra",
+    });
+    s.answer(verdict);
+    await s.poll();
+    expect(s.posts).toEqual([]);
+    expect(s.astra.requests).toHaveLength(1);
+    expect(s.calls.filter((c) => c.mode === "batch")).toHaveLength(verdict === "dismiss" ? 1 : 0);
+    expect(s.current().primaryReviews![0]).toMatchObject({
+      reviewer: "astra",
+      verdict: verdict === "dismiss" ? "ok" : verdict === "confirm" ? "blocked" : "manual",
+    });
+    expect(s.worker.selectors.read(repo).settings).toEqual(defaults);
+    expect(s.worker.findById(first.id)?.recovery?.[0].next).toBe(s.current().id);
+    expect(JSON.stringify(panel.snapshot(""))).not.toContain("private");
+  }
+});
+
+test("only a confirmed unanswered Codex mention can switch to Astra after timeout", async () => {
+  const s = sandbox();
+  s.env.OPENAI_API_KEY = "private-astra";
+  await s.start();
+  const pending = s.current();
+  pending.started -= 3_600_001;
+  s.worker.save(pending, "awaiting");
+  await s.poll();
+  const parent = s.current();
+  const request = {
+    repo,
+    num: code.pr,
+    sha: code.head_sha,
+    astraBatch: parent.id,
+  };
+  expect(reviewTarget([parent], request)?.reassess).toBe("manual");
+  const job = parent.cloud!.jobs[0];
+  delete job.commentId;
+  expect(reviewTarget([parent], request)).toBeUndefined();
+  s.worker.requests.enqueue(request);
+  await s.poll();
+  expect(s.posts).toHaveLength(1);
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.current().review?.model).toBe("opus");
+});
+
 test("a new finding or changed GitHub decision invalidates the integration", async () => {
   const s = sandbox();
   s.submit();

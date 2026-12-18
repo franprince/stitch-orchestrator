@@ -39,6 +39,7 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+panel.worker.controls.change(new URLSearchParams("action=save&revision=0&limit=10"), repos);
 const sha = (id: string) => new Bun.CryptoHasher("sha1").update(id).digest("hex");
 panel.worker.client = (repo) => async (path, method) => {
   if (path.includes("/reviews?")) return [];
@@ -101,7 +102,9 @@ function addPR(
       ? "src/components/game/session-summary-card.tsx"
       : num === 271
         ? "scripts/check.ts"
-        : "src/ui.ts";
+        : num === 287
+          ? "src/server/database.ts"
+          : "src/ui.ts";
   const lines = num === 273 ? 1350 : num % 3 ? 81 : 408;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
@@ -174,6 +177,29 @@ function batch(index: number, first: number, age: number, state: string, count =
     delete b.head;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
+  }
+  if (first === 272) {
+    delete b.pr;
+    delete b.head;
+    b.message = "Revisión pendiente de comprobación manual.";
+    b.primaryReviews = [
+      {
+        pr: first,
+        head_sha: items[0].head_sha,
+        reviewer: "haiku",
+        reasons: ["style"],
+        sha256: "demo",
+        verdict: "manual",
+        primary: {
+          model: "haiku",
+          durationMs: 100,
+          verdict: "uncertain",
+          path: "",
+          reason: "Demo",
+        },
+        validation: undefined,
+      },
+    ];
   }
   if (state === "recovering")
     b.recovery = items.map((item) => ({
@@ -258,6 +284,8 @@ batch(1, 316, 96, "done");
 batch(3, 223, 45, "done", 1);
 batch(0, 252, 12, "checking", 5);
 batch(2, 286, 7, "recovering", 1);
+batch(0, 272, 61, "hold", 1);
+addPR(2, 287, now - 3 * minute, "OPEN", false);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);

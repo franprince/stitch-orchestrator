@@ -155,7 +155,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <strong id="processing-title">PRs sin integrar</strong>
       <span id="processing-capacity"></span>
     </div>
-    <button class="btn" id="unblock" aria-haspopup="dialog" title="PRs con conflictos o revisiones bloqueadas que podés gestionar en lote en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
+    <button class="btn" id="unblock" aria-haspopup="dialog" title="Conflictos, bloqueos y revisiones manuales que podés gestionar en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
     <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
   </section>
   <div class="flex" id="filter-bar" hidden><span id="filter-label"></span><button class="text-link" id="clear">Ver todos ${icon("close")}</button></div>
@@ -228,8 +228,9 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En Estado del servicio → Selector de modelos podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
-  <p><strong>Nueva revisión</strong> encola el commit seleccionado para revisarlo por separado. El envío respeta las pausas, el cupo y los controles de integración.</p>
+  <p><strong>Nueva revisión</strong> da prioridad al commit seleccionado. Puede compartir lote con PRs compatibles y respeta las pausas, el cupo y los controles de integración.</p>
   <p><strong>Resolver</strong> permite pedir a Astra una propuesta para un PR bloqueado, pasarlo a observación hasta que lo retomes o descartarlo cerrándolo en GitHub sin integrarlo.</p>
+  <p>En <strong>Manuales</strong>, elegí <strong>Reevaluar con Astra</strong> o <strong>Desbloquear en lote</strong> si la revisión quedó sin una decisión. Opus verifica cada PR por separado. Si el cambio exige inspección de datos o backend, tendrás que revisar el candidato antes del merge. Las rutas protegidas quedan excluidas.</p>
   <p><strong>Desbloquear en lote</strong> reúne los PRs de todas las páginas que coinciden con los filtros. Si hay conflictos, revisá las propuestas antes de aplicarlas. Para los bloqueos de revisión, podés pedir una corrección a Astra y Opus o confirmar el cierre en GitHub. Consultá los descartados en <strong>Cerrados</strong>.</p>
   <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>

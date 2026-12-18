@@ -113,7 +113,7 @@ function selectorDetail() {
       el(
         "p",
         "",
-        "Backend, reintentos de CI y recuperaciones individuales mantienen Opus. Los cambios se aplican al iniciar un lote. Podés simular la integración de los últimos 20 lotes sin enviar revisiones.",
+        "Backend, reintentos de CI y recuperaciones mantienen Opus. Los cambios se aplican al iniciar un lote. Podés simular la integración de los últimos 20 lotes sin enviar revisiones.",
       ),
     );
     const reset = button(

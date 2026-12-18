@@ -29,6 +29,7 @@ const criteria: Record<string, string> = {
   "ci-retry": "reintento de CI",
   "source-ci-failure": "fallo de CI en origen",
   "isolated-recovery": "recuperación individual",
+  "grouped-recovery": "recuperación en lote",
   conflict: "conflicto de merge",
   "incomplete-diff": "parche incompleto o archivo eliminado",
   "shared-state-or-native": "estado compartido o código nativo",

@@ -99,7 +99,7 @@ const stages = {
   recovering: [
     "Recuperación en cola",
     "blue",
-    "El worker revisará por separado cada PR apto sobre el develop actual.",
+    "El worker volverá a revisar los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
   ],
   observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
   discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],
@@ -178,6 +178,7 @@ const reviewReasons = {
   "ci-retry": "Reintento de CI",
   "source-ci-failure": "Falló el CI del PR de origen",
   "isolated-recovery": "Recuperación individual",
+  "grouped-recovery": "Recuperación en lote",
   conflict: "Conflicto de merge",
   "incomplete-diff": "Diff incompleto o archivo eliminado",
   "large-diff": "400 o más líneas",
@@ -254,7 +255,7 @@ function modelLabel(batch, item) {
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
   label.title = batch?.astra
-    ? "Resolución con Astra · integración con Opus"
+    ? mapReason(batch)
     : !batch
       ? "Review de Codex en GitHub para este commit"
       : batch.cli || batch.cloud
@@ -547,7 +548,7 @@ function batchRow(b) {
         ? " · Reintento"
         : b.manual
           ? " · Manual"
-          : b.isolatedFrom
+          : b.isolatedFrom || b.items.some((i) => i.parentBatch)
             ? " · Recuperación"
             : "";
   const more = button(
@@ -619,7 +620,11 @@ function prRow(r) {
   if (b || r.canMerge || !r.reviewAction) group.append(association);
   if (r.conflictFix) group.append(conflictAction(r));
   if (r.resolution) group.append(resolutionAction(r));
-  else if (r.reviewAction) group.append(reviewAction(r));
+  if (
+    r.reviewAction &&
+    (!r.resolution || (r.resolution.reassess === "inspection" && r.reviewAction.status === "ready"))
+  )
+    group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button(
     "quiet more",
@@ -1034,6 +1039,8 @@ function batchDetail(b) {
       );
     else if (r.batchId !== b.id)
       info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
+    const origin = byBatch.get(item.parentBatch);
+    if (origin) info.append(batchLink(origin, "Lote de origen de #" + item.pr));
     const recovery = b.recovery?.find((x) => x.pr === item.pr);
     if (recovery) {
       const labels = {
@@ -1390,7 +1397,7 @@ function confirmReview(r) {
       "",
       codex
         ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
-        : "Stitch revisará este PR por separado con los modelos del proyecto. El envío consume cupo. Si pasa los controles y el CI, Stitch lo integrará en develop.",
+        : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
     ),
     ...(!codex && !data.quota.order.includes(r.repo)
       ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")]

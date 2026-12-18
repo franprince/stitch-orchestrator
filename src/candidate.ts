@@ -1,4 +1,5 @@
 import { filePageSize, maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
+import type { PreviousPC } from "./ci";
 import type { API } from "./github";
 import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
@@ -10,6 +11,8 @@ export type Item = ReviewInput & {
   pr: number;
   head_sha: string;
   branch?: string;
+  // In a mixed batch, each queued PR has its own claim and CI history.
+  queuedReview?: { manual: boolean; parent?: string; previousPC?: PreviousPC };
   classification?: ReturnType<typeof classifyPR>;
 };
 export function includesRevision(b: Batch, pr: number, sha: string) {

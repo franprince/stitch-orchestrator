@@ -20,41 +20,67 @@ export class BlockResolutions {
     const { repo, num, sha } = row;
     if (row.integrated || row.state !== "OPEN") return;
     const last = history.find((b) => b.repo === repo && b.items.some((i) => i.pr === num));
-    if (!last) return;
-    const batch = last.id;
-    const source = last.recovery?.find((r) => r.pr === num);
-    if (source?.status === "observing")
+    const source = last?.recovery?.find((r) => r.pr === num);
+    if (last && source?.status === "observing")
       return {
-        batch,
-        status: this.closing.has(batch + "/" + num) ? "closing" : "observing",
+        batch: last.id,
+        status: this.closing.has(last.id + "/" + num) ? "closing" : "observing",
       };
+    const batch = row.batchId ?? "";
     if (
-      row.batchId !== batch ||
+      (!batch && row.scope?.status !== "inspection") ||
       row.draft ||
       row.rejected ||
       row.base !== "develop" ||
-      !reviewTarget(history, { repo, num, sha, astraBatch: batch })
+      row.reviewDecision === "CHANGES_REQUESTED"
     )
       return;
+    const target = reviewTarget(history, { repo, num, sha, astraBatch: batch });
+    if (!target) return;
+    const { reassess } = target;
+    if (reassess && row.scope?.status !== (reassess === "inspection" ? "inspection" : "ok")) return;
     const request = this.worker.requests.get(row);
     if (request?.error === null)
-      return request.astraBatch ? { batch, status: "queued" } : undefined;
+      return request.astraBatch === batch ? { batch, status: "queued", reassess } : undefined;
     const controls = this.worker.controls;
     const { paused, caps } = controls.read();
     const stopped = controls.stopped(repo);
     const astra =
       stopped || paused || caps[repo] === 0
         ? "Las revisiones del proyecto están en pausa."
-        : (row.scope?.reason ?? this.worker.selectors.astraUnavailable(repo));
-    return { batch, status: "blocked", astra, stopped, error: request?.error };
+        : ((reassess ? undefined : row.scope?.reason) ??
+          this.worker.selectors.astraUnavailable(repo));
+    return {
+      batch,
+      status: reassess ? "manual" : "blocked",
+      reassess,
+      astra,
+      stopped,
+      error: request?.error,
+    };
   }
 
   async resolve(history: Batch[], row: Pull, form: URLSearchParams, authorized: () => boolean) {
     const current = this.action(history, row);
     if (!current || current.batch !== form.get("batch") || !authorized()) return "stale";
-    const parent = history.find((b) => b.id === current.batch)!;
     const action = form.get("action");
     const { repo, num: pr, sha } = row;
+    if (action === "astra" || action === "reevaluate") {
+      if (current.status !== (action === "astra" ? "blocked" : "manual")) return "stale";
+      if (action === "reevaluate" && row.conflict) return "stale";
+      if (form.get("metered") !== "yes") return "invalid";
+      if (current.astra) return "stale";
+      return this.worker.requests.enqueue({
+        repo,
+        num: pr,
+        sha,
+        astraBatch: current.batch,
+      })
+        ? "queued"
+        : "stale";
+    }
+    const parent = history.find((b) => b.id === current.batch);
+    if (!parent) return "stale";
     if (action === "resume") {
       if (current.status !== "observing") return "stale";
       this.worker.setResolution(parent, {
@@ -66,18 +92,6 @@ export class BlockResolutions {
       return "resumed";
     }
     if (current.status !== "blocked") return "stale";
-    if (action === "astra") {
-      if (form.get("metered") !== "yes") return "invalid";
-      if (current.astra) return "stale";
-      return this.worker.requests.enqueue({
-        repo,
-        num: pr,
-        sha,
-        astraBatch: parent.id,
-      })
-        ? "queued"
-        : "stale";
-    }
     if (action === "observe") {
       this.worker.setResolution(parent, {
         pr,

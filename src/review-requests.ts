@@ -3,46 +3,99 @@ import { held, recoverable } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import type { Repo } from "./queue";
 import { inspectionOnly } from "./review-model";
-import { reviewVerdict } from "./review-report";
+import { remoteReviewTimeout, reviewVerdict } from "./review-report";
 import type { Batch } from "./worker";
 
 export type ReviewRequest = {
   repo: Repo;
   num: number;
   sha: string;
+  // An empty batch ID pins an explicitly requested first inspection to a
+  // revision without a prior attempt. NULL is an ordinary review.
   astraBatch?: string;
 };
 
-// Resolve the current source only, even if a sibling has already moved on.
-function blockedSource(b: Batch, { num, sha }: ReviewRequest) {
-  if (!held(b) || b.pr || (reviewVerdict(b) !== "blocked" && !b.astra?.interrupted)) return false;
+type Target = {
+  parent?: Batch;
+  reassess?: "manual" | "inspection";
+};
+
+// Evaluate one immutable source. Neither a sibling's vote nor the word
+// "manual" in a hold message authorizes a new dispatch.
+function astraTarget(b: Batch, { num, sha }: ReviewRequest): Target | undefined {
+  if (!held(b) || b.pr) return;
   const item = b.items.find((i) => i.pr === num && i.head_sha === sha);
-  if (!item || inspectionOnly(item)) return false;
+  if (!item) return;
   const row = b.recovery?.find((i) => i.pr === num);
-  if (row && ((row.sha && row.sha !== sha) || !["waiting", "queued"].includes(row.status)))
-    return false;
-  return (
-    b.astra?.interrupted ||
-    recoverable(b) ||
-    !!b.primaryReviews?.some(
-      (r) =>
-        r.pr === num &&
-        r.head_sha === sha &&
-        r.verdict === "blocked" &&
-        r.validation?.verdict === "confirm",
+  if (row?.sha && row.sha !== sha) return;
+  if (b.astra?.interrupted && b.astra.reassess) {
+    // Retomar releases observation, but never converts an inconclusive
+    // review into a discardable blocker or a normal automatic retry.
+    if (
+      row?.status === "waiting" ||
+      (b.astra.reassess === "inspection" && row?.status === "sensitive")
     )
-  );
+      return { parent: b, reassess: b.astra.reassess };
+    return;
+  }
+  if (inspectionOnly(item)) {
+    if (
+      b.items.length !== 1 ||
+      !b.session ||
+      !((b.head && b.reviewVerdict === "ok") || reviewVerdict(b) === "blocked") ||
+      b.review?.model !== "opus" ||
+      b.previous_pr ||
+      (row && row.status !== "sensitive")
+    )
+      return;
+    return { parent: b, reassess: "inspection" };
+  }
+  if (row && !["waiting", "queued"].includes(row.status)) return;
+  const vote = b.primaryReviews?.find((r) => r.pr === num && r.head_sha === sha);
+  // A confirmed Codex mention can expire without a reply. Astra uses the
+  // same GitHub feedback checks and never repeats the mention.
+  const unanswered =
+    !vote &&
+    b.message === remoteReviewTimeout &&
+    b.cloud?.jobs.some(
+      (job) =>
+        job.pr === num &&
+        job.head_sha === sha &&
+        job.reviewer === "codex" &&
+        !!job.commentId &&
+        !job.primary &&
+        !job.validating &&
+        !job.feedback.verdict,
+    );
+  if (
+    (vote?.verdict === "manual" || unanswered) &&
+    !b.session &&
+    !b.head &&
+    !b.previous_pr &&
+    !b.reviewFix &&
+    (!b.cloud || b.cloud.phase === "review") &&
+    (!row || row.status === "waiting")
+  )
+    return { parent: b, reassess: "manual" };
+  if (
+    b.astra?.interrupted ||
+    (reviewVerdict(b) === "blocked" &&
+      (recoverable(b) || (vote?.verdict === "blocked" && vote.validation?.verdict === "confirm")))
+  )
+    return { parent: b };
 }
 
 // A manual retry may repeat a known failed revision. It must still respect
 // uncertain dispatches, inspections, and the original integration candidate.
-export function reviewTarget(history: Batch[], request: ReviewRequest) {
+export function reviewTarget(history: Batch[], request: ReviewRequest): Target | undefined {
   const { repo, num, sha, astraBatch } = request;
   const prior = history.filter((b) => b.repo === repo && b.items.some((i) => i.pr === num));
   if (prior.some((b) => b.state === "done" && includesRevision(b, num, sha))) return;
   const last = prior[0];
-  if (astraBatch)
-    return last?.id === astraBatch && blockedSource(last, request) ? { parent: last } : undefined;
+  if (astraBatch === "")
+    return !last || last.state === "done" ? { reassess: "inspection" } : undefined;
+  if (astraBatch !== undefined)
+    return last?.id === astraBatch ? astraTarget(last, request) : undefined;
   if (!last || last.state === "done") return { parent: undefined };
   if (!held(last) || !recoverable(last)) return;
   const row = last.recovery?.find((i) => i.pr === num);
@@ -87,7 +140,7 @@ export class ReviewRequests {
         "SELECT repo,num,sha,astraBatch FROM review_requests WHERE repo=? AND error IS NULL ORDER BY rowid",
       )
       .all(repo)
-      .map(({ astraBatch, ...row }) => (astraBatch ? { ...row, astraBatch } : row));
+      .map(({ astraBatch, ...row }) => (astraBatch != null ? { ...row, astraBatch } : row));
   }
   reject({ repo, num, sha, astraBatch }: ReviewRequest, reason: string) {
     return this.db.run(

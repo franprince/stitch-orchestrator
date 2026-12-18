@@ -1,8 +1,9 @@
-import { reservations } from "./auto-recovery";
+import { groupableRecovery, reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { exceedsGroupSize, largeChange } from "./review-model";
 import { blockedReview, mismatchedSession } from "./review-report";
 import type { Batch, Worker } from "./worker";
 
@@ -15,7 +16,7 @@ type Pull = Row & {
   integrated: boolean;
   batchId?: string;
   reviewAction?: { status: string; error?: string | null };
-  resolution?: { status: string };
+  resolution?: { status: string; reassess?: string };
   conflictFix?: { result: string };
   canMerge: boolean;
 };
@@ -98,10 +99,12 @@ function previousAttempt(batch: Batch, row: Pull): Processing {
   if (message === mismatchedSession)
     return blocked(message + " Se descartó el resultado para este commit.");
   if (
-    batch.primaryReviews?.some((v) => v.pr === row.num && v.verdict === "manual") ||
-    /manual|inspección/i.test(message)
+    batch.primaryReviews?.some(
+      (v) => v.pr === row.num && v.head_sha === row.sha && v.verdict === "manual",
+    )
   )
-    return manual(recovery?.reason ?? message);
+    return manual("La revisión de este commit quedó sin una decisión concluyente.");
+  if (/manual|inspección/i.test(message)) return manual(recovery?.reason ?? message);
   return blocked(
     holdReasons[message] || recovery?.reason || message || "El lote anterior sigue en espera.",
   );
@@ -206,6 +209,8 @@ export function processingFor({
         (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued",
       );
     if (!queued && previous) return previousAttempt(previous, row);
+    if (scope?.status === "inspection" && row.resolution?.status !== "queued")
+      return manual(scope.reason);
     if (!queued && row.reviewAction?.error) return blocked(row.reviewAction.error);
     if (stop) return blocked(stop);
     if (quota.paused) return blocked("Las revisiones nuevas están en pausa.");
@@ -221,7 +226,6 @@ export function processingFor({
       return blocked("El cupo restante está reservado para otros proyectos.");
     const note = worker.planningNote(row);
     if (note?.status === "blocked") return note;
-    if (scope?.status === "inspection") return manual(scope.reason);
     if (!queued && note?.until)
       return eligible(note.reason + " las " + localTime.format(note.until) + " ART.");
     const other = running.get(repo);
@@ -229,12 +233,28 @@ export function processingFor({
       return eligible("Espera a que termine el lote " + other.id.slice(0, 7) + " del proyecto.");
     if (quota.activeRepos.length >= quota.parallelBatches)
       return eligible("Todos los turnos están ocupados. Espera el próximo lugar libre.");
-    if (queued)
+    if (queued) {
+      if (row.resolution?.status === "queued")
+        return eligible(
+          row.resolution.reassess
+            ? "Reevaluación con Astra en cola."
+            : "Resolución con Astra en cola.",
+        );
+      if (note) return eligible(note.reason);
+      const size = row.preliminary;
+      const priorItem = batch?.items.find((i) => i.pr === row.num);
+      const individual =
+        quota.batchSize === 1 ||
+        row.conflict ||
+        (previous && !groupableRecovery(previous, row.sha)) ||
+        (priorItem && largeChange(priorItem)) ||
+        (size && exceedsGroupSize(size.files, size.lines));
       return eligible(
-        row.resolution?.status === "queued"
-          ? "Resolución con Astra en cola."
-          : "Revisión individual en cola. El worker verificará el commit antes de enviarlo.",
+        individual
+          ? "Revisión individual en cola. El worker verificará el commit antes de enviarlo."
+          : "Revisión en cola. El worker comprobará si puede compartir lote con otros PRs.",
       );
+    }
     if (batch?.state === "retryQueued") return eligible("Falló el CI. La corrección está en cola.");
     if (batch?.state === "requeued") return eligible("El lote está en cola para otra revisión.");
     if (note) return eligible(note.reason);

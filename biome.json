@@ -267,6 +267,7 @@
           "data",
           "discardedSource",
           "latestBatches",
+          "mapReason",
           "processingFilter",
           "processingInfo",
           "processingOptions",

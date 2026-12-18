@@ -25,6 +25,9 @@ function discardedSource(batch, pr) {
 function mapReason(b) {
   if (b.astra === "manual")
     return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
+  if (b.reassess === "inspection")
+    return "Reevaluación con Astra y Opus. El candidato requiere inspección antes del merge.";
+  if (b.reassess === "manual") return "Reevaluación con Astra · integración con Opus.";
   if (b.astra) return "Resolución con Astra · integración con Opus.";
   if (b.cli || b.cloud)
     return (

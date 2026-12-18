@@ -198,9 +198,19 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
     throw Error("Revisión fuera de alcance");
   const { primary, feedback, pr, head_sha, reviewer, reasons, sha256 } = job;
   if (!primary) throw Error("Revisión primaria incompleta");
-  const uncertain = primary.verdict === "uncertain" || feedback.verdict === "uncertain";
+  // A Codex COMMENTED review without inline findings can leave the original
+  // vote inconclusive. On explicit reassessment, send its review IDs to Opus
+  // for a separate decision. Unknown summaries still require inspection.
+  const validateComment =
+    b.astra?.reassess === "manual" &&
+    primary.verdict === "ok" &&
+    feedback.verdict === "uncertain" &&
+    feedback.ids.length > 0 &&
+    feedback.summary?.state !== "UNKNOWN";
+  const uncertain =
+    primary.verdict === "uncertain" || (feedback.verdict === "uncertain" && !validateComment);
   let validation: PrimaryReview["validation"];
-  if (primary.verdict === "block" || feedback.verdict === "block") {
+  if (primary.verdict === "block" || feedback.verdict === "block" || validateComment) {
     if (!job.validating) {
       await send(ctx, b, async () => {
         job.validating = await fire(ctx, b, job, true);
