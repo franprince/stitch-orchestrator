@@ -152,11 +152,16 @@ function verdictLabel(batch, item) {
   result.title = item?.primary ? cliDescription(item.primary) : "Veredicto del lote";
   return result;
 }
+const codexStates = {
+  APPROVED: "Aprobado", COMMENTED: "Con comentarios", CHANGES_REQUESTED: "Cambios solicitados",
+  CLEAN: "Sin hallazgos", RUNNING: "En revisión", FINDINGS: "Con hallazgos", UNKNOWN: "Sin veredicto verificable",
+};
 function githubReview(r) {
   if (r.reviewDecision === "CHANGES_REQUESTED") return "Cambios solicitados";
   if (r.rejected) return "Etiqueta de rechazo";
   if (r.reviewDecision === "APPROVED") return "Aprobado";
   if (r.reviewDecision === "REVIEW_REQUIRED") return "Revisión requerida";
+  if (r.codexReview && !r.githubReviewed) return "Sin review formal";
   return r.githubReviewed ? "Revisado sin decisión registrada" : "Sin revisión registrada";
 }
 const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && i.sha === r.sha) : r);
@@ -407,8 +412,8 @@ function prRow(r) {
   if (r.rejected) state.append(span("flag pink", "Rechazado"));
   const item = itemFor(b, r);
   const review = div("pr-review", classification(item), modelLabel(b, item), verdictLabel(b, item));
-  if (r.githubReviewed || r.rejected || r.reviewDecision) {
-    const signal = span("github-review", "GitHub · " + githubReview(r) + (r.codexReview ? " · Codex" : ""));
+  if (r.githubReviewed || r.rejected || r.reviewDecision || r.codexReview) {
+    const signal = span("github-review", "GitHub · " + githubReview(r) + (r.codexReview ? " · Codex · " + codexStates[r.codexReview] : ""));
     info.append(signal);
   }
   let association = span("muted", reason(r));
@@ -805,7 +810,7 @@ function prDetail(r) {
       ...(detail ? [["Criterio del PR", selection(detail)]] : []),
       ["Revisor principal", modelLabel(batch, item)],
       ...(item?.primary ? [[batch?.cloud ? "Revisión en la nube" : "Revisión por CLI", cliDescription(item.primary)]] : []),
-      ...(r.codexReview ? [["Codex en GitHub", {APPROVED:"Aprobado",COMMENTED:"Con comentarios",CHANGES_REQUESTED:"Cambios solicitados"}[r.codexReview]]] : []),
+      ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
       ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
       ["Veredicto del lote", verdictLabel(batch)],
       ["Revisión de GitHub", githubReview(r)],

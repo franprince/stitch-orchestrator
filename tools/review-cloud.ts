@@ -32,6 +32,7 @@ export async function previewCloud(api: API, repo: string, pr: number) {
     model: plan.reviewer,
     reasons: plan.reasons,
     codexReviews: feedback.ids.length,
+    codexSummary: feedback.summary,
     action: plan.requestCodex
       ? "request-codex"
       : plan.reviewer === "haiku"

@@ -4,6 +4,7 @@ import { Queue, fullName } from "./queue";
 import type { API } from "./github";
 import { batchSummaries, summarize, classify } from "./metrics";
 import { previewCloud } from "../tools/review-cloud";
+import { githubFeedback } from "./github-review";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
@@ -31,6 +32,7 @@ function sandbox(items = [code]) {
   const signals = { stale: false, failure: false };
   const reviews: any[] = [],
     comments: any[] = [],
+    issues: any[] = [],
     posts: any[] = [],
     calls: any[] = [];
   const results = new Map<string, any>();
@@ -42,6 +44,7 @@ function sandbox(items = [code]) {
     }
     if (p === "branches/develop")
       return { commit: { sha: signals.stale ? "7".repeat(40) : base_sha } };
+    if (/^issues\/\d+\/comments\?per_page=100$/.test(p)) return issues;
     if (p.startsWith("git/matching-refs/heads/")) {
       const ref = p.slice("git/matching-refs/".length);
       return results.has(ref)
@@ -164,6 +167,7 @@ function sandbox(items = [code]) {
     signals,
     reviews,
     comments,
+    issues,
     posts,
     calls,
     answer,
@@ -174,6 +178,159 @@ function sandbox(items = [code]) {
   };
 }
 
+// The v1 summary is edited in place. The separate receipt and reactions
+// are intentionally absent from the clean fixture.
+function summary(item = code, fields: Record<string, unknown> = {}) {
+  const payload = {
+    code_review: {
+      commit_sha: item.head_sha,
+      has_any_findings: false,
+      has_unresolved_findings: false,
+      status: "completed",
+      ...fields,
+    },
+    security_review: {
+      commit_sha: null,
+      has_any_findings: null,
+      has_unresolved_findings: null,
+      status: null,
+    },
+  };
+  return {
+    id: 100,
+    user: bot,
+    body:
+      "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+      JSON.stringify(payload) +
+      " -->\n\n<details>…</details>",
+  };
+}
+test("a clean v1 summary completes the exact SHA without a formal approval or second mention", async () => {
+  const s = sandbox();
+  await s.start();
+  s.issues.push(
+    summary(code, {
+      status: "running",
+      has_any_findings: null,
+      has_unresolved_findings: null,
+    }),
+  );
+  await s.poll();
+  expect(s.calls).toHaveLength(0);
+  s.issues[0] = summary();
+  await s.poll();
+  expect(s.posts).toHaveLength(1);
+  expect(s.reviews).toHaveLength(0);
+  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.current().primaryReviews![0].verdict).toBe("ok");
+  s.issues[0] = summary(code, { status: "running" });
+  expect(await s.worker.fresh(s.current(), s.api)).toBeFalse();
+});
+test("reuse a running or clean cloud review even if the worker never requested it", async () => {
+  for (const item of [code, css]) {
+    const s = sandbox([item]);
+    s.issues.push(summary(item, { status: "running" }));
+    await s.start();
+    if (item === css) s.answer("ok");
+    await s.poll();
+    expect(s.calls.some((c) => c.mode === "batch")).toBeFalse();
+    s.issues[0] = summary(item);
+    await s.poll();
+    expect(s.posts).toHaveLength(0);
+    expect(s.calls.map((c) => c.mode)).toEqual(
+      item === code ? ["batch"] : ["haiku-review", "batch"],
+    );
+    expect(await previewCloud(s.api, repo, item.pr)).toMatchObject({
+      action: item === code ? "reuse-codex" : "haiku",
+      codexVerdict: "ok",
+    });
+  }
+});
+test("no approval from receipts, reactions, another commit, spoofing, malformed data or a new schema", async () => {
+  const s = sandbox();
+  for (const comment of [
+    summary(css),
+    { ...summary(), user: { ...bot, type: "User" } },
+    { ...summary(), user: { login: "other[bot]", type: "Bot" } },
+    {
+      ...summary(),
+      body: "<!-- codex-review-receipt:v1 -->\n\nCodex Review: Didn't find any major issues. :+1:",
+    },
+    { ...summary(), body: summary().body.replace(":v1", ":v2") },
+    {
+      ...summary(),
+      body: summary().body.replace("code_review", "other_review"),
+    },
+    { ...summary(), body: summary().body.replace("false", "oops") },
+    summary(code, { status: "failed" }),
+    summary(code, { has_unresolved_findings: true }),
+    summary(code, { has_any_findings: null }),
+    summary(code, { has_any_findings: "false" }),
+  ]) {
+    s.issues[0] = comment;
+    expect((await githubFeedback(s.api, code)).verdict).not.toBe("ok");
+  }
+  s.issues.splice(0, 1, summary(), { ...summary(), id: 200 });
+  await expect(githubFeedback(s.api, code)).rejects.toThrow();
+});
+test("wait for the findings and prefer real inline evidence even over a clean marker", async () => {
+  const s = sandbox();
+  s.issues.push(
+    summary(code, { has_any_findings: true, has_unresolved_findings: true }),
+  );
+  await s.start();
+  expect(s.calls).toHaveLength(0);
+  s.submit("COMMENTED");
+  s.issues[0] = summary();
+  await s.poll();
+  expect(s.calls.map((c) => c.mode)).toEqual(["opus-validation"]);
+  expect(s.posts).toHaveLength(0);
+});
+test("the panel counts clean Codex results separately from required GitHub approvals", () => {
+  const pr = {
+    number: code.pr,
+    headRefOid: code.head_sha,
+    labels: { nodes: [] },
+    commits: { totalCount: 1 },
+    reviews: { totalCount: 0 },
+    reviewDecision: "REVIEW_REQUIRED",
+  };
+  const row = (comment: any) =>
+    classify(
+      [
+        summarize(
+          {
+            ...pr,
+            comments: {
+              nodes: [
+                {
+                  author: {
+                    __typename: "Bot",
+                    login: "chatgpt-codex-connector",
+                  },
+                  body: comment.body,
+                },
+              ],
+            },
+          },
+          repo,
+        ),
+      ],
+      [],
+    )[0];
+  expect(row(summary())).toMatchObject({
+    codexReview: "CLEAN",
+    reviewed: true,
+    githubReviewed: false,
+    reviewDecision: "REVIEW_REQUIRED",
+  });
+  expect(row(summary(code, { status: "running" }))).toMatchObject({
+    codexReview: "RUNNING",
+    reviewed: false,
+  });
+  expect(row(summary(css)).reviewed).toBeFalse();
+  expect(JSON.stringify(row(summary()))).not.toContain("codex-review-state");
+});
 test("only the classifier can request Codex, even across restarts in a mixed batch", async () => {
   const s = sandbox([css, code]);
   expect(await previewCloud(s.api, repo, 1)).toMatchObject({ action: "haiku" });

@@ -155,17 +155,11 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
   )!;
   if (!job.primary) {
     if (job.reviewer === "codex") {
-      if (job.commentId || !job.feedback.ids.length) {
-        job.feedback = await githubFeedback(ctx.api, item);
-        if (
-          job.commentId &&
-          !job.feedback.ids.length &&
-          !job.feedback.requested
-        )
-          return;
-      }
+      job.feedback = await githubFeedback(ctx.api, item);
       if (job.feedback.requested) throw Error("Cambios solicitados");
-      if (!job.feedback.ids.length) {
+      if (job.feedback.verdict === "pending") return;
+      if (job.feedback.verdict === undefined) {
+        if (job.commentId || !job.requestCodex) return;
         await send(ctx, b, async () => {
           job.commentId = await requestCodex(ctx.api, job);
         });
@@ -174,9 +168,11 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
       job.primary = {
         model: "codex-cloud",
         durationMs: Date.now() - b.started,
-        verdict: job.feedback.verdict!,
+        verdict: job.feedback.verdict,
         path: job.feedback.path,
-        reason: "GitHub · reviews " + job.feedback.ids.join(", "),
+        reason: job.feedback.summary
+          ? "GitHub · resumen de Codex " + job.feedback.summary.id
+          : "GitHub · reviews " + job.feedback.ids.join(", "),
       };
     } else {
       if (!job.task) {
@@ -196,16 +192,20 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
           item.paths,
         ),
       };
-      // An existing Codex finding still counts even when Haiku was selected.
-      job.feedback = await githubFeedback(ctx.api, item);
     }
-    if (
-      job.feedback.requested ||
-      (job.feedback.path && !item.paths.includes(job.feedback.path))
-    )
-      throw Error("Revisión fuera de alcance");
     ctx.save();
   }
+  // An existing Codex finding still counts even when Haiku was selected.
+  // Preserve Haiku's result while a concurrent GitHub review is running.
+  if (job.reviewer === "haiku" && !job.validating) {
+    job.feedback = await githubFeedback(ctx.api, item);
+    if (job.feedback.verdict === "pending") return;
+  }
+  if (
+    job.feedback.requested ||
+    (job.feedback.path && !item.paths.includes(job.feedback.path))
+  )
+    throw Error("Revisión fuera de alcance");
   const { primary, feedback, pr, head_sha, reviewer, reasons, sha256 } = job;
   const uncertain =
     primary.verdict === "uncertain" || feedback.verdict === "uncertain";

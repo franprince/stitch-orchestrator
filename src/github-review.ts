@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { API } from "./github";
 import type { Item } from "./candidate";
 import { prepareReview } from "./primary-review";
+import { oid } from "./review-patch";
 import type { Source } from "./review-patch";
 
 // GraphQL returns Bot.login without the REST [bot] suffix. Do not trust
@@ -12,6 +13,38 @@ export function codexBot(login: unknown, type: unknown) {
     (login === "chatgpt-codex-connector[bot]" ||
       login === "chatgpt-codex-connector")
   );
+}
+
+// Codex posts a mutable issue comment even when no formal review is
+// submitted. Only accept the observed, versioned code_review header from
+// the GitHub App. Its receipt and its reactions do not bind a full SHA.
+export function codexSummary(body: unknown, head: string) {
+  if (
+    typeof body !== "string" ||
+    !body.startsWith("<!-- codex-pull-request-review-summary -->")
+  )
+    return;
+  const header =
+    /^<!-- codex-pull-request-review-summary -->\r?\n<!-- codex-review-state:v1 (\{[^\r\n]+\}) -->(?:\r?\n|$)/.exec(
+      body,
+    );
+  if (!header || !oid.test(head)) return "UNKNOWN";
+  try {
+    const code = JSON.parse(header[1]).code_review;
+    if (!code || !oid.test(code.commit_sha)) return "UNKNOWN";
+    if (code.commit_sha !== head) return;
+    if (code.status === "running") return "RUNNING";
+    if (code.status !== "completed") return "UNKNOWN";
+    if (
+      code.has_any_findings === false &&
+      code.has_unresolved_findings === false
+    )
+      return "CLEAN";
+    if (code.has_any_findings === true) return "FINDINGS";
+    return "UNKNOWN";
+  } catch {
+    return "UNKNOWN";
+  }
 }
 
 function page(data: any): any[] {
@@ -28,6 +61,17 @@ export async function githubFeedback(
   item: Pick<Item, "pr" | "head_sha">,
 ) {
   const path = "pulls/" + item.pr;
+  const summaries = page(
+    await api("issues/" + item.pr + "/comments?per_page=100"),
+  )
+    .filter((c) => codexBot(c.user.login, c.user.type))
+    .map((c) => ({
+      id: c.id as number,
+      state: codexSummary(c.body, item.head_sha),
+    }))
+    .filter((c) => c.state);
+  if (summaries.length > 1) throw Error("Resúmenes de Codex ambiguos");
+  const summary = summaries[0];
   const all = page(await api(path + "/reviews?per_page=100"));
   const requested = all.some((r) => r.state === "CHANGES_REQUESTED");
   const reviews = all.filter(
@@ -54,6 +98,7 @@ export async function githubFeedback(
   const digest = createHash("sha256")
     .update(
       JSON.stringify([
+        summary,
         reviews.map((r) => [r.id, r.state, r.body, r.submitted_at]),
         notes.map((n) => [n.id, n.path, n.body, n.updated_at]),
       ]),
@@ -61,20 +106,26 @@ export async function githubFeedback(
     .digest("hex");
   // COMMENTED is not approval. Forward all inline findings, independently
   // of severity icons or Markdown, to the validator for the same revision.
-  const verdict = !reviews.length
-    ? undefined
-    : notes.length
-      ? ("block" as const)
-      : reviews.every((r) => r.state === "APPROVED")
-        ? ("ok" as const)
-        : ("uncertain" as const);
+  function classify(): "pending" | "block" | "ok" | "uncertain" | undefined {
+    if (summary?.state === "RUNNING") return "pending";
+    if (notes.length) return "block";
+    // The summary may arrive just before the inline comments.
+    if (summary?.state === "FINDINGS") return "pending";
+    if (
+      summary?.state === "UNKNOWN" ||
+      reviews.some((r) => r.state !== "APPROVED")
+    )
+      return "uncertain";
+    if (summary?.state === "CLEAN" || reviews.length) return "ok";
+  }
   return {
     requested,
+    summary,
     digest,
     ids,
     comments: notes.map((n) => n.id as number),
     path: String(notes[0]?.path ?? ""),
-    verdict,
+    verdict: classify(),
   };
 }
 
@@ -97,7 +148,7 @@ export function githubPlan(
     reasons,
     sha256,
     feedback,
-    requestCodex: model === "codex" && !feedback.ids.length,
+    requestCodex: model === "codex" && feedback.verdict === undefined,
   };
 }
 
@@ -107,6 +158,7 @@ export async function requestCodex(api: API, job: CloudPlan) {
   if (
     job.reviewer !== "codex" ||
     !job.requestCodex ||
+    job.feedback.verdict !== undefined ||
     job.feedback.ids.length ||
     job.feedback.requested
   )
