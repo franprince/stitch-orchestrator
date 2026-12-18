@@ -15,6 +15,7 @@ type Pull = Row & {
   batchId?: string;
   reviewAction?: { status: string; error?: string | null };
   resolution?: { status: string };
+  conflictFix?: { result: string };
   canMerge: boolean;
 };
 type Context = {
@@ -131,6 +132,24 @@ export function processingFor({
         reason: "Se cerró sin integrar. Quedó fuera de la cola.",
       };
     const { repo, scope } = row;
+    switch (row.conflictFix?.result) {
+      case "preparing":
+        return {
+          status: "active",
+          reason: "Preparando una propuesta para resolver los conflictos.",
+        };
+      case "proposed":
+        return manual("Revisá la propuesta antes de actualizar la rama del PR.");
+      case "applying":
+        return {
+          status: "active",
+          reason: "Aplicando la solución a la rama del PR.",
+        };
+      case "applied":
+        return manual("Rama actualizada. El nuevo commit aparecerá en la próxima sincronización.");
+      case "unknown":
+        return manual("Actualización sin confirmar. Revisá la rama del PR en GitHub.");
+    }
     if (repo === ownRepo)
       return manualReview(row, quota.paused || stopped.includes("*") || stopped.includes(repo));
     if (!batchRepos.includes(repo))
@@ -151,8 +170,14 @@ export function processingFor({
         : publishing.includes(repo)
           ? "El proyecto está preparando una release."
           : "";
-    if (batch && activeReasons[batch.state])
-      return stop ? blocked(stop) : { status: "active", reason: activeReasons[batch.state] };
+    if (batch && activeReasons[batch.state]) {
+      if (stop) return blocked(stop);
+      const reason =
+        batch.state === "awaiting" && batch.reviewVerdict === "ok" && batch.message
+          ? batch.message
+          : activeReasons[batch.state];
+      return { status: "active", reason };
+    }
     if (row.draft) return blocked("Está en borrador. Marcalo como listo en GitHub.");
     if (row.base !== "develop")
       return blocked("Apunta a " + row.base + ". Debe apuntar a develop.");

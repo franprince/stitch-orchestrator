@@ -194,10 +194,40 @@
       }
     },
     {
+      "includes": ["src/ui/conflicts.js"],
+      "javascript": {
+        "globals": [
+          "$",
+          "button",
+          "data",
+          "displayList",
+          "div",
+          "el",
+          "fields",
+          "githubRepo",
+          "icon",
+          "link",
+          "refresh",
+          "reviewModels",
+          "showDetail",
+          "span",
+          "updateCsrf"
+        ]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
         "globals": [
           "batchMap",
+          "conflictAction",
           "createLoopPanel",
           "data",
           "latestBatches",

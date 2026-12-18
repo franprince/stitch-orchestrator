@@ -666,6 +666,29 @@ test("when a plan is empty a later eligible repo can use the slot and paused wor
   expect(dispatched).toHaveLength(1);
 });
 
+test("pausing a project frees its slot without losing its batch or refunding quota", async () => {
+  const { worker, configure, dispatched } = projects();
+  configure("limit=6&parallelBatches=1");
+  await worker.tick(repos);
+  const [first] = worker.all();
+  worker.controls.change(new URLSearchParams("action=stop&revision=1&scope=" + first.repo), repos);
+  expect(worker.budget(repos)).toMatchObject({ activeRepos: [], used: 1 });
+  await worker.tick(repos);
+  expect(worker.budget(repos)).toMatchObject({
+    activeRepos: [repos[1]],
+    used: 2,
+  });
+  expect(worker.findById(first.id)).toEqual(first);
+  worker.controls.change(new URLSearchParams("action=start&revision=2&scope=" + first.repo), repos);
+  const checked: string[] = [];
+  worker.step = async (b) => {
+    checked.push(b.id);
+  };
+  await worker.tick(repos);
+  expect(checked).toContain(first.id);
+  expect(dispatched).toHaveLength(2);
+});
+
 test("an active step cannot prevent another project from starting or advancing", async () => {
   const { worker, dispatched } = projects();
   await worker.tick([repos[0]]);

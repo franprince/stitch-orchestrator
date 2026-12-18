@@ -228,6 +228,12 @@ export class Metrics {
       .map((x) => JSON.parse(x.data) as Row)
       .sort((a, b) => b.updated.localeCompare(a.updated));
   }
+  pullRows(repo: Repo, num: number) {
+    return this.db
+      .query<{ data: string }, [Repo, number]>("SELECT data FROM metrics WHERE repo=? AND num=?")
+      .all(repo, num)
+      .map((x) => JSON.parse(x.data) as Row);
+  }
   rowsForRepos(repos: Repo[]) {
     const unique = [...new Set(repos)];
     if (!unique.length) return [];
