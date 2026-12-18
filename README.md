@@ -56,6 +56,22 @@ Se atiende primero al proyecto con menos sesiones en las últimas 24 horas. Los 
 
 Los cambios de backend pasan por Opus, incluso con diffs pequeños. Se mantienen exclusiones de autenticación, pagos, migraciones, secretos, infraestructura y otras rutas sensibles. Los PRs con src/server/database.ts, src/server/importer/backup.ts o más de 1250 líneas de backend en el conjunto de cambios se revisan de forma individual hasta 2500 líneas. Tras validar su resultado, quedan en pausa para inspección con enlace al commit. Los originales siguen abiertos y el worker no hace el merge. El resto mantiene las verificaciones habituales.
 
+### Descripción del PR de integración
+
+Al abrir un PR hacia `develop`, el worker usa la [plantilla de integración](src/integration-template.md). Cada propuesta enlaza el PR y el commit revisado. El recuento de archivos y líneas corresponde al candidato final. La descripción también identifica a los revisores, los controles de CI exigidos y los intentos anteriores por fallos de CI. Los PRs ya abiertos conservan su descripción.
+
+Para indicar **qué se ajustó y por qué**, el worker compara las líneas añadidas y eliminadas de cada propuesta con las del candidato, usando los SHA del lote. Un cambio de numeración o de contexto por sí solo no cuenta como ajuste. Una comparación incompleta se marca como no verificable. En un reintento se distingue lo que cambió frente al candidato fallido de lo que cambió frente al original. Si se omitió un test equivalente, se indica la ruta y el motivo.
+
+La rutina recibe `integration_notes` en el pedido habitual. Para un resultado `ok` puede incluir en el cuerpo del commit una línea por PR, sin modificar el asunto ni el trailer de sesión.
+
+```text
+Stitch-Note: {"pr":274,"summary":"Comprueba el contador de palabras.","change":"Actualicé el texto esperado en la prueba.","reason":"El contador ya usa el singular para una palabra."}
+```
+
+Si no hubo ajustes, `change` y `reason` quedan vacíos. Cuando falta el resumen se usa el contexto disponible del PR original. Si una rutina anterior solo describe una corrección general, se presenta como explicación del lote. Si falta el motivo se indica expresamente. Estas notas no intervienen en la aprobación ni en el merge.
+
+Podés editar el texto y el orden de `{{scope}}`, `{{comparison}}`, `{{base}}`, `{{head}}`, `{{proposals}}`, `{{adjustments}}`, `{{validation}}` y `{{files}}`. El worker conserva fuera de la plantilla el identificador del lote y los SHA que usan las notas de release. Si el cuerpo supera 60 000 bytes, compacta el detalle y mantiene el enlace a la comparación completa. Para verificar la plantilla ejecutá `bun --no-env-file test src/integration-notes.test.ts`.
+
 ### Recuperación automática de lotes
 
 El worker aplica las mismas reglas a los lotes históricos y nuevos en los proyectos activos. Al encontrar un bloqueo de Claude, una revisión fuera del alcance, cambios de origen o un segundo fallo de CI, vuelve a consultar en GitHub cada PR de origen. Conserva el intento, su veredicto y sus SHA. La ficha del lote en el panel muestra el motivo y enlaza cada nueva revisión.
