@@ -305,7 +305,10 @@ export class Metrics {
     const pending = new Map<number, any>();
     let openOnly = false;
     for (;;) {
-      if (stopped(repo)) return;
+      if (stopped(repo)) {
+        console.log("Dashboard sync paused", repo);
+        return;
+      }
       const res: Response = await request("https://api.github.com/graphql", {
         method: "POST",
         headers: {

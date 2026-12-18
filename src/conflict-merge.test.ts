@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { maxAutoMergeLines } from "./batch-limits";
 import { prepareConflict, applyConflict } from "./conflict-merge";
 import { ConflictModels, type Conflict } from "./conflict-model";
+import { blobLimit } from "./equivalence";
 import { conflictAPI, type API } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
@@ -69,6 +71,9 @@ function setup() {
     changed_files: 3,
   };
   const state = {
+    develop: base,
+    history: "ahead",
+    additions: 3,
     reviews: [] as unknown[],
     writes: [] as { path: string; body: any }[],
     texts: ["ONE + uno\n", "TWO + dos\n"],
@@ -77,6 +82,7 @@ function setup() {
     truncated: false,
     uncertain: false,
     wrongBlob: false,
+    afterComparison: () => {},
     beforeUpdate: () => {},
   };
   const api: API = async (route, method = "GET", body: any) => {
@@ -96,7 +102,15 @@ function setup() {
       throw Error("unconfirmed");
     }
     if (route === "pulls/18") return pull;
+    if (route === "branches/develop")
+      return { name: "develop", commit: { sha: state.develop } };
     if (route.startsWith("pulls/18/reviews?")) return state.reviews;
+    if (route === `compare/${pull.base.sha}...${base}?per_page=1`)
+      return {
+        status: state.history,
+        base_commit: { sha: pull.base.sha },
+        merge_base_commit: { sha: pull.base.sha },
+      };
     if (route === "compare/" + base + "..." + result + "?per_page=1")
       return {
         base_commit: { sha: base },
@@ -128,12 +142,19 @@ function setup() {
           },
         ],
       };
-    if (route === "compare/" + base + "..." + sha + "?per_page=1")
+    for (const ref of [base, fork]) {
+      if (route !== `compare/${ref}...${sha}?per_page=1`) continue;
+      state.afterComparison();
       return {
-        base_commit: { sha: base },
+        base_commit: { sha: ref },
         merge_base_commit: { sha: fork },
-        files: [source, other, added].map((f) => ({ filename: f.path })),
+        files: [
+          { filename: source.path, additions: state.additions, deletions: 3 },
+          { filename: other.path, additions: 0, deletions: 1 },
+          { filename: added.path, additions: 1, deletions: 0 },
+        ],
       };
+    }
     if (route.startsWith("git/commits/")) {
       const id = route.split("/")[2];
       return { sha: id, tree: { sha: id } };
@@ -243,6 +264,121 @@ test("unsupported scope, incomplete evidence, unsafe refs and missing conflicts 
   }
 });
 
+test("a dirty PR reporting its merge base still resolves against the current develop tip", async () => {
+  const { api, prepare, state, pull } = setup();
+  pull.base.sha = fork;
+  const proposal = await prepare();
+  expect(proposal.base).toBe(base);
+  expect(proposal.baseTree).toBe(base);
+  expect(state.blocks.map((b) => b.develop)).toEqual(["uno\n", "dos\n"]);
+  expect(state.writes).toEqual([]);
+  // The PR metadata can catch up without invalidating the reviewed inputs.
+  pull.base.sha = base;
+  expect(await applyConflict(api, target, proposal)).toBe(result);
+  expect(state.writes[1].body.parents).toEqual([sha, base]);
+});
+
+test("a lagging PR base must be an ancestor of develop", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = "6".repeat(40);
+  state.history = "diverged";
+  await expect(prepare()).rejects.toThrow("Cambió el PR o develop");
+  expect(state.blocks).toEqual([]);
+  state.history = "ahead";
+  expect((await prepare()).base).toBe(base);
+});
+
+test("a lagging PR line count cannot bypass the limit on the current comparison", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = "6".repeat(40);
+  state.additions = maxAutoMergeLines;
+  await expect(prepare()).rejects.toThrow("máximo sin backend");
+  expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("moving develop invalidates a proposal even if the PR metadata stays frozen", async () => {
+  const { api, prepare, state, pull } = setup();
+  pull.base.sha = fork;
+  const proposal = await prepare();
+  state.develop = "7".repeat(40);
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow(
+    "Cambió el PR o develop",
+  );
+  expect(state.writes).toEqual([]);
+  state.develop = base;
+  state.beforeUpdate = () => {
+    state.develop = "7".repeat(40);
+  };
+  await expect(applyConflict(api, target, proposal)).rejects.toThrow(
+    "Cambió el PR o develop",
+  );
+  expect(state.writes.map((w) => w.path)).toEqual(["git/trees", "git/commits"]);
+});
+
+test("moving develop during preparation stops the metered request", async () => {
+  const { prepare, state, pull } = setup();
+  pull.base.sha = fork;
+  state.afterComparison = () => {
+    state.develop = "7".repeat(40);
+  };
+  await expect(prepare()).rejects.toThrow("Cambió el PR o develop");
+  expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("a dirty PR without textual conflicts prompts a refresh instead of blaming project limits", async () => {
+  const { prepare, state, trees } = setup();
+  // GitHub still reports dirty, but develop no longer edits the PR's file.
+  trees[base][0] = trees[fork][0];
+  await expect(prepare()).rejects.toThrow(/Git no encontró.*Actualizá/);
+  expect(state.blocks).toEqual([]);
+  expect(state.writes).toEqual([]);
+});
+
+test("conflict diagnostics distinguish incomplete evidence, protected changes and limits", async () => {
+  const incomplete = setup();
+  incomplete.pull.changed_files++;
+  await expect(incomplete.prepare()).rejects.toThrow(
+    "listado de archivos de GitHub está incompleto",
+  );
+
+  const protectedChange = setup();
+  protectedChange.added.path = ".github/workflows/test.yml";
+  await expect(protectedChange.prepare()).rejects.toThrow(
+    "flujos de trabajo protegidos",
+  );
+
+  const large = setup();
+  large.pull.additions = maxAutoMergeLines;
+  await expect(large.prepare()).rejects.toThrow(
+    `máximo sin backend es ${maxAutoMergeLines}`,
+  );
+
+  const oversized = setup();
+  Object.assign(oversized.source, { size: blobLimit + 1 });
+  await expect(oversized.prepare()).rejects.toThrow(
+    `${path} supera el límite de ${blobLimit / 1024} KiB`,
+  );
+
+  const deleted = setup();
+  deleted.trees[base].shift();
+  await expect(deleted.prepare()).rejects.toThrow(
+    `${path} se eliminó en develop`,
+  );
+
+  for (const { state } of [
+    incomplete,
+    protectedChange,
+    large,
+    oversized,
+    deleted,
+  ]) {
+    expect(state.blocks).toEqual([]);
+    expect(state.writes).toEqual([]);
+  }
+});
+
 test("rejects incomplete solutions, markers and changed inputs, even immediately before publication", async () => {
   const { api, prepare, state, pull } = setup();
   const proposal = await prepare();
@@ -300,6 +436,9 @@ test("the manual client cannot merge, force-push, or target anything except the 
     const body = { sha: result, force: false };
     await expect(api(ref, "PATCH", body)).rejects.toThrow();
     await api("pulls/18");
+    await api("branches/develop");
+    await expect(api("branches/main")).rejects.toThrow();
+    await expect(api("branches/develop", "PATCH", body)).rejects.toThrow();
     await expect(api("pulls/18/merge", "PUT", { sha })).rejects.toThrow();
     await expect(
       api("git/refs/heads/develop", "PATCH", body),
@@ -307,8 +446,8 @@ test("the manual client cannot merge, force-push, or target anything except the 
     await expect(api(ref + "x", "PATCH", body)).rejects.toThrow();
     await expect(api(ref, "PATCH", { ...body, force: true })).rejects.toThrow();
     await api(ref, "PATCH", body);
-    expect(calls).toHaveLength(2);
-    expect(calls[1]).toEndWith("/" + ref);
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toEndWith("/" + ref);
   } finally {
     if (previous === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = previous;
