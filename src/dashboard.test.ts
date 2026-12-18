@@ -694,6 +694,9 @@ const processingSource = await Bun.file(
 const resolutionSource = await Bun.file(
   new URL("./ui/resolution.js", import.meta.url),
 ).text();
+const unblockSource = await Bun.file(
+  new URL("./ui/unblock.js", import.meta.url),
+).text();
 const panelSource = await Bun.file(
   new URL("./ui/panel.js", import.meta.url),
 ).text();
@@ -755,7 +758,8 @@ function createPanelHarness(
         for (let i = this.children.length - 1; i >= 0; i--) {
           if (typeof this.children[i] === "object" && this.children[i] !== null) return this.children[i];
         }
-        return null;
+        if (!this._last) this._last = makeElement("", "span");
+        return this._last;
       },
       get selectedOptions() {
         const match = options.find((o) => o.value === this.value);
@@ -880,6 +884,7 @@ function createPanelHarness(
     `${batchMapSource}
     ${processingSource}
     ${resolutionSource}
+    ${unblockSource}
     ${panelSource}
     return {
       refresh,
@@ -1259,6 +1264,68 @@ test("displayList() hoists DOM filter reads out of .filter() and preserves exact
   h.api.displayList();
   expect(h.idReads).toBeLessThan(80);
   expect(h.elements.get("count").textContent).toBe("1–1 de 1 lote");
+});
+
+test("batchSources() with hoisted filters isolates only matching unblockable PRs within a batch", () => {
+  const now = Date.now();
+  const snapshot = sampleSnapshot({
+    rows: [
+      {
+        repo,
+        num: 101,
+        sha: "aaaa111",
+        title: "Fix kanji search bar",
+        updated: new Date(now - 3600000).toISOString(),
+        state: "OPEN",
+        base: "develop",
+        reviewed: false,
+        modified: false,
+        rejected: false,
+        integrated: false,
+        draft: false,
+        batchId: "batch-multi",
+        resolution: { status: "blocked", stopped: false, batch: "batch-multi" },
+      },
+      {
+        repo,
+        num: 102,
+        sha: "bbbb222",
+        title: "Refactor audio player",
+        updated: new Date(now - 3600000).toISOString(),
+        state: "OPEN",
+        base: "develop",
+        reviewed: false,
+        modified: false,
+        rejected: false,
+        integrated: false,
+        draft: false,
+        batchId: "batch-multi",
+        resolution: { status: "blocked", stopped: false, batch: "batch-multi" },
+      },
+    ],
+    batches: [
+      {
+        id: "batch-multi",
+        repo,
+        state: "hold",
+        attempt: 1,
+        started: now - 3600000,
+        items: [
+          { pr: 101, sha: "aaaa111", files: 1 },
+          { pr: 102, sha: "bbbb222", files: 1 },
+        ],
+      },
+    ],
+  });
+
+  const h = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
+  expect(h.elements.get("unblock").hidden).toBe(false);
+  expect(h.elements.get("unblock").lastElementChild.textContent).toBe(2);
+
+  h.elements.get("search").value = "kanji";
+  h.api.displayList();
+  expect(h.elements.get("unblock").hidden).toBe(false);
+  expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
 });
 
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", () => {

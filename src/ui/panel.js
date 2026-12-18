@@ -508,6 +508,14 @@ function matchesReview(b, item, filters) {
   if (filters.verdict && verdictKey(b, item) !== filters.verdict) return false;
   return !filters.level || (item?.classification?.level || item?.preliminary?.level || "unknown") === filters.level;
 }
+function batchSearchText(b) {
+  const terms = [b.repo, b.id, b.review?.model, b.astra && "astra", b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
+  for (const i of b.items) {
+    const r = byPR.get(key(b.repo, i.pr));
+    terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
+  }
+  return terms.join(" ").toLowerCase();
+}
 function batchMatches(b, filters) {
   if (!b.items.some((item) => matchesReview(b, item, filters))) return false;
   if (filters.stage === "observing" || filters.stage === "discarded") {
@@ -519,7 +527,7 @@ function batchMatches(b, filters) {
   if (filters.prNumber !== null) {
     return b.pr === filters.prNumber || b.previous_pr === filters.prNumber || b.items.some((i) => i.pr === filters.prNumber);
   }
-  return (batchSearch.get(b) || "").includes(filters.query);
+  return (batchSearch.get(b) ?? batchSearchText(b)).includes(filters.query);
 }
 function prMatches(r, filters) {
   const batch = byBatch.get(r.batchId);
@@ -607,14 +615,18 @@ function renderSummary(rows, unassigned, filters) {
     $(id).setAttribute("aria-pressed", String(!loose && filters.stage === stage));
   }
 }
-function prList(rows, integrated) {
+function prList(rows, integrated, filters) {
   const unmerged = [], merged = [];
   for (const r of rows) (r.integrated ? merged : unmerged).push(r);
-  $("unmerged-count").textContent = unmerged.length;
+  const showClosed = processingFilter === "closed" || filters.state === "closed";
+  const visible = showClosed ? unmerged : unmerged.filter((r) =>
+    r.state !== "CLOSED" || !discardedSource(byBatch.get(r.batchId), r.num));
+  $("unmerged-count").textContent = visible.length;
   $("integrated-count").textContent = merged.length;
   $("unmerged").setAttribute("aria-pressed", String(!integrated));
   $("integrated").setAttribute("aria-pressed", String(integrated));
-  return integrated ? merged : unmerged;
+  if (!integrated) processingOptions(unmerged, false, visible.length);
+  return integrated ? merged : visible;
 }
 function displayList() {
   const groups = overview() && !loose;
@@ -655,16 +667,24 @@ function displayList() {
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
-  const history = filters.stage === "superseded" ||
+  const history = ["superseded", "discarded"].includes(filters.stage) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
     ? (history ? data.batches : currentBatches).filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
-  const list = overview() ? filtered : prList(filtered, integrated);
+  const list = overview() ? filtered : prList(filtered, integrated, filters);
   $("processing").hidden = integrated;
-  if (!integrated) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
+  if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
   const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
   if (filters.order) results.reverse();
+  if (!integrated) {
+    const filterBatches = query || filterKeys.some((id) => id !== "order" && filters[id]);
+    const candidates = groups ? (filterBatches ? batchSources(results, filters) : all) : results;
+    const targets = candidates.filter(canUnblock);
+    $("unblock").hidden = !targets.length;
+    $("unblock").lastElementChild.textContent = targets.length;
+    $("unblock").onclick = () => unblockDialog(targets);
+  }
   const size = groups ? 6 : 10;
   const total = results.length,
     pages = Math.max(1, Math.ceil(total / size));
@@ -712,6 +732,10 @@ function fields(...entries) {
 function batchDetail(b) {
   const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  const targets = batchSources([b]).filter(canUnblock);
+  if (targets.length > 1)
+    originals.append(button("text-link", "Desbloquear en lote", () => unblockDialog(targets),
+      icon("layers"), "Desbloquear en lote", targets.length));
   if (b.inspected) {
     const result = link(b.repo, "", "Ver commit revisado", icon("external"));
     result.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + b.inspected;
@@ -812,6 +836,7 @@ function batchDetail(b) {
         : []),
     ),
   );
+  if (b.retryHead) integration.append(ciRetryButton(b));
   content.push(div("map-details", originals, integration));
   const index = data.batches.findIndex((a) => a.id === b.id);
   const previous = b.previous_pr && data.batches.find((a, i) => i > index && a.repo === b.repo && a.pr === b.previous_pr);
@@ -823,6 +848,40 @@ function batchDetail(b) {
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));
   if (next) content.push(batchLink(next, "Siguiente intento"));
   showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
+}
+function ciRetryButton(b) {
+  const label = "Reintentar CI";
+  const send = button("text-link", label, async () => {
+    send.disabled = true;
+    send.textContent = "Comprobando el lote…";
+    const body = new URLSearchParams({ csrf: data.csrf, batch: b.id, head: b.retryHead });
+    try {
+      const res = await fetch("/dashboard/retry-ci", {
+        method: "POST", body, signal: AbortSignal.timeout(45000),
+      });
+      if (res.status === 403) return location.reload();
+      if (res.status === 409) {
+        send.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
+        return;
+      }
+      if (!res.ok) throw Error();
+      const { csrf, result } = await res.json();
+      updateCsrf(csrf);
+      if (result === "refused") {
+        send.textContent = "GitHub rechazó el pedido. Revisá los permisos y el cupo antes de reintentar.";
+        return;
+      }
+      delete b.retryHead;
+      if (send.isConnected) $("detail").close();
+      if (result === "sent") notice("Reintento solicitado en GitHub para el PR #" + b.pr + ".");
+      else notice("Envío sin confirmar. Revisá Actions antes de volver a intentar.", true);
+      void refresh();
+    } catch {
+      send.textContent = "Sin confirmación. Revisá Actions y actualizá el panel.";
+    }
+  }, icon("play"), label);
+  return div("input-pr", send, el("p", "muted",
+    "Ejecuta los checks en GitHub sobre el mismo commit revisado. Se mantienen las reglas de integración y respaldo en la PC."));
 }
 function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
@@ -1345,17 +1404,9 @@ function display() {
       [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch, r.processing?.reason].join(" ").toLowerCase(),
     ]),
   );
-  const indexBatch = (b) => {
-    const terms = [b.repo, b.id, b.review?.model, b.astra && "astra", b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
-    for (const i of b.items) {
-      const r = byPR.get(key(b.repo, i.pr));
-      terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
-    }
-    return terms.join(" ").toLowerCase();
-  };
   batchSearch = new Map();
-  for (const b of data.batches) batchSearch.set(b, indexBatch(b));
-  for (const b of currentBatches) if (!batchSearch.has(b)) batchSearch.set(b, indexBatch(b));
+  for (const b of data.batches) batchSearch.set(b, batchSearchText(b));
+  for (const b of currentBatches) if (!batchSearch.has(b)) batchSearch.set(b, batchSearchText(b));
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
   // The project filter follows the full GitHub sync scope across tabs.
