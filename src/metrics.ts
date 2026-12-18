@@ -141,7 +141,7 @@ export class Metrics {
       .query<{ data: string }, []>("SELECT data FROM metrics")
       .all()
       .map((x) => JSON.parse(x.data) as Row)
-      .sort((a, b) => b.updated.localeCompare(a.updated));
+      .sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
   }
   async sync(
     repo: Repo,

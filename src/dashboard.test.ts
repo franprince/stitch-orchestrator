@@ -461,3 +461,407 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
+
+test("Dashboard.snapshot() scans batches at most once and new endpoints require auth with security headers", async () => {
+  const { panel, send, login } = setup();
+  let calls = 0;
+  const originalAll = panel.worker.all.bind(panel.worker);
+  panel.worker.all = () => {
+    calls++;
+    return originalAll();
+  };
+  panel.snapshot("tok");
+  expect(calls).toBe(1);
+
+  for (const path of [
+    "/batches",
+    "/prs",
+    "/batch?id=missing",
+    "/pr?repo=" + repo + "&num=1",
+  ]) {
+    const res = await send(path);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("private, no-store");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(res.headers.get("content-security-policy")).toContain(
+      "default-src 'none'",
+    );
+  }
+
+  await login();
+  expect((await send("/batch?id=nonexistent")).status).toBe(404);
+  expect((await send("/pr?repo=asaichi-coffee&num=1")).status).toBe(404);
+  expect((await send("/pr?repo=" + repo + "&num=0")).status).toBe(404);
+  expect((await send("/pr?repo=" + repo + "&num=999")).status).toBe(404);
+});
+
+test("server-side batch and PR filtering, search, sorting, pagination, and detail links match client semantics", async () => {
+  const { panel, send, login } = setup();
+  const { db } = panel.worker.q;
+  const now = Date.now();
+  const iso = (daysAgo: number) =>
+    new Date(now - daysAgo * 86_400_000).toISOString();
+
+  // Seed batches: parent -> isolated child, retry pair (b1 -> b2), and a done batch in spoty-stats
+  const b1 = {
+    id: "batch-attempt-1",
+    repo,
+    base_sha: "base",
+    attempt: 1,
+    started: now - 5000,
+    state: "superseded",
+    pr: 500,
+    session: "cse_secret_1",
+    review: { model: "sonnet" as const, reasons: [], lines: 40, files: 1 },
+    items: [
+      {
+        pr: 101,
+        head_sha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+        paths: ["src/secret/a.ts"],
+        lines: 40,
+        classification: { level: "standard" as const, reasons: [], lines: 40, files: 1 },
+      },
+    ],
+  };
+  const b2 = {
+    id: "batch-attempt-2",
+    repo,
+    base_sha: "base",
+    attempt: 2,
+    previous_pr: 500,
+    started: now - 4000,
+    state: "checking",
+    pr: 501,
+    review: { model: "opus" as const, reasons: ["ci-retry"], lines: 40, files: 1 },
+    reviewVerdict: "ok" as const,
+    items: [
+      {
+        pr: 101,
+        head_sha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+        paths: ["src/secret/a.ts"],
+        lines: 40,
+        classification: { level: "standard" as const, reasons: [], lines: 40, files: 1 },
+      },
+    ],
+  };
+  const bParent = {
+    id: "batch-parent",
+    repo,
+    base_sha: "base",
+    attempt: 1,
+    started: now - 3000,
+    state: "recovering",
+    recovery: [
+      {
+        pr: 102,
+        status: "sent" as const,
+        next: "batch-isolated",
+        reason: "Revisión individual iniciada.",
+      },
+    ],
+    review: { model: "opus" as const, reasons: ["backend"], lines: 120, files: 2 },
+    reviewVerdict: "blocked" as const,
+    items: [
+      {
+        pr: 102,
+        head_sha: "1234567890abcdef1234567890abcdef12345678",
+        paths: ["src/server/b.ts"],
+        lines: 120,
+        classification: { level: "backend" as const, reasons: ["backend"], lines: 120, files: 2 },
+      },
+    ],
+  };
+  const bIsolated = {
+    id: "batch-isolated",
+    repo,
+    base_sha: "base",
+    attempt: 1,
+    isolatedFrom: "batch-parent",
+    started: now - 2000,
+    state: "hold",
+    review: { model: "opus" as const, reasons: ["isolated-recovery"], lines: 120, files: 2 },
+    items: [
+      {
+        pr: 102,
+        head_sha: "9999999999999999999999999999999999999999",
+        paths: ["src/server/b.ts"],
+        lines: 120,
+        classification: { level: "backend" as const, reasons: ["backend"], lines: 120, files: 2 },
+      },
+    ],
+  };
+  const bSpoty = {
+    id: "batch-spoty-done",
+    repo: "spoty-stats",
+    base_sha: "base",
+    attempt: 1,
+    started: now - 1000,
+    state: "done",
+    pr: 600,
+    review: { model: "sonnet" as const, reasons: [], lines: 20, files: 1 },
+    reviewVerdict: "ok" as const,
+    items: [
+      {
+        pr: 201,
+        head_sha: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+        paths: ["src/spoty.ts"],
+        lines: 20,
+        classification: { level: "standard" as const, reasons: [], lines: 20, files: 1 },
+      },
+    ],
+  };
+  for (const b of [b1, b2, bParent, bIsolated, bSpoty]) {
+    db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+  }
+
+  const rows = [
+    {
+      repo,
+      num: 101,
+      title: "Fix kanji deck",
+      sha: "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111",
+      base: "develop",
+      updated: iso(0),
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+    },
+    {
+      repo,
+      num: 102,
+      title: "Backend API change",
+      sha: "9999999999999999999999999999999999999999",
+      base: "develop",
+      updated: iso(1),
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: true,
+      rejected: false,
+    },
+    {
+      repo,
+      num: 103,
+      title: "Loose draft PR",
+      sha: "cccc3333cccc3333cccc3333cccc3333cccc3333",
+      base: "main",
+      updated: iso(2),
+      state: "OPEN",
+      draft: true,
+      reviewed: false,
+      modified: false,
+      rejected: true,
+      reviewDecision: "CHANGES_REQUESTED",
+      preliminary: { level: "complex", reasons: ["large-diff"], lines: 450, files: 3 },
+    },
+    {
+      repo: "spoty-stats",
+      num: 201,
+      title: "Spotify chart tweak",
+      sha: "bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222",
+      base: "develop",
+      updated: iso(0),
+      state: "CLOSED",
+      draft: false,
+      reviewed: true,
+      modified: false,
+      rejected: false,
+    },
+  ];
+  for (const r of rows) {
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      r.repo,
+      r.num,
+      JSON.stringify(r),
+    ]);
+  }
+
+  await login();
+
+  // Summary and 14-day charts
+  const snap = await (await send("/data")).json();
+  expect(snap.summary[""]).toEqual({
+    open: 3,
+    unassigned: 1,
+    integrated: 1,
+    onHold: 1,
+    integratedBatches: 1,
+  });
+  expect(snap.summary[repo]).toEqual({
+    open: 3,
+    unassigned: 1,
+    integrated: 0,
+    onHold: 1,
+    integratedBatches: 0,
+  });
+  expect(snap.charts[""].open.total).toBe(3);
+  expect(snap.charts[""].open.counts).toHaveLength(14);
+  expect(snap.charts[""].rejected.total).toBe(1);
+  expect(snap.charts[""].modified.total).toBe(1);
+
+  // Batch filters: stage=active, model=opus, level=backend, verdict=blocked
+  const activeBatches = await (await send("/batches?stage=active")).json();
+  expect(activeBatches.items.map((b: any) => b.id)).toEqual(["batch-attempt-2"]);
+  expect(activeBatches.items[0].items[0].title).toBe("Fix kanji deck");
+
+  const backendBlocked = await (
+    await send("/batches?level=backend&verdict=blocked&model=opus")
+  ).json();
+  expect(backendBlocked.items.map((b: any) => b.id)).toEqual(["batch-parent"]);
+
+  // Exact numeric search should NOT match digits inside SHA ("123456" is in bParent's SHA)
+  const shaDigits = await (await send("/batches?q=123456")).json();
+  expect(shaDigits.total).toBe(0);
+  const exactPrSearch = await (await send("/batches?q=%23500")).json();
+  expect(exactPrSearch.items.map((b: any) => b.id)).toEqual([
+    "batch-attempt-2",
+    "batch-attempt-1",
+  ]);
+
+  // Text search matches current PR title, and order=old reverses order
+  const textSearch = await (await send("/batches?q=kanji&order=old")).json();
+  expect(textSearch.items.map((b: any) => b.id)).toEqual([
+    "batch-attempt-1",
+    "batch-attempt-2",
+  ]);
+
+  // Pagination & pageSize clamping
+  const pagedBatches = await (await send("/batches?page=1&pageSize=2")).json();
+  expect(pagedBatches.total).toBe(5);
+  expect(pagedBatches.pages).toBe(3);
+  expect(pagedBatches.page).toBe(1);
+  expect(pagedBatches.items).toHaveLength(2);
+
+  const clampedBatches = await (await send("/batches?pageSize=999")).json();
+  expect(clampedBatches.pageSize).toBe(50);
+
+  // PR filters: loose, state, review, base, level, category, exact numeric search
+  const loosePRs = await (await send("/prs?loose=1")).json();
+  expect(loosePRs.items.map((r: any) => r.num)).toEqual([103]);
+
+  const draftMainComplex = await (
+    await send("/prs?state=draft&base=main&level=complex&review=rejected")
+  ).json();
+  expect(draftMainComplex.items.map((r: any) => r.num)).toEqual([103]);
+
+  const pendingPRs = await (await send("/prs?review=pending")).json();
+  expect(pendingPRs.items.map((r: any) => r.num)).toEqual([102]);
+
+  const mergedPRs = await (await send("/prs?state=merged")).json();
+  expect(mergedPRs.items.map((r: any) => r.num)).toEqual([201]);
+  expect(mergedPRs.batches["batch-spoty-done"]).toBeDefined();
+
+  const exactPrQuery = await (await send("/prs?q=%23501")).json();
+  expect(exactPrQuery.items.map((r: any) => r.num)).toEqual([101]);
+
+  // Detail endpoints resolve cross-page links and never leak paths or sessions
+  const retryDetailRes = await send("/batch?id=batch-attempt-2");
+  const retryDetailText = await retryDetailRes.text();
+  expect(retryDetailText).not.toContain("src/secret/a.ts");
+  expect(retryDetailText).not.toContain("cse_secret_1");
+  const retryDetail = JSON.parse(retryDetailText);
+  expect(retryDetail.previous).toEqual({ id: "batch-attempt-1", pr: 500 });
+
+  const firstDetail = await (await send("/batch?id=batch-attempt-1")).json();
+  expect(firstDetail.next).toEqual({ id: "batch-attempt-2", pr: 501 });
+
+  const parentDetail = await (await send("/batch?id=batch-parent")).json();
+  expect(parentDetail.recoveryNext["batch-isolated"]).toEqual({
+    id: "batch-isolated",
+  });
+
+  const isolatedDetail = await (await send("/batch?id=batch-isolated")).json();
+  expect(isolatedDetail.parent).toEqual({ id: "batch-parent" });
+
+  const pr102Detail = await (
+    await send("/pr?repo=" + repo + "&num=102")
+  ).json();
+  expect(pr102Detail.pr.num).toBe(102);
+  expect(pr102Detail.batch.id).toBe("batch-isolated");
+  expect(pr102Detail.history.map((h: any) => h.id)).toEqual([
+    "batch-isolated",
+    "batch-parent",
+  ]);
+});
+
+test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs stay bounded across 50 to 1000 records", async () => {
+  const sizes: Record<number, { data: number; batches: number; prs: number }> =
+    {};
+
+  for (const count of [50, 200, 500, 1000]) {
+    const { panel, send, login } = setup();
+    const { db } = panel.worker.q;
+    const now = Date.now();
+    db.transaction(() => {
+      for (let i = 1; i <= count; i++) {
+        const project = i % 2 === 0 ? "spoty-stats" : repo;
+        const sha = String(i).padStart(40, "a");
+        const b = {
+          id: "batch-" + String(i).padStart(6, "0"),
+          repo: project,
+          base_sha: "b".repeat(40),
+          attempt: 1,
+          started: now - i * 60_000,
+          state: i % 5 === 0 ? "hold" : "done",
+          pr: 10000 + i,
+          review: { model: "sonnet", reasons: [], lines: 50, files: 2 },
+          reviewVerdict: "ok",
+          items: [
+            {
+              pr: i,
+              head_sha: sha,
+              paths: ["src/file-" + i + ".ts"],
+              lines: 50,
+              classification: { level: "standard", reasons: [], lines: 50, files: 2 },
+            },
+          ],
+        };
+        db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+        db.run("INSERT INTO metrics VALUES(?,?,?)", [
+          project,
+          i,
+          JSON.stringify({
+            repo: project,
+            num: i,
+            title: "Historical pull request #" + i + " with descriptive title",
+            sha,
+            base: "develop",
+            updated: new Date(now - (i % 14) * 86_400_000).toISOString(),
+            state: i % 3 === 0 ? "OPEN" : "CLOSED",
+            draft: false,
+            reviewed: true,
+            modified: i % 4 === 0,
+            rejected: false,
+          }),
+        ]);
+      }
+    })();
+
+    await login();
+    const dataText = await (await send("/data")).text();
+    const batchesText = await (await send("/batches")).text();
+    const prsText = await (await send("/prs")).text();
+    sizes[count] = {
+      data: Buffer.byteLength(dataText, "utf8"),
+      batches: Buffer.byteLength(batchesText, "utf8"),
+      prs: Buffer.byteLength(prsText, "utf8"),
+    };
+
+    const parsedData = JSON.parse(dataText);
+    expect(parsedData.batches).toHaveLength(6);
+    expect(parsedData.rows).toHaveLength(10);
+    expect(parsedData.batchesTotal).toBe(count);
+    expect(parsedData.rowsTotal).toBe(count);
+  }
+
+  // Payloads at 1,000 records must stay bounded and nearly identical to 50 records
+  expect(sizes[1000].data).toBeLessThan(20_000);
+  expect(sizes[1000].batches).toBeLessThan(8_000);
+  expect(sizes[1000].prs).toBeLessThan(12_000);
+  expect(Math.abs(sizes[1000].data - sizes[50].data)).toBeLessThan(2_000);
+  expect(Math.abs(sizes[1000].batches - sizes[50].batches)).toBeLessThan(1_000);
+  expect(Math.abs(sizes[1000].prs - sizes[50].prs)).toBeLessThan(1_000);
+});

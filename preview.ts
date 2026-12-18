@@ -256,6 +256,27 @@ const server = Bun.serve({
       );
       return Response.json(notes, { status: notes ? 200 : 404 });
     }
+    if (pathname === "/dashboard/batches") {
+      return Response.json(panel.listBatches(new URL(req.url).searchParams));
+    }
+    if (pathname === "/dashboard/prs") {
+      return Response.json(panel.listPRs(new URL(req.url).searchParams));
+    }
+    if (pathname === "/dashboard/batch") {
+      const id = new URL(req.url).searchParams.get("id") ?? "";
+      const detail = id ? panel.batchDetail(id) : null;
+      return Response.json(detail, { status: detail ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/pr") {
+      const q = new URL(req.url).searchParams;
+      const repo = q.get("repo") ?? "";
+      const rawNum = q.get("num") ?? "";
+      const detail =
+        repos.includes(repo as Repo) && /^[1-9]\d*$/.test(rawNum)
+          ? panel.prDetail(repo, Number(rawNum))
+          : null;
+      return Response.json(detail, { status: detail ? 200 : 404 });
+    }
     const data = panel.snapshot(csrf);
     if (pathname === "/dashboard/data") return Response.json(data);
     const nonce = crypto.randomUUID();

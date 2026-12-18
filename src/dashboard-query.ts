@@ -1,0 +1,431 @@
+import type { classify, batchSummaries } from "./metrics";
+import type { Repo } from "./queue";
+
+export type ClassifiedRow = ReturnType<typeof classify>[number];
+export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number];
+export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
+  title?: string;
+  currentSha?: string;
+  latestBatchId?: string;
+};
+export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
+  items: EnrichedBatchItem[];
+};
+export type SummaryCounts = {
+  open: number;
+  unassigned: number;
+  integrated: number;
+  onHold: number;
+  integratedBatches: number;
+};
+export type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
+export type CategoryChart = {
+  total: number;
+  counts: number[];
+};
+export type RepoCharts = Record<CategoryKey, CategoryChart>;
+export type BatchLinkStub = {
+  id: string;
+  pr?: number;
+};
+
+export const DEFAULT_BATCH_PAGE_SIZE = 6;
+export const DEFAULT_PR_PAGE_SIZE = 10;
+export const MAX_PAGE_SIZE = 50;
+
+const ACTIVE_STATES = new Set(["awaiting", "checking", "merging", "closing"]);
+const CATEGORIES: CategoryKey[] = ["open", "reviewed", "modified", "rejected"];
+const DAY_FORMAT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Argentina/Buenos_Aires",
+});
+
+const prKey = (repo: string, num: number) => repo + "/" + num;
+
+export function parsePage(raw: string | null): number {
+  if (!raw || !/^\d+$/.test(raw)) return 0;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+}
+
+export function parsePageSize(
+  raw: string | null,
+  fallback: number,
+  max = MAX_PAGE_SIZE,
+): number {
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) return fallback;
+  return Math.min(n, max);
+}
+
+export function prStateCode(r: ClassifiedRow): "merged" | "closed" | "draft" | "open" {
+  if (r.integrated) return "merged";
+  if (r.state !== "OPEN") return "closed";
+  return r.draft ? "draft" : "open";
+}
+
+function matchesCategory(r: ClassifiedRow, category: string): boolean {
+  if (!category) return true;
+  if (category === "open") return r.state === "OPEN";
+  if (category === "reviewed") return Boolean(r.reviewed);
+  if (category === "modified") return Boolean(r.modified);
+  if (category === "rejected") return Boolean(r.rejected);
+  return false;
+}
+
+function matchesReview(
+  b: BaseBatchSummary | BatchSummary | undefined,
+  item: { classification?: { level?: string }; preliminary?: { level?: string } } | undefined,
+  filters: { model: string; verdict: string; level: string },
+): boolean {
+  if (filters.model && (b?.review?.model || "unknown") !== filters.model)
+    return false;
+  if (filters.verdict && (b?.verdict || "unknown") !== filters.verdict)
+    return false;
+  return (
+    !filters.level ||
+    (item?.classification?.level || item?.preliminary?.level || "unknown") ===
+      filters.level
+  );
+}
+
+export function indexRows(rows: ClassifiedRow[]) {
+  const byPR = new Map<string, ClassifiedRow>();
+  for (const r of rows) byPR.set(prKey(r.repo, r.num), r);
+  return byPR;
+}
+
+export function enrichBatch(
+  batch: BaseBatchSummary,
+  byPR: Map<string, ClassifiedRow>,
+  includeLatestBatchId = false,
+): BatchSummary {
+  return {
+    ...batch,
+    items: batch.items.map((item) => {
+      const r = byPR.get(prKey(batch.repo, item.pr));
+      const sameSha = Boolean(r && r.sha === item.sha);
+      return {
+        ...item,
+        ...(sameSha && r?.title ? { title: r.title } : {}),
+        ...(r?.sha ? { currentSha: r.sha } : {}),
+        ...(includeLatestBatchId && sameSha && r?.batchId
+          ? { latestBatchId: r.batchId }
+          : {}),
+      };
+    }),
+  };
+}
+
+export function computeSummary(
+  repos: Repo[],
+  rows: ClassifiedRow[],
+  batches: BaseBatchSummary[],
+): Record<string, SummaryCounts> {
+  const empty = (): SummaryCounts => ({
+    open: 0,
+    unassigned: 0,
+    integrated: 0,
+    onHold: 0,
+    integratedBatches: 0,
+  });
+  const result: Record<string, SummaryCounts> = { "": empty() };
+  for (const repo of repos) result[repo] = empty();
+
+  for (const r of rows) {
+    const targets = [result[""], result[r.repo]].filter(Boolean);
+    for (const bucket of targets) {
+      if (r.state === "OPEN") {
+        bucket.open++;
+        if (!r.batchId) bucket.unassigned++;
+      }
+      if (r.integrated) bucket.integrated++;
+    }
+  }
+  for (const b of batches) {
+    const targets = [result[""], result[b.repo]].filter(Boolean);
+    for (const bucket of targets) {
+      if (b.state === "hold") bucket.onHold++;
+      if (b.state === "done") bucket.integratedBatches++;
+    }
+  }
+  return result;
+}
+
+export function computeCharts(
+  repos: Repo[],
+  rows: ClassifiedRow[],
+  now = Date.now(),
+): Record<string, RepoCharts> {
+  const days = Array.from({ length: 14 }, (_, i) =>
+    DAY_FORMAT.format(now - (13 - i) * 86_400_000),
+  );
+  const dayIndex = new Map(days.map((d, i) => [d, i]));
+
+  const emptyRepo = (): RepoCharts => ({
+    open: { total: 0, counts: Array(14).fill(0) },
+    reviewed: { total: 0, counts: Array(14).fill(0) },
+    modified: { total: 0, counts: Array(14).fill(0) },
+    rejected: { total: 0, counts: Array(14).fill(0) },
+  });
+
+  const result: Record<string, RepoCharts> = { "": emptyRepo() };
+  for (const repo of repos) result[repo] = emptyRepo();
+
+  for (const r of rows) {
+    let bucket = -1;
+    if (r.updated) {
+      const ts = Date.parse(r.updated);
+      if (!Number.isNaN(ts)) {
+        bucket = dayIndex.get(DAY_FORMAT.format(ts)) ?? -1;
+      }
+    }
+    const targets = [result[""], result[r.repo]].filter(Boolean);
+    for (const cat of CATEGORIES) {
+      if (!matchesCategory(r, cat)) continue;
+      for (const target of targets) {
+        target[cat].total++;
+        if (bucket >= 0) target[cat].counts[bucket]++;
+      }
+    }
+  }
+  return result;
+}
+
+export function queryBatches(
+  batches: BaseBatchSummary[],
+  rows: ClassifiedRow[],
+  params: URLSearchParams,
+) {
+  const byPR = indexRows(rows);
+  const repo = params.get("repo") ?? "";
+  const stage = params.get("stage") ?? "";
+  const level = params.get("level") ?? "";
+  const model = params.get("model") ?? "";
+  const verdict = params.get("verdict") ?? "";
+  const query = (params.get("q") ?? "").trim().toLowerCase();
+  const order = params.get("order") ?? "";
+  const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
+  const requestedPage = parsePage(params.get("page"));
+  const numericQuery = /^#?\d{1,6}$/.test(query)
+    ? Number(query.replace("#", ""))
+    : null;
+
+  const filtered = batches.filter((b) => {
+    if (repo && b.repo !== repo) return false;
+    if (
+      !b.items.some((item) =>
+        matchesReview(b, item, { model, verdict, level }),
+      )
+    )
+      return false;
+    if (
+      stage === "active"
+        ? !ACTIVE_STATES.has(b.state)
+        : stage && b.state !== stage
+    )
+      return false;
+    if (!query) return true;
+    if (numericQuery !== null) {
+      return (
+        b.pr === numericQuery ||
+        b.previous_pr === numericQuery ||
+        b.items.some((i) => i.pr === numericQuery)
+      );
+    }
+    const terms: (string | number | undefined)[] = [
+      b.repo,
+      b.id,
+      b.review?.model,
+      b.pr ? "#" + b.pr : "",
+      b.previous_pr ? "#" + b.previous_pr : "",
+    ];
+    for (const i of b.items) {
+      const r = byPR.get(prKey(b.repo, i.pr));
+      terms.push("#" + i.pr, i.sha, r?.sha === i.sha ? r.title || "" : "");
+    }
+    return terms.join(" ").toLowerCase().includes(query);
+  });
+
+  if (order === "old") filtered.reverse();
+
+  const total = filtered.length;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, pages - 1);
+  const start = page * pageSize;
+  const items = filtered
+    .slice(start, start + pageSize)
+    .map((b) => enrichBatch(b, byPR));
+
+  return { items, total, page, pageSize, pages };
+}
+
+export function queryPRs(
+  rows: ClassifiedRow[],
+  batches: BaseBatchSummary[],
+  params: URLSearchParams,
+) {
+  const byBatch = new Map<string, BaseBatchSummary>();
+  for (const b of batches) byBatch.set(b.id, b);
+
+  const repo = params.get("repo") ?? "";
+  const category = params.get("category") ?? "";
+  const looseParam = params.get("loose") ?? "";
+  const loose = looseParam === "1" || looseParam === "true";
+  const state = params.get("state") ?? "";
+  const review = params.get("review") ?? "";
+  const base = params.get("base") ?? "";
+  const level = params.get("level") ?? "";
+  const model = params.get("model") ?? "";
+  const verdict = params.get("verdict") ?? "";
+  const query = (params.get("q") ?? "").trim().toLowerCase();
+  const order = params.get("order") ?? "";
+  const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_PR_PAGE_SIZE);
+  const requestedPage = parsePage(params.get("page"));
+  const numericQuery = /^#?\d{1,6}$/.test(query)
+    ? Number(query.replace("#", ""))
+    : null;
+
+  const filtered = rows.filter((r) => {
+    if (repo && r.repo !== repo) return false;
+    if (loose && (r.state !== "OPEN" || r.batchId)) return false;
+    const batch = r.batchId ? byBatch.get(r.batchId) : undefined;
+    const item = batch
+      ? batch.items.find((i) => i.pr === r.num && i.sha === r.sha)
+      : r;
+    if (!matchesReview(batch, item, { model, verdict, level })) return false;
+    if (
+      !matchesCategory(r, category) ||
+      (state && prStateCode(r) !== state) ||
+      (base && r.base !== base)
+    )
+      return false;
+    if (review === "pending") {
+      if (r.reviewed || r.rejected) return false;
+    } else if (review === "reviewed") {
+      if (!r.reviewed) return false;
+    } else if (review === "rejected") {
+      if (!r.rejected) return false;
+    } else if (review) {
+      return false;
+    }
+    if (!query) return true;
+    if (numericQuery !== null) {
+      return r.num === numericQuery || r.batch === numericQuery;
+    }
+    return [
+      r.repo,
+      r.title || "",
+      "#" + r.num,
+      r.batchId || "",
+      r.batch ? "#" + r.batch : "",
+    ]
+      .join(" ")
+      .toLowerCase()
+      .includes(query);
+  });
+
+  if (order === "old") filtered.reverse();
+
+  const total = filtered.length;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, pages - 1);
+  const start = page * pageSize;
+  const items = filtered.slice(start, start + pageSize);
+
+  const byPR = indexRows(rows);
+  const linkedBatches: Record<string, BatchSummary> = {};
+  for (const r of items) {
+    if (r.batchId && !linkedBatches[r.batchId]) {
+      const b = byBatch.get(r.batchId);
+      if (b) linkedBatches[r.batchId] = enrichBatch(b, byPR);
+    }
+  }
+
+  return { items, batches: linkedBatches, total, page, pageSize, pages };
+}
+
+function linkStub(b: BaseBatchSummary | undefined): BatchLinkStub | undefined {
+  if (!b) return undefined;
+  return b.pr !== undefined ? { id: b.id, pr: b.pr } : { id: b.id };
+}
+
+export function batchDetailData(
+  id: string,
+  batches: BaseBatchSummary[],
+  rows: ClassifiedRow[],
+) {
+  const byBatch = new Map<string, BaseBatchSummary>();
+  for (const b of batches) byBatch.set(b.id, b);
+
+  const target = byBatch.get(id);
+  if (!target) return null;
+
+  const byPR = indexRows(rows);
+  const batch = enrichBatch(target, byPR, true);
+  const parent = target.isolatedFrom
+    ? linkStub(byBatch.get(target.isolatedFrom))
+    : undefined;
+  const previous = target.previous_pr
+    ? linkStub(
+        batches.find(
+          (a) => a.repo === target.repo && a.pr === target.previous_pr,
+        ),
+      )
+    : undefined;
+  const next = target.pr
+    ? linkStub(
+        batches.find(
+          (a) => a.repo === target.repo && a.previous_pr === target.pr,
+        ),
+      )
+    : undefined;
+  const recoveryNext: Record<string, BatchLinkStub> = {};
+  if (target.recovery) {
+    for (const entry of target.recovery) {
+      if (entry.next) {
+        const stub = linkStub(byBatch.get(entry.next));
+        if (stub) recoveryNext[entry.next] = stub;
+      }
+    }
+  }
+  return {
+    batch,
+    ...(parent ? { parent } : {}),
+    ...(previous ? { previous } : {}),
+    ...(next ? { next } : {}),
+    recoveryNext,
+  };
+}
+
+export function prDetailData(
+  repo: string,
+  num: number,
+  rows: ClassifiedRow[],
+  batches: BaseBatchSummary[],
+) {
+  const pr = rows.find((r) => r.repo === repo && r.num === num);
+  if (!pr) return null;
+
+  const byPR = indexRows(rows);
+  const currentBatch = pr.batchId
+    ? batches.find((b) => b.id === pr.batchId)
+    : undefined;
+  const history: Array<{ id: string; pr?: number; sha: string }> = [];
+  for (const b of batches) {
+    if (b.repo !== repo) continue;
+    const item = b.items.find((i) => i.pr === num);
+    if (item) {
+      history.push(
+        b.pr !== undefined
+          ? { id: b.id, pr: b.pr, sha: item.sha }
+          : { id: b.id, sha: item.sha },
+      );
+    }
+  }
+  return {
+    pr,
+    ...(currentBatch ? { batch: enrichBatch(currentBatch, byPR) } : {}),
+    history,
+  };
+}

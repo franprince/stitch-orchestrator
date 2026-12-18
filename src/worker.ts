@@ -124,9 +124,9 @@ export function status(repo: Repo, runs: any[]) {
 }
 export class Worker {
   readonly controls: ReviewControls;
-  budget(repos: Repo[]) {
+  budget(repos: Repo[], history = this.all()) {
     return quota(
-      this.all(),
+      history,
       repos,
       Date.now(),
       this.controls.read(),
