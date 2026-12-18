@@ -51,6 +51,7 @@ import {
   type Repo,
   collect,
 } from "./queue";
+import { fireRoutine } from "./routine";
 import { github, type API } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import {
@@ -1538,24 +1539,8 @@ export class Worker {
           }
         : {}),
     });
-    const res = await this.request(
-      "https://api.anthropic.com/v1/claude_code/routines/" + id + "/fire",
-      {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer " + token,
-          "anthropic-version": "2023-06-01",
-          "anthropic-beta": "experimental-cc-routine-2026-04-01",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ text }),
-        redirect: "error",
-        signal: AbortSignal.timeout(30000),
-      },
-    );
-    if (!res.ok) throw Error("Claude HTTP " + res.status);
-    const session = (await res.json()).claude_code_session_id;
-    if (typeof session === "string" && /^(cse|session)_[\w-]+$/.test(session)) {
+    const session = await fireRoutine(id, token, text, this.request);
+    if (session) {
       b.session = session;
       if (b.cloud) b.cloud.phase = b.reviewFix ? "review" : "integration";
       this.save(b, "awaiting");
