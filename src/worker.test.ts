@@ -101,6 +101,7 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
     if (path === "pulls/1") return pull("one");
     if (path === "pulls/2") return pull(merged ? "changed" : "two");
     if (path.startsWith("branches")) return { commit: { sha: "base" } };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.includes("check-runs"))
       return { check_runs: [check], total_count: 1 };
     if (path.includes("reviews")) return [];
@@ -163,7 +164,9 @@ test("failed check schedules one reconstruction, second failure stops", async ()
     new Queue(),
     () => async (path) => {
       if (path === "pulls/3") return pull("head", "claude/stitch-abc");
+      if (path.startsWith("pulls/3/reviews?")) return [];
       if (path === "branches/develop") return { commit: { sha: "base" } };
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
       if (path.startsWith("commits"))
         return { check_runs: [{ ...check, conclusion: "failure" }] };
       return pull(path === "pulls/1" ? "one" : "two");
@@ -220,6 +223,7 @@ function workerWithReviews(
       if (path === "pulls/1") return pull("one");
       if (path === "pulls/2") return pull("two");
       if (path.startsWith("branches")) return { commit: { sha: "base" } };
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
       if (path.includes("check-runs"))
         return { check_runs: [check], total_count: 1 };
       if (path.startsWith("pulls/3/reviews?")) {
