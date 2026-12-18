@@ -38,6 +38,12 @@ if: >-
 
 El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para disparar el [evento de GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). La etiqueta por sí sola nunca autoriza un merge. Hace falta una ejecución nueva del workflow previsto para ese PR, base, rama y SHA, con todos los jobs obligatorios exitosos. El reintento de Opus usa el SHA que falló y vuelve a aplicar la etiqueta tras publicar la corrección. Para probar el flujo sin servicios externos ejecutá `bun --no-env-file test src/original-pr.test.ts`.
 
+## CI de respaldo en la PC
+
+Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos, las releases y los PRs sin revisión quedan fuera del respaldo.
+
+En **Lotes**, abrí el detalle del lote y elegí **Integración → Reintentar CI** cuando un intento haya fallado o se haya cancelado y el lote esté en espera por CI. El worker comprueba que la revisión siga vigente, que no haya otro intento en curso y que sigan iguales los PRs, el commit y la base. Vuelve a solicitar los checks en GitHub sobre el mismo PR. Si el nuevo intento queda bloqueado por facturación en un repositorio privado, se aplica el mismo respaldo en la PC. Si se pierde la respuesta de GitHub, revisá Actions. El worker conserva el identificador del intento anterior para evitar duplicados.
+
 ## Corrección de CI
 
 El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de iniciar la integración y antes del merge.
@@ -133,6 +139,15 @@ El worker aplica las mismas reglas a los lotes históricos y nuevos en los proye
 
 La reserva queda en la misma transacción de SQLite que el lote nuevo, antes de contactar con Claude. Para seguirla en Dokploy buscar `Recovery` y el número del PR. Para probar el flujo sin servicios externos ejecutar `bun --no-env-file test src/auto-recovery.test.ts`.
 
+### Desbloquear en lote
+
+En **Resumen** o **Pull requests → Sin integrar**, elegí **Desbloquear en lote**. El número indica cuántos PRs admiten alguna de estas acciones con los filtros actuales, incluidas las demás páginas. Desde el detalle de un lote podés limitar la selección a sus PRs vigentes. Marcá PRs individuales o usá la casilla de cada grupo.
+
+- **Conflictos con develop** tiene prioridad cuando un PR también está bloqueado por revisión. Elegí el modelo para generar las propuestas. Si ya hay una en curso o lista, el panel la recupera. Compará los cambios, seleccioná las propuestas que quieras aplicar y confirmá **Aplicar a…**. Cada rama se verifica y actualiza por separado. El nuevo commit pasa por los controles habituales.
+- **Revisión bloqueada** ofrece **Corregir con Astra y Opus** o **Cerrar y quitar de la lista**. En la confirmación podés cambiar la acción de cada PR. Revisá los commits y autorizá por separado el uso de las API y los cierres sin merge. Si el modelo no encuentra una solución segura, el PR sigue abierto.
+
+Mantené el diálogo abierto durante el envío. Si lo cerrás, los pedidos enviados siguen su curso y los pendientes se detienen. Un PR desactualizado se omite. Si se pierde la respuesta de una operación, comprobá su estado antes de repetirla. Los cierres confirmados salen del mapa y la lista habitual. Consultalos en **Pull requests → Cerrados** o **Resumen → Filtros → Estado del lote → Descartado**.
+
 ### Resolver un bloqueo
 
 En **Resumen → Mapa de lotes**, pulsá **Resolver** debajo de **Bloqueado**. Si hay varios PRs, elegí **Resolver bloqueo** junto al que quieras tratar. También podés hacerlo desde **Pull requests**. La decisión afecta solo al PR seleccionado y está disponible mientras la recuperación automática siga pendiente.
@@ -202,7 +217,7 @@ El panel importa PRs stitch/ de GitHub al iniciar y cada cinco minutos, incluido
 - En **Pull requests → Sin integrar**, elegí **Elegibles**, **En curso**, **Bloqueados**, **Manuales** o **Cerrados**. La columna **Procesamiento** explica la situación de cada versión y qué falta para que avance. Un PR elegible puede esperar un lugar libre, un lote compatible o el plazo para revisarlo solo. Un PR manual requiere intervención para integrarlo.
 - Combiná el estado de procesamiento con el proyecto, los filtros y la búsqueda por motivo, por ejemplo `scripts` o `1250`. Usá `#270` para buscar un número exacto. La clasificación usa la última sincronización de GitHub y los controles del worker. El worker vuelve a comprobar el commit, los archivos y el CI antes del envío.
 - En **Sin lote** aparecen los PRs abiertos sin un lote para su SHA actual. La lista incluye borradores y destinos fuera del flujo automático.
-- **Pull requests** abre **Sin integrar**, que incluye los PRs cerrados sin merge. **Integrados** reúne los PRs que GitHub marca como integrados y los que se integraron por lote con el mismo SHA. También podés abrir esta lista desde el contador de PRs integrados de **Resumen**.
+- **Pull requests** abre **Sin integrar**, que incluye los PRs cerrados sin merge. Los descartados desde el panel se consultan con el filtro **Cerrados**. **Integrados** reúne los PRs que GitHub marca como integrados y los que se integraron por lote con el mismo SHA. También podés abrir esta lista desde el contador de PRs integrados de **Resumen**.
 - Con Loops habilitado, elegí `stitch-orchestrator` en **Pull requests** o **Resumen → Sin lote**. En la fila o el detalle del PR, elegí **Pedir a Codex**, comprobá el commit y confirmá con **Pedir revisión**. Se publica `@codex review` en GitHub y se usa el cupo de Codex. El pedido deja el PR abierto, sin crear lotes, ramas ni releases.
 - La revisión del orquestador requiere un PR abierto de `stitch/` del mismo repo hacia `develop`, sin borrador, rechazo ni auto-merge activo. Admite conflictos. Se respetan las pausas y se vuelve a verificar la punta antes del comentario. **Ver solicitud** abre el comentario enviado. El resultado del bot para el mismo SHA aparece en la siguiente sincronización. Si cambia el commit, **Anterior** conserva el enlace al pedido previo y podés pedir otra revisión para la nueva versión. Si el envío queda sin confirmar, revisá GitHub antes de intervenir. El panel no repite el pedido para ese SHA.
 - Para integrar un PR de `stitch-orchestrator` desde el panel, buscá **Sin hallazgos** o **Aprobado** debajo del título del PR. Podés usar **Filtros → Veredicto → Revisión OK**. Elegí **Mergear** en la fila o el detalle, verificá el PR y el commit y pulsá **Confirmar merge**. El panel comprueba de nuevo el veredicto de Codex para ese SHA y exige que GitHub permita el merge sin conflictos ni controles pendientes. Si GitHub confirma la integración en `develop` con un commit de merge, el PR pasa a **Integrados**. La operación es manual, sin reintentos automáticos ni despliegue.

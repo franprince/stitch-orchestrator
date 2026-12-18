@@ -1,0 +1,211 @@
+"""Host-side dispatcher. No checkout, shell commands from PRs, or credentials in the guest."""
+import base64
+import json
+import os
+import pathlib
+import secrets
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlencode
+
+HOME = pathlib.Path(__file__).resolve().parent
+LABEL = "stitch-ci-pc"
+OWNER = "franprince"
+REPOS = {OWNER + "/" + repo for repo in (
+    "asaichi-coffee", "nihongo-renshuu", "spoty-stats", "video-downloader-plugin"
+)}
+BILLING = ("The job was not started because recent account payments have failed "
+           "or your spending limit needs to be increased.")
+
+
+def queue():
+    host = os.environ["STITCH_SSH"]
+    remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
+              'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
+              'sudo -n docker exec "$id" bun src/pc-queue.ts')
+    return json.loads(subprocess.check_output(
+        ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+         "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=25))
+
+
+def api(repo, path="", data=None, method="GET"):
+    if repo not in REPOS:
+        raise ValueError("Outside configured projects")
+    args = ["gh", "api", "--hostname", "github.com", "-X", method, "repos/" + repo + path]
+    if data is not None:
+        args.extend(["--input", "-"])
+    result = subprocess.run(args, input=json.dumps(data).encode() if data else None,
+                            capture_output=True, timeout=35)
+    if result.returncode:
+        # Never log response bodies or the encoded runner config.
+        raise RuntimeError("GitHub request failed: " + method + " " + path.split("?")[0])
+    return json.loads(result.stdout) if result.stdout else None
+
+
+def same_run(q, run):
+    return (run["head_sha"] == q["head"] and run["head_branch"] == q["branch"]
+            and run["event"] == "pull_request" and run["path"] == q["workflow"]
+            and run["head_repository"]["full_name"] == q["repo"]
+            and run["head_repository"]["private"] is True
+            and any(p["number"] == q["pr"] and p["head"]["sha"] == q["head"]
+                    and p["base"]["sha"] == q["base"] and p["base"]["ref"] == "develop"
+                    for p in run["pull_requests"]))
+
+
+def current(q, pr):
+    return (pr["number"] == q["pr"] and pr["state"] == "open" and not pr["draft"]
+            and not pr["merged"] and not pr["auto_merge"]
+            and pr["base"]["sha"] == q["base"] and pr["base"]["ref"] == "develop"
+            and pr["head"]["sha"] == q["head"] and pr["head"]["ref"] == q["branch"]
+            and all(pr[x]["repo"]["full_name"] == q["repo"]
+                    and pr[x]["repo"]["private"] is True for x in ("head", "base")))
+
+
+def rejected(q, run, jobs, get):
+    if (not same_run(q, run) or run["id"] != q["run"] or run["run_attempt"] != q["attempt"]
+            or run["status"] != "completed" or run["conclusion"] != "failure"):
+        return False
+    ids = []
+    seen = []
+    for job in jobs:
+        if job["conclusion"] == "skipped" and job["name"] not in q["jobs"]:
+            continue
+        if (job["run_id"] != q["run"] or job["head_sha"] != q["head"]
+                or job["run_attempt"] != q["attempt"]):
+            return False
+        seen.append(job["name"])
+        if job["conclusion"] == "success":
+            continue
+        if (job["conclusion"] != "failure" or job["runner_id"] != 0 or job["runner_name"]
+                or job["steps"] != [] or job["labels"] not in (["ubuntu-latest"], ["ubuntu-24.04"])):
+            return False
+        notes = get("/check-runs/%d/annotations" % job["id"])
+        if len(notes) != 1 or notes[0]["annotation_level"] != "failure" or not notes[0]["message"].startswith(BILLING):
+            return False
+        ids.append(job["id"])
+    return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])
+
+
+def decide(q, get):
+    repo = q["repo"]
+    if not q["branch"].startswith(("stitch/", "claude/stitch-")):
+        return
+    if repo not in REPOS or get("")["private"] is not True:
+        return
+    pr = get("/pulls/%d" % q["pr"])
+    if (not current(q, pr) or pr["mergeable"] is not True
+            or (q["branch"].startswith("stitch/") and "stitch-ci" not in {x["name"] for x in pr["labels"]})
+            or get("/branches/develop")["commit"]["sha"] != q["base"]):
+        return
+    query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
+    runs = get("/actions/runs?" + query)
+    if runs["total_count"] != len(runs["workflow_runs"]):
+        return
+    matches = sorted([r for r in runs["workflow_runs"] if r["path"] == q["workflow"]
+                      and r["head_branch"] == q["branch"]], key=lambda x: x["id"], reverse=True)
+    if not matches or not same_run(q, matches[0]):
+        return
+    latest = matches[0]
+    if latest["id"] != q["run"] and latest["status"] not in ("queued", "in_progress", "waiting", "pending"):
+        return
+    original = next((r for r in matches if r["id"] == q["run"]), None)
+    if not original:
+        return
+    jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
+    if len(jobs["jobs"]) != jobs["total_count"] or not rejected(q, original, jobs["jobs"], get):
+        return
+    labels = {x["name"] for x in pr["labels"]}
+    if latest["id"] == q["run"]:
+        return "label"
+    if (LABEL not in labels or latest["id"] < q["run"] or latest["run_attempt"] != 1
+            or latest["actor"]["login"] != OWNER):
+        return
+    target = "stitch-pc-%d" % latest["id"]
+    queued = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
+    if any(j["head_sha"] == q["head"] and j["name"] in q["jobs"]
+           and j["status"] == "queued" and j["labels"] == [target] for j in queued["jobs"]):
+        return target
+
+
+def run_vm(repo, target):
+    name = "stitch-" + secrets.token_hex(8)
+    response = api(repo, "/actions/runners/generate-jitconfig", {
+        "name": name, "runner_group_id": 1, "labels": [target], "work_folder": "_work",
+    }, "POST")
+    runner_id = response["runner"]["id"]
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.environ.get("XDG_RUNTIME_DIR")) as disk:
+            config = response["encoded_jit_config"].encode("ascii")
+            disk.write(config.ljust(((len(config)+511)//512)*512, b"\0"))
+            disk.flush()
+            # No host mounts, host sockets, SSH agent, gh token or forwarded ports.
+            subprocess.run([str(HOME / "vm.sh"), "-drive",
+                            "file=base.qcow2,if=virtio,format=qcow2,snapshot=on",
+                            "-drive", "file=" + disk.name + ",format=raw,if=virtio,readonly=on",
+                            "-serial", "null"], check=True, cwd=HOME,
+                           env={"PATH": "/usr/bin:/bin", "TMPDIR": str(HOME)}, timeout=3900)
+    finally:
+        # JIT runners normally disappear on completion. Clean up an unused registration.
+        runners = api(repo, "/actions/runners?per_page=100")["runners"]
+        if any(r["id"] == runner_id and r["name"] == name and not r["busy"] for r in runners):
+            api(repo, "/actions/runners/%d" % runner_id, method="DELETE")
+
+
+def process(q):
+    repo = q["repo"]
+    action = decide(q, lambda path: api(repo, path))
+    if action == "label" and (HOME / "dispatched" / ("%d-%d" % (q["run"], q["attempt"]))).exists():
+        return False
+    if not action or q not in queue():
+        return False
+    if not current(q, api(repo, "/pulls/%d" % q["pr"])):
+        return False
+    if action == "label":
+        # Fail closed if the base has not received the routing change.
+        content = api(repo, "/contents/" + q["workflow"] + "?ref=" + q["base"])
+        if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
+            return False
+        # A corrected head may retain the previous attempt's label.
+        # Reserve the original run before the write, including on ambiguous replies.
+        sent = HOME / "dispatched"
+        sent.mkdir(mode=0o700, exist_ok=True)
+        receipt = sent / ("%d-%d" % (q["run"], q["attempt"]))
+        if receipt.exists():
+            return False
+        labels = api(repo, "/labels?per_page=100")
+        if not any(label["name"] == LABEL for label in labels):
+            api(repo, "/labels", {"name": LABEL, "color": "2451a4",
+                "description": "Reintento privado de CI tras bloqueo de facturación"}, "POST")
+        path = "/issues/%d/labels" % q["pr"]
+        pr = api(repo, "/pulls/%d" % q["pr"])
+        if not current(q, pr):
+            return False
+        if any(label["name"] == LABEL for label in pr["labels"]):
+            api(repo, path + "/" + LABEL, method="DELETE")
+        receipt.touch(exist_ok=False)
+        api(repo, path, {"labels": [LABEL]}, "POST")
+    else:
+        run_vm(repo, action)
+    return True
+
+
+def main():
+    while True:
+        delay = 60
+        try:
+            for q in queue():
+                try:
+                    if process(q):
+                        print("Processed", q["repo"], q["pr"], q["run"], flush=True)
+                        delay = 8
+                        break
+                except Exception as exc:
+                    print("Deferred request", type(exc).__name__, flush=True)
+        except Exception as exc:
+            print("Queue unavailable", type(exc).__name__, flush=True)
+        time.sleep(delay)
+
+
+if __name__ == "__main__":
+    main()

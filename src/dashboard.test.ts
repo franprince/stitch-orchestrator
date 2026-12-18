@@ -969,6 +969,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
     if (!elements.has(id)) elements.set(id, makeNode("div"));
     return elements.get(id);
   };
+  getEl("unblock").append(makeNode("span"));
   const doc: any = {
     hidden: false,
     activeElement: { isConnected: true },
