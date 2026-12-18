@@ -81,7 +81,10 @@ export function classify(rows: Row[], history: Batch[]) {
     }
   return rows.map((r) => {
     const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
-    const verdict = b && reviewVerdict(b);
+    const verdict = b?.primaryReviews
+      ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
+          ?.verdict
+      : b && reviewVerdict(b);
     const integrated = b?.state === "done" || r.state === "MERGED";
     return {
       ...r,
@@ -121,13 +124,27 @@ export function batchSummaries(history: Batch[]) {
     ciUrl: batch.ciUrl,
     review: batch.review,
     verdict: reviewVerdict(batch),
+    cli: batch.primaryReviews !== undefined,
+    integrationSent: !!batch.session,
     items: batch.items.map((item) => ({
       pr: item.pr,
       sha: item.head_sha,
       files: item.paths.length,
       classification: item.classification ?? classifyPR(item),
+      primary: primarySummary(batch, item.pr),
     })),
   }));
+}
+function primarySummary(batch: Batch, pr: number) {
+  const result = batch.primaryReviews?.find((v) => v.pr === pr);
+  if (!result) return;
+  // Never expose paths, free-form model output or prompts in the dashboard.
+  return {
+    model: result.reviewer,
+    reasons: result.reasons,
+    verdict: result.verdict,
+    validation: result.validation?.verdict,
+  };
 }
 export class Metrics {
   constructor(public db: Database) {
