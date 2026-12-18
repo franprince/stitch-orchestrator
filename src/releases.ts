@@ -6,7 +6,7 @@ import {
 } from "./release-notes";
 import { ReviewControls } from "./quota";
 import type { Database } from "bun:sqlite";
-import { github, type API } from "./github";
+import { changesRequested, github, type API } from "./github";
 import { fullName, builtins, type Repo } from "./queue";
 import { actionsGate, workflows } from "./ci";
 
@@ -373,11 +373,7 @@ export class Releases {
       p.mergeable_state !== "clean"
     )
       return;
-    const reviews = await api("pulls/" + x.pr + "/reviews?per_page=100");
-    if (
-      reviews.length >= 100 ||
-      reviews.some((r: any) => r.state === "CHANGES_REQUESTED")
-    )
+    if (await changesRequested(api, x.pr!))
       return this.save(x, "blocked", "Review requested");
     if (
       (await api("branches/main")).commit.sha !== x.main ||

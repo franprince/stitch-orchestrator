@@ -29,3 +29,126 @@ export function github(repo: Repo): API {
     return res.status === 204 ? null : res.json();
   };
 }
+
+const AUTHORIZED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const DECISIVE_STATES = new Set(["CHANGES_REQUESTED", "APPROVED", "DISMISSED"]);
+const DEFAULT_MAX_REVIEW_PAGES = 10;
+
+export type ReviewCheckOptions = {
+  ownerId?: string | number;
+  maxPages?: number;
+};
+
+type DecisiveReview = {
+  reviewerId: number;
+  state: string;
+  id?: number;
+  submittedAt?: number;
+  index: number;
+};
+
+function normalizeOwnerId(ownerId?: string | number): string | null {
+  if (ownerId === undefined || ownerId === null) return null;
+  const trimmed = String(ownerId).trim();
+  return /^\d+$/.test(trimmed) ? trimmed : null;
+}
+
+export async function changesRequested(
+  api: API,
+  pr: number,
+  options: ReviewCheckOptions = {},
+): Promise<boolean> {
+  const maxPages = options.maxPages ?? DEFAULT_MAX_REVIEW_PAGES;
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1) return true;
+  const ownerId = normalizeOwnerId(
+    options.ownerId !== undefined
+      ? options.ownerId
+      : process.env.DASHBOARD_OWNER_ID,
+  );
+
+  const decisive: DecisiveReview[] = [];
+  let index = 0;
+
+  for (let page = 1; page <= maxPages; page++) {
+    const rows = await api(`pulls/${pr}/reviews?per_page=100&page=${page}`);
+    if (!Array.isArray(rows)) return true;
+
+    for (const review of rows) {
+      if (
+        !review ||
+        typeof review !== "object" ||
+        typeof review.state !== "string" ||
+        typeof review.author_association !== "string"
+      )
+        return true;
+
+      if (
+        review.user !== null &&
+        review.user !== undefined &&
+        typeof review.user !== "object"
+      )
+        return true;
+
+      const userId =
+        typeof review.user?.id === "number" &&
+        Number.isSafeInteger(review.user.id)
+          ? review.user.id
+          : null;
+
+      const authorized =
+        AUTHORIZED_ASSOCIATIONS.has(review.author_association) ||
+        (ownerId !== null && userId !== null && String(userId) === ownerId);
+
+      if (authorized && DECISIVE_STATES.has(review.state)) {
+        if (userId === null) return true;
+        const parsedSubmitted =
+          typeof review.submitted_at === "string"
+            ? Date.parse(review.submitted_at)
+            : Number.NaN;
+        decisive.push({
+          reviewerId: userId,
+          state: review.state,
+          id:
+            typeof review.id === "number" && Number.isFinite(review.id)
+              ? review.id
+              : undefined,
+          submittedAt: Number.isFinite(parsedSubmitted)
+            ? parsedSubmitted
+            : undefined,
+          index,
+        });
+      }
+      index++;
+    }
+
+    if (rows.length < 100) {
+      const allHaveSubmittedAt = decisive.every(
+        (r) => r.submittedAt !== undefined,
+      );
+      const allHaveId = decisive.every((r) => r.id !== undefined);
+      if (allHaveSubmittedAt) {
+        decisive.sort(
+          (a, b) =>
+            a.submittedAt! - b.submittedAt! ||
+            (allHaveId ? a.id! - b.id! : 0) ||
+            a.index - b.index,
+        );
+      } else if (allHaveId) {
+        decisive.sort((a, b) => a.id! - b.id! || a.index - b.index);
+      }
+
+      const latestByReviewer = new Map<number, string>();
+      for (const r of decisive) {
+        latestByReviewer.set(r.reviewerId, r.state);
+      }
+      for (const state of latestByReviewer.values()) {
+        if (state === "CHANGES_REQUESTED") return true;
+      }
+      return false;
+    }
+  }
+
+  // Exceeded maxPages without reaching the last page — fail closed.
+  return true;
+}
+

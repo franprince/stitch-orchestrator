@@ -341,3 +341,139 @@ test("a moving candidate blocks publication after preparing the description", as
     message: "Branches moved while preparing notes",
   });
 });
+
+function releaseWithReviews(reviewsForPage: (page: number) => any) {
+  let merged = false;
+  const reviewPaths: string[] = [];
+  const scheduler = new Releases(new Queue().db, () => async (path, method) => {
+    if (method === "PUT") {
+      merged = true;
+      return { merged: true, sha: "merged" };
+    }
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path.endsWith("main") ? base : dev } };
+    if (path === "pulls/42")
+      return {
+        state: "open",
+        base: { ref: "main", sha: base },
+        head: {
+          sha: dev,
+          repo: { full_name: "franprince/" + repo },
+          ref: "release/" + x.version,
+        },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [run] };
+    if (path.includes("/jobs?"))
+      return {
+        jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
+      };
+    if (path.startsWith("pulls/42/reviews?")) {
+      reviewPaths.push(path);
+      const page = Number(new URLSearchParams(path.split("?")[1]).get("page"));
+      return reviewsForPage(page);
+    }
+    throw Error(path);
+  });
+  const candidate = { ...x, main: base, dev, pr: 42 };
+  scheduler.enqueue(repo, x.version, date);
+  scheduler.save(candidate, "checking");
+  return { scheduler, candidate, reviewPaths, isMerged: () => merged };
+}
+
+test("ignore untrusted NONE change-request reviews in Releases.step", async () => {
+  const { scheduler, candidate, isMerged } = releaseWithReviews(() => [
+    {
+      id: 1001,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 999999, login: "external-user" },
+    },
+  ]);
+  await scheduler.step(candidate, date.getTime());
+  expect(scheduler.list()[0].state).toBe("monitoring");
+  expect(isMerged()).toBeTrue();
+});
+
+test("halt Releases.step on active CHANGES_REQUESTED from authorized maintainers", async () => {
+  for (const association of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+    const { scheduler, candidate, isMerged } = releaseWithReviews(() => [
+      {
+        id: 3001,
+        state: "CHANGES_REQUESTED",
+        author_association: association,
+        user: { id: 42, login: "maintainer" },
+      },
+    ]);
+    await scheduler.step(candidate, date.getTime());
+    expect(scheduler.list()[0]).toMatchObject({
+      state: "blocked",
+      message: "Review requested",
+    });
+    expect(isMerged()).toBeFalse();
+  }
+});
+
+test("subsequent approval supersedes earlier CHANGES_REQUESTED in Releases.step", async () => {
+  const { scheduler, candidate, isMerged } = releaseWithReviews(() => [
+    {
+      id: 10,
+      state: "CHANGES_REQUESTED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T01:00:00Z",
+      user: { id: 42, login: "owner" },
+    },
+    {
+      id: 11,
+      state: "APPROVED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T02:00:00Z",
+      user: { id: 42, login: "owner" },
+    },
+  ]);
+  await scheduler.step(candidate, date.getTime());
+  expect(scheduler.list()[0].state).toBe("monitoring");
+  expect(isMerged()).toBeTrue();
+});
+
+test("paginate release reviews past 100 external entries and block if authorized review appears on a later page", async () => {
+  const makeUntrusted = (offset: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: offset + i + 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 8000 + offset + i, login: "ext" },
+    }));
+
+  const pass = releaseWithReviews((page) =>
+    page === 1 ? makeUntrusted(0, 100) : makeUntrusted(100, 15),
+  );
+  await pass.scheduler.step(pass.candidate, date.getTime());
+  expect(pass.scheduler.list()[0].state).toBe("monitoring");
+  expect(pass.isMerged()).toBeTrue();
+  expect(pass.reviewPaths).toEqual([
+    "pulls/42/reviews?per_page=100&page=1",
+    "pulls/42/reviews?per_page=100&page=2",
+  ]);
+
+  const blocked = releaseWithReviews((page) =>
+    page === 1
+      ? makeUntrusted(0, 100)
+      : [
+          {
+            id: 500,
+            state: "CHANGES_REQUESTED",
+            author_association: "OWNER",
+            user: { id: 42, login: "owner" },
+          },
+        ],
+  );
+  await blocked.scheduler.step(blocked.candidate, date.getTime());
+  expect(blocked.scheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Review requested",
+  });
+  expect(blocked.isMerged()).toBeFalse();
+});
+

@@ -388,7 +388,9 @@ export class Worker {
       if (
         !item ||
         inspectionOnly(item) ||
-        (await changesRequested(api, item.pr))
+        (await changesRequested(api, item.pr, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        }))
       )
         continue;
       const base_sha = (await api("branches/develop")).commit.sha;
@@ -537,7 +539,13 @@ export class Worker {
     for (const i of b.items) {
       if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
         return false;
-      if (b.isolatedFrom && (await changesRequested(api, i.pr))) return false;
+      if (
+        b.isolatedFrom &&
+        (await changesRequested(api, i.pr, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        }))
+      )
+        return false;
     }
     return true;
   }
@@ -747,7 +755,11 @@ export class Worker {
         );
       return;
     }
-    if (await changesRequested(api, b.pr!))
+    if (
+      await changesRequested(api, b.pr!, {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      })
+    )
       return this.save(b, "hold", "Review required");
     if (!(await this.fresh(b, api)))
       return this.save(b, "hold", "Inputs changed");
