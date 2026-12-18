@@ -1,3 +1,4 @@
+import { pcTarget, pcWait, unstarted, type PCRequest } from "./pc-ci";
 import { quota, ReviewControls } from "./quota";
 import {
   ReviewRequests,
@@ -13,6 +14,7 @@ import {
 import {
   checks,
   actionsGate,
+  latestRun,
   compareEdits,
   repairRequest,
   sourceCI,
@@ -109,6 +111,7 @@ export type Batch = {
   pendingBase?: string;
   resumedReview?: boolean;
   direct?: OriginalPR;
+  pc?: PCRequest;
   previous_pr?: number;
   message?: string;
   proof?: TestProof;
@@ -1683,6 +1686,35 @@ export class Worker {
     }
     if (verdict === "blocked")
       return this.save(b, "hold", "Required CI unavailable");
+    if (
+      p.base.repo?.private === true &&
+      !this.needsFix(b, inputs.failures) &&
+      (verdict === "failed" || (!verdict && b.repo === "nihongo-renshuu"))
+    ) {
+      const run = await latestRun(
+        {
+          repo: b.repo,
+          sha: b.head,
+          branch: p.head.ref,
+          pr: b.pr,
+          start: b.started,
+        },
+        api,
+      );
+      if (pcTarget(b, p, run) && run.conclusion === "failure") {
+        if (b.pc?.run === run.id && b.pc.attempt === run.run_attempt) {
+          if (b.message !== pcWait) return this.save(b, "hold", pcWait);
+          return;
+        }
+        const request = await unstarted(api, b.repo, b.head!, run);
+        if (request) {
+          if (await changesRequested(api, b.pr!))
+            return this.save(b, "hold", "Review required");
+          b.pc = request;
+          return this.save(b, "hold", pcWait);
+        }
+      }
+    }
     if (
       b.repo === "nihongo-renshuu" &&
       (!verdict ||

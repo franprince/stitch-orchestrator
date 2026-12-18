@@ -1,0 +1,36 @@
+# Reintentos privados de Stitch
+
+El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obligatorio de un repo privado falla sin ejecutar pasos ni recibir un runner, guarda el intento y los identificadores en SQLite. La espera libera el turno del proyecto y se vuelve a comprobar en el PR original, incluso si la PC está apagada. Las pausas y los cambios de base o de rama siguen bloqueando la integración.
+
+El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Cada lote nuevo empieza en GitHub.
+
+## Instalar en Linux x86-64
+
+Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3, gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
+
+Desde la raíz del orquestador, prepará un directorio privado. El checksum de Ubuntu corresponde a la imagen Noble del 15 de diciembre de 2026. Si la imagen o la versión del runner cambian, verificá los nuevos hashes antes de actualizar `checksums` y el tamaño del archivo de runner en `user-data`.
+
+```bash
+umask 077
+scripts="$PWD/tools/pc-ci"
+mkdir -p ~/.local/share/stitch-ci ~/.config/systemd/user
+cd ~/.local/share/stitch-ci
+curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
+"$scripts/prepare.sh"
+"$scripts/smoke.sh"
+install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
+install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
+printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-ci.service
+```
+
+El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
+
+## Operación
+
+- Verificá el servicio con `systemctl --user status stitch-ci.service` y `journalctl --user -u stitch-ci.service -n 30`. Revisá en Actions el run y cada job. El worker vuelve a comprobar los resultados antes del merge.
+- Si hay una interrupción al poner la etiqueta, consultá el historial del PR y el archivo `dispatched/ID-INTENTO`. Se reserva antes del POST. No vuelvas a pedir el intento si GitHub ya registró la solicitud. Un job en cola en GitHub puede expirar si la PC se desconecta tras solicitarlo.
+- Para desactivar el servicio, esperá a que termine el job y ejecutá `systemctl --user disable --now stitch-ci.service`. GitHub sigue siendo el primer destino. Para actualizar el runner, reconstruí la imagen en otro directorio y reemplazá el disco base con el servicio detenido.
+- Ejecutá `bun --no-env-file test src/pc-ci.test.ts src/original-pr.test.ts` y `python3 -B -m unittest discover -s tools/pc-ci` para probar sin conexión ni cambios externos.
