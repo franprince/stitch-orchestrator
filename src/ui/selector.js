@@ -71,7 +71,7 @@ function selectorDetail() {
           "p",
           "",
           mode === "github"
-            ? "Codex Cloud usa GitHub sin fijar modelo. Astra por API requiere una clave del proyecto. Opus valida los posibles bloqueos."
+            ? "Codex Cloud usa GitHub sin fijar modelo. Astra usa la clave de OpenAI del servidor. Opus valida los posibles bloqueos."
             : "La CLI local de Codex solicita GPT-6.3 Astra. Opus valida los posibles bloqueos.",
         ),
         consent,

@@ -1,0 +1,281 @@
+import { ownRepo } from "./loop-api";
+import { reservations } from "./auto-recovery";
+import { includesRevision } from "./candidate";
+import { blockedReview } from "./review-report";
+import type { Row } from "./metrics";
+import type { Batch, Worker } from "./worker";
+
+export type Processing = {
+  status: "eligible" | "active" | "blocked" | "manual" | "closed";
+  reason: string;
+};
+
+type Pull = Row & {
+  integrated: boolean;
+  batchId?: string;
+  reviewAction?: { status: string; error?: string | null };
+  resolution?: { status: string };
+  canMerge: boolean;
+};
+type Context = {
+  history: Batch[];
+  batchRepos: string[];
+  quota: ReturnType<Worker["budget"]>;
+  stopped: string[];
+  publishing: string[];
+  worker: Worker;
+};
+
+const activeReasons: Record<string, string> = {
+  awaiting: "El lote está en revisión.",
+  checking: "Se comprueban el CI y las condiciones de merge.",
+  merging: "Se está integrando en develop.",
+  closing: "Se confirma el merge y el cierre de los PRs.",
+};
+const blocked = (reason: string): Processing => ({ status: "blocked", reason });
+const manual = (reason: string): Processing => ({ status: "manual", reason });
+const eligible = (reason: string): Processing => ({
+  status: "eligible",
+  reason,
+});
+
+function manualReview(row: Pull, paused: boolean) {
+  if (row.draft)
+    return manual(
+      "Está en borrador. Marcalo como listo para pedir la revisión de Codex.",
+    );
+  if (row.base !== "develop")
+    return manual(
+      "Apunta a " +
+        row.base +
+        ". El panel solo permite el merge manual en develop.",
+    );
+  if (
+    row.rejected ||
+    row.codexReview === "FINDINGS" ||
+    row.codexReview === "CHANGES_REQUESTED"
+  )
+    return manual(
+      "Revisá los cambios solicitados en GitHub antes del merge manual.",
+    );
+  if (row.conflict)
+    return manual("Resolvé los conflictos con develop antes del merge manual.");
+  if (row.canMerge)
+    return manual(
+      "Codex no dejó problemas pendientes. Falta confirmar el merge manual.",
+    );
+  if (paused)
+    return manual("El pedido a Codex y el merge manual están en pausa.");
+  if (row.reviewAction?.status === "sent")
+    return manual("Se pidió la revisión de Codex. El merge es manual.");
+  if (row.reviewAction?.status === "unknown")
+    return manual(
+      "No se pudo confirmar el pedido a Codex. Revisá el PR en GitHub.",
+    );
+  if (row.reviewDecision === "REVIEW_REQUIRED")
+    return manual("GitHub requiere una revisión antes del merge manual.");
+  if (row.codexReview)
+    return manual(
+      "El resultado de Codex no habilita el merge. Revisá el PR en GitHub.",
+    );
+  return manual("El orquestador requiere revisión de Codex y merge manual.");
+}
+
+const holdReasons: Record<string, string> = {
+  "No result after 1h":
+    "Claude no devolvió un resultado en una hora. Se espera la sesión original.",
+  "Review required": "GitHub requiere revisión antes del merge.",
+  "CI timeout": "Venció la espera del CI. Se volverá a consultar GitHub.",
+  "CI failed twice": "El CI falló en ambos intentos.",
+  "Required CI unavailable":
+    "GitHub no confirmó los controles de CI requeridos.",
+  "Too many checks": "No se pudieron verificar todos los controles de CI.",
+  "Missing Opus routine": "Falta configurar la rutina de Opus.",
+  "External or infrastructure failure": "Falló la infraestructura del CI.",
+  "Merge declined": "GitHub no permitió el merge.",
+  "Inputs changed": "El PR o la rama base cambiaron durante la revisión.",
+  "Candidate or inputs stale":
+    "Cambió el candidato de integración o uno de sus PRs.",
+  "Blocked or unexpected result":
+    "El resultado quedó bloqueado o fuera del alcance del lote.",
+};
+
+function previousAttempt(batch: Batch, row: Pull): Processing {
+  const recovery = batch.recovery?.find((r) => r.pr === row.num);
+  if (
+    recovery?.sha
+      ? recovery.sha !== row.sha
+      : !includesRevision(batch, row.num, row.sha)
+  )
+    return blocked(
+      "El worker está comprobando el intento de la versión anterior.",
+    );
+  if (recovery?.status === "sensitive") return manual(recovery.reason);
+  const message = batch.message ?? "";
+  if (message === blockedReview) {
+    if (recovery?.reason.includes("Opus")) return blocked(recovery.reason);
+    const model =
+      batch.review?.model === "opus"
+        ? "Opus"
+        : batch.review?.model === "sonnet"
+          ? "Sonnet"
+          : "Claude";
+    return blocked(
+      model + " bloqueó la revisión. Se espera un cambio o una nueva revisión.",
+    );
+  }
+  if (message === "La sesión de Claude no coincide.")
+    return blocked(message + " Se descartó el resultado para este commit.");
+  if (
+    batch.primaryReviews?.some(
+      (v) => v.pr === row.num && v.verdict === "manual",
+    ) ||
+    /manual|inspección/i.test(message)
+  )
+    return manual(recovery?.reason ?? message);
+  return blocked(
+    holdReasons[message] ||
+      recovery?.reason ||
+      message ||
+      "El lote anterior sigue en espera.",
+  );
+}
+
+const localTime = new Intl.DateTimeFormat("es-AR", {
+  timeZone: "America/Argentina/Buenos_Aires",
+  timeStyle: "short",
+  hour12: false,
+});
+
+// Classify a snapshot without making GitHub calls or changing dispatch decisions.
+export function processingFor({
+  history,
+  batchRepos,
+  quota,
+  stopped,
+  publishing,
+  worker,
+}: Context) {
+  const byId = new Map(history.map((b) => [b.id, b]));
+  const running = new Map(
+    history.filter((b) => activeReasons[b.state]).map((b) => [b.repo, b]),
+  );
+  const held = new Map(
+    batchRepos.map((repo) => [repo, reservations(history, repo)]),
+  );
+  return (row: Pull): Processing | undefined => {
+    if (row.integrated) return;
+    if (row.state === "CLOSED")
+      return {
+        status: "closed",
+        reason: "Se cerró sin integrar. Quedó fuera de la cola.",
+      };
+    const { repo, scope } = row;
+    if (repo === ownRepo)
+      return manualReview(
+        row,
+        quota.paused || stopped.includes("*") || stopped.includes(repo),
+      );
+    if (!batchRepos.includes(repo))
+      return manual("Este proyecto tiene los lotes automáticos desactivados.");
+    if (row.resolution?.status === "closing")
+      return manual("Verificando el cierre en GitHub.");
+    if (row.resolution?.status === "observing")
+      return manual(
+        held
+          .get(repo)
+          ?.get(row.num)
+          ?.recovery?.find((i) => i.pr === row.num)?.reason ??
+          "En observación.",
+      );
+    const batch = row.batchId ? byId.get(row.batchId) : undefined;
+    const stop = stopped.includes("*")
+      ? "El orquestador está en pausa global."
+      : stopped.includes(repo)
+        ? "El proyecto está en pausa."
+        : publishing.includes(repo)
+          ? "El proyecto está preparando una release."
+          : "";
+    if (batch && activeReasons[batch.state])
+      return stop
+        ? blocked(stop)
+        : { status: "active", reason: activeReasons[batch.state] };
+    if (row.draft)
+      return blocked("Está en borrador. Marcalo como listo en GitHub.");
+    if (row.base !== "develop")
+      return blocked("Apunta a " + row.base + ". Debe apuntar a develop.");
+    if (row.rejected)
+      return blocked(
+        row.reviewDecision === "CHANGES_REQUESTED"
+          ? "GitHub registra cambios solicitados."
+          : "El PR tiene una etiqueta de rechazo.",
+      );
+    if (scope?.status === "sensitive" || scope?.status === "waiting")
+      return blocked(scope.reason);
+    const previous = held.get(repo)?.get(row.num);
+    const queued =
+      row.resolution?.status === "queued" ||
+      row.reviewAction?.status === "queued" ||
+      previous?.recovery?.some(
+        (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued",
+      );
+    if (!queued && previous) return previousAttempt(previous, row);
+    if (!queued && row.reviewAction?.error)
+      return blocked(row.reviewAction.error);
+    if (stop) return blocked(stop);
+    if (quota.paused) return blocked("Las revisiones nuevas están en pausa.");
+    if (quota.caps[repo] === 0)
+      return blocked("El proyecto tiene el cupo de revisiones en cero.");
+    if (quota.remaining === 0)
+      return blocked(
+        "Se agotó el cupo global de las últimas 24 h." +
+          (quota.nextAt
+            ? " Próximo turno a las " + localTime.format(quota.nextAt) + " ART."
+            : ""),
+      );
+    if (quota.counts[repo] >= quota.caps[repo])
+      return blocked(
+        "El proyecto agotó su cupo de revisiones de las últimas 24 h.",
+      );
+    if (!quota.order.includes(repo))
+      return blocked("El cupo restante está reservado para otros proyectos.");
+    const note = worker.planningNote(row);
+    if (note?.status === "blocked") return note;
+    if (scope?.status === "inspection") return manual(scope.reason);
+    if (!queued && note?.until)
+      return eligible(
+        note.reason + " las " + localTime.format(note.until) + " ART.",
+      );
+    const other = running.get(repo);
+    if (other)
+      return eligible(
+        "Espera a que termine el lote " +
+          other.id.slice(0, 7) +
+          " del proyecto.",
+      );
+    if (quota.activeRepos.length >= quota.parallelBatches)
+      return eligible(
+        "Todos los turnos están ocupados. Espera el próximo lugar libre.",
+      );
+    if (queued)
+      return eligible(
+        row.resolution?.status === "queued"
+          ? "Resolución con Astra en cola."
+          : "Revisión individual en cola. El worker verificará el commit antes de enviarlo.",
+      );
+    if (batch?.state === "retryQueued")
+      return eligible("Falló el CI. La corrección está en cola.");
+    if (batch?.state === "requeued")
+      return eligible("El lote está en cola para otra revisión.");
+    if (note) return eligible(note.reason);
+    if (!scope)
+      return blocked(
+        "Faltan datos de archivos. Esperando la sincronización de GitHub.",
+      );
+    return eligible(
+      row.conflict
+        ? "Admite revisión con conflictos. El merge requiere resolverlos."
+        : "Puede entrar en el próximo lote compatible.",
+    );
+  };
+}

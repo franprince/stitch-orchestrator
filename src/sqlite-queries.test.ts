@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { Queue } from "./queue";
 import { Worker, type Batch } from "./worker";
-import { Releases } from "./releases";
+import { Releases, publishing } from "./releases";
 import { Dashboard } from "./dashboard";
 import { GitHubLogin } from "./oauth";
 import { classify, batchSummaries } from "./metrics";
+import { processingFor } from "./processing";
+import { BlockResolutions } from "./block-resolution";
 import { preliminaryWith } from "./review-report";
 import { ownRepo } from "./loop-api";
 import { reviewTarget } from "./review-requests";
@@ -323,6 +325,31 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     baselineSelectors.map((s) => [s.repo, s.settings]),
   );
   const { paused, caps } = worker.controls.read();
+  const allBatches = worker.all();
+  const baselineQuota = {
+    ...quota(
+      allBatches,
+      enabledRepos,
+      now,
+      worker.controls.read(),
+      worker.controls.stops(),
+    ),
+    activeRepos: allBatches
+      .filter((b) => ["awaiting", "checking", "merging", "closing"].includes(b.state))
+      .map((b) => b.repo),
+  };
+  const baselineStopped = worker.controls
+    .stops()
+    .filter((s) => s === "*" || prRepos.includes(s));
+  const baselineResolutions = new BlockResolutions(worker, panel.metrics);
+  const baselineProcessing = processingFor({
+    history: baselineHistory,
+    batchRepos: enabledRepos,
+    quota: baselineQuota,
+    stopped: baselineStopped,
+    worker,
+    publishing: baselineRecent.filter(publishing).map((r) => r.repo),
+  });
   const baselineRows = classify(
     panel.metrics.rows().filter((r) => prRepos.includes(r.repo)),
     baselineHistory,
@@ -336,7 +363,12 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     let reviewAction:
       | { status: string; error?: string | null }
       | undefined;
-    if (activeRow && enabledRepos.includes(row.repo)) {
+    if (
+      activeRow &&
+      enabledRepos.includes(row.repo) &&
+      row.scope?.status !== "sensitive" &&
+      row.scope?.status !== "waiting"
+    ) {
       const target = reviewTarget(baselineHistory, row);
       if (target) {
         const request = worker.requests.get(row);
@@ -366,35 +398,30 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
       row.reviewDecision !== "CHANGES_REQUESTED" &&
       !paused &&
       !worker.controls.stopped(ownRepo);
-    return {
+    const enriched = {
       ...row,
+      resolution:
+        enabledRepos.includes(row.repo) && row.repo !== ownRepo
+          ? baselineResolutions.action(baselineHistory, row)
+          : undefined,
       reviewAction,
       canMerge,
+    };
+    const { scope, ...view } = enriched;
+    return {
+      ...view,
+      processing: baselineProcessing(enriched),
       preliminary: preliminaryWith(row.preliminary, baselineLimits.get(row.repo)),
     };
   });
-  const allBatches = worker.all();
   const baselineSnapshot = {
     prRepos,
     rows: baselineRows,
     batches: batchSummaries(baselineHistory),
     batchRepos: enabledRepos,
     selectors: baselineSelectors,
-    quota: {
-      ...quota(
-        allBatches,
-        enabledRepos,
-        now,
-        worker.controls.read(),
-        worker.controls.stops(),
-      ),
-      activeRepos: allBatches
-        .filter((b) => ["awaiting", "checking", "merging", "closing"].includes(b.state))
-        .map((b) => b.repo),
-    },
-    stopped: worker.controls
-      .stops()
-      .filter((s) => s === "*" || prRepos.includes(s)),
+    quota: baselineQuota,
+    stopped: baselineStopped,
     loopRepos: panel.loops?.repos ?? [],
     loopCapacity: panel.loops?.capacity(),
     onboarding: panel.onboarding,
