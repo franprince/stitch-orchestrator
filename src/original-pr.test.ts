@@ -8,6 +8,8 @@ import { integrationReady } from "./auto-recovery";
 import { reviewTarget } from "./review-requests";
 import { Worker, type Batch } from "./worker";
 import { pcWait } from "./pc-ci";
+import { requests } from "./pc-queue";
+import { blockedReview } from "./review-report";
 
 const sha = (c: string) => c.repeat(40);
 const base = sha("a"),
@@ -75,6 +77,7 @@ function sandbox(adjust = false) {
     changedAtPush: false,
     external: false,
     job: "success",
+    hostedJob: {} as Record<string, unknown>,
     onJobs: () => {},
     resultTree: tree,
     proposed: "adjusted",
@@ -205,6 +208,35 @@ function sandbox(adjust = false) {
     }
     if (path.startsWith("actions/runs?"))
       return { total_count: runs.length, workflow_runs: runs };
+    const attempt = path.match(
+      /^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/,
+    );
+    if (attempt) {
+      const id = Number(attempt[1]);
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            id: id + 100,
+            name: "Verify",
+            head_sha: pr.head.sha,
+            run_id: id,
+            run_attempt: Number(attempt[2]),
+            runner_id: 0,
+            runner_name: "",
+            steps: [],
+            labels: ["ubuntu-latest"],
+            conclusion: "failure",
+            check_run_url:
+              "https://api.github.com/repos/" +
+              fullName(repo) +
+              "/check-runs/" +
+              (id + 100),
+            ...config.hostedJob,
+          },
+        ],
+      };
+    }
     if (
       path === "actions/runs/12/jobs?per_page=100" &&
       runs[0]?.status === "queued"
@@ -285,6 +317,78 @@ function sandbox(adjust = false) {
     writes,
   };
 }
+
+function blockedSource() {
+  const s = sandbox();
+  Object.assign(s.pr.head.repo, { private: true });
+  Object.assign(s.pr.base, { repo: s.pr.head.repo });
+  s.pr.labels.push(label);
+  const run = { ...s.run(11, "failure"), actor: { login: "franprince" } };
+  s.runs.push(run);
+  const w = s.boot();
+  const b = s.latest();
+  b.reviewVerdict = "blocked";
+  b.sourceFailures = [{ pr: 23, head_sha: source, run_id: 11, run_attempt: 1 }];
+  b.recovery = [
+    { pr: 23, sha: source, status: "waiting", reason: blockedReview },
+  ];
+  b.recoveryChecked = Date.now();
+  w.save(b, "waiting", blockedReview);
+  w.requests.enqueue({ repo, num: 23, sha: source });
+  return { ...s, failed: run };
+}
+
+test("a private source that never started gets reviewed and fresh CI, then PC fallback on the reviewed base", async () => {
+  const s = blockedSource();
+  s.failed.pull_requests[0].base.sha = sha("1");
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].ci_fix).toBeUndefined();
+  expect(s.latest().base_sha).toBe(base);
+  const queue = () => requests(s.boot().q.db, [repo]);
+  expect(queue()).toEqual([]);
+  expect((await s.step()).reviewVerdict).toBe("ok");
+  expect((await s.step()).direct?.ci?.after).toBe(11);
+  expect(s.writes).toContain("POST issues/23/labels");
+  await s.step();
+  expect(queue()).toEqual([]);
+  expect(s.pr.merged).toBeFalse();
+  s.runs.push(s.run(12, "failure"));
+  expect((await s.step()).message).toBe(pcWait);
+  expect(queue()).toMatchObject([
+    { pr: 23, head: source, base, run: 12, checkIds: [112] },
+  ]);
+  s.runs.push(s.run(13));
+  expect((await s.step()).state).toBe("closing");
+  expect(s.pr.merged).toBeTrue();
+  expect(s.calls).toHaveLength(1);
+});
+
+test("real or unverifiable source failures still request an Opus repair", async () => {
+  for (const kind of [
+    "executed",
+    "public",
+    "missing PR",
+    "different head",
+    "PC",
+    "runner",
+    "other actor",
+  ]) {
+    const s = blockedSource();
+    if (kind === "executed")
+      s.config.hostedJob = { steps: [{ conclusion: "failure" }] };
+    if (kind === "public") Object.assign(s.pr.head.repo, { private: false });
+    if (kind === "missing PR") s.failed.pull_requests = [];
+    if (kind === "different head")
+      s.failed.pull_requests[0].head.sha = sha("4");
+    if (kind === "PC") s.config.hostedJob = { labels: ["stitch-pc-11"] };
+    if (kind === "runner") s.config.hostedJob = { runner_id: 42 };
+    if (kind === "other actor") s.failed.actor.login = "other";
+    await s.boot().tick([repo]);
+    expect(s.calls[0].ci_fix?.source_failures[0].run_id).toBe(11);
+    expect(requests(s.boot().q.db, [repo])).toEqual([]);
+  }
+});
 
 function fallback(local: boolean) {
   const s = sandbox();
@@ -367,19 +471,17 @@ test("PC fallback reserves only its project, even across a worker restart", asyn
   expect(planned).toEqual(["asaichi-coffee", repo]);
 });
 
-test("only an explicit review revives legacy stale PC holds on a different base", async () => {
+test("legacy approved PC holds get one automatic review on a different base", async () => {
   for (const local of [true, false]) {
     const s = fallback(local);
     s.config.base = sha("7");
     s.worker.save(s.waiting, "waiting", "Candidate or inputs stale");
     await s.worker.tick([repo]);
-    expect(s.calls).toHaveLength(0);
-    s.worker.requests.enqueue({ repo, num: 23, sha: source });
     await s.boot().tick([repo]);
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0].ci_fix).toBeUndefined();
     expect(s.latest()).toMatchObject({
-      manual: true,
+      manual: false,
       base_sha: s.config.base,
       previousPC: { run: 11, attempt: 1, base, head: source },
     });

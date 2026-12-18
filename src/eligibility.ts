@@ -78,12 +78,17 @@ const pathExceptions = new Map([
       "src/components/explore/sessions.css",
       // Groups listening events by time gap. Backend review still applies.
       "src/server/explore/sessions.ts",
+      "src/components/archive/ScheduledBackups.tsx",
+      "tests/visual/capture.py",
+      "tests/server/backups.test.ts",
+      "tests/server/fixtures/database.ts",
     ],
   ],
   [
     "asaichi-coffee",
     [
       "apps/frontend/src/features/operations/AdminPage.test.tsx",
+      "apps/frontend/src/features/operations/AdminPage.lazy.test.tsx",
       "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
     ],
   ],
@@ -91,6 +96,11 @@ const pathExceptions = new Map([
 
 export function reviewable(path: string, repo?: Repo) {
   if (repo && pathExceptions.get(repo)?.includes(path)) return true;
+  if (
+    repo === "asaichi-coffee" &&
+    /^specs\/(?:INDEX|\d{4}-\d{2}-\d{2}-[a-z0-9-]+\/spec)\.md$/.test(path)
+  )
+    return true;
   if (backendPath(path) && !repo) return false;
   if (
     /database|backup|restore/i.test(path) &&
@@ -113,6 +123,7 @@ export function reviewable(path: string, repo?: Repo) {
 }
 
 export function allowed(path: string, repo?: Repo) {
+  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
   return reviewable(path, repo) && !/database|backup|restore/i.test(path);
 }
 
@@ -131,25 +142,14 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
 
   let restricted = 0;
   let renamed = 0;
-  let hasBackend = false;
 
   if (files?.length) {
     for (const file of files) {
       if (!reviewable(file.path, repo)) restricted++;
       if (file.renamed) renamed++;
-      if (backendPath(file.path)) hasBackend = true;
     }
     if (restricted > 0) reasons.push("restricted-paths");
     if (renamed > 0) reasons.push("renamed-files");
-    if (
-      complete &&
-      validLines &&
-      lines > maxNonBackendLines &&
-      lines <= maxBatchLines &&
-      !hasBackend
-    ) {
-      reasons.push("too-many-non-backend-lines");
-    }
   }
 
   if (reasons.length) {

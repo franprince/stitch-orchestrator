@@ -280,7 +280,7 @@ addPR(0, 401, now - 18 * minute, "OPEN", true, false, false, "develop", {
 addPR(1, 402, now - 42 * minute, "OPEN", true, false, false, "develop", {
   status: "excluded",
   reasons: ["too-many-files"],
-  files: 38,
+  files: 310,
   lines: 920,
   source: "worker",
 });

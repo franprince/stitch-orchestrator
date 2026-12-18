@@ -1,5 +1,6 @@
 import type { API } from "./github";
 import {
+  filePageSize,
   maxAutoMergeLines,
   maxBatchLines,
   maxSourceFiles,
@@ -14,7 +15,7 @@ import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
 import type { Batch } from "./worker";
-import { matchesUIEdit, reviewedUI, unchangedUIBase } from "./reviewed-ui";
+import { matchesUIEdit, reviewedEdits, unchangedUIBase } from "./reviewed-ui";
 
 export { allowed, reviewable };
 
@@ -104,7 +105,11 @@ export function sourceScope(
 ): SourceScope {
   const limit = sizeLimit(count, lines);
   if (limit) return limit;
-  if (!Array.isArray(files) || files.length !== count)
+  if (
+    !Array.isArray(files) ||
+    files.length !== count ||
+    new Set(files.map((f) => f?.filename)).size !== count
+  )
     return {
       status: "waiting",
       reason: "El listado de archivos de GitHub está incompleto.",
@@ -126,18 +131,13 @@ export function sourceScope(
       revision &&
       (revision.metadataOnly
         ? file.status === "modified" &&
-          reviewedUI(repo, revision)?.path === file.filename
+          reviewedEdits(repo, revision.pr).some((e) => e.path === file.filename)
         : matchesUIEdit(repo, revision, file))
     )
       continue;
     return { status: "sensitive", reason: protectedReason(file.filename) };
   }
   const paths = files.map((f) => f.filename);
-  if (lines > maxAutoMergeLines && !paths.some(backendPath))
-    return {
-      status: "waiting",
-      reason: `Cambia ${lines} líneas. El máximo sin backend es ${maxAutoMergeLines}.`,
-    };
   if (inspectionOnly({ paths, lines }))
     return {
       status: "inspection",
@@ -189,13 +189,47 @@ export async function inspectSource(
         source: "worker",
       }),
     };
-  const files: ChangedFile[] = await api("pulls/" + pr + "/files?per_page=100");
+  const path = "pulls/" + pr + "/files?per_page=" + filePageSize;
+  const files: ChangedFile[] = [];
+  for (let start = 0; start < p.changed_files; start += filePageSize) {
+    const page = await api(
+      start ? path + "&page=" + (start / filePageSize + 1) : path,
+    );
+    if (
+      !Array.isArray(page) ||
+      page.length !== Math.min(filePageSize, p.changed_files - start)
+    )
+      return {
+        status: "waiting",
+        reason: "El listado de archivos de GitHub está incompleto.",
+        eligibility: {
+          status: "waiting",
+          reason: "incomplete-files",
+          source: "worker",
+        },
+      };
+    files.push(...page);
+  }
+  if (p.changed_files > filePageSize) {
+    const current = await api("pulls/" + pr);
+    if (
+      !eligible(current, r, sha) ||
+      current.base.sha !== p.base.sha ||
+      current.head.ref !== p.head.ref ||
+      current.changed_files !== p.changed_files
+    )
+      return {
+        status: "waiting",
+        reason: "El PR cambió mientras se consultaban los archivos.",
+      };
+  }
   const revision = { pr, head_sha: sha };
   const scope = sourceScope(r, p.changed_files, lines, files, revision);
   if (scope.status === "waiting" || scope.status === "sensitive") {
     const validFiles =
       Array.isArray(files) &&
       files.length === p.changed_files &&
+      new Set(files.map((f) => f?.filename)).size === p.changed_files &&
       files.every((f) => typeof f?.filename === "string" && f.filename);
     return {
       ...scope,
@@ -218,8 +252,8 @@ export async function inspectSource(
           },
     };
   }
-  const edit = reviewedUI(r, revision);
-  if (edit && !(await unchangedUIBase(api, edit, p.base.sha)))
+  const paths: string[] = files.map((f) => f.filename);
+  if (!(await unchangedUIBase(api, r, { pr, paths }, p.base.sha)))
     return {
       status: "sensitive",
       reason:
@@ -236,7 +270,6 @@ export async function inspectSource(
         source: "worker",
       }),
     };
-  const paths: string[] = files.map((f) => f.filename);
   return {
     item: {
       pr,

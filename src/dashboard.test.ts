@@ -801,7 +801,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
               mkNode(101, sha("a"), [{ path: "package.json", changeType: "MODIFIED" }], 1, 10),
               mkNode(102, sha("b"), [{ path: ".github/workflows/ci.yml", changeType: "MODIFIED" }], 1, 12),
               mkNode(103, sha("c"), [{ path: "src/migrations/001.sql", changeType: "ADDED" }], 1, 20),
-              mkNode(104, sha("d"), [{ path: "src/a.ts", changeType: "MODIFIED" }], 35, 200),
+              mkNode(104, sha("d"), [{ path: "src/a.ts", changeType: "MODIFIED" }], 305, 200),
               mkNode(105, sha("e"), [{ path: "src/b.ts", changeType: "RENAMED" }], 1, 30),
               mkNode(106, sha("f"), [{ path: "src/clean.ts", changeType: "MODIFIED" }], 1, 40),
             ],
@@ -850,7 +850,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
   expect(byNum.get(104)?.eligibility).toMatchObject({
     status: "excluded",
     reasons: ["too-many-files"],
-    files: 35,
+    files: 305,
     source: "preliminary",
   });
   expect(byNum.get(105)?.eligibility).toMatchObject({
@@ -926,7 +926,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
           "too-many-non-backend-lines",
           "renamed-files",
         ],
-        files: 35,
+        files: 305,
         lines: 2700,
         renamed: 2,
         source: "worker",
@@ -1088,7 +1088,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   expect(api.reason(r201).textContent).toContain("Revisión manual");
   expect(api.reason(r201).textContent).toContain("Ruta restringida");
   expect(api.reason(r202).textContent).toContain("Revisión manual");
-  expect(api.reason(r202).textContent).toContain("Más de 30 archivos · 35 archivos");
+  expect(api.reason(r202).textContent).toContain("Más de 299 archivos · 305 archivos");
   expect(api.reason(r203).textContent).toContain("Esperando lote");
   expect(api.reason(r203).textContent).toContain("Espera de 1 h");
   expect(api.reason(r204).textContent).toContain("Esperando lote");
@@ -1103,7 +1103,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
 
   api.prDetail(r202);
   const detail202 = getEl("detail-content").textContent;
-  expect(detail202).toContain("30 archivos");
+  expect(detail202).toContain("299 archivos");
   expect(detail202).toContain("2500 líneas");
   expect(detail202).toContain("1250 líneas");
   expect(detail202).toContain("renombrados");

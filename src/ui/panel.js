@@ -102,8 +102,10 @@ function fixingCI(batch) {
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
 }
 function batchStage(batch) {
-  if (active.includes(batch.state) && stopped(batch.repo))
+  if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.waitingOnPC)
+    return ["CI en la PC", "blue", "La PC comprueba el bloqueo de GitHub y el worker espera los checks del commit aprobado."];
   if (batch.state === "awaiting" && batch.verdict === "ok")
     return ["Validando base", "blue", "La revisión terminó. El worker comprueba la base y el resultado antes de solicitar CI."];
   if (batch.originalBranch && batch.state === "checking")
@@ -408,7 +410,7 @@ function progress(batch) {
       ? "complete"
       : state === "superseded"
         ? "replaced"
-        : ["hold", "waiting", "retryQueued", "recovering"].includes(state)
+        : !batch.waitingOnPC && ["hold", "waiting", "retryQueued", "recovering"].includes(state)
           ? "stopped"
           : "current";
   const merge = merged ? "complete" : state === "merging" ? "current" : "waiting";
@@ -465,7 +467,7 @@ function prState(r) {
 }
 const exclusionLabels = {
   "restricted-paths": "Ruta restringida",
-  "too-many-files": "Más de 30 archivos",
+  "too-many-files": "Más de 299 archivos",
   "too-many-lines": "Más de 2500 líneas",
   "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
   "renamed-files": "Archivo renombrado",
@@ -494,7 +496,7 @@ function exclusionDetail(code, e) {
       : "Toca una ruta restringida o fuera de los directorios permitidos para agrupación automática.";
   }
   if (code === "too-many-files")
-    return "Supera el máximo de 30 archivos modificados" + (e.files ? " (" + e.files + " archivos)." : ".");
+    return "Supera el máximo de 299 archivos modificados" + (e.files ? " (" + e.files + " archivos)." : ".");
   if (code === "too-many-lines")
     return "Supera el máximo de 2500 líneas modificadas" + (e.lines ? " (" + e.lines + " líneas)." : ".");
   if (code === "too-many-non-backend-lines")

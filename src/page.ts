@@ -214,9 +214,9 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>En <strong>Resumen</strong>, elegí un contador de PRs sin integrar para ver los motivos. En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores filtran la lista. Cada PR aparece en un solo grupo según su versión actual.</p>
   <dl class="guide">
     <dt>Elegible</dt><dd>Puede entrar en un lote. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
-    <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. Solo hay un lote activo por proyecto.</dd>
+    <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. El CI de respaldo en la PC puede continuar mientras otros proyectos usan los turnos disponibles.</dd>
     <dt>Bloqueado</dt><dd>Hay una condición pendiente. El motivo indica qué debe cambiar o qué volverá a comprobar el worker.</dd>
-    <dt>Manual</dt><dd>Requiere intervención para integrar, incluso si ya pasó la revisión.</dd>
+    <dt>Manual</dt><dd>Requiere intervención para integrar. Incluye los cambios de archivos protegidos, los que necesitan inspección y los PRs del propio orquestador.</dd>
     <dt>Cerrado</dt><dd>Se cerró sin integrar y ya no participa en la cola.</dd>
   </dl>
   <p>El panel usa la última sincronización de GitHub y las decisiones del worker. Antes de enviar una revisión se vuelven a comprobar los archivos y el CI. Buscá por motivo o usá <code>#270</code> para buscar un número de PR exacto.</p>

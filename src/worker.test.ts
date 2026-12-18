@@ -56,9 +56,7 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
   expect(
     resultError(batch(), { ...c, parents: [{ sha: "wrong" }] }),
   ).toBeString();
-  expect(
-    resultError(batch(), { ...c, files: c.files.slice(1) }),
-  ).toBeString();
+  expect(resultError(batch(), { ...c, files: c.files.slice(1) })).toBeString();
   expect(
     resultError(batch(), {
       ...c,
@@ -225,7 +223,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
   expect(
     evaluateEligibility({
       repo,
-      fileCount: 31,
+      fileCount: 300,
       lines: 300,
       files: [{ path: "src/a.ts" }],
       complete: false,
@@ -234,7 +232,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
   ).toEqual({
     status: "excluded",
     reasons: ["too-many-files"],
-    files: 31,
+    files: 300,
     lines: 300,
     source: "preliminary",
   });
@@ -256,6 +254,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
     source: "worker",
   });
 
+  // Large non-backend PRs up to 2500 lines are eligible for isolated Opus review
   expect(
     evaluateEligibility({
       repo,
@@ -265,13 +264,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
       complete: true,
       source: "worker",
     }),
-  ).toEqual({
-    status: "excluded",
-    reasons: ["too-many-non-backend-lines"],
-    files: 2,
-    lines: 1251,
-    source: "worker",
-  });
+  ).toEqual({ status: "eligible", source: "worker" });
 
   // Backend PRs are allowed up to 2500 lines
   expect(
@@ -340,7 +333,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
     },
   });
 
-  // 1. Exclusions (restricted-paths, too-many-files, too-many-lines, too-many-non-backend-lines, renamed-files) + solo-wait
+  // 1. Exclusions (restricted-paths, too-many-files, too-many-lines, renamed-files) + solo-wait
   const q1 = new Queue();
   const w1 = new Worker(q1, () => async (path) => {
     if (path.startsWith("pulls?state=open")) {
@@ -348,7 +341,6 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         openPull(10, sha("a"), old),
         openPull(11, sha("b"), old),
         openPull(12, sha("c"), old),
-        openPull(13, sha("d"), old),
         openPull(14, sha("e"), old),
         openPull(15, sha("f"), recent),
       ];
@@ -367,7 +359,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
       return {
         ...openPull(11, sha("b"), old),
         state: "open",
-        changed_files: 35,
+        changed_files: 305,
         additions: 100,
         deletions: 20,
       };
@@ -379,19 +371,6 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 2000,
         deletions: 600,
       };
-    if (path === "pulls/13")
-      return {
-        ...openPull(13, sha("d"), old),
-        state: "open",
-        changed_files: 2,
-        additions: 1300,
-        deletions: 50,
-      };
-    if (path.startsWith("pulls/13/files"))
-      return [
-        { filename: "src/a.ts", patch: "+" },
-        { filename: "src/b.ts", patch: "+" },
-      ];
     if (path === "pulls/14")
       return {
         ...openPull(14, sha("e"), old),
@@ -428,19 +407,13 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
   expect(map1.get(`${repo}:11:${sha("b")}`)).toMatchObject({
     status: "excluded",
     reasons: ["too-many-files"],
-    files: 35,
+    files: 305,
     source: "worker",
   });
   expect(map1.get(`${repo}:12:${sha("c")}`)).toMatchObject({
     status: "excluded",
     reasons: ["too-many-lines"],
     lines: 2600,
-    source: "worker",
-  });
-  expect(map1.get(`${repo}:13:${sha("d")}`)).toMatchObject({
-    status: "excluded",
-    reasons: ["too-many-non-backend-lines"],
-    lines: 1350,
     source: "worker",
   });
   expect(map1.get(`${repo}:14:${sha("e")}`)).toMatchObject({
@@ -601,7 +574,7 @@ test("plan rotates offset across ineligible windows and skips /files when metada
     title: "PR " + (i + 1),
     created_at: "2026-01-01T00:00:00Z",
     draft: false,
-    changed_files: i < 15 ? 50 : 1,
+    changed_files: i < 15 ? 300 : 1,
     additions: 10,
     deletions: 0,
     base: { ref: "develop" },
