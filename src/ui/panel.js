@@ -661,8 +661,8 @@ function renderListPage(groups, result, filtered, unassigned) {
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
 }
-async function fetchListPage(groups, signal) {
-  const res = await fetch(buildListUrl(groups), { cache: "no-store", signal });
+async function fetchListPage(url, signal) {
+  const res = await fetch(url, { cache: "no-store", signal });
   if (res.status === 401) {
     location.replace("/dashboard");
     return null;
@@ -696,14 +696,23 @@ async function displayList(prefetched) {
   $("filters").classList.toggle("filtered", !!labels.length);
   const filtered = Boolean(labels.length || query);
 
+  const listUrl = buildListUrl(groups);
+  const validPrefetched =
+    prefetched &&
+    prefetched.seq === listSeq &&
+    prefetched.groups === groups &&
+    prefetched.url === listUrl
+      ? prefetched.data
+      : undefined;
+
   clearTimeout(searchTimer);
   if (listAbort) {
     listAbort.abort();
     listAbort = null;
   }
   const seq = ++listSeq;
-  if (prefetched) {
-    renderListPage(groups, prefetched, filtered, unassigned);
+  if (validPrefetched) {
+    renderListPage(groups, validPrefetched, filtered, unassigned);
     return;
   }
   if (canUseSnapshotList(groups)) {
@@ -713,7 +722,7 @@ async function displayList(prefetched) {
   const controller = new AbortController();
   listAbort = controller;
   try {
-    const result = await fetchListPage(groups, controller.signal);
+    const result = await fetchListPage(listUrl, controller.signal);
     if (!result || seq !== listSeq) return;
     renderListPage(groups, result, filtered, unassigned);
     if ($("notice").dataset.sync) {
@@ -1477,12 +1486,14 @@ async function refresh() {
     const loops = location.hash === "#loops";
     const groups = overview() && !loose;
     const needList = !releases && !loops && !canUseSnapshotList(groups);
+    const listUrl = needList ? buildListUrl(groups) : null;
+    const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
-    const [res, prefetchedList] = await Promise.all([
+    const [res, prefetchedData] = await Promise.all([
       fetch("/dashboard/data", { cache: "no-store", signal }),
-      needList ? fetchListPage(groups, signal) : Promise.resolve(undefined),
+      needList ? fetchListPage(listUrl, signal) : Promise.resolve(undefined),
     ]);
-    if (res.status === 401 || (needList && prefetchedList === null)) {
+    if (res.status === 401 || (needList && prefetchedData === null)) {
       location.replace("/dashboard");
       return;
     }
@@ -1492,6 +1503,10 @@ async function refresh() {
       location.reload();
       return;
     }
+    const prefetchedList =
+      needList && prefetchedData
+        ? { groups, url: listUrl, seq: listSeqAtStart, data: prefetchedData }
+        : undefined;
     const focused = document.activeElement;
     data = fresh;
     if (location.hash === "#loops") await loopPanel.load();
