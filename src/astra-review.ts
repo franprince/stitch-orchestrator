@@ -1,6 +1,12 @@
 import { decision, primaryInstructions } from "./primary-review";
 
 const model = "gpt-6.3-astra";
+const resolutionInstructions = [
+  primaryInstructions,
+  "Este PR quedó bloqueado. Revisá cómo resolverlo sobre el develop indicado.",
+  "En reason proponé una corrección concreta y mínima dentro de los archivos del PR, con el símbolo y los cambios necesarios. Si no requiere ajustes, justificá por qué.",
+  "La rutina de integración verificará la propuesta antes de aplicarla. No des por corregida una regresión bloqueante.",
+].join("\n");
 const schema = {
   type: "object",
   properties: {
@@ -17,6 +23,7 @@ export async function reviewAstra(
   key: string,
   evidence: string,
   paths: string[],
+  resolve = false,
 ) {
   const start = Date.now();
   const res = await request("https://api.openai.com/v1/responses", {
@@ -32,7 +39,7 @@ export async function reviewAstra(
       store: false,
       tools: [],
       max_output_tokens: 8192,
-      instructions: primaryInstructions,
+      instructions: resolve ? resolutionInstructions : primaryInstructions,
       input: evidence,
       text: {
         format: {
