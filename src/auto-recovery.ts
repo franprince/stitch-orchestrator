@@ -160,7 +160,9 @@ export function recoverable(b: Batch) {
   // A returned commit with a wrong trailer is unusable. A new isolated
   // session has a new batch ID, branch and result, and can run only once.
   if (m === mismatchedSession)
-    return !!b.session && !b.head && !b.pr && !b.reviewVerdict;
+    return (
+      !!b.session && !b.head && !b.pr && !b.previous_pr && !b.reviewVerdict
+    );
   return (
     [
       blockedReview,
@@ -179,6 +181,29 @@ export function recoverable(b: Batch) {
     m.startsWith("Faltan archivos del lote") ||
     m.startsWith("Parche incompleto en ")
   );
+}
+
+// A returned commit with no verifiable session consumes its own retry,
+// even when the bad result was itself an isolation for an unrelated error.
+// Check the same history during planning and again when claiming the slot.
+export function recoveryUsed(
+  parent: Batch,
+  history: Batch[],
+  pr: number,
+  sha: string,
+  freshBase?: string,
+) {
+  const badSession =
+    parent.message === mismatchedSession && includesRevision(parent, pr, sha);
+  return history.some((x) => {
+    if (x.repo !== parent.repo || !includesRevision(x, pr, sha)) return false;
+    if (badSession)
+      return (
+        x.id !== parent.id &&
+        (x.message === mismatchedSession || x.isolatedFrom === parent.id)
+      );
+    return !!x.isolatedFrom && (!freshBase || x.base_sha === freshBase);
+  });
 }
 
 // Isolation and escalation add nothing if Opus already blocked this PR
@@ -256,7 +281,7 @@ async function assess(
   const refresh = base && canRefreshBase(b, sha, base);
   if (
     (base && !refresh) ||
-    prior.some((x) => x.isolatedFrom && (!refresh || x.base_sha === base)) ||
+    recoveryUsed(b, prior, pr, sha, refresh ? base : undefined) ||
     (same && !approvedSibling && !recoverable(b)) ||
     (!same && prior.length)
   )
@@ -280,9 +305,11 @@ async function assess(
     pr,
     sha,
     status: "queued",
-    reason: same
-      ? "Revisión individual sobre develop actualizado."
-      : "Se revisará individualmente el nuevo commit.",
+    reason: !same
+      ? "Se revisará individualmente el nuevo commit."
+      : b.message === mismatchedSession
+        ? "El resultado se descartó. Se revisará el PR con una sesión nueva."
+        : "Revisión individual sobre develop actualizado.",
   };
 }
 

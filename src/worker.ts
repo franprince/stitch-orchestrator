@@ -91,6 +91,7 @@ import {
   integrationReady,
   resolveBatch,
   recoveryState,
+  recoveryUsed,
   recheckExisting,
   sourceCIWaiting,
   unchangedOpusBlock,
@@ -532,24 +533,6 @@ export class Worker {
       )
       .get(...unique);
   }
-  private hasIsolatedRevision(
-    repo: Repo,
-    pr: number,
-    sha: string,
-    base?: string,
-  ) {
-    return this.q.db
-      .query<{ data: string }, [string]>(
-        `SELECT data FROM batches
-         WHERE json_extract(data, '$.repo') = ?
-           AND json_extract(data, '$.isolatedFrom') IS NOT NULL`,
-      )
-      .all(repo)
-      .some((row) => {
-        const x = JSON.parse(row.data) as Batch;
-        return (!base || x.base_sha === base) && includesRevision(x, pr, sha);
-      });
-  }
   save(b: Batch, state: string, msg = "") {
     if (b.state === "waiting" && state !== "waiting") {
       delete b.recovery;
@@ -903,7 +886,8 @@ export class Worker {
       parent &&
       !manual &&
       staleApproval(parent, sha) &&
-      (!refresh || this.hasIsolatedRevision(repo, num, sha, base_sha))
+      (!refresh ||
+        recoveryUsed(parent, this.listForRepos([repo]), num, sha, base_sha))
     )
       return;
     // Only transfer the old run cursor for the identical reviewed branch.
@@ -1019,8 +1003,9 @@ export class Worker {
           ?.error === null
       )
         throw Error("Manual review pending");
-      const repeated = this.hasIsolatedRevision(
-        b.repo,
+      const repeated = recoveryUsed(
+        parent,
+        this.listForRepos([b.repo]),
         item.pr,
         item.head_sha,
         canRefreshBase(parent, item.head_sha, b.base_sha)

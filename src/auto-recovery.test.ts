@@ -181,6 +181,55 @@ test("a mismatched session is discarded and replaced at most once with an indepe
   expect(s.writes).toEqual([]);
 });
 
+test("isolating a failed batch does not consume the one retry for a missing session", async () => {
+  for (const guard of [
+    "fresh",
+    "already retried",
+    "no session",
+    "late",
+    "rejected",
+    "pending CI",
+  ]) {
+    const s = sandbox();
+    s.source(267, "a");
+    const reason = "La sesión de Claude no coincide.";
+    const first = s.original([267], "group");
+    s.worker.save(
+      first,
+      "superseded",
+      guard === "already retried"
+        ? reason
+        : "Archivo inesperado o renombrado en el resultado.",
+    );
+    const b = s.original([267], "individual");
+    b.isolatedFrom = first.id;
+    if (guard === "no session") delete b.session;
+    if (guard === "rejected") s.changes.add(267);
+    if (guard === "pending CI") b.previous_pr = 300;
+    s.worker.save(
+      b,
+      "hold",
+      guard === "late"
+        ? "La sesión del resultado tardío no coincide. Revisar manualmente."
+        : reason,
+    );
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "fresh" ? 1 : 0);
+    if (guard === "fresh") {
+      const next = s.worker.all()[0];
+      expect(next.isolatedFrom).toBe(b.id);
+      expect(next.session).toBe("cse_new");
+      expect(next.reviewVerdict).toBeUndefined();
+      expect(next.head).toBeUndefined();
+      s.worker.save(next, "hold", reason);
+      s.base.sha = hash("d");
+      await s.boot().tick([repo]);
+      expect(s.calls).toHaveLength(1);
+    }
+    expect(s.writes).toEqual([]);
+  }
+});
+
 const failedRun = {
   id: 50182275271,
   run_attempt: 1,
