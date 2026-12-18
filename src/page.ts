@@ -70,12 +70,24 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
     <div class="flex tools">
-      <label class="search flex">${icon("search")}
-        <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote, proyecto o motivo" aria-keyshortcuts="/" autocomplete="off">
+      <div class="search flex">
+        <label class="search-field flex" for="search">${icon("search")}
+          <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote, proyecto o motivo" aria-keyshortcuts="/" autocomplete="off">
+        </label>
         <kbd>/</kbd>
+        <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
+      </div>
+      <label class="sort-picker btn" title="Ordenar">
+        <span class="sort-prefix">Orden:</span>
+        <span id="order-label">Más recientes</span>
+        ${icon("down")}
+        <select id="order" aria-label="Ordenar">
+          <option value="">Más recientes</option>
+          <option value="old">Más antiguos</option>
+        </select>
       </label>
       <details id="filters" class="menu">
-        <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span>Filtros</span></summary>
+        <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span id="filters-label">Filtros</span></summary>
         <div class="popover">
           <label id="batch-filter">Estado del lote
             <select id="stage">
@@ -133,10 +145,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               </select>
             </label>
           </div>
-          <label>Orden
-            <select id="order"><option value="">Más recientes</option><option value="old">Más antiguos</option></select>
-          </label>
-          <button class="text-link" id="reset">Limpiar filtros</button>
+          <button class="text-link" id="reset" type="button">Limpiar filtros</button>
         </div>
       </details>
     </div>
@@ -161,7 +170,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     </summary>
     <div id="turns"></div>
   </details>
-  <div class="flex" id="filter-bar" hidden><span id="filter-label"></span><button class="text-link" id="clear">Ver todos ${icon("close")}</button></div>
+  <div class="flex" id="filter-bar" hidden><div class="filter-chips flex" id="filter-chips"></div><button class="text-link" id="clear" type="button">Limpiar filtros</button></div>
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
@@ -286,7 +295,6 @@ export function dashboardPage(
       <div id="summary" aria-label="Actividad del proyecto" role="group" hidden>
         <div>
           <button id="open-pr"></button>
-          <button id="unassigned"></button>
           <button id="integrated-pr" title="Ver PRs integrados"></button>
         </div>
         <div>
