@@ -62,7 +62,7 @@ h1 { font-size: 31px; letter-spacing: -.047em }
 #refresh .icon { width: 15px; height: 15px }
 #refresh:hover, #refresh[aria-busy] { color: white }
 #refresh.stale-sync { color: var(--orange) }
-#refresh[aria-busy] .icon { animation: spin .55s linear }
+#refresh[aria-busy] .icon { animation: spin .55s linear infinite }
 .hero .actions { gap: 12px }
 .picker { max-width: min(38vw, 300px); position: relative; background: #222236ea; border-color: #47475f; gap: 9px; font-weight: 500 }
 .picker .icon:first-child { color: #d2cbee }
@@ -312,6 +312,7 @@ body:has(dialog[open]) { overflow: hidden }
 .release-notes ul { padding-left: 20px; margin: 10px 0 18px }
 .release-notes details { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; font-size: 13px }
 .release-notes summary { cursor: pointer; font-weight: 600 }
+.release-notes-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-top: 8px }
 dialog h2 { font-size: 22px; margin: 0 26px 18px 0 }
 dialog h3 { margin-block: 24px 10px }
 dialog p { margin-top: 10px; line-height: 1.65; color: var(--soft) }
@@ -451,8 +452,9 @@ code { color: #c9b7ff; font-size: .98em }
 .input-pr span { display: block; margin-top: 6px; font-size: 12px }
 dialog .orange { color: var(--orange) }
 dialog .pink { color: var(--pink) }
-#notice { background: #142925; color: var(--green); padding: 13px 40px 13px 16px; border-radius: 12px; position: relative }
+#notice { background: #142925; color: var(--green); padding: 13px 52px 13px 16px; border-radius: 12px; position: relative; flex-wrap: wrap }
 #notice .dismiss { top: 50%; transform: translateY(-50%) }
+#notice .notice-action { flex: none; margin-left: auto; color: inherit; text-decoration: underline; text-underline-offset: 2px }
 #notice.bad { color: var(--orange); background: #302024 }
 
 @media (max-width: 1210px) {
