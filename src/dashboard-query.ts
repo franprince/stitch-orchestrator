@@ -117,7 +117,7 @@ function verdictKey(
   b: BaseBatchSummary | BatchSummary | undefined,
   item: { primary?: { verdict?: string } } | undefined,
 ): string {
-  if (b?.cli && item) {
+  if ((b?.cli || b?.cloud) && item) {
     return (
       item.primary?.verdict || (b.state === "awaiting" ? "pending" : "unknown")
     );
@@ -129,6 +129,7 @@ function matchesReview(
   b: BaseBatchSummary | BatchSummary | undefined,
   item:
     | {
+        codexReview?: string;
         classification?: { level?: string };
         preliminary?: { level?: string };
         primary?: { model?: string; verdict?: string };
@@ -136,12 +137,13 @@ function matchesReview(
     | undefined,
   filters: { model: string; verdict: string; level: string },
 ): boolean {
-  if (
-    filters.model &&
-    ((b?.cli ? item?.primary?.model : b?.review?.model) || "unknown") !==
-      filters.model
-  )
-    return false;
+  const reviewer =
+    !b && item?.codexReview
+      ? "codex"
+      : b?.cli || b?.cloud
+        ? item?.primary?.model
+        : b?.review?.model;
+  if (filters.model && (reviewer || "unknown") !== filters.model) return false;
   if (filters.verdict && verdictKey(b, item) !== filters.verdict) return false;
   return (
     !filters.level ||
