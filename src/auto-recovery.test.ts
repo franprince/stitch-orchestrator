@@ -69,6 +69,8 @@ function sandbox(r = repo) {
     if (path.startsWith("pulls?"))
       return [...prs.values()].filter((p) => p.state === "open");
     if (path === "branches/develop") return { commit: base };
+    if (path.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (path.startsWith("actions/runs?"))
       return { total_count: runs.length, workflow_runs: runs };
     if (path.startsWith("git/matching-refs/")) return [];
@@ -189,6 +191,7 @@ function returnedCommit(
   failed = hash("a"),
 ) {
   const api = worker.client(repo);
+  const descriptions: string[] = [];
   worker.client = () => async (path, method, data) => {
     if (path.startsWith("git/matching-refs/"))
       return [
@@ -204,20 +207,29 @@ function returnedCommit(
             " ok\nClaude-Session: https://claude.ai/code/session_new",
         },
         parents: [{ sha: b.base_sha }],
-        files: [{ filename: "src/app.ts", patch }],
+        files: [{ filename: "src/app.ts", patch, additions: 1, deletions: 1 }],
         stats: { total: 15 },
       };
     if (path.startsWith("compare/" + b.base_sha + "..." + failed))
       return {
         base_commit: { sha: b.base_sha },
         files: [
-          { filename: "src/app.ts", patch: "@@ -1 +1 @@\n-old\n+broken" },
+          {
+            filename: "src/app.ts",
+            patch: "@@ -1 +1 @@\n-old\n+broken",
+            additions: 1,
+            deletions: 1,
+          },
         ],
       };
     if (path.startsWith("pulls?state=all")) return [];
-    if (path === "pulls" && method === "POST") return { number: 277 };
+    if (path === "pulls" && method === "POST") {
+      descriptions.push((data as { body: string }).body);
+      return { number: 277 };
+    }
     return api(path, method, data);
   };
+  return descriptions;
 }
 
 function checkingBatch(conclusion: "failure" | "success") {
@@ -265,6 +277,53 @@ function checkingBatch(conclusion: "failure" | "success") {
   return fixture;
 }
 
+test("an unrelated active batch permits a manual review, recovery or CI retry but never a duplicate", async () => {
+  const other = "spoty-stats";
+  for (const mode of ["manual", "recovery", "retry"]) {
+    const { worker, calls, source, original, writes } =
+      mode === "retry" ? checkingBatch("failure") : sandbox();
+    if (mode === "retry") await worker.tick([repo]);
+    else {
+      source(254, "a", ["src/server/stats.ts"]);
+      if (mode === "manual")
+        worker.requests.enqueue({ repo, num: 254, sha: hash("a") });
+      else original([254]);
+    }
+    worker.save(
+      {
+        id: "other",
+        repo: other,
+        state: "awaiting",
+        items: [],
+        attempt: 1,
+        started: Date.now(),
+        base_sha: hash("d"),
+      },
+      "awaiting",
+    );
+    const projects = [repo, other];
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=0&limit=12&parallelBatches=1"),
+      projects,
+    );
+    await worker.tick(projects);
+    expect(calls).toHaveLength(0);
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=1&limit=12&parallelBatches=2"),
+      projects,
+    );
+    await worker.tick(projects);
+    await worker.tick(projects);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].items[0].pr).toBe(254);
+    expect(calls[0].attempt).toBe(mode === "retry" ? 2 : 1);
+    expect(worker.budget(projects).activeRepos.sort()).toEqual(
+      [...projects].sort(),
+    );
+    expect(writes).toEqual([]);
+  }
+});
+
 test("a failed integration requests one correction and rejects a resubmitted patch", async () => {
   const { worker, calls, writes } = checkingBatch("failure");
   await worker.tick([repo]);
@@ -309,15 +368,20 @@ test("an unchanged repair cannot open a PR and a corrected one must still pass C
     runs.push(failedRun);
     await worker.tick([repo]);
     const [b] = worker.all();
-    returnedCommit(
+    const descriptions = returnedCommit(
       worker,
       b,
       "@@ -2 +2 @@\n-old\n+" + (changed ? "fixed" : "broken"),
     );
     await worker.step(b);
     expect(calls).toHaveLength(1);
+    expect(calls[0].integration_notes).toContain("Stitch-Note:");
     expect(b.state).toBe(changed ? "checking" : "hold");
     expect(b.pr).toBe(changed ? 277 : undefined);
+    if (changed) {
+      expect(descriptions[0]).toContain("/actions/runs/50182275271/attempts/1");
+      expect(descriptions[0]).toContain("Se ajustó el parche original");
+    } else expect(descriptions).toEqual([]);
     if (!changed) expect(b.reviewVerdict).not.toBe("ok");
   }
 });
@@ -459,6 +523,30 @@ test("retry a superseded CI attempt with a new practice UI revision but never re
   expect(calls).toHaveLength(1);
   expect(calls[0].items).toEqual([{ pr: 250, head_sha: hash("b") }]);
   expect(calls[0].previous_pr).toBeUndefined();
+});
+test("Nihongo #270 can enter a batch without exposing other session files", async () => {
+  const path = "src/components/game/session-summary-card.tsx";
+  const { worker, source } = sandbox();
+  const pr = source(270, "a", [path, "src/hooks/use-game-focus-handoff.ts"]);
+  pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  Object.assign(pr, { mergeable: false, mergeable_state: "dirty" });
+  expect((await worker.plan(repo))?.items).toMatchObject([
+    { pr: 270, conflict: true },
+  ]);
+  for (const other of [
+    "spoty-stats",
+    "asaichi-coffee",
+    "brave-video-downloader",
+    undefined,
+  ])
+    expect(allowed(path, other)).toBeFalse();
+  for (const file of [
+    "src/server/session-summary-card.tsx",
+    "src/components/game/session-summary-card.ts",
+    "src/components/game/session-secret.tsx",
+    "src/components/game/sessions/token.ts",
+  ])
+    expect(allowed(file, repo)).toBeFalse();
 });
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";
