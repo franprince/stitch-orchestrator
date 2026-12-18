@@ -6,6 +6,7 @@ import { Metrics, classify, batchSummaries } from "./metrics";
 import { processingFor } from "./processing";
 import { preliminaryWith } from "./review-report";
 import { reviewTarget } from "./review-requests";
+import { BlockResolutions } from "./block-resolution";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, loginPage } from "./page";
@@ -28,6 +29,7 @@ export class Dashboard {
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
   }
   metrics: Metrics;
+  private resolutions: BlockResolutions;
   readonly codex: OrchestratorReviews;
   constructor(
     public worker: Worker,
@@ -38,10 +40,11 @@ export class Dashboard {
     public batchRepos: Repo[] = repos,
   ) {
     this.metrics = new Metrics(worker.q.db);
+    this.resolutions = new BlockResolutions(worker, this.metrics);
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
   }
   private reviewRows(history: Batch[], repos: Repo[]) {
-    const rows = this.metrics.rows().filter((r) => repos.includes(r.repo));
+    const rows = this.metrics.rowsForRepos(repos);
     const controls = this.worker.controls;
     const { paused, caps } = controls.read();
     const action = (row: ReturnType<typeof classify>[number]) => {
@@ -80,12 +83,16 @@ export class Dashboard {
         !controls.stopped(ownRepo);
       return {
         ...row,
+        resolution:
+          this.batchRepos.includes(row.repo) && row.repo !== ownRepo
+            ? this.resolutions.action(history, row)
+            : undefined,
         reviewAction: active ? action(row) : undefined,
         canMerge,
       };
     });
   }
-  requestReview(form: URLSearchParams) {
+  private reviewInput(form: URLSearchParams) {
     const repo = form.get("repo") ?? "";
     const num = form.get("pr") ?? "";
     const sha = form.get("sha") ?? "";
@@ -97,9 +104,15 @@ export class Dashboard {
       !Number.isSafeInteger(Number(num)) ||
       !/^[a-f0-9]{40}$/.test(sha)
     )
-      return "invalid";
-    const row = this.reviewRows(this.worker.all(), [repo]).find(
-      (r) => r.repo === repo && r.num === Number(num) && r.sha === sha,
+      return;
+    return { repo, num: Number(num), sha };
+  }
+  requestReview(form: URLSearchParams) {
+    const input = this.reviewInput(form);
+    if (!input) return "invalid";
+    const { repo, num, sha } = input;
+    const row = this.reviewRows(this.worker.listForRepos([repo]), [repo]).find(
+      (r) => r.repo === repo && r.num === num && r.sha === sha,
     );
     if (
       row?.reviewAction?.status !== "ready" ||
@@ -107,6 +120,17 @@ export class Dashboard {
     )
       return "stale";
     return this.worker.requests.enqueue(row) ? "queued" : "stale";
+  }
+  async resolveBlock(form: URLSearchParams, authorized: () => boolean) {
+    const input = this.reviewInput(form);
+    if (!input) return "invalid";
+    const { repo, num, sha } = input;
+    const history = this.worker.listForRepos([repo]);
+    const row = classify(this.metrics.rowsForRepos([repo]), history).find(
+      (r) => r.repo === repo && r.num === num && r.sha === sha,
+    );
+    if (!row) return "stale";
+    return this.resolutions.resolve(history, row, form, authorized);
   }
   async orchestratorAction(
     action: "review" | "merge",
@@ -165,10 +189,9 @@ export class Dashboard {
     // GitHub also syncs Loop projects outside the worker's allowlist.
     const prRepos = this.scopes;
     const enabled = new Set<string>(this.repos);
-    const recent = this.releases.list().filter((r) => enabled.has(r.repo));
     // A busy project should not hide another project's most recent release.
-    const releases = this.repos
-      .flatMap((repo) => recent.filter((r) => r.repo === repo).slice(0, 12))
+    const releases = this.releases
+      .listRecentPerRepo(this.repos, 12)
       .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
     const selectors = this.batchRepos
@@ -185,7 +208,10 @@ export class Dashboard {
       quota,
       stopped,
       worker: this.worker,
-      publishing: recent.filter(publishing).map((r) => r.repo),
+      publishing: this.releases
+        .listActive(this.repos)
+        .filter(publishing)
+        .map((r) => r.repo),
     });
     return {
       prRepos,
@@ -314,6 +340,10 @@ export class Dashboard {
       return respond("", 403);
     const form = new URLSearchParams(await req.text());
     if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
+    const authorized = () =>
+      this.sessions.get(sid) === session &&
+      session.expires > Date.now() &&
+      form.get("csrf") === session.csrf;
     if (
       path === "/dashboard/codex-review" ||
       path === "/dashboard/orchestrator-merge"
@@ -321,10 +351,7 @@ export class Dashboard {
       const response = await this.orchestratorAction(
         path === "/dashboard/orchestrator-merge" ? "merge" : "review",
         form,
-        () =>
-          this.sessions.get(sid) === session &&
-          session.expires > Date.now() &&
-          form.get("csrf") === session.csrf,
+        authorized,
       );
       if (response.result === "invalid") return respond("", 400);
       if (response.result === "stale") return respond("", 409);
@@ -333,12 +360,15 @@ export class Dashboard {
       headers.set("Content-Type", "application/json; charset=utf-8");
       return Response.json({ ...response, csrf: session.csrf }, { headers });
     }
-    if (path === "/dashboard/review") {
-      const result = this.requestReview(form);
+    if (path === "/dashboard/review" || path === "/dashboard/resolve") {
+      const result =
+        path === "/dashboard/review"
+          ? this.requestReview(form)
+          : await this.resolveBlock(form, authorized);
       if (result === "invalid") return respond("", 400);
       if (result === "stale") return respond("", 409);
       session.csrf = random();
-      this.wake();
+      if (result === "queued" || result === "resumed") this.wake();
       headers.set("Content-Type", "application/json; charset=utf-8");
       return Response.json({ result, csrf: session.csrf }, { headers });
     }
