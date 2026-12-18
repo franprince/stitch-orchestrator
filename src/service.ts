@@ -16,7 +16,7 @@ import {
 import { mkdirSync } from "node:fs";
 import { Queue, targets, builtins, type Repo } from "./queue";
 import { Worker } from "./worker";
-import { Releases } from "./releases";
+import { Releases, publishing } from "./releases";
 const [cmd, repo, version] = Bun.argv.slice(2);
 const dir = process.env.DATA_DIR || "./data";
 mkdirSync(dir, { recursive: true });
@@ -218,15 +218,11 @@ if (cmd === "release") {
             releaseRepos.includes(x.repo) &&
             !stopped(x.repo),
         );
-        const publishing = new Set(
-          current
-            .filter((x) =>
-              ["creating", "checking", "merging"].includes(x.state),
-            )
-            .map((x) => x.repo),
+        const publishingRepos = new Set(
+          current.filter(publishing).map((x) => x.repo),
         );
         await worker.tick(
-          batches.filter((r) => !publishing.has(r)),
+          batches.filter((r) => !publishingRepos.has(r)),
           batches,
         );
         panel.lastTick = Date.now();

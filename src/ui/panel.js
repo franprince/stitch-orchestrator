@@ -85,6 +85,10 @@ function fixingCI(batch) {
     (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"));
 }
 function batchStage(batch) {
+  if (batch.originalBranch && batch.state === "checking")
+    return ["Validando CI", "blue", "Los checks y el merge se verifican en el PR original."];
+  if (batch.originalBranch && batch.state === "closing")
+    return ["Confirmando merge", "blue", "Esperando la confirmación del merge del PR original en develop."];
   if (fixingCI(batch))
     return ["Corrigiendo CI", "orange", "Opus está preparando una corrección. El nuevo commit debe pasar el CI de integración."];
   return stages[batch.state] || [batch.state, "muted"];
@@ -196,7 +200,8 @@ function githubReview(r) {
   if (r.codexReview && !r.githubReviewed) return "Sin review formal";
   return r.githubReviewed ? "Revisado sin decisión registrada" : "Sin revisión registrada";
 }
-const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && i.sha === r.sha) : r);
+const matchesRevision = (i, sha) => i.sha === sha || (i.finalSha && i.finalSha === sha);
+const itemFor = (b, r) => (b ? b.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r);
 const releaseStates = {
   done: ["Desplegada", "green"],
   blocked: ["Bloqueada", "orange"],
@@ -583,7 +588,7 @@ function join(count) {
 }
 function sourceLabel(batch, item) {
   const row = byPR.get(key(batch.repo, item.pr));
-  const changed = row && row.sha !== item.sha;
+  const changed = row && !matchesRevision(item, row.sha);
   return { changed, label: changed ? "Versión anterior" : row?.title || item.sha.slice(0, 7) };
 }
 function source(batch, item) {
@@ -631,7 +636,7 @@ function pipeline(batch) {
   const { pr } = batch;
   const claude = div("node claude", modelLabel(batch), verdictLabel(batch));
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
-  if (pr) integration.title = "Abrir PR de integración #" + pr;
+  if (pr) integration.title = (batch.originalBranch ? "Abrir PR original #" : "Abrir PR de integración #") + pr;
   const check = div("node ci " + ci, integration, nodeStatus(ci));
   const destination = div("node branch " + merge, icon("branch"), "develop");
   return div(
@@ -679,14 +684,6 @@ function prState(r) {
   if (r.conflict) return ["Con conflictos", "orange", "conflict"];
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
-function reason(r) {
-  if (outsideWorker(r.repo) && r.integrated) return "En " + r.base;
-  if (outsideWorker(r.repo)) return "Merge manual";
-  if (r.base !== "develop") return "Destino " + r.base;
-  if (r.draft) return "Borrador";
-  if (!data.batchRepos.includes(r.repo)) return "Lotes desactivados";
-  return r.state === "OPEN" ? "Sin lote" : "Sin asociación";
-}
 function prRow(r) {
   const b = byBatch.get(r.batchId);
   const title = link(r.repo, r.num, r.title);
@@ -702,7 +699,11 @@ function prRow(r) {
     const signal = span("github-review", "GitHub · " + githubReview(r) + (r.codexReview && !outsideWorker(r.repo) ? " · Codex · " + codexStates[r.codexReview] : ""));
     info.append(signal);
   }
-  let association = r.canMerge ? mergeAction(r) : span("muted", reason(r));
+  if (r.processing) {
+    review.className = "pr-review-inline flex";
+    info.append(review);
+  }
+  let association = r.canMerge ? mergeAction(r) : span("muted", r.integrated ? "En " + r.base : "Sin lote");
   if (b) {
     const others = otherPRs(b, r.num);
     association = button(
@@ -710,10 +711,11 @@ function prRow(r) {
       "Ver lote " + b.id.slice(0, 7),
       () => batchDetail(b),
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
-      span("", (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
+      span("", b.originalBranch ? "Individual · PR original" : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
   }
-  const group = div("pr-assignment", association);
+  const group = div("pr-assignment");
+  if (b || r.canMerge || !r.reviewAction) group.append(association);
   if (r.reviewAction) group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
@@ -721,7 +723,7 @@ function prRow(r) {
     "pr-row",
     div("flex", span("project-icon " + r.repo, icon(r.repo)), info),
     state,
-    review,
+    r.processing ? processingInfo(r) : review,
     group,
     time(r.updated),
     more,
@@ -753,7 +755,7 @@ function batchMatches(b, query) {
   const terms = [b.repo, b.id, b.review?.model, b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
   for (const i of b.items) {
     const r = byPR.get(key(b.repo, i.pr));
-    terms.push("#" + i.pr, i.sha, i.primary?.model, r?.sha === i.sha ? r.title : "");
+    terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
   }
   return terms.join(" ").toLowerCase().includes(query);
 }
@@ -770,9 +772,10 @@ function prMatches(r, query) {
   if (review === "pending" ? r.reviewed || r.rejected : review && !r[review]) return false;
   if (/^#?\d{1,6}$/.test(query)) {
     const number = Number(query.replace("#", ""));
-    return r.num === number || r.batch === number;
+    if (r.num === number || r.batch === number) return true;
+    return !query.startsWith("#") && r.processing?.reason.match(/\d+/g)?.includes(query);
   }
-  return [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch]
+  return [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch, r.processing?.reason]
     .join(" ")
     .toLowerCase()
     .includes(query);
@@ -825,6 +828,7 @@ function emptyList(groups, filtered, unassigned, otherCount) {
 const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
 function resetFilters() {
   category = "";
+  processingFilter = "";
   page = 0;
   for (const id of [...filterKeys, "search"]) $(id).value = "";
   updatePressed();
@@ -858,6 +862,7 @@ function prList(rows, integrated) {
 function displayList() {
   const groups = overview() && !loose;
   const integrated = location.hash === integratedHash;
+  $("search").placeholder = groups || integrated ? "Buscar PR o lote" : "Buscar PR o motivo";
   const all = data.rows.filter(selectedRepo);
   const ungrouped = all.filter((r) => openPR(r) && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
@@ -875,6 +880,7 @@ function displayList() {
   const query = $("search").value.trim().toLowerCase();
   const labels = filterKeys.filter((id) => $(id).value).map((id) => $(id).selectedOptions[0].text);
   if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
+  if (processingFilter) labels.push(processingStates[processingFilter][1]);
   $("filter-bar").hidden = !labels.length;
   $("filter-label").textContent = labels.join(" · ");
   $("filters").classList.toggle("filtered", !!labels.length);
@@ -883,7 +889,10 @@ function displayList() {
   const filtered = groups
     ? (history ? data.batches : currentBatches).filter((b) => selectedRepo(b) && batchMatches(b, query))
     : (loose ? ungrouped : all).filter((r) => prMatches(r, query));
-  const results = overview() ? filtered : prList(filtered, integrated);
+  const list = overview() ? filtered : prList(filtered, integrated);
+  $("processing").hidden = integrated;
+  if (!integrated) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
+  const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
   if ($("order").value) results.reverse();
   const size = groups ? 6 : 10;
   const total = results.length,
@@ -892,15 +901,16 @@ function displayList() {
   const start = page * size;
   const headers = groups
     ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
-    : ["Pull request", "Estado", "Revisión", outsideWorker($("repo").value) ? "Acciones" : "Agrupación", "Actualizado"];
+    : ["Pull request", "GitHub", integrated ? "Revisión" : "Procesamiento", outsideWorker($("repo").value) ? "Acciones" : "Lote y acciones", "Actualizado"];
   const labelsRow = headers.map((h) => span("", h));
   if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
-  else
+  else if (integrated)
     labelsRow[2] = div("pr-review", span("", "Clasificación"), span("", "Modelo"), span("", "Veredicto"));
+  else labelsRow[2].className = "processing-heading";
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = results.slice(start, start + size).map(groups ? batchRow : prRow);
   $("list").replaceChildren(
-    ...(total ? [head, ...rows] : [emptyList(groups, labels.length || query, ungrouped.length, filtered.length)]),
+    ...(total ? [head, ...rows] : [emptyList(groups, labels.length || query, ungrouped.length, processingFilter ? 0 : filtered.length)]),
   );
   $("count").textContent = total
     ? start +
@@ -949,7 +959,7 @@ function batchDetail(b) {
   }
   for (const item of b.items) {
     const r = byPR.get(key(b.repo, item.pr));
-    const current = r && r.sha === item.sha;
+    const current = r && matchesRevision(item, r.sha);
     const sourceName = "#" + item.pr + (current ? " · " + r.title : "");
     const info = div(
       "input-pr",
@@ -961,6 +971,11 @@ function batchDetail(b) {
       ),
     );
     if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
+    if (item.finalSha) {
+      const fix = link(b.repo, item.pr, "Corrección para CI · " + item.finalSha.slice(0, 7), icon("external"));
+      fix.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/commit/" + item.finalSha;
+      info.append(fix);
+    }
     if (item.failedRun) {
       const run = link(b.repo, item.pr, "Ver fallo de CI del PR de origen", icon("external"));
       run.href = "https://github.com/franprince/" + githubRepo(b.repo) + "/actions/runs/" + item.failedRun;
@@ -991,6 +1006,7 @@ function batchDetail(b) {
       if (next) info.append(batchLink(next, "Ver intento de #" + item.pr));
     }
     if (current && r.batchId === b.id) {
+      if (r.processing) info.append(processingInfo(r));
       if (r.conflict) info.append(el("p", "orange", "Con conflictos · base " + r.base));
       if (r.reviewAction) info.append(reviewAction(r));
     }
@@ -1000,11 +1016,11 @@ function batchDetail(b) {
     "integration",
     el("h3", "", "Integración"),
     fields(
-      ["PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
+      [b.originalBranch ? "PR original" : "PR de integración", b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear"],
       ["Destino", "develop · squash"],
       ["Inicio", date(b.started)],
       ["Intento", b.attempt + " de 2"],
-      ["Rama", "claude/stitch-" + b.id],
+      ["Rama", b.originalBranch || "claude/stitch-" + b.id],
       ...(b.review
         ? [
             [
@@ -1021,8 +1037,9 @@ function batchDetail(b) {
     ),
   );
   content.push(div("map-details", originals, integration));
-  const previous = b.previous_pr && data.batches.find((a) => a.repo === b.repo && a.pr === b.previous_pr);
-  const next = b.pr && data.batches.find((a) => a.repo === b.repo && a.previous_pr === b.pr);
+  const index = data.batches.findIndex((a) => a.id === b.id);
+  const previous = b.previous_pr && data.batches.find((a, i) => i > index && a.repo === b.repo && a.pr === b.previous_pr);
+  const next = b.pr && data.batches.findLast((a, i) => i < index && a.repo === b.repo && a.previous_pr === b.pr);
   const parent = byBatch.get(b.isolatedFrom);
   if (parent) content.push(batchLink(parent, "Lote de origen"));
   if (previous) content.push(batchLink(previous, "Intento anterior"));
@@ -1095,7 +1112,7 @@ function confirmMerge(r) {
       if (submit.isConnected) $("detail").close();
       const current = byPR.get(key(r.repo, r.num));
       if (current?.sha === r.sha)
-        Object.assign(current, { state: "MERGED", integrated: true, canMerge: false, updated: new Date().toISOString() });
+        Object.assign(current, { state: "MERGED", integrated: true, processing: undefined, reviewAction: undefined, canMerge: false, updated: new Date().toISOString() });
       display();
       notice(pr + " integrado en develop · " + commit.slice(0, 7));
     } catch {
@@ -1163,6 +1180,7 @@ function confirmReview(r) {
         : { status: "queued" };
       if (send.isConnected) $("detail").close();
       display();
+      void refresh();
       if (result === "unknown")
         notice("Envío sin confirmar para " + pr + ". Revisá el PR en GitHub. Stitch no repetirá el pedido.", true);
       else if (codex)
@@ -1192,6 +1210,7 @@ function prDetail(r) {
   const detail = item?.classification ?? r.preliminary;
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
+    ...(r.processing ? [processingInfo(r)] : []),
     fields(
       ["Estado", badge(prState(r))],
       ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
@@ -1225,17 +1244,7 @@ function prDetail(r) {
           "Stitch estima la clasificación a partir de los archivos y cambios que informa GitHub. El worker la confirma al revisar el diff completo.",
         ),
       );
-    const why =
-      r.base !== "develop"
-        ? "Stitch solo agrupa PRs que apuntan a develop."
-        : r.draft
-          ? "Stitch omite los borradores."
-          : !data.batchRepos.includes(r.repo)
-            ? "El procesamiento de lotes está desactivado para este proyecto."
-            : r.state === "OPEN"
-              ? batchRule()
-              : "";
-    content.push(el("p", "", "No hay lote asociado a este SHA. " + why));
+    if (r.processing?.status === "eligible") content.push(el("p", "", batchRule()));
   }
   for (const b of data.batches) {
     if (b.repo !== r.repo) continue;
@@ -1244,7 +1253,7 @@ function prDetail(r) {
       content.push(
         batchLink(
           b,
-          b.id === r.batchId ? "Lote" : item.sha !== r.sha ? "Versión anterior" : "Intento anterior",
+          b.id === r.batchId ? "Lote" : !matchesRevision(item, r.sha) ? "Versión anterior" : "Intento anterior",
         ),
       );
   }
@@ -1437,12 +1446,12 @@ function reviewControls() {
     setting("parallelBatches", "Lotes simultáneos", "", activeRepos.length + " en curso · 1 por repo"),
     setting("batchSize", "Máximo de PRs por lote", "", "Solo PRs compatibles"),
   );
+  const capacityNote = el("p", "settings-note");
+  capacityNote.setAttribute("aria-live", "polite");
   form.append(
     el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
     capacity,
-    el("p", "settings-note", loops
-      ? "Stitch inicia tareas de la cola local. El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa."
-      : "El worker revisa un lote por proyecto. Bajar los límites deja terminar el trabajo en curso."),
+    capacityNote,
     el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
     div("settings-grid",
       setting("busySeconds", "Con trabajo", "s", "Entre ciclos del worker"),
@@ -1466,7 +1475,14 @@ function reviewControls() {
   const hint = el("p", "limit-hint");
   hint.setAttribute("aria-live", "polite");
   const calculate = () => {
-    const { busySeconds, idleSeconds } = form.elements;
+    const { busySeconds, idleSeconds, loopLimit } = form.elements;
+    const waiting = loops && loopLimit.validity.valid ? loops.active - loopLimit.valueAsNumber + 1 : 0;
+    const note = waiting > 0
+      ? "Con este límite, la cola local espera a que " +
+        (waiting === 1 ? "termine una tarea" : "terminen " + waiting + " tareas") + " de Stitch."
+      : loops ? "El límite de Stitch regula los nuevos envíos de la cola local." : "";
+    capacityNote.textContent = (note ? note + " " : "") +
+      "El worker revisa un lote por proyecto. Si bajás los límites, el trabajo en curso continúa.";
     idleSeconds.setCustomValidity(idleSeconds.valueAsNumber < busySeconds.valueAsNumber
       ? "La espera en reposo debe ser igual o mayor que la espera con trabajo." : "");
     const left = global.valueAsNumber - used;
@@ -1710,6 +1726,7 @@ $("next").onclick = () => paginate(1);
 window.onhashchange = ({ oldURL }) => {
   if (section() === "#prs" && section(new URL(oldURL).hash) === "#prs") {
     page = 0;
+    processingFilter = "";
     $("state").value = "";
     if (location.hash === integratedHash && category === "open") category = "";
     updatePressed();
@@ -1720,6 +1737,8 @@ window.onhashchange = ({ oldURL }) => {
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
   category = filter;
+  processingFilter = requestedProcessing;
+  requestedProcessing = "";
   loose = false;
   display();
   window.scrollTo(0, 0);

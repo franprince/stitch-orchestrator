@@ -3,12 +3,13 @@ import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
 import { Metrics, classify, batchSummaries } from "./metrics";
+import { processingFor } from "./processing";
 import { preliminaryWith } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, loginPage } from "./page";
-import type { Releases } from "./releases";
+import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
 import type { OnboardingStatus } from "./reasons";
@@ -46,6 +47,8 @@ export class Dashboard {
     const action = (row: ReturnType<typeof classify>[number]) => {
       if (row.repo === ownRepo) return this.codex.action(row);
       if (!this.batchRepos.includes(row.repo)) return;
+      if (row.scope?.status === "sensitive" || row.scope?.status === "waiting")
+        return;
       const target = reviewTarget(history, row);
       if (!target) return;
       const request = this.worker.requests.get(row);
@@ -172,19 +175,33 @@ export class Dashboard {
       .filter((repo) => this.worker.selectors.configured(repo))
       .map((repo) => this.worker.selectors.view(repo));
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
+    const quota = this.worker.budget(this.batchRepos);
+    const stopped = this.worker.controls
+      .stops()
+      .filter((s) => s === "*" || prRepos.includes(s));
+    const processing = processingFor({
+      history,
+      batchRepos: this.batchRepos,
+      quota,
+      stopped,
+      worker: this.worker,
+      publishing: recent.filter(publishing).map((r) => r.repo),
+    });
     return {
       prRepos,
-      rows: this.reviewRows(history, prRepos).map((row) => ({
-        ...row,
-        preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-      })),
+      rows: this.reviewRows(history, prRepos).map((row) => {
+        const { scope, ...view } = row;
+        return {
+          ...view,
+          processing: processing(row),
+          preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+        };
+      }),
       batches: batchSummaries(history),
       batchRepos: this.batchRepos,
       selectors,
-      quota: this.worker.budget(this.batchRepos),
-      stopped: this.worker.controls
-        .stops()
-        .filter((s) => s === "*" || prRepos.includes(s)),
+      quota,
+      stopped,
       loopRepos: this.loops?.repos ?? [],
       loopCapacity: this.loops?.capacity(),
       onboarding: this.onboarding,

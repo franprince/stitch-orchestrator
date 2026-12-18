@@ -218,6 +218,23 @@ test("manual batches are atomic, cannot combine alternatives and wait for capaci
   expect(next.view().projects[0].solutions).toHaveLength(0);
 });
 
+test("active Stitch tasks above the saved limit drain before the next local submission", async () => {
+  const { loops, source, started } = example();
+  source.tasks = Array.from({ length: 9 }, (_, i) => task("existing-" + i));
+  await loops.tick();
+  expect(loops.change(requestPicks("key-a", "key-c"))).toBe("queued");
+  await loops.tick();
+  expect(loops.capacity()).toMatchObject({ active: 9, pending: 2, limit: 5 });
+  for (const t of source.tasks.slice(0, 4)) t.state = "COMPLETED";
+  await loops.tick();
+  expect(loops.capacity()).toMatchObject({ active: 5, pending: 2 });
+  expect(started).toEqual([]);
+  source.tasks[4].state = "COMPLETED";
+  await loops.tick();
+  expect(started).toEqual(["a"]);
+  expect(loops.capacity()).toMatchObject({ active: 5, pending: 1 });
+});
+
 test("a changed or externally assigned solution and a pause during preflight prevent submission", async () => {
   const { loops, pause, api, source, started } = example();
   await loops.tick();
