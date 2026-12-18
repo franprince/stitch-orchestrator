@@ -285,7 +285,7 @@ export class Dashboard {
     const stopped = this.worker.controls
       .stops()
       .filter((s) => s === "*" || prRepos.includes(s));
-    const processing = processingFor({
+    const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
       quota,
@@ -315,6 +315,7 @@ export class Dashboard {
           ? history[i].head
           : undefined,
     }));
+    const turnList = turns(rows);
     return {
       prRepos,
       enabled,
@@ -322,11 +323,12 @@ export class Dashboard {
       stopped,
       selectors,
       rows,
+      turns: turnList,
       batches,
     };
   }
   snapshot(csrf: string) {
-    const { prRepos, enabled, quota, stopped, selectors, rows, batches } =
+    const { prRepos, enabled, quota, stopped, selectors, rows, turns, batches } =
       this.loadState();
     // A busy project should not hide another project's most recent release.
     const releases = this.releases
@@ -350,6 +352,18 @@ export class Dashboard {
       new URLSearchParams({ integrated: "0" }),
       enabled,
     );
+    const includedBatchIds = new Set([
+      ...initialBatches.items.map((b) => b.id),
+      ...currentBatches.items.map((b) => b.id),
+    ]);
+    const batchById = new Map(batches.map((b) => [b.id, b]));
+    const turnBatches: Record<string, (typeof batches)[number]> = {};
+    for (const turn of turns) {
+      if (turn.batchId && !includedBatchIds.has(turn.batchId)) {
+        const b = batchById.get(turn.batchId);
+        if (b) turnBatches[turn.batchId] = b;
+      }
+    }
     return {
       prRepos,
       rows: initialPRs.items,
@@ -357,6 +371,8 @@ export class Dashboard {
       unmergedTotal: initialPRs.unmergedTotal,
       integratedTotal: initialPRs.integratedTotal,
       prBatches: initialPRs.batches,
+      turns,
+      turnBatches,
       batches: initialBatches.items,
       batchesTotal: initialBatches.total,
       currentBatches: currentBatches.items,

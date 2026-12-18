@@ -1200,7 +1200,7 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
   }
 
   // Payloads at 1,000 records must stay bounded and nearly identical to 50 records
-  expect(sizes[1000].data).toBeLessThan(20_000);
+  expect(sizes[1000].data).toBeLessThan(25_000);
   expect(sizes[1000].batches).toBeLessThan(8_000);
   expect(sizes[1000].prs).toBeLessThan(12_000);
   expect(Math.abs(sizes[1000].data - sizes[50].data)).toBeLessThan(2_000);
@@ -1608,7 +1608,13 @@ function createPanelHarness(
     };`,
   );
 
-  const allRows = initialData._allRows ?? initialData.rows ?? [];
+  const rawAllRows = initialData._allRows ?? [];
+  const extraRows = (initialData.rows ?? []).filter(
+    (r: any) => !rawAllRows.some((x: any) => x.repo === r.repo && x.num === r.num),
+  );
+  const allRows = rawAllRows.length
+    ? [...rawAllRows, ...extraRows]
+    : (initialData.rows ?? []);
   const allBatches = initialData._allBatches ?? initialData.batches ?? [];
   const enabledRepos = new Set<string>(initialData.repos ?? []);
   const defaultFetch = async (url: string) => {
@@ -1779,6 +1785,46 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     batches: initialBatches.items,
   };
 }
+
+test("global capacity survives map filters and links to the exact project queue", async () => {
+  const data = sampleSnapshot();
+  const other = "spoty-stats";
+  const h = createPanelHarness({
+    ...data,
+    quota: { ...data.quota, activeRepos: [repo] },
+    rows: [
+      ...data.rows,
+      { ...data.rows[0], num: 103, repo: other, batchId: undefined,
+        processing: { status: "eligible", reason: "Espera otro PR compatible." } },
+    ],
+    turns: [
+      { repo, status: "active", batchId: "batch-1", eligible: 0 },
+      { repo: other, status: "waiting", eligible: 1, reason: "#103 · Espera otro PR compatible." },
+    ],
+  });
+  const get = (id: string) => h.elements.get(id);
+  get("search").value = "missing";
+  get("repo").value = repo;
+  await get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(get("count").textContent).toBe("0 resultados");
+  expect(get("turn-count").textContent).toContain("1/2 lotes activos");
+  expect(get("turn-free").textContent).toContain("1 turno libre");
+  const [active, waiting] = get("turns").children;
+  expect(active.children[1].getAttribute("aria-label")).toContain("Validando CI");
+  expect(waiting.lastElementChild.children[0]).toContain("compatible");
+  waiting.children[0].lastElementChild.click();
+  expect(h.location.hash).toBe("prs");
+  // The browser normalizes location.hash before delivering hashchange.
+  h.location.hash = "#prs";
+  await h.window.onhashchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(get("repo").value).toBe(other);
+  expect(get("search").value).toBe("");
+  expect(get("filter-label").textContent).toBe("Elegibles");
+  expect(get("count").textContent).toBe("1–1 de 1 PR");
+  expect(get("batch-capacity").hidden).toBeTrue();
+});
 
 test("refresh() skips display() on unchanged payloads, updates status, and clears sync error notices", async () => {
   const initial = sampleSnapshot();
@@ -2107,6 +2153,53 @@ test("#search input debounces displayList() by 150ms and cancels pending timers 
   h.window.onhashchange();
   expect(h.timers.size).toBe(0);
   expect(h.api.getSearchTimer()).toBeNull();
+});
+
+test("onboarding statuses report structured alert flags for ok, incomplete, error, and legacy entries", async () => {
+  const { panel, send, login } = setup();
+  panel.onboarding["healthy-repo"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 2,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["missing-routines"] = {
+    status: "ok",
+    routinesReady: false,
+    redirectedPRs: 0,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["stitch-error"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  };
+  panel.onboarding["thrown-error"] = {
+    status: "error",
+    errorCode: "github_api_error",
+  };
+  await login();
+  const snapshot = await (await send("/data")).json();
+  const source = uiText("panel.js");
+  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtEnd = source.indexOf("const active = [");
+  const infoStart = source.indexOf("function onboardingInfo(entry)");
+  const infoEnd = source.indexOf("function workerForm(");
+  const helpers = new Function(
+    "span",
+    "data",
+    `${source.slice(fmtStart, fmtEnd)}
+    ${source.slice(infoStart, infoEnd)}
+    return { onboardingInfo, hasOnboardingAlert };`,
+  )((cls: string, text: string) => ({ cls, text }), snapshot);
+
+  expect(helpers.onboardingInfo(snapshot.onboarding["healthy-repo"]).error).toBe(false);
+  expect(helpers.onboardingInfo(snapshot.onboarding["missing-routines"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["stitch-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["thrown-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo("GitHub API timeout").error).toBe(true);
+  expect(helpers.hasOnboardingAlert()).toBe(true);
 });
 
 test("requesting Codex never queues integration or authorizes a merge", async () => {

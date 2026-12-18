@@ -349,7 +349,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     .stops()
     .filter((s) => s === "*" || prRepos.includes(s));
   const baselineResolutions = new BlockResolutions(worker, panel.metrics);
-  const baselineProcessing = processingFor({
+  const { processing: baselineProcessing, turns } = processingFor({
     history: baselineHistory,
     batchRepos: enabledRepos,
     quota: baselineQuota,
@@ -438,6 +438,19 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     new URLSearchParams({ integrated: "0" }),
     new Set<string>(enabledRepos),
   );
+  const baselineTurns = turns(baselineRows);
+  const baselineIncludedBatchIds = new Set([
+    ...baselineInitialBatches.items.map((b) => b.id),
+    ...baselineCurrentBatches.items.map((b) => b.id),
+  ]);
+  const baselineBatchById = new Map(baselineBatches.map((b) => [b.id, b]));
+  const baselineTurnBatches: Record<string, (typeof baselineBatches)[number]> = {};
+  for (const turn of baselineTurns) {
+    if (turn.batchId && !baselineIncludedBatchIds.has(turn.batchId)) {
+      const b = baselineBatchById.get(turn.batchId);
+      if (b) baselineTurnBatches[turn.batchId] = b;
+    }
+  }
   const baselineSnapshot = {
     prRepos,
     rows: baselineInitialPRs.items,
@@ -445,6 +458,8 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     unmergedTotal: baselineInitialPRs.unmergedTotal,
     integratedTotal: baselineInitialPRs.integratedTotal,
     prBatches: baselineInitialPRs.batches,
+    turns: baselineTurns,
+    turnBatches: baselineTurnBatches,
     batches: baselineInitialBatches.items,
     batchesTotal: baselineInitialBatches.total,
     currentBatches: baselineCurrentBatches.items,
