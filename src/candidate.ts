@@ -1,9 +1,14 @@
 import type { API } from "./github";
-import { maxBatchLines } from "./batch-limits";
+import {
+  maxAutoMergeLines,
+  maxBatchLines,
+  maxSourceFiles,
+} from "./batch-limits";
 import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
 import type { Batch } from "./worker";
+import { matchesUIEdit, reviewedUI, unchangedUIBase } from "./reviewed-ui";
 
 export type Item = ReviewInput & {
   pr: number;
@@ -27,13 +32,35 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.sha === sha
   );
 }
+// Exact paths whose names overlap protected prefixes. Keep the repository
+// and path together so neither a new sibling nor a different app inherits it.
+const pathExceptions = new Map([
+  [
+    "nihongo-renshuu",
+    [
+      "src/components/game/session-progress.tsx",
+      "src/components/game/session-summary-card.tsx",
+    ],
+  ],
+  [
+    "spoty-stats",
+    [
+      "src/components/explore/Sessions.tsx",
+      "src/components/explore/sessions.css",
+      // Groups listening events by time gap. Backend review still applies.
+      "src/server/explore/sessions.ts",
+    ],
+  ],
+  [
+    "asaichi-coffee",
+    [
+      "apps/frontend/src/features/operations/AdminPage.test.tsx",
+      "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
+    ],
+  ],
+]);
 export function reviewable(path: string, repo?: Repo) {
-  // This component renders a practice progress bar, not a login session.
-  if (
-    repo === "nihongo-renshuu" &&
-    path === "src/components/game/session-progress.tsx"
-  )
-    return true;
+  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
   if (backendPath(path) && !repo) return false;
   if (
     /database|backup|restore/i.test(path) &&
@@ -56,6 +83,114 @@ export function reviewable(path: string, repo?: Repo) {
 }
 export function allowed(path: string, repo?: Repo) {
   return reviewable(path, repo) && !/database|backup|restore/i.test(path);
+}
+
+type Exclusion = { status: "sensitive" | "waiting"; reason: string };
+export type SourceScope =
+  | Exclusion
+  | { status: "ok"; reason?: never }
+  | { status: "inspection"; reason: string };
+
+function sizeLimit(count: number, lines: number): Exclusion | undefined {
+  if (
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    !Number.isSafeInteger(lines) ||
+    lines < 0
+  )
+    return { status: "waiting", reason: "Faltan datos del cambio en GitHub." };
+  if (count > maxSourceFiles)
+    return {
+      status: "waiting",
+      reason: `Cambia ${count} archivos. El máximo por PR es ${maxSourceFiles}.`,
+    };
+  if (lines > maxBatchLines)
+    return {
+      status: "waiting",
+      reason: `Cambia ${lines} líneas. El máximo por lote es ${maxBatchLines}.`,
+    };
+}
+
+// Describe the restriction without putting repository paths in metrics.
+function protectedReason(path: string) {
+  if (/^(scripts|\.github)\//.test(path))
+    return "Modifica scripts o flujos de trabajo protegidos.";
+  if (/(^|\/)(auth|oauth|login|sessions?)/i.test(path))
+    return "Modifica archivos protegidos de autenticación o sesión.";
+  if (/(^|\/)admin/i.test(path))
+    return "Modifica un archivo protegido de administración. Requiere inspección.";
+  if (/^specs\//.test(path))
+    return "Modifica una especificación fuera del alcance automático. Requiere inspección.";
+  if (/manifest\.json$/i.test(path))
+    return "Modifica un manifiesto protegido. Requiere inspección.";
+  if (/database|backup|restore/i.test(path))
+    return "Modifica archivos protegidos de datos o copias de seguridad.";
+  if (/package\.json|config\.|\.config\b/i.test(path))
+    return "Modifica la configuración protegida del proyecto.";
+  return "Incluye una ruta o un tipo de archivo fuera del alcance permitido.";
+}
+
+type ChangedFile = {
+  filename: string;
+  previous_filename?: string | boolean;
+  status?: string;
+  sha?: string;
+  patch?: string;
+};
+
+// Both the REST planner and GraphQL dashboard evaluate this same file list.
+export function sourceScope(
+  repo: Repo,
+  count: number,
+  lines: number,
+  files: ChangedFile[],
+  revision?: Pick<Item, "pr" | "head_sha"> & { metadataOnly?: boolean },
+): SourceScope {
+  const limit = sizeLimit(count, lines);
+  if (limit) return limit;
+  if (!Array.isArray(files) || files.length !== count)
+    return {
+      status: "waiting",
+      reason: "El listado de archivos de GitHub está incompleto.",
+    };
+  for (const file of files) {
+    if (typeof file?.filename !== "string" || !file.filename)
+      return {
+        status: "sensitive",
+        reason: "GitHub no informó el nombre de un archivo.",
+      };
+    if (file.previous_filename)
+      return {
+        status: "sensitive",
+        reason: "Incluye un archivo renombrado. Separá el cambio de nombre.",
+      };
+    if (reviewable(file.filename, repo)) continue;
+    // GraphQL reports the head and change type. REST must also prove the blob.
+    if (
+      revision &&
+      (revision.metadataOnly
+        ? file.status === "modified" &&
+          reviewedUI(repo, revision)?.path === file.filename
+        : matchesUIEdit(repo, revision, file))
+    )
+      continue;
+    return { status: "sensitive", reason: protectedReason(file.filename) };
+  }
+  const paths = files.map((f) => f.filename);
+  if (lines > maxAutoMergeLines && !paths.some(backendPath))
+    return {
+      status: "waiting",
+      reason: `Cambia ${lines} líneas. El máximo sin backend es ${maxAutoMergeLines}.`,
+    };
+  if (inspectionOnly({ paths, lines }))
+    return {
+      status: "inspection",
+      reason:
+        lines > maxAutoMergeLines
+          ? `Cambia ${lines} líneas con backend. Supera el límite de ${maxAutoMergeLines}. Revisión individual e inspección antes del merge.`
+          : "Cambio de datos. Revisión individual e inspección antes del merge.",
+    };
+  return { status: "ok" };
 }
 
 type Inspection =
@@ -85,42 +220,20 @@ export async function inspectSource(
       reason: "El PR no está listo para develop.",
     };
   const lines = p.additions + p.deletions;
-  if (
-    !Number.isSafeInteger(p.changed_files) ||
-    p.changed_files < 1 ||
-    p.changed_files > 30 ||
-    !Number.isSafeInteger(lines) ||
-    lines < 0 ||
-    lines > maxBatchLines
-  )
-    return {
-      status: "waiting",
-      reason: "El cambio excede los límites de revisión.",
-    };
-  const files = await api("pulls/" + pr + "/files?per_page=100");
-  if (!Array.isArray(files) || files.length !== p.changed_files)
-    return {
-      status: "waiting",
-      reason: "El listado de archivos está incompleto.",
-    };
-  if (
-    files.some(
-      (f) =>
-        typeof f.filename !== "string" ||
-        !reviewable(f.filename, r) ||
-        f.previous_filename,
-    )
-  )
+  const limit = sizeLimit(p.changed_files, lines);
+  if (limit) return limit;
+  const files: ChangedFile[] = await api("pulls/" + pr + "/files?per_page=100");
+  const revision = { pr, head_sha: sha };
+  const scope = sourceScope(r, p.changed_files, lines, files, revision);
+  if (scope.status === "waiting" || scope.status === "sensitive") return scope;
+  const edit = reviewedUI(r, revision);
+  if (edit && !(await unchangedUIBase(api, edit, p.base.sha)))
     return {
       status: "sensitive",
-      reason: "Hay rutas protegidas o renombradas.",
+      reason:
+        "Cambió el archivo revisado en develop. Requiere otra inspección.",
     };
   const paths: string[] = files.map((f) => f.filename);
-  if (lines > 1250 && !paths.some(backendPath))
-    return {
-      status: "waiting",
-      reason: "El cambio excede el límite de líneas.",
-    };
   return {
     item: {
       pr,
