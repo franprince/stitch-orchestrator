@@ -81,17 +81,20 @@ const prLink = (repo: string, pr: number) =>
 type PendingBatch = {
   batch: Batch;
   sources: string[];
-  aliases: Set<string>;
+  aliases: Map<string, number>;
+  missing: Set<number>;
+  attempts: number;
   tasks: Set<string>;
 };
 
-function buildPendingBatch(b: Batch): PendingBatch {
+function buildPendingBatch(b: Batch, attempts = 0): PendingBatch {
   const sources = b.items.map((i) => prLink(slug(b.repo), i.pr));
-  const aliases = new Set([
-    ...sources,
-    ...b.items.map((i) => prLink(b.repo, i.pr)),
-  ]);
-  return { batch: b, sources, aliases, tasks: new Set<string>() };
+  const aliases = new Map<string, number>();
+  for (const { pr } of b.items) {
+    aliases.set(prLink(slug(b.repo), pr), pr);
+    aliases.set(prLink(b.repo, pr), pr);
+  }
+  return { batch: b, sources, aliases, missing: new Set(aliases.values()), tasks: new Set(), attempts };
 }
 
 function claimSending(db: Database, id: string): boolean {
@@ -116,13 +119,9 @@ function recordUnmatched(
   now: number,
   maxAttempts: number,
   baseBackoffMs: number,
+  previous: number,
 ) {
-  const row = db
-    .query<{ attempts: number }, [string]>(
-      "SELECT attempts FROM feedback WHERE id=?",
-    )
-    .get(id);
-  const attempts = (row?.attempts ?? 0) + 1;
+  const attempts = previous + 1;
   const exhausted = attempts >= maxAttempts;
   const state = exhausted ? "unmatched" : "retry";
   const nextRetry = exhausted
@@ -151,7 +150,7 @@ async function fetchWorkspaceTasks(
   const headers = stitchHeaders(token);
   const urlToBatches = new Map<string, PendingBatch[]>();
   for (const pb of pending) {
-    for (const url of pb.aliases) {
+    for (const url of pb.aliases.keys()) {
       let list = urlToBatches.get(url);
       if (!list) {
         list = [];
@@ -162,9 +161,8 @@ async function fetchWorkspaceTasks(
   }
   let page = "";
   for (let n = 0; n < FEEDBACK_MAX_PAGES; n++) {
-    const active = pending.filter((pb) => !stopped(pb.batch.repo));
-    if (!active.length || active.every((pb) => pb.tasks.size >= pb.sources.length))
-      break;
+    const repos = new Set(pending.filter((pb) => pb.missing.size).map((pb) => pb.batch.repo));
+    if (![...repos].some((repo) => !stopped(repo))) break;
     const res = await request(
       root + "/tasks?pageSize=50&pageToken=" + encodeURIComponent(page),
       { headers, redirect: "error", signal: AbortSignal.timeout(15000) },
@@ -176,17 +174,14 @@ async function fetchWorkspaceTasks(
         const url = a.pullRequest?.url;
         if (!url) continue;
         const matched = urlToBatches.get(url);
-        if (matched) for (const pb of matched) pb.tasks.add(t.name);
+        if (matched) for (const pb of matched) {
+          pb.tasks.add(t.name);
+          pb.missing.delete(pb.aliases.get(url)!);
+        }
       }
     }
     page = data.nextPageToken;
-    const remaining = pending.filter((pb) => !stopped(pb.batch.repo));
-    if (
-      !page ||
-      !remaining.length ||
-      remaining.every((pb) => pb.tasks.size >= pb.sources.length)
-    )
-      break;
+    if (!page) break;
   }
 }
 
@@ -259,8 +254,8 @@ export async function sweepFeedback(
 
   const placeholders = enabled.map(() => "?").join(",");
   const rows = db
-    .query<{ data: string }, (string | number)[]>(
-      `SELECT b.data
+    .query<{ data: string; attempts: number }, (string | number)[]>(
+      `SELECT b.data, coalesce(f.attempts, 0) AS attempts
        FROM batches b
        LEFT JOIN feedback f ON f.id = b.id
        WHERE json_extract(b.data, '$.state') = 'done'
@@ -296,10 +291,11 @@ export async function sweepFeedback(
       group = [];
       byWorkspace.set(ws, group);
     }
-    group.push(buildPendingBatch(b));
+    group.push(buildPendingBatch(b, row.attempts));
   }
 
   for (const [ws, group] of byWorkspace) {
+    let incomplete = false;
     try {
       await fetchWorkspaceTasks(ws, token, group, request, stopped);
     } catch (e) {
@@ -308,13 +304,14 @@ export async function sweepFeedback(
         ws,
         e instanceof Error ? e.message : "unknown",
       );
-      continue;
+      incomplete = true;
     }
     for (const pb of group) {
+      if (incomplete && pb.missing.size) continue;
       const b = pb.batch;
       if (stopped(b.repo)) continue;
       if (!pb.tasks.size) {
-        recordUnmatched(db, b.id, now, maxAttempts, baseBackoffMs);
+        recordUnmatched(db, b.id, now, maxAttempts, baseBackoffMs, pb.attempts);
         continue;
       }
       try {
@@ -345,8 +342,8 @@ export async function feedback(
   stitchWorkspaceUrl(workspace);
   initFeedbackTable(db);
   const existing = db
-    .query<{ state: string; next_retry: number }, [string]>(
-      "SELECT state, next_retry FROM feedback WHERE id=?",
+    .query<{ state: string; next_retry: number; attempts: number }, [string]>(
+      "SELECT state, next_retry, attempts FROM feedback WHERE id=?",
     )
     .get(b.id);
   if (existing && (existing.state !== "retry" || existing.next_retry > now))
@@ -361,6 +358,7 @@ export async function feedback(
       now,
       FEEDBACK_MAX_ATTEMPTS,
       FEEDBACK_BASE_BACKOFF_MS,
+      existing?.attempts ?? 0,
     );
     throw Error("No matching Stitch task");
   }

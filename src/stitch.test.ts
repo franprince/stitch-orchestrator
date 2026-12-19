@@ -588,3 +588,29 @@ test("single-batch feedback() respects backoff and PR alias matching", async () 
     "https://github.com/franprince/video-downloader-plugin/pull/18",
   );
 });
+
+test("a failed second page delivers only batches with every source accounted for", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("complete", 10, [1]));
+  insertBatch(db, makeBatch("partial", 11, [2, 3]));
+  let pages = 0;
+  const delivered: string[] = [];
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      delivered.push(JSON.parse(String(init.body)).annotations.batch);
+      return Response.json({});
+    }
+    if (++pages > 1) return new Response(null, { status: 503 });
+    return Response.json({
+      nextPageToken: "second",
+      tasks: [1, 2, 2].map((pr, i) => ({
+        name: "task-" + i,
+        artifacts: [{ pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/" + pr } }],
+      })),
+    });
+  }) as unknown as typeof fetch;
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request });
+  expect(pages).toBe(2);
+  expect(delivered).toEqual(["complete"]);
+  expect(db.query("SELECT id FROM feedback").all()).toEqual([{ id: "complete" }]);
+});
