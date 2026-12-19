@@ -612,7 +612,7 @@ test("workspace verification runs concurrently with collection reads and WrongPr
   await expect(client.read(repo)).rejects.toThrow(WrongProject);
 });
 
-test("read() filters insights server-side, scopes assessments to active insights, and preserves titleless task labels", async () => {
+test("Loops syncs active proposals and history when Google rejects filters on assessments", async () => {
   const workspace = {
     name: ws,
     repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
@@ -650,8 +650,15 @@ test("read() filters insights server-side, scopes assessments to active insights
       if (path === ws + "/assessments") {
         assessmentsListCalls++;
         seenFilters.assessments = u.searchParams.get("filter");
+        if (u.searchParams.has("filter"))
+          return Response.json({ error: { status: "INVALID_ARGUMENT" } }, { status: 400 });
         return Response.json({
           assessments: [
+            {
+              name: ws + "/assessments/a-mixed",
+              title: "Includes a stale insight",
+              insights: [ws + "/insights/active-1", ws + "/insights/inactive-2"],
+            },
             {
               name: ws + "/assessments/a-active",
               title: "Active proposal",
@@ -687,9 +694,13 @@ test("read() filters insights server-side, scopes assessments to active insights
     }) as unknown as typeof fetch,
   );
 
-  const board1 = await client.read(repo);
+  const loops = new Loops(new Queue().db, [repo], client, () => false);
+  await loops.tick();
+  const [board1] = loops.view().projects;
+  expect(board1.error).toBeUndefined();
+  expect(board1.ready).toBeTrue();
   expect(seenFilters.insights).toBe('state="ACTIVE"');
-  expect(seenFilters.assessments).toBe('insight_ids:"active-1"');
+  expect(seenFilters.assessments).toBeNull();
   expect(assessmentsListCalls).toBe(1);
   expect(historicalAssessmentFetches).toBe(1);
   expect(board1.solutions.map((s) => s.id)).toEqual(["a-active"]);
@@ -697,7 +708,9 @@ test("read() filters insights server-side, scopes assessments to active insights
 
   // Second read with no active insights skips assessments list AND reuses cached historical title.
   includeActiveInsight = false;
-  const board2 = await client.read(repo);
+  await loops.tick();
+  const [board2] = loops.view().projects;
+  expect(board2.ready).toBeTrue();
   expect(assessmentsListCalls).toBe(1);
   expect(historicalAssessmentFetches).toBe(1);
   expect(board2.solutions).toEqual([]);
