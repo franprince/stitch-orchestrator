@@ -1,3 +1,4 @@
+import { evaluateEligibility } from "./eligibility";
 import { expect, test } from "bun:test";
 import { Queue, targets } from "./queue";
 import { allowed, eligible } from "./candidate";
@@ -562,6 +563,323 @@ test("paginate reviews past 100 external entries and fail closed on cap overflow
   const b5 = batch();
   await expect(apiErr.w.step(b5)).rejects.toThrow("HTTP 500");
   expect(apiErr.isMerged()).toBeFalse();
+});
+
+test("shared eligibility evaluator covers every exclusion reason and valid threshold", () => {
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 120,
+      files: [{ path: "src/a.ts" }, { path: "package.json" }],
+      complete: true,
+      source: "preliminary",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    files: 2,
+    lines: 120,
+    restricted: 1,
+    source: "preliminary",
+  });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 300,
+      lines: 300,
+      files: [{ path: "src/a.ts" }],
+      complete: false,
+      source: "preliminary",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["too-many-files"],
+    files: 300,
+    lines: 300,
+    source: "preliminary",
+  });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 4,
+      lines: 2501,
+      files: [{ path: "src/server/api.ts" }],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["too-many-lines"],
+    files: 4,
+    lines: 2501,
+    source: "worker",
+  });
+
+  // Large non-backend PRs up to 2500 lines are eligible for isolated Opus review
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 1251,
+      files: [{ path: "src/ui.ts" }, { path: "src/view.ts" }],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({ status: "eligible", source: "worker" });
+
+  // Backend PRs are allowed up to 2500 lines
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 1400,
+      files: [{ path: "src/server/api.ts" }, { path: "src/view.ts" }],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({ status: "eligible", source: "worker" });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 80,
+      files: [
+        { path: "src/new.ts", renamed: true },
+        { path: ".github/workflows/ci.yml" },
+      ],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["restricted-paths", "renamed-files"],
+    files: 2,
+    lines: 80,
+    restricted: 1,
+    renamed: 1,
+    source: "worker",
+  });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 50,
+      files: [{ path: "src/a.ts" }],
+      complete: false,
+      source: "preliminary",
+    }),
+  ).toEqual({
+    status: "waiting",
+    reason: "incomplete-files",
+    source: "preliminary",
+  });
+});
+
+test("Worker.plan persists exclusions and temporary wait states per SHA", async () => {
+  const sha = (ch: string) => ch.repeat(40);
+  const recent = new Date(Date.now() - 10 * 60000).toISOString();
+  const old = new Date(Date.now() - 2 * 3600000).toISOString();
+  const openPull = (number: number, s: string, created_at: string) => ({
+    number,
+    title: "PR " + number,
+    draft: false,
+    created_at,
+    base: { ref: "develop" },
+    head: {
+      sha: s,
+      ref: "stitch/pr-" + number,
+      repo: { full_name: "franprince/" + repo },
+    },
+  });
+
+  // 1. Exclusions (restricted-paths, too-many-files, too-many-lines, renamed-files) + solo-wait
+  const q1 = new Queue();
+  const w1 = new Worker(q1, () => async (path) => {
+    if (path.startsWith("pulls?state=open")) {
+      return [
+        openPull(10, sha("a"), old),
+        openPull(11, sha("b"), old),
+        openPull(12, sha("c"), old),
+        openPull(14, sha("e"), old),
+        openPull(15, sha("f"), recent),
+      ];
+    }
+    if (path === "pulls/10")
+      return {
+        ...openPull(10, sha("a"), old),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 2,
+      };
+    if (path.startsWith("pulls/10/files"))
+      return [{ filename: "package.json", patch: "+" }];
+    if (path === "pulls/11")
+      return {
+        ...openPull(11, sha("b"), old),
+        state: "open",
+        changed_files: 305,
+        additions: 100,
+        deletions: 20,
+      };
+    if (path === "pulls/12")
+      return {
+        ...openPull(12, sha("c"), old),
+        state: "open",
+        changed_files: 2,
+        additions: 2000,
+        deletions: 600,
+      };
+    if (path === "pulls/14")
+      return {
+        ...openPull(14, sha("e"), old),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 10,
+      };
+    if (path.startsWith("pulls/14/files"))
+      return [
+        { filename: "src/renamed.ts", previous_filename: "src/old.ts", patch: "+" },
+      ];
+    if (path === "pulls/15")
+      return {
+        ...openPull(15, sha("f"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 5,
+      };
+    if (path.startsWith("pulls/15/files"))
+      return [{ filename: "src/clean.ts", patch: "+" }];
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    throw Error(path);
+  });
+
+  expect(await w1.plan(repo)).toBeUndefined();
+  const map1 = w1.eligibility();
+  expect(map1.get(`${repo}:10:${sha("a")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:11:${sha("b")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-files"],
+    files: 305,
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:12:${sha("c")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-lines"],
+    lines: 2600,
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:14:${sha("e")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["renamed-files"],
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:15:${sha("f")}`)).toMatchObject({
+    status: "waiting",
+    reason: "solo-wait",
+    source: "worker",
+  });
+
+  // 2. Active integration PR records integrating wait without overwriting prior exclusion
+  const w2 = new Worker(q1, () => async (path) => {
+    if (path.startsWith("pulls?state=open")) {
+      return [
+        openPull(10, sha("a"), old),
+        openPull(15, sha("f"), recent),
+        {
+          number: 99,
+          title: "Integration",
+          draft: false,
+          created_at: recent,
+          base: { ref: "develop" },
+          head: {
+            sha: sha("9"),
+            ref: "claude/stitch-abc",
+            repo: { full_name: "franprince/" + repo },
+          },
+        },
+      ];
+    }
+    throw Error(path);
+  });
+  expect(await w2.plan(repo)).toBeUndefined();
+  const map2 = w2.eligibility();
+  expect(map2.get(`${repo}:10:${sha("a")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+  });
+  expect(map2.get(`${repo}:15:${sha("f")}`)).toMatchObject({
+    status: "waiting",
+    reason: "integrating",
+    source: "worker",
+  });
+
+  // 3. File overlap and batch capacity wait states
+  const q3 = new Queue();
+  const w3 = new Worker(q3, () => async (path) => {
+    if (path.startsWith("pulls?state=open")) {
+      return [
+        openPull(20, sha("1"), recent),
+        openPull(21, sha("2"), recent),
+        openPull(22, sha("3"), recent),
+      ];
+    }
+    if (path === "pulls/20")
+      return {
+        ...openPull(20, sha("1"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 1200,
+        deletions: 0,
+      };
+    if (path.startsWith("pulls/20/files"))
+      return [{ filename: "src/shared.ts", patch: "+" }];
+    if (path === "pulls/21")
+      return {
+        ...openPull(21, sha("2"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 0,
+      };
+    if (path.startsWith("pulls/21/files"))
+      return [{ filename: "src/shared.ts", patch: "+" }];
+    if (path === "pulls/22")
+      return {
+        ...openPull(22, sha("3"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 1400,
+        deletions: 0,
+      };
+    if (path.startsWith("pulls/22/files"))
+      return [{ filename: "src/server/other.ts", patch: "+" }];
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    throw Error(path);
+  });
+  expect(await w3.plan(repo)).toBeUndefined();
+  const map3 = w3.eligibility();
+  expect(map3.get(`${repo}:21:${sha("2")}`)).toMatchObject({
+    status: "waiting",
+    reason: "file-overlap",
+    source: "worker",
+  });
+  expect(map3.get(`${repo}:22:${sha("3")}`)).toMatchObject({
+    status: "waiting",
+    reason: "batch-capacity",
+    source: "worker",
+  });
 });
 
 test("plan caps concurrent API calls at 5, preserves deterministic order and file conflict exclusions", async () => {

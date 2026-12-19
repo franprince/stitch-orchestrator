@@ -1,10 +1,11 @@
 import { thresholds, primaryTier } from "./review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
+import { evaluateEligibility, type EligibilityStatus } from "./eligibility";
 import { codexBot, codexSummary } from "./github-review";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
-import { sourceScope, type SourceScope } from "./candidate";
+import { reviewedModification, sourceScope, type SourceScope } from "./candidate";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { waitingOnPC } from "./pc-ci";
 
@@ -41,6 +42,7 @@ export type Row = {
     | "CHANGES_REQUESTED"
     | ReturnType<typeof codexSummary>;
   preliminary?: ReturnType<typeof classifyPR>;
+  eligibility?: EligibilityStatus;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   modified: boolean;
   rejected: boolean;
@@ -60,6 +62,35 @@ function preliminary(p: any) {
     paths: files.map((f) => f.path),
     conflict: p.mergeable === "CONFLICTING",
     incomplete: files.some((f) => f.changeType === "DELETED"),
+  });
+}
+
+function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefined {
+  const fileCount = p.files?.totalCount;
+  const lines =
+    typeof p.additions === "number" && typeof p.deletions === "number"
+      ? p.additions + p.deletions
+      : NaN;
+  if (!Number.isSafeInteger(fileCount) || !Number.isSafeInteger(lines)) return;
+  const rawNodes: any[] | undefined = Array.isArray(p.files?.nodes)
+    ? p.files.nodes
+    : undefined;
+  const validNodes = rawNodes?.filter((f) => typeof f?.path === "string");
+  const complete =
+    !!validNodes &&
+    validNodes.length === fileCount &&
+    validNodes.length === rawNodes?.length;
+  return evaluateEligibility({
+    repo,
+    fileCount,
+    lines,
+    files: validNodes?.map((f) => ({
+      path: f.path,
+      renamed: f.changeType === "RENAMED",
+      reviewedEdit: reviewedModification(repo, p.number, f.path, f.changeType?.toLowerCase()),
+    })),
+    complete,
+    source: "preliminary",
   });
 }
 
@@ -104,6 +135,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
+    eligibility: preliminaryEligibility(p, repo),
     reviewDecision: p.reviewDecision,
     codexReview,
     reviewed:
@@ -116,7 +148,11 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     rejected,
   };
 }
-export function classify(rows: Row[], history: Batch[]) {
+export function classify(
+  rows: Row[],
+  history: Batch[],
+  planning?: Map<string, EligibilityStatus>,
+) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
@@ -128,7 +164,8 @@ export function classify(rows: Row[], history: Batch[]) {
       }
     }
   return rows.map((r) => {
-    const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
+    const key = r.repo + ":" + r.num + ":" + r.sha;
+    const b = batches.get(key);
     // Deferred CLI reviews are pinned to the repair commit. Report the
     // validated batch result, never an individual vote for a different SHA.
     const verdict =
@@ -137,10 +174,29 @@ export function classify(rows: Row[], history: Batch[]) {
             ?.verdict
         : b && reviewVerdict(b);
     const integrated = b?.state === "done" || r.state === "MERGED";
+    let eligibility: EligibilityStatus | undefined;
+    if (!b && r.state === "OPEN" && !r.draft && r.base === "develop") {
+      const workerStatus = planning?.get(key);
+      // An open integration PR short-circuits Worker.plan() before per-PR
+      // inspection; never mask a permanent GraphQL exclusion behind it.
+      if (
+        workerStatus &&
+        !(
+          workerStatus.status === "waiting" &&
+          workerStatus.reason === "integrating" &&
+          r.eligibility?.status === "excluded"
+        )
+      ) {
+        eligibility = workerStatus;
+      } else {
+        eligibility = r.eligibility;
+      }
+    }
     return {
       ...r,
       conflict: !integrated && r.state === "OPEN" && r.conflict === true,
       preliminary: b ? undefined : r.preliminary,
+      eligibility,
       githubReviewed: r.reviewed,
       reviewed:
         r.reviewed ||
@@ -216,6 +272,27 @@ export function batchSummaries(history: Batch[]) {
     }),
   }));
 }
+export type SyncState = "ok" | "paused" | "error";
+export type SyncStatus = {
+  repo: string;
+  state: SyncState;
+  stamp: string;
+  error: string | null;
+};
+
+export function sanitizeSyncError(error: unknown): string {
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError")
+      return "Tiempo de espera agotado";
+    const http = error.message.match(/^GitHub metrics (\d{3})$/);
+    if (http) return "HTTP " + http[1];
+    if (error.message === "GraphQL metrics unavailable")
+      return "Error de GraphQL";
+    if (error.name === "TypeError") return "Error de red";
+  }
+  return "Error de sincronización";
+}
+
 function primarySummary(batch: Batch, pr: number) {
   const result = batch.primaryReviews?.find((v) => v.pr === pr);
   const job = batch.cloud?.jobs.find((j) => j.pr === pr);
@@ -249,11 +326,28 @@ export class Metrics {
       CREATE INDEX IF NOT EXISTS idx_metrics_updated
         ON metrics(json_extract(data, '$.updated') DESC);
       CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
+      CREATE TABLE IF NOT EXISTS sync_status(repo TEXT PRIMARY KEY,state TEXT NOT NULL,stamp TEXT NOT NULL,error TEXT);
     `);
   }
   stamps() {
     return this.db
       .query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched")
+      .all();
+  }
+  recordSync(
+    repo: Repo,
+    state: SyncState,
+    stamp = new Date().toISOString(),
+    error: string | null = null,
+  ) {
+    this.db.run(
+      "INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)",
+      [repo, state, stamp, error],
+    );
+  }
+  syncStatuses() {
+    return this.db
+      .query<SyncStatus, []>("SELECT repo,state,stamp,error FROM sync_status")
       .all();
   }
   rows() {
@@ -316,6 +410,12 @@ export class Metrics {
     let after: string | null = null;
     const pending = new Map<number, any>();
     let openOnly = false;
+    const pauseIfStopped = () => {
+      if (!stopped(repo)) return false;
+      // Pausing is an overlay. Keep the last real attempt and its outcome.
+      console.log("Dashboard sync paused", repo);
+      return true;
+    };
     const graphql = async (document: string, variables: object) => {
       const res: Response = await request("https://api.github.com/graphql", {
         method: "POST",
@@ -332,122 +432,134 @@ export class Metrics {
       });
       if (!res.ok) throw Error("GitHub metrics " + res.status);
       const json = await res.json();
-      if (json.errors?.length) throw Error("GraphQL metrics unavailable");
+      if (json.errors?.length || !json.data?.repository)
+        throw Error("GraphQL metrics unavailable");
       return json.data.repository;
     };
-    for (;;) {
-      if (stopped(repo)) return;
-      const {
-        nodes,
-        pageInfo,
-      }: {
-        nodes: any[];
-        pageInfo: { hasNextPage: boolean; endCursor: string | null };
-      } = (
-        await graphql(query(openOnly), {
-          first: openOnly ? 50 : first,
-          after,
-        })
-      ).pullRequests;
-      let stale = false;
-      for (const p of nodes) {
-        if (!openOnly && cutoff !== null) {
-          const updated = Date.parse(p.updatedAt);
-          if (Number.isFinite(updated) && updated < cutoff) {
-            stale = true;
-            break;
+    try {
+      for (;;) {
+        if (pauseIfStopped()) return;
+        const {
+          nodes,
+          pageInfo,
+        }: {
+          nodes: any[];
+          pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        } = (
+          await graphql(query(openOnly), {
+            first: openOnly ? 50 : first,
+            after,
+          })
+        ).pullRequests;
+        let stale = false;
+        for (const p of nodes) {
+          if (!openOnly && cutoff !== null) {
+            const updated = Date.parse(p.updatedAt);
+            if (Number.isFinite(updated) && updated < cutoff) {
+              stale = true;
+              break;
+            }
           }
+          if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
+            pending.set(p.number, p);
         }
-        if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
-          pending.set(p.number, p);
-      }
-      after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-      if (!openOnly && stale) {
-        // A change to the base can introduce or resolve a conflict without
-        // touching the source PR's updatedAt. Refresh older open PRs too.
-        const open = this.db
-          .query<{ num: number }, [Repo]>(
-            "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
-          )
-          .all(repo);
-        if (open.every((r) => pending.has(r.num))) break;
-        openOnly = true;
-        after = null;
-        continue;
-      }
-      if (!after) break;
-    }
-    // Fetch the tail only for open, in-scope PRs. Never combine metadata
-    // from different revisions, or treat a truncated list as reviewable.
-    for (const p of pending.values()) {
-      const files = p.files;
-      if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles)
-        continue;
-      let page = files.pageInfo;
-      while (
-        page?.hasNextPage &&
-        page.endCursor &&
-        files.nodes.length < files.totalCount
-      ) {
-        if (stopped(repo)) return;
-        const { pullRequest: next } = await graphql(moreFiles, {
-          num: p.number,
-          cursor: page.endCursor,
-        });
-        if (
-          !next ||
-          next.headRefOid !== p.headRefOid ||
-          next.baseRefOid !== p.baseRefOid ||
-          next.files?.totalCount !== files.totalCount ||
-          !next.files.nodes?.length
-        )
-          break;
-        files.nodes.push(...next.files.nodes);
-        page = next.files.pageInfo;
-      }
-    }
-    if (stopped(repo)) return;
-    const old = this.db.prepare(
-      "SELECT data FROM metrics WHERE repo=? AND num=?",
-    );
-    let written = 0;
-    this.db.transaction(() => {
-      for (const p of pending.values()) {
-        const existing = old.get(repo, p.number) as { data: string } | null;
-        const previous: Row | undefined = existing
-          ? JSON.parse(existing.data)
-          : undefined;
-        // MERGED is terminal. An older sync can finish after the owner's PUT.
-        if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
-        // A confirmed close can also race an older page of open PRs. A
-        // later sync or a newer GitHub event can still report a real reopen.
-        if (
-          previous?.state === "CLOSED" &&
-          p.state === "OPEN" &&
-          Date.parse(previous.updated) >= Date.parse(start) &&
-          Date.parse(p.updatedAt) <= Date.parse(previous.updated)
-        )
+        after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+        if (!openOnly && stale) {
+          // A change to the base can introduce or resolve a conflict without
+          // touching the source PR's updatedAt. Refresh older open PRs too.
+          const open = this.db
+            .query<{ num: number }, [Repo]>(
+              "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
+            )
+            .all(repo);
+          if (open.every((r) => pending.has(r.num))) break;
+          openOnly = true;
+          after = null;
           continue;
-        const row = summarize(p, repo, previous);
-        const next = JSON.stringify(row);
-        if (existing?.data === next) continue;
-        this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
-          repo,
-          p.number,
-          next,
-        ]);
-        written++;
+        }
+        if (!after) break;
       }
-      this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
-    })();
-    console.log("Dashboard sync", repo, written);
+      // Fetch the tail only for open, in-scope PRs. Never combine metadata
+      // from different revisions, or treat a truncated list as reviewable.
+      for (const p of pending.values()) {
+        const files = p.files;
+        if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles)
+          continue;
+        let page = files.pageInfo;
+        while (
+          page?.hasNextPage &&
+          page.endCursor &&
+          files.nodes.length < files.totalCount
+        ) {
+          if (pauseIfStopped()) return;
+          const { pullRequest: next } = await graphql(moreFiles, {
+            num: p.number,
+            cursor: page.endCursor,
+          });
+          if (
+            !next ||
+            next.headRefOid !== p.headRefOid ||
+            next.baseRefOid !== p.baseRefOid ||
+            next.files?.totalCount !== files.totalCount ||
+            !next.files.nodes?.length
+          )
+            break;
+          files.nodes.push(...next.files.nodes);
+          page = next.files.pageInfo;
+        }
+      }
+      if (pauseIfStopped()) return;
+      const old = this.db.prepare(
+        "SELECT data FROM metrics WHERE repo=? AND num=?",
+      );
+      let written = 0;
+      this.db.transaction(() => {
+        for (const p of pending.values()) {
+          const existing = old.get(repo, p.number) as { data: string } | null;
+          const previous: Row | undefined = existing
+            ? JSON.parse(existing.data)
+            : undefined;
+          // MERGED is terminal. An older sync can finish after the owner's PUT.
+          if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+          // A confirmed close can also race an older page of open PRs. A
+          // later sync or a newer GitHub event can still report a real reopen.
+          if (
+            previous?.state === "CLOSED" &&
+            p.state === "OPEN" &&
+            Date.parse(previous.updated) >= Date.parse(start) &&
+            Date.parse(p.updatedAt) <= Date.parse(previous.updated)
+          )
+            continue;
+          const row = summarize(p, repo, previous);
+          const next = JSON.stringify(row);
+          if (existing?.data === next) continue;
+          this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+            repo,
+            p.number,
+            next,
+          ]);
+          written++;
+        }
+        this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
+        this.recordSync(repo, "ok", start);
+      })();
+      console.log("Dashboard sync", repo, written);
+    } catch (error) {
+      this.recordSync(
+        repo,
+        "error",
+        new Date().toISOString(),
+        sanitizeSyncError(error),
+      );
+      throw error;
+    }
   }
   async poll(repos: Repo[], stopped: (r: Repo) => boolean = () => false) {
     for (const r of repos)
       try {
         await this.sync(r, fetch, stopped);
-      } catch {
-        console.error("Dashboard sync failed", r);
+      } catch (error) {
+        console.error("Dashboard sync failed", r, sanitizeSyncError(error));
       }
     setTimeout(() => void this.poll(repos, stopped), 300000);
   }

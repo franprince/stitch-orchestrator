@@ -76,6 +76,7 @@ function batchMap(b) {
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
   const sources = div("map-sources");
   const wires = join(b.items.length);
+  const verdict = verdictKey(b);
   const diagram = div(
     "map-track",
     sources,
@@ -85,10 +86,10 @@ function batchMap(b) {
       "map-nodes",
       mapNode(
         "review",
-        verdictKey(b),
+        verdict,
         modelName(b) || "Sin registro",
         icon("stitch"),
-        verdicts[verdictKey(b)][0],
+        (verdicts[verdict] || verdicts.unknown)[0],
       ),
       mapNode("checks", ci, pr, nodeStatus(ci), ciStatus[ci]),
       mapNode("destination", merge, "develop", icon("branch"), destination),
@@ -130,7 +131,8 @@ function batchMap(b) {
   }
   b.items.forEach((item, i) => {
     const { changed, label } = sourceLabel(b, item);
-    const level = levels[item.classification?.level || "unknown"][0];
+    const levelKey = item.classification?.level;
+    const level = (Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown)[0];
     const size = item.classification
       ? item.classification.lines + " " + plural(item.classification.lines, "línea", "líneas")
       : item.files + " " + plural(item.files, "archivo", "archivos");

@@ -96,6 +96,7 @@ function addPR(
   modified = false,
   rejected = false,
   base = "develop",
+  eligibility?: unknown,
 ) {
   const repo = loopRepos[index],
     revision = sha(repo + num),
@@ -129,6 +130,7 @@ function addPR(
         lines,
         conflict,
       }),
+      eligibility,
       reviewDecision: rejected
         ? "CHANGES_REQUESTED"
         : reviewed && num % 2
@@ -305,8 +307,40 @@ for (let d = 0; d < 14; d++) {
       i < modified,
       i >= open && i < open + rejected,
       n % 5 ? "develop" : "main",
+      i < open && n % 5
+        ? { status: "eligible", source: "preliminary" }
+        : undefined,
     );
 }
+addPR(0, 401, now - 18 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["restricted-paths"],
+  files: 3,
+  lines: 42,
+  restricted: 1,
+  source: "preliminary",
+});
+addPR(1, 402, now - 42 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["too-many-files"],
+  files: 310,
+  lines: 920,
+  source: "worker",
+});
+addPR(2, 403, now - 65 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["renamed-files", "too-many-non-backend-lines"],
+  files: 12,
+  lines: 1480,
+  renamed: 2,
+  source: "worker",
+});
+addPR(3, 404, now - 36 * minute, "OPEN", true, false, false, "develop", {
+  status: "waiting",
+  reason: "solo-wait",
+  until: now + 24 * minute,
+  source: "worker",
+});
 batch(2, 240, 5640, "done");
 batch(0, 244, 4130, "done");
 batch(1, 308, 2400, "done");
@@ -528,7 +562,10 @@ const server = Bun.serve({
     const { pathname, origin } = new URL(req.url);
     panel.lastTick = Date.now() - minute;
     if (!pathname.startsWith("/dashboard"))
-      return statusResponse(req, panel.lastTick);
+      return statusResponse(req, panel.lastTick, {
+        configured: true,
+        paused: panel.worker.controls.stopped("*"),
+      });
     if (req.method === "POST") {
       const wantsJson =
         req.headers.get("accept")?.includes("application/json") ?? false;

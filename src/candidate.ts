@@ -6,11 +6,19 @@ import {
   maxBatchLines,
   maxSourceFiles,
 } from "./batch-limits";
+import {
+  allowed,
+  evaluateEligibility,
+  reviewable,
+  type EligibilityStatus,
+} from "./eligibility";
 import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
 import type { Batch } from "./worker";
 import { matchesUIEdit, reviewedEdits, unchangedUIBase } from "./reviewed-ui";
+
+export { allowed, reviewable };
 
 export type Item = ReviewInput & {
   pr: number;
@@ -35,69 +43,6 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.ref.startsWith("stitch/") &&
     p.head.sha === sha
   );
-}
-// Exact paths whose names overlap protected prefixes. Keep the repository
-// and path together so neither a new sibling nor a different app inherits it.
-const pathExceptions = new Map([
-  [
-    "nihongo-renshuu",
-    [
-      "src/components/game/session-progress.tsx",
-      "src/components/game/session-summary-card.tsx",
-    ],
-  ],
-  [
-    "spoty-stats",
-    [
-      "src/components/explore/Sessions.tsx",
-      "src/components/explore/sessions.css",
-      // Groups listening events by time gap. Backend review still applies.
-      "src/server/explore/sessions.ts",
-      "src/components/archive/ScheduledBackups.tsx",
-      "tests/visual/capture.py",
-      "tests/server/backups.test.ts",
-      "tests/server/fixtures/database.ts",
-    ],
-  ],
-  [
-    "asaichi-coffee",
-    [
-      "apps/frontend/src/features/operations/AdminPage.test.tsx",
-      "apps/frontend/src/features/operations/AdminPage.lazy.test.tsx",
-      "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
-    ],
-  ],
-]);
-export function reviewable(path: string, repo?: Repo) {
-  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
-  if (
-    repo === "asaichi-coffee" &&
-    /^specs\/(?:INDEX|\d{4}-\d{2}-\d{2}-[a-z0-9-]+\/spec)\.md$/.test(path)
-  )
-    return true;
-  if (backendPath(path) && !repo) return false;
-  if (
-    /database|backup|restore/i.test(path) &&
-    !/^src\/server\/(database|importer\/backup)\.ts$/.test(path)
-  )
-    return false;
-  if (
-    (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
-    repo !== "brave-video-downloader"
-  )
-    return false;
-  return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
-      path,
-    ) &&
-    !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
-      path,
-    )
-  );
-}
-export function allowed(path: string, repo?: Repo) {
-  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
-  return reviewable(path, repo) && !/database|backup|restore/i.test(path);
 }
 
 type Exclusion = { status: "sensitive" | "waiting"; reason: string };
@@ -153,6 +98,10 @@ type ChangedFile = {
   patch?: string;
 };
 
+export function reviewedModification(repo: Repo, pr: number, path: string, status?: string) {
+  return status === "modified" && reviewedEdits(repo, pr).some((edit) => edit.path === path);
+}
+
 // Both the REST planner and GraphQL dashboard evaluate this same file list.
 export function sourceScope(
   repo: Repo,
@@ -188,8 +137,7 @@ export function sourceScope(
     if (
       revision &&
       (revision.metadataOnly
-        ? file.status === "modified" &&
-          reviewedEdits(repo, revision.pr).some((e) => e.path === file.filename)
+        ? reviewedModification(repo, revision.pr, file.filename, file.status)
         : matchesUIEdit(repo, revision, file))
     )
       continue;
@@ -208,11 +156,12 @@ export function sourceScope(
 }
 
 type Inspection =
-  | { item: Item & { lines: number } }
+  | { item: Item & { lines: number }; eligibility?: never }
   | {
       item?: never;
       status: "sensitive" | "waiting" | "skipped";
       reason: string;
+      eligibility?: EligibilityStatus;
     };
 // New work and recovered work must pass the same scope and size checks.
 // Recovery reads the latest revision instead of trusting the old job record.
@@ -235,7 +184,17 @@ export async function inspectSource(
     };
   const lines = p.additions + p.deletions;
   const limit = sizeLimit(p.changed_files, lines);
-  if (limit) return limit;
+  if (limit)
+    return {
+      ...limit,
+      eligibility: evaluateEligibility({
+        repo: r,
+        fileCount: p.changed_files,
+        lines,
+        complete: false,
+        source: "worker",
+      }),
+    };
   const path = "pulls/" + pr + "/files?per_page=" + filePageSize;
   const files: ChangedFile[] = [];
   for (let start = 0; start < p.changed_files; start += filePageSize) {
@@ -249,6 +208,11 @@ export async function inspectSource(
       return {
         status: "waiting",
         reason: "El listado de archivos de GitHub está incompleto.",
+        eligibility: {
+          status: "waiting",
+          reason: "incomplete-files",
+          source: "worker",
+        },
       };
     files.push(...page);
   }
@@ -267,13 +231,51 @@ export async function inspectSource(
   }
   const revision = { pr, head_sha: sha };
   const scope = sourceScope(r, p.changed_files, lines, files, revision);
-  if (scope.status === "waiting" || scope.status === "sensitive") return scope;
+  if (scope.status === "waiting" || scope.status === "sensitive") {
+    const validFiles =
+      Array.isArray(files) &&
+      files.length === p.changed_files &&
+      new Set(files.map((f) => f?.filename)).size === p.changed_files &&
+      files.every((f) => typeof f?.filename === "string" && f.filename);
+    return {
+      ...scope,
+      eligibility: validFiles
+        ? evaluateEligibility({
+            repo: r,
+            fileCount: p.changed_files,
+            lines,
+            files: files.map((f) => ({
+              path: f.filename,
+              renamed: Boolean(f.previous_filename),
+              reviewedEdit: matchesUIEdit(r, revision, f),
+            })),
+            complete: true,
+            source: "worker",
+          })
+        : {
+            status: "waiting",
+            reason: "incomplete-files",
+            source: "worker",
+          },
+    };
+  }
   const paths: string[] = files.map((f) => f.filename);
   if (!(await unchangedUIBase(api, r, { pr, paths }, p.base.sha)))
     return {
       status: "sensitive",
       reason:
         "Cambió el archivo revisado en develop. Requiere otra inspección.",
+      eligibility: evaluateEligibility({
+        repo: r,
+        fileCount: p.changed_files,
+        lines,
+        files: files.map((f) => ({
+          path: f.filename,
+          renamed: Boolean(f.previous_filename),
+        })),
+        complete: true,
+        source: "worker",
+      }),
     };
   return {
     item: {

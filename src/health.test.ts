@@ -1,15 +1,76 @@
 import { test, expect } from "bun:test";
-import { statusResponse } from "./health";
+import { publicStatus, statusResponse } from "./health";
 test("only recent completed ticks indicate activity", async () => {
   const req = new Request("https://stitch.franprince.dev/health");
-  expect(statusResponse(req, 0).status).toBe(503);
-  expect(statusResponse(req, Date.now() - 300001).status).toBe(503);
+  const missing = statusResponse(req, 0);
+  expect(missing.status).toBe(503);
+  expect(await missing.json()).toEqual({
+    healthy: false,
+    state: "stale",
+    updated: null,
+  });
+  const stale = statusResponse(req, Date.now() - 300001);
+  expect(stale.status).toBe(503);
+  expect((await stale.json()).state).toBe("stale");
   const now = Date.now();
   const res = statusResponse(req, now);
   expect(res.status).toBe(200);
   expect(await res.json()).toEqual({
     healthy: true,
+    state: "active",
     updated: new Date(now).toISOString(),
+  });
+});
+test("global pause and missing configuration report explicit states and HTTP codes", async () => {
+  const healthReq = new Request("https://stitch.franprince.dev/health");
+  const pageReq = new Request("https://stitch.franprince.dev/");
+  const oldTick = Date.now() - 3_600_000;
+
+  const pausedHealth = statusResponse(healthReq, oldTick, {
+    configured: true,
+    paused: true,
+  });
+  expect(pausedHealth.status).toBe(200);
+  expect(await pausedHealth.json()).toEqual({
+    healthy: true,
+    state: "paused",
+    updated: new Date(oldTick).toISOString(),
+  });
+  const pausedHtml = await statusResponse(pageReq, oldTick, {
+    configured: true,
+    paused: true,
+  }).text();
+  expect(pausedHtml).toContain("En pausa global");
+  expect(pausedHtml).toContain('class="flex paused"');
+
+  const unconfiguredHealth = statusResponse(healthReq, 0, {
+    configured: false,
+    paused: false,
+  });
+  expect(unconfiguredHealth.status).toBe(503);
+  expect(await unconfiguredHealth.json()).toEqual({
+    healthy: false,
+    state: "unconfigured",
+    updated: null,
+  });
+  const unconfiguredHtml = await statusResponse(pageReq, 0, {
+    configured: false,
+    paused: false,
+  }).text();
+  expect(unconfiguredHtml).toContain("Sin configuración");
+  expect(unconfiguredHtml).toContain('class="flex offline"');
+
+  const staleHtml = await statusResponse(pageReq, oldTick, {
+    configured: true,
+    paused: false,
+  }).text();
+  expect(staleHtml).toContain("Sin actividad reciente");
+  expect(staleHtml).toContain('class="flex offline"');
+
+  expect(publicStatus(oldTick, { configured: false, paused: true })).toEqual({
+    healthy: false,
+    state: "unconfigured",
+    updated: new Date(oldTick).toISOString(),
   });
 });
 test("no public queue or writes", async () => {
