@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
-import { resolveBatch } from "./auto-recovery";
+import { integrationReady, resolveBatch } from "./auto-recovery";
 import { allowed } from "./candidate";
+import { isOpenDevelopPR } from "./ci";
 import { batchSummaries } from "./metrics";
 import { fullName, Queue } from "./queue";
 import { classifyReview } from "./review-model";
-import { blockedReview } from "./review-report";
+import { blockedReview, mismatchedSession } from "./review-report";
 import { reviewTarget } from "./review-requests";
 import { type Batch, Worker } from "./worker";
 
@@ -1654,5 +1655,132 @@ test("reconcileHolds isolates per-batch failures and honors pause and optimistic
   }
   for (let i = 1; i <= 3; i++) {
     expect(w2.findById(`pause-${i}`)?.state).toBe("hold");
+  }
+});
+
+test("integrationReady enforces isOpenDevelopPR and branch-specific guards in both branches", async () => {
+  const headSha = hash("b");
+  const basePR = (number: number, ref: string) => ({
+    number,
+    state: "open",
+    draft: false,
+    merged: false,
+    auto_merge: null,
+    labels: [],
+    base: { ref: "develop" },
+    head: { ref, sha: headSha, repo: { full_name: fullName(repo) } },
+  });
+
+  expect(isOpenDevelopPR(basePR(10, "claude/stitch-prior"), fullName(repo), 10)).toBeTrue();
+  for (const patch of [
+    { number: 11 },
+    { state: "closed" },
+    { draft: true },
+    { merged: true },
+    { base: { ref: "main" } },
+    { head: { ref: "claude/stitch-prior", sha: headSha, repo: { full_name: "fork/" + repo } } },
+  ]) {
+    expect(
+      isOpenDevelopPR({ ...basePR(10, "claude/stitch-prior"), ...patch }, fullName(repo), 10),
+    ).toBeFalse();
+  }
+
+  // Branch 1: mismatchedSession with prior superseded integration PR
+  const prior: Batch = {
+    id: "prior",
+    repo,
+    base_sha: hash("a"),
+    state: "superseded",
+    started: Date.now() - 60000,
+    attempt: 1,
+    session: "cse_prior",
+    reviewVerdict: "ok",
+    pr: 10,
+    head: headSha,
+    items: [{ pr: 23, head_sha: hash("c"), paths: ["src/app.ts"], lines: 5 }],
+  };
+  const lostSession: Batch = {
+    id: "repair",
+    repo,
+    base_sha: hash("a"),
+    state: "hold",
+    message: mismatchedSession,
+    started: Date.now(),
+    attempt: 2,
+    session: "cse_repair",
+    previous_pr: 10,
+    items: [{ pr: 23, head_sha: hash("c"), paths: ["src/app.ts"], lines: 5 }],
+  };
+  const makeApi =
+    (prObj: object, requestedChanges = false) =>
+    async (path: string) => {
+      if (path.includes("/reviews?"))
+        return requestedChanges ? [{ state: "CHANGES_REQUESTED" }] : [];
+      return prObj;
+    };
+  expect(
+    await integrationReady(makeApi(basePR(10, "claude/stitch-prior")), lostSession, prior),
+  ).toBeTrue();
+  for (const patch of [
+    { state: "closed" },
+    { draft: true },
+    { merged: true },
+    { auto_merge: { enabled_by: { login: "owner" } } },
+    { labels: [{ name: "rejected" }] },
+    { head: { ref: "claude/stitch-other", sha: headSha, repo: { full_name: fullName(repo) } } },
+    { head: { ref: "claude/stitch-prior", sha: hash("9"), repo: { full_name: fullName(repo) } } },
+  ]) {
+    expect(
+      await integrationReady(
+        makeApi({ ...basePR(10, "claude/stitch-prior"), ...patch }),
+        lostSession,
+        prior,
+      ),
+    ).toBeFalse();
+  }
+
+  // Branch 2: normal replaceable batch (direct and non-direct)
+  const normalBatch: Batch = {
+    id: "batch-2",
+    repo,
+    base_sha: hash("a"),
+    state: "hold",
+    message: "CI failed twice",
+    started: Date.now(),
+    attempt: 1,
+    session: "cse_2",
+    pr: 20,
+    head: headSha,
+    items: [{ pr: 23, head_sha: hash("c"), paths: ["src/app.ts"], lines: 5 }],
+  };
+  expect(
+    await integrationReady(makeApi(basePR(20, "claude/stitch-batch-2")), normalBatch),
+  ).toBeTrue();
+  expect(
+    await integrationReady(makeApi(basePR(20, "claude/stitch-batch-2"), true), normalBatch),
+  ).toBeFalse();
+  expect(
+    await integrationReady(
+      makeApi({
+        ...basePR(20, "claude/stitch-batch-2"),
+        head: { ref: "claude/stitch-batch-2", sha: hash("9"), repo: { full_name: fullName(repo) } },
+      }),
+      normalBatch,
+    ),
+  ).toBeFalse();
+
+  const directBatch: Batch = {
+    ...normalBatch,
+    direct: { branch: "stitch/direct-20", result: headSha, tree: hash("d") },
+  };
+  expect(await integrationReady(makeApi(basePR(20, "stitch/direct-20")), directBatch)).toBeTrue();
+  for (const patch of [
+    { auto_merge: { enabled_by: { login: "owner" } } },
+    { labels: [{ name: "rejected" }] },
+    { head: { ref: "stitch/other", sha: headSha, repo: { full_name: fullName(repo) } } },
+  ]) {
+    expect(
+      await integrationReady(makeApi({ ...basePR(20, "stitch/direct-20"), ...patch }), directBatch),
+    ).toBeFalse();
   }
 });

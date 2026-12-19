@@ -1,9 +1,9 @@
 import { changesRequested } from "./candidate";
-import { latestRun } from "./ci";
+import { isOpenDevelopPR, latestRun, matchesRunPR } from "./ci";
 import { type API, GitHubError } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { mergeTree, prepareLabel, requestCI } from "./original-pr";
-import { pcWait } from "./pc-ci";
+import { approvedBatch, batchBranch, pcWait } from "./pc-ci";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
@@ -27,11 +27,7 @@ export function retryable(b: Batch) {
     ].includes(m) ||
       m.startsWith("Required CI unavailable") ||
       m.startsWith("CI failed twice")) &&
-    b.reviewVerdict === "ok" &&
-    !!b.session &&
-    !!b.items.length &&
-    !!b.pr &&
-    !!b.head &&
+    approvedBatch(b) &&
     oid.test(b.head) &&
     oid.test(b.base_sha) &&
     (!b.direct ||
@@ -50,21 +46,16 @@ export async function retryRun(
   current: () => boolean,
   reserve: (after: number) => () => void,
 ) {
-  const branch = b.direct?.branch ?? "claude/stitch-" + b.id;
+  const branch = batchBranch(b);
   const repo = fullName(b.repo);
   const candidate = (p: any) =>
-    p.number === b.pr &&
-    p.state === "open" &&
-    !p.draft &&
-    p.merged === false &&
+    isOpenDevelopPR(p, repo, b.pr) &&
     p.mergeable === true &&
     !p.auto_merge &&
     !p.labels?.some(rejectionLabel) &&
-    p.head.repo?.full_name === repo &&
     p.head.ref === branch &&
     p.head.sha === b.head &&
     p.base.repo?.full_name === repo &&
-    p.base.ref === "develop" &&
     p.base.sha === b.base_sha;
   const latest = () =>
     latestRun({ repo: b.repo, sha: b.head, branch, pr: b.pr, start: b.started }, api);
@@ -75,13 +66,7 @@ export async function retryRun(
     run.status !== "completed" ||
     !["failure", "cancelled", "timed_out", "startup_failure"].includes(run.conclusion) ||
     run.head_repository?.full_name !== repo ||
-    !run.pull_requests?.some(
-      (p: any) =>
-        p.number === b.pr &&
-        p.base?.ref === "develop" &&
-        p.base.sha === b.base_sha &&
-        p.head?.sha === b.head,
-    )
+    !matchesRunPR(run, b.pr, b.base_sha, b.head)
   )
     return "stale";
   const path = "pulls/" + b.pr;

@@ -343,11 +343,12 @@ test("Worker.tick does not block on local CLI reviews, bounds concurrency to 3, 
   let inFlight = 0;
   let maxInFlight = 0;
   let wakes = 0;
+  const gate = Promise.withResolvers<void>();
   const { worker, batchItems, routines } = batchSetup(15, async (model, input) => {
     inFlight++;
     maxInFlight = Math.max(maxInFlight, inFlight);
     try {
-      await Bun.sleep(50);
+      await gate.promise;
       const match = input.match(/"pr":(\d+)/);
       const pr = match ? Number(match[1]) : 100;
       return {
@@ -372,23 +373,13 @@ test("Worker.tick does not block on local CLI reviews, bounds concurrency to 3, 
     [repo],
   );
 
-  const tickStart = performance.now();
+  // A blocking implementation cannot reach release, independent of CPU load.
   await worker.tick([repo]);
-  const tickElapsed = performance.now() - tickStart;
-  expect(tickElapsed).toBeLessThan(50);
-
-  // retryCI must acquire the worker lock immediately while local CLI reviews run in background.
-  const retryStart = performance.now();
   const retryResult = await worker.retryCI("nonexistent", "a".repeat(40), [repo], () => true);
-  const retryElapsed = performance.now() - retryStart;
   expect(retryResult).toBe("stale");
-  expect(retryElapsed).toBeLessThan(50);
-
-  // Subsequent ticks while background reviews are running must also return immediately.
-  const secondTickStart = performance.now();
   await worker.tick([repo]);
-  expect(performance.now() - secondTickStart).toBeLessThan(50);
-
+  expect(routines).toHaveLength(0);
+  gate.resolve();
   await worker.waitForLocalReviews();
   expect(maxInFlight).toBe(3);
   expect(wakes).toBeGreaterThanOrEqual(1);
@@ -526,4 +517,33 @@ test("background local CLI job does not overwrite a batch modified externally in
   const [after] = worker.all();
   expect(after.state).toBe("hold");
   expect(after.message).toBe("External operator hold");
+});
+
+test("an ambiguous local handoff never repeats the remote POST, including after a restart", async () => {
+  for (const outcome of ["missing", "lost"]) {
+    const { worker, plan } = setup(["ok"]);
+    let sent = 0;
+    let inFlight: ReturnType<Worker["all"]>[number] | undefined;
+    worker.request = Object.assign(
+      async () => {
+        sent++;
+        inFlight = worker.all()[0];
+        if (outcome === "lost") throw Error("private network details");
+        return Response.json({});
+      },
+      { preconnect: fetch.preconnect },
+    );
+    await worker.launch(plan);
+    await worker.waitForLocalReviews();
+    await worker.step(worker.all()[0]);
+    expect(worker.all()[0].state).toBe("hold");
+    expect(worker.all()[0].message).not.toContain("private network details");
+    if (!inFlight) throw Error("Missing saved in-flight state");
+    expect(inFlight.localDispatchPending).toBeTrue();
+    // Simulate a worker resuming from the durable state immediately before the POST.
+    worker.save(inFlight, "awaiting");
+    await worker.step(worker.all()[0]);
+    expect(worker.all()[0].state).toBe("hold");
+    expect(sent).toBe(1);
+  }
 });

@@ -12,3 +12,29 @@ export const workflows: Partial<Record<Repo, string>> = {
   "asaichi-coffee": "checks.yml",
   "spoty-stats": "deployment-persistence.yml",
 };
+
+export function matchesRunPR(
+  run: {
+    pull_requests?: {
+      number: number;
+      base?: { ref?: string; sha?: string };
+      head?: { sha?: string };
+    }[];
+  },
+  pr: number | undefined,
+  base: string | undefined,
+  head: string | undefined,
+): boolean {
+  return Boolean(
+    pr !== undefined &&
+      base &&
+      head &&
+      run?.pull_requests?.some(
+        (p) =>
+          p?.number === pr &&
+          p.base?.ref === "develop" &&
+          p.base.sha === base &&
+          p.head?.sha === head,
+      ),
+  );
+}
