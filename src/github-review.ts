@@ -51,7 +51,11 @@ function page(data: any): any[] {
 }
 export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha">) {
   const path = "pulls/" + item.pr;
-  const summaries = page(await api("issues/" + item.pr + "/comments?per_page=100"))
+  const [issueComments, rawReviews] = await Promise.all([
+    api("issues/" + item.pr + "/comments?per_page=100"),
+    api(path + "/reviews?per_page=100"),
+  ]);
+  const summaries = page(issueComments)
     .filter((c) => codexBot(c.user.login, c.user.type))
     .map((c) => ({
       id: c.id as number,
@@ -60,7 +64,7 @@ export async function githubFeedback(api: API, item: Pick<Item, "pr" | "head_sha
     .filter((c) => c.state);
   if (summaries.length > 1) throw Error("Resúmenes de Codex ambiguos");
   const summary = summaries[0];
-  const all = page(await api(path + "/reviews?per_page=100"));
+  const all = page(rawReviews);
   const requested = all.some((r) => r.state === "CHANGES_REQUESTED");
   const reviews = all.filter(
     (r) =>
