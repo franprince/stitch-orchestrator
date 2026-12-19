@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import {
+  batchDetailData,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
@@ -2295,6 +2296,7 @@ function createPanelHarness(
       resetFilters,
       mode,
       showStatus,
+      batchDetail,
       getData: () => data,
       getPage: () => page,
       setPage: (p) => { page = p; },
@@ -2317,6 +2319,11 @@ function createPanelHarness(
       return Response.json(
         queryBatches(allBatches, allRows, u.searchParams, initialData.stopped ?? []),
       );
+    }
+    if (u.pathname === "/dashboard/batch") {
+      const id = u.searchParams.get("id") ?? "";
+      const detail = batchDetailData(id, allBatches, allRows);
+      return detail ? Response.json(detail) : new Response("Not found", { status: 404 });
     }
     if (u.pathname === "/dashboard/prs") {
       return Response.json(queryPRs(allRows, allBatches, u.searchParams, enabledRepos));
@@ -4479,6 +4486,223 @@ test("dialogs focus #guide and #target on open, bindRowClick focuses target, and
   detail.open = false;
   api.restoreDetailFocus();
   expect(focused).toEqual([rerenderedOpener]);
+});
+
+function collectNodes(root: any, predicate: (node: any) => boolean): any[] {
+  const found: any[] = [];
+  const visit = (node: any) => {
+    if (!node || typeof node !== "object") return;
+    if (predicate(node)) found.push(node);
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(root);
+  return found;
+}
+
+function collectText(node: any): string {
+  if (typeof node === "string") return node;
+  if (!node || typeof node !== "object") return "";
+  return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
+}
+
+test("batchDetail opens modal for both batch object and batch ID with titled, untitled, missing-sha, and stale items", async () => {
+  const now = Date.now();
+  const rows = [
+    {
+      repo,
+      num: 101,
+      sha: "aaaa1112222",
+      title: "Add kanji practice filter",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 102,
+      sha: "bbbb2223333",
+      title: "",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 103,
+      sha: "newsha999",
+      title: "Updated PR title",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+  ];
+  const batches = [
+    {
+      id: "batch-modal",
+      repo,
+      state: "checking",
+      attempt: 1,
+      started: now - 3600000,
+      pr: 201,
+      verdict: "ok",
+      review: { model: "sonnet", reasons: [], lines: 90, files: 5 },
+      items: [
+        {
+          pr: 101,
+          sha: "aaaa1112222",
+          files: 2,
+          classification: { level: "standard", reasons: [], lines: 40 },
+        },
+        {
+          pr: 102,
+          sha: "bbbb2223333",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 103,
+          sha: "oldsha111",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 104,
+          sha: "abc",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+        {
+          pr: 105,
+          sha: "",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+      ],
+    },
+  ];
+  const snapshot = sampleSnapshot({ rows, batches });
+  const h = createPanelHarness(snapshot);
+
+  // Batch object entry point
+  await h.api.batchDetail(snapshot.batches[0]);
+  expect(h.elements.get("detail").open).toBeTrue();
+  const mapButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(mapButtons).toHaveLength(5);
+  expect(mapButtons[0].title).toBe("Add kanji practice filter");
+  expect(mapButtons[1].title).toBe("bbbb222");
+  expect(mapButtons[2].title).toBe("Versión anterior");
+  expect(mapButtons[2].className).toContain("stale");
+  expect(mapButtons[3].title).toBe("abc");
+  expect(mapButtons[4].title).toBe("#105");
+  // Clicking the missing-sha map item should not throw
+  mapButtons[4].click();
+
+  // Batch ID string entry point
+  h.elements.get("detail").close();
+  await h.api.batchDetail("batch-modal");
+  expect(h.elements.get("detail").open).toBeTrue();
+  const idButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(idButtons.map((b) => b.title)).toEqual([
+    "Add kanji practice filter",
+    "bbbb222",
+    "Versión anterior",
+    "abc",
+    "#105",
+  ]);
+});
+
+test("batchDetail falls back to local batch on fetch failure and isolates render errors", async () => {
+  const snapshot = sampleSnapshot();
+
+  // 1. Network/500 failure with batch object falls back to local batch summary
+  const fallbackHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => new Response("Internal Server Error", { status: 500 }),
+  });
+  await fallbackHarness.api.batchDetail(snapshot.batches[0]);
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  const fallbackButtons = collectNodes(
+    fallbackHarness.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(fallbackButtons).toHaveLength(1);
+  expect(fallbackButtons[0].title).toBe("Add kanji practice filter");
+
+  // 2. Network/500 failure with batch ID string shows load error
+  fallbackHarness.elements.get("detail").close();
+  await fallbackHarness.api.batchDetail("batch-1");
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(fallbackHarness.elements.get("detail-content"))).toContain(
+    "No se pudo cargar el detalle del lote.",
+  );
+
+  // 3. HTTP 200 with malformed payload isolates renderBatchDetail failure without re-invoking it
+  const renderErrHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => Response.json({ batch: { id: "batch-1", repo }, recoveryNext: {} }),
+  });
+  await renderErrHarness.api.batchDetail(snapshot.batches[0]);
+  expect(renderErrHarness.elements.get("detail").open).toBeTrue();
+  const renderErrText = collectText(renderErrHarness.elements.get("detail-content"));
+  expect(renderErrText).toContain("No se pudo mostrar el detalle del lote.");
+  expect(renderErrText).not.toContain("No se pudo cargar el detalle del lote.");
+
+  // 4. Aborted/superseded request stays silent
+  let resolveFirst!: (res: Response) => void;
+  let calls = 0;
+  const abortHarness = createPanelHarness(snapshot, {
+    fetchImpl: async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveFirst = resolve;
+          init?.signal?.addEventListener?.("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return Response.json(batchDetailData("batch-1", snapshot._allBatches, snapshot._allRows));
+    },
+  });
+  const first = abortHarness.api.batchDetail("missing-batch");
+  const second = abortHarness.api.batchDetail("batch-1");
+  await second;
+  resolveFirst(new Response("error", { status: 500 }));
+  await first;
+  expect(abortHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(abortHarness.elements.get("detail-content"))).toContain(
+    "Add kanji practice filter",
+  );
 });
 
 test("dashboardPage renders #batch-capacity closed by default and places #unblock in .toolbar", () => {
