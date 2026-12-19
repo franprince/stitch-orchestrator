@@ -46,7 +46,7 @@ function turnExplanation(turns) {
     if (n) reasons.push(n + " " + label);
   }
   if (reasons.length) return "PRs elegibles · " + reasons.join(" · ");
-  return data.quota.paused ? "Revisiones nuevas en pausa" : "Sin PRs elegibles";
+  return data.quota?.paused ? "Revisiones nuevas en pausa" : "Sin PRs elegibles";
 }
 
 function projectTurn({ repo, status, eligible, reason, batchId }) {
@@ -87,7 +87,7 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
 
 // Capacity belongs to the whole worker, independent of map filters and pagination.
 function renderTurns() {
-  const { parallelBatches, activeRepos } = data.quota;
+  const { parallelBatches = 0, activeRepos = [] } = data.quota ?? {};
   const used = activeRepos.length;
   const free = parallelBatches - used;
   $("turn-meter").replaceChildren(...Array.from({ length: parallelBatches },
@@ -101,9 +101,9 @@ function renderTurns() {
 
 function processingOptions(rows, groups, visible = rows.length) {
   const options = $("processing-options");
-  const { activeRepos, parallelBatches } = data.quota;
+  const { activeRepos = [], parallelBatches = 0 } = data.quota ?? {};
   $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
-  $("processing-capacity").hidden = groups && !!data.turns?.length;
+  $("processing-capacity").hidden = !data.quota || (groups && !!data.turns?.length);
   $("processing-capacity").textContent = "Global · " + activeRepos.length + "/" + parallelBatches +
     " lotes activos · 1 por proyecto";
   const counts = new Map();
