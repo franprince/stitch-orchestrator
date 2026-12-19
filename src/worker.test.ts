@@ -882,6 +882,106 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
   });
 });
 
+
+test("blocked and validation-error holds persist b.head for inspected commit link", async () => {
+  const sha = "f".repeat(40);
+  for (const outcome of ["blocked", "malformed"]) {
+    const w = new Worker(new Queue(), () => async (path) => {
+      if (path.startsWith("git/matching-refs/"))
+        return [{ ref: "refs/heads/claude/stitch-abc", object: { sha } }];
+      if (path === "commits/" + sha)
+        return {
+          sha,
+          parents: [{ sha: "base" }],
+          commit: {
+            message:
+              "Stitch-Result: abc " +
+              outcome +
+              "\nClaude-Session: https://claude.ai/code/session_1",
+          },
+          files: [{ filename: "src/a.ts", patch: "+" }],
+          stats: { total: 5 },
+        };
+      throw Error(path);
+    });
+    const b: Batch = {
+      ...batch(),
+      state: "awaiting",
+      pr: undefined,
+      head: undefined,
+      session: "cse_1",
+    };
+    await w.step(b);
+    expect(b.state).toBe("hold");
+    expect(b.head).toBe(sha);
+    expect(b.reviewVerdict).toBe(outcome === "blocked" ? "blocked" : "unknown");
+  }
+});
+test("non-nihongo CI failures store specific job detail and Actions run URL", async () => {
+  const start = Date.now();
+  const w = new Worker(new Queue(), () => async (path) => {
+    if (path === "pulls/3")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "develop" },
+        head: {
+          sha: "head",
+          ref: "claude/stitch-abc",
+          repo: { full_name: "franprince/asaichi-coffee" },
+        },
+      };
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path === "pulls/1")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "develop" },
+        head: {
+          sha: "one",
+          ref: "stitch/feature",
+          repo: { full_name: "franprince/asaichi-coffee" },
+        },
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        workflow_runs: [
+          {
+            id: 555,
+            head_repository: { full_name: "franprince/asaichi-coffee" },
+            pull_requests: [{ number: 3, base: { ref: "develop" }, head: { ref: "claude/stitch-abc" } }],
+            event: "pull_request",
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            path: ".github/workflows/checks.yml",
+            created_at: new Date(start).toISOString(),
+            status: "completed",
+            conclusion: "failure",
+          },
+        ],
+      };
+    if (path === "actions/runs/555/jobs?per_page=100")
+      return {
+        jobs: [{ name: "Integration tests", conclusion: "failure" }],
+      };
+    throw Error(path);
+  });
+  const b: Batch = {
+    ...batch(),
+    repo: "asaichi-coffee",
+    started: start,
+    attempt: 2,
+    items: [{ pr: 1, head_sha: "one", paths: ["src/a.ts"] }],
+  };
+  await w.step(b);
+  expect(b.state).toBe("hold");
+  expect(b.ciUrl).toBe(
+    "https://github.com/franprince/asaichi-coffee/actions/runs/555",
+  );
+  expect(b.message).toContain("CI failed twice");
+  expect(b.message).toContain("checks.yml");
+  expect(b.message).toContain("Integration tests");
+});
 test("plan caps concurrent API calls at 5, preserves deterministic order and file conflict exclusions", async () => {
   let inFlight = 0,
     maxInFlight = 0;

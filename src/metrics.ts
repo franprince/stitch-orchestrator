@@ -240,6 +240,7 @@ export function batchSummaries(history: Batch[]) {
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
+    ciUrl: batch.ciUrl,
     reason: batch.reason,
     review: batch.review && {
       ...batch.review,

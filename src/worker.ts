@@ -125,7 +125,7 @@ export type Batch = {
   primaryReviews?: PrimaryReview[];
   cloud?: CloudState;
   reviewFix?: boolean;
-  reviewVerdict?: "ok" | "blocked";
+  reviewVerdict?: "ok" | "blocked" | "unknown";
   sourceFailures?: SourceFailure[];
   attempt: number;
   started: number;
@@ -141,6 +141,7 @@ export type Batch = {
   retryAfter?: number;
   previous_pr?: number;
   message?: string;
+  ciUrl?: string;
   reason?: BatchReason;
   proof?: TestProof;
   recoveredFrom?: string;
@@ -167,6 +168,26 @@ type Plan = Pick<
   | "isolatedFrom"
   | "manual"
 > & { astraBatch?: string; resumeRepair?: number };
+export type RecoverCode =
+  | "requeued"
+  | "paused"
+  | "not-hold"
+  | "has-pr"
+  | "no-session"
+  | "attempt-limit"
+  | "ineligible-reason"
+  | "invalid-path"
+  | "file-present"
+  | "invalid-result"
+  | "proof-mismatch"
+  | "missing-proof"
+  | "stale-pr"
+  | "superseded";
+export type RecoverResult = {
+  ok: boolean;
+  code: RecoverCode;
+  reason?: string;
+};
 type PlanNote = {
   status: "blocked" | "eligible";
   reason: string;
@@ -2009,22 +2030,31 @@ export class Worker {
         return;
       }
       const c = await api("commits/" + ref.object.sha);
-      if (!b.session)
+      const head = c.sha || ref.object.sha;
+      if (!b.session) {
+        b.head = head;
+        b.reviewVerdict = "unknown";
         return this.save(b, "hold", "Claude no confirmó el ID de sesión.", {
           code: "missing_session_id",
         });
+      }
       const check = resultCheck(b, c, b.proof?.path);
       if (
         check?.reason.code === "session_mismatch" &&
         (b.reason?.code === "result_timeout" ||
           (!b.reason && b.message === "No result after 1h"))
-      )
+      ) {
+        // An unrelated late result cannot establish the reviewed head or verdict.
         return this.save(
           b,
           "hold",
           "La sesión del resultado tardío no coincide. Revisar manualmente.",
         );
+      }
+      if (check?.reason.code === "session_mismatch")
+        return this.save(b, "hold", check.message, check.reason);
       if (check?.reason.code === "review_blocked") {
+        b.head = head;
         b.reviewVerdict = "blocked";
         return this.save(b, "hold", check.message, check.reason);
       }
@@ -2038,45 +2068,66 @@ export class Worker {
           missing.length !== 1 ||
           !allowed(missing[0], b.repo) ||
           resultError(b, c, missing[0])
-        )
+        ) {
+          b.head = head;
+          b.reviewVerdict = "unknown";
           return this.save(b, "hold", check.message, check.reason);
+        }
         const proof = await proveTest(b, missing[0], api);
-        if (!proof)
+        if (!proof) {
+          b.head = head;
+          b.reviewVerdict = "unknown";
           return this.save(
             b,
             "hold",
             check.message + " · No se pudo demostrar equivalencia con develop.",
             { code: "missing_files_unverified", params: { paths: missing } },
           );
+        }
         b.proof = proof;
         console.log("Verified equivalent test", b.id, proof.kind, proof.path);
       }
-      if (b.proof && !(await verifyTest(b, b.proof, api)))
+      if (b.proof && !(await verifyTest(b, b.proof, api))) {
+        b.head = head;
+        b.reviewVerdict = "unknown";
         return this.save(
           b,
           "hold",
           "Cambió el test cuya equivalencia se había verificado.",
           { code: "verified_test_changed" },
         );
+      }
       const inputs = await this.inputs(b, api);
-      if (inputs === "waiting") return this.save(b, "hold", sourceCIWaiting);
+      if (inputs === "waiting") {
+        b.head = head;
+        b.reviewVerdict = "unknown";
+        return this.save(b, "hold", sourceCIWaiting);
+      }
       if (inputs !== "stale" && this.needsFix(b, inputs.failures))
         return this.queueSourceFix(b);
       const corrections = await this.verifyCorrections(b, api, c.files);
-      if (!corrections)
+      if (!corrections) {
+        b.head = head;
+        b.reviewVerdict = "unknown";
         return this.save(
           b,
           "hold",
           "No se pudo verificar un cambio en el parche tras el fallo de CI.",
         );
+      }
       if (b.reviewFix && b.cloud?.phase !== "integration") {
-        if (inputs === "stale")
+        if (inputs === "stale") {
+          b.head = head;
+          b.reviewVerdict = "unknown";
           return this.save(b, "hold", "Inputs changed", {
             code: "inputs_changed",
           });
+        }
         b.primaryReviews ??= [];
         if (!(await this.reviewSources(b, c))) return;
       }
+      // Keep the validated verdict even if the inputs or CI later change.
+      b.head = head;
       b.reviewVerdict = "ok";
       if (inputs === "stale") {
         if (b.proof?.kind && !b.recoveredFrom && b.attempt === 1) {
@@ -2098,7 +2149,6 @@ export class Worker {
           code: "inputs_changed",
         });
       }
-      b.head = c.sha;
       if (
         b.items.some(inspectionOnly) ||
         (b.items.length === 1 &&
@@ -2206,20 +2256,30 @@ export class Worker {
     )
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     let verdict;
+    let ciDetail: string | undefined;
     if (b.direct) {
-      verdict = await checkOriginal(api, b, p, () => this.save(b, "checking"));
-      if (verdict === "review")
-        return this.save(b, "hold", "Review required", {
-          code: "review_required",
-        });
-      if (verdict === "stale")
-        return this.save(b, "hold", "Candidate or inputs stale", {
-          code: "candidate_or_inputs_stale",
-        });
+      const res = await checkOriginal(api, b, p, () =>
+        this.save(b, "checking"),
+      );
+      if (typeof res === "string") {
+        if (res === "review")
+          return this.save(b, "hold", "Review required", {
+            code: "review_required",
+          });
+        if (res === "stale")
+          return this.save(b, "hold", "Candidate or inputs stale", {
+            code: "candidate_or_inputs_stale",
+          });
+        verdict = res;
+      } else {
+        if (res.runUrl) b.ciUrl = res.runUrl;
+        verdict = res.state;
+        ciDetail = res.detail;
+      }
     } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
     } else if (b.repo !== "nihongo-renshuu" || b.retryAfter) {
-      verdict = await actionsGate(
+      const gate = await actionsGate(
         b.retryAfter
           ? {
               repo: b.repo,
@@ -2238,11 +2298,22 @@ export class Worker {
             },
         api,
       );
+      if (gate.runUrl) b.ciUrl = gate.runUrl;
+      verdict = gate.state;
+      ciDetail = gate.detail;
     }
     if (verdict === "blocked")
-      return this.save(b, "hold", "Required CI unavailable", {
-        code: "required_ci_unavailable",
-      });
+      return this.save(
+        b,
+        "hold",
+        ciDetail
+          ? "Required CI unavailable · " + ciDetail
+          : "Required CI unavailable",
+        {
+          code: "required_ci_unavailable",
+          ...(ciDetail ? { params: { detail: ciDetail } } : {}),
+        },
+      );
     if (
       p.base.repo?.private === true &&
       !this.needsFix(b, inputs.failures) &&
@@ -2295,6 +2366,21 @@ export class Worker {
           code: "external_ci_failure",
         });
       verdict = checksStatus;
+      const failedRuns = runs.check_runs.filter((x: any) =>
+        ["failure", "timed_out", "action_required", "startup_failure"].includes(
+          x.conclusion,
+        ),
+      );
+      const urlPrefix = "https://github.com/" + name(b.repo) + "/";
+      const linkRun = failedRuns.find(
+        (x: any) =>
+          typeof x.html_url === "string" &&
+          x.html_url.startsWith(urlPrefix) &&
+          /^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:actions\/runs|runs)\/\d+(?:\/job\/\d+)?$/.test(
+            x.html_url,
+          ),
+      );
+      if (linkRun) b.ciUrl = linkRun.html_url;
       if (
         verdict === "failed" &&
         !runs.check_runs.some(
@@ -2307,17 +2393,25 @@ export class Worker {
         return this.save(b, "hold", "External or infrastructure failure", {
           code: "external_ci_failure",
         });
+      if (verdict === "failed") {
+        const names = failedRuns
+          .map((x: any) => x.name)
+          .filter((n: any) => typeof n === "string" && n);
+        if (names.length) ciDetail = names.join(", ");
+      }
     }
     if (verdict === "failed") {
       if (b.attempt >= 2)
-        return this.save(b, "hold", "CI failed twice", {
-          code: "ci_failed_twice",
-        });
-      if (
-        await changesRequested(api, b.pr!, {
-          ownerId: this.env.DASHBOARD_OWNER_ID,
-        })
-      )
+        return this.save(
+          b,
+          "hold",
+          ciDetail ? "CI failed twice · " + ciDetail : "CI failed twice",
+          {
+            code: "ci_failed_twice",
+            ...(ciDetail ? { params: { detail: ciDetail } } : {}),
+          },
+        );
+      if (await changesRequested(api, b.pr!, { ownerId: this.env.DASHBOARD_OWNER_ID }))
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });
@@ -2411,7 +2505,7 @@ export class Worker {
         "Falló el CI de origen antes del merge.",
       );
     if (b.direct) {
-      if (!b.direct.ci || (await originalGate(api, b)) !== "green") return;
+      if (!b.direct.ci || (await originalGate(api, b)).state !== "green") return;
       const current = await api("pulls/" + b.pr);
       if (!originalOpen(b, current, b.head!))
         return this.staleCandidate(b, api, current, "Inputs changed", {
@@ -2440,8 +2534,47 @@ export class Worker {
     if (m.merged) this.save(b, "closing");
     else this.save(b, "hold", "Merge declined", { code: "merge_declined" });
   }
-  async recover(b: Batch, proof: TestProof) {
-    const api = this.client(b.repo);
+  async recover(b: Batch, proof?: TestProof, authorized = () => true): Promise<RecoverResult> {
+    try {
+      return await this.recoverVerified(b, proof, authorized);
+    } catch (err) {
+      // The guarded API stops issuing requests as soon as a pause takes effect.
+      if (this.controls.stopped(b.repo)) return { ok: false, code: "paused", reason: "El proyecto está en pausa." };
+      throw err;
+    }
+  }
+
+  private async recoverVerified(b: Batch, proof: TestProof | undefined, authorized: () => boolean): Promise<RecoverResult> {
+    if (this.controls.stopped(b.repo))
+      return {
+        ok: false,
+        code: "paused",
+        reason: "El proyecto está en pausa. Reanudalo antes de reintentar.",
+      };
+    if (b.state !== "hold")
+      return {
+        ok: false,
+        code: "not-hold",
+        reason: "El lote ya no está en pausa.",
+      };
+    if (b.pr)
+      return {
+        ok: false,
+        code: "has-pr",
+        reason: "El lote ya tiene un PR de integración abierto.",
+      };
+    if (!b.session)
+      return {
+        ok: false,
+        code: "no-session",
+        reason: "El lote no tiene una sesión de Claude confirmada.",
+      };
+    if (b.attempt !== 1)
+      return {
+        ok: false,
+        code: "attempt-limit",
+        reason: "El lote ya agotó el máximo de intentos.",
+      };
     const recoverableReason =
       b.reason?.code === "missing_files" ||
       b.reason?.code === "missing_files_unverified";
@@ -2449,35 +2582,96 @@ export class Worker {
       !b.reason &&
       (b.message === "Blocked or unexpected result" ||
         !!b.message?.startsWith("Faltan archivos del lote"));
-    if (
-      b.state !== "hold" ||
-      b.pr ||
-      !b.session ||
-      b.attempt !== 1 ||
-      (!recoverableReason && !legacyRecoverable) ||
-      !allowed(proof.path, b.repo)
-    )
-      return;
+    if (!recoverableReason && !legacyRecoverable)
+      return {
+        ok: false,
+        code: "ineligible-reason",
+        reason:
+          "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.",
+      };
+    const before = JSON.stringify(b);
+    if (this.hasNewerBatchForPRs(b) || !authorized() || JSON.stringify(this.findById(b.id)) !== before)
+      return {
+        ok: false,
+        code: "superseded",
+        reason: "Ya existe un intento posterior para alguno de los PRs del lote.",
+      };
+    const api = this.client(b.repo);
     const original = await api("commits/" + branch(b));
-    if (
-      original.files?.some((f: any) => f.filename === proof.path) ||
-      resultError(b, original, proof.path) ||
-      !(await verifyTest(b, proof, api))
-    )
-      return;
-    for (const i of b.items) {
-      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha)) return;
+    let resolved = proof;
+    if (resolved) {
+      if (!allowed(resolved.path, b.repo))
+        return {
+          ok: false,
+          code: "invalid-path",
+          reason: "El archivo de test indicado no está permitido para recuperación.",
+        };
+      if (original.files?.some((f: any) => f.filename === resolved!.path))
+        return {
+          ok: false,
+          code: "file-present",
+          reason: "El archivo de test ya figura en el commit original.",
+        };
+      const err = resultError(b, original, resolved.path);
+      if (err) return { ok: false, code: "invalid-result", reason: err };
+      if (!(await verifyTest(b, resolved, api)))
+        return {
+          ok: false,
+          code: "proof-mismatch",
+          reason: "No se pudo verificar la equivalencia del test indicado.",
+        };
+    } else {
+      const returned = new Set(original.files?.map((f: any) => f.filename));
+      const missing = b.items
+        .flatMap((i) => i.paths)
+        .filter((path) => !returned.has(path));
+      if (missing.length !== 1 || !allowed(missing[0], b.repo))
+        return {
+          ok: false,
+          code: "missing-proof",
+          reason:
+            "Se requiere un único archivo de test omitido para recuperar el lote.",
+        };
+      const err = resultError(b, original, missing[0]);
+      if (err) return { ok: false, code: "invalid-result", reason: err };
+      let autoProof: TestProof | undefined;
+      try {
+        autoProof = await proveTest(b, missing[0], api);
+      } catch {}
+      if (!autoProof || !(await verifyTest(b, autoProof, api)))
+        return {
+          ok: false,
+          code: "proof-mismatch",
+          reason:
+            "No se pudo demostrar la equivalencia del test omitido con develop.",
+        };
+      resolved = autoProof;
     }
-    b.proof = proof;
+    for (const i of b.items) {
+      if (!eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
+        return {
+          ok: false,
+          code: "stale-pr",
+          reason:
+            "Uno de los PRs de origen cambió o ya no apunta abierto a develop.",
+        };
+    }
+    // Network checks may outlive a pause, logout, competing request or a newer batch.
+    if (!authorized() || JSON.stringify(this.findById(b.id)) !== before || this.hasNewerBatchForPRs(b))
+      return { ok: false, code: "superseded", reason: "El lote o la sesión cambió. Actualizá el panel." };
+    if (this.controls.stopped(b.repo))
+      return { ok: false, code: "paused", reason: "El proyecto está en pausa." };
+    b.proof = resolved;
     b.reviewVerdict = "ok";
     this.save(
       b,
       "requeued",
       "El test " +
-        proof.path +
+        resolved.path +
         " ya contenía el cambio. Se verificó su equivalencia. Pendiente de revisión sobre develop actualizado.",
-      { code: "requeued_equivalent_test", params: { path: proof.path } },
+      { code: "requeued_equivalent_test", params: { path: resolved.path } },
     );
+    return { ok: true, code: "requeued" };
   }
   canRetryCI(b: Batch) {
     return (

@@ -927,10 +927,10 @@ test("the original PR gate requires all four Asaichi jobs from the right workflo
       },
       api,
     );
-  expect(await gate()).toBe("green");
+  expect((await gate()).state).toBe("green");
   jobs[2].head_sha = sha("9");
-  expect(await gate()).toBe("blocked");
+  expect((await gate()).state).toBe("blocked");
   jobs[2].head_sha = source;
   run.pull_requests[0].base.sha = sha("9");
-  expect(await gate()).toBe("blocked");
+  expect((await gate()).state).toBe("blocked");
 });

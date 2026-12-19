@@ -25,12 +25,28 @@ function button(c, label, click, ...content) {
   return b;
 }
 const githubRepo = (r) => r === "brave-video-downloader" ? "video-downloader-plugin" : r;
-function githubLink(repo, path, className, ...content) {
-  const a = el("a", className, ...content);
-  a.href = "https://github.com/franprince/" + githubRepo(repo) + path;
+const githubBase = (r) => "https://github.com/franprince/" + githubRepo(r);
+function externalLink(href, ...content) {
+  const a = el("a", "flex", ...content);
+  a.href = href;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
   return a;
+}
+function githubLink(repo, path, className, ...content) {
+  const a = el("a", className, ...content);
+  a.href = githubBase(repo) + path;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
+function safeGitHubUrl(repo, url) {
+  const prefix = githubBase(repo) + "/";
+  return typeof url === "string" && url.startsWith(prefix) ? url : "";
+}
+function branchLink(repo, branchName, label = branchName) {
+  const encoded = branchName.split("/").map(encodeURIComponent).join("/");
+  return externalLink(githubBase(repo) + "/tree/" + encoded, label, icon("external"));
 }
 function link(repo, pr, ...content) {
   return githubLink(repo, "/pull/" + pr, "flex", ...content);
@@ -200,7 +216,7 @@ function verdictKey(batch, item) {
   if (!batch && item?.codexReview === "RUNNING") return "pending";
   if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview)) return "ok";
   if (fixingCI(batch)) return "fixing";
-  if (batch?.state === "retryQueued" || batch?.message === "CI failed twice") return "failed";
+  if (batch?.state === "retryQueued" || batch?.reason?.code === "ci_failed_twice" || batch?.message === "CI failed twice" || batch?.message?.startsWith("CI failed twice · ")) return "failed";
   const key = (batch?.cli || batch?.cloud) && item
     ? item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown")
     : batch?.verdict;
@@ -303,10 +319,14 @@ const batchReasons = {
     "El commit supera el máximo de 100 checks permitidos para validar automáticamente. Revisá el PR en GitHub.",
   external_ci_failure:
     "Falló un check externo o de infraestructura en GitHub. Reejecutá el workflow en el PR de integración.",
-  required_ci_unavailable:
-    "Los checks obligatorios de CI no están disponibles o fueron omitidos. Revisá los workflows del repositorio.",
-  ci_failed_twice:
-    "El CI falló en dos intentos consecutivos. Revisá los logs del PR de integración para corregir el error.",
+  required_ci_unavailable: (p) =>
+    p?.detail
+      ? "Los checks obligatorios de CI no están disponibles o fueron omitidos: " + p.detail
+      : "Los checks obligatorios de CI no están disponibles o fueron omitidos. Revisá los workflows del repositorio.",
+  ci_failed_twice: (p) =>
+    p?.detail
+      ? "El CI falló en dos intentos consecutivos: " + p.detail
+      : "El CI falló en dos intentos consecutivos. Revisá los logs del PR de integración para corregir el error.",
   missing_opus_routine:
     "Falta configurar la rutina de Opus para reintentar tras el fallo de CI. Configurá las credenciales de Opus del proyecto.",
   ci_retry_queued:
@@ -358,6 +378,14 @@ function formatBatchReason(b) {
     if (text) return text;
   }
   if (!b.message) return "";
+  if (b.message.startsWith("Required CI unavailable · "))
+    return formatReason(batchReasons, "required_ci_unavailable", {
+      detail: b.message.slice("Required CI unavailable · ".length),
+    });
+  if (b.message.startsWith("CI failed twice · "))
+    return formatReason(batchReasons, "ci_failed_twice", {
+      detail: b.message.slice("CI failed twice · ".length),
+    });
   const legacy = legacyBatchMessages[b.message];
   if (legacy) return formatReason(batchReasons, legacy);
   return b.message;
@@ -385,19 +413,23 @@ const releaseReasons = {
   creation_interrupted:
     "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama en GitHub antes de reintentar.",
   production_deployment: (p) =>
-    p?.state === "done"
-      ? "Despliegue en producción verificado correctamente."
-      : p?.state === "failed"
-        ? "Falló el despliegue o la verificación en producción. Revisá los workflows y logs de producción en GitHub."
-        : "La verificación en producción quedó bloqueada. Comprobá los checks y el estado de main en GitHub.",
+    p?.detail
+      ? p.detail
+      : p?.state === "done"
+        ? "Despliegue en producción verificado correctamente."
+        : p?.state === "failed"
+          ? "Falló el despliegue o la verificación en producción. Revisá los workflows y logs de producción en GitHub."
+          : "La verificación en producción quedó bloqueada. Comprobá los checks y el estado de main en GitHub.",
   candidate_changed:
     "El PR o la rama de release se modificó fuera del orquestador. Revisá los commits del PR en GitHub.",
   base_or_pr_changed:
     "El PR de release se cerró, pasó a borrador o cambió main. Revisá el PR en GitHub antes de reintentar.",
   release_ci: (p) =>
-    p?.state === "failed"
-      ? "Falló el CI del PR de release. Revisá los checks fallidos en GitHub."
-      : "El CI de la release quedó bloqueado o con jobs omitidos. Revisá los checks obligatorios en GitHub.",
+    p?.detail
+      ? p.detail
+      : p?.state === "failed"
+        ? "Falló el CI del PR de release. Revisá los checks fallidos en GitHub."
+        : "El CI de la release quedó bloqueado o con jobs omitidos. Revisá los checks obligatorios en GitHub.",
   review_requested:
     "Hay cambios solicitados en el PR de release. Resolvé los comentarios en GitHub para habilitar el merge.",
   branches_moved:
@@ -698,11 +730,19 @@ function batchRow(b) {
   );
   more.title = "Ampliar mapa y ver detalle";
   more.setAttribute("aria-haspopup", "dialog");
+  const outcome = div("outcome", badge(state));
+  const holdSummary = b.state === "hold" ? formatBatchReason(b) : "";
+  if (holdSummary) {
+    const holdReason = span("hold-reason truncate", holdSummary);
+    holdReason.title = holdSummary;
+    outcome.append(holdReason);
+  }
+  outcome.append(time(b.started));
   const row = div(
     "batch-row",
     project(b.repo, span("batch-id", number, suffix)),
     pipeline(b),
-    div("outcome", badge(state), time(b.started)),
+    outcome,
     more,
   );
   return bindRowClick(row, more);
@@ -1280,28 +1320,47 @@ function renderBatchDetail(detail) {
   const b = detail.batch;
   const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
+  const branchName = b.originalBranch || "claude/stitch-" + b.id;
   const targets = batchSources([b]).filter(canUnblock);
   if (targets.length > 1)
     originals.append(button("text-link", "Desbloquear en lote", () => unblockDialog(targets),
       icon("layers"), "Desbloquear en lote", targets.length));
-  if (b.inspected) {
-    content.splice(
-      2,
-      0,
-      githubLink(b.repo, "/commit/" + b.inspected, "flex", "Ver commit revisado", icon("external")),
-    );
-  }
   const cause = formatBatchReason(b);
   if (cause) {
-    content.splice(2, 0, el("p", b.recovery ? "muted" : "orange", cause));
+    content.push(
+      b.state === "hold" && !b.recovery
+        ? div("callout orange", icon("info"), el("p", "", cause))
+        : el("p", b.recovery ? "muted" : "orange", cause),
+    );
   }
   if (active.includes(b.state) && !data.batchRepos.includes(b.repo)) {
-    content.splice(
-      2,
-      0,
+    content.push(
       el("p", "orange", "El procesamiento de lotes está desactivado para este proyecto."),
     );
   }
+  const links = div("detail-links flex");
+  if (b.inspected) {
+    links.append(
+      externalLink(
+        githubBase(b.repo) + "/commit/" + b.inspected,
+        "Ver commit revisado",
+        icon("external"),
+      ),
+    );
+  }
+  const branchLabel = b.originalBranch
+    ? "Rama " + b.originalBranch
+    : "Rama claude/stitch-" + b.id.slice(0, 7);
+  const branchAnchor = branchLink(b.repo, branchName, branchLabel);
+  branchAnchor.title = branchName;
+  links.append(branchAnchor);
+  const ciHref =
+    safeGitHubUrl(b.repo, b.ciUrl) ||
+    (b.pr ? githubBase(b.repo) + "/pull/" + b.pr + "/checks" : "");
+  if (ciHref) {
+    links.append(externalLink(ciHref, "Ver checks en Actions", icon("external")));
+  }
+  content.push(links);
   for (const item of b.items) {
     const current = Boolean(item.currentSha && matchesRevision(item, item.currentSha));
     const sourceName = "#" + item.pr + (current && item.title ? " · " + item.title : "");
@@ -1371,7 +1430,7 @@ function renderBatchDetail(detail) {
       ["Destino", "develop · squash"],
       ["Inicio", date(b.started)],
       ["Intento", b.attempt + " de 2"],
-      ["Rama", b.originalBranch || "claude/stitch-" + b.id],
+      ["Rama", branchLink(b.repo, branchName)],
       ...(b.review
         ? [
             [
@@ -1396,6 +1455,36 @@ function renderBatchDetail(detail) {
   else if (b.previous_pr)
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));
   if (detail.next) content.push(batchLink(detail.next, "Siguiente intento"));
+  if (b.state === "hold" && data.batchRepos.includes(b.repo)) {
+    const paused = stopped(b.repo);
+    const form = el("form", "modal-footer");
+    form.method = "post";
+    form.action = "/dashboard/batch-recover";
+    for (const [name, value] of [
+      ["csrf", data.csrf],
+      ["id", b.id],
+    ]) {
+      form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+    }
+    const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
+    closeBtn.onclick = () => $("detail").close();
+    const retryBtn = Object.assign(el("button", "btn primary", "Reintentar lote"), {
+      type: "submit",
+      disabled: paused,
+    });
+    if (paused) retryBtn.title = "Proyecto en pausa";
+    form.onsubmit = () => {
+      retryBtn.disabled = true;
+    };
+    const hintText = paused
+      ? "El proyecto está en pausa. Reanudalo para reintentar el lote."
+      : "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.";
+    form.append(
+      div("dialog-actions flex", closeBtn, retryBtn),
+      el("p", "footer-hint" + (paused ? " orange" : ""), hintText),
+    );
+    content.push(form);
+  }
   showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
 }
 async function batchDetail(batchOrId) {
@@ -1846,19 +1935,77 @@ function releaseState(state) {
   return Object.hasOwn(releaseStates, state) ? releaseStates[state] : [state || "Desconocido", "muted"];
 }
 function releaseDetail(x) {
-  const content = [
-    badge(releaseState(x.state)),
+  const branchName = "release/" + x.version;
+  const hasBranch = !["queued", "skipped"].includes(x.state);
+  const content = [badge(releaseState(x.state))];
+  const cause = formatReleaseReason(x);
+  if (cause) {
+    content.push(
+      ["blocked", "failed"].includes(x.state)
+        ? div("callout " + (x.state === "failed" ? "pink" : "orange"), icon("info"), el("p", "", cause))
+        : el("p", "", cause),
+    );
+  }
+  const links = div("detail-links flex");
+  if (hasBranch) {
+    links.append(branchLink(x.repo, branchName, "Rama " + branchName));
+  }
+  const ciHref =
+    safeGitHubUrl(x.repo, x.ciUrl) ||
+    (x.pr ? githubBase(x.repo) + "/pull/" + x.pr + "/checks" : "");
+  if (ciHref) {
+    links.append(externalLink(ciHref, "Ver checks en Actions", icon("external")));
+  }
+  if (links.childElementCount) content.push(links);
+  content.push(
     fields(
       ["Versión", x.version],
       ["Inicio", date(x.start)],
       ["Ruta", "develop → main"],
+      ["Rama", hasBranch ? branchLink(x.repo, branchName) : branchName],
       ["PR de release", x.pr ? link(x.repo, x.pr, "#" + x.pr, icon("external")) : "Sin crear"],
     ),
-  ];
-  const cause = formatReleaseReason(x);
-  if (cause) {
-    const tone = x.state === "failed" ? "pink" : x.state === "blocked" ? "orange" : "";
-    content.push(el("p", tone, cause));
+  );
+  if (["failed", "blocked"].includes(x.state)) {
+    const publishEnabled = data.publish.includes(x.repo);
+    const paused = stopped(x.repo);
+    const latest = data.releases.find((r) => r.repo === x.repo);
+    const busy =
+      latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
+    const form = el("form", "modal-footer");
+    form.method = "post";
+    form.action = "/dashboard/release";
+    for (const [name, value] of [
+      ["csrf", data.csrf],
+      ["repo", x.repo],
+      ["confirm", x.repo],
+    ]) {
+      form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+    }
+    const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
+    closeBtn.onclick = () => $("detail").close();
+    const retryBtn = Object.assign(el("button", "btn primary", "Reintentar release"), {
+      type: "submit",
+      disabled: !publishEnabled || paused || !!busy,
+    });
+    if (!publishEnabled) retryBtn.title = "Releases no habilitadas";
+    else if (paused) retryBtn.title = "Proyecto en pausa";
+    else if (busy) retryBtn.title = "Ya hay una release en curso";
+    form.onsubmit = () => {
+      retryBtn.disabled = true;
+    };
+    const hintText = !publishEnabled
+      ? "Las releases no están habilitadas para este proyecto."
+      : paused
+        ? "El proyecto está en pausa. Reanudalo para reintentar la release."
+        : busy
+          ? "Ya hay una release en curso para " + x.repo + "."
+          : "Encola una nueva release manual desde develop hacia main.";
+    form.append(
+      div("dialog-actions flex", closeBtn, retryBtn),
+      el("p", "footer-hint" + (!publishEnabled || paused || busy ? " orange" : ""), hintText),
+    );
+    content.push(form);
   }
   let notes = null;
   if (x.pr && x.main && x.sha) {
@@ -2786,7 +2933,29 @@ if (releaseResult) {
   const feedback = releaseFeedback(releaseResult);
   notice(feedback.message, feedback.bad);
 }
-if (workerResult || releaseResult) history.replaceState(null, "", "/dashboard" + location.hash);
+const recoverResult = params.get("recover");
+if (recoverResult) {
+  const messages = {
+    requeued: "Lote reencolado. El worker lo revisará sobre develop actualizado en el próximo ciclo.",
+    paused: "El proyecto está en pausa. Reanudalo antes de reintentar el lote.",
+    "not-hold": "El lote ya no está en pausa.",
+    "has-pr": "El lote ya tiene un PR de integración abierto. Inspeccionalo en GitHub.",
+    "no-session": "El lote no tiene una sesión de Claude confirmada.",
+    "attempt-limit": "El lote ya agotó el máximo de intentos automáticos.",
+    "ineligible-reason": "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.",
+    "invalid-path": "El archivo de test indicado no está permitido para recuperación.",
+    "file-present": "El archivo de test ya figura en el commit original.",
+    "invalid-result": "El commit original del lote no supera las validaciones de recuperación.",
+    "proof-mismatch": "No se pudo demostrar la equivalencia del test omitido con develop.",
+    "missing-proof": "Se requiere un único archivo de test omitido para recuperar el lote.",
+    "stale-pr": "Uno de los PRs de origen cambió o ya no está abierto hacia develop.",
+    superseded: "Ya existe un intento posterior para alguno de los PRs del lote.",
+    error: "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.",
+  };
+  if (Object.hasOwn(messages, recoverResult))
+    notice(messages[recoverResult], recoverResult !== "requeued");
+}
+if (workerResult || releaseResult || recoverResult) history.replaceState(null, "", "/dashboard" + location.hash);
 // Keep the global explanation visible without pushing the entire map off a phone screen.
 if (window.matchMedia?.("(max-width: 700px)").matches) $("batch-capacity").open = false;
 display();

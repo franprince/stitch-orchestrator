@@ -604,6 +604,8 @@ test("Loops.run() dispatches in a single snapshot pass and enforces live limit c
     loops.change(requestPicks("key-r1-s1", "key-r2-s1", "key-r3-s1", "key-r4-s1", "key-r1-s2")),
   ).toBe("queued");
 
+  // Make the equal-timestamp ordering deterministic even across clock ticks.
+  db.run("UPDATE loop_orders SET created = 1");
   let viewCalls = 0;
   const origView = loops.view.bind(loops);
   loops.view = ((withArchive?: boolean) => {

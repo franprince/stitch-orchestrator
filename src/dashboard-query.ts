@@ -195,7 +195,7 @@ function verdictKey(
   )
     return "ok";
   if (fixingCI(b)) return "fixing";
-  if (b?.state === "retryQueued" || b?.message === "CI failed twice")
+  if (b?.state === "retryQueued" || b?.reason?.code === "ci_failed_twice" || b?.message === "CI failed twice" || b?.message?.startsWith("CI failed twice · "))
     return "failed";
   if ((b?.cli || b?.cloud) && item) {
     return (

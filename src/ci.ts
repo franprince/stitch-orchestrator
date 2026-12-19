@@ -6,23 +6,51 @@ import { checks, workflows } from "./ci-config";
 import { unstarted } from "./pc-ci";
 export { checks, workflows };
 
-export async function jobsSucceeded(
+export async function missingJobs(
   api: API,
   runId: number,
   sha: string | undefined,
-  expected: string[],
+  expected: readonly string[],
 ) {
-  const jobs = await api("actions/runs/" + runId + "/jobs?per_page=100");
-  return (
-    expected.length > 0 &&
-    expected.every((name) =>
-      jobs.jobs.some(
-        (j: any) =>
-          j.name === name && j.conclusion === "success" && j.head_sha === sha,
-      ),
-    )
-  );
+  const response = await api("actions/runs/" + runId + "/jobs?per_page=100");
+  const jobs = Array.isArray(response?.jobs) ? response.jobs : [];
+  const missing: string[] = [];
+  for (const name of expected) {
+    const matching = jobs.filter((j: any) => j?.name === name && sha && j.head_sha === sha);
+    if (!matching.some((j: any) => j.conclusion === "success"))
+      missing.push(name + " (" + (matching[0]?.conclusion || "ausente") + ")");
+  }
+  return missing;
 }
+
+export async function jobsSucceeded(api: API, runId: number, sha: string | undefined, expected: string[]) {
+  return expected.length > 0 && !(await missingJobs(api, runId, sha, expected)).length;
+}
+
+export type GateResult = {
+  state: "waiting" | "green" | "failed" | "blocked";
+  detail?: string;
+  runUrl?: string;
+};
+export function actionsRunUrl(
+  repo: Repo,
+  run?: { id?: number; html_url?: string },
+) {
+  const prefix = "https://github.com/" + fullName(repo) + "/actions/runs/";
+  if (typeof run?.html_url === "string" && run.html_url.startsWith(prefix)) {
+    const suffix = run.html_url.slice(prefix.length);
+    if (/^\d+(?:\/job\/\d+)?$/.test(suffix)) return run.html_url;
+  }
+  if (
+    typeof run?.id === "number" &&
+    Number.isSafeInteger(run.id) &&
+    run.id > 0
+  ) {
+    return prefix + run.id;
+  }
+  return undefined;
+}
+
 type RunTarget = { repo: Repo; sha?: string; branch: string };
 export type PreviousPC = {
   base: string;
@@ -289,13 +317,20 @@ export async function actionsGate(
       }
   ),
   api: API,
-) {
+): Promise<GateResult> {
   const run = await latestRun(x, api);
-  if (run === "blocked") return "blocked";
-  if (!run || run.status !== "completed") return "waiting";
+  if (run === "blocked")
+    return {
+      state: "blocked",
+      detail: "Demasiadas ejecuciones de Actions (>100).",
+    };
+  const workflow = workflows[x.repo];
+  const runUrl = actionsRunUrl(x.repo, run);
+  if (!run || run.status !== "completed") return { state: "waiting", runUrl };
   if (x.original) {
     const { pr, base, after } = x.original;
-    if (!Number.isSafeInteger(run.id) || run.id <= after) return "waiting";
+    if (!Number.isSafeInteger(run.id) || run.id <= after)
+      return { state: "waiting", runUrl };
     if (
       run.head_repository?.full_name !== fullName(x.repo) ||
       !run.pull_requests?.some(
@@ -306,11 +341,53 @@ export async function actionsGate(
           p.head?.sha === x.sha,
       )
     )
-      return "blocked";
+      return {
+        state: "blocked",
+        detail: `El workflow ${workflow} no corresponde al PR #${pr} sobre la base esperada.`,
+        runUrl,
+      };
   }
-  if (run.conclusion === "failure") return "failed";
-  if (run.conclusion !== "success") return "blocked";
-  return (await jobsSucceeded(api, run.id, x.sha, checks[x.repo]))
-    ? "green"
-    : "blocked";
+  if (run.conclusion === "failure") {
+    let failing: string[] = [];
+    if (run.id) {
+      try {
+        const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+        failing = (jobs?.jobs ?? [])
+          .filter((j: any) =>
+            [
+              "failure",
+              "timed_out",
+              "action_required",
+              "startup_failure",
+            ].includes(j.conclusion),
+          )
+          .map((j: any) => j.name)
+          .filter((n: any) => typeof n === "string" && n);
+      } catch {}
+    }
+    const detail = failing.length
+      ? `Falló el workflow ${workflow} en ${failing.length === 1 ? "el job " + failing[0] : "los jobs " + failing.join(", ")}.`
+      : `Falló el workflow ${workflow}.`;
+    return { state: "failed", detail, runUrl };
+  }
+  if (run.conclusion !== "success")
+    return {
+      state: "blocked",
+      detail: `El workflow ${workflow} terminó con estado ${run.conclusion || "desconocido"}.`,
+      runUrl,
+    };
+  if (!checks[x.repo].length)
+    return {
+      state: "blocked",
+      detail: "No hay checks requeridos configurados.",
+      runUrl,
+    };
+  const missing = await missingJobs(api, run.id, x.sha, checks[x.repo]);
+  return missing.length
+    ? {
+        state: "blocked",
+        detail: `Faltan checks requeridos en ${workflow}: ${missing.join(", ")}.`,
+        runUrl,
+      }
+    : { state: "green", runUrl };
 }
