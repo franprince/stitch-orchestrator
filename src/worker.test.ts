@@ -1116,3 +1116,60 @@ test("plan ignores chunk rejections after batch completion but propagates earlie
   failPr = 2;
   await expect(w.plan(repo)).rejects.toThrow("transient failure on #2");
 });
+test("repo-filtered batch queries return empty arrays on empty input without creating feedback table", () => {
+  const q = new Queue();
+  const w = new Worker(q, () => async () => {
+    throw Error("unexpected API call");
+  });
+  w.save({ ...batch(), id: "done-1", state: "done", pr: 10 }, "done");
+  w.save({ ...batch(), id: "hold-1", state: "hold" }, "hold");
+  w.save({ ...batch(), id: "wait-1", state: "waiting" }, "waiting");
+
+  expect(w.listForRepos([])).toEqual([]);
+  expect(w.findHeld([])).toEqual([]);
+  expect(w.findWaiting([])).toEqual([]);
+  expect(w.findPendingFeedback([])).toEqual([]);
+
+  const feedbackTable = q.db
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'feedback'",
+    )
+    .get();
+  expect(feedbackTable).toBeNull();
+});
+test("repo-filtered batch queries filter by state, deduplicate repos, preserve rowid DESC order, and exclude recorded feedback", () => {
+  const q = new Queue();
+  const w = new Worker(q, () => async () => {
+    throw Error("unexpected API call");
+  });
+  w.save({ ...batch(), id: "nr-done-1", repo: "nihongo-renshuu", pr: 11 }, "done");
+  w.save({ ...batch(), id: "nr-done-no-pr", repo: "nihongo-renshuu", pr: undefined }, "done");
+  w.save({ ...batch(), id: "nr-hold", repo: "nihongo-renshuu", pr: 12 }, "hold");
+  w.save({ ...batch(), id: "nr-wait", repo: "nihongo-renshuu", pr: 13 }, "waiting");
+  w.save({ ...batch(), id: "nr-done-2", repo: "nihongo-renshuu", pr: 14 }, "done");
+  w.save({ ...batch(), id: "ss-done", repo: "spoty-stats", pr: 15 }, "done");
+  w.save({ ...batch(), id: "ss-wait", repo: "spoty-stats", pr: 16 }, "waiting");
+
+  expect(w.listForRepos(["nihongo-renshuu", "nihongo-renshuu"]).map((b) => b.id)).toEqual([
+    "nr-done-2",
+    "nr-wait",
+    "nr-hold",
+    "nr-done-no-pr",
+    "nr-done-1",
+  ]);
+  expect(w.findHeld(["nihongo-renshuu"]).map((b) => b.id)).toEqual(["nr-wait", "nr-hold"]);
+  expect(w.findWaiting(["nihongo-renshuu", "spoty-stats"]).map((b) => b.id)).toEqual([
+    "ss-wait",
+    "nr-wait",
+  ]);
+  expect(w.findPendingFeedback(["nihongo-renshuu", "nihongo-renshuu"]).map((b) => b.id)).toEqual([
+    "nr-done-2",
+    "nr-done-1",
+  ]);
+
+  q.db.run("INSERT INTO feedback (id, state) VALUES (?, ?)", ["nr-done-2", "sent"]);
+  expect(w.findPendingFeedback(["nihongo-renshuu", "spoty-stats"]).map((b) => b.id)).toEqual([
+    "ss-done",
+    "nr-done-1",
+  ]);
+});
