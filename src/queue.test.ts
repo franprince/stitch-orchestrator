@@ -1,5 +1,5 @@
-import { test, expect } from "bun:test";
-import { collect, Queue, type Pull } from "./queue";
+import { expect, test } from "bun:test";
+import { collect, type Pull, Queue } from "./queue";
 import { dispatch, fireRoutine } from "./routine";
 
 const repo = "nihongo-renshuu";
@@ -17,11 +17,7 @@ test("pagination ignores forks, other targets and non-Stitch branches", async ()
   const rows = await collect(repo, async (n) =>
     n === 1
       ? Array(100).fill({ ...p, head: { ...p.head, repo: null } })
-      : [
-          p,
-          { ...p, base: { ref: "main" } },
-          { ...p, head: { ...p.head, ref: "fix/x" } },
-        ],
+      : [p, { ...p, base: { ref: "main" } }, { ...p, head: { ...p.head, ref: "fix/x" } }],
   );
   expect(rows).toEqual([p]);
 });
@@ -46,9 +42,7 @@ test("one session across repos, including after closing the active PR", async ()
   q.replace("spoty-stats", [p]);
   const mock = (async () =>
     Response.json({ claude_code_session_id: "session_123" })) as unknown as typeof fetch;
-  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe(
-    "session_123",
-  );
+  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe("session_123");
   q.replace(repo, []);
   expect(() => q.claim("spoty-stats", 1, sha)).toThrow();
   q.finish(repo, 1, sha, "done");
@@ -62,9 +56,7 @@ test("ambiguous delivery blocks duplicate review", async () => {
   const mock = (async () => {
     throw Error("timeout");
   }) as unknown as typeof fetch;
-  await expect(
-    dispatch(q, repo, 1, sha, "trig_test", "mock", mock),
-  ).rejects.toThrow();
+  await expect(dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).rejects.toThrow();
   q.replace(repo, [p]);
   expect(q.list()[0].state).toBe("unknown");
   expect(() => q.claim(repo, 1, sha)).toThrow();
@@ -79,9 +71,7 @@ test("accepts Claude cloud cse IDs and records the run", async () => {
       claude_code_session_id: "cse_123",
       claude_code_session_url: "https://claude.ai/code/cse_123",
     })) as unknown as typeof fetch;
-  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe(
-    "cse_123",
-  );
+  expect(await dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).toBe("cse_123");
   expect(q.list()[0]).toMatchObject({ state: "running", session: "cse_123" });
 });
 
@@ -94,43 +84,31 @@ test("fireRoutine sends Anthropic beta headers and validates hyphenated IDs", as
     return Response.json({ claude_code_session_id: "cse_abc-123" });
   }) as unknown as typeof fetch;
 
-  expect(
-    await fireRoutine("trig_my-routine", "tok", '{"ok":true}', mock),
-  ).toBe("cse_abc-123");
-  expect(seenUrl).toBe(
-    "https://api.anthropic.com/v1/claude_code/routines/trig_my-routine/fire",
-  );
+  expect(await fireRoutine("trig_my-routine", "tok", '{"ok":true}', mock)).toBe("cse_abc-123");
+  expect(seenUrl).toBe("https://api.anthropic.com/v1/claude_code/routines/trig_my-routine/fire");
   expect(seenInit?.method).toBe("POST");
   expect(seenInit?.redirect).toBe("error");
   expect(seenInit?.signal).toBeInstanceOf(AbortSignal);
   const headers = new Headers(seenInit?.headers);
   expect(headers.get("Authorization")).toBe("Bearer tok");
   expect(headers.get("anthropic-version")).toBe("2023-06-01");
-  expect(headers.get("anthropic-beta")).toBe(
-    "experimental-cc-routine-2026-04-01",
-  );
+  expect(headers.get("anthropic-beta")).toBe("experimental-cc-routine-2026-04-01");
   expect(headers.get("content-type")).toBe("application/json");
   expect(seenInit?.body).toBe(JSON.stringify({ text: '{"ok":true}' }));
 });
 
 test("fireRoutine returns undefined on missing or invalid session ID and throws on HTTP error", async () => {
-  const missing = (async () =>
-    Response.json({ type: "routine_fire" })) as unknown as typeof fetch;
-  expect(
-    await fireRoutine("trig_my-routine", "tok", "payload", missing),
-  ).toBeUndefined();
+  const missing = (async () => Response.json({ type: "routine_fire" })) as unknown as typeof fetch;
+  expect(await fireRoutine("trig_my-routine", "tok", "payload", missing)).toBeUndefined();
 
   const invalid = (async () =>
     Response.json({ claude_code_session_id: "bad_123" })) as unknown as typeof fetch;
-  expect(
-    await fireRoutine("trig_my-routine", "tok", "payload", invalid),
-  ).toBeUndefined();
+  expect(await fireRoutine("trig_my-routine", "tok", "payload", invalid)).toBeUndefined();
 
-  const failing = (async () =>
-    new Response("fail", { status: 502 })) as unknown as typeof fetch;
-  await expect(
-    fireRoutine("trig_my-routine", "tok", "payload", failing),
-  ).rejects.toThrow("Routine HTTP 502");
+  const failing = (async () => new Response("fail", { status: 502 })) as unknown as typeof fetch;
+  await expect(fireRoutine("trig_my-routine", "tok", "payload", failing)).rejects.toThrow(
+    "Routine HTTP 502",
+  );
 });
 
 test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentials before claim, and marks missing session unknown", async () => {
@@ -142,9 +120,9 @@ test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentia
     called = true;
     return Response.json({ claude_code_session_id: "session_1" });
   }) as unknown as typeof fetch;
-  await expect(
-    dispatch(q, repo, 1, sha, "bad_id", "tok", unexpected),
-  ).rejects.toThrow("Missing routine credentials");
+  await expect(dispatch(q, repo, 1, sha, "bad_id", "tok", unexpected)).rejects.toThrow(
+    "Missing routine credentials",
+  );
   expect(called).toBe(false);
   expect(q.list()[0].state).toBe("queued");
 
@@ -152,9 +130,9 @@ test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentia
     Response.json({
       claude_code_session_id: "session_run-42",
     })) as unknown as typeof fetch;
-  expect(
-    await dispatch(q, repo, 1, sha, "trig_sonnet-v2", "tok", hyphenMock),
-  ).toBe("session_run-42");
+  expect(await dispatch(q, repo, 1, sha, "trig_sonnet-v2", "tok", hyphenMock)).toBe(
+    "session_run-42",
+  );
   expect(q.list()[0]).toMatchObject({
     state: "running",
     session: "session_run-42",
@@ -162,10 +140,9 @@ test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentia
 
   const q2 = new Queue();
   q2.replace(repo, [p]);
-  const missingMock = (async () =>
-    Response.json({})) as unknown as typeof fetch;
-  await expect(
-    dispatch(q2, repo, 1, sha, "trig_sonnet-v2", "tok", missingMock),
-  ).rejects.toThrow("Missing session ID");
+  const missingMock = (async () => Response.json({})) as unknown as typeof fetch;
+  await expect(dispatch(q2, repo, 1, sha, "trig_sonnet-v2", "tok", missingMock)).rejects.toThrow(
+    "Missing session ID",
+  );
   expect(q2.list()[0].state).toBe("unknown");
 });

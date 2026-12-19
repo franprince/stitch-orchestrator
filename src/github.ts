@@ -1,16 +1,10 @@
-import { fullName, targets, type Repo } from "./queue";
 import { ownRepo } from "./loop-api";
-export type API = (
-  path: string,
-  method?: string,
-  body?: object,
-) => Promise<any>;
-const repoPath = (repo: Repo, path: string) =>
-  "repos/" + fullName(repo) + (path ? "/" + path : "");
+import { fullName, type Repo, targets } from "./queue";
+export type API = (path: string, method?: string, body?: object) => Promise<any>;
+const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
 export function github(repo: Repo): API {
-  if (repo === ownRepo || !Object.hasOwn(targets, repo))
-    throw Error("Unknown repo");
+  if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return repository(repo);
 }
 
@@ -19,11 +13,7 @@ export const codexCommand = "@codex review";
 // Manual conflict resolution never registers the orchestrator as a batch
 // target. No operation here can merge a PR or update develop.
 export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
-  if (
-    (repo !== ownRepo && !Object.hasOwn(targets, repo)) ||
-    !Number.isSafeInteger(pr) ||
-    pr < 1
-  )
+  if ((repo !== ownRepo && !Object.hasOwn(targets, repo)) || !Number.isSafeInteger(pr) || pr < 1)
     throw Error("Invalid conflict target");
   const api = repository(repo, request);
   const pull = "pulls/" + pr;
@@ -38,8 +28,7 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
         branch.startsWith("stitch/") &&
         !branch.includes("..") &&
         !branch.includes("\\")
-          ? "git/refs/heads/" +
-            branch.split("/").map(encodeURIComponent).join("/")
+          ? "git/refs/heads/" + branch.split("/").map(encodeURIComponent).join("/")
           : undefined;
       return result;
     }
@@ -48,9 +37,7 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
       (path === "branches/develop" ||
         path === pull + "/reviews?per_page=100" ||
         (path.startsWith(pull + "/reviews?per_page=100&page=") &&
-          /^[1-9]\d*$/.test(
-            path.slice((pull + "/reviews?per_page=100&page=").length),
-          )) ||
+          /^[1-9]\d*$/.test(path.slice((pull + "/reviews?per_page=100&page=").length))) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
         /^git\/(commits|blobs)\/[a-f0-9]{40}$/.test(path) ||
         /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path))
@@ -98,11 +85,7 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
 
 // Separate from the review client. Only the owner's explicit confirmation
 // can reach this operation, with GitHub enforcing the expected head atomically.
-export async function mergeOrchestratorPR(
-  pr: number,
-  sha: string,
-  request = fetch,
-) {
+export async function mergeOrchestratorPR(pr: number, sha: string, request = fetch) {
   if (!Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/.test(sha))
     throw Error("Invalid merge target");
   return repository(ownRepo, request)("pulls/" + pr + "/merge", "PUT", {
@@ -125,27 +108,23 @@ function repository(repo: Repo, request?: typeof fetch): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
-    const res = await (request ?? fetch)(
-      "https://api.github.com/" + repoPath(repo, path),
-      {
-        method,
-        headers: {
-          Authorization: "Bearer " + token,
-          "Content-Type": "application/json",
-        },
-        redirect: "error",
-        body: body ? JSON.stringify(body) : undefined,
-        signal: AbortSignal.timeout(30000),
+    const res = await (request ?? fetch)("https://api.github.com/" + repoPath(repo, path), {
+      method,
+      headers: {
+        Authorization: "Bearer " + token,
+        "Content-Type": "application/json",
       },
-    );
+      redirect: "error",
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(30000),
+    });
     if (!res.ok) throw new GitHubError(res.status, method, path);
     return res.status === 204 ? null : res.json();
   };
 }
 
 export function githubCli(repo: Repo): API {
-  if (repo === ownRepo || !Object.hasOwn(targets, repo))
-    throw Error("Unknown repo");
+  if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return async (path, method = "GET", body) => {
     const args = ["gh", "api", "--method", method, repoPath(repo, path)];
     if (body) args.push("--input", "-");
@@ -155,8 +134,7 @@ export function githubCli(repo: Repo): API {
       stderr: "inherit",
     });
     const output = await new Response(proc.stdout).text();
-    if (await proc.exited)
-      throw Error(method + " " + path.split("?")[0] + " gh api failed");
+    if (await proc.exited) throw Error(method + " " + path.split("?")[0] + " gh api failed");
     return output.trim() ? JSON.parse(output) : null;
   };
 }
@@ -164,8 +142,12 @@ export function githubCli(repo: Repo): API {
 const AUTHORIZED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const DECISIVE_STATES = new Set(["CHANGES_REQUESTED", "APPROVED", "DISMISSED"]);
 const REVIEW_ASSOCIATIONS = new Set([
-  ...AUTHORIZED_ASSOCIATIONS, "NONE", "CONTRIBUTOR", "FIRST_TIMER",
-  "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN",
+  ...AUTHORIZED_ASSOCIATIONS,
+  "NONE",
+  "CONTRIBUTOR",
+  "FIRST_TIMER",
+  "FIRST_TIME_CONTRIBUTOR",
+  "MANNEQUIN",
 ]);
 const DEFAULT_MAX_REVIEW_PAGES = 10;
 
@@ -196,9 +178,7 @@ export async function changesRequested(
   const maxPages = options.maxPages ?? DEFAULT_MAX_REVIEW_PAGES;
   if (!Number.isSafeInteger(maxPages) || maxPages < 1) return true;
   const ownerId = normalizeOwnerId(
-    options.ownerId !== undefined
-      ? options.ownerId
-      : process.env.DASHBOARD_OWNER_ID,
+    options.ownerId !== undefined ? options.ownerId : process.env.DASHBOARD_OWNER_ID,
   );
 
   const decisive: DecisiveReview[] = [];
@@ -217,16 +197,11 @@ export async function changesRequested(
       )
         return true;
 
-      if (
-        review.user !== null &&
-        review.user !== undefined &&
-        typeof review.user !== "object"
-      )
+      if (review.user !== null && review.user !== undefined && typeof review.user !== "object")
         return true;
 
       const userId =
-        typeof review.user?.id === "number" &&
-        Number.isSafeInteger(review.user.id)
+        typeof review.user?.id === "number" && Number.isSafeInteger(review.user.id)
           ? review.user.id
           : null;
 
@@ -242,20 +217,13 @@ export async function changesRequested(
 
       if (authorized) {
         const parsedSubmitted =
-          typeof review.submitted_at === "string"
-            ? Date.parse(review.submitted_at)
-            : Number.NaN;
+          typeof review.submitted_at === "string" ? Date.parse(review.submitted_at) : Number.NaN;
         if (review.submitted_at != null && !Number.isFinite(parsedSubmitted)) return true;
         decisive.push({
           reviewerId: userId,
           state: review.state,
-          id:
-            typeof review.id === "number" && Number.isFinite(review.id)
-              ? review.id
-              : undefined,
-          submittedAt: Number.isFinite(parsedSubmitted)
-            ? parsedSubmitted
-            : undefined,
+          id: typeof review.id === "number" && Number.isFinite(review.id) ? review.id : undefined,
+          submittedAt: Number.isFinite(parsedSubmitted) ? parsedSubmitted : undefined,
           index,
         });
       }
@@ -263,16 +231,12 @@ export async function changesRequested(
     }
 
     if (rows.length < 100) {
-      const allHaveSubmittedAt = decisive.every(
-        (r) => r.submittedAt !== undefined,
-      );
+      const allHaveSubmittedAt = decisive.every((r) => r.submittedAt !== undefined);
       const allHaveId = decisive.every((r) => r.id !== undefined);
       if (allHaveSubmittedAt) {
         decisive.sort(
           (a, b) =>
-            a.submittedAt! - b.submittedAt! ||
-            (allHaveId ? a.id! - b.id! : 0) ||
-            a.index - b.index,
+            a.submittedAt! - b.submittedAt! || (allHaveId ? a.id! - b.id! : 0) || a.index - b.index,
         );
       } else if (allHaveId) {
         decisive.sort((a, b) => a.id! - b.id! || a.index - b.index);
@@ -292,4 +256,3 @@ export async function changesRequested(
   // Exceeded maxPages without reaching the last page — fail closed.
   return true;
 }
-

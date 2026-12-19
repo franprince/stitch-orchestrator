@@ -1,8 +1,9 @@
-import { evaluateEligibility } from "./eligibility";
 import { expect, test } from "bun:test";
-import { Queue, targets } from "./queue";
 import { allowed, eligible } from "./candidate";
-import { Worker, status, resultError, type Batch } from "./worker";
+import { evaluateEligibility } from "./eligibility";
+import { Queue, targets } from "./queue";
+import { type Batch, resultError, status, Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
   repo,
@@ -32,9 +33,7 @@ const check = {
 };
 test("only develop and exact source commits", () => {
   expect(new Set(Object.values(targets))).toEqual(new Set(["develop"]));
-  expect(
-    eligible({ ...pull("one"), base: { ref: "main" } }, repo, "one"),
-  ).toBeFalse();
+  expect(eligible({ ...pull("one"), base: { ref: "main" } }, repo, "one")).toBeFalse();
   expect(eligible(pull("stale"), repo, "one")).toBeFalse();
 });
 test("reject unexpected files, parent, blocked verdict and risky paths", () => {
@@ -48,9 +47,7 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     stats: { total: 5 },
   };
   expect(resultError(batch(), c)).toBeUndefined();
-  expect(
-    resultError(batch(), { ...c, parents: [{ sha: "wrong" }] }),
-  ).toBeString();
+  expect(resultError(batch(), { ...c, parents: [{ sha: "wrong" }] })).toBeString();
   expect(resultError(batch(), { ...c, files: c.files.slice(1) })).toBeString();
   expect(
     resultError(batch(), {
@@ -97,8 +94,7 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
     if (path === "pulls/2") return pull(merged ? "changed" : "two");
     if (path.startsWith("branches")) return { commit: { sha: "base" } };
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
-    if (path.includes("check-runs"))
-      return { check_runs: [check], total_count: 1 };
+    if (path.includes("check-runs")) return { check_runs: [check], total_count: 1 };
     if (path.includes("reviews")) return [];
     throw Error(path);
   });
@@ -111,6 +107,7 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
 });
 
 import { feedback } from "./stitch";
+
 test("Stitch context only after merge, deduplicated by batch", async () => {
   const b = batch(),
     q = new Queue();
@@ -162,8 +159,7 @@ test("failed check schedules one reconstruction, second failure stops", async ()
       if (path.startsWith("pulls/3/reviews?")) return [];
       if (path === "branches/develop") return { commit: { sha: "base" } };
       if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
-      if (path.startsWith("commits"))
-        return { check_runs: [{ ...check, conclusion: "failure" }] };
+      if (path.startsWith("commits")) return { check_runs: [{ ...check, conclusion: "failure" }] };
       return pull(path === "pulls/1" ? "one" : "two");
     },
     fetch,
@@ -173,7 +169,7 @@ test("failed check schedules one reconstruction, second failure stops", async ()
     },
   );
   let retries = 0;
-  w.launch = async (plan, prev) => {
+  w.launch = async (_plan, prev) => {
     expect(prev).toBe(3);
     retries++;
   };
@@ -188,9 +184,7 @@ test("failed check schedules one reconstruction, second failure stops", async ()
 });
 test("native helper paths are scoped to Brave", () => {
   expect(allowed("helper/bvd/render.py", "brave-video-downloader")).toBeTrue();
-  expect(
-    allowed("extension/manifest.json", "brave-video-downloader"),
-  ).toBeFalse();
+  expect(allowed("extension/manifest.json", "brave-video-downloader")).toBeFalse();
   expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeFalse();
 });
 test("external fork workflow runs cannot bypass failing batch CI or block passing batch merges", async () => {
@@ -279,73 +273,67 @@ test("external fork workflow runs cannot bypass failing batch CI or block passin
   // 2. Passing same-repo batch run (id: 202) + newer cancelled fork run (id: 203)
   //    -> Worker.step must ignore run 203 and merge PR #7.
   const mergeWrites: any[] = [];
-  const mergeWorker = new Worker(
-    new Queue(),
-    () => async (path, method, data) => {
-      if (method) {
-        mergeWrites.push([method, path, data]);
-        return { merged: true };
-      }
-      if (path === "pulls/7")
-        return {
-          ...spotyPull("head", "claude/stitch-abc"),
-          mergeable: true,
-          mergeable_state: "clean",
-        };
-      if (path === "pulls/1") return spotyPull("one");
-      if (path === "branches/develop") return { commit: { sha: "base" } };
-      if (path.startsWith("actions/runs?"))
-        return {
-          total_count: 2,
-          workflow_runs: [
-            {
-              id: 202,
-              created_at: new Date(now).toISOString(),
-              head_sha: "head",
-              head_branch: "claude/stitch-abc",
-              head_repository: { full_name: "franprince/" + spoty },
-              pull_requests: [
-                {
-                  number: 7,
-                  base: { ref: "develop" },
-                  head: { ref: "claude/stitch-abc" },
-                },
-              ],
-              event: "pull_request",
-              status: "completed",
-              conclusion: "success",
-              path: workflowPath,
-            },
-            {
-              id: 203,
-              created_at: new Date(now).toISOString(),
-              head_sha: "head",
-              head_branch: "claude/stitch-abc",
-              head_repository: { full_name: "external-fork/" + spoty },
-              pull_requests: [],
-              event: "pull_request",
-              status: "completed",
-              conclusion: "cancelled",
-              path: workflowPath,
-            },
-          ],
-        };
-      if (path === "actions/runs/202/jobs?per_page=100")
-        return {
-          jobs: [{ name: "verify", head_sha: "head", conclusion: "success" }],
-        };
-      if (path.includes("reviews")) return [];
-      throw Error("unexpected path: " + path);
-    },
-  );
+  const mergeWorker = new Worker(new Queue(), () => async (path, method, data) => {
+    if (method) {
+      mergeWrites.push([method, path, data]);
+      return { merged: true };
+    }
+    if (path === "pulls/7")
+      return {
+        ...spotyPull("head", "claude/stitch-abc"),
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path === "pulls/1") return spotyPull("one");
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 202,
+            created_at: new Date(now).toISOString(),
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            head_repository: { full_name: "franprince/" + spoty },
+            pull_requests: [
+              {
+                number: 7,
+                base: { ref: "develop" },
+                head: { ref: "claude/stitch-abc" },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            path: workflowPath,
+          },
+          {
+            id: 203,
+            created_at: new Date(now).toISOString(),
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            head_repository: { full_name: "external-fork/" + spoty },
+            pull_requests: [],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "cancelled",
+            path: workflowPath,
+          },
+        ],
+      };
+    if (path === "actions/runs/202/jobs?per_page=100")
+      return {
+        jobs: [{ name: "verify", head_sha: "head", conclusion: "success" }],
+      };
+    if (path.includes("reviews")) return [];
+    throw Error("unexpected path: " + path);
+  });
   const passing = spotyBatch();
   await mergeWorker.step(passing);
-  expect(mergeWrites).toEqual([
-    ["PUT", "pulls/7/merge", { sha: "head", merge_method: "squash" }],
-  ]);
+  expect(mergeWrites).toEqual([["PUT", "pulls/7/merge", { sha: "head", merge_method: "squash" }]]);
   expect(passing.state).toBe("closing");
 });
-
 
 function workerWithReviews(
   reviewsForPage: (page: number) => any,
@@ -372,8 +360,7 @@ function workerWithReviews(
       if (path === "pulls/2") return pull("two");
       if (path.startsWith("branches")) return { commit: { sha: "base" } };
       if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
-      if (path.includes("check-runs"))
-        return { check_runs: [check], total_count: 1 };
+      if (path.includes("check-runs")) return { check_runs: [check], total_count: 1 };
       if (path.startsWith("pulls/3/reviews?")) {
         reviewPaths.push(path);
         const page = Number(new URLSearchParams(path.split("?")[1]).get("page"));
@@ -540,9 +527,7 @@ test("paginate reviews past 100 external entries and fail closed on cap overflow
   expect(paginatedBlock.isMerged()).toBeFalse();
 
   // Exceeding the 10-page pagination bound fails closed.
-  const overflow = workerWithReviews((page) =>
-    pageOfUntrusted((page - 1) * 100, 100),
-  );
+  const overflow = workerWithReviews((page) => pageOfUntrusted((page - 1) * 100, 100));
   const b3 = batch();
   await overflow.w.step(b3);
   expect(b3.state).toBe("hold");
@@ -647,10 +632,7 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
       repo,
       fileCount: 2,
       lines: 80,
-      files: [
-        { path: "src/new.ts", renamed: true },
-        { path: ".github/workflows/ci.yml" },
-      ],
+      files: [{ path: "src/new.ts", renamed: true }, { path: ".github/workflows/ci.yml" }],
       complete: true,
       source: "worker",
     }),
@@ -717,8 +699,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 10,
         deletions: 2,
       };
-    if (path.startsWith("pulls/10/files"))
-      return [{ filename: "package.json", patch: "+" }];
+    if (path.startsWith("pulls/10/files")) return [{ filename: "package.json", patch: "+" }];
     if (path === "pulls/11")
       return {
         ...openPull(11, sha("b"), old),
@@ -744,9 +725,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         deletions: 10,
       };
     if (path.startsWith("pulls/14/files"))
-      return [
-        { filename: "src/renamed.ts", previous_filename: "src/old.ts", patch: "+" },
-      ];
+      return [{ filename: "src/renamed.ts", previous_filename: "src/old.ts", patch: "+" }];
     if (path === "pulls/15")
       return {
         ...openPull(15, sha("f"), recent),
@@ -755,8 +734,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 10,
         deletions: 5,
       };
-    if (path.startsWith("pulls/15/files"))
-      return [{ filename: "src/clean.ts", patch: "+" }];
+    if (path.startsWith("pulls/15/files")) return [{ filename: "src/clean.ts", patch: "+" }];
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     throw Error(path);
   });
@@ -843,8 +821,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 1200,
         deletions: 0,
       };
-    if (path.startsWith("pulls/20/files"))
-      return [{ filename: "src/shared.ts", patch: "+" }];
+    if (path.startsWith("pulls/20/files")) return [{ filename: "src/shared.ts", patch: "+" }];
     if (path === "pulls/21")
       return {
         ...openPull(21, sha("2"), recent),
@@ -853,8 +830,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 10,
         deletions: 0,
       };
-    if (path.startsWith("pulls/21/files"))
-      return [{ filename: "src/shared.ts", patch: "+" }];
+    if (path.startsWith("pulls/21/files")) return [{ filename: "src/shared.ts", patch: "+" }];
     if (path === "pulls/22")
       return {
         ...openPull(22, sha("3"), recent),
@@ -863,8 +839,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         additions: 1400,
         deletions: 0,
       };
-    if (path.startsWith("pulls/22/files"))
-      return [{ filename: "src/server/other.ts", patch: "+" }];
+    if (path.startsWith("pulls/22/files")) return [{ filename: "src/server/other.ts", patch: "+" }];
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     throw Error(path);
   });
@@ -881,7 +856,6 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
     source: "worker",
   });
 });
-
 
 test("blocked and validation-error holds persist b.head for inspected commit link", async () => {
   const sha = "f".repeat(40);
@@ -949,7 +923,9 @@ test("non-nihongo CI failures store specific job detail and Actions run URL", as
           {
             id: 555,
             head_repository: { full_name: "franprince/asaichi-coffee" },
-            pull_requests: [{ number: 3, base: { ref: "develop" }, head: { ref: "claude/stitch-abc" } }],
+            pull_requests: [
+              { number: 3, base: { ref: "develop" }, head: { ref: "claude/stitch-abc" } },
+            ],
             event: "pull_request",
             head_sha: "head",
             head_branch: "claude/stitch-abc",
@@ -975,9 +951,7 @@ test("non-nihongo CI failures store specific job detail and Actions run URL", as
   };
   await w.step(b);
   expect(b.state).toBe("hold");
-  expect(b.ciUrl).toBe(
-    "https://github.com/franprince/asaichi-coffee/actions/runs/555",
-  );
+  expect(b.ciUrl).toBe("https://github.com/franprince/asaichi-coffee/actions/runs/555");
   expect(b.message).toContain("CI failed twice");
   expect(b.message).toContain("checks.yml");
   expect(b.message).toContain("Integration tests");
@@ -1054,9 +1028,7 @@ test("plan rotates offset across ineligible windows and skips /files when metada
     if (path === "branches/develop") return { commit: { sha: "base" } };
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     const n = Number(path.split("/")[1]);
-    return path.includes("/files?")
-      ? [{ filename: `src/f${n}.ts`, patch: "+" }]
-      : list[n - 1];
+    return path.includes("/files?") ? [{ filename: `src/f${n}.ts`, patch: "+" }] : list[n - 1];
   });
   expect(await w.plan(repo)).toBeUndefined();
   expect(fetched.some((p) => p.includes("/files?"))).toBeFalse();
@@ -1126,9 +1098,7 @@ test("plan ignores chunk rejections after batch completion but propagates earlie
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     const n = Number(path.split("/")[1]);
     if (n === failPr) throw Error("transient failure on #" + n);
-    return path.includes("/files?")
-      ? [{ filename: `src/f${n}.ts`, patch: "+" }]
-      : list[n - 1];
+    return path.includes("/files?") ? [{ filename: `src/f${n}.ts`, patch: "+" }] : list[n - 1];
   });
   // Configure batchSize=2 so PRs 1 & 2 complete the batch before PR 4's rejection.
   w.controls.change(

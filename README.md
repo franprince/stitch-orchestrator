@@ -94,14 +94,14 @@ bun --no-env-file tools/batch-routine.ts brave-video-downloader --check franprin
 
 Abrí **Worker** en la barra superior o **Loops → Configuración**. Ambas opciones abren el mismo panel. **Guardar cambios** aplica los valores sin reiniciar el worker y respeta las pausas. El servidor guarda los controles en una sola transacción de SQLite. Si otra pestaña los cambió, revisá los valores actuales antes de guardar otra vez.
 
-| Ajuste | Inicial | Rango | Alcance |
-| --- | --- | --- | --- |
-| Tareas simultáneas de Stitch | 5 | 1–20 | Envíos desde la cola local de Loops para todos los proyectos con conexión |
-| Lotes simultáneos | 4 | 1–4 | Un lote activo por proyecto hasta completar el límite global |
-| Máximo de PRs por lote | 5 | 1–15 | PRs compatibles en una revisión nueva |
-| Con trabajo | 30 s | 15–120 s | Espera entre ciclos cuando hay lotes activos, trabajo pendiente con turno o releases en curso |
-| En reposo | 120 s | 30–240 s | Espera entre ciclos cuando no hay trabajo. Debe ser igual o mayor que el intervalo con trabajo |
-| PR individual | 60 min | 0–120 min | Desde la creación del PR. El valor 0 elimina la espera de agrupación |
+| Ajuste                       | Inicial | Rango     | Alcance                                                                                        |
+| ---------------------------- | ------- | --------- | ---------------------------------------------------------------------------------------------- |
+| Tareas simultáneas de Stitch | 5       | 1–20      | Envíos desde la cola local de Loops para todos los proyectos con conexión                      |
+| Lotes simultáneos            | 4       | 1–4       | Un lote activo por proyecto hasta completar el límite global                                   |
+| Máximo de PRs por lote       | 5       | 1–15      | PRs compatibles en una revisión nueva                                                          |
+| Con trabajo                  | 30 s    | 15–120 s  | Espera entre ciclos cuando hay lotes activos, trabajo pendiente con turno o releases en curso  |
+| En reposo                    | 120 s   | 30–240 s  | Espera entre ciclos cuando no hay trabajo. Debe ser igual o mayor que el intervalo con trabajo |
+| PR individual                | 60 min  | 0–120 min | Desde la creación del PR. El valor 0 elimina la espera de agrupación                           |
 
 Los límites guardados, incluidos los de Loops, se conservan al actualizar. Los valores iniciales se aplican solo cuando falta un ajuste. Al bajar el paralelismo se dejan terminar las tareas y lotes activos. Los lotes en revisión, CI, merge o cierre reservan turno y sus reintentos conservan los PRs originales. La pausa completa de un proyecto libera su turno y conserva el lote y el cupo consumido. Los ciclos del worker no se superponen. La sincronización del panel con GitHub y la consulta de Loops tienen sus propios intervalos.
 
@@ -272,10 +272,10 @@ Tanto en la resolución individual como en **Desbloquear en lote**, el panel con
 2. Revisá los dos lados de cada conflicto, la propuesta, el modelo usado y los commits. Podés cerrar el diálogo y volver desde **Ver propuesta**. La propuesta se guarda en memoria durante 15 minutos desde el pedido y se pierde al reiniciar el servidor. **Descartar propuesta** permite elegir otro modelo.
 3. **Aplicar al PR** agrega un commit a la rama de origen con el SHA actual del PR y el de `develop` como padres. El panel vuelve a verificar el PR, ambas puntas y el contenido del candidato antes de actualizar la rama sin forzar. Si la actualización queda sin confirmar, revisá GitHub. El nuevo SHA requiere las revisiones y los controles habituales. El merge del orquestador sigue siendo manual.
 
-| Familias | Clave del servidor | Catálogo |
-| --- | --- | --- |
-| Haiku, Opus, Sonnet, Fable | `ANTHROPIC_API_KEY` | [Modelos de Anthropic](https://platform.claude.com/docs/en/api/models/list) |
-| Astra, Luna, Terra | `OPENAI_API_KEY` | [Modelos de OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) |
+| Familias                   | Clave del servidor  | Catálogo                                                                                       |
+| -------------------------- | ------------------- | ---------------------------------------------------------------------------------------------- |
+| Haiku, Opus, Sonnet, Fable | `ANTHROPIC_API_KEY` | [Modelos de Anthropic](https://platform.claude.com/docs/en/api/models/list)                    |
+| Astra, Luna, Terra         | `OPENAI_API_KEY`    | [Modelos de OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list) |
 
 Para Astra también sirve la clave específica del proyecto si falta la global. Las claves habilitan las opciones de cada proveedor. El acceso efectivo depende de la cuenta. La facturación es independiente de las suscripciones y del cupo de sesiones de los lotes. El selector de revisiones del proyecto conserva sus valores.
 
@@ -299,13 +299,13 @@ Consultá la [configuración y el protocolo de las rutinas](tools/cloud-review.m
 
 En **Worker → Selector de modelos**, elegí el proyecto. Cada modo de revisión del proyecto conserva sus propios ajustes en SQLite. **Guardar** afecta los próximos lotes y no cambia el modo activo. Cada intento guarda una copia de su configuración sin secretos. Si otro operador guardó cambios mientras editabas, actualizá el panel antes de volver a guardar.
 
-| Decisión | Valor inicial | Criterio |
-| --- | --- | --- |
-| PR simple | Haiku | Solo estilos, textos o cambios mecánicos reconocidos en el parche |
-| PR estándar | Codex | Lógica o pruebas sin indicadores de complejidad |
-| PR complejo | Codex | Umbral de tamaño, cambios concurrentes en las mismas rutas, conflictos, backend, estado compartido, recursos externos u otros riesgos del clasificador |
-| Lote estándar | Sonnet | El conjunto de PRs queda debajo de ambos umbrales y sin riesgos de integración |
-| Lote complejo | Opus | El conjunto alcanza algún umbral o presenta riesgos de integración |
+| Decisión      | Valor inicial | Criterio                                                                                                                                               |
+| ------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| PR simple     | Haiku         | Solo estilos, textos o cambios mecánicos reconocidos en el parche                                                                                      |
+| PR estándar   | Codex         | Lógica o pruebas sin indicadores de complejidad                                                                                                        |
+| PR complejo   | Codex         | Umbral de tamaño, cambios concurrentes en las mismas rutas, conflictos, backend, estado compartido, recursos externos u otros riesgos del clasificador |
+| Lote estándar | Sonnet        | El conjunto de PRs queda debajo de ambos umbrales y sin riesgos de integración                                                                         |
+| Lote complejo | Opus          | El conjunto alcanza algún umbral o presenta riesgos de integración                                                                                     |
 
 Los umbrales iniciales son 400 líneas sumando altas y bajas, u 8 archivos. Se aplican al PR individual y al lote por separado. Se mantienen los límites de elegibilidad. Opus siempre valida los bloqueos y realiza la integración de backend, recuperaciones y correcciones de CI. Un fallo de CI puede requerir una corrección antes de la revisión. En modo `routine` solo se edita la selección del lote.
 

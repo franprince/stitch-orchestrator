@@ -1,12 +1,7 @@
-import {
-  closeSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  rmSync,
-} from "node:fs";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
 const codexModel = "gpt-6.3-astra";
 
 const claudeModels = new Map([
@@ -86,17 +81,14 @@ export function subscription(cli: string, status: string) {
 export function claudeResult(name: string, output: string) {
   const report = JSON.parse(output);
   const models = Object.keys(report.modelUsage ?? {});
-  const expected =
-    name === "fable" ? claudeModels.get(name) : "claude-" + name + "-";
+  const expected = name === "fable" ? claudeModels.get(name) : "claude-" + name + "-";
   if (
     !expected ||
     report.is_error ||
     typeof report.result !== "string" ||
     !report.result.trim() ||
     !models.length ||
-    !models.every((m) =>
-      name === "fable" ? m === expected : m.startsWith(expected),
-    )
+    !models.every((m) => (name === "fable" ? m === expected : m.startsWith(expected)))
   )
     throw Error("Revisión sin confirmar para " + name);
   const usage = report.usage;
@@ -125,11 +117,7 @@ export function codexResult(output: string) {
   );
   const turns = events.filter((e) => e.type === "turn.completed");
   const review = messages.at(-1)?.item.text;
-  if (
-    turns.length !== 1 ||
-    !review?.trim() ||
-    events.some((e) => e.type === "turn.failed")
-  )
+  if (turns.length !== 1 || !review?.trim() || events.some((e) => e.type === "turn.failed"))
     throw Error("Revisión sin confirmar para Codex");
   const usage = turns[0].usage;
   return {
@@ -166,10 +154,7 @@ export async function runCLI(name: string, input: string, json = true) {
         stdin: prompt ? Buffer.from(prompt) : "ignore",
         timeout: 600_000,
       });
-      const [code, err] = await Promise.all([
-        proc.exited,
-        new Response(proc.stderr).text(),
-      ]);
+      const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
       return {
         success: code === 0,
         output: readFileSync(file, "utf8").trim(),
@@ -203,8 +188,7 @@ export async function runCLI(name: string, input: string, json = true) {
         review: output,
       };
     }
-    const result =
-      cli === "codex" ? codexResult(output) : claudeResult(name, output);
+    const result = cli === "codex" ? codexResult(output) : claudeResult(name, output);
     return { durationMs, ...result };
   } finally {
     rmSync(cwd, { recursive: true, force: true });

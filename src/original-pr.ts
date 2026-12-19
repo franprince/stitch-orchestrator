@@ -1,6 +1,6 @@
 import { changesRequested, eligible } from "./candidate";
 import { actionsGate, runCursor } from "./ci";
-import { GitHubError, type API } from "./github";
+import { type API, GitHubError } from "./github";
 import { singleLabel } from "./onboard";
 import { oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
@@ -65,13 +65,9 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   // develop tip. Give it a cycle to refresh before synchronizing the PR.
   const lagging = p.base.sha !== b.base_sha;
   if (lagging) {
-    if ((await api("branches/develop")).commit.sha !== b.base_sha)
-      return "Inputs changed";
-    if (b.pendingBase !== p.base.sha)
-      return { waitingForBase: p.base.sha as string };
-    const history = await api(
-      "compare/" + p.base.sha + "..." + b.base_sha + "?per_page=1",
-    );
+    if ((await api("branches/develop")).commit.sha !== b.base_sha) return "Inputs changed";
+    if (b.pendingBase !== p.base.sha) return { waitingForBase: p.base.sha as string };
+    const history = await api("compare/" + p.base.sha + "..." + b.base_sha + "?per_page=1");
     if (
       history.status !== "ahead" ||
       history.base_commit?.sha !== p.base.sha ||
@@ -82,8 +78,7 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   // A stale test merge can establish which inputs GitHub saw, never
   // which tree to publish. Only the already reviewed result supplies that.
   const current = await mergeTree(api, p, p.base.sha);
-  if (current === "waiting" || (lagging && current === "conflict"))
-    return "waiting";
+  if (current === "waiting" || (lagging && current === "conflict")) return "waiting";
   const direct: OriginalPR = { branch: p.head.ref, tree, result: result.sha };
   if (!lagging && current === tree) {
     if (b.sourceFailures?.length || b.previous_pr === item.pr)
@@ -94,9 +89,7 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   // Put exactly the reviewed tree on the PR. When the branch has diverged,
   // include develop as a second parent so its changes aren't replayed as
   // edits by the PR and a resolved conflict stays resolved.
-  const diff = await api(
-    "compare/" + b.base_sha + "..." + item.head_sha + "?per_page=1",
-  );
+  const diff = await api("compare/" + b.base_sha + "..." + item.head_sha + "?per_page=1");
   if (
     diff.base_commit?.sha !== b.base_sha ||
     !oid.test(diff.merge_base_commit?.sha) ||
@@ -179,12 +172,7 @@ export async function requestCI(api: API, pr: number) {
   return labeled(await api(labelPath(pr), "POST", { labels: [singleLabel] }));
 }
 
-export async function checkOriginal(
-  api: API,
-  b: Batch,
-  p: any,
-  checkpoint: () => void,
-) {
+export async function checkOriginal(api: API, b: Batch, p: any, checkpoint: () => void) {
   if (await changesRequested(api, p.number)) return "review";
   const direct = b.direct!;
   const tree = await mergeTree(api, p, b.base_sha);

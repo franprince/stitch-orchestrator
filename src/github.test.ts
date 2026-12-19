@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { github, githubCli, GitHubError } from "./github";
+import { GitHubError, github, githubCli } from "./github";
 import { ownRepo } from "./loop-api";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -13,10 +13,7 @@ afterEach(() => {
 
 function mockSpawn(stdout: string, exitCode = 0) {
   const calls: Array<{ args: string[]; opts: any }> = [];
-  const spy = spyOn(Bun, "spawn").mockImplementation(((
-    args: string[],
-    opts: any,
-  ) => {
+  const spy = spyOn(Bun, "spawn").mockImplementation(((args: string[], opts: any) => {
     calls.push({ args, opts });
     const stream = new ReadableStream({
       start(controller) {
@@ -58,9 +55,7 @@ test("github requires GITHUB_TOKEN, maps fullName, sends JSON bodies, handles 20
   spies.push(fetchSpy);
 
   expect(await api("")).toEqual({ ok: true });
-  expect(calls[0].url).toBe(
-    "https://api.github.com/repos/franprince/video-downloader-plugin",
-  );
+  expect(calls[0].url).toBe("https://api.github.com/repos/franprince/video-downloader-plugin");
   expect(calls[0].init.method).toBe("GET");
   expect(calls[0].init.redirect).toBe("error");
   expect(calls[0].init.body).toBeUndefined();
@@ -132,7 +127,5 @@ test("githubCli maps fullName, pipes JSON body only when present, handles empty 
   spies.pop()!.mockRestore();
 
   mockSpawn("", 1);
-  await expect(api("pulls?state=open&page=2")).rejects.toThrow(
-    "GET pulls gh api failed",
-  );
+  await expect(api("pulls?state=open&page=2")).rejects.toThrow("GET pulls gh api failed");
 });

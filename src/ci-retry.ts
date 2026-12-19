@@ -1,6 +1,6 @@
 import { changesRequested } from "./candidate";
 import { latestRun } from "./ci";
-import { GitHubError, type API } from "./github";
+import { type API, GitHubError } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { mergeTree, prepareLabel, requestCI } from "./original-pr";
 import { pcWait } from "./pc-ci";
@@ -9,8 +9,7 @@ import { oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
-export const retryWait =
-  "Reintento solicitado. Esperando una nueva ejecución de CI.";
+export const retryWait = "Reintento solicitado. Esperando una nueva ejecución de CI.";
 
 // The dashboard can request another run on an approved candidate. It never
 // selects a workflow, runner, Git ref or arbitrary pull request.
@@ -68,18 +67,13 @@ export async function retryRun(
     p.base.ref === "develop" &&
     p.base.sha === b.base_sha;
   const latest = () =>
-    latestRun(
-      { repo: b.repo, sha: b.head, branch, pr: b.pr, start: b.started },
-      api,
-    );
+    latestRun({ repo: b.repo, sha: b.head, branch, pr: b.pr, start: b.started }, api);
   const run = await latest();
   if (
     !Number.isSafeInteger(run?.id) ||
     run.id <= (b.direct?.ci?.after ?? b.retryAfter ?? 0) ||
     run.status !== "completed" ||
-    !["failure", "cancelled", "timed_out", "startup_failure"].includes(
-      run.conclusion,
-    ) ||
+    !["failure", "cancelled", "timed_out", "startup_failure"].includes(run.conclusion) ||
     run.head_repository?.full_name !== repo ||
     !run.pull_requests?.some(
       (p: any) =>
@@ -120,10 +114,7 @@ export async function retryRun(
   try {
     return (await requestCI(api, b.pr!)) ? "sent" : "unknown";
   } catch (error) {
-    if (
-      error instanceof GitHubError &&
-      [401, 403, 404, 422, 429].includes(error.status)
-    ) {
+    if (error instanceof GitHubError && [401, 403, 404, 422, 429].includes(error.status)) {
       release();
       return "refused";
     }

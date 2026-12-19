@@ -1,15 +1,15 @@
 import { expect, test } from "bun:test";
 import { checks } from "./ci";
+import { retryWait } from "./ci-retry";
+import { Dashboard } from "./dashboard";
+import { GitHubError } from "./github";
+import { GitHubLogin } from "./oauth";
 import { inspectWorkflow } from "./onboard";
 import { pcWait, unstarted } from "./pc-ci";
-import { retryWait } from "./ci-retry";
 import { requests } from "./pc-queue";
-import { Worker, type Batch } from "./worker";
-import { Dashboard } from "./dashboard";
-import { Releases } from "./releases";
-import { GitHubLogin } from "./oauth";
-import { GitHubError } from "./github";
 import { Queue } from "./queue";
+import { Releases } from "./releases";
+import { type Batch, Worker } from "./worker";
 
 const repo = "asaichi-coffee";
 const dest = { full_name: "franprince/asaichi-coffee", private: true };
@@ -70,11 +70,7 @@ function make(manual = false) {
     steps: [],
     labels: ["ubuntu-latest"],
     conclusion: "failure",
-    check_run_url:
-      "https://api.github.com/repos/" +
-      dest.full_name +
-      "/check-runs/" +
-      (i + 10),
+    check_run_url: "https://api.github.com/repos/" + dest.full_name + "/check-runs/" + (i + 10),
   }));
   let merges = 0;
   const writes: string[] = [];
@@ -84,9 +80,7 @@ function make(manual = false) {
       q,
       () => async (path, method, body) => {
         if (manual) {
-          if (
-            path.startsWith("contents/.github/workflows/checks.yml?ref=" + base)
-          ) {
+          if (path.startsWith("contents/.github/workflows/checks.yml?ref=" + base)) {
             const guard =
               "!startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled' && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository)";
             const config = {
@@ -97,10 +91,7 @@ function make(manual = false) {
                 },
               },
               jobs: Object.fromEntries(
-                checks[repo].map((name, index) => [
-                  "job" + index,
-                  { name, if: guard },
-                ]),
+                checks[repo].map((name, index) => ["job" + index, { name, if: guard }]),
               ),
             };
             return {
@@ -111,10 +102,7 @@ function make(manual = false) {
           if (path.includes("/reviews?"))
             return options.review ? [{ state: "CHANGES_REQUESTED" }] : [];
           if (path === "labels/stitch-ci") return {};
-          if (
-            method === "POST" &&
-            path === "issues/" + candidate.number + "/labels"
-          ) {
+          if (method === "POST" && path === "issues/" + candidate.number + "/labels") {
             writes.push(JSON.stringify(body));
             if (options.refused) throw new GitHubError(403, "POST", path);
             if (options.lost) throw Error("disconnected");
@@ -188,12 +176,7 @@ test("only the authenticated dashboard may retry the current reviewed head once"
   const sid = "e".repeat(64),
     csrf = "x".repeat(64);
   panel.sessions.set(sid, { csrf, expires: Date.now() + 60000 });
-  const submit = (
-    from: string,
-    token: string,
-    sha = head,
-    cookie = "__Host-stitch=" + sid,
-  ) =>
+  const submit = (from: string, token: string, sha = head, cookie = "__Host-stitch=" + sid) =>
     panel.handle(
       new Request(origin + "/dashboard/retry-ci", {
         method: "POST",
@@ -303,10 +286,7 @@ test("manual CI rejects active, stale, paused, superseded or unapproved requests
       s.worker.save({ ...s.b, reviewVerdict: "blocked" }, "waiting", pcWait);
     if (reason === "new") s.worker.save({ ...s.b, id: "next" }, "awaiting");
     if (reason === "paused")
-      s.q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [
-        repo,
-        Date.now(),
-      ]);
+      s.q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [repo, Date.now()]);
     expect(
       await s.worker.retryCI(
         s.b.id,
@@ -365,15 +345,11 @@ test("skip real job failures, mixed errors, incomplete jobs, local runs and publ
   ]) {
     const s = make();
     Object.assign(s.jobs[0], change);
-    expect(
-      await unstarted(s.worker.client(repo), repo, head, s.run),
-    ).toBeUndefined();
+    expect(await unstarted(s.worker.client(repo), repo, head, s.run)).toBeUndefined();
   }
   const s = make();
   s.jobs.pop();
-  expect(
-    await unstarted(s.worker.client(repo), repo, head, s.run),
-  ).toBeUndefined();
+  expect(await unstarted(s.worker.client(repo), repo, head, s.run)).toBeUndefined();
   expect(
     await unstarted(s.worker.client(repo), repo, head, {
       ...s.run,
@@ -385,10 +361,7 @@ test("paused, disabled and superseded requests never reach the runner", async ()
   const s = make();
   await s.worker.step(s.b);
   expect(requests(s.q.db, [])).toEqual([]);
-  s.q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [
-    repo,
-    Date.now(),
-  ]);
+  s.q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [repo, Date.now()]);
   expect(requests(s.q.db, [repo])).toEqual([]);
   s.q.db.run("UPDATE pauses SET ended=?", [Date.now()]);
   s.worker.save({ ...s.b, id: "new" }, "awaiting");
@@ -414,7 +387,5 @@ jobs:
     "github.base_ref",
     "github.event.pull_request.head.repo.full_name",
   ])
-    expect(() =>
-      inspectWorkflow(workflow.replace(term, "true"), ["Verify"]),
-    ).toThrow();
+    expect(() => inspectWorkflow(workflow.replace(term, "true"), ["Verify"])).toThrow();
 });

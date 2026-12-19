@@ -3,15 +3,14 @@ import { maxBatchSize } from "./batch-limits";
 import { checks, workflows } from "./ci";
 import type { API } from "./github";
 import { description, fold, markdown, plain } from "./pr-markdown";
-import { fullName, slug, type Repo } from "./queue";
+import { fullName, type Repo, slug } from "./queue";
 
 const template = readFileSync(import.meta.dir + "/release-template.md", "utf8");
 const shaPattern = /^[a-f0-9]{40}$/;
 const deployment: Record<string, string> = {
   "nihongo-renshuu":
     "los workflows `CI` y `Release` en `main` y el despliegue de producción de Vercel para el commit publicado",
-  "asaichi-coffee":
-    "los workflows `Store checks` y `Post-deploy smoke` en `main`",
+  "asaichi-coffee": "los workflows `Store checks` y `Post-deploy smoke` en `main`",
   "spoty-stats":
     "los trabajos `verify` y `Production health`, que comprueban el estado y la huella de la versión publicada",
   "brave-video-downloader":
@@ -59,13 +58,7 @@ const section = (title: string) => {
   return "Otros cambios";
 };
 
-function change(
-  sha: string,
-  title: string,
-  pr?: number,
-  body?: string,
-  batch?: number,
-): Change {
+function change(sha: string, title: string, pr?: number, body?: string, batch?: number): Change {
   return {
     sha,
     title: plain(title),
@@ -144,8 +137,7 @@ async function explain(
   fetchPull: (n: number) => Promise<any>,
 ): Promise<Change[]> {
   const { sha, title } = entry;
-  const ref =
-    title.match(/^Merge pull request #(\d+)\b/i) ?? title.match(/\(#(\d+)\)$/);
+  const ref = title.match(/^Merge pull request #(\d+)\b/i) ?? title.match(/\(#(\d+)\)$/);
   const number = Number(ref?.[1]);
   const direct = [change(sha, title)];
   if (!Number.isSafeInteger(number) || number <= 0) return direct;
@@ -166,18 +158,12 @@ async function explain(
   )
     return [change(sha, pr.title, number, pr.body)];
   const sources = [...pr.body.matchAll(/^#(\d+) ([a-f0-9]{40})\r?$/gm)];
-  if (!sources.length || sources.length > maxBatchSize)
-    return [change(sha, pr.title, number)];
+  if (!sources.length || sources.length > maxBatchSize) return [change(sha, pr.title, number)];
   const refs: { n: number; head: string }[] = [];
   const seenSources = new Set<number>();
   for (const [, num, head] of sources) {
     const n = Number(num);
-    if (
-      !Number.isSafeInteger(n) ||
-      n <= 0 ||
-      n === number ||
-      seenSources.has(n)
-    )
+    if (!Number.isSafeInteger(n) || n <= 0 || n === number || seenSources.has(n))
       return [change(sha, pr.title, number)];
     seenSources.add(n);
     refs.push({ n, head });
@@ -203,14 +189,9 @@ export function comparison(main: string, head: string, page = 1) {
   return "compare/" + main + "..." + head + "?per_page=100&page=" + page;
 }
 
-export async function buildNotes(
-  x: Candidate,
-  api: API,
-  first?: any,
-): Promise<Notes> {
+export async function buildNotes(x: Candidate, api: API, first?: any): Promise<Notes> {
   const { repo, main, dev, sha } = x;
-  if (![main, dev, sha].every((s) => shaPattern.test(s)))
-    throw Error("Invalid release range");
+  if (![main, dev, sha].every((s) => shaPattern.test(s))) throw Error("Invalid release range");
   const limiter = createLimiter(maxConcurrency);
   const diff = first ?? (await api(comparison(main, sha)));
   const total = diff.ahead_by;
@@ -223,8 +204,7 @@ export async function buildNotes(
     throw Error("Incomplete release comparison");
   const seen = new Map<string, { entry: Entry; parent?: string }>();
   const addPage = (part: any) => {
-    if (part.ahead_by !== total || !part.commits?.length)
-      throw Error("Missing release commits");
+    if (part.ahead_by !== total || !part.commits?.length) throw Error("Missing release commits");
     for (const c of part.commits) {
       if (
         !shaPattern.test(c.sha) ||
@@ -281,39 +261,27 @@ export async function buildNotes(
   let next = 0;
   let failure: unknown;
   let failed = false;
-  const workers = Array.from(
-    { length: Math.min(maxConcurrency, entries.length) },
-    async () => {
-      while (!failed && !limiter.isAborted()) {
-        const i = next++;
-        if (i >= entries.length) return;
-        try {
-          results[i] = await explain(repo, entries[i], fetchPull);
-        } catch (err) {
-          if (!failed) {
-            failed = true;
-            failure = err;
-          }
-          return;
+  const workers = Array.from({ length: Math.min(maxConcurrency, entries.length) }, async () => {
+    while (!failed && !limiter.isAborted()) {
+      const i = next++;
+      if (i >= entries.length) return;
+      try {
+        results[i] = await explain(repo, entries[i], fetchPull);
+      } catch (err) {
+        if (!failed) {
+          failed = true;
+          failure = err;
         }
+        return;
       }
-    },
-  );
+    }
+  });
   await Promise.all(workers);
   if (failed) throw failure;
   const changes = results.flat();
   const files: FileChange[] = diff.files.map(
-    ({
-      filename,
-      previous_filename,
-      status,
-      additions,
-      deletions,
-    }: FileChange) => {
-      if (
-        !filename ||
-        ![additions, deletions].every((n) => Number.isSafeInteger(n) && n >= 0)
-      )
+    ({ filename, previous_filename, status, additions, deletions }: FileChange) => {
+      if (!filename || ![additions, deletions].every((n) => Number.isSafeInteger(n) && n >= 0))
         throw Error("Incomplete file comparison");
       return { filename, previous_filename, status, additions, deletions };
     },
@@ -323,16 +291,12 @@ export async function buildNotes(
   const minus = files.reduce((n, f) => n + f.deletions, 0);
   const stats = [
     total + (total === 1 ? " commit" : " commits"),
-    capped
-      ? "300 o más archivos"
-      : files.length + (files.length === 1 ? " archivo" : " archivos"),
+    capped ? "300 o más archivos" : files.length + (files.length === 1 ? " archivo" : " archivos"),
     ...(capped ? [] : ["+" + plus + " / −" + minus + " líneas"]),
   ].join(" · ");
   const areas = new Map<string, number>();
   for (const f of files) {
-    const area = f.filename.includes("/")
-      ? f.filename.split("/")[0] + "/"
-      : "Raíz";
+    const area = f.filename.includes("/") ? f.filename.split("/")[0] + "/" : "Raíz";
     areas.set(area, (areas.get(area) ?? 0) + 1);
   }
   const highlights = [...areas.entries()]
@@ -360,8 +324,7 @@ const actions: Record<string, string> = {
 };
 export function renderNotes(x: Candidate, n: Notes) {
   const url = "https://github.com/" + fullName(x.repo);
-  const commit = (s: string) =>
-    "[" + s.slice(0, 8) + "](" + url + "/commit/" + s + ")";
+  const commit = (s: string) => "[" + s.slice(0, 8) + "](" + url + "/commit/" + s + ")";
   const pull = (p: number) => "[#" + p + "](" + url + "/pull/" + p + ")";
   const comparison = url + "/compare/" + x.main + "..." + x.sha;
   const history = fold(
@@ -422,18 +385,13 @@ export function renderNotes(x: Candidate, n: Notes) {
       .filter(Boolean)
       .join("\n\n");
   const count = n.changes.length;
-  const lots = new Set(n.changes.flatMap((c) => (c.batch ? [c.batch] : [])))
-    .size;
+  const lots = new Set(n.changes.flatMap((c) => (c.batch ? [c.batch] : []))).size;
   const topics = groups
     .filter((g) => n.changes.some((c) => c.section === g))
-    .map(
-      (g) => g + " (" + n.changes.filter((c) => c.section === g).length + ")",
-    );
+    .map((g) => g + " (" + n.changes.filter((c) => c.section === g).length + ")");
   const auto =
     (count === 1 ? "Un cambio" : count + " cambios") +
-    (lots
-      ? " · " + lots + (lots === 1 ? " lote de Stitch" : " lotes de Stitch")
-      : "") +
+    (lots ? " · " + lots + (lots === 1 ? " lote de Stitch" : " lotes de Stitch") : "") +
     "\n\n" +
     topics.join(" · ");
   const summary = auto + "\n\n**" + n.stats + "**";

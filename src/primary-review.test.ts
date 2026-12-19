@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { reviewPR, reviewMode, type ReviewCall } from "./primary-review";
-import { fromGitHub, route, type Source } from "./review-patch";
+import { type ReviewCall, reviewMode, reviewPR } from "./primary-review";
 import { claudeResult, reviewer } from "./review-cli";
+import { fromGitHub, route, type Source } from "./review-patch";
 
 const base = "a".repeat(40);
 const head = "b".repeat(40);
@@ -42,48 +42,19 @@ test("only an explicitly configured repo opts in", () => {
 test("Haiku handles literal styles, copy and demonstrably mechanical edits", () => {
   for (const [s, reason] of [
     [style, "style"],
-    [
-      change(
-        "src/a.tsx",
-        '<p className="my-2">Go</p>',
-        '<p className="my-3">Go</p>',
-      ),
-      "style",
-    ],
+    [change("src/a.tsx", '<p className="my-2">Go</p>', '<p className="my-3">Go</p>'), "style"],
     [change("src/a.tsx", "<p>Seguir</p>", "<p>Continuar</p>"), "wording"],
-    [
-      change("src/a.tsx", '<img alt="inicio" />', '<img alt="portada" />'),
-      "wording",
-    ],
-    [
-      change(
-        "src/locales/es.json",
-        '"back": "Atrás {name}"',
-        '"back": "Volver {name}"',
-      ),
-      "wording",
-    ],
+    [change("src/a.tsx", '<img alt="inicio" />', '<img alt="portada" />'), "wording"],
+    [change("src/locales/es.json", '"back": "Atrás {name}"', '"back": "Volver {name}"'), "wording"],
     [change("docs/usage.md", "Texto", "Más texto"), "wording"],
     [change("src/a.ts", "  return true", "    return true"), "mechanical"],
-    [
-      change(
-        "src/a.ts",
-        'import { b, a } from "./a"',
-        'import { a, b } from "./a"',
-      ),
-      "mechanical",
-    ],
+    [change("src/a.ts", 'import { b, a } from "./a"', 'import { a, b } from "./a"'), "mechanical"],
   ] as const)
     expect(route(s)).toEqual({ model: "haiku", reasons: [reason] });
 });
 test("adding string translations is wording, changing a locale structure is not", () => {
-  const s = change(
-    "src/locales/ja.json",
-    '"home": "ホーム"',
-    '"home": "ホーム",',
-  );
-  s.files[0].patch =
-    '@@ -1 +1,2 @@\n-"home": "ホーム"\n+"home": "ホーム",\n+"back": "戻る"';
+  const s = change("src/locales/ja.json", '"home": "ホーム"', '"home": "ホーム",');
+  s.files[0].patch = '@@ -1 +1,2 @@\n-"home": "ホーム"\n+"home": "ホーム",\n+"back": "戻る"';
   s.files[0].additions = 2;
   s.item.lines = 3;
   expect(route(s).model).toBe("haiku");

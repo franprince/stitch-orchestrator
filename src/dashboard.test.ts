@@ -1,11 +1,5 @@
 import { expect, test } from "bun:test";
-import { Queue } from "./queue";
-import { Worker } from "./worker";
-import { Releases } from "./releases";
 import { Dashboard } from "./dashboard";
-import { Loops } from "./loops";
-import { ownRepo, StitchLoops } from "./loop-api";
-import { summarize, classify } from "./metrics";
 import {
   computeCharts,
   computeProcessingCounts,
@@ -13,11 +7,20 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { ownRepo, StitchLoops } from "./loop-api";
+import { Loops } from "./loops";
+import { classify, summarize } from "./metrics";
+import { Queue } from "./queue";
 import { classifyOnboardingError } from "./reasons";
+import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
+import { Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
+
 import { GitHubLogin } from "./oauth";
+
 function setup(owner = "42", env?: Record<string, string>) {
   const q = new Queue();
   const panel = new Dashboard(
@@ -25,9 +28,7 @@ function setup(owner = "42", env?: Record<string, string>) {
     new Releases(q.db),
     [repo, "spoty-stats"],
     [repo],
-    new GitHubLogin({ client: "test", key: "test", owner }, (async (
-      url: string,
-    ) =>
+    new GitHubLogin({ client: "test", key: "test", owner }, (async (url: string) =>
       url.endsWith("/user")
         ? Response.json({ id: 42 })
         : Response.json({ access_token: "test" })) as unknown as typeof fetch),
@@ -46,8 +47,7 @@ function setup(owner = "42", env?: Record<string, string>) {
         body: body ? new URLSearchParams(body) : undefined,
       }),
     );
-    if (r.headers.has("set-cookie"))
-      cookie = r.headers.getSetCookie().at(-1)!.split(";")[0];
+    if (r.headers.has("set-cookie")) cookie = r.headers.getSetCookie().at(-1)!.split(";")[0];
     return r;
   }
   async function login() {
@@ -78,9 +78,7 @@ test("private data and manual releases require authentication, same origin and C
   expect((await send("/callback?code=test&state=bad")).status).toBe(403);
   expect((await setup("123").login()).status).toBe(403);
   const auth = await login();
-  expect(auth.headers.getSetCookie().at(-1)).toContain(
-    "HttpOnly; Secure; SameSite=Lax",
-  );
+  expect(auth.headers.getSetCookie().at(-1)).toContain("HttpOnly; Secure; SameSite=Lax");
   const response = await send("");
   expect(response.headers.get("Referrer-Policy")).toBe("same-origin");
   const page = await response.text();
@@ -89,9 +87,7 @@ test("private data and manual releases require authentication, same origin and C
   const invalidOrigin = await send("/release", data, "null");
   expect(invalidOrigin.status).toBe(403);
   expect(await invalidOrigin.text()).toContain('href="/dashboard"');
-  expect((await send("/release", data, "https://example.org")).status).toBe(
-    403,
-  );
+  expect((await send("/release", data, "https://example.org")).status).toBe(403);
   const badCsrf = await send("/release", { ...data, csrf: "bad" });
   expect(badCsrf.status).toBe(403);
   expect(await badCsrf.text()).toContain('href="/dashboard"');
@@ -105,13 +101,9 @@ test("private data and manual releases require authentication, same origin and C
   expect(invalidRepoHtml).toContain("Proyecto no habilitado");
   expect(invalidRepoHtml).toContain('href="/dashboard"');
   expect(panel.releases.list().length).toBe(0);
-  expect((await send("/release", data)).headers.get("location")).toContain(
-    "queued",
-  );
+  expect((await send("/release", data)).headers.get("location")).toContain("queued");
   // Session-scoped CSRF stays valid across consecutive requests in the same session.
-  expect((await send("/release", data)).headers.get("location")).toContain(
-    "busy",
-  );
+  expect((await send("/release", data)).headers.get("location")).toContain("busy");
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
 test("only an authenticated owner can queue one review of the displayed commit", async () => {
@@ -146,12 +138,7 @@ test("only an authenticated owner can queue one review of the displayed commit",
   expect((await send("/review", form, "null")).status).toBe(403);
   expect((await send("/review", { ...form, csrf: "bad" })).status).toBe(403);
   panel.batchRepos = [repo];
-  for (const invalid of [
-    { pr: "0" },
-    { pr: "24.0" },
-    { sha: "a" },
-    { repo: "spoty-stats" },
-  ])
+  for (const invalid of [{ pr: "0" }, { pr: "24.0" }, { sha: "a" }, { repo: "spoty-stats" }])
     expect((await send("/review", { ...form, ...invalid })).status).toBe(400);
   for (const stale of [{ pr: "25" }, { sha: "b".repeat(40) }, { batch: "old" }])
     expect((await send("/review", { ...form, ...stale })).status).toBe(409);
@@ -166,8 +153,7 @@ test("only an authenticated owner can queue one review of the displayed commit",
     expect((await send("/review", form)).status).toBe(409);
   }
   save();
-  const change = (s: string) =>
-    panel.worker.controls.change(new URLSearchParams(s), [repo]);
+  const change = (s: string) => panel.worker.controls.change(new URLSearchParams(s), [repo]);
   change("action=pause&revision=0");
   expect((await send("/review", form)).status).toBe(409);
   change("action=resume&revision=1&limit=6&cap." + repo + "=0");
@@ -186,9 +172,7 @@ test("only an authenticated owner can queue one review of the displayed commit",
   expect((await send("/review", { ...form, csrf })).status).toBe(409);
   expect(wakes).toBe(1);
   expect(panel.worker.all()).toEqual([]);
-  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([
-    { repo, num: 24, sha },
-  ]);
+  expect(new Worker(panel.worker.q).requests.pending(repo)).toEqual([{ repo, num: 24, sha }]);
   expect(panel.snapshot(csrf).rows[0]).toMatchObject({
     conflict: true,
     reviewAction: { status: "queued" },
@@ -207,11 +191,7 @@ test("updated refs, reviews and rejected PRs use independent signals", () => {
   const r = summarize(p, repo);
   expect(r.rejected).toBeFalse();
   expect(
-    summarize(
-      { ...p, headRefOid: "456", reviewDecision: "CHANGES_REQUESTED" },
-      repo,
-      r,
-    ),
+    summarize({ ...p, headRefOid: "456", reviewDecision: "CHANGES_REQUESTED" }, repo, r),
   ).toMatchObject({ modified: true, rejected: true, reviewed: true });
   expect(
     classify(
@@ -264,7 +244,10 @@ test("PR titles never break out of the script", async () => {
 function renderReleases(html: string) {
   const code = html.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
   class Element {
-    constructor(_label = "", public value = "") {}
+    constructor(
+      _label = "",
+      public value = "",
+    ) {}
     hidden = false;
     disabled = false;
     onchange!: () => void;
@@ -306,8 +289,7 @@ function renderReleases(html: string) {
   };
   const run = new Function("document", "window", "location", "Option", "setInterval", code);
   run(document, {}, { hash: "#releases" }, Element, () => {});
-  const values = (id: string) =>
-    get(id).children.map((o) => typeof o === "string" ? o : o.value);
+  const values = (id: string) => get(id).children.map((o) => (typeof o === "string" ? o : o.value));
   return { get, values };
 }
 
@@ -317,10 +299,7 @@ test("a full project pause keeps its last import without aging the active projec
   const controls = panel.worker.controls;
   const old = new Date(Date.now() - 3600000).toISOString();
   panel.worker.q.db.run("INSERT INTO fetched VALUES(?,?)", [repo, old]);
-  controls.change(
-    new URLSearchParams("action=stop&scope=" + repo + "&revision=0"),
-    panel.repos,
-  );
+  controls.change(new URLSearchParams("action=stop&scope=" + repo + "&revision=0"), panel.repos);
   const missing = renderReleases(await (await send("")).text()).get;
   expect(missing("stamp").textContent).toBe("Sincronización parcial · 0/1 · 1 en pausa");
   expect(missing("refresh").classes.has("stale-sync")).toBeTrue();
@@ -372,10 +351,7 @@ test("missing and stale imports still warn during a review pause, but not a glob
   get = await status();
   expect(get("stamp").textContent).toBe("Sincronizado hace 1 h");
   expect(get("refresh").classes.has("stale-sync")).toBeTrue();
-  controls.change(
-    new URLSearchParams("action=stop&scope=*&revision=1"),
-    panel.repos,
-  );
+  controls.change(new URLSearchParams("action=stop&scope=*&revision=1"), panel.repos);
   get = await status();
   expect(get("stamp").textContent).toBe("Sincronización en pausa");
   expect(get("refresh").classes.has("stale-sync")).toBeFalse();
@@ -402,9 +378,7 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
 });
 
 test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(
-    uiText("batch-map.js") + "\nreturn latestBatches;",
-  )();
+  const latestBatches = new Function(uiText("batch-map.js") + "\nreturn latestBatches;")();
   const one = { pr: 226, sha: "one" };
   const two = { pr: 227, sha: "two" };
   const history = [
@@ -414,11 +388,7 @@ test("the map keeps each project's latest attempt per PR, including partially re
     { repo: "spoty-stats", id: "other", items: [one] },
     { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
   ];
-  expect(latestBatches(history)).toEqual([
-    history[0],
-    { ...history[2], items: [two] },
-    history[3],
-  ]);
+  expect(latestBatches(history)).toEqual([history[0], { ...history[2], items: [two] }, history[3]]);
   expect(history[2].items).toEqual([one, two]);
   expect(history).toHaveLength(5);
 });
@@ -461,10 +431,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
     },
     "awaiting",
   );
-  panel.worker.save(
-    { ...first, id: "inactive", repo: "asaichi-coffee" },
-    "hold",
-  );
+  panel.worker.save({ ...first, id: "inactive", repo: "asaichi-coffee" }, "hold");
   for (const [project, num, sha] of [
     [repo, 42, "original"],
     [repo, 43, "new-head"],
@@ -479,11 +446,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       state: "OPEN",
       reviewed: false,
     };
-    db.run("INSERT INTO metrics VALUES (?,?,?)", [
-      project,
-      num,
-      JSON.stringify(row),
-    ]);
+    db.run("INSERT INTO metrics VALUES (?,?,?)", [project, num, JSON.stringify(row)]);
   }
   await login();
   const res = await send("/data");
@@ -513,12 +476,7 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       reviewed: false,
     }),
   ]);
-  for (const value of [
-    "src/test.ts",
-    "cse_private",
-    "inactive",
-    "asaichi-coffee",
-  ])
+  for (const value of ["src/test.ts", "cse_private", "inactive", "asaichi-coffee"])
     expect(JSON.stringify(snapshot)).not.toContain(value);
   expect((await send("/logout", { csrf: snapshot.csrf })).status).toBe(303);
   expect((await send("/data")).status).toBe(401);
@@ -578,9 +536,7 @@ test("a hold is not a PR rejection and releases are capped per project", async (
 test("existing installations get five PRs per batch without resetting saved controls", () => {
   const { panel } = setup();
   const saved = { limit: 100, caps: { [repo]: 12 }, paused: true, revision: 7 };
-  panel.worker.q.db.run("UPDATE review_controls SET data=? WHERE id=1", [
-    JSON.stringify(saved),
-  ]);
+  panel.worker.q.db.run("UPDATE review_controls SET data=? WHERE id=1", [JSON.stringify(saved)]);
   expect(panel.snapshot("token").quota).toMatchObject({
     ...saved,
     batchSize: 5,
@@ -592,38 +548,75 @@ test("existing installations get five PRs per batch without resetting saved cont
 });
 test("worker and Loops settings save together, reject partial or stale edits and survive restart", async () => {
   const { panel, send, login } = setup();
-  const boot = () => new Loops(
-    panel.worker.q.db, [repo], new StitchLoops("test", () => "", () => false), () => false,
-  );
+  const boot = () =>
+    new Loops(
+      panel.worker.q.db,
+      [repo],
+      new StitchLoops(
+        "test",
+        () => "",
+        () => false,
+      ),
+      () => false,
+    );
   panel.loops = boot();
   let wakes = 0;
-  panel.loops.wake = () => { wakes++; };
+  panel.loops.wake = () => {
+    wakes++;
+  };
   await login();
   const state = async () => (await send("/data")).json();
   const before = await state();
   const form = {
-    csrf: before.csrf, revision: "0", action: "save", limit: "100", batchSize: "7",
-    parallelBatches: "2", busySeconds: "45", idleSeconds: "90", singleMinutes: "0",
-    loopRevision: "0", loopLimit: "8",
+    csrf: before.csrf,
+    revision: "0",
+    action: "save",
+    limit: "100",
+    batchSize: "7",
+    parallelBatches: "2",
+    busySeconds: "45",
+    idleSeconds: "90",
+    singleMinutes: "0",
+    loopRevision: "0",
+    loopLimit: "8",
   };
   for (const invalid of [
-    { parallelBatches: "0" }, { parallelBatches: "5" }, { busySeconds: "14" },
-    { busySeconds: "91" }, { idleSeconds: "241" }, { singleMinutes: "-1" },
-    { singleMinutes: "1.5" }, { idleSeconds: "2e2" }, { loopLimit: "21" },
+    { parallelBatches: "0" },
+    { parallelBatches: "5" },
+    { busySeconds: "14" },
+    { busySeconds: "91" },
+    { idleSeconds: "241" },
+    { singleMinutes: "-1" },
+    { singleMinutes: "1.5" },
+    { idleSeconds: "2e2" },
+    { loopLimit: "21" },
   ]) {
     expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
   }
   for (const key of ["revision", "loopRevision"])
-    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain("stale");
+    expect((await send("/worker", { ...form, [key]: "1" })).headers.get("location")).toContain(
+      "stale",
+    );
   expect((await state()).quota).toEqual(before.quota);
   expect((await state()).loopCapacity).toEqual(before.loopCapacity);
   expect(wakes).toBe(0);
   expect((await send("/worker", form)).status).toBe(303);
   expect(wakes).toBe(1);
   expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
-  expect((await state()).loopCapacity).toMatchObject({ revision: 1, limit: 8, active: 0, pending: 0 });
+  expect((await state()).loopCapacity).toMatchObject({
+    revision: 1,
+    limit: 8,
+    active: 0,
+    pending: 0,
+  });
   expect(new Worker(panel.worker.q).controls.read()).toMatchObject({
-    revision: 1, parallelBatches: 2, busySeconds: 45, idleSeconds: 90, singleMinutes: 0, batchSize: 7, limit: 100,
+    revision: 1,
+    parallelBatches: 2,
+    busySeconds: 45,
+    idleSeconds: 90,
+    singleMinutes: 0,
+    batchSize: 7,
+    limit: 100,
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
@@ -646,30 +639,20 @@ test("only the owner can persist limits, resume immediately or pause without tou
   const { csrf, quota } = await state();
   expect(quota.batchSize).toBe(5);
   for (const batchSize of ["0", "-1", "16", "1.5", "1e1", "", "NaN"]) {
-    expect((await send("/worker", { ...save, csrf, batchSize })).status).toBe(
-      400,
-    );
+    expect((await send("/worker", { ...save, csrf, batchSize })).status).toBe(400);
   }
   expect((await state()).quota).toEqual(quota);
-  expect(
-    (await send("/worker", { ...save, csrf }, "https://example.org")).status,
-  ).toBe(403);
+  expect((await send("/worker", { ...save, csrf }, "https://example.org")).status).toBe(403);
   expect((await send("/worker", { ...save, csrf: "wrong" })).status).toBe(403);
   for (const limit of ["0", "-1", "1.5", "1e2", "10000", "", "NaN"])
     expect((await send("/worker", { ...save, csrf, limit })).status).toBe(400);
-  expect(
-    (await send("/worker", { ...save, csrf, "cap.other": "1" })).status,
-  ).toBe(400);
-  expect(
-    (await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status,
-  ).toBe(400);
+  expect((await send("/worker", { ...save, csrf, "cap.other": "1" })).status).toBe(400);
+  expect((await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status).toBe(400);
   expect(wake).toBe(0);
   expect((await send("/worker", { ...save, csrf })).status).toBe(303);
   expect(wake).toBe(1);
   // Replaying an outdated revision with the same session-scoped CSRF returns stale instead of 403.
-  expect(
-    (await send("/worker", { ...save, csrf })).headers.get("location"),
-  ).toContain("stale");
+  expect((await send("/worker", { ...save, csrf })).headers.get("location")).toContain("stale");
   const updated = await state();
   expect(updated.csrf).toBe(csrf);
   expect(updated.quota).toMatchObject({
@@ -680,9 +663,7 @@ test("only the owner can persist limits, resume immediately or pause without tou
     order: [repo],
     caps: { [repo]: 15, "spoty-stats": 0 },
   });
-  expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(
-    updated.quota,
-  );
+  expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(updated.quota);
   expect(
     (
       await send("/worker", {
@@ -785,14 +766,10 @@ test("OAuth login state is stateless across >1000 requests and rejects tampered 
   const loginRes = await panel.handle(new Request(origin + "/dashboard/login"));
   expect(loginRes.status).toBe(303);
   const setCookie = loginRes.headers.getSetCookie()[0];
-  expect(setCookie).toContain(
-    "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
-  );
+  expect(setCookie).toContain("; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600");
   const cookiePair = setCookie.split(";")[0];
   expect(cookiePair.length).toBeLessThan(512);
-  const state = new URL(loginRes.headers.get("location")!).searchParams.get(
-    "state",
-  )!;
+  const state = new URL(loginRes.headers.get("location")!).searchParams.get("state")!;
   const [, token] = cookiePair.split("=");
   const [iv, ct, tag] = token.split(".");
   const flip = (s: string) => (s[0] === "A" ? "B" : "A") + s.slice(1);
@@ -969,8 +946,20 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
             pageInfo: { hasNextPage: false },
             nodes: [
               mkNode(101, sha("a"), [{ path: "package.json", changeType: "MODIFIED" }], 1, 10),
-              mkNode(102, sha("b"), [{ path: ".github/workflows/ci.yml", changeType: "MODIFIED" }], 1, 12),
-              mkNode(103, sha("c"), [{ path: "src/migrations/001.sql", changeType: "ADDED" }], 1, 20),
+              mkNode(
+                102,
+                sha("b"),
+                [{ path: ".github/workflows/ci.yml", changeType: "MODIFIED" }],
+                1,
+                12,
+              ),
+              mkNode(
+                103,
+                sha("c"),
+                [{ path: "src/migrations/001.sql", changeType: "ADDED" }],
+                1,
+                20,
+              ),
               mkNode(104, sha("d"), [{ path: "src/a.ts", changeType: "MODIFIED" }], 305, 200),
               mkNode(105, sha("e"), [{ path: "src/b.ts", changeType: "RENAMED" }], 1, 30),
               mkNode(106, sha("f"), [{ path: "src/clean.ts", changeType: "MODIFIED" }], 1, 40),
@@ -1202,7 +1191,9 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       },
       get textContent(): string {
         return this.children
-          .map((c: any) => (typeof c === "string" || typeof c === "number" ? String(c) : c.textContent))
+          .map((c: any) =>
+            typeof c === "string" || typeof c === "number" ? String(c) : c.textContent,
+          )
           .join(" ");
       },
       set textContent(v: string) {
@@ -1252,7 +1243,9 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
     () => {},
     async (url: string) => {
       const { pathname, searchParams } = new URL(url, origin);
-      return Response.json(pathname.endsWith("/prs") ? panel.listPRs(searchParams) : panel.listBatches(searchParams));
+      return Response.json(
+        pathname.endsWith("/prs") ? panel.listPRs(searchParams) : panel.listBatches(searchParams),
+      );
     },
   );
   const snapRows = api.data.rows;
@@ -1292,7 +1285,11 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   expect(getEl("detail-content").textContent).toContain("PR de integración abierto");
 
   // Eligibility filter isolates excluded vs waiting PRs
-  const eligibleNumbers = (eligibility: string) => panel.listPRs(new URLSearchParams({ eligibility })).items.map(r => r.num).sort();
+  const eligibleNumbers = (eligibility: string) =>
+    panel
+      .listPRs(new URLSearchParams({ eligibility }))
+      .items.map((r) => r.num)
+      .sort();
   expect(eligibleNumbers("excluded")).toEqual([201, 202]);
   expect(eligibleNumbers("waiting")).toEqual([203, 204]);
 
@@ -1301,7 +1298,6 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   getEl("eligibility").selectedOptions = [{ text: "Revisión manual" }];
   await api.displayList();
   expect(getEl("filter-chips").textContent).toContain("Elegibilidad: Revisión manual");
-
 });
 
 test("JSON fetch mutations return snapshots, preserve session CSRF, report conflicts, and handle expired sessions", async () => {
@@ -1380,12 +1376,7 @@ test("JSON fetch mutations return snapshots, preserve session CSRF, report confl
   expect(stopped.status).toBe(200);
   expect((await stopped.json()).snapshot.stopped).toEqual([repo]);
 
-  const blocked = await send(
-    "/release",
-    { repo, confirm: repo, csrf },
-    origin,
-    acceptJson,
-  );
+  const blocked = await send("/release", { repo, confirm: repo, csrf }, origin, acceptJson);
   expect(blocked.status).toBe(409);
   expect(await blocked.json()).toMatchObject({
     result: "blocked",
@@ -1402,12 +1393,7 @@ test("JSON fetch mutations return snapshots, preserve session CSRF, report confl
   expect(resumed.status).toBe(200);
   expect(wake).toBe(2);
 
-  const queued = await send(
-    "/release",
-    { repo, confirm: repo, csrf },
-    origin,
-    acceptJson,
-  );
+  const queued = await send("/release", { repo, confirm: repo, csrf }, origin, acceptJson);
   expect(queued.status).toBe(200);
   expect(await queued.json()).toMatchObject({
     result: "queued",
@@ -1417,12 +1403,7 @@ test("JSON fetch mutations return snapshots, preserve session CSRF, report confl
     },
   });
 
-  const busy = await send(
-    "/release",
-    { repo, confirm: repo, csrf },
-    origin,
-    acceptJson,
-  );
+  const busy = await send("/release", { repo, confirm: repo, csrf }, origin, acceptJson);
   expect(busy.status).toBe(200);
   expect(await busy.json()).toMatchObject({
     result: "busy",
@@ -1471,7 +1452,6 @@ test("JSON fetch mutations return snapshots, preserve session CSRF, report confl
   expect(
     (await send("/worker", { action: "pause", revision: "3", csrf }, origin, acceptJson)).status,
   ).toBe(401);
-
 });
 
 test("Dashboard.snapshot() scans batches at most once and new endpoints require auth with security headers", async () => {
@@ -1485,20 +1465,13 @@ test("Dashboard.snapshot() scans batches at most once and new endpoints require 
   panel.snapshot("tok");
   expect(calls).toBe(1);
 
-  for (const path of [
-    "/batches",
-    "/prs",
-    "/batch?id=missing",
-    "/pr?repo=" + repo + "&num=1",
-  ]) {
+  for (const path of ["/batches", "/prs", "/batch?id=missing", "/pr?repo=" + repo + "&num=1"]) {
     const res = await send(path);
     expect(res.status).toBe(401);
     expect(res.headers.get("cache-control")).toBe("private, no-store");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
-    expect(res.headers.get("content-security-policy")).toContain(
-      "default-src 'none'",
-    );
+    expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
   }
 
   await login();
@@ -1512,8 +1485,7 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
   const { panel, send, login } = setup();
   const { db } = panel.worker.q;
   const now = Date.now();
-  const iso = (daysAgo: number) =>
-    new Date(now - daysAgo * 86_400_000).toISOString();
+  const iso = (daysAgo: number) => new Date(now - daysAgo * 86_400_000).toISOString();
 
   // Seed batches: parent -> isolated child, retry pair (b1 -> b2), and a done batch in spoty-stats
   const b1 = {
@@ -1686,11 +1658,7 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
     },
   ];
   for (const r of rows) {
-    db.run("INSERT INTO metrics VALUES(?,?,?)", [
-      r.repo,
-      r.num,
-      JSON.stringify(r),
-    ]);
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [r.repo, r.num, JSON.stringify(r)]);
   }
 
   await login();
@@ -1732,17 +1700,11 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
   const shaDigits = await (await send("/batches?q=123456")).json();
   expect(shaDigits.total).toBe(0);
   const exactPrSearch = await (await send("/batches?q=%23500")).json();
-  expect(exactPrSearch.items.map((b: any) => b.id)).toEqual([
-    "batch-attempt-2",
-    "batch-attempt-1",
-  ]);
+  expect(exactPrSearch.items.map((b: any) => b.id)).toEqual(["batch-attempt-2", "batch-attempt-1"]);
 
   // Text search matches current PR title, and order=old reverses order
   const textSearch = await (await send("/batches?q=kanji&order=old")).json();
-  expect(textSearch.items.map((b: any) => b.id)).toEqual([
-    "batch-attempt-1",
-    "batch-attempt-2",
-  ]);
+  expect(textSearch.items.map((b: any) => b.id)).toEqual(["batch-attempt-1", "batch-attempt-2"]);
 
   // Pagination & pageSize clamping
   const pagedBatches = await (await send("/batches?page=1&pageSize=2")).json();
@@ -1761,15 +1723,9 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
     "batch-isolated",
     "batch-attempt-2",
   ]);
-  const supersededHistory = await (
-    await send("/batches?latest=1&stage=superseded")
-  ).json();
-  expect(supersededHistory.items.map((b: any) => b.id)).toEqual([
-    "batch-attempt-1",
-  ]);
-  const idPrefixHistory = await (
-    await send("/batches?latest=1&q=batch-p")
-  ).json();
+  const supersededHistory = await (await send("/batches?latest=1&stage=superseded")).json();
+  expect(supersededHistory.items.map((b: any) => b.id)).toEqual(["batch-attempt-1"]);
+  const idPrefixHistory = await (await send("/batches?latest=1&q=batch-p")).json();
   expect(idPrefixHistory.items.map((b: any) => b.id)).toEqual(["batch-parent"]);
 
   // PR filters: loose, state (including conflict), integrated split, review, base, level, exact numeric search
@@ -1821,21 +1777,15 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
   expect(isolatedDetail.batch.items[0].conflict).toBeTrue();
   expect(isolatedDetail.batch.items[0].prRow?.num).toBe(102);
 
-  const pr102Detail = await (
-    await send("/pr?repo=" + repo + "&num=102")
-  ).json();
+  const pr102Detail = await (await send("/pr?repo=" + repo + "&num=102")).json();
   expect(pr102Detail.pr.num).toBe(102);
   expect(pr102Detail.pr.conflict).toBeTrue();
   expect(pr102Detail.batch.id).toBe("batch-isolated");
-  expect(pr102Detail.history.map((h: any) => h.id)).toEqual([
-    "batch-isolated",
-    "batch-parent",
-  ]);
+  expect(pr102Detail.history.map((h: any) => h.id)).toEqual(["batch-isolated", "batch-parent"]);
 });
 
 test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs stay bounded across 50 to 1000 records", async () => {
-  const sizes: Record<number, { data: number; batches: number; prs: number }> =
-    {};
+  const sizes: Record<number, { data: number; batches: number; prs: number }> = {};
 
   for (const count of [50, 200, 500, 1000]) {
     const { panel, send, login } = setup();
@@ -1911,7 +1861,6 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
   expect(Math.abs(sizes[1000].data - sizes[50].data)).toBeLessThan(2_000);
   expect(Math.abs(sizes[1000].batches - sizes[50].batches)).toBeLessThan(1_000);
   expect(Math.abs(sizes[1000].prs - sizes[50].prs)).toBeLessThan(1_000);
-
 });
 
 test("batch recovery route enforces auth/origin/CSRF, respects pauses, and reports precondition reasons", async () => {
@@ -1945,21 +1894,18 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   expect(
     (await send("/batch-recover", { csrf: first.csrf, id: "held1" }, "https://example.org")).status,
   ).toBe(403);
-  expect(
-    (await send("/batch-recover", { csrf: "wrong", id: "held1" })).status,
-  ).toBe(403);
-  expect(
-    (await send("/batch-recover", { csrf: first.csrf, id: "missing" })).status,
-  ).toBe(404);
+  expect((await send("/batch-recover", { csrf: "wrong", id: "held1" })).status).toBe(403);
+  expect((await send("/batch-recover", { csrf: first.csrf, id: "missing" })).status).toBe(404);
   panel.batchRepos = [repo];
-  panel.worker.save({ ...panel.worker.findById("held1")!, repo: "spoty-stats", id: "disabled" }, "hold");
+  panel.worker.save(
+    { ...panel.worker.findById("held1")!, repo: "spoty-stats", id: "disabled" },
+    "hold",
+  );
   expect((await send("/batch-recover", { csrf: first.csrf, id: "disabled" })).status).toBe(404);
   const noSession = await send("/batch-recover", { csrf: first.csrf, id: "held1" });
   expect(noSession.status).toBe(303);
   expect(noSession.headers.get("location")).toBe("/dashboard?recover=no-session");
-  expect(
-    (await send("/batch-recover", { csrf: first.csrf, id: "held1" })).status,
-  ).toBe(403);
+  expect((await send("/batch-recover", { csrf: first.csrf, id: "held1" })).status).toBe(403);
   const second = await state();
   panel.worker.controls.change(
     new URLSearchParams({ action: "stop", scope: repo, revision: String(second.quota.revision) }),
@@ -2019,21 +1965,11 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
     status: "error",
     errorCode: "github_not_found",
   });
-  expect(classifyOnboardingError(Error("Invalid workspace ID"))).toBe(
-    "invalid_workspace_id",
-  );
-  expect(classifyOnboardingError(Error("GET pulls HTTP 403"))).toBe(
-    "github_auth_error",
-  );
-  expect(classifyOnboardingError(Error("GET pulls HTTP 429"))).toBe(
-    "github_rate_limited",
-  );
-  expect(classifyOnboardingError(Error("POST git/refs HTTP 500"))).toBe(
-    "github_api_error",
-  );
-  expect(classifyOnboardingError(Error("Workflow de CI inactivo"))).toBe(
-    "ci_workflow_inactive",
-  );
+  expect(classifyOnboardingError(Error("Invalid workspace ID"))).toBe("invalid_workspace_id");
+  expect(classifyOnboardingError(Error("GET pulls HTTP 403"))).toBe("github_auth_error");
+  expect(classifyOnboardingError(Error("GET pulls HTTP 429"))).toBe("github_rate_limited");
+  expect(classifyOnboardingError(Error("POST git/refs HTTP 500"))).toBe("github_api_error");
+  expect(classifyOnboardingError(Error("Workflow de CI inactivo"))).toBe("ci_workflow_inactive");
 });
 
 test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
@@ -2153,21 +2089,11 @@ test("panel formatters localize all structured reasons, legacy English rows, and
   expect(legacyHttp.text).not.toContain("HTTP 404");
 });
 
-const batchMapSource = await Bun.file(
-  new URL("./ui/batch-map.js", import.meta.url),
-).text();
-const processingSource = await Bun.file(
-  new URL("./ui/processing.js", import.meta.url),
-).text();
-const resolutionSource = await Bun.file(
-  new URL("./ui/resolution.js", import.meta.url),
-).text();
-const unblockSource = await Bun.file(
-  new URL("./ui/unblock.js", import.meta.url),
-).text();
-const panelSource = await Bun.file(
-  new URL("./ui/panel.js", import.meta.url),
-).text();
+const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
+const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
+const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
+const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
+const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
 
 function createPanelHarness(
   initialData: Record<string, any>,
@@ -2186,16 +2112,17 @@ function createPanelHarness(
   function makeClassList() {
     const set = new Set<string>();
     return {
-      add: (...c: string[]) => c.forEach((x) => set.add(x)),
-      remove: (...c: string[]) => c.forEach((x) => set.delete(x)),
-      toggle: (c: string, force?: boolean) =>
-        force === undefined
-          ? set.has(c)
-            ? (set.delete(c), false)
-            : (set.add(c), true)
-          : force
-            ? (set.add(c), true)
-            : (set.delete(c), false),
+      add: (...c: string[]) => {
+        for (const x of c) set.add(x);
+      },
+      remove: (...c: string[]) => {
+        for (const x of c) set.delete(x);
+      },
+      toggle: (c: string, force = !set.has(c)) => {
+        if (force) set.add(c);
+        else set.delete(c);
+        return force;
+      },
       contains: (c: string) => set.has(c),
     };
   }
@@ -2224,7 +2151,8 @@ function createPanelHarness(
       },
       get lastElementChild() {
         for (let i = this.children.length - 1; i >= 0; i--) {
-          if (typeof this.children[i] === "object" && this.children[i] !== null) return this.children[i];
+          if (typeof this.children[i] === "object" && this.children[i] !== null)
+            return this.children[i];
         }
         if (!this._last) this._last = makeElement("", "span");
         return this._last;
@@ -2375,9 +2303,7 @@ function createPanelHarness(
   const extraRows = (initialData.rows ?? []).filter(
     (r: any) => !rawAllRows.some((x: any) => x.repo === r.repo && x.num === r.num),
   );
-  const allRows = rawAllRows.length
-    ? [...rawAllRows, ...extraRows]
-    : (initialData.rows ?? []);
+  const allRows = rawAllRows.length ? [...rawAllRows, ...extraRows] : (initialData.rows ?? []);
   const allBatches = initialData._allBatches ?? initialData.batches ?? [];
   const enabledRepos = new Set<string>(initialData.repos ?? []);
   const defaultFetch = async (url: string) => {
@@ -2388,9 +2314,7 @@ function createPanelHarness(
       );
     }
     if (u.pathname === "/dashboard/prs") {
-      return Response.json(
-        queryPRs(allRows, allBatches, u.searchParams, enabledRepos),
-      );
+      return Response.json(queryPRs(allRows, allBatches, u.searchParams, enabledRepos));
     }
     return new Response(JSON.stringify(initialData));
   };
@@ -2498,8 +2422,18 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   const repos = overrides.repos ?? [repo, "spoty-stats"];
   const stopped = overrides.stopped ?? [];
   const initialBatches = queryBatches(baseBatches, baseRows, new URLSearchParams(), stopped);
-  const currentBatches = queryBatches(baseBatches, baseRows, new URLSearchParams({ latest: "1" }), stopped);
-  const initialPRs = queryPRs(baseRows, baseBatches, new URLSearchParams({ integrated: "0" }), new Set<string>(repos));
+  const currentBatches = queryBatches(
+    baseBatches,
+    baseRows,
+    new URLSearchParams({ latest: "1" }),
+    stopped,
+  );
+  const initialPRs = queryPRs(
+    baseRows,
+    baseBatches,
+    new URLSearchParams({ integrated: "0" }),
+    new Set<string>(repos),
+  );
   return {
     _allRows: baseRows,
     _allBatches: baseBatches,
@@ -2556,8 +2490,13 @@ test("global capacity survives map filters and links to the exact project queue"
     quota: { ...data.quota, activeRepos: [repo] },
     rows: [
       ...data.rows,
-      { ...data.rows[0], num: 103, repo: other, batchId: undefined,
-        processing: { status: "eligible", reason: "Espera otro PR compatible." } },
+      {
+        ...data.rows[0],
+        num: 103,
+        repo: other,
+        batchId: undefined,
+        processing: { status: "eligible", reason: "Espera otro PR compatible." },
+      },
     ],
     turns: [
       { repo, status: "active", batchId: "batch-1", eligible: 0 },
@@ -2924,10 +2863,14 @@ test("dashboard client assets harden release notes, refresh, and state fallbacks
   const page = await (await send("")).text();
 
   // Continuous spinner animation during slow refreshes
-  expect(page).toContain("#refresh[aria-busy] .icon { animation: spin .55s linear infinite }");
+  expect(page).toMatch(
+    /#refresh\[aria-busy\] \.icon\s*\{\s*animation: spin 0?\.55s linear infinite;?\s*\}/,
+  );
 
-  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
-  expect(() => new Function(code)).not.toThrow();
+  const script = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  expect(() => new Function(script)).not.toThrow();
+
+  const code = script.replace(/\s+/g, " ");
 
   // Release notes cancellation, 401 login link, 404 separation, and transient retry
   expect(code).toContain("new AbortController()");
@@ -2942,15 +2885,21 @@ test("dashboard client assets harden release notes, refresh, and state fallbacks
   expect(code).toContain("let pendingRefresh = false;");
   expect(code).toContain("pendingRefresh = true;");
   expect(code).toContain('dialog.addEventListener("close"');
-  expect(code).toContain("pendingRefresh && !document.hidden && !document.querySelector(\"dialog[open]\")");
+  expect(code).toContain(
+    'pendingRefresh && !document.hidden && !document.querySelector("dialog[open]")',
+  );
   expect(code).toContain('box.querySelector(".notice-action")?.remove()');
-  expect(code).toContain('{ label: "Reintentar", onClick: () => refresh() }');
+  expect(code).toContain('{ label: "Reintentar", onClick: () => refresh()');
   expect(code).toContain("if (focused && !focused.isConnected)");
 
   // Fallback dictionary lookups, normalized batch-map verdict, and quota guards
-  expect(code).toContain("Object.hasOwn(levels, detail?.level) ? levels[detail.level] : levels.unknown");
+  expect(code).toContain(
+    "Object.hasOwn(levels, detail?.level) ? levels[detail.level] : levels.unknown",
+  );
   expect(code).toContain("Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown");
-  expect(code).toContain("Object.hasOwn(releaseStates, state) ? releaseStates[state] : [state || \"Desconocido\", \"muted\"]");
+  expect(code).toContain(
+    'Object.hasOwn(releaseStates, state) ? releaseStates[state] : [state || "Desconocido", "muted"]',
+  );
   expect(code).toContain("const verdict = verdictKey(b);");
   expect(code).toContain("(verdicts[verdict] || verdicts.unknown)[0]");
   expect(code).toContain("Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown");
@@ -3022,23 +2971,17 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
     commits: { totalCount: 1 },
   };
   const pullRequests = {
-    nodes: [
-      pr,
-      { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" },
-    ],
+    nodes: [pr, { ...pr, number: 25, state: "MERGED", updatedAt: "2026-12-17T18:00:00Z" }],
     pageInfo: { hasNextPage: false },
   };
-  const request = async () =>
-    Response.json({ data: { repository: { pullRequests } } });
+  const request = async () => Response.json({ data: { repository: { pullRequests } } });
   for (const project of [ownRepo, "inactive"])
     await panel.metrics.sync(project, request as unknown as typeof fetch);
 
   expect(await (await send("")).text()).not.toContain(pr.title);
   await login();
   const data = await (await send("/data")).json();
-  expect(data.rows).toMatchObject([
-    { repo: ownRepo, num: 32, integrated: false },
-  ]);
+  expect(data.rows).toMatchObject([{ repo: ownRepo, num: 32, integrated: false }]);
   expect(data.unmergedTotal).toBe(1);
   expect(data.integratedTotal).toBe(1);
   expect(data.rows[0].reviewAction).toEqual({ kind: "codex", status: "ready" });
@@ -3048,9 +2991,7 @@ test("requesting Codex never queues integration or authorizes a merge", async ()
   expect(data.publish).not.toContain(ownRepo);
   expect(await (await send("")).text()).toContain(pr.title);
   const integratedRes = await (await send("/prs?integrated=1")).json();
-  expect(integratedRes.items).toMatchObject([
-    { repo: ownRepo, num: 25, integrated: true },
-  ]);
+  expect(integratedRes.items).toMatchObject([{ repo: ownRepo, num: 25, integrated: true }]);
   expect(integratedRes.items[0].reviewAction).toBeUndefined();
   const detailRes = await send("/pr?repo=" + ownRepo + "&num=32");
   expect(detailRes.status).toBe(200);
@@ -3239,9 +3180,7 @@ test("merging from the panel requires a separate owner confirmation for the revi
     { rejected: true },
     { base: "main" },
   ]) {
-    panel.metrics.db.run("UPDATE metrics SET data=?", [
-      JSON.stringify({ ...clean, ...change }),
-    ]);
+    panel.metrics.db.run("UPDATE metrics SET data=?", [JSON.stringify({ ...clean, ...change })]);
     expect(panel.snapshot("").rows[0].canMerge).toBeFalsy();
     expect((await send(path, form)).status).toBe(409);
   }
@@ -3256,9 +3195,7 @@ test("merging from the panel requires a separate owner confirmation for the revi
   await sync();
   expect(panel.snapshot("").rows).toEqual([]);
   expect(panel.snapshot("").integratedTotal).toBe(1);
-  expect(
-    panel.listPRs(new URLSearchParams({ integrated: "1" })).items[0],
-  ).toMatchObject({
+  expect(panel.listPRs(new URLSearchParams({ integrated: "1" })).items[0]).toMatchObject({
     state: "MERGED",
     integrated: true,
   });
@@ -3318,14 +3255,10 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
     pick: "key",
     confirm: "1",
   };
-  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(
-    403,
-  );
+  expect((await send("/loops", form, "https://elsewhere.example")).status).toBe(403);
   expect((await send("/loops", { ...form, csrf: "bad" })).status).toBe(403);
   expect((await send("/loops", { ...form, confirm: "0" })).status).toBe(400);
-  expect(
-    (await send("/loops", { ...form, pick: "other-workspace" })).status,
-  ).toBe(409);
+  expect((await send("/loops", { ...form, pick: "other-workspace" })).status).toBe(409);
   const response = await (await send("/loops", form)).json();
   expect(response.result).toBe("queued");
   expect(response.board.projects[0].tasks[0].state).toBe("PENDING");
@@ -3340,9 +3273,7 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
   expect((await send("/loops", { ...settings, limit: "0" })).status).toBe(400);
   const updated = await (await send("/loops", settings)).json();
   expect(updated.board.limit).toBe(2);
-  expect(
-    (await send("/loops", { ...settings, csrf: updated.csrf })).status,
-  ).toBe(409);
+  expect((await send("/loops", { ...settings, csrf: updated.csrf })).status).toBe(409);
   expect(
     (
       await send("/release", {
@@ -3401,7 +3332,9 @@ test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars
   expect(style).not.toContain(".overview #stamp");
   expect(style).not.toMatch(/\.account \.quiet\s*\{\s*display:\s*none/);
   expect(style).not.toMatch(/#loose-count\s*\{\s*display:\s*none/);
-  expect(style).toMatch(/\.sources,\s*\.map-sources\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  expect(style).toMatch(
+    /\.sources,\s*\.map-sources\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/,
+  );
 });
 
 test("changing a selector requires login, same origin, current CSRF and revision; preview is read-only", async () => {
@@ -3438,12 +3371,8 @@ test("changing a selector requires login, same origin, current CSRF and revision
   expect(data.selectors[0].models).toContain("astra");
   expect((await send("/selector", form)).status).toBe(403);
   form.csrf = data.csrf;
-  expect((await send("/selector", form, "https://other.invalid")).status).toBe(
-    403,
-  );
-  expect((await send("/selector", { ...form, repo: ownRepo })).status).toBe(
-    400,
-  );
+  expect((await send("/selector", form, "https://other.invalid")).status).toBe(403);
+  expect((await send("/selector", { ...form, repo: ownRepo })).status).toBe(400);
   expect((await (await send("/selector", form)).json()).result).toBe("preview");
   expect((await snapshot()).selectors[0].revision).toBe(0);
   form.action = "save";
@@ -3505,9 +3434,7 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
   const data = await (await send("/data")).json();
   expect(JSON.stringify(data)).not.toContain("private-key");
   expect(
-    data.rows[0].conflictFix.models
-      .filter((m: any) => m.available)
-      .map((m: any) => m.family),
+    data.rows[0].conflictFix.models.filter((m: any) => m.available).map((m: any) => m.family),
   ).toEqual(["astra", "luna", "terra"]);
   form.csrf = data.csrf;
   expect((await send("/conflicts", form, "null")).status).toBe(403);
@@ -3522,11 +3449,7 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
     { action: "merge" },
   ])
     expect((await request(fields)).status).toBe(400);
-  for (const fields of [
-    { sha: "b".repeat(40) },
-    { model: "fable" },
-    { pr: "25" },
-  ])
+  for (const fields of [{ sha: "b".repeat(40) }, { model: "fable" }, { pr: "25" }])
     expect((await request(fields)).status).toBe(409);
   for (const changes of [
     { draft: true },
@@ -3588,12 +3511,8 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
     result: "proposed",
     model: "gpt-6.1-terra",
   });
-  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
-    "propuesta",
-  );
-  expect(JSON.stringify(await (await send("/data")).json())).not.toContain(
-    "private code",
-  );
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain("propuesta");
+  expect(JSON.stringify(await (await send("/data")).json())).not.toContain("private code");
   expect(applies).toBe(0);
   const apply = { action: "apply", id: proposal.id, confirm: "branch" };
   expect((await request({ ...apply, confirm: "" })).status).toBe(400);
@@ -3601,23 +3520,16 @@ test("conflict proposals need owner consent, a current eligible PR and a separat
   save({ conflict: false });
   expect((await request(apply)).status).toBe(409);
   save();
-  panel.worker.controls.change(new URLSearchParams("action=pause&revision=0"), [
-    repo,
-  ]);
+  panel.worker.controls.change(new URLSearchParams("action=pause&revision=0"), [repo]);
   expect((await request(apply)).status).toBe(409);
-  panel.worker.controls.change(
-    new URLSearchParams("action=resume&revision=1&limit=6"),
-    [repo],
-  );
+  panel.worker.controls.change(new URLSearchParams("action=resume&revision=1&limit=6"), [repo]);
   expect(applies).toBe(0);
   const applying = await (await request(apply)).json();
   expect(applying.result).toBe("applying");
   form.csrf = applying.csrf;
   expect((await status()).result).toBe("applied");
   expect(panel.snapshot("csrf").rows[0].reviewAction).toBeUndefined();
-  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain(
-    "Rama actualizada",
-  );
+  expect(panel.snapshot("csrf").rows[0].processing?.reason).toContain("Rama actualizada");
   expect((await request(apply)).status).toBe(409);
   expect(applies).toBe(1);
   expect(panel.worker.requests.pending(repo)).toEqual([]);
@@ -3660,7 +3572,8 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   const data = { csrf: "tok-0" };
   let reloads = 0;
   const requests: { url: string; method: string; body: URLSearchParams; hasSignal: boolean }[] = [];
-  let nextResponse: () => Response | Promise<Response> = () => Response.json({ ok: true, csrf: "tok-1" });
+  let nextResponse: () => Response | Promise<Response> = () =>
+    Response.json({ ok: true, csrf: "tok-1" });
 
   const { postForm, postSelector } = new Function(
     "data",
@@ -3673,7 +3586,11 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   )(
     data,
     { querySelectorAll: () => inputs },
-    { reload: () => { reloads++; } },
+    {
+      reload: () => {
+        reloads++;
+      },
+    },
     async (url: string, init: { method: string; body: URLSearchParams; signal?: AbortSignal }) => {
       requests.push({ url, method: init.method, body: init.body, hasSignal: Boolean(init.signal) });
       return nextResponse();
@@ -3681,7 +3598,11 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   );
 
   // Plain object + default CSRF rotation
-  const ok1 = await postForm("/dashboard/retry-ci", { batch: "b1", head: "h1" }, { timeoutMs: 45000 });
+  const ok1 = await postForm(
+    "/dashboard/retry-ci",
+    { batch: "b1", head: "h1" },
+    { timeoutMs: 45000 },
+  );
   expect(ok1).toEqual({ ok: true, data: { ok: true, csrf: "tok-1" } });
   expect(requests[0].url).toBe("/dashboard/retry-ci");
   expect(requests[0].method).toBe("POST");
@@ -3692,8 +3613,12 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
 
   // Preserve repeated fields and leave the token alone if the response omits it.
-  const params = new URLSearchParams([["pick", "a"], ["pick", "b"]]);
-  nextResponse = () => Response.json({ result: "preview", counts: { opus: 1, sonnet: 0, changed: 0, forced: 0 } });
+  const params = new URLSearchParams([
+    ["pick", "a"],
+    ["pick", "b"],
+  ]);
+  nextResponse = () =>
+    Response.json({ result: "preview", counts: { opus: 1, sonnet: 0, changed: 0, forced: 0 } });
   const preview = await postForm("/dashboard/selector", params, { timeoutMs: 15000 });
   expect(preview.ok).toBeTrue();
   expect(requests[1].body.getAll("pick")).toEqual(["a", "b"]);
@@ -3709,7 +3634,9 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
 
   // A closed dialog's preview may arrive after a save in a reopened dialog.
   let finishPreview!: (response: Response) => void;
-  const delayed = new Promise<Response>((resolve) => { finishPreview = resolve; });
+  const delayed = new Promise<Response>((resolve) => {
+    finishPreview = resolve;
+  });
   nextResponse = () => delayed;
   const pending = postSelector(new URLSearchParams({ action: "preview" }));
   nextResponse = () => Response.json({ result: "saved", csrf: "tok-2" });
@@ -3726,21 +3653,29 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   expect(reloads).toBe(1);
 
   // reloadOn403: false throws instead of reloading
-  await expect(postForm("/dashboard/resolve", { action: "astra" }, { reloadOn403: false })).rejects.toThrow();
+  await expect(
+    postForm("/dashboard/resolve", { action: "astra" }, { reloadOn403: false }),
+  ).rejects.toThrow();
   expect(reloads).toBe(1);
 
   // staleStatuses returns { status, stale: true } without throwing
   nextResponse = () => new Response("conflict", { status: 409 });
-  const stale = await postForm("/dashboard/selector", { action: "save" }, { staleStatuses: [400, 409] });
+  const stale = await postForm(
+    "/dashboard/selector",
+    { action: "save" },
+    { staleStatuses: [400, 409] },
+  );
   expect(stale).toEqual({ status: 409, stale: true });
 
   // Non-OK status not in staleStatuses throws
   nextResponse = () => new Response("server error", { status: 500 });
-  await expect(postForm("/dashboard/conflicts", { action: "status" }, { staleStatuses: [400, 409] })).rejects.toThrow();
+  await expect(
+    postForm("/dashboard/conflicts", { action: "status" }, { staleStatuses: [400, 409] }),
+  ).rejects.toThrow();
 });
 
 test("PR target validation rejects malformed PR numbers and non-oid SHAs without rotating CSRF", async () => {
-  const { panel, send, login } = setupWithLoops([repo, ownRepo]);
+  const { send, login } = setupWithLoops([repo, ownRepo]);
   await login();
   const sha = "a".repeat(40);
   const { csrf } = await (await send("/data")).json();
@@ -3755,19 +3690,14 @@ test("PR target validation rejects malformed PR numbers and non-oid SHAs without
     ["/review", { csrf, repo, pr: "1", sha, batch: "" }],
     ["/conflicts", { csrf, repo, pr: "1", sha, action: "status" }],
     ["/codex-review", { csrf, repo: ownRepo, pr: "1", sha, batch: "" }],
-    [
-      "/orchestrator-merge",
-      { csrf, repo: ownRepo, pr: "1", sha, confirm: "develop", batch: "" },
-    ],
+    ["/orchestrator-merge", { csrf, repo: ownRepo, pr: "1", sha, confirm: "develop", batch: "" }],
   ];
   for (const [path, base] of routes) {
     for (const bad of invalidInputs) {
       const res = await send(path, { ...base, ...bad });
       expect(res.status).toBe(400);
       expect(res.headers.get("cache-control")).toBe("private, no-store");
-      expect(res.headers.get("content-security-policy")).toContain(
-        "default-src 'none'",
-      );
+      expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
     }
   }
   // CSRF token must remain valid after all 400 responses.
@@ -3780,9 +3710,7 @@ test("PR target validation rejects malformed PR numbers and non-oid SHAs without
   });
   expect(statusRes.status).toBe(200);
   expect((await statusRes.json()).csrf).toBe(csrf);
-  expect(
-    (await send("/review", { csrf, repo, pr: "1", sha, batch: "" })).status,
-  ).toBe(409);
+  expect((await send("/review", { csrf, repo, pr: "1", sha, batch: "" })).status).toBe(409);
 });
 
 test("JSON POST routes preserve status mapping, security headers, side-effect gating, and per-route CSRF rotation", async () => {
@@ -3815,28 +3743,18 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   let retryOutcome = "stale";
   panel.worker.retryCI = async () => retryOutcome;
 
-  expect(
-    (await send("/retry-ci", { csrf, batch: "b1", head: "bad" })).status,
-  ).toBe(400);
-  expect(
-    (await send("/retry-ci", { csrf, batch: "b1", head: sha })).status,
-  ).toBe(409);
+  expect((await send("/retry-ci", { csrf, batch: "b1", head: "bad" })).status).toBe(400);
+  expect((await send("/retry-ci", { csrf, batch: "b1", head: sha })).status).toBe(409);
   retryOutcome = "unavailable";
-  expect(
-    (await send("/retry-ci", { csrf, batch: "b1", head: sha })).status,
-  ).toBe(502);
+  expect((await send("/retry-ci", { csrf, batch: "b1", head: sha })).status).toBe(502);
   expect(wakes).toBe(0);
 
   retryOutcome = "queued";
   const retryOk = await send("/retry-ci", { csrf, batch: "b1", head: sha });
   expect(retryOk.status).toBe(200);
-  expect(retryOk.headers.get("content-type")).toBe(
-    "application/json; charset=utf-8",
-  );
+  expect(retryOk.headers.get("content-type")).toBe("application/json; charset=utf-8");
   expect(retryOk.headers.get("cache-control")).toBe("private, no-store");
-  expect(retryOk.headers.get("content-security-policy")).toContain(
-    "default-src 'none'",
-  );
+  expect(retryOk.headers.get("content-security-policy")).toContain("default-src 'none'");
   const retryBody = await retryOk.json();
   expect(retryBody.result).toBe("queued");
   expect(retryBody.csrf).not.toBe(csrf);
@@ -3861,9 +3779,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   };
   const previewRes = await send("/selector", selectorForm);
   expect(previewRes.status).toBe(200);
-  expect(previewRes.headers.get("content-type")).toBe(
-    "application/json; charset=utf-8",
-  );
+  expect(previewRes.headers.get("content-type")).toBe("application/json; charset=utf-8");
   expect(previewRes.headers.get("cache-control")).toBe("private, no-store");
   const previewBody = await previewRes.json();
   expect(previewBody.result).toBe("preview");
@@ -3937,45 +3853,43 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   const mergeUnavailableBody = await mergeUnavailableRes.json();
   expect(mergeUnavailableBody).toEqual({ result: "unavailable", csrf });
 
-  panel.codex.client =
-    () =>
-    async (route) => {
-      if (route === "pulls/32")
-        return {
-          number: 32,
-          state: "open",
-          draft: false,
-          merged: false,
-          labels: [],
-          base: { ref: "develop" },
-          mergeable: true,
-          mergeable_state: "clean",
-          head: {
-            ref: "stitch/test",
-            sha,
-            repo: { full_name: "franprince/" + ownRepo },
-          },
-        };
-      if (route === "issues/32/comments?per_page=100")
-        return [
-          {
-            id: 1,
-            user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
-            body:
-              "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
-              JSON.stringify({
-                code_review: {
-                  status: "completed",
-                  commit_sha: sha,
-                  has_any_findings: false,
-                  has_unresolved_findings: false,
-                },
-              }) +
-              " -->",
-          },
-        ];
-      return [];
-    };
+  panel.codex.client = () => async (route) => {
+    if (route === "pulls/32")
+      return {
+        number: 32,
+        state: "open",
+        draft: false,
+        merged: false,
+        labels: [],
+        base: { ref: "develop" },
+        mergeable: true,
+        mergeable_state: "clean",
+        head: {
+          ref: "stitch/test",
+          sha,
+          repo: { full_name: "franprince/" + ownRepo },
+        },
+      };
+    if (route === "issues/32/comments?per_page=100")
+      return [
+        {
+          id: 1,
+          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+          body:
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+            JSON.stringify({
+              code_review: {
+                status: "completed",
+                commit_sha: sha,
+                has_any_findings: false,
+                has_unresolved_findings: false,
+              },
+            }) +
+            " -->",
+        },
+      ];
+    return [];
+  };
   panel.codex.mergePull = async () => {
     throw Error("connection reset");
   };
@@ -4046,12 +3960,23 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   expect(viewCalls).toBe(1);
 });
 
-
 test("preliminary eligibility respects only reviewed modifications for this project and PR", () => {
   const node = {
-    number: 294, state: "OPEN", commits: { totalCount: 1 }, headRefOid: "a".repeat(40),
-    additions: 1, deletions: 1, labels: { nodes: [] }, reviews: { totalCount: 0 },
-    files: { totalCount: 2, nodes: ["eslint.config.js", "vite.config.ts"].map(path => ({ path, changeType: "MODIFIED" })) },
+    number: 294,
+    state: "OPEN",
+    commits: { totalCount: 1 },
+    headRefOid: "a".repeat(40),
+    additions: 1,
+    deletions: 1,
+    labels: { nodes: [] },
+    reviews: { totalCount: 0 },
+    files: {
+      totalCount: 2,
+      nodes: ["eslint.config.js", "vite.config.ts"].map((path) => ({
+        path,
+        changeType: "MODIFIED",
+      })),
+    },
   };
   expect(summarize(node, "spoty-stats").eligibility?.status).toBe("eligible");
   expect(summarize({ ...node, number: 295 }, "spoty-stats").eligibility?.status).toBe("excluded");
@@ -4061,7 +3986,11 @@ test("preliminary eligibility respects only reviewed modifications for this proj
 
 test("dashboard expires old planning reasons even without another worker cycle", () => {
   const { panel } = setup();
-  panel.worker.recordEligibility(repo, 17, "a".repeat(40), { status: "waiting", reason: "integrating", source: "worker" });
+  panel.worker.recordEligibility(repo, 17, "a".repeat(40), {
+    status: "waiting",
+    reason: "integrating",
+    source: "worker",
+  });
   expect(panel.worker.eligibility().size).toBe(1);
   panel.worker.q.db.run("UPDATE pr_eligibility SET updated = ?", [Date.now() - 301_000]);
   expect(panel.worker.eligibility().size).toBe(0);
@@ -4070,12 +3999,27 @@ test("dashboard expires old planning reasons even without another worker cycle",
 test("a paused release target never confirms the next available project", () => {
   const panel = uiText("panel.js");
   const nodes = {
-    target: { get value() { return selected; }, set value(value: string) { selected = value === "other" ? value : ""; } },
-    confirmRepo: { value: "original" }, warning: { textContent: "" }, submit: { disabled: false },
+    target: {
+      get value() {
+        return selected;
+      },
+      set value(value: string) {
+        selected = value === "other" ? value : "";
+      },
+    },
+    confirmRepo: { value: "original" },
+    warning: { textContent: "" },
+    submit: { disabled: false },
   };
   let selected = "other";
-  const restore = new Function("$", "data", panel.slice(panel.indexOf("function restoreReleaseTarget("), panel.indexOf("const stopped = (repo)")) + "\nreturn restoreReleaseTarget;")(
-    (key: keyof typeof nodes) => nodes[key], { releases: [] });
+  const restore = new Function(
+    "$",
+    "data",
+    panel.slice(
+      panel.indexOf("function restoreReleaseTarget("),
+      panel.indexOf("const stopped = (repo)"),
+    ) + "\nreturn restoreReleaseTarget;",
+  )((key: keyof typeof nodes) => nodes[key], { releases: [] });
   restore("original");
   expect(nodes.confirmRepo.value).toBe("");
   expect(nodes.submit.disabled).toBeTrue();
@@ -4087,12 +4031,15 @@ test("a paused release target never confirms the next available project", () => 
 test("polling cannot replace a newer filter or its bulk action with a stale page", async () => {
   const initial = sampleSnapshot();
   let resolvePage!: (res: Response) => void;
-  const slow = new Promise<Response>((resolve) => { resolvePage = resolve; });
+  const slow = new Promise<Response>((resolve) => {
+    resolvePage = resolve;
+  });
   const h = createPanelHarness(initial, {
     hash: "#prs",
     fetchImpl: async (url) => {
       const u = new URL(url, origin);
-      if (u.pathname === "/dashboard/data") return Response.json({ ...initial, csrf: "old-session" });
+      if (u.pathname === "/dashboard/data")
+        return Response.json({ ...initial, csrf: "old-session" });
       if (u.searchParams.get("order") === "old") return slow;
       return Response.json(queryPRs(initial._allRows, initial._allBatches, u.searchParams));
     },
@@ -4103,7 +4050,9 @@ test("polling cannot replace a newer filter or its bulk action with a stale page
   h.elements.get("search").value = "no such pull request";
   await h.api.displayList();
   expect(h.elements.get("count").textContent).toBe("0 resultados");
-  resolvePage(Response.json(queryPRs(initial._allRows, initial._allBatches, new URLSearchParams())));
+  resolvePage(
+    Response.json(queryPRs(initial._allRows, initial._allBatches, new URLSearchParams())),
+  );
   await polling;
   expect(h.api.getData().csrf).toBe(initial.csrf);
   expect(h.elements.get("count").textContent).toBe("0 resultados");
@@ -4113,8 +4062,12 @@ test("polling cannot replace a newer filter or its bulk action with a stale page
 test("large unblock selections are counted on list reads and loaded only on request", () => {
   const example = sampleSnapshot()._allRows[0];
   const rows = Array.from({ length: 80 }, (_, i) => ({
-    ...example, num: i + 1, state: "OPEN", integrated: false,
-    conflict: false, resolution: { status: "blocked", stopped: false },
+    ...example,
+    num: i + 1,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
   }));
   const params = new URLSearchParams({ pageSize: "1" });
   expect(queryPRs(rows, [], params)).toMatchObject({ unblockCount: 80, unblockTargets: [] });

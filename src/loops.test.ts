@@ -1,16 +1,16 @@
-import { test, expect } from "bun:test";
-import { Queue } from "./queue";
-import { Loops } from "./loops";
+import { expect, test } from "bun:test";
 import {
-  StitchLoops,
-  ownRepo,
   type Board,
   type LoopAPI,
   type LoopTask,
+  ownRepo,
   type Solution,
+  StitchLoops,
   WrongProject,
 } from "./loop-api";
+import { Loops } from "./loops";
 import { Metrics } from "./metrics";
+import { Queue } from "./queue";
 
 const ws = "workspaces/w";
 const repo = "nihongo-renshuu";
@@ -48,7 +48,7 @@ const requestPicks = (...keys: string[]) => {
     confirm: String(keys.length),
     revision: "0",
   });
-  keys.forEach((k) => form.append("pick", k));
+  for (const k of keys) form.append("pick", k);
   return form;
 };
 const example = () => {
@@ -301,14 +301,7 @@ test("local archive only hides confirmed terminal tasks, preserves dedup and fol
   source.solutions = [];
   await loops.tick();
   const tasks = loops.view().projects[0].tasks;
-  expect(tasks.map((t) => Boolean(t.archiveKey))).toEqual([
-    true,
-    false,
-    false,
-    true,
-    false,
-    false,
-  ]);
+  expect(tasks.map((t) => Boolean(t.archiveKey))).toEqual([true, false, false, true, false, false]);
   function change(action: string, key: string) {
     return new URLSearchParams({ revision: "0", action, confirm: action + ":1", pick: key });
   }
@@ -349,7 +342,8 @@ test("ownRepo workspace ID is cached across reads and cleared on WrongProject", 
           workspaces: duplicate ? [workspace, workspace] : [workspace],
         });
       }
-      if (path === ws) return missing ? new Response(null, { status: 404 }) : Response.json(workspace);
+      if (path === ws)
+        return missing ? new Response(null, { status: 404 }) : Response.json(workspace);
       if (path === ws + "/goals") return Response.json({ goals: [] });
       if (path === ws + "/insights") return Response.json({ insights: [] });
       if (path === ws + "/tasks") return Response.json({ tasks: [] });

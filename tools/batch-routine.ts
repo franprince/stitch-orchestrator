@@ -27,15 +27,10 @@ export function batchInstructions(project: string) {
 
 const normalize = (s: string) => s.trim().replace(/\s+/g, " ");
 
-export function checkRoutine(
-  project: string,
-  attached: string,
-  prompt: string,
-) {
+export function checkRoutine(project: string, attached: string, prompt: string) {
   const errors = [];
   if (attached !== fullName(projectName(project))) errors.push("Repository");
-  if (normalize(prompt) !== normalize(batchInstructions(project)))
-    errors.push("Instructions");
+  if (normalize(prompt) !== normalize(batchInstructions(project))) errors.push("Instructions");
   return errors;
 }
 
@@ -49,9 +44,7 @@ if (import.meta.main) {
       process.exitCode = 1;
     } else console.log("OK");
   } else {
-    console.error(
-      "Uso: batch-routine.ts PROYECTO [--check DUEÑO/REPO < instrucciones.txt]",
-    );
+    console.error("Uso: batch-routine.ts PROYECTO [--check DUEÑO/REPO < instrucciones.txt]");
     process.exitCode = 1;
   }
 }

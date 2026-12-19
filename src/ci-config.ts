@@ -3,12 +3,7 @@ import type { Repo } from "./queue";
 export const checks: Record<Repo, string[]> = {
   "nihongo-renshuu": ["Verify"],
   "spoty-stats": ["verify"],
-  "asaichi-coffee": [
-    "Verify",
-    "Integration tests",
-    "Security audit",
-    "Container image",
-  ],
+  "asaichi-coffee": ["Verify", "Integration tests", "Security audit", "Container image"],
   "brave-video-downloader": ["Koma tests"],
 };
 export const workflows: Partial<Record<Repo, string>> = {

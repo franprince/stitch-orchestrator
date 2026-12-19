@@ -7,8 +7,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": [
-    "src/**/*.ts",
-    "preview.ts"
-  ]
+  "include": ["src/**/*.ts", "preview.ts"]
 }

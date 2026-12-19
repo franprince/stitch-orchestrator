@@ -1,10 +1,19 @@
 import type { Dashboard } from "./dashboard";
-import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { antenna, avatar, rocket } from "./ui/art";
+import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
 
-const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
-const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("processing.js") + uiText("resolution.js") + uiText("conflicts.js") + uiText("unblock.js") + uiText("panel.js");
+const css =
+  uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
+const client =
+  uiText("batch-map.js") +
+  uiText("loops.js") +
+  uiText("selector.js") +
+  uiText("processing.js") +
+  uiText("resolution.js") +
+  uiText("conflicts.js") +
+  uiText("unblock.js") +
+  uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(

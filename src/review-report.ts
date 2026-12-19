@@ -1,9 +1,9 @@
 import {
-  defaults,
-  thresholds,
-  sizeReasons,
   classifyReview,
+  defaults,
   type ReviewInput,
+  sizeReasons,
+  thresholds,
 } from "./review-model";
 import type { Batch } from "./worker";
 
@@ -22,29 +22,15 @@ export function classifyPR(item: ReviewInput, selector = defaults) {
   return classification(lines, files, reasons, selector);
 }
 
-function classification(
-  lines: number,
-  files: number,
-  reasons: string[],
-  selector = defaults,
-) {
-  const level = reasons.includes("backend")
-    ? "backend"
-    : reasons.length
-      ? "complex"
-      : "standard";
+function classification(lines: number, files: number, reasons: string[], selector = defaults) {
+  const level = reasons.includes("backend") ? "backend" : reasons.length ? "complex" : "standard";
   return { level, reasons, lines, files, thresholds: thresholds(selector) };
 }
 
 // Reapply the current size limits without retaining the GitHub file list.
-export function preliminaryWith(
-  item: ReturnType<typeof classifyPR>,
-  selector = defaults,
-) {
+export function preliminaryWith(item: ReturnType<typeof classifyPR>, selector = defaults) {
   if (!item || item.files === undefined) return item;
-  const reasons = item.reasons.filter(
-    (r) => r !== "many-files" && r !== "large-diff",
-  );
+  const reasons = item.reasons.filter((r) => r !== "many-files" && r !== "large-diff");
   reasons.push(...sizeReasons(item.lines, item.files, selector));
   return classification(item.lines, item.files, reasons, selector);
 }
@@ -54,8 +40,7 @@ export function preliminaryWith(
 export function reviewVerdict(batch: Batch) {
   if (batch.astra?.interrupted) return "manual";
   if (batch.reviewVerdict) return batch.reviewVerdict;
-  if (batch.primaryReviews?.some((r) => r.verdict === "manual"))
-    return "manual";
+  if (batch.primaryReviews?.some((r) => r.verdict === "manual")) return "manual";
   if (batch.reason?.code === "review_blocked") return "blocked";
   if (!batch.reason && batch.message === blockedReview) return "blocked";
   if (batch.head || batch.state === "requeued") return "ok";

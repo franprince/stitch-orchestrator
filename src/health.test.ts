@@ -1,5 +1,6 @@
-import { test, expect } from "bun:test";
+import { expect, test } from "bun:test";
 import { publicStatus, statusResponse } from "./health";
+
 test("only recent completed ticks indicate activity", async () => {
   const req = new Request("https://stitch.franprince.dev/health");
   const missing = statusResponse(req, 0);
@@ -75,30 +76,18 @@ test("global pause and missing configuration report explicit states and HTTP cod
 });
 test("no public queue or writes", async () => {
   for (const path of ["queue", "release", "status", ".env"])
-    expect(
-      statusResponse(new Request("https://example.org/" + path), Date.now())
-        .status,
-    ).toBe(404);
+    expect(statusResponse(new Request("https://example.org/" + path), Date.now()).status).toBe(404);
   expect(
-    statusResponse(
-      new Request("https://example.org/", { method: "POST" }),
-      Date.now(),
-    ).status,
+    statusResponse(new Request("https://example.org/", { method: "POST" }), Date.now()).status,
   ).toBe(405);
-  expect(
-    await statusResponse(
-      new Request("https://example.org/"),
-      Date.now(),
-    ).text(),
-  ).toContain("En actividad");
+  expect(await statusResponse(new Request("https://example.org/"), Date.now()).text()).toContain(
+    "En actividad",
+  );
 });
 
 test("only the public illustration and font are served outside the dashboard", async () => {
   const get = (path: string, method = "GET") =>
-    statusResponse(
-      new Request("https://example.org" + path, { method }),
-      Date.now(),
-    );
+    statusResponse(new Request("https://example.org" + path, { method }), Date.now());
   for (const [file, type] of [
     ["observatory.png", "image/png"],
     ["inter.woff2", "font/woff2"],
@@ -109,11 +98,7 @@ test("only the public illustration and font are served outside the dashboard", a
     expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(0);
     expect(get("/assets/" + file, "POST").status).toBe(405);
   }
-  for (const path of [
-    "/assets/panel.js",
-    "/assets/../src/metrics.ts",
-    "/assets/.env",
-  ])
+  for (const path of ["/assets/panel.js", "/assets/../src/metrics.ts", "/assets/.env"])
     expect(get(path).status).toBe(404);
   const html = await get("/").text();
   expect(html).not.toContain("nihongo-renshuu");

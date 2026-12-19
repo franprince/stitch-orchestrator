@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { Queue } from "./queue";
-import { Worker, type Batch } from "./worker";
 import { sameReset } from "./equivalence";
 import type { API } from "./github";
+import { Queue } from "./queue";
+import { type Batch, Worker } from "./worker";
 
 const path = "src/lib/theme/__tests__/theme-context.test.tsx";
 const source = `import { afterEach, beforeEach, expect, it } from "bun:test"
@@ -63,11 +63,7 @@ async function run(
       {
         pr: 243,
         head_sha: "source",
-        paths: [
-          "src/main.ts",
-          path,
-          ...(opts.otherMissing ? ["src/other.ts"] : []),
-        ],
+        paths: ["src/main.ts", path, ...(opts.otherMissing ? ["src/other.ts"] : [])],
       },
     ],
     recoveredFrom: opts.again ? "prior" : undefined,
@@ -94,9 +90,7 @@ async function run(
       return { number: 300 };
     }
     if (p.startsWith("git/matching"))
-      return [
-        { ref: "refs/heads/claude/stitch-cbce499", object: { sha: "result" } },
-      ];
+      return [{ ref: "refs/heads/claude/stitch-cbce499", object: { sha: "result" } }];
     if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (p === "commits/result")
       return {
@@ -125,11 +119,9 @@ async function run(
         ],
       };
     if (p.startsWith("git/blobs/")) return p.endsWith(a.sha) ? a : z;
-    if (p.startsWith("contents/.github/workflows/"))
-      return blob("on: pull_request");
+    if (p.startsWith("contents/.github/workflows/")) return blob("on: pull_request");
     if (p.startsWith("contents/")) return { type: "file", sha: f.sha };
-    if (p === "branches/develop")
-      return { commit: { sha: opts.move ? "new" : "old" } };
+    if (p === "branches/develop") return { commit: { sha: opts.move ? "new" : "old" } };
     if (p === "pulls/243")
       return {
         state: "open",

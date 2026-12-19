@@ -1,14 +1,16 @@
 // Only the latest attempt for each visible PR can offer a decision.
 function reviewNode(batch) {
   const content = [modelLabel(batch), verdictLabel(batch)];
-  const rows = batch.items
-    .map((i) => i.prRow)
-    .filter((r) => r?.resolution?.batch === batch.id);
+  const rows = batch.items.map((i) => i.prRow).filter((r) => r?.resolution?.batch === batch.id);
   const single = batch.items.length === 1;
   const target = rows.find((r) => ["blocked", "observing", "manual"].includes(r.resolution.status));
   if (target) {
     const resume = single && target.resolution.status === "observing";
-    const label = resume ? "Retomar" : single && target.resolution.status === "manual" ? "Reevaluar" : "Resolver";
+    const label = resume
+      ? "Retomar"
+      : single && target.resolution.status === "manual"
+        ? "Reevaluar"
+        : "Resolver";
     const action = button(
       "node claude retry-node",
       label + " · " + batch.repo + (single ? " #" + target.num : " · lote " + batch.id.slice(0, 7)),
@@ -21,7 +23,10 @@ function reviewNode(batch) {
   }
   if (single && rows.length)
     content.push(
-      span("retry-label queued", rows[0].resolution.status === "queued" ? "Astra en cola" : "Cerrando…"),
+      span(
+        "retry-label queued",
+        rows[0].resolution.status === "queued" ? "Astra en cola" : "Cerrando…",
+      ),
     );
   return div("node claude", ...content);
 }
@@ -29,9 +34,17 @@ function reviewNode(batch) {
 function resolutionAction(r) {
   const status = r.resolution.status;
   if (status === "queued" || status === "closing")
-    return span("review-action queued", icon("clock"), status === "queued" ? "Astra en cola" : "Cerrando…");
+    return span(
+      "review-action queued",
+      icon("clock"),
+      status === "queued" ? "Astra en cola" : "Cerrando…",
+    );
   const resume = status === "observing";
-  const label = resume ? "Retomar" : status === "manual" ? "Reevaluar con Astra" : "Resolver bloqueo";
+  const label = resume
+    ? "Retomar"
+    : status === "manual"
+      ? "Reevaluar con Astra"
+      : "Resolver bloqueo";
   const control = button(
     "text-link review-action",
     label + (status === "manual" ? " · " : " de ") + r.repo + " #" + r.num,
@@ -48,7 +61,10 @@ function resolutionDialog(r, confirm) {
   const { status, batch, astra, stopped, error, reassess } = r.resolution;
   const manual = status === "manual";
   const id = link(r.repo, r.num, pr + " · " + r.title, icon("external"));
-  const meta = span("resolution-meta", "Commit " + r.sha.slice(0, 7) + (batch ? " · Lote " + batch.slice(0, 7) : ""));
+  const meta = span(
+    "resolution-meta",
+    "Commit " + r.sha.slice(0, 7) + (batch ? " · Lote " + batch.slice(0, 7) : ""),
+  );
   const feedback = el("p", "orange", error || "");
   feedback.setAttribute("role", "alert");
   const panel = div("resolution-panel", id, meta);
@@ -75,13 +91,15 @@ function resolutionDialog(r, confirm) {
         observing: "En observación hasta que lo retomes.",
         resumed: "El worker volverá a comprobar el PR.",
         discarded: "PR cerrado en GitHub sin integrar.",
-        unconfirmed: "Cierre sin confirmar. El PR quedó en observación. Revisá GitHub antes de retomarlo.",
+        unconfirmed:
+          "Cierre sin confirmar. El PR quedó en observación. Revisá GitHub antes de retomarlo.",
       };
       if (panel.isConnected && $("detail").open) $("detail").close();
       notice(pr + " · " + messages[result], result === "unconfirmed");
       await refresh();
     } catch {
-      feedback.textContent = "Sin confirmación. Actualizá el panel y revisá GitHub antes de repetir la acción.";
+      feedback.textContent =
+        "Sin confirmación. Actualizá el panel y revisá GitHub antes de repetir la acción.";
       notice(pr + " · " + feedback.textContent, true);
     }
   };
@@ -103,7 +121,9 @@ function resolutionDialog(r, confirm) {
       ],
       discard: [
         "Descartar PR",
-        "Stitch cerrará " + pr + " en GitHub sin integrarlo. Los demás PRs del lote seguirán su curso.",
+        "Stitch cerrará " +
+          pr +
+          " en GitHub sin integrarlo. Los demás PRs del lote seguirán su curso.",
         "Cerrar PR en GitHub",
       ],
       resume: [
@@ -124,7 +144,8 @@ function resolutionDialog(r, confirm) {
       () => send(action),
       label,
     );
-    if ((resume || manual) && r.processing?.reason) panel.append(el("p", "orange", r.processing.reason));
+    if ((resume || manual) && r.processing?.reason)
+      panel.append(el("p", "orange", r.processing.reason));
     panel.append(el("p", "", detail));
     if (manual && astra) {
       panel.append(el("p", "orange", astra), div("dialog-actions flex", cancel));
@@ -170,8 +191,11 @@ function resolutionDialog(r, confirm) {
       () => resolutionDialog(r, "astra"),
       !!astra,
     ),
-    option("pause", "Pasar a observación", "Dejarlo abierto y pausado hasta que lo retomes desde el panel.", () =>
-      send("observe"),
+    option(
+      "pause",
+      "Pasar a observación",
+      "Dejarlo abierto y pausado hasta que lo retomes desde el panel.",
+      () => send("observe"),
     ),
     option(
       "reject",
@@ -184,3 +208,6 @@ function resolutionDialog(r, confirm) {
   panel.append(options, feedback);
   showDetail("Resolver bloqueo", panel);
 }
+
+globalThis.reviewNode = reviewNode;
+globalThis.resolutionAction = resolutionAction;

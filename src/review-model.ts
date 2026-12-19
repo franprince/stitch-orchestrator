@@ -1,5 +1,5 @@
-import type { Repo } from "./queue";
 import { groupedSourceFiles, maxAutoMergeLines } from "./batch-limits";
+import type { Repo } from "./queue";
 import { isTriggerId } from "./routine";
 
 export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";
@@ -24,9 +24,7 @@ export const defaults: Readonly<Selector> = {
 };
 
 export function primaryTier(reasons: string[]) {
-  if (
-    reasons.some((r) => !["code", "style", "wording", "mechanical"].includes(r))
-  )
+  if (reasons.some((r) => !["code", "style", "wording", "mechanical"].includes(r)))
     return "complex";
   return reasons.includes("code") ? "standard" : "simple";
 }
@@ -45,12 +43,10 @@ export type ReviewInput = {
   conflict?: boolean;
   incomplete?: boolean;
 };
-export const backendPath = (p: string) =>
-  /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
+export const backendPath = (p: string) => /(^|\/)(server|backend|api)|\.server\.[jt]sx?$/i.test(p);
 export const exceedsGroupSize = (files: number, lines: number) =>
   files > groupedSourceFiles || lines > maxAutoMergeLines;
-export const largeChange = (i: ReviewInput) =>
-  exceedsGroupSize(i.paths.length, i.lines ?? 0);
+export const largeChange = (i: ReviewInput) => exceedsGroupSize(i.paths.length, i.lines ?? 0);
 export const inspectionOnly = (i: ReviewInput) =>
   i.paths.some((p) => backendPath(p) && !p.startsWith("tests/")) &&
   ((i.lines ?? Infinity) > maxAutoMergeLines ||
@@ -58,32 +54,20 @@ export const inspectionOnly = (i: ReviewInput) =>
 
 export function requiresOpus(reasons: string[]) {
   return reasons.some((reason) =>
-    [
-      "backend",
-      "ci-retry",
-      "source-ci-failure",
-      "isolated-recovery",
-      "grouped-recovery",
-    ].includes(reason),
+    ["backend", "ci-retry", "source-ci-failure", "isolated-recovery", "grouped-recovery"].includes(
+      reason,
+    ),
   );
 }
 
-export function classifyReview(
-  items: ReviewInput[],
-  attempt: number,
-  selector = defaults,
-) {
+export function classifyReview(items: ReviewInput[], attempt: number, selector = defaults) {
   const paths = items.flatMap((i) => i.paths);
   const lines = items.reduce((sum, i) => sum + (i.lines ?? 0), 0);
   const reasons: string[] = [];
   if (paths.some(backendPath)) reasons.push("backend");
   if (attempt > 1) reasons.push("ci-retry");
   if (items.some((i) => i.conflict)) reasons.push("conflict");
-  if (
-    items.some(
-      (i) => i.incomplete || !Number.isSafeInteger(i.lines) || i.lines! < 0,
-    )
-  )
+  if (items.some((i) => i.incomplete || !Number.isSafeInteger(i.lines) || i.lines! < 0))
     reasons.push("incomplete-diff");
   reasons.push(...sizeReasons(lines, paths.length, selector));
   if (
@@ -114,21 +98,14 @@ export function integrationReview(
   const result = classifyReview(batch.items, batch.attempt, selector);
   if (batch.sourceFailures?.length) result.reasons.push("source-ci-failure");
   if (batch.isolatedFrom) result.reasons.push("isolated-recovery");
-  if (batch.items.some((i) => i.queuedReview?.parent))
-    result.reasons.push("grouped-recovery");
-  if (requiresOpus(result.reasons) || batch.items.some(largeChange))
-    result.model = "opus";
+  if (batch.items.some((i) => i.queuedReview?.parent)) result.reasons.push("grouped-recovery");
+  if (requiresOpus(result.reasons) || batch.items.some(largeChange)) result.model = "opus";
   return result;
 }
 
 export function reviewCredentials(
   repo: Repo,
-  model:
-    | IntegrationModel
-    | "haiku-review"
-    | "sonnet-review"
-    | "opus-review"
-    | "opus-validation",
+  model: IntegrationModel | "haiku-review" | "sonnet-review" | "opus-review" | "opus-validation",
   env: Record<string, string | undefined>,
 ) {
   const prefix =
@@ -137,7 +114,6 @@ export function reviewCredentials(
     "_ROUTINE_";
   const id = env[prefix + "ID"],
     token = env[prefix + "TOKEN"];
-  if (!isTriggerId(id) || !token)
-    throw Error("Missing " + model + " routine for " + repo);
+  if (!isTriggerId(id) || !token) throw Error("Missing " + model + " routine for " + repo);
   return { id, token };
 }

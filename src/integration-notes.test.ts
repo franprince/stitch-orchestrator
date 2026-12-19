@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { fullName, Queue } from "./queue";
 import { buildNotes } from "./release-notes";
 import { classifyReview } from "./review-model";
-import { Worker, type Batch } from "./worker";
+import { type Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const owner = { full_name: fullName(repo) };
@@ -16,12 +16,7 @@ const patch = (filename: string, value: string, line = 1) => ({
   status: "modified",
   patch: "@@ -" + line + " +" + line + " @@\n-old\n+" + value,
 });
-function proposal(
-  number: number,
-  title: string,
-  body: string | null,
-  paths: string[],
-) {
+function proposal(number: number, title: string, body: string | null, paths: string[]) {
   return {
     number,
     title,
@@ -152,18 +147,14 @@ test("the integration explains each original, the actual adjustment and the reas
   expect(body).toContain("feat: Guardar palabras");
   expect(body).toContain("Permite volver a practicar.");
   expect(body).toContain("Comprueba el contador.");
-  expect(body).toContain(
-    "Sin cambios en las líneas añadidas o eliminadas respecto de #272.",
-  );
+  expect(body).toContain("Sin cambios en las líneas añadidas o eliminadas respecto de #272.");
   expect(body).toContain("**#274** · Se ajustó el parche original");
   expect(body).toContain("e2e/tests/words.spec.ts");
   expect(body).toContain("Ajusté la expectativa del test.");
   expect(body).toContain("El contador de un elemento ya usa el singular.");
   expect(body).toContain("Sonnet");
   expect(body).toContain("Verify");
-  expect(body).not.toMatch(
-    /privado|private|Claude-Session|Stitch-Note|\{\{|undefined/,
-  );
+  expect(body).not.toMatch(/privado|private|Claude-Session|Stitch-Note|\{\{|undefined/);
   const merged = "e".repeat(40);
   const release = await buildNotes(
     { repo, main: base, dev: merged, sha: merged, version: "v1" },
@@ -206,9 +197,7 @@ test("a CI retry may restore the original edits even though it changed the faile
   });
   expect(body).toContain("/pull/287)");
   expect(body).toContain("Restauré la propuesta.");
-  expect(body).toContain(
-    "Sin cambios en las líneas añadidas o eliminadas respecto de #272, #274.",
-  );
+  expect(body).toContain("Sin cambios en las líneas añadidas o eliminadas respecto de #272, #274.");
   expect(body).not.toContain("Se ajustó el parche original");
   expect(body).toContain("Opus");
 });
@@ -221,19 +210,14 @@ test("legacy explanations apply to the batch, never to a particular PR or the ve
       "private comment",
     ].join("\n"),
   });
-  expect(body).toContain(
-    "Contexto del lote · develop incorporó LangText y hubo conflictos.",
-  );
+  expect(body).toContain("Contexto del lote · develop incorporó LangText y hubo conflictos.");
   expect(body).toContain("Se mantuvo LangText en los dos componentes.");
   expect(body).not.toMatch(/private|La rutina no indicó el motivo/);
 });
 
 test("truncated patches and duplicate notes cannot establish a change or its cause", async () => {
   const body = await open({
-    prs: [
-      sources[0],
-      { ...sources[1], files: [{ ...sources[1].files[0], additions: 2 }] },
-    ],
+    prs: [sources[0], { ...sources[1], files: [{ ...sources[1].files[0], additions: 2 }] }],
     notes: [note, note].join("\n"),
   });
   expect(body).toContain("**#274** · No se pudo verificar si hubo ajustes");
@@ -273,10 +257,7 @@ test("the largest batch keeps its 15 source records and a usable comparison when
       100 + i,
       "界".repeat(240),
       null,
-      Array.from(
-        { length: 20 },
-        (_, j) => "src/" + i + "/" + "a".repeat(190) + j + ".ts",
-      ),
+      Array.from({ length: 20 }, (_, j) => "src/" + i + "/" + "a".repeat(190) + j + ".ts"),
     ),
   );
   const notes = prs
@@ -294,15 +275,11 @@ test("the largest batch keeps its 15 source records and a usable comparison when
   const body = await open({
     prs,
     notes,
-    files: prs.flatMap((p) =>
-      p.files.map((f) => patch(f.filename, "adjusted")),
-    ),
+    files: prs.flatMap((p) => p.files.map((f) => patch(f.filename, "adjusted"))),
   });
   expect(Buffer.byteLength(body)).toBeLessThanOrEqual(60000);
   expect(body).toContain("15 PRs · 300 archivos");
   expect(body).toContain("/compare/" + base + "..." + head);
   expect(body.match(/^#\d+ [a-f0-9]{40}$/gm)).toHaveLength(15);
-  expect(body.match(/<details>/g)?.length).toEqual(
-    body.match(/<\/details>/g)?.length,
-  );
+  expect(body.match(/<details>/g)?.length).toEqual(body.match(/<\/details>/g)?.length);
 });

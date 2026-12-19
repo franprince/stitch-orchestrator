@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
-import type { Repo } from "./queue";
-import type { Batch } from "./worker";
 import { held, recoverable } from "./auto-recovery";
 import { includesRevision } from "./candidate";
-import { remoteReviewTimeout, reviewVerdict } from "./review-report";
+import type { Repo } from "./queue";
 import { inspectionOnly } from "./review-model";
+import { remoteReviewTimeout, reviewVerdict } from "./review-report";
+import type { Batch } from "./worker";
 
 export type ReviewRequest = {
   repo: Repo;
@@ -22,10 +22,7 @@ type Target = {
 
 // Evaluate one immutable source. Neither a sibling's vote nor the word
 // "manual" in a hold message authorizes a new dispatch.
-function astraTarget(
-  b: Batch,
-  { num, sha }: ReviewRequest,
-): Target | undefined {
+function astraTarget(b: Batch, { num, sha }: ReviewRequest): Target | undefined {
   if (!held(b) || b.pr) return;
   const item = b.items.find((i) => i.pr === num && i.head_sha === sha);
   if (!item) return;
@@ -45,10 +42,7 @@ function astraTarget(
     if (
       b.items.length !== 1 ||
       !b.session ||
-      !(
-        (b.head && b.reviewVerdict === "ok") ||
-        reviewVerdict(b) === "blocked"
-      ) ||
+      !((b.head && b.reviewVerdict === "ok") || reviewVerdict(b) === "blocked") ||
       b.review?.model !== "opus" ||
       b.previous_pr ||
       (row && row.status !== "sensitive")
@@ -57,9 +51,7 @@ function astraTarget(
     return { parent: b, reassess: "inspection" };
   }
   if (row && !["waiting", "queued"].includes(row.status)) return;
-  const vote = b.primaryReviews?.find(
-    (r) => r.pr === num && r.head_sha === sha,
-  );
+  const vote = b.primaryReviews?.find((r) => r.pr === num && r.head_sha === sha);
   // A confirmed Codex mention can expire without a reply. Astra uses the
   // same GitHub feedback checks and never repeats the mention.
   const unanswered =
@@ -88,9 +80,7 @@ function astraTarget(
   if (
     b.astra?.interrupted ||
     (reviewVerdict(b) === "blocked" &&
-      (recoverable(b) ||
-        (vote?.verdict === "blocked" &&
-          vote.validation?.verdict === "confirm")))
+      (recoverable(b) || (vote?.verdict === "blocked" && vote.validation?.verdict === "confirm")))
   )
     return { parent: b };
 }
@@ -107,11 +97,7 @@ export type ReviewRequestEntry = {
 
 export type ReviewRequestMap = Map<string, ReviewRequestEntry>;
 
-export function reviewRequestKey({
-  repo,
-  num,
-  sha,
-}: Pick<ReviewRequest, "repo" | "num" | "sha">) {
+export function reviewRequestKey({ repo, num, sha }: Pick<ReviewRequest, "repo" | "num" | "sha">) {
   return `${repo}:${num}:${sha}`;
 }
 
@@ -153,16 +139,11 @@ export function reviewTarget(
     ? indexed
     : indexed
       ? (indexed.byPr.get(`${repo}:${num}`) ?? [])
-      : history.filter(
-          (b) => b.repo === repo && b.items.some((i) => i.pr === num),
-        );
-  if (prior.some((b) => b.state === "done" && includesRevision(b, num, sha)))
-    return;
+      : history.filter((b) => b.repo === repo && b.items.some((i) => i.pr === num));
+  if (prior.some((b) => b.state === "done" && includesRevision(b, num, sha))) return;
   const last = prior[0];
   if (astraBatch === "")
-    return !last || last.state === "done"
-      ? { reassess: "inspection" }
-      : undefined;
+    return !last || last.state === "done" ? { reassess: "inspection" } : undefined;
   if (astraBatch !== undefined)
     return last?.id === astraBatch ? astraTarget(last, request) : undefined;
   if (!last || last.state === "done") return { parent: undefined };
@@ -183,9 +164,7 @@ export class ReviewRequests {
       )`);
       if (
         !db
-          .query(
-            "SELECT 1 FROM pragma_table_info('review_requests') WHERE name='astraBatch'",
-          )
+          .query("SELECT 1 FROM pragma_table_info('review_requests') WHERE name='astraBatch'")
           .get()
       )
         db.run("ALTER TABLE review_requests ADD COLUMN astraBatch TEXT");
@@ -193,10 +172,7 @@ export class ReviewRequests {
   }
   get({ repo, num, sha }: ReviewRequest) {
     return this.db
-      .query<
-        { error: string | null; astraBatch: string | null },
-        [Repo, number, string]
-      >(
+      .query<{ error: string | null; astraBatch: string | null }, [Repo, number, string]>(
         "SELECT error,astraBatch FROM review_requests WHERE repo=? AND num=? AND sha=?",
       )
       .get(repo, num, sha);
@@ -236,9 +212,7 @@ export class ReviewRequests {
         "SELECT repo,num,sha,astraBatch FROM review_requests WHERE repo=? AND error IS NULL ORDER BY rowid",
       )
       .all(repo)
-      .map(({ astraBatch, ...row }) =>
-        astraBatch != null ? { ...row, astraBatch } : row,
-      );
+      .map(({ astraBatch, ...row }) => (astraBatch != null ? { ...row, astraBatch } : row));
   }
   reject({ repo, num, sha, astraBatch }: ReviewRequest, reason: string) {
     return this.db.run(

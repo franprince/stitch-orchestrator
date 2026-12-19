@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
 import { Metrics } from "./metrics";
 import type { Repo } from "./queue";
 
@@ -52,11 +52,7 @@ function makePR(
   };
 }
 
-function pageResponse(
-  nodes: any[],
-  hasNextPage = false,
-  endCursor: string | null = null,
-) {
+function pageResponse(nodes: any[], hasNextPage = false, endCursor: string | null = null) {
   return Response.json({
     data: {
       repository: {
@@ -161,18 +157,13 @@ test("incremental sync sends first: 10, stops at first node older than prev - 30
   expect(metrics.rows().map((r) => r.num)).toEqual([101, 100]);
   expect(tracker.metricsWrites).toBe(2);
   expect(tracker.fetchedWrites).toBe(1);
-  expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).not.toBe(
-    prevStamp,
-  );
+  expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).not.toBe(prevStamp);
 });
 
 test("incremental sync paginates to page 2 when all 10 nodes on page 1 are newer than prev - 300000", async () => {
   const db = new Database(":memory:");
   const metrics = new Metrics(db);
-  db.run("INSERT INTO fetched VALUES(?,?)", [
-    repo,
-    new Date(baseTime).toISOString(),
-  ]);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
 
   const calls: { first: number; after: string | null }[] = [];
   const page1Nodes = Array.from({ length: 10 }, (_, i) =>
@@ -227,9 +218,7 @@ test("PR within 5-minute overlap window with unchanged updatedAt and headRefOid 
 
   expect(tracker.metricsWrites).toBe(0);
   expect(tracker.fetchedWrites).toBe(1);
-  expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).not.toBe(
-    prevStamp,
-  );
+  expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).not.toBe(prevStamp);
   expect(metrics.rows()[0]).toMatchObject({
     num: 50,
     sha: "abc123",
@@ -257,10 +246,7 @@ test("force-push (headRefOid change) and new commit update row and set modified:
   expect(firstRow.modified).toBeFalse();
   expect(firstRow.preliminary).toBeDefined();
 
-  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [
-    repo,
-    new Date(baseTime).toISOString(),
-  ]);
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
 
   // Force-push: headRefOid changes even if updatedAt is identical
   const tracker = trackDbWrites(db);
@@ -329,18 +315,13 @@ test("steady-state poll with all stale nodes updates fetched with zero metrics w
   expect(tracker.metricsWrites).toBe(0);
   expect(tracker.fetchedWrites).toBe(1);
   expect(metrics.rows()).toHaveLength(0);
-  expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).not.toBe(
-    prevStamp,
-  );
+  expect(metrics.stamps().find((s) => s.repo === repo)?.stamp).not.toBe(prevStamp);
 });
 
 test("nodes omitting updatedAt do not falsely trigger cutoff", async () => {
   const db = new Database(":memory:");
   const metrics = new Metrics(db);
-  db.run("INSERT INTO fetched VALUES(?,?)", [
-    repo,
-    new Date(baseTime).toISOString(),
-  ]);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
 
   await metrics.sync(repo, (async () =>
     pageResponse(
@@ -376,10 +357,7 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
     { num: 42, conflict: false },
   ]);
 
-  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [
-    repo,
-    new Date(baseTime).toISOString(),
-  ]);
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(baseTime).toISOString()]);
 
   const tracker = trackDbWrites(db);
   const calls: { openOnly: boolean; first: number; after: string | null }[] = [];

@@ -40,33 +40,75 @@ function fixture(manual: number[] = []) {
     },
   );
   const panel = new Dashboard(
-    worker, new Releases(worker.q.db), [repo], [],
+    worker,
+    new Releases(worker.q.db),
+    [repo],
+    [],
     new GitHubLogin({ client: "test", key: "test", owner: "42" }),
   );
   function save(num: number, conflict = false) {
     worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES (?,?,?)", [
-      repo, num, JSON.stringify({
-        repo, num, sha: sha(num), state: "OPEN", base: "develop",
-        updated: "2026-12-18", scope: { status: "ok" }, conflict,
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        sha: sha(num),
+        state: "OPEN",
+        base: "develop",
+        updated: "2026-12-18",
+        scope: { status: "ok" },
+        conflict,
       }),
     ]);
   }
   const numbers = [11, 12, 13, 14];
   for (const num of numbers) save(num, num === 11);
-  worker.save({
-    id: "parent", state: "hold", repo, attempt: 1, started: Date.now(), base_sha: sha(1),
-    items: numbers.map((pr) => ({ pr, head_sha: sha(pr), paths: ["src/ui.ts"] })),
-  }, "hold", blockedReview);
+  worker.save(
+    {
+      id: "parent",
+      state: "hold",
+      repo,
+      attempt: 1,
+      started: Date.now(),
+      base_sha: sha(1),
+      items: numbers.map((pr) => ({ pr, head_sha: sha(pr), paths: ["src/ui.ts"] })),
+    },
+    "hold",
+    blockedReview,
+  );
   for (const pr of manual) {
-    worker.save({
-      id: "manual-" + pr, state: "waiting", repo, attempt: 1, started: Date.now(), base_sha: sha(1),
-      items: [{ pr, head_sha: sha(pr), paths: ["src/ui.ts"], lines: 2 }],
-      primaryReviews: [{
-        pr, head_sha: sha(pr), sha256: "hash", reviewer: "haiku", reasons: [],
-        primary: { model: "haiku", durationMs: 1, reason: "test", path: "", verdict: "uncertain" },
-        validation: undefined, verdict: "manual",
-      }],
-    }, "waiting", "Revisión pendiente de comprobación manual.");
+    worker.save(
+      {
+        id: "manual-" + pr,
+        state: "waiting",
+        repo,
+        attempt: 1,
+        started: Date.now(),
+        base_sha: sha(1),
+        items: [{ pr, head_sha: sha(pr), paths: ["src/ui.ts"], lines: 2 }],
+        primaryReviews: [
+          {
+            pr,
+            head_sha: sha(pr),
+            sha256: "hash",
+            reviewer: "haiku",
+            reasons: [],
+            primary: {
+              model: "haiku",
+              durationMs: 1,
+              reason: "test",
+              path: "",
+              verdict: "uncertain",
+            },
+            validation: undefined,
+            verdict: "manual",
+          },
+        ],
+      },
+      "waiting",
+      "Revisión pendiente de comprobación manual.",
+    );
   }
 
   const sid = "f".repeat(64);
@@ -75,12 +117,20 @@ function fixture(manual: number[] = []) {
   const calls: string[] = [];
   const send = async (path: string, { body }: { body: URLSearchParams }) => {
     calls.push(body.get("action") + "/" + body.get("pr"));
-    return panel.handle(new Request(origin + path, {
-      method: "POST", body, headers: { cookie: "__Host-stitch=" + sid, origin },
-    }));
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
   };
   // Run the shipped coordinator against the real session and in-memory SQLite.
-  const client = new Function("data", "fetch", "setTimeout", `
+  const client = new Function(
+    "data",
+    "fetch",
+    "setTimeout",
+    `
     const openPR = (r) => r.state === "OPEN" && !r.integrated;
     const reviewModels = { astra: "Astra" };
     const updateCsrf = (token) => { data.csrf = token; };
@@ -88,12 +138,17 @@ function fixture(manual: number[] = []) {
     ${uiText("unblock.js")}
     ${uiText("batch-map.js")}
     return { canUnblock, unblockTask, runUnblock, latestBatches };
-  `)(data, send, queueMicrotask);
+  `,
+  )(data, send, queueMicrotask);
   const row = (n: number) => data.rows.find((r) => r.num === n)!;
   const task = (n: number, action = "astra") => client.unblockTask(row(n), action);
   async function run(tasks: unknown[]) {
     const results = new Map();
-    await client.runUnblock(tasks, () => true, ({ r }: any, state: any) => results.set(r.num, state));
+    await client.runUnblock(
+      tasks,
+      () => true,
+      ({ r }: any, state: any) => results.set(r.num, state),
+    );
     return results;
   }
   return { panel, worker, calls, writes, client, row, run, task, save };
@@ -103,7 +158,9 @@ test("bulk reassessment keeps manual PRs separate from discard and skips newly c
   const { calls, client, run, row, save, task, worker, writes } = fixture([12, 14]);
   expect(row(12).processing?.status).toBe("manual");
   expect(client.canUnblock(row(12))).toBeTrue();
-  expect(client.canUnblock({ ...row(12), resolution: { status: "manual", astra: "paused" } })).toBeFalse();
+  expect(
+    client.canUnblock({ ...row(12), resolution: { status: "manual", astra: "paused" } }),
+  ).toBeFalse();
   expect(task(12, "discard").action).toBe("reevaluate");
   save(14, true);
   const results = await run([task(12), task(13), task(14)]);
@@ -117,12 +174,21 @@ test("bulk reassessment keeps manual PRs separate from discard and skips newly c
 test("bulk actions prioritize conflicts, isolate stale decisions and only apply approved proposals", async () => {
   const { panel, calls, worker, writes, run, task, save, row } = fixture();
   let applied = 0;
-  panel.conflicts.client = () => async () => { throw Error("unexpected request"); };
+  panel.conflicts.client = () => async () => {
+    throw Error("unexpected request");
+  };
   panel.conflicts.prepare = async () => ({
-    model: "test", branch: "stitch/test", base: sha(1), baseTree: sha(2),
-    changes: [], blocks: [],
+    model: "test",
+    branch: "stitch/test",
+    base: sha(1),
+    baseTree: sha(2),
+    changes: [],
+    blocks: [],
   });
-  panel.conflicts.apply = async () => { applied++; return sha(3); };
+  panel.conflicts.apply = async () => {
+    applied++;
+    return sha(3);
+  };
   expect(row(11).resolution?.status).toBe("blocked");
   const tasks = [task(11), task(12), task(13, "discard"), task(14)];
   save(13, true); // develop moved during confirmation, same PR SHA
@@ -130,9 +196,14 @@ test("bulk actions prioritize conflicts, isolate stale decisions and only apply 
   expect(calls).toEqual(["propose/11", "astra/12", "discard/13", "astra/14", "status/11"]);
   expect(results.get(13).result).toBe("error");
   expect(writes).toEqual([]);
-  expect(worker.requests.pending(repo)).toEqual([12, 14].map((num) => ({
-    repo, num, sha: sha(num), astraBatch: "parent",
-  })));
+  expect(worker.requests.pending(repo)).toEqual(
+    [12, 14].map((num) => ({
+      repo,
+      num,
+      sha: sha(num),
+      astraBatch: "parent",
+    })),
+  );
   expect(applied).toBe(0);
   const proposal = results.get(11);
   expect(proposal.result).toBe("proposed");
@@ -149,27 +220,38 @@ test("bulk status returns the scope failure for that PR without sending its code
     reads.push(method + " " + path);
     if (path.includes("/reviews?")) return [];
     if (path === "branches/develop") return { commit: { sha: sha(1) } };
-    if (path === "pulls/11") return {
-      number: 11, state: "open", merged: false, labels: [],
-      mergeable: false, mergeable_state: "dirty",
-      base: { ref: "develop", sha: sha(1) },
-      head: { ref: "stitch/test", sha: sha(11), repo: { full_name: fullName(repo) } },
-      changed_files: 2, additions: 10, deletions: 0,
-    };
+    if (path === "pulls/11")
+      return {
+        number: 11,
+        state: "open",
+        merged: false,
+        labels: [],
+        mergeable: false,
+        mergeable_state: "dirty",
+        base: { ref: "develop", sha: sha(1) },
+        head: { ref: "stitch/test", sha: sha(11), repo: { full_name: fullName(repo) } },
+        changed_files: 2,
+        additions: 10,
+        deletions: 0,
+      };
     return {
-      base_commit: { sha: sha(1) }, merge_base_commit: { sha: sha(2) },
+      base_commit: { sha: sha(1) },
+      merge_base_commit: { sha: sha(2) },
       files: [{ filename: "src/ui.ts" }],
     };
   };
   const results = await run([task(11)]);
   expect(results.get(11)).toMatchObject({
-    result: "error", error: "El listado de archivos de GitHub está incompleto.",
+    result: "error",
+    error: "El listado de archivos de GitHub está incompleto.",
   });
   expect(calls[0]).toBe("propose/11");
   expect(calls).toContain("status/11");
   expect(calls.slice(1).every((call) => call === "status/11")).toBeTrue();
   expect(reads).toEqual([
-    "GET pulls/11/reviews?per_page=100&page=1", "GET pulls/11", "GET branches/develop",
+    "GET pulls/11/reviews?per_page=100&page=1",
+    "GET pulls/11",
+    "GET branches/develop",
     `GET compare/${sha(1)}...${sha(11)}?per_page=1`,
   ]);
 });
@@ -179,10 +261,20 @@ test("closing two review blockers removes only confirmed sources from the map, r
   await run([task(12, "discard"), task(14, "discard")]);
   expect(writes).toEqual([12, 14]);
   const { rows: visible, batches } = panel.snapshot("");
-  expect(visible.map(r => r.num).sort()).toEqual([11, 13]);
+  expect(visible.map((r) => r.num).sort()).toEqual([11, 13]);
   const rows = panel.listPRs(new URLSearchParams()).items;
-  expect(rows.filter((r) => r.state === "CLOSED").map((r) => r.num).sort()).toEqual([12, 14]);
-  expect(rows.filter(client.canUnblock).map((r) => r.num).sort()).toEqual([11, 13]);
+  expect(
+    rows
+      .filter((r) => r.state === "CLOSED")
+      .map((r) => r.num)
+      .sort(),
+  ).toEqual([12, 14]);
+  expect(
+    rows
+      .filter(client.canUnblock)
+      .map((r) => r.num)
+      .sort(),
+  ).toEqual([11, 13]);
   const older = { ...batches[0], id: "old", recovery: undefined };
   const current = client.latestBatches([...batches, older]);
   expect(current).toHaveLength(1);
@@ -192,20 +284,29 @@ test("closing two review blockers removes only confirmed sources from the map, r
 
 test("a sync begun before a confirmed close cannot resurrect that PR, but GitHub can reopen it", async () => {
   const { panel, task, run } = fixture();
-  const github = (updatedAt: string) => Response.json({
-    data: {
-      repository: {
-        pullRequests: {
-          pageInfo: { hasNextPage: false },
-          nodes: [{
-            number: 12, state: "OPEN", updatedAt, headRefName: "stitch/test",
-            headRefOid: sha(12), baseRefName: "develop", labels: { nodes: [] },
-            reviews: { totalCount: 0 }, commits: { totalCount: 1 },
-          }],
+  const github = (updatedAt: string) =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                number: 12,
+                state: "OPEN",
+                updatedAt,
+                headRefName: "stitch/test",
+                headRefOid: sha(12),
+                baseRefName: "develop",
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+            ],
+          },
         },
       },
-    },
-  });
+    });
   const current = () => panel.metrics.pullRows(repo, 12)[0].state;
   await panel.metrics.sync(repo, (async () => {
     const stale = github(new Date(Date.now() - 10000).toISOString());
@@ -228,11 +329,15 @@ test("bulk actions skip unsafe states and reuse prepared proposals without a new
     } else expect(client.canUnblock(pr)).toBeFalse();
   }
   for (const changes of [
-    { conflict: true }, { state: "CLOSED" }, { integrated: true },
+    { conflict: true },
+    { state: "CLOSED" },
+    { integrated: true },
     { resolution: { status: "blocked", stopped: true } },
-    { resolution: { status: "observing" } }, { resolution: { status: "queued" } },
+    { resolution: { status: "observing" } },
+    { resolution: { status: "queued" } },
     { resolution: undefined, processing: { status: "blocked" } },
-  ]) expect(client.canUnblock({ ...row(12), ...changes })).toBeFalse();
+  ])
+    expect(client.canUnblock({ ...row(12), ...changes })).toBeFalse();
 });
 
 test("a confirmed individual blocker can fix a conflict unless its recovery is already queued", () => {
@@ -240,12 +345,18 @@ test("a confirmed individual blocker can fix a conflict unless its recovery is a
   const b = worker.findById("parent")!;
   b.reviewVerdict = "blocked";
   const finding = { model: "opus", durationMs: 1, reason: "test", path: "src/ui.ts" };
-  b.primaryReviews = [{
-    pr: 11, head_sha: sha(11), sha256: "hash", reviewer: "haiku", reasons: [],
-    primary: { ...finding, verdict: "block" },
-    validation: { ...finding, verdict: "confirm" },
-    verdict: "blocked",
-  }];
+  b.primaryReviews = [
+    {
+      pr: 11,
+      head_sha: sha(11),
+      sha256: "hash",
+      reviewer: "haiku",
+      reasons: [],
+      primary: { ...finding, verdict: "block" },
+      validation: { ...finding, verdict: "confirm" },
+      verdict: "blocked",
+    },
+  ];
   const message = "Opus confirmó el bloqueo de #11.";
   const read = () => panel.snapshot("").rows.find((r) => r.num === 11)!;
   worker.save(b, "hold", message);
@@ -259,22 +370,27 @@ test("a confirmed individual blocker can fix a conflict unless its recovery is a
 test("a lost write receipt stops further sends and never retries a close", async () => {
   const { task } = fixture();
   const calls: string[] = [];
-  const run = new Function("data", "fetch", `
+  const run = new Function(
+    "data",
+    "fetch",
+    `
     const updateCsrf = (token) => { data.csrf = token; };
     ${postFormSource}
     ${uiText("unblock.js")}
     return runUnblock;
-  `)(
-    { csrf: "initial" },
-    async (_: string, { body }: { body: URLSearchParams }) => {
-      calls.push(body.get("action")!);
-      throw Error("lost reply");
+  `,
+  )({ csrf: "initial" }, async (_: string, { body }: { body: URLSearchParams }) => {
+    calls.push(body.get("action")!);
+    throw Error("lost reply");
+  });
+  const errors: string[] = [];
+  await run(
+    [task(12, "discard"), task(14)],
+    () => true,
+    (_: unknown, state: { error: string }) => {
+      errors.push(state.error);
     },
   );
-  const errors: string[] = [];
-  await run([task(12, "discard"), task(14)], () => true, (_: unknown, state: { error: string }) => {
-    errors.push(state.error);
-  });
   expect(calls).toEqual(["discard"]);
   expect(errors[0]).toContain("Sin confirmación");
   expect(errors[1]).toContain("Sin enviar");

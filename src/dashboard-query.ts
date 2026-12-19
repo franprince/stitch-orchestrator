@@ -1,5 +1,5 @@
 import type { BlockResolutions } from "./block-resolution";
-import type { classify, batchSummaries } from "./metrics";
+import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
 
@@ -69,10 +69,8 @@ const DAY_FORMAT = new Intl.DateTimeFormat("en-CA", {
 });
 
 const prKey = (repo: string, num: number) => repo + "/" + num;
-const matchesRevision = (
-  item: { sha: string; finalSha?: string },
-  sha: string,
-) => item.sha === sha || Boolean(item.finalSha && item.finalSha === sha);
+const matchesRevision = (item: { sha: string; finalSha?: string }, sha: string) =>
+  item.sha === sha || Boolean(item.finalSha && item.finalSha === sha);
 
 export function parsePage(raw: string | null): number {
   if (!raw || !/^\d+$/.test(raw)) return 0;
@@ -80,11 +78,7 @@ export function parsePage(raw: string | null): number {
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
-export function parsePageSize(
-  raw: string | null,
-  fallback: number,
-  max = MAX_PAGE_SIZE,
-): number {
+export function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
   if (!raw || !/^\d+$/.test(raw)) return fallback;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 1) return fallback;
@@ -95,21 +89,14 @@ export function openPR(r: ClassifiedRow): boolean {
   return r.state === "OPEN" && !r.integrated;
 }
 
-export function discardedSource(
-  batch: BaseBatchSummary | undefined,
-  pr: number,
-): boolean {
-  return Boolean(
-    batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded"),
-  );
+export function discardedSource(batch: BaseBatchSummary | undefined, pr: number): boolean {
+  return Boolean(batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded"));
 }
 
 export function canUnblock(r: ClassifiedRow): boolean {
   if (!openPR(r)) return false;
   if (r.conflict) {
-    return ["ready", "error", "preparing", "proposed"].includes(
-      r.conflictFix?.result ?? "",
-    );
+    return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result ?? "");
   }
   if (r.resolution?.status === "manual") {
     return !r.resolution.stopped && !r.resolution.astra;
@@ -117,9 +104,7 @@ export function canUnblock(r: ClassifiedRow): boolean {
   return r.resolution?.status === "blocked" && !r.resolution.stopped;
 }
 
-export function prStateCode(
-  r: ClassifiedRow,
-): "merged" | "closed" | "conflict" | "draft" | "open" {
+export function prStateCode(r: ClassifiedRow): "merged" | "closed" | "conflict" | "draft" | "open" {
   if (r.integrated) return "merged";
   if (r.state !== "OPEN") return "closed";
   if (r.conflict) return "conflict";
@@ -195,12 +180,15 @@ function verdictKey(
   )
     return "ok";
   if (fixingCI(b)) return "fixing";
-  if (b?.state === "retryQueued" || b?.reason?.code === "ci_failed_twice" || b?.message === "CI failed twice" || b?.message?.startsWith("CI failed twice · "))
+  if (
+    b?.state === "retryQueued" ||
+    b?.reason?.code === "ci_failed_twice" ||
+    b?.message === "CI failed twice" ||
+    b?.message?.startsWith("CI failed twice · ")
+  )
     return "failed";
   if ((b?.cli || b?.cloud) && item) {
-    return (
-      item.primary?.verdict || (b.state === "awaiting" ? "pending" : "unknown")
-    );
+    return item.primary?.verdict || (b.state === "awaiting" ? "pending" : "unknown");
   }
   return b?.verdict || "unknown";
 }
@@ -230,12 +218,10 @@ function matchesReview(
           ? item?.primary?.model
           : b?.review?.model;
   if (filters.model && (reviewer || "unknown") !== filters.model) return false;
-  if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict)
-    return false;
+  if (filters.verdict && verdictKey(b, item, enabledRepos) !== filters.verdict) return false;
   return (
     !filters.level ||
-    (item?.classification?.level || item?.preliminary?.level || "unknown") ===
-      filters.level
+    (item?.classification?.level || item?.preliminary?.level || "unknown") === filters.level
   );
 }
 
@@ -260,12 +246,8 @@ export function enrichBatch(
         ...(sameSha && r?.title ? { title: r.title } : {}),
         ...(sameSha && r?.conflict ? { conflict: true } : {}),
         ...(r?.sha ? { currentSha: r.sha } : {}),
-        ...(includeDetail && sameSha && r?.batchId
-          ? { latestBatchId: r.batchId }
-          : {}),
-        ...(r &&
-        ((includeDetail && r.batchId === batch.id) ||
-          r.resolution?.batch === batch.id)
+        ...(includeDetail && sameSha && r?.batchId ? { latestBatchId: r.batchId } : {}),
+        ...(r && ((includeDetail && r.batchId === batch.id) || r.resolution?.batch === batch.id)
           ? { prRow: r }
           : {}),
       };
@@ -340,9 +322,7 @@ export function computeCharts(
   rows: ClassifiedRow[],
   now = Date.now(),
 ): Record<string, RepoCharts> {
-  const days = Array.from({ length: 14 }, (_, i) =>
-    DAY_FORMAT.format(now - (13 - i) * 86_400_000),
-  );
+  const days = Array.from({ length: 14 }, (_, i) => DAY_FORMAT.format(now - (13 - i) * 86_400_000));
   const dayIndex = new Map(days.map((d, i) => [d, i]));
 
   const emptyRepo = (): RepoCharts => ({
@@ -392,8 +372,7 @@ export function queryBatches(
   stopped: readonly string[] = [],
 ) {
   const byPR = indexRows(rows);
-  const isStopped = (r: string) =>
-    stopped.includes("*") || stopped.includes(r);
+  const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
   const repo = params.get("repo") ?? "";
   const stage = params.get("stage") ?? "";
   const level = params.get("level") ?? "";
@@ -403,9 +382,7 @@ export function queryBatches(
   const order = params.get("order") ?? "";
   const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_BATCH_PAGE_SIZE);
   const requestedPage = parsePage(params.get("page"));
-  const numericQuery = /^#?\d{1,6}$/.test(query)
-    ? Number(query.replace("#", ""))
-    : null;
+  const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
   const latestParam = params.get("latest") ?? "";
   const latestOnly = latestParam === "1" || latestParam === "true";
@@ -418,18 +395,9 @@ export function queryBatches(
 
   const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
-    if (
-      !b.items.some((item) =>
-        matchesReview(b, item, { model, verdict, level }),
-      )
-    )
-      return false;
+    if (!b.items.some((item) => matchesReview(b, item, { model, verdict, level }))) return false;
     if (stage === "observing" || stage === "discarded") {
-      if (
-        !b.recovery?.some(
-          (x) => x.status === stage && b.items.some((i) => i.pr === x.pr),
-        )
-      )
+      if (!b.recovery?.some((x) => x.status === stage && b.items.some((i) => i.pr === x.pr)))
         return false;
     } else if (
       stage === "active"
@@ -490,11 +458,16 @@ export function queryBatches(
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, pages - 1);
   const start = page * pageSize;
-  const items = filtered
-    .slice(start, start + pageSize)
-    .map((b) => enrichBatch(b, byPR));
+  const items = filtered.slice(start, start + pageSize).map((b) => enrichBatch(b, byPR));
 
-  return { items, total, page, pageSize, pages, ...bulkSelection(params, unblockTargets, pageSize) };
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    pages,
+    ...bulkSelection(params, unblockTargets, pageSize),
+  };
 }
 
 export function queryPRs(
@@ -524,26 +497,29 @@ export function queryPRs(
   const order = params.get("order") ?? "";
   const pageSize = parsePageSize(params.get("pageSize"), DEFAULT_PR_PAGE_SIZE);
   const requestedPage = parsePage(params.get("page"));
-  const numericQuery = /^#?\d{1,6}$/.test(query)
-    ? Number(query.replace("#", ""))
-    : null;
+  const numericQuery = /^#?\d{1,6}$/.test(query) ? Number(query.replace("#", "")) : null;
 
   const filtered = rows.filter((r) => {
     if (repo && r.repo !== repo) return false;
     if (eligibility) {
-      if (!r.eligibility || r.batchId || r.state !== "OPEN" || r.draft || r.base !== "develop" ||
-          (batchRepos && !batchRepos.includes(r.repo)) || (enabledRepos && !enabledRepos.has(r.repo))) return false;
-      if ((r.eligibility.status === "excluded" ? "excluded" : "waiting") !== eligibility) return false;
+      if (
+        !r.eligibility ||
+        r.batchId ||
+        r.state !== "OPEN" ||
+        r.draft ||
+        r.base !== "develop" ||
+        (batchRepos && !batchRepos.includes(r.repo)) ||
+        (enabledRepos && !enabledRepos.has(r.repo))
+      )
+        return false;
+      if ((r.eligibility.status === "excluded" ? "excluded" : "waiting") !== eligibility)
+        return false;
     }
     if (loose && (!openPR(r) || r.batchId)) return false;
     const batch = r.batchId ? byBatch.get(r.batchId) : undefined;
-    const item = batch
-      ? batch.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha))
-      : r;
-    if (!matchesReview(batch, item, { model, verdict, level }, enabledRepos))
-      return false;
-    if (!matchesCategory(r, category) || (base && r.base !== base))
-      return false;
+    const item = batch ? batch.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r;
+    if (!matchesReview(batch, item, { model, verdict, level }, enabledRepos)) return false;
+    if (!matchesCategory(r, category) || (base && r.base !== base)) return false;
     if (state === "open" || state === "draft") {
       if (!openPR(r) || Boolean(r.draft) !== (state === "draft")) return false;
     } else if (state && prStateCode(r) !== state) return false;
@@ -559,10 +535,7 @@ export function queryPRs(
     if (!query) return true;
     if (numericQuery !== null) {
       if (r.num === numericQuery || r.batch === numericQuery) return true;
-      return Boolean(
-        !query.startsWith("#") &&
-          r.processing?.reason.match(/\d+/g)?.includes(query),
-      );
+      return Boolean(!query.startsWith("#") && r.processing?.reason.match(/\d+/g)?.includes(query));
     }
     return [
       r.repo,
@@ -584,8 +557,7 @@ export function queryPRs(
     else unmerged.push(r);
   }
   const hideDiscardedParam = params.get("hideDiscarded") ?? "";
-  const hideDiscarded =
-    hideDiscardedParam === "1" || hideDiscardedParam === "true";
+  const hideDiscarded = hideDiscardedParam === "1" || hideDiscardedParam === "true";
   const showClosed = !hideDiscarded || processing === "closed" || state === "closed";
   const visibleUnmerged = showClosed
     ? unmerged
@@ -597,20 +569,10 @@ export function queryPRs(
   const unmergedTotal = visibleUnmerged.length;
   const integratedTotal = merged.length;
 
-  const isIntegratedList =
-    integratedParam === "1" || integratedParam === "true";
-  const isUnmergedList =
-    integratedParam === "0" || integratedParam === "false";
-  const scoped = isIntegratedList
-    ? merged
-    : isUnmergedList
-      ? visibleUnmerged
-      : filtered;
-  const countBase = isIntegratedList
-    ? merged
-    : isUnmergedList
-      ? unmerged
-      : filtered;
+  const isIntegratedList = integratedParam === "1" || integratedParam === "true";
+  const isUnmergedList = integratedParam === "0" || integratedParam === "false";
+  const scoped = isIntegratedList ? merged : isUnmergedList ? visibleUnmerged : filtered;
+  const countBase = isIntegratedList ? merged : isUnmergedList ? unmerged : filtered;
 
   const processingCounts: ProcessingCounts = {
     "": scoped.length,
@@ -625,9 +587,7 @@ export function queryPRs(
     if (status && status in processingCounts) processingCounts[status]++;
   }
 
-  const results = processing
-    ? scoped.filter((r) => r.processing?.status === processing)
-    : scoped;
+  const results = processing ? scoped.filter((r) => r.processing?.status === processing) : scoped;
 
   if (order === "old") results.reverse();
 
@@ -667,11 +627,7 @@ function linkStub(b: BaseBatchSummary | undefined): BatchLinkStub | undefined {
   return b.pr !== undefined ? { id: b.id, pr: b.pr } : { id: b.id };
 }
 
-export function batchDetailData(
-  id: string,
-  batches: BaseBatchSummary[],
-  rows: ClassifiedRow[],
-) {
+export function batchDetailData(id: string, batches: BaseBatchSummary[], rows: ClassifiedRow[]) {
   const byBatch = new Map<string, BaseBatchSummary>();
   for (const b of batches) byBatch.set(b.id, b);
 
@@ -681,24 +637,16 @@ export function batchDetailData(
   const index = batches.findIndex((a) => a.id === id);
   const byPR = indexRows(rows);
   const batch = enrichBatch(target, byPR, true);
-  const parent = target.isolatedFrom
-    ? linkStub(byBatch.get(target.isolatedFrom))
-    : undefined;
+  const parent = target.isolatedFrom ? linkStub(byBatch.get(target.isolatedFrom)) : undefined;
   const previous = target.previous_pr
     ? linkStub(
-        batches.find(
-          (a, i) =>
-            i > index &&
-            a.repo === target.repo &&
-            a.pr === target.previous_pr,
-        ),
+        batches.find((a, i) => i > index && a.repo === target.repo && a.pr === target.previous_pr),
       )
     : undefined;
   const next = target.pr
     ? linkStub(
         batches.findLast(
-          (a, i) =>
-            i < index && a.repo === target.repo && a.previous_pr === target.pr,
+          (a, i) => i < index && a.repo === target.repo && a.previous_pr === target.pr,
         ),
       )
     : undefined;
@@ -738,9 +686,7 @@ export function prDetailData(
   if (!pr) return null;
 
   const byPR = indexRows(rows);
-  const currentBatch = pr.batchId
-    ? batches.find((b) => b.id === pr.batchId)
-    : undefined;
+  const currentBatch = pr.batchId ? batches.find((b) => b.id === pr.batchId) : undefined;
   const history: Array<{
     id: string;
     pr?: number;

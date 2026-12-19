@@ -1,8 +1,8 @@
-import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { buildNotes, comparison, renderNotes } from "./release-notes";
+import { expect, test } from "bun:test";
 import { fullName } from "./queue";
 import { ReviewControls } from "./quota";
+import { buildNotes, comparison, renderNotes } from "./release-notes";
 
 const repo = "nihongo-renshuu";
 const main = "a".repeat(40),
@@ -55,8 +55,7 @@ const merged = range(commit(dev, "Stitch-Result: " + id + " ok (#257)", main));
 test("Stitch sources are attributed once to the batch, with explicit notes and isolated context", async () => {
   const n = await buildNotes(
     x,
-    async (path) =>
-      path === "pulls/257" ? batch : source(Number(path.split("/")[1])),
+    async (path) => (path === "pulls/257" ? batch : source(Number(path.split("/")[1]))),
     merged,
   );
   expect(n.changes.map((c) => [c.pr, c.batch, c.section])).toEqual([
@@ -82,9 +81,7 @@ test("release notes attribute all five PRs only when every recorded SHA matches"
     return buildNotes(
       x,
       async (path) =>
-        path === "pulls/257"
-          ? { ...batch, body: text }
-          : source(Number(path.split("/")[1])),
+        path === "pulls/257" ? { ...batch, body: text } : source(Number(path.split("/")[1])),
       merged,
     );
   }
@@ -160,11 +157,7 @@ test("the audit log includes side branches and reconciliation, while the change 
       };
     return { ahead_by: 102, commits: [integration, sync] };
   });
-  expect(paths).toEqual([
-    comparison(main, synced),
-    comparison(main, synced, 2),
-    "pulls/12",
-  ]);
+  expect(paths).toEqual([comparison(main, synced), comparison(main, synced, 2), "pulls/12"]);
   expect(n.changes.map((c) => c.pr)).toEqual([12]);
   expect(n.commits.length).toBe(102);
   const body = renderNotes(candidate, n);
@@ -179,18 +172,12 @@ test("missing or duplicate pages and wrong heads cannot produce a partial change
   for (const page of [{ ...first, commits: [] }, first]) {
     await expect(buildNotes(x, async () => page, first)).rejects.toThrow();
   }
-  await expect(
-    buildNotes({ ...x, sha: synced }, async () => merged),
-  ).rejects.toThrow();
+  await expect(buildNotes({ ...x, sha: synced }, async () => merged)).rejects.toThrow();
 });
 test("untrusted subjects are escaped and large notes retain the pinned range and checks", async () => {
   const candidate = { ...x, repo: "brave-video-downloader" };
   const data = range(
-    commit(
-      dev,
-      "fix: @user closes #88 [click](https://example.org) <img> 👋",
-      main,
-    ),
+    commit(dev, "fix: @user closes #88 [click](https://example.org) <img> 👋", main),
   );
   const n = await buildNotes(candidate, async () => data);
   const body = renderNotes(candidate, n);
@@ -221,9 +208,7 @@ test("untrusted subjects are escaped and large notes retain the pinned range and
   expect(compact).toContain("&#64;user");
   expect(compact).toContain(main + "..." + dev);
   expect(compact).toContain("Publish Koma");
-  expect(compact.match(/<details>/g)?.length).toBe(
-    compact.match(/<\/details>/g)?.length,
-  );
+  expect(compact.match(/<details>/g)?.length).toBe(compact.match(/<\/details>/g)?.length);
 });
 
 test("out-of-order async resolution preserves exact spine and source ordering with bounded concurrency", async () => {
@@ -237,8 +222,8 @@ test("out-of-order async resolution preserves exact spine and source ordering wi
     const batchNum = 1000 + i;
     const srcA = 2000 + i * 2;
     const srcB = 2000 + i * 2 + 1;
-    const shaA = (srcA).toString(16).padStart(40, "0");
-    const shaB = (srcB).toString(16).padStart(40, "0");
+    const shaA = srcA.toString(16).padStart(40, "0");
+    const shaB = srcB.toString(16).padStart(40, "0");
     const batchId = i.toString(16).padStart(32, "0");
     commits.push(commit(sha, "Stitch-Result: " + batchId + " ok (#" + batchNum + ")", parent));
     parent = sha;
@@ -417,8 +402,6 @@ test("non-404 errors and ReviewControls.guard pause errors reject buildNotes wit
     await Bun.sleep(5);
     return { number: Number(path.split("/")[1]), merged: false };
   });
-  await expect(buildNotes(candidate, guarded, data)).rejects.toThrow(
-    "Orquestador en pausa",
-  );
+  await expect(buildNotes(candidate, guarded, data)).rejects.toThrow("Orquestador en pausa");
   expect(callsOnPause).toBeLessThan(count);
 });

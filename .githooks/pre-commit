@@ -1,0 +1,11 @@
+#!/usr/bin/env sh
+set -eu
+
+BIOME="./node_modules/.bin/biome"
+
+if [ ! -x "$BIOME" ]; then
+  echo "error: Biome is not installed. Run 'bun install' to install devDependencies." >&2
+  exit 1
+fi
+
+exec "$BIOME" check --staged --no-errors-on-unmatched --error-on-warnings

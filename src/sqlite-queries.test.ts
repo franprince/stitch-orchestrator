@@ -1,18 +1,6 @@
 import { expect, test } from "bun:test";
-import { Queue } from "./queue";
-import { Worker, type Batch } from "./worker";
-import { Releases, publishing } from "./releases";
-import { Dashboard } from "./dashboard";
-import { GitHubLogin } from "./oauth";
-import { classify, batchSummaries } from "./metrics";
-import { processingFor } from "./processing";
 import { BlockResolutions } from "./block-resolution";
-import { preliminaryWith } from "./review-report";
-import { ownRepo } from "./loop-api";
-import { indexHistory, reviewTarget } from "./review-requests";
-import { OrchestratorReviews } from "./orchestrator-reviews";
-import { quota } from "./quota";
-import { publicStatus } from "./health";
+import { Dashboard } from "./dashboard";
 import {
   computeCharts,
   computeProcessingCounts,
@@ -20,13 +8,20 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { publicStatus } from "./health";
+import { ownRepo } from "./loop-api";
+import { batchSummaries, classify } from "./metrics";
+import { GitHubLogin } from "./oauth";
+import { OrchestratorReviews } from "./orchestrator-reviews";
+import { processingFor } from "./processing";
+import { Queue } from "./queue";
+import { quota } from "./quota";
+import { publishing, Releases } from "./releases";
+import { preliminaryWith } from "./review-report";
+import { indexHistory, reviewTarget } from "./review-requests";
+import { type Batch, Worker } from "./worker";
 
-const repos = [
-  "nihongo-renshuu",
-  "asaichi-coffee",
-  "spoty-stats",
-  "brave-video-downloader",
-];
+const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
 
 function explain(db: Queue["db"], sql: string, ...params: any[]) {
   return db
@@ -57,18 +52,10 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
        AND json_extract(data, '$.state') IN ('awaiting','checking','merging','closing')
      ORDER BY rowid DESC`,
   );
-  expect(activePlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX idx_batches_active_pending",
-  );
+  expect(activePlan.join(" ")).toContain("SEARCH batches USING INDEX idx_batches_active_pending");
 
-  const byIdPlan = explain(
-    q.db,
-    "SELECT data FROM batches WHERE id = ?",
-    "b1",
-  );
-  expect(byIdPlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX sqlite_autoindex_batches_1",
-  );
+  const byIdPlan = explain(q.db, "SELECT data FROM batches WHERE id = ?", "b1");
+  expect(byIdPlan.join(" ")).toContain("SEARCH batches USING INDEX sqlite_autoindex_batches_1");
 
   const pendingPlan = explain(
     q.db,
@@ -79,9 +66,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
      ORDER BY rowid DESC LIMIT 1`,
     "nihongo-renshuu",
   );
-  expect(pendingPlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX idx_batches_active_pending",
-  );
+  expect(pendingPlan.join(" ")).toContain("SEARCH batches USING INDEX idx_batches_active_pending");
 
   const supersededPlan = explain(
     q.db,
@@ -91,9 +76,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
        AND json_extract(data, '$.pr') IS NOT NULL`,
     "nihongo-renshuu",
   );
-  expect(supersededPlan.join(" ")).toContain(
-    "SEARCH batches USING INDEX idx_batches_repo_state",
-  );
+  expect(supersededPlan.join(" ")).toContain("SEARCH batches USING INDEX idx_batches_repo_state");
 
   const quotaRecentPlan = explain(
     q.db,
@@ -130,9 +113,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     "spoty-stats",
   );
-  expect(feedbackPlan.join(" ")).toContain(
-    "SEARCH b USING INDEX idx_batches_repo_state",
-  );
+  expect(feedbackPlan.join(" ")).toContain("SEARCH b USING INDEX idx_batches_repo_state");
   expect(feedbackPlan.join(" ")).toContain(
     "SEARCH f USING COVERING INDEX sqlite_autoindex_feedback_1",
   );
@@ -146,9 +127,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     "spoty-stats",
   );
-  expect(activeReleasesPlan.join(" ")).toContain(
-    "SEARCH releases USING INDEX idx_releases_active",
-  );
+  expect(activeReleasesPlan.join(" ")).toContain("SEARCH releases USING INDEX idx_releases_active");
 
   const allActiveReleasesPlan = explain(
     q.db,
@@ -156,9 +135,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
      WHERE json_extract(data, '$.state') NOT IN ('done','skipped','failed','blocked')
      ORDER BY rowid DESC`,
   );
-  expect(allActiveReleasesPlan.join(" ")).toContain(
-    "USING INDEX idx_releases_active",
-  );
+  expect(allActiveReleasesPlan.join(" ")).toContain("USING INDEX idx_releases_active");
 
   const recentReleasesPlan = explain(
     q.db,
@@ -166,9 +143,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     12,
   );
-  expect(recentReleasesPlan.join(" ")).toContain(
-    "SEARCH releases USING INDEX idx_releases_repo",
-  );
+  expect(recentReleasesPlan.join(" ")).toContain("SEARCH releases USING INDEX idx_releases_repo");
   expect(recentReleasesPlan.join(" ")).not.toContain("TEMP B-TREE");
 
   const singleMetricPlan = explain(
@@ -191,9 +166,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     "nihongo-renshuu",
     "spoty-stats",
   );
-  expect(multiMetricPlan.join(" ")).toContain(
-    "USING INDEX idx_metrics_updated",
-  );
+  expect(multiMetricPlan.join(" ")).toContain("USING INDEX idx_metrics_updated");
   expect(multiMetricPlan.join(" ")).not.toContain("TEMP B-TREE");
 });
 
@@ -269,9 +242,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   for (const b of batchFixtures) worker.save({ ...b }, b.state, b.message);
 
   // Mark one done batch as already having feedback sent.
-  q.db.run(
-    "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
-  );
+  q.db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
   q.db.run("INSERT INTO feedback VALUES(?,?)", ["old-nihongo", "sent"]);
 
   // Seed >12 releases per repo plus a disabled repo.
@@ -329,26 +300,16 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   const baselineSelectors = enabledRepos
     .filter((repo) => worker.selectors.configured(repo))
     .map((repo) => worker.selectors.view(repo));
-  const baselineLimits = new Map(
-    baselineSelectors.map((s) => [s.repo, s.settings]),
-  );
+  const baselineLimits = new Map(baselineSelectors.map((s) => [s.repo, s.settings]));
   const { paused, caps } = worker.controls.read();
   const allBatches = worker.all();
   const baselineQuota = {
-    ...quota(
-      allBatches,
-      enabledRepos,
-      now,
-      worker.controls.read(),
-      worker.controls.stops(),
-    ),
+    ...quota(allBatches, enabledRepos, now, worker.controls.read(), worker.controls.stops()),
     activeRepos: allBatches
       .filter((b) => ["awaiting", "checking", "merging", "closing"].includes(b.state))
       .map((b) => b.repo),
   };
-  const baselineStopped = worker.controls
-    .stops()
-    .filter((s) => s === "*" || prRepos.includes(s));
+  const baselineStopped = worker.controls.stops().filter((s) => s === "*" || prRepos.includes(s));
   const baselineResolutions = new BlockResolutions(worker, panel.metrics);
   const { processing: baselineProcessing, turns } = processingFor({
     history: baselineHistory,
@@ -368,9 +329,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
       !row.draft &&
       !row.rejected &&
       row.base === "develop";
-    let reviewAction:
-      | { status: string; error?: string | null }
-      | undefined;
+    let reviewAction: { status: string; error?: string | null } | undefined;
     if (
       activeRow &&
       enabledRepos.includes(row.repo) &&
@@ -386,11 +345,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
           (recovery?.status === "queued" && recovery.sha === row.sha)
         ) {
           reviewAction = { status: "queued" };
-        } else if (
-          paused ||
-          worker.controls.stopped(row.repo) ||
-          caps[row.repo] === 0
-        ) {
+        } else if (paused || worker.controls.stopped(row.repo) || caps[row.repo] === 0) {
           reviewAction = { status: "paused" };
         } else {
           reviewAction = { status: "ready", error: request?.error };
@@ -422,9 +377,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
       preliminary: preliminaryWith(row.preliminary, baselineLimits.get(row.repo)),
     };
   });
-  const baselineStamps = panel.metrics
-    .stamps()
-    .filter((r) => prRepos.includes(r.repo));
+  const baselineStamps = panel.metrics.stamps().filter((r) => prRepos.includes(r.repo));
   const baselineRecordedSync = new Map(
     panel.metrics
       .syncStatuses()
@@ -452,11 +405,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   });
 
   const baselineBatches = batchSummaries(baselineHistory);
-  const baselineInitialBatches = queryBatches(
-    baselineBatches,
-    baselineRows,
-    new URLSearchParams(),
-  );
+  const baselineInitialBatches = queryBatches(baselineBatches, baselineRows, new URLSearchParams());
   const baselineCurrentBatches = queryBatches(
     baselineBatches,
     baselineRows,
@@ -549,9 +498,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   ).toEqual(expectedQuota);
 
   // Verify findPendingFeedback returns only enabled, done batches without feedback rows.
-  expect(worker.findPendingFeedback(enabledRepos).map((b) => b.id)).toEqual([
-    "old-spoty",
-  ]);
+  expect(worker.findPendingFeedback(enabledRepos).map((b) => b.id)).toEqual(["old-spoty"]);
   expect(worker.supersededPRs("nihongo-renshuu")).toEqual(new Set([104]));
   expect(releases.listActive(enabledRepos).map((r) => `${r.repo}:${r.version}`)).toEqual([
     "spoty-stats:v15",
@@ -644,9 +591,7 @@ test("large dataset worker tick executes zero full-table scans and stays bounded
   (q.db as any).prepare = origPrepare;
 
   // Every query against batches or releases must use an index (no full-table SCAN).
-  const batchOrReleaseSql = executedSql.filter((sql) =>
-    /\bFROM\s+(batches|releases)\b/i.test(sql),
-  );
+  const batchOrReleaseSql = executedSql.filter((sql) => /\bFROM\s+(batches|releases)\b/i.test(sql));
   expect(batchOrReleaseSql.length).toBeGreaterThan(0);
   expect(batchOrReleaseSql.length).toBeLessThan(40);
   for (const sql of new Set(batchOrReleaseSql)) {
@@ -742,25 +687,15 @@ test("repo-filtered batch queries handle empty lists, deduplicate repos, and pre
     return stmt;
   };
 
-  const dupRepos = [
-    "nihongo-renshuu",
-    "spoty-stats",
-    "nihongo-renshuu",
-    "spoty-stats",
-  ];
+  const dupRepos = ["nihongo-renshuu", "spoty-stats", "nihongo-renshuu", "spoty-stats"];
   expect(worker.listForRepos(dupRepos).map((b) => b.id)).toEqual([
     "spoty-done",
     "spoty-waiting",
     "nihongo-hold",
     "nihongo-done",
   ]);
-  expect(worker.findHeld(dupRepos).map((b) => b.id)).toEqual([
-    "spoty-waiting",
-    "nihongo-hold",
-  ]);
-  expect(worker.findWaiting(dupRepos).map((b) => b.id)).toEqual([
-    "spoty-waiting",
-  ]);
+  expect(worker.findHeld(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting", "nihongo-hold"]);
+  expect(worker.findWaiting(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting"]);
   expect(worker.findPendingFeedback(dupRepos).map((b) => b.id)).toEqual([
     "spoty-done",
     "nihongo-done",
@@ -904,25 +839,17 @@ test("Dashboard.snapshot() executes O(1) SQLite queries as open PR count scales 
   expect(large.length).toBe(small.length);
   expect(large.length).toBeLessThan(30);
   expect(large.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(1);
-  expect(large.filter((s) => /\borchestrator_reviews\b/i.test(s)).length).toBe(
-    1,
-  );
-  expect(large.filter((s) => /\bpauses\b/i.test(s)).length).toBeLessThanOrEqual(
-    2,
-  );
+  expect(large.filter((s) => /\borchestrator_reviews\b/i.test(s)).length).toBe(1);
+  expect(large.filter((s) => /\bpauses\b/i.test(s)).length).toBeLessThanOrEqual(2);
 
   // Skip loading review_requests and orchestrator_reviews when no open row needs them.
   const noCodex = countSnapshotQueries(10, 0);
-  expect(
-    noCodex.filter((s) => /\borchestrator_reviews\b/i.test(s)).length,
-  ).toBe(0);
+  expect(noCodex.filter((s) => /\borchestrator_reviews\b/i.test(s)).length).toBe(0);
   expect(noCodex.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(1);
 
   const noBatch = countSnapshotQueries(0, 5);
   expect(noBatch.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(0);
-  expect(
-    noBatch.filter((s) => /\borchestrator_reviews\b/i.test(s)).length,
-  ).toBe(1);
+  expect(noBatch.filter((s) => /\borchestrator_reviews\b/i.test(s)).length).toBe(1);
 });
 
 test("reviewRows() pre-indexed and batched output matches unindexed baseline across edge cases", () => {
@@ -944,10 +871,7 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
     const now = Date.now();
 
     if (pauseScope) {
-      q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [
-        pauseScope,
-        now - 1000,
-      ]);
+      q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [pauseScope, now - 1000]);
     }
 
     const sha1 = "1".repeat(40);
@@ -981,8 +905,20 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
             reasons: [],
             verdict: "blocked",
             sha256: "test",
-            primary: { model: "opus", durationMs: 1, verdict: "block", path: "src/a.ts", reason: "test" },
-            validation: { model: "opus", durationMs: 1, verdict: "confirm", path: "src/a.ts", reason: "test" },
+            primary: {
+              model: "opus",
+              durationMs: 1,
+              verdict: "block",
+              path: "src/a.ts",
+              reason: "test",
+            },
+            validation: {
+              model: "opus",
+              durationMs: 1,
+              verdict: "confirm",
+              path: "src/a.ts",
+              reason: "test",
+            },
           },
         ],
       },
@@ -1030,8 +966,20 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
             reasons: [],
             verdict: "blocked",
             sha256: "test",
-            primary: { model: "opus", durationMs: 1, verdict: "block", path: "src/a.ts", reason: "test" },
-            validation: { model: "opus", durationMs: 1, verdict: "confirm", path: "src/a.ts", reason: "test" },
+            primary: {
+              model: "opus",
+              durationMs: 1,
+              verdict: "block",
+              path: "src/a.ts",
+              reason: "test",
+            },
+            validation: {
+              model: "opus",
+              durationMs: 1,
+              verdict: "confirm",
+              path: "src/a.ts",
+              reason: "test",
+            },
           },
         ],
       },
@@ -1039,32 +987,46 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
     for (const b of batches) worker.save({ ...b }, b.state, b.message);
 
     // Seed review_requests (one queued, one errored).
-    q.db.run(
-      "INSERT INTO review_requests(repo,num,sha,error,astraBatch) VALUES(?,?,?,?,?)",
-      ["nihongo-renshuu", 11, sha1, "Previous failure", "b-dup-pr"],
-    );
-    q.db.run(
-      "INSERT INTO review_requests(repo,num,sha,error,astraBatch) VALUES(?,?,?,?,?)",
-      ["spoty-stats", 14, sha4, null, null],
-    );
+    q.db.run("INSERT INTO review_requests(repo,num,sha,error,astraBatch) VALUES(?,?,?,?,?)", [
+      "nihongo-renshuu",
+      11,
+      sha1,
+      "Previous failure",
+      "b-dup-pr",
+    ]);
+    q.db.run("INSERT INTO review_requests(repo,num,sha,error,astraBatch) VALUES(?,?,?,?,?)", [
+      "spoty-stats",
+      14,
+      sha4,
+      null,
+      null,
+    ]);
 
     // Seed orchestrator_reviews (exact match, older receipts with different requested timestamps, unknown receipt).
-    q.db.run(
-      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
-      [21, shaOlder, now - 5000, 100],
-    );
-    q.db.run(
-      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
-      [21, shaOld, now - 2000, 200],
-    );
-    q.db.run(
-      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
-      [22, sha5, now - 1000, null],
-    );
-    q.db.run(
-      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
-      [22, shaOld, now - 500, 300],
-    );
+    q.db.run("INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)", [
+      21,
+      shaOlder,
+      now - 5000,
+      100,
+    ]);
+    q.db.run("INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)", [
+      21,
+      shaOld,
+      now - 2000,
+      200,
+    ]);
+    q.db.run("INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)", [
+      22,
+      sha5,
+      now - 1000,
+      null,
+    ]);
+    q.db.run("INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)", [
+      22,
+      shaOld,
+      now - 500,
+      300,
+    ]);
 
     const rows = [
       {
@@ -1175,20 +1137,14 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
       },
     ];
     for (const r of rows) {
-      q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
-        r.repo,
-        r.num,
-        JSON.stringify(r),
-      ]);
+      q.db.run("INSERT INTO metrics VALUES(?,?,?)", [r.repo, r.num, JSON.stringify(r)]);
     }
 
     // Verify indexHistory deduplicates per batch and matches history.filter().
     const history = worker.all().filter((b) => enabledRepos.includes(b.repo));
     const idx = indexHistory(history);
     expect(idx.byPr.get("nihongo-renshuu:11")).toEqual(
-      history.filter(
-        (b) => b.repo === "nihongo-renshuu" && b.items.some((i) => i.pr === 11),
-      ),
+      history.filter((b) => b.repo === "nihongo-renshuu" && b.items.some((i) => i.pr === 11)),
     );
 
     // Compute unindexed baseline rows using the original per-row SQLite + history.find/filter logic.
@@ -1224,19 +1180,13 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
           const target = reviewTarget(history, row);
           if (target) {
             const request = worker.requests.get(row);
-            const recovery = target.parent?.recovery?.find(
-              (i) => i.pr === row.num,
-            );
+            const recovery = target.parent?.recovery?.find((i) => i.pr === row.num);
             if (
               request?.error === null ||
               (recovery?.status === "queued" && recovery.sha === row.sha)
             )
               reviewAction = { status: "queued" };
-            else if (
-              paused ||
-              worker.controls.stopped(row.repo) ||
-              caps[row.repo] === 0
-            )
+            else if (paused || worker.controls.stopped(row.repo) || caps[row.repo] === 0)
               reviewAction = { status: "paused" };
             else reviewAction = { status: "ready", error: request?.error };
           }
@@ -1261,9 +1211,7 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
         !paused &&
         !worker.controls.stopped(row.repo) &&
         row.reviewDecision !== "CHANGES_REQUESTED" &&
-        (row.repo === ownRepo ||
-          reviewAction?.status === "ready" ||
-          blockedConflict);
+        (row.repo === ownRepo || reviewAction?.status === "ready" || blockedConflict);
       const conflictFix = canFix
         ? {
             ...panel.conflicts.status(row),
@@ -1271,15 +1219,12 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
           }
         : undefined;
       const updating =
-        conflictFix &&
-        ["applying", "applied", "unknown"].includes(conflictFix.result);
+        conflictFix && ["applying", "applied", "unknown"].includes(conflictFix.result);
       return {
         ...row,
         conflictFix,
         resolution:
-          updating || (row.conflict && resolution?.status === "manual")
-            ? undefined
-            : resolution,
+          updating || (row.conflict && resolution?.status === "manual") ? undefined : resolution,
         reviewAction: updating ? undefined : reviewAction,
         canMerge,
       };

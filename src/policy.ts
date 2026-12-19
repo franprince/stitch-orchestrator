@@ -1,5 +1,5 @@
-import { stitchWorkspaceUrl, postStitchContext } from "./stitch";
 import type { Database } from "bun:sqlite";
+import { postStitchContext, stitchWorkspaceUrl } from "./stitch";
 
 function policy(repo: string) {
   return [
@@ -28,15 +28,10 @@ export async function notifyPolicy(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
   const key = [repo, workspace, 3];
-  if (
-    !db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key)
-      .changes
-  )
+  if (!db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key).changes)
     return (
       db
-        .query(
-          "SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?",
-        )
+        .query("SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?")
         .get(...key) as { state: string }
     ).state;
   const { state } = await postStitchContext(
@@ -50,14 +45,11 @@ export async function notifyPolicy(
     request,
   );
   if (state === "retry")
-    db.run(
-      "DELETE FROM policies WHERE repo=? AND workspace=? AND version=?",
-      key,
-    );
+    db.run("DELETE FROM policies WHERE repo=? AND workspace=? AND version=?", key);
   else
-    db.run(
-      "UPDATE policies SET state=? WHERE repo=? AND workspace=? AND version=?",
-      [state, ...key],
-    );
+    db.run("UPDATE policies SET state=? WHERE repo=? AND workspace=? AND version=?", [
+      state,
+      ...key,
+    ]);
   return state;
 }

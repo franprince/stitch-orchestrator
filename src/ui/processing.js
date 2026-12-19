@@ -11,7 +11,8 @@ let requestedProcessing = "";
 function processingInfo(r) {
   const { status, reason } = r.processing;
   const [label, , color, symbol] = processingStates[status];
-  return div("processing-info " + color,
+  return div(
+    "processing-info " + color,
     el("strong", "flex", icon(symbol), label),
     span("processing-reason", reason),
   );
@@ -41,7 +42,11 @@ function turnExplanation(turns) {
     const n = counts.get(status);
     if (n) reasons.push(n + plural(n, " espera ", " esperan ") + wait);
   }
-  for (const [status, label] of [["waiting", "en espera"], ["planning", "en evaluación"], ["pending", "sin espera registrada"]]) {
+  for (const [status, label] of [
+    ["waiting", "en espera"],
+    ["planning", "en evaluación"],
+    ["pending", "sin espera registrada"],
+  ]) {
     const n = counts.get(status);
     if (n) reasons.push(n + " " + label);
   }
@@ -58,17 +63,32 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
   const heading = div("turn-project flex", span(repo, icon(repo)), el("strong", "", repo));
   if (eligible) {
     const label = eligible + plural(eligible, " elegible", " elegibles");
-    heading.append(button("turn-prs flex", "Ver " + label + " de " + repo, () => {
-      $("repo").value = repo;
-      setProcessing("eligible");
-    }, label, icon("arrow")));
+    heading.append(
+      button(
+        "turn-prs flex",
+        "Ver " + label + " de " + repo,
+        () => {
+          $("repo").value = repo;
+          setProcessing("eligible");
+        },
+        label,
+        icon("arrow"),
+      ),
+    );
   }
   const entry = div("project-turn", heading);
   if (batch) {
     const id = "Lote " + batch.id.slice(0, 7);
     const label = status === "pc" ? "Sin ocupar turno" : batchStage(batch)[0];
-    const open = button("turn-batch flex", "Ver " + id + " de " + repo + " · " + label,
-      () => batchDetail(batch), span("dot"), label, span("", id), icon("next"));
+    const open = button(
+      "turn-batch flex",
+      "Ver " + id + " de " + repo + " · " + label,
+      () => batchDetail(batch),
+      span("dot"),
+      label,
+      span("", id),
+      icon("next"),
+    );
     open.setAttribute("aria-haspopup", "dialog");
     entry.append(open);
     if (!reason) {
@@ -80,9 +100,15 @@ function projectTurn({ repo, status, eligible, reason, batchId }) {
   } else if (status === "planning") {
     entry.append(span("turn-reason", "El worker está evaluando el próximo lote."));
   } else if (status === "pending") {
-    entry.append(span("turn-reason", "Sin motivo de espera registrado."),
-      span("", ...(data.worker.updated
-        ? ["Último ciclo del worker · ", time(data.worker.updated)] : ["Sin ciclos del worker"])));
+    entry.append(
+      span("turn-reason", "Sin motivo de espera registrado."),
+      span(
+        "",
+        ...(data.worker.updated
+          ? ["Último ciclo del worker · ", time(data.worker.updated)]
+          : ["Sin ciclos del worker"]),
+      ),
+    );
   }
   if (reason) entry.append(span("turn-reason", reason));
   entry.dataset.status = status;
@@ -94,11 +120,15 @@ function renderTurns() {
   const { parallelBatches = 0, activeRepos = [] } = data.quota ?? {};
   const used = activeRepos.length;
   const free = parallelBatches - used;
-  $("turn-meter").replaceChildren(...Array.from({ length: parallelBatches },
-    (_, i) => span(i < used ? "occupied" : "")));
+  $("turn-meter").replaceChildren(
+    ...Array.from({ length: parallelBatches }, (_, i) => span(i < used ? "occupied" : "")),
+  );
   $("turn-count").textContent = "Global · " + used + "/" + parallelBatches + " lotes activos";
-  $("turn-free").textContent = free < 0 ? "Se espera que terminen los lotes en curso"
-    : (free ? free + plural(free, " turno libre", " turnos libres") : "Sin turnos libres") + " · 1 por proyecto";
+  $("turn-free").textContent =
+    free < 0
+      ? "Se espera que terminen los lotes en curso"
+      : (free ? free + plural(free, " turno libre", " turnos libres") : "Sin turnos libres") +
+        " · 1 por proyecto";
   $("turn-explanation").textContent = turnExplanation(data.turns);
   $("turns").replaceChildren(...data.turns.map(projectTurn));
 }
@@ -108,8 +138,8 @@ function processingOptions(source, groups, visible) {
   const { activeRepos = [], parallelBatches = 0 } = data.quota ?? {};
   $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
   $("processing-capacity").hidden = !data.quota || (groups && !!data.turns?.length);
-  $("processing-capacity").textContent = "Global · " + activeRepos.length + "/" + parallelBatches +
-    " lotes activos · 1 por proyecto";
+  $("processing-capacity").textContent =
+    "Global · " + activeRepos.length + "/" + parallelBatches + " lotes activos · 1 por proyecto";
   const counts = new Map();
   let total = 0;
   if (Array.isArray(source)) {
@@ -127,8 +157,7 @@ function processingOptions(source, groups, visible) {
   if (!options.children.length) {
     for (const status of ["", ...Object.keys(processingStates)]) {
       const [, label, color] = processingStates[status] || ["", "Todos", "all"];
-      const option = el("button", color,
-        ...(status ? [span("dot")] : []), label, el("strong"));
+      const option = el("button", color, ...(status ? [span("dot")] : []), label, el("strong"));
       option.dataset.status = status;
       option.onclick = () => setProcessing(status);
       options.append(option);
@@ -144,3 +173,8 @@ function processingOptions(source, groups, visible) {
     else option.setAttribute("aria-pressed", String(processingFilter === status));
   }
 }
+
+globalThis.processingInfo = processingInfo;
+globalThis.processingOptions = processingOptions;
+globalThis.renderTurns = renderTurns;
+void requestedProcessing;

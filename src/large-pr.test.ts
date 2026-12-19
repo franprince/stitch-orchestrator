@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { inspectSource, sourceScope, allowed } from "./candidate";
+import { allowed, inspectSource, sourceScope } from "./candidate";
 import { Metrics } from "./metrics";
-import { Queue, fullName } from "./queue";
-import { integrationReview, inspectionOnly } from "./review-model";
+import { fullName, Queue } from "./queue";
+import { inspectionOnly, integrationReview } from "./review-model";
 import { route } from "./review-patch";
 import { Worker } from "./worker";
 
@@ -30,13 +30,7 @@ const pull = {
 };
 
 test("REST pagination verifies all paths and the head before an isolated large review", async () => {
-  for (const variant of [
-    "ok",
-    "missing",
-    "duplicate",
-    "protected",
-    "new head",
-  ]) {
+  for (const variant of ["ok", "missing", "duplicate", "protected", "new head"]) {
     let reads = 0;
     const api = async (path: string) => {
       if (path === "pulls/298")
@@ -48,8 +42,7 @@ test("REST pagination verifies all paths and the head before an isolated large r
         const tail = files.slice(100);
         if (variant === "missing") tail.pop();
         if (variant === "duplicate") tail[0] = files[0];
-        if (variant === "protected")
-          tail[0] = { ...tail[0], filename: "src/auth/secret.ts" };
+        if (variant === "protected") tail[0] = { ...tail[0], filename: "src/auth/secret.ts" };
         return tail;
       }
       if (path.startsWith("pulls?")) return [pull];
@@ -65,13 +58,10 @@ test("REST pagination verifies all paths and the head before an isolated large r
     const worker = new Worker(new Queue(), () => api);
     expect((await worker.plan(repo))?.items).toEqual([item!]);
     expect(item?.paths).toHaveLength(113);
-    expect(
-      route({ repo, base_sha: base, item: item!, files, concurrent: [] })
-        .reasons,
-    ).toContain("many-files");
-    expect(integrationReview({ items: [item!], attempt: 1 }).model).toBe(
-      "opus",
+    expect(route({ repo, base_sha: base, item: item!, files, concurrent: [] }).reasons).toContain(
+      "many-files",
     );
+    expect(integrationReview({ items: [item!], attempt: 1 }).model).toBe("opus");
   }
 });
 
@@ -79,9 +69,7 @@ test("GraphQL only combines pages of the same PR revision and checks protected f
   for (const variant of ["ok", "new head", "new base", "protected"]) {
     const m = new Metrics(new Queue().db);
     const page = (start: number, end: number) =>
-      files
-        .slice(start, end)
-        .map((f) => ({ path: f.filename, changeType: "MODIFIED" }));
+      files.slice(start, end).map((f) => ({ path: f.filename, changeType: "MODIFIED" }));
     const p = {
       number: 298,
       headRefOid: sha,
@@ -136,11 +124,7 @@ test("GraphQL only combines pages of the same PR revision and checks protected f
     expect(calls).toBe(2);
     const [row] = m.rowsForRepos([repo]);
     expect(row.scope?.status).toBe(
-      variant === "ok"
-        ? "ok"
-        : variant === "protected"
-          ? "sensitive"
-          : "waiting",
+      variant === "ok" ? "ok" : variant === "protected" ? "sensitive" : "waiting",
     );
     if (variant === "ok") expect(row.preliminary?.files).toBe(113);
   }
@@ -162,15 +146,10 @@ test("large fixture changes and specs can proceed without extending access to pr
   expect(scope(paths).status).toBe("ok");
   expect(inspectionOnly({ paths, lines: 2357 })).toBeFalse();
   expect(scope([...paths, "src/server/app.ts"]).status).toBe("inspection");
-  expect(scope([...paths, "src/server/backups/files.ts"]).status).toBe(
-    "sensitive",
-  );
+  expect(scope([...paths, "src/server/backups/files.ts"]).status).toBe("sensitive");
   for (const path of paths) expect(allowed(path, repo)).toBeTrue();
   expect(
-    allowed(
-      "specs/2026-11-12-configurator-and-checkout/spec.md",
-      "asaichi-coffee",
-    ),
+    allowed("specs/2026-11-12-configurator-and-checkout/spec.md", "asaichi-coffee"),
   ).toBeTrue();
   for (const path of [
     "specs/../spec.md",
