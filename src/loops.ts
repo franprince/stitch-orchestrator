@@ -1,14 +1,18 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { advisorFor, recentSync } from "./loop-advisor";
 import {
   type Board,
+  closed,
   type LoopAPI,
   type LoopTask,
   Refused,
   type Solution,
+  terminal,
   WrongProject,
 } from "./loop-api";
-import type { Metrics } from "./metrics";
+import { classify, type Metrics, type Row } from "./metrics";
+import type { Batch } from "./worker";
 
 type Snapshot = { board: Board; at: number; error?: string };
 type Order = {
@@ -21,8 +25,6 @@ type Order = {
 type Settings = { limit: number; revision: number };
 const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
-const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
-const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -47,6 +49,7 @@ export class Loops {
     private stopped: (repo: string) => boolean,
     private metrics?: Metrics,
     private syncConcurrency = 4,
+    private batches?: (repos: string[]) => Batch[],
   ) {
     db.run(`
       CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
@@ -68,7 +71,7 @@ export class Loops {
   }
 
   capacity() {
-    const { projects, active, ...settings } = this.view(false);
+    const { projects, active, pending: _, ...settings } = this.snapshot();
     const pending = projects.reduce(
       (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
       0,
@@ -118,17 +121,10 @@ export class Loops {
 
   // The archive is only a display preference. A reopened PR, changed task,
   // or stale GitHub sync brings the entry back into the visible history.
-  private archiveKeys() {
-    const fresh = new Set(
-      this.metrics
-        ?.stamps()
-        .filter((r) => Date.now() - Date.parse(r.stamp) < 900000)
-        .map((r) => r.repo),
-    );
+  private archiveKeys(rows: Row[]) {
     const done = new Set(
-      this.metrics
-        ?.rows()
-        .filter((r) => fresh.has(r.repo) && (r.state === "MERGED" || r.state === "CLOSED"))
+      rows
+        .filter((r) => r.state === "MERGED" || r.state === "CLOSED")
         .map((r) => r.repo + "/" + r.num),
     );
     const saved = new Set(
@@ -145,6 +141,15 @@ export class Loops {
         .digest("hex");
       return { archiveKey: key, archived: saved.has(key) };
     };
+  }
+
+  private syncedPRs(now: number) {
+    const fresh =
+      this.metrics
+        ?.stamps()
+        .filter((r) => this.repos.includes(r.repo) && recentSync(Date.parse(r.stamp), now))
+        .map((r) => r.repo) ?? [];
+    return { fresh, rows: this.metrics?.rowsForRepos(fresh) ?? [] };
   }
 
   private allOrders(): Map<string, Order[]> {
@@ -164,8 +169,8 @@ export class Loops {
     return grouped;
   }
 
-  private snapshot(withArchive = true) {
-    const keys = withArchive ? this.archiveKeys() : undefined;
+  private snapshot(archiveRows?: Row[]) {
+    const keys = archiveRows && this.archiveKeys(archiveRows);
     const settings = this.settings();
     const grouped = this.allOrders();
     const pending: Order[] = [];
@@ -218,16 +223,39 @@ export class Loops {
     return { projects, active, pending, ...settings };
   }
 
+  // Keep advice out of reservations, archive changes and the polling loop.
   view(withArchive = true) {
-    const { pending: _, ...rest } = this.snapshot(withArchive);
-    return rest;
+    const now = Date.now();
+    const { fresh, rows } = this.syncedPRs(now);
+    const { pending: _, ...inventory } = this.snapshot(withArchive ? rows : undefined);
+    const pending = inventory.projects
+      .filter((p) => p.ready && p.solutions.length && fresh.includes(p.repo))
+      .map((p) => p.repo);
+    const pulls = classify(
+      rows.filter((r) => pending.includes(r.repo)),
+      this.batches?.(pending) ?? [],
+    );
+    const byRepo = Map.groupBy(pulls, (r) => r.repo);
+    const projects = inventory.projects.map((p) => {
+      const prs = pending.includes(p.repo) ? (byRepo.get(p.repo) ?? []) : undefined;
+      const advise = advisorFor(p, prs, now);
+      return {
+        ...p,
+        solutions: p.solutions.map((s) => ({ ...s, advice: advise(s) })),
+      };
+    });
+    return { ...inventory, projects };
   }
 
   change(form: URLSearchParams) {
     const result = this.db
       .transaction(() => {
         const action = form.get("action");
-        const { projects, revision } = this.view(action === "archive" || action === "restore");
+        const { projects, revision } = this.snapshot(
+          action === "archive" || action === "restore"
+            ? this.syncedPRs(Date.now()).rows
+            : undefined,
+        );
         if (form.get("revision") !== String(revision)) return "stale";
         if (action === "archive" || action === "restore") {
           const keys = form.getAll("pick");
@@ -338,7 +366,7 @@ export class Loops {
         }
       }),
     );
-    const snap = this.snapshot(false);
+    const snap = this.snapshot();
     let active = snap.active;
     let first = true;
     for (const order of snap.pending) {
@@ -404,7 +432,7 @@ export class Loops {
       } catch {
         console.warn("Stitch Loop sync failed");
       }
-      const view = this.view(false);
+      const view = this.snapshot();
       const working =
         view.active || view.projects.some((p) => p.tasks.some((t) => t.state === "PENDING"));
       timer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);

@@ -2094,6 +2094,7 @@ const processingSource = await Bun.file(new URL("./ui/processing.js", import.met
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
 const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
 const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+const loopsSource = uiText("loops.js");
 
 function createPanelHarness(
   initialData: Record<string, any>,
@@ -2160,6 +2161,9 @@ function createPanelHarness(
       get selectedOptions() {
         const match = options.find((o) => o.value === this.value);
         return [{ text: match?.text || this.value || "Todos" }];
+      },
+      get selectedIndex() {
+        return options.findIndex((o) => o.value === this.value);
       },
       add(opt: any) {
         options.push(opt);
@@ -2276,8 +2280,8 @@ function createPanelHarness(
     "setTimeout",
     "clearTimeout",
     "setInterval",
-    "createLoopPanel",
     `${batchMapSource}
+    ${loopsSource}
     ${processingSource}
     ${resolutionSource}
     ${unblockSource}
@@ -2331,7 +2335,6 @@ function createPanelHarness(
     opts.manualTimers ? fakeSetTimeout : setTimeout,
     opts.manualTimers ? fakeClearTimeout : clearTimeout,
     () => 0,
-    () => ({ reset() {}, display() {}, load: async () => {} }),
   );
 
   return {
@@ -2481,6 +2484,146 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     batches: initialBatches.items,
   };
 }
+
+async function loopPanel() {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const first = {
+    key: "first",
+    rank: 1,
+    title: "Opción original",
+    problem: "Foco de la tarjeta",
+    goals: ["g"],
+    insights: ["i"],
+    updated: 1,
+    risk: "LOW",
+    advice: { verdict: "reject", reason: "Ya tiene un PR.", pr: 24 },
+  };
+  const solutions = [
+    first,
+    {
+      ...first,
+      key: "alt",
+      title: "Alternativa",
+      rank: 2,
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    { ...first, key: "another", insights: ["j"], problem: "Teclado", updated: 2 },
+  ];
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions,
+      },
+    ],
+  };
+  let offline = false;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url !== "/dashboard/loops") return Response.json(snapshot);
+      return offline ? new Response(null, { status: 503 }) : Response.json(board);
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string")
+      .join(" ");
+  return {
+    h,
+    get,
+    nodes,
+    text,
+    solutions,
+    disconnect: () => {
+      offline = true;
+    },
+  };
+}
+
+test("Loops highlights the suggested alternative and explains the user's choice before starting", async () => {
+  const { get, nodes, text } = await loopPanel();
+  expect(get("loop-count").textContent).toBe("2 sugerencias");
+  expect(text(get("loop-list"))).toContain("Sin coincidencias.");
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  const detail = get("detail-content");
+  const choice = nodes(detail).find((e) => e.tagName === "SELECT");
+  expect(choice.value).toBe("alt");
+  expect(text(detail)).toContain("Sin coincidencias.");
+  choice.value = "first";
+  choice.onchange();
+  expect(text(detail)).toContain("Ya tiene un PR.");
+  expect(text(detail)).not.toContain("Sin coincidencias.");
+  expect(nodes(detail).find((e) => e.tagName === "A").href).toBe(
+    "https://github.com/franprince/" + repo + "/pull/24",
+  );
+});
+
+test("advisor filters count suggestions once and drop picks when a refresh changes the advice", async () => {
+  const { h, get, nodes, text, solutions } = await loopPanel();
+  const filters = () => nodes(get("loop-advisor")).filter((n) => n.tagName === "BUTTON");
+  const suggested = filters().find((b) => text(b).includes("Sugeridas"));
+  expect(suggested.getAttribute("aria-label")).toBe("Sugeridas (1)");
+  suggested.click();
+  expect(get("loop-count").textContent).toBe("1 sugerencia");
+  expect(text(get("loop-list"))).not.toContain("Teclado");
+  const pick = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  pick.checked = true;
+  pick.onchange();
+  expect(get("loop-selection").hidden).toBeFalse();
+  solutions[1].advice = { verdict: "review", reason: "En pausa." };
+  await h.api.refresh();
+  expect(get("loop-selection").hidden).toBeTrue();
+  expect(get("loop-count").textContent).toBe("0 sugerencias");
+  filters()
+    .find((b) => text(b).includes("Descartar"))
+    .click();
+  expect(text(get("loop-list"))).toContain("Teclado");
+  get("loop-search").value = "tarjeta";
+  get("loop-search").oninput();
+  expect(get("loop-count").textContent).toBe("0 sugerencias");
+  get("loop-tabs").children[1].click();
+  expect(get("loop-advisor").hidden).toBeTrue();
+});
+
+test("a failed Loop refresh never presents a cached suggestion as current advice", async () => {
+  const { h, get, text, disconnect } = await loopPanel();
+  expect(text(get("loop-list"))).toContain("Sin coincidencias.");
+  disconnect();
+  await h.api.refresh();
+  expect(text(get("loop-alerts"))).toContain("No se pudieron actualizar");
+  expect(text(get("loop-list"))).not.toContain("Sin coincidencias.");
+  expect(get("loop-advisor").hidden).toBeTrue();
+});
+
+test("returning to Loops refreshes the advice before offering tasks", async () => {
+  const { h, get, solutions, text } = await loopPanel();
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  solutions[1].advice = { verdict: "review", reason: "Esperá la actualización de GitHub." };
+  h.location.hash = "#loops";
+  h.window.onhashchange();
+  expect(text(get("loop-list"))).not.toContain("Sin coincidencias.");
+  await h.api.refresh();
+  expect(text(get("loop-list"))).toContain("Esperá la actualización de GitHub.");
+});
 
 test("global capacity survives map filters and links to the exact project queue", async () => {
   const data = sampleSnapshot();

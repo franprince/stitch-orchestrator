@@ -28,6 +28,8 @@ export type LoopTask = {
   pr?: number;
   ambiguousPR?: boolean;
 };
+export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
+export const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 export type Board = {
   workspace: string;
   goals: Goal[];
