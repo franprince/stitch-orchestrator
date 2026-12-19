@@ -108,6 +108,7 @@
           "date",
           "div",
           "el",
+          "fetchDashboard",
           "fields",
           "githubRepo",
           "healthDetail",

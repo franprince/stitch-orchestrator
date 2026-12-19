@@ -2150,6 +2150,7 @@ function createPanelHarness(
   let listRebuilds = 0;
   let metricsRebuilds = 0;
   let reloads = 0;
+  const replaces: string[] = [];
 
   function makeClassList() {
     const set = new Set<string>();
@@ -2332,7 +2333,9 @@ function createPanelHarness(
   const locationObj: any = {
     hash: opts.hash ?? "#resumen",
     search: opts.search ?? "",
-    replace() {},
+    replace(url: string) {
+      replaces.push(url);
+    },
     reload() {
       reloads++;
     },
@@ -2397,13 +2400,22 @@ function createPanelHarness(
       resetFilters,
       mode,
       showStatus,
+      fetchDashboard,
+      fetchDetail,
       batchDetail,
+      prDetail,
+      modalRetryForm,
+      releaseNotes,
+      releaseDetail,
+      loopPanel,
       getData: () => data,
       getPage: () => page,
       setPage: (p) => { page = p; },
       setCategory: (c) => { category = c; },
       getLastPayload: () => lastPayload,
       getSearchTimer: () => searchTimer,
+      getDetailAbort: () => detailAbort,
+      getDetailSeq: () => detailSeq,
     };`,
   );
 
@@ -2473,6 +2485,7 @@ function createPanelHarness(
     get reloads() {
       return reloads;
     },
+    replaces,
   };
 }
 
@@ -4766,6 +4779,207 @@ test("the orchestrator can resolve conflicts while remaining outside automated b
   });
   expect(panel.batchRepos).not.toContain(ownRepo);
   expect(panel.publish).not.toContain(ownRepo);
+});
+
+test("fetchDashboard enforces no-store, redirects on 401, and returns raw responses otherwise", async () => {
+  const calls: Array<{ url: string; init: any }> = [];
+  let status = 200;
+  const initial = sampleSnapshot({ loopRepos: [repo] });
+  const h = createPanelHarness(initial, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ ok: status === 200, error: "bad" }), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const okRes = await h.api.fetchDashboard("/dashboard/data", { method: "GET" });
+  expect(okRes).not.toBeNull();
+  expect(okRes.status).toBe(200);
+  expect(calls.at(-1)).toEqual({
+    url: "/dashboard/data",
+    init: { cache: "no-store", method: "GET" },
+  });
+  expect(h.replaces).toEqual([]);
+
+  status = 409;
+  const errRes = await h.api.fetchDashboard("/dashboard/release", { method: "POST" });
+  expect(errRes).not.toBeNull();
+  expect(errRes.status).toBe(409);
+  expect(await errRes.json()).toEqual({ ok: false, error: "bad" });
+  expect(h.replaces).toEqual([]);
+
+  status = 401;
+  const unauth = await h.api.fetchDashboard("/dashboard/data");
+  expect(unauth).toBeNull();
+  expect(h.replaces).toEqual(["/dashboard"]);
+
+  // createLoopPanel().load delegates to fetchDashboard and redirects on 401.
+  await h.api.loopPanel.load();
+  expect(calls.at(-1)?.url).toBe("/dashboard/loops");
+  expect(calls.at(-1)?.init?.cache).toBe("no-store");
+  expect(h.replaces).toEqual(["/dashboard", "/dashboard"]);
+});
+
+test("fetchDetail aborts prior requests, ignores AbortError, guards stale sequences, and cleans up", async () => {
+  const signals: AbortSignal[] = [];
+  const resolvers: Array<(res: Response) => void> = [];
+  const rejecters: Array<(err: unknown) => void> = [];
+  const h = createPanelHarness(sampleSnapshot(), {
+    fetchImpl: (_url, init) => {
+      signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        resolvers.push(resolve);
+        rejecters.push(reject);
+      });
+    },
+  });
+
+  const successes: any[] = [];
+  const errors: any[] = [];
+  const first = h.api.fetchDetail(
+    "/dashboard/batch?id=1",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  expect(signals).toHaveLength(1);
+  expect(signals[0]!.aborted).toBeFalse();
+  expect(h.api.getDetailAbort()).not.toBeNull();
+
+  // Starting a second request aborts the first and supersedes its sequence.
+  const second = h.api.fetchDetail(
+    "/dashboard/batch?id=2",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  expect(signals).toHaveLength(2);
+  expect(signals[0]!.aborted).toBeTrue();
+  expect(signals[1]!.aborted).toBeFalse();
+
+  // AbortError on the first request is ignored and must not clear the second controller.
+  const abortErr = new Error("aborted");
+  abortErr.name = "AbortError";
+  rejecters[0]!(abortErr);
+  await first;
+  expect(errors).toEqual([]);
+  expect(h.api.getDetailAbort()).not.toBeNull();
+
+  // Resolving the second request invokes onSuccess and clears detailAbort in finally.
+  resolvers[1]!(Response.json({ id: "2" }));
+  await second;
+  expect(successes).toEqual([{ id: "2" }]);
+  expect(h.api.getDetailAbort()).toBeNull();
+
+  // Closing #detail increments detailSeq and aborts the active request so a late response is ignored.
+  const third = h.api.fetchDetail(
+    "/dashboard/batch?id=3",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  h.elements.get("detail").onclose();
+  expect(signals[2]!.aborted).toBeTrue();
+  expect(h.api.getDetailAbort()).toBeNull();
+  resolvers[2]!(Response.json({ id: "3" }));
+  await third;
+  expect(successes).toEqual([{ id: "2" }]);
+  expect(errors).toEqual([]);
+
+  // Non-ok response invokes onError; 401 redirects without invoking onError.
+  const fourth = h.api.fetchDetail(
+    "/dashboard/batch?id=4",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  resolvers[3]!(new Response("fail", { status: 500 }));
+  await fourth;
+  expect(errors).toHaveLength(1);
+  expect(h.api.getDetailAbort()).toBeNull();
+
+  const fifth = h.api.fetchDetail(
+    "/dashboard/batch?id=5",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  resolvers[4]!(new Response("unauthorized", { status: 401 }));
+  await fifth;
+  expect(h.replaces).toEqual(["/dashboard"]);
+  expect(errors).toHaveLength(1);
+  expect(h.api.getDetailAbort()).toBeNull();
+});
+
+test("modalRetryForm builds modal-footer form with csrf, fields, close action, submit disable, and hint", () => {
+  const h = createPanelHarness(sampleSnapshot({ csrf: "tok-123" }));
+  const detail = h.elements.get("detail");
+  detail.open = true;
+
+  const enabledForm = h.api.modalRetryForm({
+    action: "/dashboard/batch-recover",
+    fields: [["id", "batch-42"]],
+    label: "Reintentar lote",
+    disabled: false,
+    title: "",
+    hint: "Hint normal",
+  });
+  expect(enabledForm.tagName).toBe("FORM");
+  expect(enabledForm.className).toBe("modal-footer");
+  expect(enabledForm.method).toBe("post");
+  expect(enabledForm.action).toBe("/dashboard/batch-recover");
+  const inputs = enabledForm.children.filter((c: any) => c.tagName === "INPUT");
+  expect(inputs.map((i: any) => [i.type, i.name, i.value])).toEqual([
+    ["hidden", "csrf", "tok-123"],
+    ["hidden", "id", "batch-42"],
+  ]);
+  const actions = enabledForm.children.find((c: any) => c.className === "dialog-actions flex");
+  const [closeBtn, retryBtn] = actions.children;
+  expect(closeBtn.children).toEqual(["Cerrar"]);
+  expect(closeBtn.type).toBe("button");
+  closeBtn.onclick();
+  expect(detail.open).toBeFalse();
+  expect(retryBtn.children).toEqual(["Reintentar lote"]);
+  expect(retryBtn.type).toBe("submit");
+  expect(retryBtn.disabled).toBeFalse();
+  expect(retryBtn.title).toBe("");
+  enabledForm.onsubmit();
+  expect(retryBtn.disabled).toBeTrue();
+  const hint = enabledForm.children.find((c: any) => c.tagName === "P");
+  expect(hint.className).toBe("footer-hint");
+  expect(hint.children).toEqual(["Hint normal"]);
+
+  const disabledForm = h.api.modalRetryForm({
+    action: "/dashboard/release",
+    fields: [
+      ["repo", repo],
+      ["confirm", repo],
+    ],
+    label: "Reintentar release",
+    disabled: true,
+    title: "Proyecto en pausa",
+    hint: "En pausa",
+  });
+  const disabledActions = disabledForm.children.find(
+    (c: any) => c.className === "dialog-actions flex",
+  );
+  const disabledRetry = disabledActions.children[1];
+  expect(disabledRetry.disabled).toBeTrue();
+  expect(disabledRetry.title).toBe("Proyecto en pausa");
+  const disabledHint = disabledForm.children.find((c: any) => c.tagName === "P");
+  expect(disabledHint.className).toBe("footer-hint orange");
+  expect(disabledHint.children).toEqual(["En pausa"]);
+});
+
+test("releaseNotes keeps inline login link on 401 without redirecting via location.replace", async () => {
+  const h = createPanelHarness(sampleSnapshot(), {
+    fetchImpl: async () => new Response("unauthorized", { status: 401 }),
+  });
+  const target = h.document.createElement("div");
+  await h.api.releaseNotes({ repo, version: "1.2.3", main: "main", sha: "deadbeef" }, target);
+  expect(h.replaces).toEqual([]);
+  const link = target.children.find((c: any) => c.tagName === "A");
+  expect(link).toBeDefined();
+  expect(link.href).toBe("/dashboard/login");
+  expect(link.children).toEqual(["Iniciar sesión"]);
 });
 
 test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuses, and CSRF rotation", async () => {
