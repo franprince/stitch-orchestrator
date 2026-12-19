@@ -10,9 +10,7 @@ const repo: Repo = "spoty-stats";
 const sha = (ch: string) => ch.repeat(40);
 const baseSha = sha("b");
 
-function makeTrackedAPI(
-  handler: (path: string, method?: string, body?: any) => Promise<any> | any,
-) {
+function makeTrackedAPI(handler: (path: string, method?: string, body?: unknown) => unknown) {
   let inFlight = 0;
   let maxInFlight = 0;
   let calls = 0;
@@ -96,7 +94,7 @@ test("15-PR Worker.inputs(), checking->merge, and closing->done stay within wave
   const candidateHead = sha("c");
   let merged = false;
   const closed = new Set<number>();
-  let mergePayload: any;
+  let mergePayload: unknown;
 
   const tracker = makeTrackedAPI((path, method, body) => {
     if (path === "branches/develop") return { commit: { sha: baseSha } };
@@ -183,7 +181,7 @@ test("15-PR Worker.inputs(), checking->merge, and closing->done stay within wave
   worker.save(batch, "checking");
 
   // 1. Worker.inputs() standalone at N = 15
-  const inputsRes = await (worker as any).inputs(batch, worker.client(repo));
+  const inputsRes = await worker["inputs"](batch, worker.client(repo));
   expect(typeof inputsRes).toBe("object");
   const inputsMetrics = tracker.metrics();
   expect(inputsMetrics.maxInFlight).toBeGreaterThan(1);
@@ -198,8 +196,9 @@ test("15-PR Worker.inputs(), checking->merge, and closing->done stay within wave
   const mergeMetrics = tracker.metrics();
   expect(mergeMetrics.maxInFlight).toBeGreaterThan(1);
   expect(mergeMetrics.maxInFlight).toBeLessThanOrEqual(inspectConcurrency);
-  expect(mergeMetrics.calls).toBeLessThanOrEqual(40);
-  expect(mergeMetrics.waves).toBeLessThanOrEqual(12);
+  // Initial inspection and final validation each read the PR and its CI.
+  expect(mergeMetrics.calls).toBeLessThanOrEqual(4 * maxBatchSize + 7);
+  expect(mergeMetrics.waves).toBeLessThanOrEqual(2 * inputsMetrics.waves + 5);
 
   // 3. Worker.step() closing -> done at N = 15
   tracker.reset();
@@ -212,7 +211,7 @@ test("15-PR Worker.inputs(), checking->merge, and closing->done stay within wave
   expect(closingMetrics.waves).toBeLessThanOrEqual(8);
 });
 
-test("b.direct single-PR green merge tick runs in 8 or fewer GitHub calls without duplicate fetches", async () => {
+test("b.direct single-PR green merge tick revalidates review, CI, base and pull before merging", async () => {
   const pr = 23;
   const head = sha("d");
   const tree = sha("e");
@@ -300,11 +299,14 @@ test("b.direct single-PR green merge tick runs in 8 or fewer GitHub calls withou
   expect(merged).toBeTrue();
 
   const { calls, log } = tracker.metrics();
-  expect(calls).toBeLessThanOrEqual(8);
-  expect(log.filter((c) => c.method === "GET" && c.path === `pulls/${pr}`)).toHaveLength(1);
-  expect(log.filter((c) => c.path.includes("/reviews"))).toHaveLength(1);
-  expect(log.filter((c) => c.path === "branches/develop")).toHaveLength(1);
-  expect(log.filter((c) => c.path.startsWith("actions/runs?"))).toHaveLength(1);
+  expect(calls).toBeLessThanOrEqual(14);
+  const firstCI = log.findIndex((c) => c.path.includes("/jobs?"));
+  expect(firstCI).toBeGreaterThan(0);
+  const finalChecks = log.slice(firstCI + 1, -1);
+  expect(finalChecks.some((c) => c.method === "GET" && c.path === `pulls/${pr}`)).toBeTrue();
+  expect(finalChecks.some((c) => c.path.includes("/reviews"))).toBeTrue();
+  expect(finalChecks.some((c) => c.path === "branches/develop")).toBeTrue();
+  expect(finalChecks.some((c) => c.path.startsWith("actions/runs?"))).toBeTrue();
 });
 
 test("Worker.inputs() returns stale over waiting regardless of completion order and preserves b.items ordering", async () => {
@@ -355,7 +357,7 @@ test("Worker.inputs() returns stale over waiting regardless of completion order 
       attempt: 1,
       items,
     };
-    expect(await (worker as any).inputs(batch, worker.client(repo))).toBe("stale");
+    expect(await worker["inputs"](batch, worker.client(repo))).toBe("stale");
   }
 
   // Case 2: out-of-order completion preserves b.items order in failures and sources
@@ -404,8 +406,9 @@ test("Worker.inputs() returns stale over waiting regardless of completion order 
       attempt: 1,
       items,
     };
-    const res = await (worker as any).inputs(batch, worker.client(repo));
-    expect(res.failures.map((f: any) => f.pr)).toEqual(items.map((i) => i.pr));
+    const res = await worker["inputs"](batch, worker.client(repo));
+    if (typeof res === "string") throw Error(res);
+    expect(res.failures.map((f) => f.pr)).toEqual(items.map((i) => i.pr));
     expect([...res.sources.keys()]).toEqual(items.map((i) => i.pr));
   }
 });
@@ -466,7 +469,7 @@ test("Worker.inputs() deduplicates priorReady() by parentId and stops launching 
   };
   worker.save(child, "checking");
 
-  const res = await (worker as any).inputs(child, worker.client(repo));
+  const res = await worker["inputs"](child, worker.client(repo));
   expect(res).toBe("stale");
   // Deduplicated: 12 items sharing the same parentId -> priorReady queries parent PR only once
   expect(parentPullFetches).toBe(1);
@@ -503,13 +506,13 @@ test("Worker.inputs() deduplicates priorReady() by parentId and stops launching 
     attempt: 1,
     items,
   };
-  await expect((worker2 as any).inputs(pauseBatch, worker2.client(repo))).rejects.toThrow(
+  await expect(worker2["inputs"](pauseBatch, worker2.client(repo))).rejects.toThrow(
     "Orquestador en pausa",
   );
   expect(pausedPrs.length).toBeLessThan(items.length);
 });
 
-test("Worker.useOriginal() rejects stale PR or develop changes during commit creation and avoids duplicate post-commit reads", async () => {
+test("Worker.useOriginal() rejects stale PR or develop changes during commit creation and rechecks inputs before writing", async () => {
   for (const mode of ["ok", "pr_changed", "base_changed"] as const) {
     const pr = 42;
     const sourceHead = sha("1");
@@ -568,7 +571,7 @@ test("Worker.useOriginal() rejects stale PR or develop changes during commit cre
     };
     worker.save(batch, "awaiting");
 
-    await (worker as any).useOriginal(batch, worker.client(repo), {
+    await worker["useOriginal"](batch, worker.client(repo), {
       sha: resultSha,
       commit: { tree: { sha: resultTree } },
     });
@@ -576,8 +579,8 @@ test("Worker.useOriginal() rejects stale PR or develop changes during commit cre
     if (mode === "ok") {
       expect(batch.state).toBe("checking");
       expect(batch.head).toBe(createdCommit);
-      expect(postCommitLog.filter((c) => c === `GET pulls/${pr}`)).toHaveLength(1);
-      expect(postCommitLog.filter((c) => c === "GET branches/develop")).toHaveLength(1);
+      expect(postCommitLog.filter((c) => c === `GET pulls/${pr}`)).toHaveLength(2);
+      expect(postCommitLog.filter((c) => c === "GET branches/develop")).toHaveLength(2);
       expect(postCommitLog.filter((c) => c.includes("/reviews"))).toHaveLength(1);
     } else {
       expect(batch.state).toBe("hold");
@@ -614,9 +617,9 @@ test("unchangedUIBase(), reviewsUnchanged(), and Worker.verifyCorrections() exec
       if (path.includes("/comments") || path.includes("/reviews")) return [];
       throw Error(`Unexpected path: ${path}`);
     });
-    const emptyDigest = (
-      await import("./github-review").then((m) => m.githubFeedback(async () => [], items[0]))
-    ).digest;
+    const feedback = await import("./github-review").then((m) =>
+      m.githubFeedback(async () => [], items[0]),
+    );
     const batch: Batch = {
       id: "cloud-1",
       repo,
@@ -631,15 +634,22 @@ test("unchangedUIBase(), reviewsUnchanged(), and Worker.verifyCorrections() exec
           pr: i.pr,
           head_sha: i.head_sha,
           reviewer: "codex",
-          feedback: { digest: emptyDigest, requested: false, comments: [] },
-        })) as any,
+          feedback,
+          reasons: [],
+          sha256: i.head_sha,
+          requestCodex: false,
+        })),
       },
       primaryReviews: items.map((i) => ({
         pr: i.pr,
         head_sha: i.head_sha,
         verdict: "ok",
-        primary: { reviewer: "codex", verdict: "ok", summary: "ok" },
-      })) as any,
+        reviewer: "codex",
+        sha256: i.head_sha,
+        reasons: [],
+        validation: undefined,
+        primary: { model: "codex", durationMs: 1, verdict: "ok", path: "", reason: "ok" },
+      })),
     };
     const unchanged = await reviewsUnchanged(batch, tracker.api);
     expect(unchanged).toBeTrue();
@@ -684,16 +694,19 @@ test("unchangedUIBase(), reviewsUnchanged(), and Worker.verifyCorrections() exec
       })),
     };
     const candidateFiles = items.map((i, idx) => ({
+      additions: 1,
+      deletions: 1,
       filename: i.paths[0],
       status: "modified",
       patch: `@@ -1,1 +1,1 @@\n-old-${idx}\n+new-fixed-${idx}`,
     }));
-    const corrections = await (worker as any).verifyCorrections(
+    const corrections = await worker["verifyCorrections"](
       batch,
       worker.client(repo),
       candidateFiles,
     );
     expect(corrections).toBeDefined();
+    if (!corrections) throw Error("Missing corrections");
     expect([...corrections.sources.keys()]).toEqual(items.map((i) => i.pr));
     const { maxInFlight } = tracker.metrics();
     expect(maxInFlight).toBeGreaterThan(1);

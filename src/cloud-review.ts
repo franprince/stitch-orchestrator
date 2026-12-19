@@ -6,13 +6,20 @@ import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { fullName } from "./queue";
-import { fromGitHub, oid } from "./review-patch";
+import { fromGitHub, oid, type Source } from "./review-patch";
 import { astraKey, independentRoutine } from "./review-selector";
 import { fireRoutine } from "./routine";
 import type { Batch } from "./worker";
 
 type Settings = Record<string, string | undefined>;
 type Task = { id: string; session: string; started: number };
+type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
+type Prefetch = {
+  source?: Source;
+  feedback?: Feedback;
+  reply?: Awaited<ReturnType<typeof result>>;
+  validatingReply?: Awaited<ReturnType<typeof result>>;
+};
 type Job = CloudPlan & {
   commentId?: number;
   task?: Task;
@@ -32,8 +39,13 @@ type Context = {
   request: typeof fetch;
   env: Settings;
   save: () => void;
-  beforeSend: () => Promise<void>;
+  beforeSend: (item: Batch["items"][number]) => Promise<void>;
+  stopped?: () => boolean;
 };
+
+function feedbackKey(item: Pick<Job, "pr" | "head_sha">) {
+  return `${item.pr}:${item.head_sha}`;
+}
 
 function routineRole(model: Job["reviewer"]) {
   if (model === "haiku" || model === "sonnet" || model === "opus")
@@ -109,8 +121,13 @@ async function result(api: API, b: CloudBatch, job: Job, task: Task) {
 
 // A restart after the outbound request but before persisting its receipt must
 // never duplicate a mention, validation or integration.
-async function send(ctx: Context, b: CloudBatch, fn: () => Promise<void>) {
-  await ctx.beforeSend();
+async function send(
+  ctx: Context,
+  b: CloudBatch,
+  item: Batch["items"][number],
+  fn: () => Promise<void>,
+) {
+  await ctx.beforeSend(item);
   b.cloud.phase = "sending";
   ctx.save();
   await fn();
@@ -118,16 +135,47 @@ async function send(ctx: Context, b: CloudBatch, fn: () => Promise<void>) {
   ctx.save();
 }
 
-async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
+async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefetch> {
   const item = b.items.find((i) => i.pr === job.pr && i.head_sha === job.head_sha)!;
   if (!job.primary) {
     if (job.reviewer === "codex") {
-      job.feedback = await githubFeedback(ctx.api, item);
+      return { feedback: await githubFeedback(ctx.api, item) };
+    }
+    if (job.reviewer === "astra") {
+      astraKey(b.repo, ctx.env);
+      return { source: await fromGitHub(ctx.api, b.repo, b.base_sha, item) };
+    }
+    if (job.task) {
+      const reply = await result(ctx.api, b, job, job.task);
+      if (!reply) return { reply };
+      return { reply };
+    }
+    return {};
+  }
+  if (job.validating) {
+    return { validatingReply: await result(ctx.api, b, job, job.validating) };
+  }
+  return {};
+}
+
+async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch) {
+  const item = b.items.find((i) => i.pr === job.pr && i.head_sha === job.head_sha)!;
+  if (!job.primary) {
+    if (job.reviewer === "codex") {
+      job.feedback = pre?.feedback ?? (await githubFeedback(ctx.api, item));
+      if (
+        pre?.feedback &&
+        !job.commentId &&
+        job.requestCodex &&
+        job.feedback.verdict === undefined &&
+        !job.feedback.requested
+      )
+        job.feedback = await githubFeedback(ctx.api, item);
       if (job.feedback.requested) throw Error("Cambios solicitados");
       if (job.feedback.verdict === "pending") return;
       if (job.feedback.verdict === undefined) {
         if (job.commentId || !job.requestCodex) return;
-        await send(ctx, b, async () => {
+        await send(ctx, b, item, async () => {
           job.commentId = await requestCodex(ctx.api, job);
         });
         return;
@@ -142,9 +190,9 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
           : "GitHub · reviews " + job.feedback.ids.join(", "),
       };
     } else if (job.reviewer === "astra") {
-      const key = astraKey(b.repo, ctx.env);
+      const keyValue = astraKey(b.repo, ctx.env);
       // Re-read pinned commits instead of persisting source text in SQLite.
-      const source = await fromGitHub(ctx.api, b.repo, b.base_sha, item);
+      const source = pre?.source ?? (await fromGitHub(ctx.api, b.repo, b.base_sha, item));
       const plan = prepareReview(source, b.attempt, b.selector);
       if (plan.sha256 !== job.sha256 || plan.model !== "astra")
         throw Error("Cambió la revisión de Astra");
@@ -153,18 +201,18 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
           throw Error("Cambió la propuesta de Astra");
         job.primary = b.astra.proposal;
       } else {
-        await send(ctx, b, async () => {
-          job.primary = await reviewAstra(ctx.request, key, plan.evidence, item.paths);
+        await send(ctx, b, item, async () => {
+          job.primary = await reviewAstra(ctx.request, keyValue, plan.evidence, item.paths);
         });
       }
     } else {
       if (!job.task) {
-        await send(ctx, b, async () => {
+        await send(ctx, b, item, async () => {
           job.task = await fire(ctx, b, job, false);
         });
         return;
       }
-      const reply = await result(ctx.api, b, job, job.task);
+      const reply = pre && "reply" in pre ? pre.reply : await result(ctx.api, b, job, job.task);
       if (!reply) return;
       job.primary = {
         model: job.reviewer,
@@ -198,12 +246,15 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
   let validation: PrimaryReview["validation"];
   if (primary.verdict === "block" || feedback.verdict === "block" || validateComment) {
     if (!job.validating) {
-      await send(ctx, b, async () => {
+      await send(ctx, b, item, async () => {
         job.validating = await fire(ctx, b, job, true);
       });
       return;
     }
-    const reply = await result(ctx.api, b, job, job.validating);
+    const reply =
+      pre && "validatingReply" in pre
+        ? pre.validatingReply
+        : await result(ctx.api, b, job, job.validating);
     if (!reply) return;
     validation = {
       model: "opus",
@@ -235,12 +286,36 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
 
 export async function advanceCloud(b: CloudBatch, ctx: Context) {
   if (b.cloud.phase !== "review") throw Error("Envío sin confirmar");
-  if (!b.cloud.jobs.length) {
+  const limit = createLimiter(inspectConcurrency);
+  const api = ctx.api;
+  ctx = { ...ctx, api: (path, method, data) => limit(() => api(path, method, data)) };
+  const initialized = !b.cloud.jobs.length;
+  const prefetched = new Map<string, Prefetch>();
+  if (initialized) {
     const jobs: Job[] = [];
-    for (const item of b.items) {
-      const source = await fromGitHub(ctx.api, b.repo, b.base_sha, item);
-      const feedback = await githubFeedback(ctx.api, item);
-      jobs.push(githubPlan(source, feedback, b.attempt, b.selector));
+    for (let i = 0; i < b.items.length; i += inspectConcurrency) {
+      if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+      const chunk = b.items.slice(i, i + inspectConcurrency);
+      const settled = await Promise.allSettled(
+        chunk.map(async (item) => {
+          const source = await fromGitHub(ctx.api, b.repo, b.base_sha, item);
+          const feedback = await githubFeedback(ctx.api, item);
+          return {
+            item,
+            source,
+            feedback,
+            job: githubPlan(source, feedback, b.attempt, b.selector),
+          };
+        }),
+      );
+      if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+      for (const entry of settled) {
+        if (entry.status === "rejected") throw entry.reason;
+        const { item, source, feedback, job } = entry.value;
+        jobs.push(job);
+        const key = feedbackKey(item);
+        prefetched.set(key, { source, feedback });
+      }
     }
     // Preflight every route before notifying even the first PR.
     independentRoutine(b.repo, "opus-validation", ctx.env);
@@ -251,9 +326,27 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     b.cloud.jobs = jobs;
     ctx.save();
   }
-  for (const job of b.cloud.jobs) {
-    if (!b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha))
-      await advanceJob(ctx, b, job);
+  const pending = b.cloud.jobs.filter(
+    (job) => !b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
+  );
+  if (initialized) {
+    for (const job of pending) {
+      if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+      await advanceJob(ctx, b, job, prefetched.get(feedbackKey(job)));
+    }
+  } else {
+    for (let i = 0; i < pending.length; i += inspectConcurrency) {
+      if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+      const chunk = pending.slice(i, i + inspectConcurrency);
+      const settled = await Promise.allSettled(chunk.map((job) => prefetchJob(ctx, b, job)));
+      if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+      for (let j = 0; j < chunk.length; j++) {
+        const entry = settled[j];
+        if (entry.status === "rejected") throw entry.reason;
+        if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+        await advanceJob(ctx, b, chunk[j], entry.value);
+      }
+    }
   }
   return b.items.length === b.primaryReviews.length;
 }

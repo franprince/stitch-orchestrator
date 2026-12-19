@@ -50,6 +50,7 @@ import { singlePRWorkflow } from "./onboard";
 import {
   checkOriginal,
   type OriginalPR,
+  originalGate,
   originalOpen,
   originalSource,
   prepareOriginal,
@@ -129,6 +130,35 @@ export type Batch = {
   recovery?: Resolution[];
   recoveryChecked?: number;
 };
+
+export type NewerBatchLookup = (b: Batch) => boolean;
+
+export type RetryCIContext = {
+  paused: boolean;
+  isStopped: (repo: Repo) => boolean;
+  hasNewerBatch: NewerBatchLookup;
+  hasPendingRequest: (repo: Repo, pr: number) => boolean;
+};
+
+export function newerBatchLookup(history: Batch[]): NewerBatchLookup {
+  const knownIds = new Set<string>();
+  const newestByPr = new Map<string, string>();
+  for (const b of history) {
+    knownIds.add(b.id);
+    for (const item of b.items) {
+      const key = `${b.repo}:${item.pr}`;
+      if (!newestByPr.has(key)) newestByPr.set(key, b.id);
+    }
+  }
+  return (b: Batch) => {
+    if (!b.items.length || !knownIds.has(b.id)) return false;
+    for (const item of b.items) {
+      const newest = newestByPr.get(`${b.repo}:${item.pr}`);
+      if (newest !== undefined && newest !== b.id) return true;
+    }
+    return false;
+  };
+}
 type Plan = Pick<
   Batch,
   | "repo"
@@ -347,16 +377,10 @@ export class Worker {
     return { status: note.status, reason: note.reason, until: note.until };
   }
 
-  budget(repos: Repo[]) {
+  budget(repos: Repo[], controls = this.controls.read()) {
     const now = Date.now();
     const stopped = this.controls.stops();
-    const budget = quota(
-      this.quotaInputs(now - 86_400_000, repos),
-      repos,
-      now,
-      this.controls.read(),
-      stopped,
-    );
+    const budget = quota(this.quotaInputs(now - 86_400_000, repos), repos, now, controls, stopped);
     const activeRepos = this.findActive()
       .map((b) => b.repo)
       .filter((repo) => !stopped.includes("*") && !stopped.includes(repo));
@@ -1304,12 +1328,16 @@ export class Worker {
           checkpoint("hold", remoteReviewTimeout);
           return false;
         }
-        const beforeSend = async () => {
-          const inputs = await this.inputs(b, api);
+        const beforeSend = async (item?: Item) => {
+          if (reviewMode(b.repo, this.env) !== "github" || stopped())
+            throw Error("Revisión interrumpida");
+          // Revalidate the target at each dispatch, then the full batch before integration.
+          const target = item ? { ...b, items: [item] } : b;
+          const inputs = await this.inputs(target, api, true, stopped);
           if (reviewMode(b.repo, this.env) !== "github" || inputs === "stale" || stopped())
             throw Error("Revisión interrumpida");
           if (inputs === "waiting") throw superseded;
-          if (this.needsFix(b, inputs.failures)) {
+          if (this.needsFix(target, inputs.failures)) {
             this.queueSourceFix(b, checkpoint);
             throw superseded;
           }
@@ -1321,6 +1349,7 @@ export class Worker {
             request: this.request,
             env: this.env,
             beforeSend,
+            stopped,
             save: () => checkpoint("awaiting"),
           }))
         )
@@ -1361,8 +1390,8 @@ export class Worker {
         checkpoint("hold", "Revisión pendiente de comprobación manual.");
         return false;
       }
-      if (!(await reviewsUnchanged(b, api))) throw Error("Cambió la revisión");
-      const inputs = await this.inputs(b, api);
+      if (!(await reviewsUnchanged(b, api, { stopped }))) throw Error("Cambió la revisión");
+      const inputs = await this.inputs(b, api, true, stopped);
       if (inputs === "stale") {
         checkpoint("hold", "Inputs changed", { code: "inputs_changed" });
         return false;
@@ -1640,15 +1669,14 @@ export class Worker {
     b: Batch,
     api: API,
     checkCI = true,
-    knownPR?: any,
+    stopped: () => boolean = () => this.controls.stopped(b.repo),
+    knownPR?: { number: number },
   ): Promise<
     | "stale"
     | "waiting"
     | {
         failures: SourceFailure[];
         sources: Map<number, Proposal>;
-        pulls: Map<number, any>;
-        reviewChecked: Set<number>;
       }
   > {
     const limit = createLimiter(inspectConcurrency);
@@ -1669,7 +1697,7 @@ export class Worker {
       let parentStale = false;
       await mapWithConcurrency(parents, inspectConcurrency, async (parent) => {
         if (parentStale) return;
-        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        if (stopped()) throw Error("Orquestador en pausa");
         if (!(await this.priorReady(limitedApi, parent))) parentStale = true;
       });
       if (parentStale) return "stale";
@@ -1678,10 +1706,8 @@ export class Worker {
     const itemResults = new Array<
       | {
           pr: number;
-          pull: any;
           proposal?: Proposal;
           failure?: SourceFailure;
-          reviewChecked?: boolean;
         }
       | undefined
     >(b.items.length);
@@ -1689,13 +1715,13 @@ export class Worker {
     let waiting = false;
     await mapWithConcurrency(b.items, inspectConcurrency, async (i, index) => {
       if (stale || waiting) return;
-      if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+      if (stopped()) throw Error("Orquestador en pausa");
       if (!(await unchangedUIBase(limitedApi, b.repo, i, b.base_sha, inspectConcurrency))) {
         stale = true;
         return;
       }
       if (stale) return;
-      if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+      if (stopped()) throw Error("Orquestador en pausa");
       const source =
         b.direct && knownPR?.number === i.pr ? knownPR : await limitedApi("pulls/" + i.pr);
       if (b.direct) {
@@ -1705,7 +1731,6 @@ export class Worker {
           stale = true;
           return;
         }
-        itemResults[index] = { pr: i.pr, pull: source };
         return;
       }
       if (!eligible(source, b.repo, i.head_sha)) {
@@ -1720,14 +1745,13 @@ export class Worker {
         stale = true;
         return;
       }
-      let reviewChecked = false;
       if (queued) {
         if (source.auto_merge) {
           stale = true;
           return;
         }
         if (stale) return;
-        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        if (stopped()) throw Error("Orquestador en pausa");
         if (
           await changesRequested(limitedApi, i.pr, {
             ownerId: this.env.DASHBOARD_OWNER_ID,
@@ -1736,12 +1760,11 @@ export class Worker {
           stale = true;
           return;
         }
-        reviewChecked = true;
       }
       let failure: SourceFailure | undefined;
       if (checkCI) {
         if (stale || waiting) return;
-        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        if (stopped()) throw Error("Orquestador en pausa");
         const ci = await sourceCI(
           limitedApi,
           b.repo,
@@ -1757,10 +1780,8 @@ export class Worker {
       }
       itemResults[index] = {
         pr: i.pr,
-        pull: source,
         proposal: { title: source.title, body: source.body },
         failure,
-        reviewChecked,
       };
     });
     if (stale) return "stale";
@@ -1769,22 +1790,18 @@ export class Worker {
       b.cloud?.phase === "integration" &&
       !(await reviewsUnchanged(b, limitedApi, {
         concurrency: inspectConcurrency,
-        stopped: () => this.controls.stopped(b.repo),
+        stopped,
       }))
     )
       return "stale";
     const failures: SourceFailure[] = [];
     const sources = new Map<number, Proposal>();
-    const pulls = new Map<number, any>();
-    const reviewChecked = new Set<number>();
     for (const entry of itemResults) {
       if (!entry) continue;
-      pulls.set(entry.pr, entry.pull);
       if (entry.proposal) sources.set(entry.pr, entry.proposal);
       if (entry.failure) failures.push(entry.failure);
-      if (entry.reviewChecked) reviewChecked.add(entry.pr);
     }
-    return { failures, sources, pulls, reviewChecked };
+    return { failures, sources };
   }
   // A repair is tested on the candidate. The source branch still points to
   // the failing SHA. Only the particular run attempt sent to Opus is covered.
@@ -1865,16 +1882,16 @@ export class Worker {
           code: "inputs_changed",
         });
       if (this.needsFix(b, latest.failures)) return this.queueSourceFix(b);
-      const p = latest.pulls.get(item.pr);
-      if (!p || !originalSource(b, p, item.head_sha) || p.head.ref !== prepared.direct.branch)
+      const p = await api("pulls/" + item.pr);
+      if (!originalSource(b, p, item.head_sha) || p.head.ref !== prepared.direct.branch)
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
         });
-      if (
-        !latest.reviewChecked.has(item.pr) &&
-        (await this.holdIfChangesRequested(b, api, item.pr))
-      )
-        return;
+      if (await this.holdIfChangesRequested(b, api, item.pr)) return;
+      if ((await api("branches/develop")).commit.sha !== b.base_sha)
+        return this.save(b, "hold", "Inputs changed", {
+          code: "inputs_changed",
+        });
       // The PR refreshed while the commit was being prepared. Recompute
       // against that snapshot before publishing anything to the branch.
       if (p.base.sha !== prepared.observedBase) return;
@@ -2115,7 +2132,7 @@ export class Worker {
       this.controls.elapsed(b.repo, b.started) <= 7200000
     )
       return;
-    const inputs = await this.inputs(b, api, true, b.direct ? p : undefined);
+    const inputs = await this.inputs(b, api, true, undefined, b.direct ? p : undefined);
     if (inputs === "stale")
       return this.staleCandidate(b, api, p, "Candidate or inputs stale", {
         code: "candidate_or_inputs_stale",
@@ -2319,10 +2336,30 @@ export class Worker {
         });
       return;
     }
-    if (!b.direct && (await this.holdIfChangesRequested(b, api, b.pr!))) return;
-    if (this.needsFix(b, inputs.failures))
+    if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
+    const latest = await this.inputs(b, api);
+    if (latest === "stale")
+      return this.staleCandidate(b, api, p, "Inputs changed", {
+        code: "inputs_changed",
+      });
+    if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
+    if (this.needsFix(b, latest.failures))
       return this.save(b, "retryQueued", "Falló el CI de origen antes del merge.");
-    if (b.direct && !b.direct.ci) return;
+    if (b.direct) {
+      if (!b.direct.ci || (await originalGate(api, b)).state !== "green") return;
+      const current = await api("pulls/" + b.pr);
+      if (!originalOpen(b, current, b.head!))
+        return this.staleCandidate(b, api, current, "Inputs changed", {
+          code: "inputs_changed",
+        });
+      if (
+        current.mergeable !== true ||
+        current.mergeable_state !== "clean" ||
+        current.merge_commit_sha !== p.merge_commit_sha
+      )
+        return;
+      if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
+    }
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,
@@ -2481,9 +2518,17 @@ export class Worker {
     );
     return { ok: true, code: "requeued" };
   }
-  canRetryCI(b: Batch) {
+  canRetryCI(b: Batch, ctx?: RetryCIContext) {
+    if (!retryable(b)) return false;
+    if (ctx) {
+      return (
+        !ctx.isStopped(b.repo) &&
+        !ctx.paused &&
+        !ctx.hasNewerBatch(b) &&
+        !b.items.some((i) => ctx.hasPendingRequest(b.repo, i.pr))
+      );
+    }
     return (
-      retryable(b) &&
       !this.controls.stopped(b.repo) &&
       !this.controls.read().paused &&
       !this.hasNewerBatchForPRs(b) &&
@@ -2561,24 +2606,33 @@ export class Worker {
   // lagged develop. Resume the exact session and result through step(),
   // never launch a new review or change its original quota timestamp.
   private async resumeReviewed(enabled: Repo[]) {
+    const candidates = this.findHeld(enabled).filter((b) => {
+      const { items } = b;
+      return (
+        ["waiting", "hold"].includes(b.state) &&
+        b.message === "Inputs changed" &&
+        b.reviewVerdict === "ok" &&
+        !!b.session &&
+        !!b.head &&
+        !b.pr &&
+        !b.direct &&
+        !b.resumedReview &&
+        items.length === 1 &&
+        (!b.cloud || b.cloud.phase === "integration") &&
+        !b.recovery?.some((r) => r.status !== "waiting" || r.sha !== items[0].head_sha)
+      );
+    });
+    if (!candidates.length) return;
+    const hasNewerBatch = newerBatchLookup(
+      this.listForRepos([...new Set(candidates.map((b) => b.repo))]),
+    );
     const bases = new Map<Repo, string>();
-    for (const b of this.findHeld(enabled)) {
+    for (const b of candidates) {
       const { repo, items } = b;
       if (
-        !["waiting", "hold"].includes(b.state) ||
-        b.message !== "Inputs changed" ||
-        b.reviewVerdict !== "ok" ||
-        !b.session ||
-        !b.head ||
-        b.pr ||
-        b.direct ||
-        b.resumedReview ||
-        items.length !== 1 ||
-        (b.cloud && b.cloud.phase !== "integration") ||
-        b.recovery?.some((r) => r.status !== "waiting" || r.sha !== items[0].head_sha) ||
         this.controls.stopped(repo) ||
         this.controls.elapsed(repo, b.started) >= 7200000 ||
-        this.hasNewerBatchForPRs(b) ||
+        hasNewerBatch(b) ||
         !this.hasSlot(repo)
       )
         continue;
@@ -2629,12 +2683,18 @@ export class Worker {
     }
     await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
-    const waiting = this.findWaiting(enabled).filter(
+    const waitingCandidates = this.findWaiting(enabled).filter(
       (b) =>
         recheckExisting(b) &&
-        Date.now() - (b.recoveryChecked ?? 0) >= (b.message === pcWait ? 1 : 5) * 60000 &&
-        !this.hasNewerBatchForPRs(b),
+        Date.now() - (b.recoveryChecked ?? 0) >= (b.message === pcWait ? 1 : 5) * 60000,
     );
+    let waiting: Batch[] = [];
+    if (waitingCandidates.length) {
+      const hasNewerBatch = newerBatchLookup(
+        this.listForRepos([...new Set(waitingCandidates.map((b) => b.repo))]),
+      );
+      waiting = waitingCandidates.filter((b) => !hasNewerBatch(b));
+    }
     const checked = new Set<Repo>();
     waiting.sort((a, b) => (a.recoveryChecked ?? 0) - (b.recoveryChecked ?? 0));
     for (const b of waiting) {
@@ -2720,13 +2780,13 @@ export class Worker {
 
   // A PC check frees the global slot but protects this project's develop
   // tip for up to two hours. The dashboard uses the same pause-aware clock.
-  projectCIWait(r: Repo, history = this.findWaiting([r])) {
+  projectCIWait(r: Repo, history = this.findWaiting([r]), hasNewerBatch?: NewerBatchLookup) {
     const now = Date.now();
     for (const b of history) {
       if (b.repo !== r || b.state !== "waiting" || b.message !== pcWait || !b.pc || !b.direct?.ci)
         continue;
       const remaining = 7200000 - this.controls.elapsed(r, b.direct.ci.start, now);
-      if (remaining > 0 && !this.hasNewerBatchForPRs(b))
+      if (remaining > 0 && !(hasNewerBatch ? hasNewerBatch(b) : this.hasNewerBatchForPRs(b)))
         return {
           batchId: b.id,
           pr: b.pr ?? b.items[0]?.pr,
