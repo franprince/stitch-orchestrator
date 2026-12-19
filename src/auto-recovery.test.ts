@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { Worker, allowed, type Batch } from "./worker";
+import { resolveBatch } from "./auto-recovery";
+import { allowed } from "./candidate";
+import { Worker, type Batch } from "./worker";
 import { Queue, fullName } from "./queue";
 import { batchSummaries } from "./metrics";
 import { blockedReview } from "./review-report";
@@ -1321,4 +1323,419 @@ test("new human feedback or an advanced source invalidates an isolated candidate
   changes.clear();
   source(9, "b");
   expect(await worker.fresh(child, worker.client(repo))).toBeFalse();
+});
+
+test("reconcileHolds bounds concurrency across 10x3 held batches and cuts latency by at least 60%", async () => {
+  const runSweep = async (concurrencyEnv?: string) => {
+    const q = new Queue();
+    const prs = new Map<number, any>();
+    const files = new Map<number, string[]>();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let totalCalls = 0;
+    for (let b = 0; b < 10; b++) {
+      for (let j = 0; j < 3; j++) {
+        const pr = b * 10 + j + 1;
+        const sha = pr.toString(16).padStart(40, "0");
+        const path = `src/mod-${pr}.ts`;
+        files.set(pr, [path]);
+        prs.set(pr, {
+          state: "open",
+          merged: false,
+          number: pr,
+          title: "PR " + pr,
+          created_at: new Date().toISOString(),
+          draft: false,
+          head: {
+            ref: "stitch/pr-" + pr,
+            repo: { full_name: fullName(repo) },
+            sha,
+          },
+          base: { ref: "develop" },
+          changed_files: 1,
+          additions: 10,
+          deletions: 5,
+        });
+      }
+    }
+    const api = async (path: string) => {
+      inFlight++;
+      totalCalls++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Bun.sleep(5);
+      inFlight--;
+      if (path === "branches/develop") return { commit: { sha: hash("c") } };
+      if (path.startsWith("pulls/")) {
+        const n = Number(path.split("/")[1]);
+        if (path.includes("/files?"))
+          return files.get(n)!.map((filename) => ({ filename, patch: "+" }));
+        if (path.includes("/reviews?")) return [];
+        return prs.get(n);
+      }
+      throw Error(path);
+    };
+    const env = concurrencyEnv
+      ? { RECONCILE_CONCURRENCY: concurrencyEnv }
+      : {};
+    const worker = new Worker(q, () => api, fetch, env);
+    for (let b = 0; b < 10; b++) {
+      const nums = [b * 10 + 1, b * 10 + 2, b * 10 + 3];
+      worker.save(
+        {
+          id: `batch-${b}`,
+          repo,
+          base_sha: hash("e"),
+          state: "hold",
+          started: Date.now() - 30000,
+          attempt: 1,
+          session: "cse_previous",
+          items: nums.map((pr) => ({
+            pr,
+            head_sha: prs.get(pr).head.sha,
+            paths: files.get(pr)!,
+            lines: 15,
+          })),
+        },
+        "hold",
+        "Blocked or unexpected result",
+      );
+    }
+    const start = performance.now();
+    await (worker as any).reconcileHolds([repo]);
+    const elapsedMs = performance.now() - start;
+    const states = worker.all().map((b) => ({
+      id: b.id,
+      state: b.state,
+      prs: b.recovery?.map((r) => [r.pr, r.status]),
+    }));
+    return { elapsedMs, maxInFlight, totalCalls, states };
+  };
+
+  const serial = await runSweep("1");
+  const parallel = await runSweep();
+  const capped = await runSweep("3");
+
+  expect(serial.maxInFlight).toBe(1);
+  expect(parallel.maxInFlight).toBeGreaterThan(1);
+  expect(parallel.maxInFlight).toBeLessThanOrEqual(5);
+  expect(capped.maxInFlight).toBeGreaterThan(1);
+  expect(capped.maxInFlight).toBeLessThanOrEqual(3);
+  expect(parallel.totalCalls).toBe(serial.totalCalls);
+  expect(parallel.elapsedMs).toBeLessThanOrEqual(serial.elapsedMs * 0.4);
+  expect(parallel.states).toEqual(serial.states);
+  expect(capped.states).toEqual(serial.states);
+});
+
+test("reconcileHolds caches branches/develop once per repo per sweep for staleApproval and unchangedOpusBlock", async () => {
+  for (const kind of ["staleApproval", "unchangedOpusBlock"] as const) {
+    const q = new Queue();
+    const prs = new Map<number, any>();
+    const files = new Map<number, string[]>();
+    let baseCalls = 0;
+    const currentBase = { sha: kind === "staleApproval" ? hash("f") : hash("e") };
+    for (let i = 1; i <= 10; i++) {
+      const sha = i.toString(16).padStart(40, "0");
+      files.set(i, [`src/item-${i}.ts`]);
+      prs.set(i, {
+        state: "open",
+        merged: false,
+        number: i,
+        title: "PR " + i,
+        created_at: new Date().toISOString(),
+        draft: false,
+        head: {
+          ref: "stitch/pr-" + i,
+          repo: { full_name: fullName(repo) },
+          sha,
+        },
+        base: { ref: "develop" },
+        changed_files: 1,
+        additions: 10,
+        deletions: 5,
+      });
+    }
+    const api = async (path: string) => {
+      if (path === "branches/develop") {
+        baseCalls++;
+        await Bun.sleep(5);
+        return { commit: { sha: currentBase.sha } };
+      }
+      if (path.startsWith("pulls/")) {
+        const n = Number(path.split("/")[1]);
+        if (path.includes("/files?"))
+          return files.get(n)!.map((filename) => ({ filename, patch: "+" }));
+        if (path.includes("/reviews?")) return [];
+        return prs.get(n);
+      }
+      throw Error(path);
+    };
+    const worker = new Worker(q, () => api);
+    for (let i = 1; i <= 10; i++) {
+      const batch: Batch = {
+        id: `${kind}-${i}`,
+        repo,
+        base_sha: hash("e"),
+        state: "hold",
+        started: Date.now() - 30000,
+        attempt: 1,
+        session: "cse_previous",
+        items: [
+          {
+            pr: i,
+            head_sha: prs.get(i).head.sha,
+            paths: files.get(i)!,
+            lines: 15,
+          },
+        ],
+      };
+      if (kind === "staleApproval") {
+        batch.reviewVerdict = "ok";
+        worker.save(batch, "hold", "Inputs changed");
+      } else {
+        batch.review = classifyReview(batch.items, 1);
+        batch.review.model = "opus";
+        worker.save(batch, "hold", blockedReview);
+      }
+    }
+
+    await (worker as any).reconcileHolds([repo]);
+    expect(baseCalls).toBe(1);
+    const expectedState = kind === "staleApproval" ? "recovering" : "waiting";
+    for (let i = 1; i <= 10; i++) {
+      expect(worker.findById(`${kind}-${i}`)?.state).toBe(expectedState);
+    }
+
+    // A later sweep must not reuse the previous sweep's branches/develop cache.
+    currentBase.sha = hash("d");
+    for (const b of worker.all()) {
+      worker.save({ ...b, recoveryChecked: 0 }, b.state, b.message, b.reason);
+    }
+    await (worker as any).reconcileHolds([repo]);
+    expect(baseCalls).toBe(2);
+    if (kind === "unchangedOpusBlock") {
+      for (let i = 1; i <= 10; i++) {
+        expect(worker.findById(`${kind}-${i}`)?.state).toBe("recovering");
+      }
+    }
+  }
+});
+
+test("resolveBatch preserves exact b.items ordering under out-of-order GitHub responses", async () => {
+  const prs = new Map<number, any>();
+  const itemPrs = [11, 22, 33, 44, 55, 66];
+  for (const pr of itemPrs) {
+    prs.set(pr, {
+      state: "open",
+      merged: false,
+      number: pr,
+      title: "PR " + pr,
+      created_at: new Date().toISOString(),
+      draft: false,
+      head: {
+        ref: "stitch/pr-" + pr,
+        repo: { full_name: fullName(repo) },
+        sha: pr.toString(16).padStart(40, "0"),
+      },
+      base: { ref: "develop" },
+      changed_files: 1,
+      additions: 10,
+      deletions: 5,
+    });
+  }
+  const b: Batch = {
+    id: "ordered-batch",
+    repo,
+    base_sha: hash("e"),
+    state: "hold",
+    message: "Blocked or unexpected result",
+    started: Date.now() - 30000,
+    attempt: 1,
+    session: "cse_previous",
+    items: itemPrs.map((pr) => ({
+      pr,
+      head_sha: prs.get(pr).head.sha,
+      paths: [`src/f-${pr}.ts`],
+      lines: 15,
+    })),
+  };
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const api = async (path: string) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    const n = Number(path.split("/")[1]) || 0;
+    // Reverse delay so higher-numbered PRs resolve first.
+    await Bun.sleep(Math.max(1, 35 - Math.floor(n / 2)));
+    inFlight--;
+    if (path.includes("/files?"))
+      return [{ filename: `src/f-${n}.ts`, patch: "+" }];
+    if (path.includes("/reviews?")) return [];
+    return prs.get(n);
+  };
+
+  const rows = await resolveBatch(api, b, [b], { concurrency: 4 });
+  expect(maxInFlight).toBeGreaterThan(1);
+  expect(maxInFlight).toBeLessThanOrEqual(4);
+  expect(rows.map((r) => r.pr)).toEqual(itemPrs);
+  expect(rows.every((r) => r.status === "queued")).toBeTrue();
+});
+
+test("reconcileHolds isolates per-batch failures and honors pause and optimistic CAS guards", async () => {
+  const q = new Queue();
+  const prs = new Map<number, any>();
+  for (let i = 1; i <= 5; i++) {
+    prs.set(i, {
+      state: "open",
+      merged: false,
+      number: i,
+      title: "PR " + i,
+      created_at: new Date().toISOString(),
+      draft: false,
+      head: {
+        ref: "stitch/pr-" + i,
+        repo: { full_name: fullName(repo) },
+        sha: i.toString(16).padStart(40, "0"),
+      },
+      base: { ref: "develop" },
+      changed_files: 1,
+      additions: 10,
+      deletions: 5,
+    });
+  }
+  let casBatch: Batch | undefined;
+  let workerRef: Worker | undefined;
+  const api = async (path: string) => {
+    const n = Number(path.split("/")[1]);
+    await Bun.sleep(5);
+    if (n === 3) throw Error("GitHub 502 on #3");
+    // Simulate an operator overriding batch #4 mid-sweep before recordRecovery.
+    if (n === 4 && path.includes("/reviews?") && casBatch && workerRef) {
+      const target = casBatch;
+      casBatch = undefined;
+      workerRef.setResolution(target, {
+        pr: 4,
+        sha: prs.get(4).head.sha,
+        status: "discarded",
+        reason: "Manual override",
+      });
+    }
+    if (path.includes("/files?"))
+      return [{ filename: `src/f-${n}.ts`, patch: "+" }];
+    if (path.includes("/reviews?")) return [];
+    return prs.get(n);
+  };
+  const worker = new Worker(q, () => api);
+  workerRef = worker;
+  for (let i = 1; i <= 5; i++) {
+    const b: Batch = {
+      id: `iso-${i}`,
+      repo,
+      base_sha: hash("e"),
+      state: "hold",
+      started: Date.now() - 30000,
+      attempt: 1,
+      session: "cse_previous",
+      items: [
+        {
+          pr: i,
+          head_sha: prs.get(i).head.sha,
+          paths: [`src/f-${i}.ts`],
+          lines: 15,
+        },
+      ],
+    };
+    worker.save(b, "hold", "Blocked or unexpected result");
+    if (i === 4) casBatch = worker.findById("iso-4");
+  }
+
+  const warnings: unknown[][] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => warnings.push(args);
+  try {
+    await (worker as any).reconcileHolds([repo]);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  expect(worker.findById("iso-1")?.state).toBe("recovering");
+  expect(worker.findById("iso-2")?.state).toBe("recovering");
+  expect(worker.findById("iso-3")?.state).toBe("hold");
+  expect(worker.findById("iso-4")?.state).toBe("discarded");
+  expect(worker.findById("iso-5")?.state).toBe("recovering");
+  expect(
+    warnings.some(
+      (w) =>
+        w[0] === "Recovery pending" &&
+        w[1] === repo &&
+        w[2] === "iso-3" &&
+        String(w[3]).includes("GitHub 502"),
+    ),
+  ).toBeTrue();
+  expect(
+    warnings.some(
+      (w) =>
+        w[0] === "Recovery pending" &&
+        w[1] === repo &&
+        w[2] === "iso-4" &&
+        String(w[3]).includes("Recovery already claimed"),
+    ),
+  ).toBeTrue();
+
+  // Mid-sweep pause prevents writing recoveries for the paused repo.
+  const q2 = new Queue();
+  let paused = false;
+  let w2!: Worker;
+  const api2 = async (path: string) => {
+    const n = Number(path.split("/")[1]);
+    await Bun.sleep(5);
+    if (!paused && path.includes("/reviews?")) {
+      paused = true;
+      w2.controls.change(
+        new URLSearchParams({
+          action: "stop",
+          scope: repo,
+          revision: String(w2.controls.read().revision),
+        }),
+        [repo],
+      );
+    }
+    if (path.includes("/files?"))
+      return [{ filename: `src/f-${n}.ts`, patch: "+" }];
+    if (path.includes("/reviews?")) return [];
+    return prs.get(n);
+  };
+  w2 = new Worker(q2, () => api2);
+  for (let i = 1; i <= 3; i++) {
+    w2.save(
+      {
+        id: `pause-${i}`,
+        repo,
+        base_sha: hash("e"),
+        state: "hold",
+        started: Date.now() - 30000,
+        attempt: 1,
+        session: "cse_previous",
+        items: [
+          {
+            pr: i,
+            head_sha: prs.get(i).head.sha,
+            paths: [`src/f-${i}.ts`],
+            lines: 15,
+          },
+        ],
+      },
+      "hold",
+      "Blocked or unexpected result",
+    );
+  }
+  const origWarn2 = console.warn;
+  console.warn = () => {};
+  try {
+    await (w2 as any).reconcileHolds([repo]);
+  } finally {
+    console.warn = origWarn2;
+  }
+  for (let i = 1; i <= 3; i++) {
+    expect(w2.findById(`pause-${i}`)?.state).toBe("hold");
+  }
 });

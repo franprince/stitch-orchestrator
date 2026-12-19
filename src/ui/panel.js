@@ -757,6 +757,7 @@ function prRow(r) {
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
       span("", b.originalBranch ? "Individual · PR original" : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
+    association.setAttribute("aria-haspopup", "dialog");
   }
   const group = div("pr-assignment");
   if (b || r.canMerge || !r.reviewAction) group.append(association);
@@ -766,6 +767,7 @@ function prRow(r) {
     group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
+  more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "pr-row",
     div("flex", span("project-icon " + r.repo, icon(r.repo)), info),
@@ -819,21 +821,32 @@ function prMatches(r, filters) {
   }
   return (prSearch.get(key(r.repo, r.num)) || "").includes(filters.query);
 }
-function emptyList(groups, filtered, unassigned, otherCount) {
+function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount) {
   const box = div("empty");
   const integrated = location.hash === integratedHash;
-  if (filtered && otherCount) {
+  if ((hasFilters || hasQuery) && otherCount) {
     const jump = el("a", "text-link", integrated ? "Ver PRs sin integrar" : "Ver PRs integrados", icon("arrow"));
     jump.href = integrated ? "#prs" : integratedHash;
     const count = otherCount === 1 ? "un resultado" : otherCount + " resultados";
     box.append(icon("search"), el("h3", "", "Hay " + count + " en la otra lista."), jump);
-  } else if (filtered) {
+  } else if (hasFilters || hasQuery) {
+    const actions = [];
+    if (hasFilters) actions.push(button("text-link", "Limpiar filtros", () => $("clear").click(), "Limpiar filtros"));
+    if (hasQuery) actions.push(button("text-link", "Limpiar búsqueda", () => $("search-clear").click(), "Limpiar búsqueda"));
     box.append(
       icon("search"),
-      el("h3", "", "No hay resultados con estos filtros."),
-      button("text-link", "Limpiar filtros", () => $("clear").click(), "Limpiar filtros"),
+      el(
+        "h3",
+        "",
+        hasFilters
+          ? "No hay resultados con estos filtros."
+          : "No hay resultados para esta búsqueda.",
+      ),
+      div("empty-actions flex", ...actions),
     );
   } else if (groups) {
+    const help = button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help"));
+    help.setAttribute("aria-haspopup", "dialog");
     box.append(
       el("h3", "", "Todavía no hay lotes"),
       div(
@@ -854,7 +867,7 @@ function emptyList(groups, filtered, unassigned, otherCount) {
             "Ver PRs sin lote",
             icon("arrow"),
           )
-        : button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help")),
+        : help,
     );
   } else {
     const message = loose
@@ -864,22 +877,45 @@ function emptyList(groups, filtered, unassigned, otherCount) {
   }
   return box;
 }
-const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
+const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict"];
+const filterNames = {
+  stage: "Estado",
+  state: "Estado",
+  base: "Rama base",
+  review: "Revisión",
+  level: "Clasificación",
+  model: "Modelo",
+  verdict: "Veredicto",
+};
 function resetFilters() {
   clearSearchTimer();
   category = "";
   processingFilter = "";
   page = 0;
-  for (const id of [...filterKeys, "search"]) $(id).value = "";
+  for (const id of filterKeys) $(id).value = "";
   updatePressed();
 }
-function renderSummary(rows, unassigned, filters) {
+function reconcileCategory() {
+  const state = $("state").value;
+  const review = $("review").value;
+  if (
+    (category === "open" && (state === "closed" || state === "merged")) ||
+    ((category === "reviewed" || category === "rejected") && review === "pending")
+  ) {
+    category = "";
+    updatePressed();
+  }
+}
+function filterChip(label, clear) {
+  const remove = button("chip-remove", "Quitar filtro " + label, clear, icon("close"));
+  remove.type = "button";
+  return span("filter-chip", span("", label), remove);
+}
+function renderSummary(rows, filters) {
   const count = (id, n, singular, pluralForm) =>
     $(id).replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
   count("open-pr", rows.filter(openPR).length, "PR abierto", "PRs abiertos");
-  count("unassigned", unassigned, "sin lote");
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
-  $("unassigned").setAttribute("aria-pressed", String(loose));
 
   const batches = filters.repo ? currentBatches.filter((b) => b.repo === filters.repo) : currentBatches;
   for (const [id, stage, singular, plural] of [
@@ -925,7 +961,7 @@ function displayList() {
   const all = filters.repo ? data.rows.filter((r) => r.repo === filters.repo) : data.rows;
   const ungrouped = all.filter((r) => openPR(r) && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
-  if (overview()) renderSummary(all, ungrouped.length, filters);
+  if (overview()) renderSummary(all, filters);
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
   $("groups").setAttribute("aria-pressed", String(groups));
@@ -936,12 +972,45 @@ function displayList() {
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
   $("state").parentElement.hidden = integrated;
   $("state").querySelector('[value="closed"]').hidden = loose;
-  const labels = filterKeys.filter((id) => filters[id]).map((id) => $(id).selectedOptions[0].text);
-  if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
-  if (processingFilter) labels.push(processingStates[processingFilter][1]);
-  $("filter-bar").hidden = !labels.length;
-  $("filter-label").textContent = labels.join(" · ");
-  $("filters").classList.toggle("filtered", !!labels.length);
+  $("order-label").textContent = $("order").selectedOptions[0].text;
+  $("search-clear").hidden = !search.value;
+  const chips = [];
+  if (category) {
+    const label = "Categoría: " + categories.find(([k]) => k === category)[1];
+    chips.push(
+      filterChip(label, () => {
+        category = "";
+        page = 0;
+        updatePressed();
+        displayList();
+      }),
+    );
+  }
+  for (const id of filterKeys) {
+    if (!filters[id]) continue;
+    const label = filterNames[id] + ": " + $(id).selectedOptions[0].text;
+    chips.push(
+      filterChip(label, () => {
+        $(id).value = "";
+        page = 0;
+        displayList();
+      }),
+    );
+  }
+  if (processingFilter) {
+    const label = "Procesamiento: " + processingStates[processingFilter][1];
+    chips.push(
+      filterChip(label, () => {
+        processingFilter = "";
+        page = 0;
+        displayList();
+      }),
+    );
+  }
+  $("filter-chips").replaceChildren(...chips);
+  $("filter-bar").hidden = !chips.length;
+  $("filters").classList.toggle("filtered", !!chips.length);
+  $("filters-label").textContent = chips.length ? "Filtros (" + chips.length + ")" : "Filtros";
   const history = ["active", "superseded", "discarded"].includes(filters.stage) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
@@ -977,7 +1046,7 @@ function displayList() {
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = results.slice(start, start + size).map(groups ? batchRow : prRow);
   $("list").replaceChildren(
-    ...(total ? [head, ...rows] : [emptyList(groups, labels.length || query, ungrouped.length, processingFilter ? 0 : filtered.length)]),
+    ...(total ? [head, ...rows] : [emptyList(groups, chips.length > 0, !!query, ungrouped.length, processingFilter ? 0 : filtered.length)]),
   );
   $("count").textContent = total
     ? start +
@@ -1003,9 +1072,11 @@ function showDetail(title, ...content) {
   abortReleaseNotes();
   const heading = el("h2", "", title);
   heading.id = "detail-title";
+  heading.tabIndex = -1;
   $("detail-content").replaceChildren(heading, ...content);
   if (!$("detail").open) $("detail").showModal();
   $("detail").scrollTop = 0;
+  heading.focus({ preventScroll: true });
 }
 function fields(...entries) {
   const list = el("dl", "fields");
@@ -1141,19 +1212,18 @@ function ciRetryButton(b) {
   const send = button("text-link", label, async () => {
     send.disabled = true;
     send.textContent = "Comprobando el lote…";
-    const body = new URLSearchParams({ csrf: data.csrf, batch: b.id, head: b.retryHead });
     try {
-      const res = await fetch("/dashboard/retry-ci", {
-        method: "POST", body, signal: AbortSignal.timeout(45000),
-      });
-      if (res.status === 403) return location.reload();
-      if (res.status === 409) {
+      const res = await postForm(
+        "/dashboard/retry-ci",
+        { batch: b.id, head: b.retryHead },
+        { timeoutMs: 45000, staleStatuses: [409] },
+      );
+      if (res.reloaded) return;
+      if (res.stale) {
         send.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
         return;
       }
-      if (!res.ok) throw Error();
-      const { csrf, result } = await res.json();
-      updateCsrf(csrf);
+      const { result } = res.data;
       if (result === "refused") {
         send.textContent = "GitHub rechazó el pedido. Revisá los permisos y el cupo antes de reintentar.";
         return;
@@ -1189,6 +1259,30 @@ function updateCsrf(csrf) {
   data.csrf = csrf;
   for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = csrf;
 }
+async function postForm(url, fields, options = {}) {
+  const {
+    timeoutMs = 15000,
+    reloadOn403 = true,
+    staleStatuses = [],
+    autoRotateCsrf = true,
+  } = options;
+  const body = new URLSearchParams(fields);
+  body.set("csrf", data.csrf);
+  const res = await fetch(url, {
+    method: "POST",
+    body,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (reloadOn403 && res.status === 403) {
+    location.reload();
+    return { reloaded: true };
+  }
+  if (staleStatuses.includes(res.status)) return { status: res.status, stale: true };
+  if (!res.ok) throw Error();
+  const payload = await res.json();
+  if (autoRotateCsrf && payload?.csrf) updateCsrf(payload.csrf);
+  return { ok: true, data: payload };
+}
 function mergeAction(r) {
   const action = button(
     "btn merge-action", "Mergear " + r.repo + " #" + r.num,
@@ -1220,16 +1314,14 @@ function confirmMerge(r) {
       if (!submit.isConnected || !$("detail").open) notice(pr + " · " + message, true);
     }
     try {
-      const res = await fetch("/dashboard/orchestrator-merge", {
-        method: "POST",
-        body: new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base }),
-        signal: AbortSignal.timeout(60000),
-      });
-      if (res.status === 403) return location.reload();
-      if (res.status === 400 || res.status === 409) return failed(errors.stale);
-      if (!res.ok) throw Error();
-      const { result, csrf, commit } = await res.json();
-      updateCsrf(csrf);
+      const res = await postForm(
+        "/dashboard/orchestrator-merge",
+        { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
+        { timeoutMs: 60000, staleStatuses: [400, 409] },
+      );
+      if (res.reloaded) return;
+      if (res.stale) return failed(errors.stale);
+      const { result, commit } = res.data;
       if (result !== "merged") return failed(errors[result] || errors.unknown);
       if (submit.isConnected) $("detail").close();
       const current = byPR.get(key(r.repo, r.num));
@@ -1275,20 +1367,18 @@ function confirmReview(r) {
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
   const send = button("btn primary", submit, async () => {
     send.disabled = true;
-    const body = new URLSearchParams({
-      csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "",
-    });
     try {
-      const res = await fetch(codex ? "/dashboard/codex-review" : "/dashboard/review", {
-        method: "POST", body, signal: AbortSignal.timeout(codex ? 45000 : 15000),
-      });
-      if (res.status === 403) return location.reload();
-      if (res.status === 400 || res.status === 409) {
+      const res = await postForm(
+        codex ? "/dashboard/codex-review" : "/dashboard/review",
+        { repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "" },
+        { timeoutMs: codex ? 45000 : 15000, staleStatuses: [400, 409], autoRotateCsrf: false },
+      );
+      if (res.reloaded) return;
+      if (res.stale) {
         feedback.textContent = "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
         return;
       }
-      if (!res.ok) throw Error();
-      const { csrf, result, commentId } = await res.json();
+      const { csrf, result, commentId } = res.data;
       if (result === "refused" || result === "unavailable") {
         feedback.textContent = result === "refused"
           ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
@@ -1321,7 +1411,7 @@ function confirmReview(r) {
     el("p", "", codex
       ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
       : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop."),
-    ...(!codex && !data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
+    ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
     feedback,
     div("dialog-actions flex", cancel, send),
   );
@@ -1480,7 +1570,7 @@ function releaseDetail(x) {
   showDetail(x.repo, ...content);
   if (notes) void releaseNotes(x, notes);
 }
-function releaseRow(repo, x) {
+function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);
   const status = x
     ? releaseState(x.state)
@@ -1495,8 +1585,11 @@ function releaseRow(repo, x) {
   const row = x
     ? button("release-row flex", repo + " " + x.version + " · " + status[0], () => releaseDetail(x))
     : div("release-row flex");
-  row.append(project(repo, span("", subtitle)), badge(stopped(repo) ? ["En pausa", "orange"] : status));
+  const badges = div("release-badges flex", badge(status));
+  if (showPause && stopped(repo)) badges.append(span("badge orange pause-tag", "En pausa"));
+  row.append(project(repo, span("", subtitle)), badges);
   if (x) {
+    row.setAttribute("aria-haspopup", "dialog");
     row.append(icon("next"));
     row.title = date(x.start) + " · Buenos Aires";
   }
@@ -1514,13 +1607,14 @@ function showReleases(repos) {
       releaseRow(
         repo,
         recent.find((x) => x.repo === repo),
+        true,
       ),
     ),
   );
   if (!repos.length) $("projects").append(div("empty", "No hay proyectos habilitados."));
   $("deploys").replaceChildren(
     ...(recent.length
-      ? recent.map((x) => releaseRow(x.repo, x))
+      ? recent.map((x) => releaseRow(x.repo, x, false))
       : [div("empty", "No hay releases registradas.")]),
   );
 }
@@ -1729,11 +1823,51 @@ function reviewControls() {
   return form;
 }
 function syncDetail(repo) {
-  const stamp = data.stamps.find((s) => s.repo === repo)?.stamp;
-  return (stopped(repo) ? "En pausa · " : "") + date(stamp);
+  const entry = (data.sync || []).find((s) => s.repo === repo);
+  const stamp = entry?.stamp || data.stamps.find((s) => s.repo === repo)?.stamp;
+  if (stopped(repo) || entry?.state === "paused") return "En pausa · " + date(stamp);
+  if (entry?.state === "error") {
+    return "Error: " + (entry.error || "Error de sincronización") + (stamp ? " · " + date(stamp) : "");
+  }
+  return date(stamp);
+}
+function syncStatusList() {
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  return div(
+    "sync-list",
+    ...(data.prRepos || data.repos).map((repo) => {
+      const entry = syncByRepo.get(repo);
+      const fetchedStamp = data.stamps.find((s) => s.repo === repo)?.stamp;
+      let color = "muted",
+        detail = "Sin registro",
+        title = "Sin registro";
+      if (stopped(repo) || entry?.state === "paused") {
+        const stamp = entry?.stamp || fetchedStamp;
+        color = "orange";
+        detail = stamp ? "En pausa · " + ago(stamp) : "En pausa";
+        title = stamp ? "En pausa · Última sincronización · " + date(stamp) + " · Buenos Aires" : "En pausa";
+      } else if (entry?.state === "error") {
+        const reason = entry.error || "Error de sincronización";
+        color = "pink";
+        detail = "Error: " + reason + (entry.stamp ? " · " + ago(entry.stamp) : "");
+        title = (entry.stamp ? date(entry.stamp) + " · Buenos Aires · " : "") + reason;
+      } else {
+        const stamp = entry?.stamp || fetchedStamp;
+        if (stamp) {
+          color = "green";
+          detail = "Sincronizado " + ago(stamp);
+          title = date(stamp) + " · Buenos Aires";
+        }
+      }
+      const item = div("sync-item flex " + color, span("dot"), el("strong", "", repo), span("sync-detail", detail));
+      item.title = title;
+      return item;
+    }),
+  );
 }
 function healthDetail() {
   const onboarding = onboardingEntries();
+  const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
   const alert = onboarding.some(([, info]) => info.error);
   const statusPanel = [
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
@@ -1748,7 +1882,7 @@ function healthDetail() {
       ])),
     ] : []),
     el("h3", "", "Sincronización con GitHub"),
-    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
+    syncStatusList(),
     el(
       "p",
       "",
@@ -1773,7 +1907,7 @@ function healthDetail() {
     { id: "limits", label: "Límites", alert: false, content: limitsPanel },
     { id: "pause", label: "Pausa", alert: false, content: pausePanel },
   ];
-  const initial = !data.worker.healthy
+  const initial = !data.worker.healthy || hasSyncError
     ? "status"
     : data.stopped?.length
       ? "pause"
@@ -1841,41 +1975,67 @@ function healthDetail() {
   selectTab(initial);
   showDetail("Estado del servicio", div("service-status", tablist, ...panels.values()));
 }
-const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos);
+const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
 function showStatus(repos = visibleRepos()) {
   // Full pauses freeze the saved snapshot. Review limits do not stop imports.
-  const syncing = repos.filter((repo) => !stopped(repo));
-  const paused = repos.length - syncing.length;
-  const stamps = data.stamps.filter((s) => syncing.includes(s.repo));
-  const last = stamps.map((s) => s.stamp).sort()[0];
-  const partial = stamps.length < syncing.length;
-  let label;
-  if (!repos.length) label = "Sin proyectos habilitados";
-  else if (!syncing.length) label = "Sincronización en pausa";
-  else {
+  const activeRepos = repos.filter((repo) => !stopped(repo));
+  const paused = repos.length - activeRepos.length;
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  const errors = activeRepos
+    .map((repo) => syncByRepo.get(repo))
+    .filter((s) => s?.state === "error");
+  const activeStamps = data.stamps.filter((s) => activeRepos.includes(s.repo));
+  const last = activeStamps.map((s) => s.stamp).sort()[0];
+  const partial = activeStamps.length < activeRepos.length;
+  let label,
+    stale = false,
+    hasError = false;
+  if (!repos.length) {
+    label = "Sin proyectos habilitados";
+  } else if (!activeRepos.length) {
+    label = "Sincronización en pausa";
+  } else if (errors.length) {
+    hasError = true;
+    label =
+      activeRepos.length === 1
+        ? "Error de sincronización"
+        : "Error de sincronización · " + errors.length + (errors.length === 1 ? " repo" : " repos");
+  } else {
     label = partial
-      ? "Sincronización parcial · " + stamps.length + "/" + syncing.length
+      ? "Sincronización parcial · " + activeStamps.length + "/" + activeRepos.length
       : "Sincronizado " + ago(last);
     if (paused) label += " · " + paused + " en pausa";
+    stale = !last || partial || Date.now() - Date.parse(last) > 900000;
   }
   $("stamp").textContent = label;
-  const stale = partial || (!!last && Date.now() - Date.parse(last) > 900000);
   $("refresh").classList.toggle("stale-sync", stale);
+  $("refresh").classList.toggle("sync-error", hasError);
   $("refresh").title = ["Actualizar panel", ...repos.map((repo) => repo + " · " + syncDetail(repo))].join("\n");
-  const { healthy, updated } = data.worker;
+  const { healthy, state, updated } = data.worker;
   const onboardingAlert = hasOnboardingAlert();
-  $("worker-label").textContent = healthy
-    ? stopped("*") ? "Pausa global"
-      : data.stopped?.length ? "Pausa parcial"
-      : data.quota?.paused ? "Revisiones en pausa"
-      : data.quota?.remaining === 0 ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
-      : onboardingAlert ? "Alerta de alta"
-      : "Worker activo"
-    : updated
-      ? "Sin actividad reciente"
-      : "Sin ciclos";
+  $("worker-label").textContent =
+    state === "unconfigured"
+      ? "Sin configuración"
+      : state === "paused" || stopped("*")
+        ? "Pausa global"
+        : !healthy
+          ? updated
+            ? "Sin actividad reciente"
+            : "Sin ciclos"
+          : data.stopped?.length
+            ? "Pausa parcial"
+            : data.quota?.paused
+              ? "Revisiones en pausa"
+              : data.quota?.remaining === 0
+                ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+                : onboardingAlert
+                  ? "Alerta de alta"
+                  : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
-  $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0 || onboardingAlert);
+  $("worker").classList.toggle(
+    "limited",
+    state === "paused" || !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0 || onboardingAlert,
+  );
   $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
 function display() {
@@ -1915,11 +2075,16 @@ function display() {
   $("publication").hidden = section() === "#prs" || loops;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
+  const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
   const target = $("target").value;
   $("target").replaceChildren(...canPublish.map((r) => new Option(r, r)));
   if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
-  $("new").title = $("new").disabled ? "Releases no habilitadas" : "Crear release manual";
+  $("new").title = $("new").disabled
+    ? publishEnabled
+      ? "Releases en pausa"
+      : "Releases no habilitadas"
+    : "Crear release manual";
   showStatus(visible);
   if (loops) {
     loopPanel.display();
@@ -2043,14 +2208,19 @@ $("notice").querySelector(".dismiss").onclick = () => {
 };
 function mode(unassigned) {
   clearSearchTimer();
-  const query = $("search").value;
+  if (loose === unassigned) return;
   loose = unassigned;
-  resetFilters();
-  $("search").value = query;
+  page = 0;
+  category = "";
+  processingFilter = "";
+  const inapplicable = unassigned ? ["stage", "state", "model", "verdict"] : ["state", "review", "base"];
+  for (const id of inapplicable) $(id).value = "";
+  updatePressed();
   displayList();
 }
 $("open-pr").onclick = () => {
   category = "open";
+  $("state").value = "";
   location.hash = "prs";
 };
 $("unmerged").onclick = () => {
@@ -2059,13 +2229,8 @@ $("unmerged").onclick = () => {
 $("integrated").onclick = $("integrated-pr").onclick = () => {
   location.hash = integratedHash;
 };
-$("unassigned").onclick = () => {
-  resetFilters();
-  loose = !loose;
-  displayList();
-};
 function toggleStage(stage) {
-  const selected = $("stage").value === stage;
+  const selected = !loose && $("stage").value === stage;
   resetFilters();
   loose = false;
   if (!selected) $("stage").value = stage;
@@ -2088,8 +2253,20 @@ $("search").oninput = () => {
     displayList();
   }, 150);
 };
+$("search-clear").onclick = () => {
+  clearSearchTimer();
+  $("search").value = "";
+  page = 0;
+  displayList();
+  $("search").focus();
+};
+$("order").onchange = () => {
+  page = 0;
+  displayList();
+};
 for (const id of filterKeys)
   $(id).onchange = () => {
+    reconcileCategory();
     page = 0;
     displayList();
   };
@@ -2114,6 +2291,7 @@ window.onhashchange = ({ oldURL } = {}) => {
   loopPanel.reset();
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
+  $("search").value = "";
   category = filter;
   processingFilter = requestedProcessing;
   requestedProcessing = "";
