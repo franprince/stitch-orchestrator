@@ -13,7 +13,7 @@ import { Loops } from "./loops";
 import { classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
 import { Queue } from "./queue";
-import { classifyOnboardingError } from "./reasons";
+import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
@@ -1977,13 +1977,15 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
 });
 
 test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
+  const reasonsCode = uiText("reasons.js");
   const source = uiText("panel.js");
-  const start = source.indexOf("const releaseStates = {");
+  const start = source.indexOf("const policyDeliveryStates = {");
   const end = source.indexOf("const active = [");
   const slice = source.slice(start, end);
   const helpers = new Function(
     "span",
-    `${slice}
+    `${reasonsCode}
+    ${slice}
     return {
       batchReasons,
       legacyBatchMessages,
@@ -1991,11 +1993,21 @@ test("panel formatters localize all structured reasons, legacy English rows, and
       releaseReasons,
       legacyReleaseMessages,
       formatReleaseReason,
+      formatReleaseTechnicalDetail,
       policyDeliveryStates,
       onboardingErrors,
       formatOnboarding,
     };`,
   )((cls: string, text: string) => ({ cls, text }));
+
+  // Every BatchReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of BATCH_REASON_CODES) {
+    expect(Object.hasOwn(helpers.batchReasons, code)).toBeTrue();
+    const text = helpers.formatBatchReason({
+      reason: { code, params: { path: "a.ts", paths: ["a.ts"], limit: 2500, next: "1234567" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
 
   // Every structured batch reason produces localized Spanish copy
   for (const code of Object.keys(helpers.batchReasons)) {
@@ -2026,6 +2038,37 @@ test("panel formatters localize all structured reasons, legacy English rows, and
     expect(text).not.toBe(legacy);
     expect(text.length).toBeGreaterThan(15);
   }
+
+  // Every ReleaseReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of RELEASE_REASON_CODES) {
+    expect(Object.hasOwn(helpers.releaseReasons, code)).toBeTrue();
+    const text = helpers.formatReleaseReason({
+      state: "failed",
+      reason: {
+        code,
+        params: {
+          state: "checking",
+          workflow: "ci.yml",
+          jobs: ["build"],
+          conclusion: "failure",
+          sha: "deadbee",
+          target: "production",
+          vercelState: "error",
+          technicalDetail: "Build failed on edge",
+        },
+      },
+    });
+    expect(text.length).toBeGreaterThan(10);
+    expect(text).not.toMatch(/\b(failure|error|cancelled|timed_out|Build failed on edge)\b/);
+  }
+  expect(
+    helpers.formatReleaseTechnicalDetail({
+      reason: {
+        code: "production_vercel_failed",
+        params: { target: "production", vercelState: "error", technicalDetail: "Build failed" },
+      },
+    }),
+  ).toBe("Build failed");
 
   // Every structured release reason produces localized Spanish copy
   for (const code of Object.keys(helpers.releaseReasons)) {
@@ -2098,6 +2141,7 @@ const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.u
 const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
 const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
+const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
 const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
 const loopsSource = uiText("loops.js");
 const selectorSource = uiText("selector.js");
@@ -2337,6 +2381,7 @@ function createPanelHarness(
     ${processingSource}
     ${resolutionSource}
     ${unblockSource}
+    ${reasonsSource}
     ${panelSource}
     return {
       refresh,
@@ -2511,7 +2556,7 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     unblockTargets: currentBatches.unblockTargets,
     unblockCount: currentBatches.unblockCount,
     summary: computeSummary(prRepos, baseRows, baseBatches),
-    processingCounts: computeProcessingCounts(prRepos, baseRows),
+    processingCounts: computeProcessingCounts(prRepos, baseRows, baseBatches),
     charts: computeCharts(prRepos, baseRows, now),
     batchRepos: [repo, "spoty-stats"],
     quota: {
@@ -2962,6 +3007,133 @@ test("refresh() skips display() on unchanged payloads, updates status, and clear
   nextResponse = new Response(JSON.stringify(updated));
   await h.api.refresh();
   expect(h.listRebuilds).toBe(0);
+});
+
+test("discarded PRs stay out of normal totals and remain accessible in the explicit closed filters", async () => {
+  const { panel } = setup();
+  const { worker } = panel;
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+  await panel.metrics.sync(repo, (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                number: 101,
+                title: "Open eligible PR",
+                state: "OPEN",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/101",
+                headRefOid: sha(101),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/a.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 102,
+                title: "Regular closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/102",
+                headRefOid: sha(102),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/b.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 103,
+                title: "Discarded closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/103",
+                headRefOid: sha(103),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/c.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+            ],
+          },
+        },
+      },
+    })) as unknown as typeof fetch);
+
+  worker.save(
+    {
+      id: "batch-discarded-103",
+      repo,
+      started: Date.now(),
+      attempt: 1,
+      state: "hold",
+      base_sha: "base",
+      items: [{ pr: 103, head_sha: sha(103), paths: ["src/c.ts"] }],
+      recovery: [{ pr: 103, sha: sha(103), status: "discarded", reason: "Descartado." }],
+    },
+    "hold",
+  );
+
+  const snap = panel.snapshot("csrf-token");
+  expect(snap.unmergedTotal).toBe(2);
+  expect(snap.rowsTotal).toBe(2);
+  expect(snap.rows.map((r) => r.num)).toEqual([101, 102]);
+  expect(snap.processingCounts[""]).toEqual({
+    "": 2,
+    eligible: 1,
+    active: 0,
+    blocked: 0,
+    manual: 0,
+    closed: 1,
+  });
+  expect(snap.processingCounts[repo]).toEqual(snap.processingCounts[""]);
+
+  const listAll = panel.listPRs(new URLSearchParams({ integrated: "0", hideDiscarded: "1" }));
+  expect(listAll.unmergedTotal).toBe(2);
+  expect(listAll.total).toBe(2);
+  expect(listAll.processingCounts).toEqual(snap.processingCounts[""]);
+
+  for (const filter of ["processing", "state"]) {
+    const closed = panel.listPRs(
+      new URLSearchParams({ integrated: "0", hideDiscarded: "1", [filter]: "closed" }),
+    );
+    expect(closed.total).toBe(2);
+    expect(closed.items.map((r) => r.num).sort()).toEqual([102, 103]);
+  }
+
+  // Initial panel load via snapshotListPage renders matching Sin integrar and Todos counts
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") return Response.json(panel.listPRs(u.searchParams));
+      return Response.json(snap);
+    },
+  });
+  await h.api.displayList();
+  expect(Number(h.elements.get("unmerged-count").textContent)).toBe(2);
+  const chips = Object.fromEntries(
+    h.elements
+      .get("processing-options")
+      .children.map((btn: any) => [btn.dataset.status, btn.lastElementChild.textContent]),
+  );
+  expect(chips[""]).toBe(2);
+  expect(chips.eligible).toBe(1);
+  expect(chips.closed).toBe(1);
 });
 
 test("metrics() renders server-precomputed Buenos Aires sparklines without client-side Intl.DateTimeFormat calls", () => {
@@ -3569,7 +3741,7 @@ test("onboarding statuses report structured alert flags for ok, incomplete, erro
   await login();
   const snapshot = await (await send("/data")).json();
   const source = uiText("panel.js");
-  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtStart = source.indexOf("const policyDeliveryStates = {");
   const fmtEnd = source.indexOf("const active = [");
   const infoStart = source.indexOf("function onboardingInfo(entry)");
   const infoEnd = source.indexOf("function workerForm(");
