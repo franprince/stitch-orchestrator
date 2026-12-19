@@ -327,3 +327,289 @@ test("local archive only hides confirmed terminal tasks, preserves dedup and fol
   pr(1, "CLOSED");
   expect(next.view().projects[0].tasks[0].archiveKey).toBeUndefined();
 });
+
+test("ownRepo workspace ID is cached across reads and cleared on WrongProject", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + ownRepo, config: { baseBranch: "develop" } }],
+  };
+  let workspaceListCalls = 0;
+  let duplicate = false;
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "",
+    () => false,
+    (async (url: string) => {
+      const u = new URL(url);
+      const path = u.pathname.slice("/v2alpha/".length);
+      if (path === "workspaces") {
+        workspaceListCalls++;
+        return Response.json({
+          workspaces: duplicate ? [workspace, workspace] : [workspace],
+        });
+      }
+      if (path === ws) return Response.json(workspace);
+      if (path === ws + "/goals") return Response.json({ goals: [] });
+      if (path === ws + "/insights") return Response.json({ insights: [] });
+      if (path === ws + "/tasks") return Response.json({ tasks: [] });
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+  await client.read(ownRepo);
+  await client.read(ownRepo);
+  expect(workspaceListCalls).toBe(1);
+
+  // Changing baseBranch rejects with WrongProject and clears the cache.
+  workspace.repositories[0].config.baseBranch = "main";
+  await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
+  expect(workspaceListCalls).toBe(1);
+
+  // Subsequent read re-discovers workspaces and catches duplicates even if baseBranch is restored.
+  workspace.repositories[0].config.baseBranch = "develop";
+  duplicate = true;
+  await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
+  expect(workspaceListCalls).toBe(2);
+});
+
+test("workspace verification runs concurrently with collection reads and WrongProject wins on failure", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  let startedBeforeVerifyFinished = 0;
+  let releaseVerify!: () => void;
+  const verifyGate = new Promise<void>((r) => {
+    releaseVerify = r;
+  });
+  let failVerify = false;
+  let failGoals = false;
+
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const u = new URL(url);
+      const path = u.pathname.slice("/v2alpha/".length);
+      if (path === ws) {
+        if (!failVerify) await verifyGate;
+        else {
+          await new Promise((r) => setTimeout(r, 15));
+          return Response.json({
+            name: ws,
+            repositories: [{ url: "franprince/" + repo, config: { baseBranch: "main" } }],
+          });
+        }
+        return Response.json(workspace);
+      }
+      if (path === ws + "/goals") {
+        startedBeforeVerifyFinished++;
+        if (startedBeforeVerifyFinished === 3) releaseVerify();
+        if (failGoals) return new Response("err", { status: 500 });
+        return Response.json({ goals: [] });
+      }
+      if (path === ws + "/insights") {
+        startedBeforeVerifyFinished++;
+        if (startedBeforeVerifyFinished === 3) releaseVerify();
+        return Response.json({ insights: [] });
+      }
+      if (path === ws + "/tasks") {
+        startedBeforeVerifyFinished++;
+        if (startedBeforeVerifyFinished === 3) releaseVerify();
+        return Response.json({ tasks: [] });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+
+  // All 3 initial collection reads start before verify resolves.
+  await client.read(repo);
+  expect(startedBeforeVerifyFinished).toBe(3);
+
+  // Even when a collection fails faster with HTTP 500, WrongProject from verify rejects read().
+  failVerify = true;
+  failGoals = true;
+  await expect(client.read(repo)).rejects.toThrow(WrongProject);
+});
+
+test("read() filters insights server-side, scopes assessments to active insights, and preserves titleless task labels", async () => {
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const seenFilters: Record<string, string | null> = {};
+  let assessmentsListCalls = 0;
+  let historicalAssessmentFetches = 0;
+  let includeActiveInsight = true;
+
+  const client = new StitchLoops(
+    "AQ.test",
+    () => "w",
+    () => false,
+    (async (url: string) => {
+      const u = new URL(url);
+      const path = u.pathname.slice("/v2alpha/".length);
+      if (path === ws) return Response.json(workspace);
+      if (path === ws + "/goals")
+        return Response.json({ goals: [{ name: ws + "/goals/g1", title: "Goal 1" }] });
+      if (path === ws + "/insights") {
+        seenFilters.insights = u.searchParams.get("filter");
+        return Response.json({
+          insights: includeActiveInsight
+            ? [
+                {
+                  name: ws + "/insights/active-1",
+                  title: "Active problem",
+                  goals: [ws + "/goals/g1"],
+                  state: "ACTIVE",
+                },
+              ]
+            : [],
+        });
+      }
+      if (path === ws + "/assessments") {
+        assessmentsListCalls++;
+        seenFilters.assessments = u.searchParams.get("filter");
+        return Response.json({
+          assessments: [
+            {
+              name: ws + "/assessments/a-active",
+              title: "Active proposal",
+              insights: [ws + "/insights/active-1"],
+              updateTime: "2026-01-01T00:00:00Z",
+              spec: { summary: "Summary" },
+            },
+          ],
+        });
+      }
+      if (path === ws + "/assessments/a-old") {
+        historicalAssessmentFetches++;
+        return Response.json({
+          name: ws + "/assessments/a-old",
+          title: "Recovered historical title",
+          insights: [ws + "/insights/inactive-99"],
+        });
+      }
+      if (path === ws + "/tasks") {
+        return Response.json({
+          tasks: [
+            {
+              name: ws + "/tasks/t-old",
+              assessment: "a-old",
+              state: "COMPLETED",
+              insights: ["inactive-99"],
+              goals: ["g1"],
+            },
+          ],
+        });
+      }
+      throw Error("Unexpected request: " + path);
+    }) as unknown as typeof fetch,
+  );
+
+  const board1 = await client.read(repo);
+  expect(seenFilters.insights).toBe('state="ACTIVE"');
+  expect(seenFilters.assessments).toBe('insight_ids:"active-1"');
+  expect(assessmentsListCalls).toBe(1);
+  expect(historicalAssessmentFetches).toBe(1);
+  expect(board1.solutions.map((s) => s.id)).toEqual(["a-active"]);
+  expect(board1.tasks[0].title).toBe("Recovered historical title");
+
+  // Second read with no active insights skips assessments list AND reuses cached historical title.
+  includeActiveInsight = false;
+  const board2 = await client.read(repo);
+  expect(assessmentsListCalls).toBe(1);
+  expect(historicalAssessmentFetches).toBe(1);
+  expect(board2.solutions).toEqual([]);
+  expect(board2.tasks[0].title).toBe("Recovered historical title");
+});
+
+test("Loops.run() syncs repositories with bounded concurrency and isolates per-repo errors", async () => {
+  const { db } = new Queue();
+  const repos = ["r1", "r2", "r3", "r4", "r5"];
+  const paused = new Set(["r5"]);
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const synced: string[] = [];
+
+  const api: LoopAPI = {
+    read: async (r) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      inFlight--;
+      synced.push(r);
+      if (r === "r2") throw new WrongProject();
+      if (r === "r3") throw Error("network down");
+      return { workspace: "w-" + r, goals: [], solutions: [], tasks: [] };
+    },
+    check: async () => true,
+    start: async (_r, _b, s) => task(s.id),
+  };
+
+  const loops = new Loops(db, repos, api, (r) => paused.has(r), undefined, 2);
+  await loops.tick();
+
+  expect(maxInFlight).toBe(2);
+  expect(synced.sort()).toEqual(["r1", "r2", "r3", "r4"]);
+  const { projects } = loops.view(false);
+  expect(projects.map((p) => p.repo)).toEqual(repos);
+  expect(projects[0].ready).toBeTrue();
+  expect(projects[1].error).toBe("Verificá el workspace, el repositorio y la rama develop.");
+  expect(projects[2].error).toBe("No se pudo actualizar Stitch.");
+  expect(projects[3].ready).toBeTrue();
+  expect(projects[4].paused).toBeTrue();
+});
+
+test("Loops.run() dispatches in a single snapshot pass and enforces live limit changes mid-batch", async () => {
+  const { db } = new Queue();
+  const repos = ["r1", "r2", "r3", "r4"];
+  const boards = new Map<string, Board>(
+    repos.map((r, i) => [
+      r,
+      {
+        workspace: "w" + i,
+        goals: [{ id: "goal", title: "Loop" }],
+        solutions: [solution(r + "-s1"), solution(r + "-s2")],
+        tasks: [],
+      },
+    ]),
+  );
+  const started: string[] = [];
+  let checkCount = 0;
+  const api: LoopAPI = {
+    read: async (r) => structuredClone(boards.get(r)!),
+    check: async () => {
+      checkCount++;
+      // Lower limit from 5 to 2 while checking the 3rd order.
+      if (checkCount === 3) loops.saveLimit(2, 0);
+      return true;
+    },
+    start: async (_r, _b, s) => {
+      started.push(s.id);
+      return task(s.id);
+    },
+  };
+
+  const loops = new Loops(db, repos, api, () => false);
+  await loops.tick();
+  expect(
+    loops.change(requestPicks("key-r1-s1", "key-r2-s1", "key-r3-s1", "key-r4-s1", "key-r1-s2")),
+  ).toBe("queued");
+
+  let viewCalls = 0;
+  const origView = loops.view.bind(loops);
+  loops.view = ((withArchive?: boolean) => {
+    viewCalls++;
+    return origView(withArchive);
+  }) as typeof loops.view;
+
+  await loops.tick();
+
+  // run() uses single-pass snapshot without repeated view(false) calls.
+  expect(viewCalls).toBeLessThanOrEqual(1);
+  // 2 orders started before the live limit drop to 2 took effect during the 3rd order's check().
+  expect(started).toEqual(["r1-s1", "r1-s2"]);
+  expect(origView(false).active).toBe(2);
+  expect(loops.capacity()).toMatchObject({ active: 2, pending: 3, limit: 2 });
+});

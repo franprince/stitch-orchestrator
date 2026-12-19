@@ -132,6 +132,9 @@ function solution(base: string, a: any, issues: Map<string, any>, goals: Goal[])
 }
 
 export class StitchLoops implements LoopAPI {
+  private ownWorkspace = "";
+  private assessmentTitles = new Map<string, string>();
+
   constructor(
     private token: string,
     private workspace: (repo: string) => string,
@@ -170,47 +173,118 @@ export class StitchLoops implements LoopAPI {
     throw Error("Incomplete Stitch results");
   }
 
+  private async listAssessments(repo: string, base: string, insightIds: string[]) {
+    if (!insightIds.length) return [];
+    const chunks: string[][] = [];
+    for (let i = 0; i < insightIds.length; i += 20)
+      chunks.push(insightIds.slice(i, i + 20));
+    const pages = await Promise.all(
+      chunks.map((chunk) => {
+        const filter = chunk.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
+        return this.list(repo, base + "/", "assessments", filter);
+      }),
+    );
+    return pages.flat();
+  }
+
   private async verify(repo: string, base: string) {
     const ws = await this.call(repo, base + "?fields=" + masks.workspaces);
     if (
       ws.name !== base ||
       !matches(repo, ws) ||
       ws.repositories[0].config?.baseBranch !== "develop"
-    )
+    ) {
+      if (repo === ownRepo) this.ownWorkspace = "";
       throw new WrongProject();
+    }
   }
 
   async read(repo: string): Promise<Board> {
-    let workspace = this.workspace(repo);
+    const configured = this.workspace(repo);
+    let workspace = configured;
     // The orchestrator can have a Loop workspace without being a worker target.
     if (!workspace && repo === ownRepo) {
-      const candidates = (await this.list(repo, "", "workspaces")).filter((w) =>
-        matches(repo, w),
-      );
-      if (candidates.length !== 1) throw new WrongProject();
-      workspace = id(candidates[0].name, "workspaces");
+      if (this.ownWorkspace) {
+        workspace = this.ownWorkspace;
+      } else {
+        const candidates = (await this.list(repo, "", "workspaces")).filter((w) =>
+          matches(repo, w),
+        );
+        if (candidates.length !== 1) throw new WrongProject();
+        workspace = id(candidates[0].name, "workspaces");
+      }
     }
     if (!valid(workspace)) throw new WrongProject();
     const base = "workspaces/" + workspace;
-    await this.verify(repo, base);
-    const [loops, insights, options, jobs] = await Promise.all(
-      (["goals", "insights", "assessments", "tasks"] as const).map((key) =>
-        this.list(repo, base + "/", key),
-      ),
-    );
+    const [verifyRes, loopsRes, insightsRes, jobsRes] = await Promise.allSettled([
+      this.verify(repo, base),
+      this.list(repo, base + "/", "goals"),
+      (async () => {
+        const insights = await this.list(repo, base + "/", "insights", 'state="ACTIVE"');
+        const issues = new Map(insights.map((i) => [id(i.name, base + "/insights"), i]));
+        const activeIds = [...issues.entries()]
+          .filter(([, i]) => i.state === "ACTIVE")
+          .map(([k]) => k);
+        const options = await this.listAssessments(repo, base, activeIds);
+        return { issues, options };
+      })(),
+      this.list(repo, base + "/", "tasks"),
+    ]);
+    if (verifyRes.status === "rejected") throw verifyRes.reason;
+    if (!configured && repo === ownRepo) this.ownWorkspace = workspace;
+    if (loopsRes.status === "rejected") throw loopsRes.reason;
+    if (insightsRes.status === "rejected") throw insightsRes.reason;
+    if (jobsRes.status === "rejected") throw jobsRes.reason;
+
+    const loops = loopsRes.value;
+    const { issues, options } = insightsRes.value;
+    const jobs = jobsRes.value;
     const goals = loops.map((g) => ({
       id: id(g.name, base + "/goals"),
       title: g.title || g.objective,
     }));
-    const issues = new Map(insights.map((i) => [id(i.name, base + "/insights"), i]));
     const assessments = new Map(options.map((a) => [id(a.name, base + "/assessments"), a]));
+    for (const [aid, a] of assessments) {
+      if (typeof a.title === "string") this.assessmentTitles.set(base + "/" + aid, a.title);
+    }
+    const extraAssessments = new Map<string, any>();
+    const missingTitleIds = [
+      ...new Set(
+        jobs
+          .filter((t) => !t.title && t.assessment)
+          .map((t) => id(t.assessment, base + "/assessments"))
+          .filter(
+            (aid) => !assessments.has(aid) && !this.assessmentTitles.has(base + "/" + aid),
+          ),
+      ),
+    ];
+    if (missingTitleIds.length) {
+      await Promise.all(
+        missingTitleIds.map(async (aid) => {
+          try {
+            const a = await this.call(
+              repo,
+              base + "/assessments/" + aid + "?fields=name,title,insights",
+            );
+            extraAssessments.set(aid, a);
+            this.assessmentTitles.set(base + "/" + aid, a.title || "");
+          } catch (err) {
+            if (this.stopped(repo)) throw err;
+          }
+        }),
+      );
+    }
     const taken = new Set<string>();
     for (const a of assessments.values())
       if (a.taskCreated) for (const k of refs(a.insights, base + "/insights")) taken.add(k);
     const tasks = jobs.map((t) => {
       const row = task(repo, base, t);
-      const a = row.assessment && assessments.get(row.assessment);
-      if (a && !t.title && a.title) row.title = a.title;
+      const a = row.assessment
+        ? (assessments.get(row.assessment) ?? extraAssessments.get(row.assessment))
+        : undefined;
+      const fallbackTitle =
+        a?.title || (row.assessment ? this.assessmentTitles.get(base + "/" + row.assessment) : "");
+      if (!t.title && fallbackTitle) row.title = fallbackTitle;
       for (const k of [...row.insights, ...refs(a?.insights, base + "/insights")])
         taken.add(k);
       return row;
