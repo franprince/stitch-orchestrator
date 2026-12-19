@@ -104,6 +104,7 @@ export class Dashboard {
   readonly conflicts: ConflictFixes;
   private dataVersionStmt;
   private totalChangesStmt;
+  private oldestEligibilityStmt;
   private cachedState?: {
     version: string;
     state: ReturnType<Dashboard["computeState"]>;
@@ -125,6 +126,9 @@ export class Dashboard {
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
     this.dataVersionStmt = worker.q.db.query<{ data_version: number }, []>("PRAGMA data_version");
+    this.oldestEligibilityStmt = worker.q.db.query<{ oldest: number | null }, [number]>(
+      "SELECT MIN(updated) AS oldest FROM pr_eligibility WHERE updated >= ?",
+    );
     this.totalChangesStmt = worker.q.db.query<{ changes: number }, []>(
       "SELECT total_changes() AS changes",
     );
@@ -364,6 +368,8 @@ export class Dashboard {
       dataVersion,
       totalChanges,
       this.worker.planningRevision,
+      this.worker.nextPlanningExpiry(now),
+      this.oldestEligibilityStmt.get(now - 5 * 60000)?.oldest,
       this.conflicts.revision,
       this.lastTick,
       lastTickFresh,

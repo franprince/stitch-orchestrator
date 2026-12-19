@@ -325,6 +325,15 @@ export class Worker {
   private notes = new Map<Repo, Map<string, PlanNote & { at: number }>>();
   private planning = new Set<Repo>();
   private _planningRevision = 0;
+  nextPlanningExpiry(now: number) {
+    let next = Infinity;
+    for (const entries of this.notes.values())
+      for (const note of entries.values()) {
+        const expiry = Math.min(note.at + 5 * 60000 + 1, note.until || Infinity);
+        if (expiry > now && expiry < next) next = expiry;
+      }
+    return Number.isFinite(next) ? next : null;
+  }
   get planningRevision() {
     return this._planningRevision;
   }

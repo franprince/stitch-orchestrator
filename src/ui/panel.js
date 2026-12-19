@@ -1373,12 +1373,16 @@ function renderListPage(groups, result, filtered, unassigned) {
 }
 const NOT_MODIFIED = Symbol("not-modified");
 let dataEtag = null;
-const listEtags = new Map();
+// A discarded refresh must not advance the validator of the currently displayed list.
+const listEtags = new WeakMap();
 let lastListUrl = null;
 let lastListData = null;
 
 async function fetchListPage(url, signal, options) {
-  const etag = options?.conditional ? listEtags.get(url) : null;
+  const etag =
+    options?.conditional && url === lastListUrl && lastListData
+      ? listEtags.get(lastListData)
+      : null;
   const fetchOpts = etag
     ? { cache: "no-store", signal, headers: { "If-None-Match": etag } }
     : { cache: "no-store", signal };
@@ -1390,8 +1394,9 @@ async function fetchListPage(url, signal, options) {
   if (res.status === 304) return NOT_MODIFIED;
   if (!res.ok) throw Error();
   const nextEtag = res.headers?.get?.("etag");
-  if (nextEtag) listEtags.set(url, nextEtag);
-  return res.json();
+  const result = await res.json();
+  if (nextEtag && result && typeof result === "object") listEtags.set(result, nextEtag);
+  return result;
 }
 async function displayList(prefetched) {
   const groups = overview() && !loose;
@@ -3250,7 +3255,6 @@ async function refresh() {
     }
     if (listSeqAtStart !== listSeq || (needList && listUrl !== buildListUrl(overview() && !loose)))
       return;
-    if (!dataNotModified && nextDataEtag) dataEtag = nextDataEtag;
     const listNotModified = needList && prefetchedData === NOT_MODIFIED;
     const resolvedListData = listNotModified ? lastListData : prefetchedData;
     const rawList =
@@ -3258,6 +3262,11 @@ async function refresh() {
     const dataUnchanged = dataNotModified || raw === lastPayload;
     const listUnchanged = !needList || listNotModified || rawList === lastListPayload;
     if (dataUnchanged && listUnchanged) {
+      dataEtag = nextDataEtag;
+      if (needList && !listNotModified && resolvedListData) {
+        lastListUrl = listUrl;
+        lastListData = resolvedListData;
+      }
       if (location.hash === "#loops") {
         await loopPanel.load();
         loopPanel.display();
@@ -3278,6 +3287,7 @@ async function refresh() {
     const focused = document.activeElement;
     if (!dataNotModified) {
       lastPayload = raw;
+      dataEtag = nextDataEtag;
       data = fresh;
     }
     if (needList && !listNotModified && resolvedListData) {

@@ -459,8 +459,8 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
   expect(snapshot.batches).toBeUndefined();
   expect(snapshot.batchesTotal).toBeUndefined();
   const allBatches = (await (await send("/batches")).json()).items;
-  expect(allBatches.map((b: any) => b.id)).toEqual(["second", "first"]);
-  expect(snapshot.currentBatches.map((b: any) => b.id)).toEqual(["second"]);
+  expect(allBatches.map((b: { id: string }) => b.id)).toEqual(["second", "first"]);
+  expect(snapshot.currentBatches.map((b: { id: string }) => b.id)).toEqual(["second"]);
   expect(allBatches[0]).toMatchObject({
     previous_pr: 44,
     attempt: 2,
@@ -2110,6 +2110,7 @@ function createPanelHarness(
     hash?: string;
     fetchImpl?: (url: string, init?: any) => Promise<Response>;
     manualTimers?: boolean;
+    hasDialog?: () => boolean;
   } = {},
 ) {
   const elements = new Map<string, any>();
@@ -2235,7 +2236,8 @@ function createPanelHarness(
     createElementNS(_ns: string, tag: string) {
       return makeElement("", tag);
     },
-    querySelector() {
+    querySelector(selector: string) {
+      if (selector === "dialog[open]" && opts.hasDialog?.()) return makeElement("", "dialog");
       return null;
     },
     querySelectorAll() {
@@ -4369,7 +4371,7 @@ test("Dashboard memoizes loadState() across snapshot, list, and detail calls and
 
   // ConflictFixes transitions (preparing -> proposed -> applying -> applied / error / discard) invalidate the cache.
   const target = { repo, num: 1, sha };
-  let resolvePrepare!: (proposal: any) => void;
+  let resolvePrepare!: (proposal: Awaited<ReturnType<typeof panel.conflicts.prepare>>) => void;
   panel.conflicts.prepare = () =>
     new Promise((resolve) => {
       resolvePrepare = resolve;
@@ -4379,7 +4381,7 @@ test("Dashboard memoizes loadState() across snapshot, list, and detail calls and
     new Promise((resolve) => {
       resolveApply = resolve;
     });
-  panel.conflicts.client = () => (async () => ({})) as any;
+  panel.conflicts.client = () => async () => ({});
 
   const revBeforePropose = panel.conflicts.revision;
   expectInvalidated(() => {
@@ -4396,6 +4398,8 @@ test("Dashboard memoizes loadState() across snapshot, list, and detail calls and
     model: "sonnet",
     branch: "feat",
     base: "develop",
+    baseTree: "d".repeat(40),
+    changes: [],
     blocks: [],
   });
   await new Promise((r) => setTimeout(r, 0));
@@ -4425,16 +4429,27 @@ test("Dashboard memoizes loadState() across snapshot, list, and detail calls and
   panel.snapshot("csrf-1");
   expect(loads).toBe(loadsBeforeApplied + 1);
 
-  // 5-minute eligibility window rollover invalidates the cache.
+  // Invalidate at the exact planning and eligibility deadlines, even inside the same clock bucket.
   const realNow = Date.now;
   try {
-    const t0 = realNow();
+    const t0 = Math.floor(realNow() / 300000) * 300000 + 10000;
     Date.now = () => t0;
+    panel.worker["note"](repo, { status: "blocked", reason: "test", until: t0 + 3000 });
+    db.run("INSERT OR REPLACE INTO pr_eligibility VALUES (?,?,?,?,?)", [
+      repo,
+      77,
+      sha,
+      '{"status":"excluded"}',
+      t0 - 299000,
+    ]);
     panel.snapshot("csrf-1");
     const loadsAtT0 = loads;
-    Date.now = () => t0 + 5 * 60_000 + 1;
+    Date.now = () => t0 + 1001;
     panel.snapshot("csrf-1");
     expect(loads).toBe(loadsAtT0 + 1);
+    Date.now = () => t0 + 3000;
+    panel.snapshot("csrf-1");
+    expect(loads).toBe(loadsAtT0 + 2);
   } finally {
     Date.now = realNow;
   }
@@ -4549,16 +4564,19 @@ test("GET /dashboard/data, /dashboard/batches, and /dashboard/prs support weak E
 
 test("panel.js canUseSnapshotList(true) works without data.batches and refresh() sends If-None-Match and handles 304", async () => {
   const initial = sampleSnapshot();
-  delete (initial as any).batches;
-  delete (initial as any).batchesTotal;
+  Reflect.deleteProperty(initial, "batches");
+  Reflect.deleteProperty(initial, "batchesTotal");
 
   const seenHeaders: Array<{ url: string; ifNoneMatch: string | null }> = [];
   let dataVersion = 'W/"data-v1"';
-  const listVersion = 'W/"list-v1"';
+  let listVersion = 'W/"list-v1"';
+  let dialog = false;
+  let interrupt = false;
   let currentData = initial;
 
   const h = createPanelHarness(initial, {
     manualTimers: true,
+    hasDialog: () => dialog,
     fetchImpl: async (url, init) => {
       const headers = new Headers(init?.headers as HeadersInit | undefined);
       const ifNoneMatch = headers.get("if-none-match");
@@ -4581,6 +4599,7 @@ test("panel.js canUseSnapshotList(true) works without data.batches and refresh()
         });
       }
       if (u.pathname === "/dashboard/batches") {
+        if (interrupt) dialog = true;
         if (ifNoneMatch === listVersion) {
           return new Response(null, {
             status: 304,
@@ -4638,6 +4657,17 @@ test("panel.js canUseSnapshotList(true) works without data.batches and refresh()
   expect(seenHeaders).toHaveLength(2);
   expect(seenHeaders[0]).toEqual({ url: "/dashboard/data", ifNoneMatch: 'W/"data-v1"' });
   expect(seenHeaders[1].url).toContain("/dashboard/batches");
+  expect(seenHeaders[1].ifNoneMatch).toBe('W/"list-v1"');
+  expect(h.listRebuilds).toBe(0);
+
+  // A response discarded while a dialog is open must not advance the list validator.
+  listVersion = 'W/"list-v2"';
+  interrupt = true;
+  await h.api.refresh();
+  expect(dialog).toBe(true);
+  dialog = interrupt = false;
+  seenHeaders.length = 0;
+  await h.api.refresh();
   expect(seenHeaders[1].ifNoneMatch).toBe('W/"list-v1"');
   expect(h.listRebuilds).toBe(0);
 
