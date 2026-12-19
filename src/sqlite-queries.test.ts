@@ -177,6 +177,20 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
   expect(eligibilityPlan.join(" ")).toContain(
     "SEARCH pr_eligibility USING INDEX idx_pr_eligibility_updated",
   );
+
+  const closedKeyPlan = explain(
+    q.db,
+    `SELECT 1 AS ok FROM metrics
+     WHERE repo = ? AND num = ?
+       AND json_extract(data, '$.state') IN ('MERGED', 'CLOSED')`,
+    "nihongo-renshuu",
+    1,
+  );
+  expect(closedKeyPlan.join(" ")).toMatch(
+    /SEARCH metrics USING (PRIMARY KEY|INDEX sqlite_autoindex_metrics_1) \(repo=\? AND num=\?\)/,
+  );
+  expect(closedKeyPlan.join(" ")).not.toContain("SCAN metrics");
+  expect(closedKeyPlan.join(" ")).not.toContain("TEMP B-TREE");
 });
 
 test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match baseline byte-for-byte", () => {
