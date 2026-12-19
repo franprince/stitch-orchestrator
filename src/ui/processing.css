@@ -165,18 +165,25 @@
   }
 }
 @media (max-width: 700px) {
+  #batch-capacity {
+    margin-bottom: 10px;
+  }
   #turns {
     grid-template-columns: minmax(0, 1fr);
   }
   .project-turn + .project-turn {
     border-left: 0;
   }
-  #batch-capacity summary,
+  #batch-capacity summary {
+    padding: 8px 12px;
+    gap: 4px 8px;
+    line-height: 1.35;
+  }
   .project-turn {
     padding: 10px 12px;
   }
-  #batch-capacity summary {
-    gap: 6px;
+  .capacity-total {
+    gap: 2px 8px;
   }
   #turn-free {
     width: 100%;
@@ -348,10 +355,18 @@ dialog .processing-info {
   color: var(--purple);
   border-color: #50406e;
   background: #252038;
-  height: 34px;
+  height: 36px;
   padding-inline: 11px;
   font-size: 12px;
   gap: 6px;
+  white-space: nowrap;
+}
+@media (max-width: 540px) {
+  #unblock {
+    height: 32px;
+    padding-inline: 10px;
+    font-size: 11.5px;
+  }
 }
 #unblock:hover {
   background: #302646;
