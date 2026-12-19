@@ -16,10 +16,6 @@ function latestBatches(history) {
   return rows;
 }
 
-function discardedSource(batch, pr) {
-  return batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded");
-}
-
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {

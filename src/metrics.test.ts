@@ -743,9 +743,9 @@ test("open-PR lookup uses idx_metrics_repo_open partial index and stays in sync 
       .map((r) => r.num);
 
   expect(openNums()).toEqual([1, 4]);
-  metrics.markClosed({ repo, num: 1, sha: "sha-1" } as any, "CLOSED");
+  metrics.markClosed(metrics.pullRows(repo, 1)[0], "CLOSED");
   expect(openNums()).toEqual([4]);
-  metrics.markMerged({ repo, num: 4, sha: "sha-4" } as any);
+  metrics.markMerged(metrics.pullRows(repo, 4)[0]);
   expect(openNums()).toEqual([]);
 });
 

@@ -5,7 +5,7 @@ import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import { exceedsGroupSize, largeChange } from "./review-model";
 import { blockedReview, mismatchedSession } from "./review-report";
-import type { Batch, Worker } from "./worker";
+import type { Batch, NewerBatchLookup, Worker } from "./worker";
 
 export type Processing = {
   status: "eligible" | "active" | "blocked" | "manual" | "closed";
@@ -36,6 +36,7 @@ type Context = {
   stopped: string[];
   publishing: string[];
   worker: Worker;
+  hasNewerBatch?: NewerBatchLookup;
 };
 
 const activeReasons: Record<string, string> = {
@@ -148,6 +149,7 @@ export function processingFor({
   stopped,
   publishing,
   worker,
+  hasNewerBatch,
 }: Context) {
   const byId = new Map(history.map((b) => [b.id, b]));
   const byRepo = Map.groupBy(history, (batch) => batch.repo);
@@ -163,7 +165,7 @@ export function processingFor({
       const batches = byRepo.get(repo) ?? [];
       const active = batches.find((b) => activeReasons[b.state]);
       const retry = batches.find((b) => b.state === "retryQueued" || b.state === "requeued");
-      const pc = !stop && !active ? worker.projectCIWait(repo, batches) : undefined;
+      const pc = !stop && !active ? worker.projectCIWait(repo, batches, hasNewerBatch) : undefined;
       const pcReason =
         pc &&
         `Espera el CI en la PC del PR #${pc.pr} hasta las ${localTime.format(pc.until)} ART como máximo.`;

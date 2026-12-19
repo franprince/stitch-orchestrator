@@ -17,6 +17,7 @@
     "review": "bun src/main.ts review",
     "review:local": "bun --no-env-file tools/review-pr.ts",
     "review:cloud": "bun --no-env-file tools/review-cloud.ts",
+    "protect:develop": "bun --no-env-file tools/protect-develop.ts",
     "test": "bun test",
     "test:pc-ci": "python3 -B -m unittest discover -s tools/pc-ci -v",
     "typecheck": "tsc --noEmit",
