@@ -127,7 +127,7 @@ export function reviewTarget(
 export class ReviewRequests {
   constructor(private db: Database) {
     db.transaction(() => {
-      db.exec(`CREATE TABLE IF NOT EXISTS review_requests(
+      db.run(`CREATE TABLE IF NOT EXISTS review_requests(
         repo TEXT, num INTEGER, sha TEXT, error TEXT, astraBatch TEXT, PRIMARY KEY(repo,num,sha)
       )`);
       if (
@@ -137,7 +137,7 @@ export class ReviewRequests {
           )
           .get()
       )
-        db.exec("ALTER TABLE review_requests ADD COLUMN astraBatch TEXT");
+        db.run("ALTER TABLE review_requests ADD COLUMN astraBatch TEXT");
     }).immediate();
   }
   get({ repo, num, sha }: ReviewRequest) {
