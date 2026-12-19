@@ -2,6 +2,7 @@ import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import type { RecoveryEligibility } from "./worker";
 
 export type ReviewAction = {
   kind?: "codex";
@@ -28,6 +29,7 @@ export type ProcessingCounts = {
 };
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   retryHead?: string;
+  recoveryEligibility?: RecoveryEligibility;
 };
 export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   title?: string;

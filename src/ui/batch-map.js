@@ -154,7 +154,7 @@ function batchMap(b) {
     );
   }
   b.items.forEach((item, i) => {
-    const { changed, label } = sourceLabel(b, item);
+    const { changed, label } = sourceLabel(item);
     const levelKey = item.classification?.level;
     const level = (Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown)[0];
     const size = item.classification
