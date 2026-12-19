@@ -1,10 +1,23 @@
 import { changesRequested, eligible } from "./candidate";
 import type { Batch, Worker } from "./worker";
 import type { Metrics, Row } from "./metrics";
-import { reviewTarget } from "./review-requests";
+import {
+  reviewRequestKey,
+  reviewTarget,
+  type HistoryIndex,
+  type ReviewRequestMap,
+} from "./review-requests";
 import { rejectionLabel } from "./review-report";
 
 type Pull = Row & { integrated: boolean; batchId?: string };
+
+export type BlockResolutionContext = {
+  historyIndex?: HistoryIndex;
+  requests?: ReviewRequestMap;
+  controls?: { paused: boolean; caps: Record<string, number> };
+  isStopped?: (repo: string) => boolean;
+};
+
 const observation = "En observación hasta que lo retomes desde el panel.";
 const uncertain =
   "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo.";
@@ -17,12 +30,17 @@ export class BlockResolutions {
     private metrics: Metrics,
   ) {}
 
-  action(history: Batch[], row: Pull) {
+  action(history: Batch[], row: Pull, context?: BlockResolutionContext) {
     const { repo, num, sha } = row;
     if (row.integrated || row.state !== "OPEN") return;
-    const last = history.find(
-      (b) => b.repo === repo && b.items.some((i) => i.pr === num),
-    );
+    const prior = context?.historyIndex
+      ? (context.historyIndex.byPr.get(`${repo}:${num}`) ?? [])
+      : undefined;
+    const last = prior
+      ? prior[0]
+      : history.find(
+          (b) => b.repo === repo && b.items.some((i) => i.pr === num),
+        );
     const source = last?.recovery?.find((r) => r.pr === num);
     if (last && source?.status === "observing")
       return {
@@ -38,7 +56,11 @@ export class BlockResolutions {
       row.reviewDecision === "CHANGES_REQUESTED"
     )
       return;
-    const target = reviewTarget(history, { repo, num, sha, astraBatch: batch });
+    const target = reviewTarget(
+      history,
+      { repo, num, sha, astraBatch: batch },
+      prior,
+    );
     if (!target) return;
     const { reassess } = target;
     if (
@@ -46,14 +68,18 @@ export class BlockResolutions {
       row.scope?.status !== (reassess === "inspection" ? "inspection" : "ok")
     )
       return;
-    const request = this.worker.requests.get(row);
+    const request = context?.requests
+      ? context.requests.get(reviewRequestKey(row))
+      : this.worker.requests.get(row);
     if (request?.error === null)
       return request.astraBatch === batch
         ? { batch, status: "queued", reassess }
         : undefined;
     const controls = this.worker.controls;
-    const { paused, caps } = controls.read();
-    const stopped = controls.stopped(repo);
+    const { paused, caps } = context?.controls ?? controls.read();
+    const stopped = context?.isStopped
+      ? context.isStopped(repo)
+      : controls.stopped(repo);
     const astra =
       stopped || paused || caps[repo] === 0
         ? "Las revisiones del proyecto están en pausa."

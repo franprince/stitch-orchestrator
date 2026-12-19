@@ -1,7 +1,7 @@
 import { GitHubLogin } from "./oauth";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
-import { feedback, workspaceKey } from "./stitch";
+import { initFeedbackTable, sweepFeedback, workspaceKey } from "./stitch";
 import { StitchLoops, ownRepo } from "./loop-api";
 import { Loops } from "./loops";
 import { notifyPolicy } from "./policy";
@@ -145,23 +145,16 @@ if (cmd === "release") {
     }
     setTimeout(reconcileBases, 300000);
   }
+  initFeedbackTable(worker.q.db);
   async function sendFeedback() {
-    for (const b of worker.findPendingFeedback(enabled)) {
-      try {
-        if (stopped(b.repo)) continue;
-        await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () =>
-          stopped(b.repo),
-        );
-      } catch (e) {
-        console.warn(
-          "Stitch feedback",
-          b.repo,
-          b.pr,
-          e instanceof Error ? e.message : "unknown",
-        );
-      }
+    try {
+      await sweepFeedback(worker.q.db, enabled, workspace, token, {
+        request: fetch,
+        stopped,
+      });
+    } finally {
+      setTimeout(sendFeedback, 300000);
     }
-    setTimeout(sendFeedback, 300000);
   }
   if (process.env.GITHUB_TOKEN && additions.length) void onboard();
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();

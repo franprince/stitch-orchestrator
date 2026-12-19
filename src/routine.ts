@@ -1,12 +1,12 @@
 import { fullName, Queue, targets, type Repo } from "./queue";
 
-export const triggerIdPattern = /^trig_[\w-]+$/;
-export const sessionIdPattern = /^(?:session|cse)_[\w-]+$/;
+const triggerIdPattern = /^trig_[\w-]+$/;
+const sessionIdPattern = /^(?:session|cse)_[\w-]+$/;
 
 export const isTriggerId = (value: unknown): value is string =>
   typeof value === "string" && triggerIdPattern.test(value);
 
-export const isSessionId = (value: unknown): value is string =>
+const isSessionId = (value: unknown): value is string =>
   typeof value === "string" && sessionIdPattern.test(value);
 
 export async function fireRoutine(

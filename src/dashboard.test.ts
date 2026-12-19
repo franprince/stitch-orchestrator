@@ -762,6 +762,73 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
 
+test("OAuth login state is stateless across >1000 requests and rejects tampered or expired cookies", async () => {
+  const { panel, send, login } = setup();
+  for (let i = 0; i < 1005; i++) {
+    const res = await panel.handle(new Request(origin + "/dashboard/login"));
+    expect(res.status).toBe(303);
+  }
+  const loginRes = await panel.handle(new Request(origin + "/dashboard/login"));
+  expect(loginRes.status).toBe(303);
+  const setCookie = loginRes.headers.getSetCookie()[0];
+  expect(setCookie).toContain(
+    "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
+  );
+  const cookiePair = setCookie.split(";")[0];
+  expect(cookiePair.length).toBeLessThan(512);
+  const state = new URL(loginRes.headers.get("location")!).searchParams.get(
+    "state",
+  )!;
+  const [, token] = cookiePair.split("=");
+  const [iv, ct, tag] = token.split(".");
+  const flip = (s: string) => (s[0] === "A" ? "B" : "A") + s.slice(1);
+  for (const badCookie of [
+    `__Host-stitch-oauth=${iv}.${flip(ct)}.${tag}`,
+    `__Host-stitch-oauth=${iv}.${ct}.${flip(tag)}`,
+    `__Host-stitch-oauth=${flip(iv)}.${ct}.${tag}`,
+    "__Host-stitch-oauth=not-a-valid-token",
+    "",
+  ]) {
+    const badRes = await panel.handle(
+      new Request(origin + "/dashboard/callback?code=test&state=" + state, {
+        headers: badCookie ? { cookie: badCookie } : {},
+      }),
+    );
+    expect(badRes.status).toBe(403);
+    expect(badRes.headers.getSetCookie()[0]).toContain(
+      "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+  }
+  const mismatch = await panel.handle(
+    new Request(origin + "/dashboard/callback?code=test&state=wrong", {
+      headers: { cookie: cookiePair },
+    }),
+  );
+  expect(mismatch.status).toBe(403);
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 600001;
+    const expired = await panel.handle(
+      new Request(origin + "/dashboard/callback?code=test&state=" + state, {
+        headers: { cookie: cookiePair },
+      }),
+    );
+    expect(expired.status).toBe(403);
+    expect(expired.headers.getSetCookie()[0]).toContain(
+      "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+  } finally {
+    Date.now = realNow;
+  }
+  const auth = await login();
+  expect(auth.status).toBe(303);
+  expect(auth.headers.get("location")).toBe("/dashboard");
+  expect(auth.headers.getSetCookie()[0]).toContain(
+    "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+  );
+  expect((await send("/data")).status).toBe(200);
+});
+
 test("metrics sync records ok, paused, and sanitized error outcomes in dashboard snapshots", async () => {
   const { panel, send, login } = setup();
   await login();
@@ -2387,3 +2454,399 @@ test("the orchestrator can resolve conflicts while remaining outside automated b
   expect(panel.batchRepos).not.toContain(ownRepo);
   expect(panel.publish).not.toContain(ownRepo);
 });
+
+test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuses, and CSRF rotation", async () => {
+  const source = uiText("panel.js");
+  const start = source.indexOf("function updateCsrf(");
+  const end = source.indexOf("function mergeAction(");
+  const slice = source.slice(start, end);
+  const inputs = [{ value: "tok-0" }, { value: "tok-0" }];
+  const data = { csrf: "tok-0" };
+  let reloads = 0;
+  const requests: { url: string; method: string; body: URLSearchParams; hasSignal: boolean }[] = [];
+  let nextResponse: () => Response | Promise<Response> = () => Response.json({ ok: true, csrf: "tok-1" });
+
+  const { postForm, postSelector } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    `${slice}
+    ${uiText("selector.js")}
+    return { postForm, postSelector };`,
+  )(
+    data,
+    { querySelectorAll: () => inputs },
+    { reload: () => { reloads++; } },
+    async (url: string, init: { method: string; body: URLSearchParams; signal?: AbortSignal }) => {
+      requests.push({ url, method: init.method, body: init.body, hasSignal: Boolean(init.signal) });
+      return nextResponse();
+    },
+  );
+
+  // Plain object + default CSRF rotation
+  const ok1 = await postForm("/dashboard/retry-ci", { batch: "b1", head: "h1" }, { timeoutMs: 45000 });
+  expect(ok1).toEqual({ ok: true, data: { ok: true, csrf: "tok-1" } });
+  expect(requests[0].url).toBe("/dashboard/retry-ci");
+  expect(requests[0].method).toBe("POST");
+  expect(requests[0].body.get("csrf")).toBe("tok-0");
+  expect(requests[0].body.get("batch")).toBe("b1");
+  expect(requests[0].hasSignal).toBeTrue();
+  expect(data.csrf).toBe("tok-1");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
+
+  // Preserve repeated fields and leave the token alone if the response omits it.
+  const params = new URLSearchParams([["pick", "a"], ["pick", "b"]]);
+  nextResponse = () => Response.json({ result: "preview", counts: { opus: 1, sonnet: 0, changed: 0, forced: 0 } });
+  const preview = await postForm("/dashboard/selector", params, { timeoutMs: 15000 });
+  expect(preview.ok).toBeTrue();
+  expect(requests[1].body.getAll("pick")).toEqual(["a", "b"]);
+  expect(requests[1].body.get("csrf")).toBe("tok-1");
+  expect(data.csrf).toBe("tok-1");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
+
+  // autoRotateCsrf: false leaves data.csrf untouched even when payload.csrf is present
+  nextResponse = () => Response.json({ result: "refused", csrf: "tok-ignored" });
+  const refused = await postForm("/dashboard/review", { repo: "r" }, { autoRotateCsrf: false });
+  expect(refused).toEqual({ ok: true, data: { result: "refused", csrf: "tok-ignored" } });
+  expect(data.csrf).toBe("tok-1");
+
+  // A closed dialog's preview may arrive after a save in a reopened dialog.
+  let finishPreview!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { finishPreview = resolve; });
+  nextResponse = () => delayed;
+  const pending = postSelector(new URLSearchParams({ action: "preview" }));
+  nextResponse = () => Response.json({ result: "saved", csrf: "tok-2" });
+  await postSelector(new URLSearchParams({ action: "save" }));
+  finishPreview(Response.json({ result: "preview", csrf: "tok-1" }));
+  await pending;
+  expect(data.csrf).toBe("tok-2");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-2", "tok-2"]);
+
+  // 403 reloads by default
+  nextResponse = () => new Response("forbidden", { status: 403 });
+  const reloaded = await postForm("/dashboard/loops", { action: "save" });
+  expect(reloaded).toEqual({ reloaded: true });
+  expect(reloads).toBe(1);
+
+  // reloadOn403: false throws instead of reloading
+  await expect(postForm("/dashboard/resolve", { action: "astra" }, { reloadOn403: false })).rejects.toThrow();
+  expect(reloads).toBe(1);
+
+  // staleStatuses returns { status, stale: true } without throwing
+  nextResponse = () => new Response("conflict", { status: 409 });
+  const stale = await postForm("/dashboard/selector", { action: "save" }, { staleStatuses: [400, 409] });
+  expect(stale).toEqual({ status: 409, stale: true });
+
+  // Non-OK status not in staleStatuses throws
+  nextResponse = () => new Response("server error", { status: 500 });
+  await expect(postForm("/dashboard/conflicts", { action: "status" }, { staleStatuses: [400, 409] })).rejects.toThrow();
+});
+
+test("PR target validation rejects malformed PR numbers and non-oid SHAs without rotating CSRF", async () => {
+  const { panel, send, login } = setupWithLoops([repo, ownRepo]);
+  await login();
+  const sha = "a".repeat(40);
+  const { csrf } = await (await send("/data")).json();
+  const invalidInputs: Record<string, string>[] = [
+    { pr: "0" },
+    { pr: "01" },
+    { pr: "9007199254740992" },
+    { sha: "A".repeat(40) },
+    { sha: "a".repeat(39) },
+  ];
+  const routes: [string, Record<string, string>][] = [
+    ["/review", { csrf, repo, pr: "1", sha, batch: "" }],
+    ["/conflicts", { csrf, repo, pr: "1", sha, action: "status" }],
+    ["/codex-review", { csrf, repo: ownRepo, pr: "1", sha, batch: "" }],
+    [
+      "/orchestrator-merge",
+      { csrf, repo: ownRepo, pr: "1", sha, confirm: "develop", batch: "" },
+    ],
+  ];
+  for (const [path, base] of routes) {
+    for (const bad of invalidInputs) {
+      const res = await send(path, { ...base, ...bad });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+      expect(res.headers.get("content-security-policy")).toContain(
+        "default-src 'none'",
+      );
+    }
+  }
+  // CSRF token must remain valid after all 400 responses.
+  const statusRes = await send("/conflicts", {
+    csrf,
+    repo,
+    pr: "1",
+    sha,
+    action: "status",
+  });
+  expect(statusRes.status).toBe(200);
+  expect((await statusRes.json()).csrf).toBe(csrf);
+  expect(
+    (await send("/review", { csrf, repo, pr: "1", sha, batch: "" })).status,
+  ).toBe(409);
+});
+
+test("JSON POST routes preserve status mapping, security headers, side-effect gating, and per-route CSRF rotation", async () => {
+  const env: Record<string, string> = {
+    NIHONGO_RENSHUU_REVIEW_MODE: "github",
+  };
+  for (const role of ["", "OPUS_", "OPUS_VALIDATION_", "HAIKU_REVIEW_"]) {
+    const key = "NIHONGO_RENSHUU_" + role + "ROUTINE_";
+    env[key + "ID"] = "trig_test_" + role;
+    env[key + "TOKEN"] = "token";
+  }
+  const { panel, send, login } = setup("42", env);
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  await login();
+  const sha = "a".repeat(40);
+  let csrf: string = (await (await send("/data")).json()).csrf;
+
+  // 1. /dashboard/retry-ci: 400/409/502 do not rotate CSRF or wake; success rotates CSRF, wakes, and keeps headers.
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  let retryOutcome = "stale";
+  panel.worker.retryCI = async () => retryOutcome;
+
+  expect(
+    (await send("/retry-ci", { csrf, batch: "b1", head: "bad" })).status,
+  ).toBe(400);
+  expect(
+    (await send("/retry-ci", { csrf, batch: "b1", head: sha })).status,
+  ).toBe(409);
+  retryOutcome = "unavailable";
+  expect(
+    (await send("/retry-ci", { csrf, batch: "b1", head: sha })).status,
+  ).toBe(502);
+  expect(wakes).toBe(0);
+
+  retryOutcome = "queued";
+  const retryOk = await send("/retry-ci", { csrf, batch: "b1", head: sha });
+  expect(retryOk.status).toBe(200);
+  expect(retryOk.headers.get("content-type")).toBe(
+    "application/json; charset=utf-8",
+  );
+  expect(retryOk.headers.get("cache-control")).toBe("private, no-store");
+  expect(retryOk.headers.get("content-security-policy")).toContain(
+    "default-src 'none'",
+  );
+  const retryBody = await retryOk.json();
+  expect(retryBody.result).toBe("queued");
+  expect(retryBody.csrf).not.toBe(csrf);
+  expect(wakes).toBe(1);
+  csrf = retryBody.csrf;
+
+  // 2. /dashboard/selector: preview does not rotate CSRF; save does.
+  const selectorForm = {
+    csrf,
+    action: "preview",
+    repo,
+    mode: "github",
+    simple: "haiku",
+    standard: "codex",
+    complex: "codex",
+    metered: "yes",
+    standardBatch: "sonnet",
+    complexBatch: "opus",
+    revision: "0",
+    lines: "250",
+    files: "7",
+  };
+  const previewRes = await send("/selector", selectorForm);
+  expect(previewRes.status).toBe(200);
+  expect(previewRes.headers.get("content-type")).toBe(
+    "application/json; charset=utf-8",
+  );
+  expect(previewRes.headers.get("cache-control")).toBe("private, no-store");
+  const previewBody = await previewRes.json();
+  expect(previewBody.result).toBe("preview");
+  expect(previewBody.csrf).toBe(csrf);
+
+  const saveRes = await send("/selector", { ...selectorForm, action: "save" });
+  expect(saveRes.status).toBe(200);
+  const saveBody = await saveRes.json();
+  expect(saveBody.result).toBe("saved");
+  expect(saveBody.csrf).not.toBe(csrf);
+  csrf = saveBody.csrf;
+
+  // 3. /dashboard/conflicts: action=status does not rotate CSRF.
+  panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+    repo,
+    24,
+    JSON.stringify({
+      repo,
+      num: 24,
+      sha,
+      state: "OPEN",
+      base: "develop",
+      conflict: true,
+      scope: { status: "ok" },
+      updated: "2026-12-18",
+      draft: false,
+      rejected: false,
+    }),
+  ]);
+  const conflictStatusRes = await send("/conflicts", {
+    csrf,
+    repo,
+    pr: "24",
+    sha,
+    action: "status",
+  });
+  expect(conflictStatusRes.status).toBe(200);
+  const conflictStatusBody = await conflictStatusRes.json();
+  expect(conflictStatusBody.result).toBe("ready");
+  expect(conflictStatusBody.csrf).toBe(csrf);
+
+  // 4. /dashboard/codex-review and /dashboard/orchestrator-merge:
+  //    unavailable returns 200 JSON without rotating CSRF; unknown rotates CSRF.
+  panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+    ownRepo,
+    32,
+    JSON.stringify({
+      repo: ownRepo,
+      num: 32,
+      sha,
+      state: "OPEN",
+      base: "develop",
+      conflict: false,
+      draft: false,
+      rejected: false,
+      codexReview: "CLEAN",
+    }),
+  ]);
+  panel.codex.client = () => async () => {
+    throw Error("network error");
+  };
+  const mergeUnavailableRes = await send("/orchestrator-merge", {
+    csrf,
+    repo: ownRepo,
+    pr: "32",
+    sha,
+    confirm: "develop",
+    batch: "",
+  });
+  expect(mergeUnavailableRes.status).toBe(200);
+  const mergeUnavailableBody = await mergeUnavailableRes.json();
+  expect(mergeUnavailableBody).toEqual({ result: "unavailable", csrf });
+
+  panel.codex.client =
+    () =>
+    async (route) => {
+      if (route === "pulls/32")
+        return {
+          number: 32,
+          state: "open",
+          draft: false,
+          merged: false,
+          labels: [],
+          base: { ref: "develop" },
+          mergeable: true,
+          mergeable_state: "clean",
+          head: {
+            ref: "stitch/test",
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      if (route === "issues/32/comments?per_page=100")
+        return [
+          {
+            id: 1,
+            user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+            body:
+              "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+              JSON.stringify({
+                code_review: {
+                  status: "completed",
+                  commit_sha: sha,
+                  has_any_findings: false,
+                  has_unresolved_findings: false,
+                },
+              }) +
+              " -->",
+          },
+        ];
+      return [];
+    };
+  panel.codex.mergePull = async () => {
+    throw Error("connection reset");
+  };
+  const mergeUnknownRes = await send("/orchestrator-merge", {
+    csrf,
+    repo: ownRepo,
+    pr: "32",
+    sha,
+    confirm: "develop",
+    batch: "",
+  });
+  expect(mergeUnknownRes.status).toBe(200);
+  const mergeUnknownBody = await mergeUnknownRes.json();
+  expect(mergeUnknownBody.result).toBe("unknown");
+  expect(mergeUnknownBody.csrf).not.toBe(csrf);
+  csrf = mergeUnknownBody.csrf;
+
+  // 5. /dashboard/loops: Dashboard.handle() does not call loops.view() on 400 or 409 error responses.
+  let viewCalls = 0;
+  let inChange = false;
+  const originalChange = panel.loops!.change.bind(panel.loops!);
+  panel.loops!.change = (form) => {
+    inChange = true;
+    try {
+      return originalChange(form);
+    } finally {
+      inChange = false;
+    }
+  };
+  const originalView = panel.loops!.view.bind(panel.loops!);
+  panel.loops!.view = (...args) => {
+    if (!inChange) viewCalls++;
+    return originalView(...args);
+  };
+  expect(
+    (
+      await send("/loops", {
+        csrf,
+        action: "settings",
+        confirm: "settings",
+        revision: "0",
+        limit: "0",
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await send("/loops", {
+        csrf,
+        action: "settings",
+        confirm: "settings",
+        revision: "99",
+        limit: "2",
+      })
+    ).status,
+  ).toBe(409);
+  expect(viewCalls).toBe(0);
+  const loopsOk = await send("/loops", {
+    csrf,
+    action: "settings",
+    confirm: "settings",
+    revision: "0",
+    limit: "2",
+  });
+  expect(loopsOk.status).toBe(200);
+  const loopsBody = await loopsOk.json();
+  expect(loopsBody.csrf).not.toBe(csrf);
+  expect(viewCalls).toBe(1);
+});
+
