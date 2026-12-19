@@ -234,7 +234,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   for (const b of batchFixtures) worker.save({ ...b }, b.state, b.message);
 
   // Mark one done batch as already having feedback sent.
-  q.db.exec("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
+  q.db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
   q.db.run("INSERT INTO feedback VALUES(?,?)", ["old-nihongo", "sent"]);
 
   // Seed >12 releases per repo plus a disabled repo.

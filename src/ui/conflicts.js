@@ -153,22 +153,13 @@ function conflictDialog(r) {
     if (!current()) return;
     for (const control of panel.querySelectorAll("button,input,select")) control.disabled = true;
     try {
-      const response = await fetch("/dashboard/conflicts", {
-        method: "POST",
-        body: new URLSearchParams({
-          csrf: data.csrf,
-          repo: r.repo,
-          pr: r.num,
-          sha: r.sha,
-          action,
-          ...params,
-        }),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (response.status === 403) return location.reload();
-      if (!response.ok) throw Error();
-      const state = await response.json();
-      updateCsrf(state.csrf);
+      const response = await postForm(
+        "/dashboard/conflicts",
+        { repo: r.repo, pr: r.num, sha: r.sha, action, ...params },
+        { timeoutMs: 15000 },
+      );
+      if (response.reloaded) return;
+      const state = response.data;
       if (r.conflictFix.result !== state.result) {
         r.conflictFix.result = state.result;
         displayList();

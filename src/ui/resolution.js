@@ -72,32 +72,22 @@ function resolutionDialog(r, confirm) {
   const panel = div("resolution-panel", id, meta);
   const send = async (action) => {
     for (const control of panel.querySelectorAll("button,input")) control.disabled = true;
-    const body = new URLSearchParams({
-      csrf: data.csrf,
-      repo: r.repo,
-      pr: r.num,
-      sha: r.sha,
-      batch,
-      action,
-    });
+    const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, batch, action });
     if (action === "astra" || action === "reevaluate") body.set("metered", "yes");
     if (action === "discard") body.set("confirm", "close");
     try {
-      const response = await fetch("/dashboard/resolve", {
-        method: "POST",
-        body,
-        signal: AbortSignal.timeout(95000),
+      const response = await postForm("/dashboard/resolve", body, {
+        timeoutMs: 95000,
+        staleStatuses: [400, 409],
       });
-      if (response.status === 403) return location.reload();
-      if (response.status === 400 || response.status === 409) {
+      if (response.reloaded) return;
+      if (response.stale) {
         feedback.textContent =
           "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
         if (!panel.isConnected) notice(pr + " · " + feedback.textContent, true);
         return;
       }
-      if (!response.ok) throw Error();
-      const { csrf, result } = await response.json();
-      updateCsrf(csrf);
+      const { result } = response.data;
       const messages = {
         queued: manual ? "Reevaluación con Astra en cola." : "Resolución con Astra en cola.",
         observing: "En observación hasta que lo retomes.",

@@ -93,26 +93,20 @@ function createLoopPanel() {
       saving = send.disabled = true;
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
-      body.set("csrf", data.csrf);
       body.set("revision", rev);
       body.set("confirm", confirm);
       try {
-        const r = await fetch("/dashboard/loops", {
-          method: "POST",
-          body,
-          signal: AbortSignal.timeout(15000),
+        const r = await postForm("/dashboard/loops", body, {
+          timeoutMs: 15000,
+          staleStatuses: [400, 409],
         });
-        if (r.status === 403) return location.reload();
-        if (r.status === 409 || r.status === 400) {
+        if (r.reloaded) return;
+        if (r.stale) {
           feedback.textContent =
             "Cambió la selección o la configuración. Cerrá esta ventana y actualizá el panel.";
           return;
         }
-        if (!r.ok) throw Error();
-        const result = await r.json();
-        data.csrf = result.csrf;
-        for (const input of document.querySelectorAll('input[name="csrf"]'))
-          input.value = data.csrf;
+        const result = r.data;
         board = result.board;
         picks.clear();
         if (form.isConnected) $("detail").close();

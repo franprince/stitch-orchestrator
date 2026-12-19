@@ -47,7 +47,7 @@ export class Loops {
     private stopped: (repo: string) => boolean,
     private metrics?: Metrics,
   ) {
-    db.exec(`
+    db.run(`
       CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_archive (key TEXT PRIMARY KEY, archived INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_orders (
