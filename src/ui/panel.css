@@ -62,6 +62,14 @@ h1 { font-size: 31px; letter-spacing: -.047em }
 #refresh .icon { width: 15px; height: 15px }
 #refresh:hover, #refresh[aria-busy] { color: white }
 #refresh.stale-sync { color: var(--orange) }
+#refresh.sync-error {
+  color: var(--orange);
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--orange) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--orange) 28%, transparent);
+}
+#refresh.sync-error:hover { background: color-mix(in srgb, var(--orange) 16%, transparent); color: var(--orange) }
 #refresh[aria-busy] .icon { animation: spin .55s linear }
 .hero .actions { gap: 12px }
 .picker { max-width: min(38vw, 300px); position: relative; background: #222236ea; border-color: #47475f; gap: 9px; font-weight: 500 }
@@ -159,7 +167,7 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
   --rail: minmax(0, 1fr) 5.8% 106px 7% 104px 7% 106px;
   grid-template-columns: minmax(170px, .94fr) minmax(0, 3.65fr) 117px 24px;
 }
-.pr-row { grid-template-columns: minmax(0,1fr) 118px 322px 158px 88px 22px; min-height: 80px; column-gap: 16px }
+.pr-row { grid-template-columns: minmax(0,1fr) 118px 322px 158px 88px 24px; min-height: 80px; column-gap: 16px }
 .columns {
   padding-block: 10px; min-height: auto; background: #13141e; color: var(--muted); font-size: 12px; font-weight: 510;
 }
@@ -321,7 +329,9 @@ dialog .review-action { margin-top: 16px }
 #projects { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px }
 #projects .release-row:only-child { grid-column: 1 / -1 }
 .release-row { padding: 13px; min-width: 0; width: 100%; background: var(--inset); border: 1px solid var(--line); border-radius: 10px; justify-content: space-between; text-align: left; gap: 6px }
+.release-badges { margin-left: auto; gap: 6px; flex-wrap: wrap; justify-content: flex-end }
 .release-row .badge { margin-left: auto }
+.release-row .release-badges .badge { margin-left: 0 }
 .release-row > .icon { color: var(--muted); width: 15px }
 .release-row .project-info span { font-size: 11px }
 button.release-row:hover { background: #1c1e2d; border-color: #41405a }
@@ -340,6 +350,7 @@ dialog::backdrop { background: #05050cbb; backdrop-filter: blur(5px) }
 body:has(dialog[open]) { overflow: hidden }
 .dismiss { position: absolute; top: 16px; right: 16px }
 #detail:has(.release-notes) { width: min(690px, 100% - 28px) }
+#detail:has(.service-status) { width: min(672px, 100% - 28px) }
 .release-notes { margin-top: 20px; border-top: 1px solid var(--line); overflow-wrap: anywhere; line-height: 1.6; font-size: 14px }
 .release-notes h4 { font-size: 14px; color: var(--soft); margin: 18px 0 6px }
 .release-notes li { margin-bottom: 8px }
@@ -355,14 +366,63 @@ dialog select { height: 44px; font-size: 14px }
 dialog a { font-weight: 550 }
 dialog a .icon { width: 16px }
 .dialog-actions { margin-top: 26px; justify-content: flex-end }
-.pause-controls { margin-top: 12px }
-.pause-controls > .flex { font-size: 13px; justify-content: space-between; padding: 6px 0; border-top: 1px solid var(--line) }
-.pause-controls > .flex:first-of-type { color: var(--purple); font-weight: 650 }
-.pause-controls span { overflow-wrap: anywhere }
-.pause-controls .btn { font-size: 12px; height: 30px; min-width: 90px; padding-inline: 8px }
-.pause-controls .btn:not(:disabled)[aria-label^="Reanudar"] { color: var(--green) }
+.service-tabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px;
+  padding: 4px; margin-bottom: 18px; border-radius: 12px;
+  background: var(--inset); border: 1px solid var(--border);
+}
+.service-tab {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid transparent;
+  font-size: 13.5px; font-weight: 540; color: var(--muted); white-space: nowrap;
+}
+.service-tab:hover { color: var(--text) }
+.service-tab[aria-selected="true"] {
+  background: #27283b; border-color: #3d3e54; color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 3px #0004;
+}
+.tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--orange); flex: none }
+.service-panel > p:first-child { margin-top: 0 }
+.service-panel > .fields:first-child { margin-top: 4px }
+.service-panel .settings-status { margin-top: 12px }
+.service-panel .settings-heading:first-child { margin-top: 4px }
+.pause-controls { margin-top: 16px; border-bottom: 1px solid var(--line) }
+.pause-item { padding: 12px 0; border-top: 1px solid var(--line) }
+.pause-row { font-size: 13.5px; justify-content: space-between; gap: 12px }
+.pause-scope { min-width: 0; gap: 10px; flex-wrap: wrap }
+.pause-title { overflow-wrap: anywhere; font-weight: 540 }
+.pause-global .pause-title { color: var(--purple); font-weight: 650 }
+.pause-badge {
+  font-size: 11px; font-weight: 560; padding: 2px 8px; border-radius: 6px;
+  background: #27283b; color: var(--soft); white-space: nowrap;
+}
+.pause-controls .btn { font-size: 12.5px; height: 32px; min-width: 84px; padding-inline: 12px; border-radius: 8px }
+.pause-controls .btn.resume:not(:disabled) {
+  color: var(--green); background: color-mix(in srgb, var(--green) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--green) 40%, var(--border));
+}
+.pause-controls .btn.resume:not(:disabled):hover {
+  background: color-mix(in srgb, var(--green) 20%, var(--panel));
+  border-color: color-mix(in srgb, var(--green) 60%, var(--border));
+  color: var(--green);
+}
+.pause-confirm {
+  margin-top: 12px; padding: 14px 16px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--orange) 50%, var(--border));
+  background: color-mix(in srgb, var(--orange) 10%, var(--panel));
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px;
+}
+.pause-confirm p { margin: 0; flex: 1 1 240px; font-size: 13px; color: var(--text); line-height: 1.55 }
+.pause-confirm-actions { gap: 8px; margin-left: auto; flex-shrink: 0 }
+.pause-controls .btn.warn {
+  color: var(--orange); background: color-mix(in srgb, var(--orange) 18%, var(--panel));
+  border-color: color-mix(in srgb, var(--orange) 58%, var(--border)); font-weight: 600;
+}
+.pause-controls .btn.warn:not(:disabled):hover {
+  background: color-mix(in srgb, var(--orange) 28%, var(--panel));
+  border-color: var(--orange); color: #ffd4ae;
+}
 #detail:has(.review-controls) { width: min(672px, 100% - 28px) }
-#detail:has(.review-controls) h2 { margin-bottom: 8px }
 .settings-status { font-size: 12px; flex-wrap: wrap; gap: 5px 14px }
 .settings-status > span:first-child { color: var(--accent); font-weight: 550 }
 .settings-status > span:first-child::before {
@@ -432,6 +492,20 @@ code { color: #c9b7ff; font-size: .98em }
 .fields dt, .guide dd { color: var(--muted) }
 .fields dd { text-align: right }
 .fields dd a { justify-content: flex-end }
+.sync-list { display: grid; gap: 8px; margin-top: 12px }
+.sync-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--inset);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  gap: 8px;
+}
+.sync-item .dot { color: var(--accent) }
+.sync-item strong { color: var(--text); font-weight: 560 }
+.sync-item .sync-detail { margin-left: auto; color: var(--soft); text-align: right }
+.sync-item.pink { border-color: color-mix(in srgb, var(--pink) 35%, var(--border)) }
+.sync-item.pink .sync-detail { color: var(--pink) }
 .related { display: flex; margin-top: 16px }
 .input-pr { padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--inset); margin-top: 8px; font-size: 13px }
 .input-pr span { display: block; margin-top: 6px; font-size: 12px }
@@ -444,11 +518,11 @@ dialog .pink { color: var(--pink) }
 @media (max-width: 1210px) {
   .batch-row, .batch-row.columns {
     --rail: minmax(0,1fr) 5.2% 100px 5.7% 93px 5.7% 96px;
-    grid-template-columns: 168px minmax(0,1fr) 105px 20px;
+    grid-template-columns: 168px minmax(0,1fr) 105px 24px;
     column-gap: 13px;
   }
   .project { gap: 8px }
-  .pr-row { column-gap: 10px; grid-template-columns: minmax(0,1fr) 116px 295px 135px 80px 21px }
+  .pr-row { column-gap: 10px; grid-template-columns: minmax(0,1fr) 116px 295px 135px 80px 24px }
   .pr-review { gap: 4px }
   .batch-row .source { padding-inline: 6px; gap: 5px }
   .batch-row .source .level { font-size: 10px; padding-inline: 4px }
@@ -465,9 +539,8 @@ dialog .pink { color: var(--pink) }
 @media (max-width: 1100px) {
   #summary { flex-direction: column; align-items: start; gap: 0 }
   #summary > div + div { border-left: none; padding-left: 0 }
-  .overview .intro { gap: 12px }
-  .overview #refresh { padding: 5px; flex: none }
-  .overview #stamp { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+  .overview .intro { gap: 6px 12px }
+  .overview #refresh { padding: 4px 0; min-height: 24px; max-width: 100%; text-align: left }
   .batch-row.columns { display: none }
   .batch-row { --rail: minmax(0,1fr) 5% 106px 6% 104px 6% 106px; grid-template-columns: 1fr auto 24px; gap: 14px; padding-block: 18px }
   .pipeline { grid-column: 1/-1; grid-row: 2 }
@@ -523,7 +596,6 @@ dialog .pink { color: var(--pink) }
   .tools summary { padding: 0 9px }
   .search { width: 168px; gap: 6px }
   #worker { font-size: 12px }
-  .account .quiet { display: none }
   .actions .btn { padding: 0 11px; font-size: 13px }
   .metric { padding: 14px }
   .metric .tile { width: 26px; height: 26px; border-radius: 7px }
@@ -537,7 +609,7 @@ dialog .pink { color: var(--pink) }
   #summary button { padding-block: 4px }
   :root { --gap: 14px; --pad: 16px }
   .top .wrap { flex-wrap: wrap; height: auto; gap: 0; padding-top: 13px }
-  .account .demo, .account .quiet { display: inline-flex }
+  .account .demo { display: inline-flex }
   #worker::after { display: none }
   nav { order: 1; height: 49px; width: 100%; justify-content: space-between; gap: 8px; padding-inline: 2px; margin-top: 5px }
   nav a { gap: 6px }
@@ -557,7 +629,7 @@ dialog .pink { color: var(--pink) }
   .search { width: auto; flex: 1 1 180px; min-width: 0 }
   .batch-row, .pr-row { gap: 10px }
   .pr-row.columns { display: none }
-  .pr-row { grid-template-columns: minmax(0,1fr) auto 21px; row-gap: 8px; font-size: 12px }
+  .pr-row { grid-template-columns: minmax(0,1fr) auto 24px; row-gap: 8px; font-size: 12px }
   .pr-row .pr-info a { font-size: 13px }
   .pr-row .pr-info span { font-size: 11px }
   .pr-row .pr-review { margin-left: 0; gap: 12px; grid-area: 2 / 1 / auto / -1 }
@@ -575,12 +647,12 @@ dialog .pink { color: var(--pink) }
   .pixel-rocket { width: 82px; top: 50%; right: 12% }
 }
 @media (max-width: 680px) {
-  .batch-row { grid-template-columns: minmax(0,1fr) auto 19px; padding: 16px var(--pad); row-gap: 14px }
+  .batch-row { grid-template-columns: minmax(0,1fr) auto 24px; padding: 16px var(--pad); row-gap: 14px }
   .outcome { display: grid; justify-items: end; gap: 3px }
   .outcome time { font-size: 11px }
   .batch-row .project-info { display: grid; gap: 2px }
   .batch-row .project-info strong { font-size: 13px }
-  .more { width: 22px }
+  .more { width: 24px; min-width: 24px; min-height: 24px }
   .pipeline { grid-template-columns: 31% 5% 28% 5% 31% }
   .pipeline { --thread: #9274d4 }
   .sources, .map-sources {
@@ -609,13 +681,12 @@ dialog .pink { color: var(--pink) }
   .top .brand span { display: none }
 }
 @media (max-width: 540px) {
-  .overview .intro { flex-wrap: nowrap; gap: 4px }
-  .overview #refresh { margin-left: auto }
+  .overview .intro { flex-direction: column; align-items: flex-start; gap: 6px }
+  .overview #refresh { margin-left: 0 }
   .hero.overview { gap: 9px; padding-block: 0 }
   #worker .antenna { width: 26px }
   #worker { gap: 4px; white-space: normal; line-height: 1.24 }
   .account { gap: 8px }
-  .account .quiet { display: none }
   :root { --gap: 12px; --pad: 14px }
   .wrap { width: calc(100% - 28px) }
   .brand .mark { width: 27px; margin-right: 7px }
@@ -641,7 +712,7 @@ dialog .pink { color: var(--pink) }
   .toolbar { gap: 12px; align-items: center; padding: 14px var(--pad) }
   .toolbar > .flex:first-child { gap: 0 }
   .toolbar h2 { font-size: 16px }
-  .toolbar .quiet { width: 23px }
+  .toolbar .quiet { width: 24px; min-width: 24px; min-height: 24px }
   .switch { height: 32px; padding: 2px; font-size: 12px }
   .switch button { padding: 0 8px }
   #loose-count, #pr-lists span { margin-left: 0; font-size: 10px; padding: 1px 4px }
@@ -691,7 +762,7 @@ dialog .pink { color: var(--pink) }
   .wrap { width: calc(100% - 20px) }
   .account { gap: 7px }
   .actions .btn { padding-inline: 7px; gap: 4px; font-size: 11px }
-  .toolbar .quiet, #loose-count { display: none }
+  .switch button { padding-inline: 5px }
   #refresh { font-size: 11px }
   #worker { gap: 6px; font-size: 11px }
   .toolbar h2 { font-size: 14px }

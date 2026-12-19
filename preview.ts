@@ -528,7 +528,10 @@ const server = Bun.serve({
     const { pathname, origin } = new URL(req.url);
     panel.lastTick = Date.now() - minute;
     if (!pathname.startsWith("/dashboard"))
-      return statusResponse(req, panel.lastTick);
+      return statusResponse(req, panel.lastTick, {
+        configured: true,
+        paused: panel.worker.controls.stopped("*"),
+      });
     if (req.method === "POST") {
       if (req.headers.get("origin") !== origin)
         return new Response(null, { status: 403 });
