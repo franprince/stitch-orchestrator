@@ -1374,12 +1374,17 @@ function renderListPage(groups, result, filtered, unassigned) {
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
 }
-async function fetchListPage(url, signal) {
-  const res = await fetch(url, { cache: "no-store", signal });
+async function fetchDashboard(url, init) {
+  const res = await fetch(url, { cache: "no-store", ...init });
   if (res.status === 401) {
     location.replace("/dashboard");
     return null;
   }
+  return res;
+}
+async function fetchListPage(url, signal) {
+  const res = await fetchDashboard(url, { signal });
+  if (!res) return null;
   if (!res.ok) throw Error();
   return res.json();
 }
@@ -1689,65 +1694,72 @@ function renderBatchDetail(detail) {
   if (detail.next) content.push(batchLink(detail.next, "Siguiente intento"));
   if (b.state === "hold" && data.batchRepos.includes(b.repo)) {
     const paused = stopped(b.repo);
-    const form = el("form", "modal-footer");
-    form.method = "post";
-    form.action = "/dashboard/batch-recover";
-    for (const [name, value] of [
-      ["csrf", data.csrf],
-      ["id", b.id],
-    ]) {
-      form.append(Object.assign(el("input"), { type: "hidden", name, value }));
-    }
-    const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
-    closeBtn.onclick = () => $("detail").close();
-    const retryBtn = Object.assign(el("button", "btn primary", "Reintentar lote"), {
-      type: "submit",
-      disabled: paused,
-    });
-    if (paused) retryBtn.title = "Proyecto en pausa";
-    form.onsubmit = () => {
-      retryBtn.disabled = true;
-    };
-    const hintText = paused
-      ? "El proyecto está en pausa. Reanudalo para reintentar el lote."
-      : "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.";
-    form.append(
-      div("dialog-actions flex", closeBtn, retryBtn),
-      el("p", "footer-hint" + (paused ? " orange" : ""), hintText),
+    content.push(
+      modalRetryForm({
+        action: "/dashboard/batch-recover",
+        fields: [["id", b.id]],
+        label: "Reintentar lote",
+        disabled: paused,
+        title: paused ? "Proyecto en pausa" : "",
+        hint: paused
+          ? "El proyecto está en pausa. Reanudalo para reintentar el lote."
+          : "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
+      }),
     );
-    content.push(form);
   }
   showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
 }
-async function batchDetail(batchOrId) {
-  const id = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
+function modalRetryForm({ action, fields, label, disabled, title, hint }) {
+  const form = el("form", "modal-footer");
+  form.method = "post";
+  form.action = action;
+  for (const [name, value] of [["csrf", data.csrf], ...fields]) {
+    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+  }
+  const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
+  closeBtn.onclick = () => $("detail").close();
+  const retryBtn = Object.assign(el("button", "btn primary", label), {
+    type: "submit",
+    disabled: !!disabled,
+  });
+  if (title) retryBtn.title = title;
+  form.onsubmit = () => {
+    retryBtn.disabled = true;
+  };
+  form.append(
+    div("dialog-actions flex", closeBtn, retryBtn),
+    el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
+  );
+  return form;
+}
+async function fetchDetail(url, onSuccess, onError) {
   if (detailAbort) detailAbort.abort();
   const controller = new AbortController();
   detailAbort = controller;
   const seq = ++detailSeq;
   try {
-    const res = await fetch("/dashboard/batch?" + new URLSearchParams({ id }), {
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    if (res.status === 401) {
-      location.replace("/dashboard");
-      return;
-    }
+    const res = await fetchDashboard(url, { signal: controller.signal });
+    if (!res) return;
     if (!res.ok) throw Error();
     const detail = await res.json();
     if (seq !== detailSeq) return;
-    renderBatchDetail(detail);
+    onSuccess(detail);
   } catch (err) {
     if (err?.name === "AbortError" || seq !== detailSeq) return;
+    onError(err);
+  } finally {
+    if (detailAbort === controller) detailAbort = null;
+  }
+}
+async function batchDetail(batchOrId) {
+  const id = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
+  await fetchDetail("/dashboard/batch?" + new URLSearchParams({ id }), renderBatchDetail, () => {
     if (typeof batchOrId === "object" && batchOrId?.items) {
       renderBatchDetail({ batch: batchOrId, recoveryNext: {} });
     } else {
       showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
     }
-  } finally {
-    if (detailAbort === controller) detailAbort = null;
-  }
+  });
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
@@ -2182,29 +2194,13 @@ function renderPRDetail(detail) {
   showDetail(r.repo + " #" + r.num, ...content);
 }
 async function prDetail(r) {
-  if (detailAbort) detailAbort.abort();
-  const controller = new AbortController();
-  detailAbort = controller;
-  const seq = ++detailSeq;
-  try {
-    const res = await fetch(
-      "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
-      { cache: "no-store", signal: controller.signal },
-    );
-    if (res.status === 401) {
-      location.replace("/dashboard");
-      return;
-    }
-    if (!res.ok) throw Error();
-    const detail = await res.json();
-    if (seq !== detailSeq) return;
-    renderPRDetail(detail);
-  } catch (err) {
-    if (err?.name === "AbortError" || seq !== detailSeq) return;
-    renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
-  } finally {
-    if (detailAbort === controller) detailAbort = null;
-  }
+  await fetchDetail(
+    "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
+    renderPRDetail,
+    () => {
+      renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+    },
+  );
 }
 async function releaseNotes(x, target) {
   abortReleaseNotes();
@@ -2345,40 +2341,31 @@ function releaseDetail(x) {
     const latest = data.releases.find((r) => r.repo === x.repo);
     const busy =
       latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
-    const form = el("form", "modal-footer");
-    form.method = "post";
-    form.action = "/dashboard/release";
-    for (const [name, value] of [
-      ["csrf", data.csrf],
-      ["repo", x.repo],
-      ["confirm", x.repo],
-    ]) {
-      form.append(Object.assign(el("input"), { type: "hidden", name, value }));
-    }
-    const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
-    closeBtn.onclick = () => $("detail").close();
-    const retryBtn = Object.assign(el("button", "btn primary", "Reintentar release"), {
-      type: "submit",
-      disabled: !publishEnabled || paused || !!busy,
-    });
-    if (!publishEnabled) retryBtn.title = "Releases no habilitadas";
-    else if (paused) retryBtn.title = "Proyecto en pausa";
-    else if (busy) retryBtn.title = "Ya hay una release en curso";
-    form.onsubmit = () => {
-      retryBtn.disabled = true;
-    };
-    const hintText = !publishEnabled
-      ? "Las releases no están habilitadas para este proyecto."
-      : paused
-        ? "El proyecto está en pausa. Reanudalo para reintentar la release."
-        : busy
-          ? "Ya hay una release en curso para " + x.repo + "."
-          : "Encola una nueva release manual desde develop hacia main.";
-    form.append(
-      div("dialog-actions flex", closeBtn, retryBtn),
-      el("p", "footer-hint" + (!publishEnabled || paused || busy ? " orange" : ""), hintText),
+    content.push(
+      modalRetryForm({
+        action: "/dashboard/release",
+        fields: [
+          ["repo", x.repo],
+          ["confirm", x.repo],
+        ],
+        label: "Reintentar release",
+        disabled: !publishEnabled || paused || !!busy,
+        title: !publishEnabled
+          ? "Releases no habilitadas"
+          : paused
+            ? "Proyecto en pausa"
+            : busy
+              ? "Ya hay una release en curso"
+              : "",
+        hint: !publishEnabled
+          ? "Las releases no están habilitadas para este proyecto."
+          : paused
+            ? "El proyecto está en pausa. Reanudalo para reintentar la release."
+            : busy
+              ? "Ya hay una release en curso para " + x.repo + "."
+              : "Encola una nueva release manual desde develop hacia main.",
+      }),
     );
-    content.push(form);
   }
   let notes = null;
   if (x.pr && x.main && x.sha) {
@@ -3115,20 +3102,16 @@ async function submitMutation(form, submitter, kind) {
   form.dataset.busy = "1";
   for (const control of controls) control.disabled = true;
   try {
-    const res = await fetch(form.getAttribute("action"), {
+    const res = await fetchDashboard(form.getAttribute("action"), {
       method: "POST",
       headers: {
         Accept: "application/json",
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body,
-      cache: "no-store",
       signal: AbortSignal.timeout(15000),
     });
-    if (res.status === 401) {
-      location.replace("/dashboard");
-      return;
-    }
+    if (!res) return;
     const payload = res.headers.get("content-type")?.includes("application/json")
       ? await res.json()
       : null;
@@ -3207,11 +3190,10 @@ async function refresh() {
     const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
     const [res, prefetchedData] = await Promise.all([
-      fetch("/dashboard/data", { cache: "no-store", signal }),
+      fetchDashboard("/dashboard/data", { signal }),
       needList ? fetchListPage(listUrl, signal) : Promise.resolve(undefined),
     ]);
-    if (res.status === 401 || (needList && prefetchedData === null)) {
-      location.replace("/dashboard");
+    if (!res || (needList && prefetchedData === null)) {
       return;
     }
     if (!res.ok) throw Error();
