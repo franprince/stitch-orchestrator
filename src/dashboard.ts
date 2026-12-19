@@ -34,17 +34,6 @@ function parsePrTarget(form: URLSearchParams) {
   return { repo, num, sha };
 }
 
-function jsonWithCsrf(
-  session: Session,
-  headers: Headers,
-  body: Record<string, unknown>,
-  rotate: boolean,
-) {
-  if (rotate) session.csrf = random();
-  headers.set("Content-Type", "application/json; charset=utf-8");
-  return Response.json({ ...body, csrf: session.csrf }, { headers });
-}
-
 function actionResponse(
   session: Session,
   headers: Headers,
@@ -60,13 +49,11 @@ function actionResponse(
   if (result === "stale") return new Response("", { headers, status: 409 });
   if (options.unavailableAsError && result === "unavailable")
     return new Response("", { headers, status: 502 });
+  if (options.rotate) session.csrf = random();
   options.onSuccess?.();
-  return jsonWithCsrf(
-    session,
-    headers,
-    options.body ? options.body() : { result },
-    options.rotate,
-  );
+  const body = options.body ? options.body() : { result };
+  headers.set("Content-Type", "application/json; charset=utf-8");
+  return Response.json({ ...body, csrf: session.csrf }, { headers });
 }
 
 export class Dashboard {
