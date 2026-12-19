@@ -178,7 +178,7 @@ type Plan = Pick<
   | "isolatedFrom"
   | "manual"
 > & { astraBatch?: string; resumeRepair?: number };
-export type RecoverCode =
+type RecoverCode =
   | "requeued"
   | "paused"
   | "not-hold"
@@ -193,7 +193,7 @@ export type RecoverCode =
   | "missing-proof"
   | "stale-pr"
   | "superseded";
-export type RecoverResult = {
+type RecoverResult = {
   ok: boolean;
   code: RecoverCode;
   reason?: string;

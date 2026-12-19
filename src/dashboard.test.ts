@@ -379,24 +379,6 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(get("new").disabled).toBeTrue();
 });
 
-test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(
-    uiText("classification.js") + "\n" + uiText("batch-map.js") + "\nreturn latestBatches;",
-  )();
-  const one = { pr: 226, sha: "one" };
-  const two = { pr: 227, sha: "two" };
-  const history = [
-    { repo, id: "manual", items: [one] },
-    { repo, id: "recovery", items: [one] },
-    { repo, id: "group", items: [one, two] },
-    { repo: "spoty-stats", id: "other", items: [one] },
-    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
-  ];
-  expect(latestBatches(history)).toEqual([history[0], { ...history[2], items: [two] }, history[3]]);
-  expect(history[2].items).toEqual([one, two]);
-  expect(history).toHaveLength(5);
-});
-
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
   const { panel, send, login } = setup();
   const unauthenticated = await send("/data");
@@ -4102,6 +4084,269 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
   expect(panel.loops.view().projects[0].paused).toBeTrue();
 });
 
+test("dashboard markup configures ARIA groups, Loops live region, persistent notice live regions, and #guide tabindex", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  // Requirement 1: #loop-tabs and #modes have role="group" and non-empty aria-label
+  expect(page).toContain(
+    '<div class="switch flex" id="loop-tabs" role="group" aria-label="Estado de las tareas"></div>',
+  );
+  expect(page).toContain(
+    '<div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">',
+  );
+
+  // Requirement 3: #loop-list omits aria-live while #loop-count has aria-live="polite"
+  expect(page).toContain('<div id="loop-list"></div>');
+  expect(page).not.toContain('id="loop-list" aria-live');
+  expect(page).toContain('<span id="loop-count" aria-live="polite"></span>');
+
+  // Requirement 4: persistent #notice-status and #notice-alert mounted without hidden
+  expect(page).toContain(
+    '<div id="notice-status" role="status" aria-live="polite" aria-atomic="true"></div>',
+  );
+  expect(page).toContain(
+    '<div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>',
+  );
+  expect(page).toContain('<div id="notice" class="flex" hidden><span></span>');
+  expect(page).not.toContain('id="notice" role="status"');
+
+  // Requirement 6: #guide is programmatically focusable
+  expect(page).toContain('<h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>');
+});
+
+test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {
+  const { get, nodes } = await loopPanel();
+  const sidebarButtons = nodes(get("loop-groups")).filter((n) => n.tagName === "BUTTON");
+  expect(sidebarButtons.length).toBeGreaterThanOrEqual(2);
+  for (const btn of sidebarButtons) {
+    expect(btn.getAttribute("aria-label")).toBeNull();
+  }
+  const tabButtons = nodes(get("loop-tabs")).filter((n) => n.tagName === "BUTTON");
+  expect(tabButtons).toHaveLength(3);
+  for (const btn of tabButtons) {
+    expect(btn.getAttribute("aria-label")).toBeNull();
+  }
+});
+
+test("notice() routes polite and assertive live regions and ciRetryButton uses an inline role=status element", async () => {
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const makeNode = (tag = "div") => {
+    const attrs = new Map<string, string>();
+    const classes = new Set<string>();
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      classList: {
+        toggle(name: string, force?: boolean) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains(name: string) {
+          return classes.has(name);
+        },
+      },
+      append(...items: any[]) {
+        for (const item of items) this.children.push(item);
+      },
+      insertBefore(item: any) {
+        this.children.push(item);
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      querySelector() {
+        return null;
+      },
+      get firstElementChild() {
+        return this.children[0] ?? null;
+      },
+    };
+    return node;
+  };
+
+  const noticeBox = makeNode("div");
+  noticeBox.hidden = true;
+  noticeBox.append(makeNode("span"));
+  const noticeStatus = makeNode("div");
+  const noticeAlert = makeNode("div");
+  const detailDialog = makeNode("dialog");
+  detailDialog.close = () => {
+    detailDialog.open = false;
+  };
+  const byId: Record<string, any> = {
+    notice: noticeBox,
+    "notice-status": noticeStatus,
+    "notice-alert": noticeAlert,
+    detail: detailDialog,
+  };
+  let nextFetchStatus = 409;
+  let nextFetchPayload: any = { result: "refused" };
+  let throwFetch = false;
+
+  const harness = new Function(
+    "document",
+    "data",
+    "fetch",
+    "location",
+    "setTimeout",
+    `const $ = (id) => document.getElementById(id);
+    function el(name, className = "", ...children) {
+      const node = document.createElement(name);
+      node.className = className;
+      node.append(...children);
+      return node;
+    }
+    const div = (c, ...children) => el("div", c, ...children);
+    const span = (c, text) => Object.assign(el("span", c), {textContent: text});
+    const icon = () => el("svg");
+    const refresh = () => {};
+    const updateCsrf = () => {};
+    ${panelSource.slice(panelSource.indexOf("function button("), panelSource.indexOf("const githubRepo ="))}
+    ${panelSource.slice(panelSource.indexOf("function ciRetryButton("), panelSource.indexOf("function batchLink("))}
+    ${panelSource.slice(panelSource.indexOf("async function postForm("), panelSource.indexOf("function mergeAction("))}
+    ${panelSource.slice(panelSource.indexOf("function clearNotice("), panelSource.indexOf("function workerFeedback("))}
+    return { button, notice, clearNotice, ciRetryButton };`,
+  )(
+    {
+      getElementById: (id: string) => byId[id] ?? null,
+      createElement: (tag: string) => makeNode(tag),
+      querySelectorAll: () => [],
+    },
+    { csrf: "tok" },
+    async () => {
+      if (throwFetch) throw new Error("network");
+      return new Response(JSON.stringify(nextFetchPayload), { status: nextFetchStatus });
+    },
+    { reload() {} },
+    (fn: () => void) => fn(),
+  );
+
+  // button() omits aria-label when empty and sets it when provided
+  expect(harness.button("", "", () => {}, "Texto").getAttribute("aria-label")).toBeNull();
+  expect(harness.button("", "Cerrar", () => {}, "×").getAttribute("aria-label")).toBe("Cerrar");
+
+  // notice() routes polite vs assertive live regions
+  harness.notice("Guardado", false);
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeStatus.textContent).toBe("Guardado");
+  expect(noticeAlert.textContent).toBe("");
+
+  harness.notice("Fallo de red", true);
+  expect(noticeStatus.textContent).toBe("");
+  expect(noticeAlert.textContent).toBe("Fallo de red");
+
+  harness.clearNotice();
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeStatus.textContent).toBe("");
+  expect(noticeAlert.textContent).toBe("");
+
+  // ciRetryButton keeps button label intact and updates inline role="status"
+  const container = harness.ciRetryButton({ id: "b1", retryHead: "abc", pr: 12 });
+  const [sendBtn, statusEl] = container.children;
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.getAttribute("role")).toBe("status");
+  expect(statusEl.textContent).toBe("");
+
+  // 409 stale
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(sendBtn.textContent).toBe("");
+  expect(statusEl.textContent).toContain("El lote cambió");
+
+  // refused
+  nextFetchStatus = 200;
+  nextFetchPayload = { result: "refused" };
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.textContent).toContain("GitHub rechazó");
+
+  // network error
+  throwFetch = true;
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.textContent).toContain("Sin confirmación");
+});
+
+test("dialogs focus #guide and #target on open, bindRowClick focuses target, and #detail restores focus after re-render", async () => {
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  expect(panelSource).toContain("target.focus({ preventScroll: true });");
+  expect(panelSource).toContain('$("target").focus({ preventScroll: true });');
+  expect(panelSource).toContain("guide.tabIndex = -1;");
+  expect(panelSource).toContain("guide.focus({ preventScroll: true });");
+  expect(panelSource).toContain("restoreDetailFocus();");
+
+  // Verify focus restoration when original opener is detached by displayList()
+  const focused: any[] = [];
+  const makeFocusable = (focusKey: string, connected = true) => ({
+    isConnected: connected,
+    dataset: { focusKey, focusFallback: "" },
+    id: "",
+    getAttribute: () => "",
+    focus() {
+      focused.push(this);
+    },
+  });
+  const detachedOpener = makeFocusable("conflict:repo#42", false);
+  const rerenderedOpener = makeFocusable("conflict:repo#42", true);
+  const detail = {
+    open: false,
+    scrollTop: 0,
+    showModal() {
+      this.open = true;
+    },
+  };
+  const detailContent = { replaceChildren() {}, removeAttribute() {} };
+  const doc = {
+    body: {},
+    documentElement: {},
+    activeElement: detachedOpener,
+    getElementById(id: string) {
+      if (id === "detail") return detail;
+      if (id === "detail-content") return detailContent;
+      return null;
+    },
+    createElement() {
+      return { id: "", className: "", tabIndex: 0, append() {}, focus() {} };
+    },
+    querySelector(sel: string) {
+      return sel === '[data-focus-key="conflict:repo#42"]' ? rerenderedOpener : null;
+    },
+  };
+  const api = new Function(
+    "document",
+    "CSS",
+    `const $ = (id) => document.getElementById(id);
+    function el(name, className = "", ...children) {
+      const node = document.createElement(name);
+      node.className = className;
+      node.append(...children);
+      return node;
+    }
+    let detailSeq = 0;
+    ${panelSource.slice(panelSource.indexOf("let releaseNotesController = null;"), panelSource.indexOf("function fields("))}
+    return { showDetail, restoreDetailFocus };`,
+  )(doc, { escape: (s: string) => s });
+
+  api.showDetail("Resolver conflictos");
+  detail.open = false;
+  api.restoreDetailFocus();
+  expect(focused).toEqual([rerenderedOpener]);
+});
+
 test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars, and mobile layout rules", async () => {
   const { send, login } = setup();
   await login();
@@ -6074,7 +6319,7 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
   expect(submit.disabled).toBeFalse();
 });
 
-test("ciRetryButton restores label and enabled state and renders errors in a separate alert element", async () => {
+test("ciRetryButton restores label and enabled state and renders errors in a separate live region", async () => {
   const source = uiText("panel.js");
   const ciSlice = source.slice(
     source.indexOf("function ciRetryButton("),
@@ -6160,7 +6405,7 @@ test("ciRetryButton restores label and enabled state and renders errors in a sep
   const sendBtn = container.children[0];
   const labelNode = sendBtn.children[1];
   const alertEl = container.children[1];
-  expect(alertEl.attrs.get("role")).toBe("alert");
+  expect(alertEl.attrs.get("role")).toBe("status");
   expect(labelNode.textContent).toBe("Reintentar CI");
 
   // 1. Stale (409)

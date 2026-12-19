@@ -1,4 +1,4 @@
-export type OpenAIResponseParams = {
+type OpenAIResponseParams = {
   request: typeof fetch;
   apiKey: string;
   model: string;
@@ -9,7 +9,7 @@ export type OpenAIResponseParams = {
   schema: Record<string, unknown>;
 };
 
-export type OpenAIResponseResult = {
+type OpenAIResponseResult = {
   model: string;
   text: string;
 };
