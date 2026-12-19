@@ -22,6 +22,21 @@ function createLoopPanel() {
     HIGH: ["Riesgo alto", "pink"],
     CRITICAL: ["Riesgo crítico", "pink"],
   };
+  const verdicts = {
+    suggest: ["Sugerida", "green", "check"],
+    review: ["Revisar", "orange", "warning"],
+    reject: ["Descartar", "pink", "reject"],
+  };
+  const order = Object.keys(verdicts);
+  const adviceOrder = (a, b) =>
+    error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
+  function recommendation(p, s) {
+    const { verdict, reason, pr } = s.advice;
+    const [label, color, symbol] = verdicts[verdict];
+    const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
+    if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
+    return note;
+  }
   const tabs = ["Pendientes", "En curso", "Historial"];
   const size = 8;
   let board,
@@ -30,6 +45,7 @@ function createLoopPanel() {
     timer,
     saving = false;
   let loop = "",
+    verdict = "",
     tab,
     page = 0,
     archive = false;
@@ -46,9 +62,15 @@ function createLoopPanel() {
     );
   const status = (message) => $("loop-list").replaceChildren(div("empty", icon("loops"), message));
 
-  function reset() {
+  function reset({ reload = false } = {}) {
+    if (reload && !saving) {
+      invalidate();
+      $("loop-advisor").hidden = $("loop-history").hidden = $("loop-selection").hidden = true;
+      $("loop-alerts").replaceChildren();
+    }
     page = 0;
     loop = "";
+    verdict = "";
     tab = undefined;
     archive = false;
     picks.clear();
@@ -160,11 +182,13 @@ function createLoopPanel() {
       select.name = "pick";
       const summary = el("p", "");
       const meta = div("flex");
+      const advice = div("loop-choice-advice");
       for (const s of options) select.add(new Option(s.title, s.key));
       select.value = selected.key;
       select.onchange = () => {
         const s = options[select.selectedIndex];
         summary.textContent = s.summary;
+        advice.replaceChildren(recommendation(p, s));
         meta.replaceChildren(
           badge(risk[s.risk] || ["Riesgo sin evaluar", "muted"]),
           span("muted", "Opción " + (select.selectedIndex + 1) + " de " + options.length),
@@ -178,7 +202,7 @@ function createLoopPanel() {
         el("strong", "", selected.problem),
         select,
       );
-      fields.push(div("loop-choice", label, meta, summary));
+      fields.push(div("loop-choice", label, meta, summary, advice));
     }
     const title = rows.length === 1 ? "Iniciar tarea" : "Iniciar " + rows.length + " tareas";
     showDetail(title, submitForm("start", String(rows.length), fields, title));
@@ -317,6 +341,7 @@ function createLoopPanel() {
           options.length > 1 ? " · " + options.length + " soluciones" : "",
         ),
       );
+      if (!error) info.append(recommendation(p, t));
       const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
       start.disabled = title.disabled;
       line.append(info, badge(risk[t.risk] || ["Sin evaluar", "muted"]), start);
@@ -339,6 +364,73 @@ function createLoopPanel() {
     reset();
     loop = key;
     display();
+  }
+
+  function advisorHelp() {
+    showDetail(
+      "Asesor de tareas",
+      el(
+        "p",
+        "",
+        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. Solo vos decidís qué iniciar.",
+      ),
+      el(
+        "p",
+        "",
+        "Sugerida · No se detectó trabajo en curso para ese objetivo ni coincidencias de título. El riesgo es bajo o medio.",
+      ),
+      el(
+        "p",
+        "",
+        "Revisar · Hay trabajo relacionado, dudas sobre el riesgo o datos pendientes de actualización.",
+      ),
+      el(
+        "p",
+        "",
+        "Descartar · El título coincide con trabajo en curso o integrado. Verificá el alcance antes de repetirlo.",
+      ),
+      el(
+        "p",
+        "",
+        "Los filtros cuentan una solución por sugerencia. Podés comparar las alternativas al confirmar.",
+      ),
+    );
+  }
+
+  function filterAdvice(items) {
+    const filters = div("loop-filters flex");
+    filters.setAttribute("role", "group");
+    filters.setAttribute("aria-label", "Filtrar por recomendación");
+    for (const key of ["", ...order]) {
+      const [label, color] = key ? verdicts[key] : ["Todas", "purple"];
+      const name = key === "suggest" ? "Sugeridas" : label;
+      const count = key ? items.filter(({ t }) => t.advice.verdict === key).length : items.length;
+      const b = button(
+        color,
+        name + " (" + count + ")",
+        () => {
+          verdict = key;
+          page = 0;
+          picks.clear();
+          display();
+        },
+        name,
+        el("strong", "", count),
+      );
+      b.setAttribute("aria-pressed", String(key === verdict));
+      filters.append(b);
+    }
+    $("loop-advisor").replaceChildren(
+      button(
+        "loop-help flex",
+        "Cómo funciona el asesor de tareas",
+        advisorHelp,
+        "Asesor de tareas",
+        icon("info"),
+      ),
+      filters,
+    );
+    return verdict ? items.filter(({ t }) => t.advice.verdict === verdict) : items;
   }
 
   function catalog(projects) {
@@ -455,13 +547,14 @@ function createLoopPanel() {
         if (matchesLoop(p, t)) (t.archived ? archived : lists[terminal(t) ? 2 : 1]).push({ p, t });
     }
     for (const group of groups.values()) {
-      group.options.sort((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
+      group.options.sort((a, b) => adviceOrder(a, b) || (a.rank ?? 999) - (b.rank ?? 999));
       group.t = group.options[0];
       lists[0].push(group);
     }
     for (const k of picks.keys()) {
       const group = lists[0].find((x) => x.t.key === k && x.p.ready);
-      if (!group || error) picks.delete(k);
+      if (!group || error || group.t.advice.verdict !== picks.get(k).selected.advice.verdict)
+        picks.delete(k);
       else picks.set(k, { ...group, selected: group.t });
     }
     const pending = projects.some((p) => !p.at && !p.error && !p.paused);
@@ -481,6 +574,7 @@ function createLoopPanel() {
           () => {
             tab = i;
             page = 0;
+            verdict = "";
             archive = false;
             picks.clear();
             display();
@@ -493,7 +587,7 @@ function createLoopPanel() {
       }),
     );
     const query = $("loop-search").value.trim().toLowerCase();
-    const items = (index === 2 && archive ? archived : lists[index]).filter(
+    const matches = (index === 2 && archive ? archived : lists[index]).filter(
       ({ p, t, options }) =>
         !query ||
         [
@@ -502,13 +596,16 @@ function createLoopPanel() {
           t.problem,
           t.title,
           t.pr && "#" + t.pr,
+          ...(!error && t.advice ? [t.advice.reason, t.advice.pr && "#" + t.advice.pr] : []),
           ...(options?.map((s) => s.title) || [state(t)[0]]),
         ]
           .join(" ")
           .toLowerCase()
           .includes(query),
     );
-    items.sort((a, b) => b.t.updated - a.t.updated);
+    $("loop-advisor").hidden = index !== 0 || !lists[0].length || !!error;
+    const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
+    items.sort((a, b) => (index === 0 && adviceOrder(a.t, b.t)) || b.t.updated - a.t.updated);
     const history = $("loop-history");
     history.hidden = index !== 2;
     if (index === 2) {
@@ -570,8 +667,8 @@ function createLoopPanel() {
       return status(
         pending
           ? "Sincronizando los proyectos…"
-          : query
-            ? "No hay resultados para esta búsqueda."
+          : query || (index === 0 && verdict)
+            ? "No hay resultados para estos filtros."
             : archive && index === 2
               ? "No hay tareas archivadas."
               : [

@@ -11,6 +11,7 @@ import {
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { Queue } from "./queue";
+import type { Batch } from "./worker";
 
 const ws = "workspaces/w";
 const repo = "nihongo-renshuu";
@@ -51,7 +52,7 @@ const requestPicks = (...keys: string[]) => {
   for (const k of keys) form.append("pick", k);
   return form;
 };
-const example = () => {
+const example = (history: Batch[] = []) => {
   const { db } = new Queue();
   const metrics = new Metrics(db);
   const source = sample();
@@ -65,7 +66,16 @@ const example = () => {
     },
   };
   let paused = false;
-  const restart = () => new Loops(db, [repo], api, () => paused, metrics);
+  const restart = () =>
+    new Loops(
+      db,
+      [repo],
+      api,
+      () => paused,
+      metrics,
+      undefined,
+      () => history,
+    );
   const loops = restart();
   return {
     loops,
@@ -189,6 +199,175 @@ test("Google pagination, discovery of the fifth repo, short IDs and exact soluti
   await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
   duplicate = true;
   await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
+});
+
+test("advice follows the project's current PRs without starting or removing solutions", async () => {
+  const { loops, source, db, started } = example();
+  source.solutions[0].title = "Agregar filtro de kanji";
+  const sync = (project: string, state: string) => {
+    db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [project, new Date().toISOString()]);
+    db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      project,
+      42,
+      JSON.stringify({
+        repo: project,
+        num: 42,
+        state,
+        base: "develop",
+        updated: new Date().toISOString(),
+        title: "  Agregar  filtro de KANJI ",
+      }),
+    ]);
+  };
+  sync(ownRepo, "MERGED");
+  sync(repo, "CLOSED");
+  await loops.tick();
+  const advice = () => loops.view().projects[0].solutions.map((s) => s.advice);
+  expect(advice()[0].verdict).toBe("review");
+  expect(advice()[1].verdict).toBe("suggest");
+  sync(repo, "OPEN");
+  expect(advice()[0]).toMatchObject({ verdict: "reject", pr: 42 });
+  expect(advice()[0].reason).toContain("abierto");
+  sync(repo, "MERGED");
+  expect(advice()[0].reason).toContain("integrado");
+  expect(advice()[1].verdict).toBe("suggest");
+  expect(loops.capacity()).toMatchObject({ active: 0, pending: 0 });
+  expect(started).toEqual([]);
+  expect(loops.change(requestPicks("key-a"))).toBe("queued");
+});
+
+test("advice waits for fresh project data and changes on pause, failure and recovery", async () => {
+  const { loops, pause, db, api } = example();
+  const advice = () => loops.view().projects[0].solutions[0].advice;
+  await loops.tick();
+  expect(advice().verdict).toBe("review");
+  expect(advice().reason).toContain("GitHub");
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  expect(advice().verdict).toBe("suggest");
+  pause();
+  expect(advice().reason).toContain("pausa");
+  pause(false);
+  const read = api.read;
+  api.read = async () => {
+    throw Error("private");
+  };
+  await loops.tick();
+  expect(advice().verdict).toBe("review");
+  expect(advice().reason).toContain("Stitch");
+  api.read = read;
+  await loops.tick();
+  expect(advice().verdict).toBe("suggest");
+  db.run("UPDATE fetched SET stamp=?", [new Date(Date.now() - 900000).toISOString()]);
+  expect(advice().verdict).toBe("review");
+});
+
+test("the advisor distinguishes duplicates from other work on the same goal", async () => {
+  const { loops, source, db } = example();
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  source.solutions[2].goals = ["unrelated"];
+  const previous = { ...task("previous", "BLOCKED"), title: "Proposal a" };
+  source.tasks = [previous];
+  const advice = () => loops.view().projects[0].solutions.map((s) => s.advice);
+  await loops.tick();
+  expect(advice()[0].verdict).toBe("reject");
+  expect(advice()[1].verdict).toBe("review");
+  expect(advice()[1].reason).toContain("bloqueada");
+  expect(advice()[2].verdict).toBe("suggest");
+  previous.state = "COMPLETED";
+  await loops.tick();
+  expect(advice()[0].verdict).toBe("review");
+  expect(advice()[1].verdict).toBe("suggest");
+  source.tasks = [{ ...previous, pr: 8 }];
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    8,
+    JSON.stringify({
+      repo,
+      num: 8,
+      state: "OPEN",
+      title: "Different PR title",
+      base: "develop",
+      updated: new Date().toISOString(),
+      conflict: true,
+    }),
+  ]);
+  await loops.tick();
+  expect(advice()[0]).toMatchObject({ verdict: "reject", pr: 8 });
+  expect(advice()[1]).toMatchObject({ verdict: "review", pr: 8 });
+  expect(advice()[1].reason).toContain("conflicto");
+  source.tasks[0].ambiguousPR = true;
+  await loops.tick();
+  expect(advice()[0].verdict).toBe("review");
+  expect(advice()[0].pr).toBeUndefined();
+});
+
+test("missing titles and a failed attempt need review, but similar words alone do not imply a duplicate", async () => {
+  const { loops, source, db } = example();
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  source.solutions[0].title = "  ";
+  source.solutions[1].title = "Ajustar la navegación";
+  source.solutions[2].title = "Ajustar la navegación móvil";
+  source.tasks = [{ ...task("old", "FAILED"), title: "Ajustar la navegación" }];
+  await loops.tick();
+  const advice = loops.view().projects[0].solutions.map((s) => s.advice);
+  expect(advice.map((a) => a.verdict)).toEqual(["review", "review", "suggest"]);
+  expect(advice[1].reason).toContain("falló");
+});
+
+test("risk and the local queue change advice for each alternative without changing eligibility", async () => {
+  const { loops, source, db } = example();
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  source.solutions[0].risk = "HIGH";
+  source.solutions[1].risk = "MEDIUM";
+  source.solutions[2].risk = undefined;
+  await loops.tick();
+  const advice = () => loops.view().projects[0].solutions.map((s) => s.advice);
+  expect(advice().map((a) => a.verdict)).toEqual(["review", "suggest", "review"]);
+  expect(advice()[0].reason).toContain("riesgo alto");
+  expect(loops.change(requestPicks("key-c"))).toBe("queued");
+  expect(advice()[1].reason).toContain("cola");
+  expect(
+    loops.change(new URLSearchParams({ action: "cancel", revision: "0", confirm: "key-c" })),
+  ).toBe("cancelled");
+  expect(advice()[1].verdict).toBe("suggest");
+});
+
+test("a closed PR counts as integrated only for the revision delivered by a batch", async () => {
+  const sha = "a".repeat(40);
+  const { loops, source, db } = example([
+    {
+      repo,
+      id: "batch",
+      state: "done",
+      attempt: 1,
+      started: 1,
+      base_sha: "b".repeat(40),
+      items: [{ pr: 24, head_sha: sha, paths: ["src/private.ts"] }],
+    },
+  ]);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  const sync = (head: string) =>
+    db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      24,
+      JSON.stringify({
+        repo,
+        num: 24,
+        state: "CLOSED",
+        title: source.solutions[0].title,
+        base: "develop",
+        sha: head,
+        updated: new Date().toISOString(),
+      }),
+    ]);
+  sync(sha);
+  await loops.tick();
+  const advice = () => loops.view().projects[0].solutions[0].advice;
+  expect(advice()).toMatchObject({ verdict: "reject", pr: 24 });
+  expect(advice().reason).toContain("integrado");
+  expect(JSON.stringify(loops.view())).not.toContain("private.ts");
+  sync("c".repeat(40));
+  expect(advice().verdict).toBe("review");
 });
 
 test("manual batches are atomic, cannot combine alternatives and wait for capacity across restarts", async () => {

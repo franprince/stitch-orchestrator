@@ -521,6 +521,7 @@ for (const [i, repo] of loopRepos.entries()) {
             key: sha(repo + "alt"),
             id: "alt",
             rank: 2,
+            risk: "HIGH",
             title: "Devolver el foco al título de la pregunta",
             summary: "Enfocar el título al avanzar de ronda.",
           },
@@ -531,8 +532,9 @@ for (const [i, repo] of loopRepos.entries()) {
       insights: [],
       updated: now - (i + n + 1) * day,
       state: i === 2 && n === 0 ? "FAILED" : "COMPLETED",
-      pr: 200 + i + n,
-      title: titles[i][n],
+      // Include a delivered solution and another goal with a conflicting PR.
+      pr: i === 1 && n === 0 ? 316 : i === 2 && n === 1 ? 264 : 200 + i + n,
+      title: i === 1 && n === 0 ? title : titles[i][n],
     })),
   });
 }
@@ -563,6 +565,8 @@ const loops = new Loops(
   },
   (repo) => panel.worker.controls.stopped(repo),
   panel.metrics,
+  undefined,
+  (repos) => panel.worker.listForRepos(repos),
 );
 panel.loops = loops;
 await loops.tick();

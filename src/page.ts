@@ -60,6 +60,7 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
       </label>
     </div>
     <div id="loop-alerts" role="status"></div>
+    <div id="loop-advisor" class="flex" hidden></div>
     <div id="loop-history" class="flex" hidden></div>
     <div id="loop-selection" class="flex" hidden></div>
     <div id="loop-list" aria-live="polite"></div>

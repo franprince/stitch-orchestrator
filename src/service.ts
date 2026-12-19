@@ -77,6 +77,8 @@ if (cmd === "release") {
       new StitchLoops(token, workspace, stopped),
       stopped,
       panel.metrics,
+      undefined,
+      (repos) => worker.listForRepos(repos),
     );
     panel.loops.poll();
   }

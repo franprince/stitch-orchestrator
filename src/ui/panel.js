@@ -3409,7 +3409,7 @@ window.onhashchange = ({ oldURL } = {}) => {
     displayList();
     return;
   }
-  loopPanel.reset();
+  loopPanel.reset({ reload: location.hash === "#loops" });
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
   $("search").value = "";
