@@ -1,4 +1,4 @@
-export type BatchReasonCode =
+type BatchReasonCode =
   | "result_timeout"
   | "missing_session_id"
   | "review_blocked"
@@ -34,7 +34,7 @@ export type BatchReasonCode =
   | "superseded_equivalent_test"
   | "recovery_inputs_changed";
 
-export type BatchReasonParams = {
+type BatchReasonParams = {
   path?: string;
   paths?: string[];
   limit?: number;
@@ -47,7 +47,7 @@ export type BatchReason = {
   params?: BatchReasonParams;
 };
 
-export type ReleaseReasonCode =
+type ReleaseReasonCode =
   | "timeout"
   | "no_changes"
   | "open_release"
@@ -66,7 +66,7 @@ export type ReleaseReasonCode =
   | "branches_moved"
   | "merge_rejected";
 
-export type ReleaseReasonParams = {
+type ReleaseReasonParams = {
   state?: string;
   detail?: string;
 };
@@ -83,7 +83,7 @@ export type PolicyDeliveryState =
   | "retry"
   | "unknown";
 
-export type OnboardingErrorCode =
+type OnboardingErrorCode =
   | "invalid_workspace_id"
   | "github_auth_error"
   | "github_not_found"

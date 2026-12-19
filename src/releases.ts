@@ -49,7 +49,6 @@ export type MonitorResult = {
   detail?: string;
   runUrl?: string;
 };
-const terminal = ["done", "skipped", "failed", "blocked"];
 export const publishing = (release: Release) =>
   ["creating", "checking", "merging"].includes(release.state);
 export function gate(x: Release, api: API) {

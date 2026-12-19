@@ -97,7 +97,6 @@ import {
   groupableRecovery,
   staleApproval,
   approvedOriginalCI,
-  held,
   reservations,
   integrationReady,
   resolveBatch,
@@ -108,7 +107,6 @@ import {
   unchangedOpusBlock,
   type Resolution,
 } from "./auto-recovery";
-export { allowed, eligible } from "./candidate";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -201,7 +199,6 @@ function batchExclusion(items: Item[], item: Item) {
   if (inspectionOnly(item) || largeChange(item))
     return "Este cambio necesita una revisión individual.";
 }
-const active = ["awaiting", "checking", "merging", "closing"];
 const activeSql = "'awaiting','checking','merging','closing'";
 const pendingSql = "'retryQueued','requeued'";
 const activePendingSql = `${activeSql},${pendingSql}`;
@@ -581,7 +578,7 @@ export class Worker {
   findPendingFeedback(repos: Repo[]) {
     const unique = [...new Set(repos)];
     if (!unique.length) return [];
-    this.q.db.exec(
+    this.q.db.run(
       "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
     );
     const qs = unique.map(() => "?").join(",");

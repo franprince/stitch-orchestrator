@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { allowed } from "../src/candidate";
 import { runCLI } from "../src/review-cli";
+import { git, gitDiff } from "./git-diff";
 export {
   claudeResult,
   codexResult,
@@ -27,36 +27,6 @@ function historicalReaderCache(base: string, head: string, file: string) {
 // Never show a reviewer another model's commit, comments or verdict.
 export function reviewInput(repo: string, base: string, items: string[]) {
   if (!sha.test(base) || !items.length || items.length > 2) throw Error(usage);
-  const git = (...args: string[]) =>
-    execFileSync(
-      "git",
-      [
-        "--no-lazy-fetch",
-        "--no-replace-objects",
-        "--literal-pathspecs",
-        "-C",
-        repo,
-        ...args,
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          LANG: "C",
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-        },
-      },
-    );
-  const diff = (...args: string[]) =>
-    git(
-      "diff",
-      "--no-color",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-renames",
-      ...args,
-    );
   const paths = new Set<string>();
   const numbers = new Set<string>();
   const inputs = items.map((item) => {
@@ -64,8 +34,8 @@ export function reviewInput(repo: string, base: string, items: string[]) {
     if (!match || numbers.has(match[1])) throw Error(usage);
     const [, pr, head] = match;
     numbers.add(pr);
-    const fork = git("merge-base", base, head).trim();
-    const files = diff("--name-only", "-z", fork, head, "--")
+    const fork = git(repo, "merge-base", base, head).trim();
+    const files = gitDiff(repo, "--name-only", "-z", fork, head, "--")
       .split("\0")
       .slice(0, -1);
     if (!files.length) throw Error("PR sin cambios");
@@ -79,8 +49,8 @@ export function reviewInput(repo: string, base: string, items: string[]) {
         throw Error("Ruta excluida o compartida entre PRs: " + file);
       paths.add(file);
     }
-    const patch = diff("-U18", fork, head, "--");
-    const concurrent = diff("-U5", fork, base, "--", ...files);
+    const patch = gitDiff(repo, "-U18", fork, head, "--");
+    const concurrent = gitDiff(repo, "-U5", fork, base, "--", ...files);
     if (/^Binary files /m.test(patch + concurrent)) throw Error("Diff binario");
     return [
       "PR #" + pr + " (" + head + "), ancestro común " + fork,

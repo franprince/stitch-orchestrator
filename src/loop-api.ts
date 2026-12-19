@@ -3,7 +3,7 @@ import { fullName } from "./queue";
 import { stitchHeaders } from "./stitch";
 
 export const ownRepo = "stitch-orchestrator";
-export type Goal = { id: string; title: string };
+type Goal = { id: string; title: string };
 export type Solution = {
   id: string;
   key: string;
