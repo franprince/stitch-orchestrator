@@ -10,3 +10,5 @@ export const maxBatchLines = 2500;
 export const maxBatchFiles = 300;
 // A compare response with 300 files may have been truncated by GitHub.
 export const maxSourceFiles = maxBatchFiles - 1;
+// Shared cap for concurrent GitHub inspection and hold reconciliation calls.
+export const inspectConcurrency = 5;

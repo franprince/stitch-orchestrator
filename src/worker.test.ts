@@ -1,13 +1,7 @@
 import { expect, test } from "bun:test";
 import { Queue, targets } from "./queue";
-import {
-  Worker,
-  eligible,
-  status,
-  resultError,
-  allowed,
-  type Batch,
-} from "./worker";
+import { allowed, eligible } from "./candidate";
+import { Worker, status, resultError, type Batch } from "./worker";
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
   repo,
@@ -198,6 +192,159 @@ test("native helper paths are scoped to Brave", () => {
   ).toBeFalse();
   expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeFalse();
 });
+test("external fork workflow runs cannot bypass failing batch CI or block passing batch merges", async () => {
+  const spoty = "spoty-stats";
+  const now = Date.now();
+  const spotyPull = (sha: string, ref = "stitch/feature") => ({
+    state: "open",
+    draft: false,
+    base: { ref: "develop" },
+    head: { sha, ref, repo: { full_name: "franprince/" + spoty } },
+  });
+  const spotyBatch = (): Batch => ({
+    repo: spoty,
+    id: "abc",
+    base_sha: "base",
+    state: "checking",
+    started: now,
+    head: "head",
+    pr: 7,
+    attempt: 1,
+    items: [{ pr: 1, head_sha: "one", paths: ["src/a.ts"] }],
+  });
+  const workflowPath = ".github/workflows/deployment-persistence.yml";
+
+  // 1. Failing same-repo batch run (id: 200) + newer passing fork run (id: 201)
+  //    -> Worker.step must NOT call PUT pulls/7/merge.
+  const bypassWrites: string[] = [];
+  const bypassWorker = new Worker(new Queue(), () => async (path, method) => {
+    if (method) bypassWrites.push(method + " " + path);
+    if (path === "pulls/7")
+      return {
+        ...spotyPull("head", "claude/stitch-abc"),
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path === "pulls/1") return spotyPull("one");
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 200,
+            created_at: new Date(now).toISOString(),
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            head_repository: { full_name: "franprince/" + spoty },
+            pull_requests: [
+              {
+                number: 7,
+                base: { ref: "develop" },
+                head: { ref: "claude/stitch-abc" },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "failure",
+            path: workflowPath,
+          },
+          {
+            id: 201,
+            created_at: new Date(now).toISOString(),
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            head_repository: { full_name: "external-fork/" + spoty },
+            pull_requests: [],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            path: workflowPath,
+          },
+        ],
+      };
+    if (path.includes("/jobs?"))
+      return {
+        jobs: [{ name: "verify", head_sha: "head", conclusion: "success" }],
+      };
+    if (path.includes("reviews")) return [];
+    throw Error("unexpected path: " + path);
+  });
+  const failing = spotyBatch();
+  await bypassWorker.step(failing);
+  expect(bypassWrites).toEqual([]);
+  expect(failing.state).toBe("hold");
+
+  // 2. Passing same-repo batch run (id: 202) + newer cancelled fork run (id: 203)
+  //    -> Worker.step must ignore run 203 and merge PR #7.
+  const mergeWrites: any[] = [];
+  const mergeWorker = new Worker(
+    new Queue(),
+    () => async (path, method, data) => {
+      if (method) {
+        mergeWrites.push([method, path, data]);
+        return { merged: true };
+      }
+      if (path === "pulls/7")
+        return {
+          ...spotyPull("head", "claude/stitch-abc"),
+          mergeable: true,
+          mergeable_state: "clean",
+        };
+      if (path === "pulls/1") return spotyPull("one");
+      if (path === "branches/develop") return { commit: { sha: "base" } };
+      if (path.startsWith("actions/runs?"))
+        return {
+          total_count: 2,
+          workflow_runs: [
+            {
+              id: 202,
+              created_at: new Date(now).toISOString(),
+              head_sha: "head",
+              head_branch: "claude/stitch-abc",
+              head_repository: { full_name: "franprince/" + spoty },
+              pull_requests: [
+                {
+                  number: 7,
+                  base: { ref: "develop" },
+                  head: { ref: "claude/stitch-abc" },
+                },
+              ],
+              event: "pull_request",
+              status: "completed",
+              conclusion: "success",
+              path: workflowPath,
+            },
+            {
+              id: 203,
+              created_at: new Date(now).toISOString(),
+              head_sha: "head",
+              head_branch: "claude/stitch-abc",
+              head_repository: { full_name: "external-fork/" + spoty },
+              pull_requests: [],
+              event: "pull_request",
+              status: "completed",
+              conclusion: "cancelled",
+              path: workflowPath,
+            },
+          ],
+        };
+      if (path === "actions/runs/202/jobs?per_page=100")
+        return {
+          jobs: [{ name: "verify", head_sha: "head", conclusion: "success" }],
+        };
+      if (path.includes("reviews")) return [];
+      throw Error("unexpected path: " + path);
+    },
+  );
+  const passing = spotyBatch();
+  await mergeWorker.step(passing);
+  expect(mergeWrites).toEqual([
+    ["PUT", "pulls/7/merge", { sha: "head", merge_method: "squash" }],
+  ]);
+  expect(passing.state).toBe("closing");
+});
+
 
 function workerWithReviews(
   reviewsForPage: (page: number) => any,

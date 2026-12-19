@@ -5,10 +5,13 @@ export type API = (
   method?: string,
   body?: object,
 ) => Promise<any>;
+const repoPath = (repo: Repo, path: string) =>
+  "repos/" + fullName(repo) + (path ? "/" + path : "");
+
 export function github(repo: Repo): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo))
     throw Error("Unknown repo");
-  return repository(repo, fetch);
+  return repository(repo);
 }
 
 export const codexCommand = "@codex review";
@@ -70,7 +73,7 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
 
 // Never register the worker's own repository as a general-purpose target.
 // This client can read one PR and post only the fixed review command.
-export function orchestratorReviewAPI(pr: number, request = fetch): API {
+export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   if (!Number.isSafeInteger(pr) || pr < 1) throw Error("Invalid PR");
   const api = repository(ownRepo, request);
   const comments = "issues/" + pr + "/comments";
@@ -118,14 +121,12 @@ export class GitHubError extends Error {
   }
 }
 
-function repository(repo: Repo, request: typeof fetch): API {
+function repository(repo: Repo, request?: typeof fetch): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
-    const res = await request(
-      "https://api.github.com/repos/" +
-        fullName(repo) +
-        (path ? "/" + path : ""),
+    const res = await (request ?? fetch)(
+      "https://api.github.com/" + repoPath(repo, path),
       {
         method,
         headers: {
@@ -142,8 +143,30 @@ function repository(repo: Repo, request: typeof fetch): API {
   };
 }
 
+export function githubCli(repo: Repo): API {
+  if (repo === ownRepo || !Object.hasOwn(targets, repo))
+    throw Error("Unknown repo");
+  return async (path, method = "GET", body) => {
+    const args = ["gh", "api", "--method", method, repoPath(repo, path)];
+    if (body) args.push("--input", "-");
+    const proc = Bun.spawn(args, {
+      stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const output = await new Response(proc.stdout).text();
+    if (await proc.exited)
+      throw Error(method + " " + path.split("?")[0] + " gh api failed");
+    return output.trim() ? JSON.parse(output) : null;
+  };
+}
+
 const AUTHORIZED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 const DECISIVE_STATES = new Set(["CHANGES_REQUESTED", "APPROVED", "DISMISSED"]);
+const REVIEW_ASSOCIATIONS = new Set([
+  ...AUTHORIZED_ASSOCIATIONS, "NONE", "CONTRIBUTOR", "FIRST_TIMER",
+  "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN",
+]);
 const DEFAULT_MAX_REVIEW_PAGES = 10;
 
 export type ReviewCheckOptions = {
@@ -207,16 +230,22 @@ export async function changesRequested(
           ? review.user.id
           : null;
 
+      if (!REVIEW_ASSOCIATIONS.has(review.author_association)) return true;
+      if (!DECISIVE_STATES.has(review.state)) {
+        if (review.state === "COMMENTED" || review.state === "PENDING") continue;
+        return true;
+      }
+      if (userId === null || userId < 1) return true;
       const authorized =
         AUTHORIZED_ASSOCIATIONS.has(review.author_association) ||
         (ownerId !== null && userId !== null && String(userId) === ownerId);
 
-      if (authorized && DECISIVE_STATES.has(review.state)) {
-        if (userId === null) return true;
+      if (authorized) {
         const parsedSubmitted =
           typeof review.submitted_at === "string"
             ? Date.parse(review.submitted_at)
             : Number.NaN;
+        if (review.submitted_at != null && !Number.isFinite(parsedSubmitted)) return true;
         decisive.push({
           reviewerId: userId,
           state: review.state,

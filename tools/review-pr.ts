@@ -1,8 +1,8 @@
 // Standalone read-only entry point. No queue, service, GitHub client or routine.
-import { execFileSync } from "node:child_process";
 import { allowed } from "../src/candidate";
 import { reviewPR } from "../src/primary-review";
 import { oid, route, type Patch, type Source } from "../src/review-patch";
+import { git, gitDiff } from "./git-diff";
 
 export function fromGit(
   repo: string,
@@ -19,43 +19,18 @@ export function fromGit(
     pr < 1
   )
     throw Error("Repositorio, PR o SHA inválido");
-  const git = (...args: string[]) =>
-    execFileSync(
-      "git",
-      [
-        "--no-lazy-fetch",
-        "--no-replace-objects",
-        "--literal-pathspecs",
-        "-C",
-        dir,
-        ...args,
-      ],
-      {
-        env: {
-          PATH: process.env.PATH,
-          LANG: "C",
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-        },
-        encoding: "utf8",
-      },
-    );
-  const fork = git("merge-base", base_sha, head_sha).trim();
+  const fork = git(dir, "merge-base", base_sha, head_sha).trim();
   function read(to: string, filter: string[] = []): Patch[] {
-    const diff = (...args: string[]) =>
-      git(
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        ...args,
-        fork,
-        to,
-        "--",
-        ...filter,
-      );
-    const raw = diff("--find-renames", "--raw", "-z").split("\0");
+    const raw = gitDiff(
+      dir,
+      "--find-renames",
+      "--raw",
+      "-z",
+      fork,
+      to,
+      "--",
+      ...filter,
+    ).split("\0");
     const files: Patch[] = [];
     for (let i = 0; i < raw.length - 1; i += 2) {
       const filename = raw[i + 1];
@@ -67,18 +42,7 @@ export function fromGit(
         files.length >= 30
       )
         throw Error("Archivo no admitido para revisión");
-      const full = git(
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-renames",
-        "-U12",
-        fork,
-        to,
-        "--",
-        filename,
-      );
+      const full = gitDiff(dir, "-U12", fork, to, "--", filename);
       const pos = full.indexOf("\n@@ ");
       if (pos === -1) throw Error("Archivo binario o sin parche");
       const patch = full.slice(pos + 1).replace(/\n$/, "");

@@ -10,6 +10,11 @@ import { Worker } from "./worker";
 const repo = "spoty-stats";
 const origin = "https://stitch.franprince.dev";
 const sha = (n: number) => n.toString(16).padStart(40, "0");
+const panelSource = uiText("panel.js");
+const postFormSource = panelSource.slice(
+  panelSource.indexOf("async function postForm("),
+  panelSource.indexOf("function mergeAction("),
+);
 
 function fixture(manual: number[] = []) {
   const writes: number[] = [];
@@ -79,6 +84,7 @@ function fixture(manual: number[] = []) {
     const openPR = (r) => r.state === "OPEN" && !r.integrated;
     const reviewModels = { astra: "Astra" };
     const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
     ${uiText("unblock.js")}
     ${uiText("batch-map.js")}
     return { canUnblock, unblockTask, runUnblock, latestBatches };
@@ -251,7 +257,12 @@ test("a confirmed individual blocker can fix a conflict unless its recovery is a
 test("a lost write receipt stops further sends and never retries a close", async () => {
   const { task } = fixture();
   const calls: string[] = [];
-  const run = new Function("data", "fetch", uiText("unblock.js") + "\nreturn runUnblock;")(
+  const run = new Function("data", "fetch", `
+    const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
+    ${uiText("unblock.js")}
+    return runUnblock;
+  `)(
     { csrf: "initial" },
     async (_: string, { body }: { body: URLSearchParams }) => {
       calls.push(body.get("action")!);
