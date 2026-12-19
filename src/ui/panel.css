@@ -654,6 +654,22 @@ kbd {
   max-height: min(630px, 75dvh);
   overflow-y: auto;
 }
+.filter-backdrop,
+.filter-sheet-handle,
+.filter-sheet-header,
+.filter-sheet-apply {
+  display: none;
+}
+.filter-sheet-body {
+  display: grid;
+  gap: 12px;
+}
+.filter-sheet-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
 #pr-filter,
 #review-filters {
   display: grid;
@@ -2631,6 +2647,108 @@ dialog .pink {
     width: 82px;
     top: 50%;
     right: 12%;
+  }
+}
+@media (max-width: 760px) {
+  body.sheet-open {
+    overflow: hidden;
+  }
+  #filters[open] .filter-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    background: rgba(0, 0, 0, 0.6);
+    backdrop-filter: blur(1px);
+  }
+  #filters[open] .popover {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    width: 100%;
+    max-height: min(80dvh, 640px);
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
+    border-radius: 18px 18px 0 0;
+    border-bottom: 0;
+    background: #161822;
+    border-color: var(--border);
+    box-shadow: 0 -12px 40px #030411aa;
+    overflow: hidden;
+  }
+  .filter-sheet-handle {
+    display: flex;
+    justify-content: center;
+    padding: 10px 0 4px;
+    flex: none;
+  }
+  .filter-sheet-handle span {
+    width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background: #363a4f;
+  }
+  .filter-sheet-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 20px 12px;
+    border-bottom: 1px solid var(--border);
+    flex: none;
+  }
+  .filter-sheet-header h2 {
+    font-size: 16px;
+    font-weight: 650;
+    color: var(--text);
+  }
+  .filter-sheet-header .quiet {
+    width: 30px;
+    height: 30px;
+    color: var(--muted);
+  }
+  .filter-sheet-header .quiet:hover {
+    color: var(--text);
+  }
+  .filter-sheet-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 20px;
+    gap: 14px;
+    align-content: start;
+    scrollbar-width: thin;
+  }
+  .filter-sheet-body select {
+    height: 40px;
+    font-size: 16px;
+    padding: 0 12px;
+    background: var(--inset);
+  }
+  .filter-sheet-footer {
+    padding: 14px 20px max(14px, env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    background: #161822;
+    flex: none;
+  }
+  .filter-sheet-footer #reset {
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 520;
+  }
+  .filter-sheet-footer #reset:hover {
+    color: var(--text);
+  }
+  .filter-sheet-apply {
+    display: inline-flex;
+    height: 36px;
+    padding: 0 20px;
+    font-size: 13px;
+    border-radius: 8px;
   }
 }
 @media (max-width: 680px) {

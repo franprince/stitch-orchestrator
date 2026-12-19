@@ -55,9 +55,13 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
   <section class="card loop-work">
     <div class="toolbar flex">
       <div class="switch flex" id="loop-tabs" aria-label="Estado de las tareas"></div>
-      <label class="search flex">${icon("search")}
-        <input type="search" id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" autocomplete="off">
-      </label>
+      <div class="search flex">
+        <label class="search-field flex" for="loop-search">${icon("search")}
+          <input type="search" id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/" autocomplete="off">
+        </label>
+        <kbd>/</kbd>
+        <button class="search-clear" id="loop-search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
+      </div>
     </div>
     <div id="loop-alerts" role="status"></div>
     <div id="loop-advisor" class="flex" hidden></div>
@@ -108,8 +112,15 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </label>
       <details id="filters" class="menu">
         <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span id="filters-label">Filtros</span></summary>
-        <div class="popover">
-          <label id="batch-filter">Estado del lote
+        <div class="filter-backdrop" id="filters-backdrop" aria-hidden="true"></div>
+        <div class="popover" id="filters-sheet">
+          <div class="filter-sheet-handle" aria-hidden="true"><span></span></div>
+          <div class="filter-sheet-header">
+            <h2 id="filters-title">Filtros</h2>
+            <button class="quiet" id="filters-close" type="button" aria-label="Cerrar filtros">${icon("close")}</button>
+          </div>
+          <div class="filter-sheet-body">
+            <label id="batch-filter">Estado del lote
             <select id="stage">
               <option value="">Todos</option><option value="active">Con turno activo</option>
               <option value="hold">Inspección manual</option><option value="done">Integrado</option>
@@ -171,7 +182,11 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               </select>
             </label>
           </div>
-          <button class="text-link" id="reset" type="button">Limpiar filtros</button>
+          </div>
+          <div class="filter-sheet-footer">
+            <button class="text-link" id="reset" type="button">Limpiar filtros</button>
+            <button class="btn primary filter-sheet-apply" id="filters-apply" type="button">Aplicar</button>
+          </div>
         </div>
       </details>
     </div>
