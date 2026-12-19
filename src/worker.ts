@@ -7,7 +7,12 @@ import {
   reviewTarget,
   type ReviewRequest,
 } from "./review-requests";
-import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
+import {
+  inspectConcurrency,
+  maxBatchFiles,
+  maxBatchLines,
+  maxBatchSize,
+} from "./batch-limits";
 import {
   checks,
   actionsGate,
@@ -94,10 +99,11 @@ import { matchesUIEdit, unchangedUIBase } from "./reviewed-ui";
 import {
   baseChangedDuringCI,
   canRefreshBase,
+  createLimiter,
   groupableRecovery,
+  mapWithConcurrency,
   staleApproval,
   approvedOriginalCI,
-  held,
   reservations,
   integrationReady,
   resolveBatch,
@@ -108,7 +114,6 @@ import {
   unchangedOpusBlock,
   type Resolution,
 } from "./auto-recovery";
-export { allowed, eligible } from "./candidate";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -180,11 +185,28 @@ function batchExclusion(items: Item[], item: Item) {
   if (inspectionOnly(item) || largeChange(item))
     return "Este cambio necesita una revisión individual.";
 }
-const active = ["awaiting", "checking", "merging", "closing"];
 const activeSql = "'awaiting','checking','merging','closing'";
 const pendingSql = "'retryQueued','requeued'";
 const activePendingSql = `${activeSql},${pendingSql}`;
 const heldSql = "'hold','recovering','waiting','observing'";
+type BatchRow = { data: string };
+function repoFilter(repos: Repo[], column = "data") {
+  const unique = [...new Set(repos)];
+  if (!unique.length) return undefined;
+  const qs = unique.map(() => "?").join(",");
+  return {
+    repos: unique,
+    clause: `json_extract(${column}, '$.repo') IN (${qs})`,
+  };
+}
+function parseBatch(row: BatchRow): Batch;
+function parseBatch(row: BatchRow | null | undefined): Batch | undefined;
+function parseBatch(row: BatchRow | null | undefined): Batch | undefined {
+  return row ? (JSON.parse(row.data) as Batch) : undefined;
+}
+function parseBatches(rows: BatchRow[]): Batch[] {
+  return rows.map((row) => parseBatch(row));
+}
 const branch = (b: Batch) => "claude/stitch-" + b.id;
 function resultCheck(
   b: Batch,
@@ -399,67 +421,68 @@ export class Worker {
     `);
   }
   all() {
-    return this.q.db
-      .query<{ data: string }, []>(
-        "SELECT data FROM batches ORDER BY rowid DESC",
-      )
-      .all()
-      .map((x) => JSON.parse(x.data) as Batch);
+    return parseBatches(
+      this.q.db
+        .query<BatchRow, []>("SELECT data FROM batches ORDER BY rowid DESC")
+        .all(),
+    );
   }
   listForRepos(repos: Repo[]) {
-    const unique = [...new Set(repos)];
-    if (!unique.length) return [];
-    const qs = unique.map(() => "?").join(",");
-    return this.q.db
-      .query<{ data: string }, string[]>(
-        `SELECT data FROM batches WHERE json_extract(data, '$.repo') IN (${qs}) ORDER BY rowid DESC`,
-      )
-      .all(...unique)
-      .map((x) => JSON.parse(x.data) as Batch);
+    const filter = repoFilter(repos);
+    if (!filter) return [];
+    return parseBatches(
+      this.q.db
+        .query<BatchRow, string[]>(
+          `SELECT data FROM batches WHERE ${filter.clause} ORDER BY rowid DESC`,
+        )
+        .all(...filter.repos),
+    );
   }
   findActive() {
-    return this.q.db
-      .query<{ data: string }, []>(
-        `SELECT data FROM batches INDEXED BY idx_batches_active_pending
-         WHERE json_extract(data, '$.state') IN (${activePendingSql})
-           AND json_extract(data, '$.state') IN (${activeSql})
-         ORDER BY rowid DESC`,
-      )
-      .all()
-      .map((x) => JSON.parse(x.data) as Batch);
+    return parseBatches(
+      this.q.db
+        .query<BatchRow, []>(
+          `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+           WHERE json_extract(data, '$.state') IN (${activePendingSql})
+             AND json_extract(data, '$.state') IN (${activeSql})
+           ORDER BY rowid DESC`,
+        )
+        .all(),
+    );
   }
   findById(id: string) {
-    const row = this.q.db
-      .query<{ data: string }, [string]>(
-        "SELECT data FROM batches WHERE id = ?",
-      )
-      .get(id);
-    return row ? (JSON.parse(row.data) as Batch) : undefined;
+    return parseBatch(
+      this.q.db
+        .query<BatchRow, [string]>("SELECT data FROM batches WHERE id = ?")
+        .get(id),
+    );
   }
   findByPR(repo: Repo, pr: number) {
-    const row = this.q.db
-      .query<{ data: string }, [string, number]>(
-        `SELECT data FROM batches
-         WHERE json_extract(data, '$.repo') = ?
-           AND json_extract(data, '$.pr') = ?
-         ORDER BY rowid DESC
-         LIMIT 1`,
-      )
-      .get(repo, pr);
-    return row ? (JSON.parse(row.data) as Batch) : undefined;
+    return parseBatch(
+      this.q.db
+        .query<BatchRow, [string, number]>(
+          `SELECT data FROM batches
+           WHERE json_extract(data, '$.repo') = ?
+             AND json_extract(data, '$.pr') = ?
+           ORDER BY rowid DESC
+           LIMIT 1`,
+        )
+        .get(repo, pr),
+    );
   }
   findPending(repo: Repo) {
-    const row = this.q.db
-      .query<{ data: string }, [string]>(
-        `SELECT data FROM batches INDEXED BY idx_batches_active_pending
-         WHERE json_extract(data, '$.state') IN (${activePendingSql})
-           AND json_extract(data, '$.state') IN (${pendingSql})
-           AND json_extract(data, '$.repo') = ?
-         ORDER BY rowid DESC
-         LIMIT 1`,
-      )
-      .get(repo);
-    return row ? (JSON.parse(row.data) as Batch) : undefined;
+    return parseBatch(
+      this.q.db
+        .query<BatchRow, [string]>(
+          `SELECT data FROM batches INDEXED BY idx_batches_active_pending
+           WHERE json_extract(data, '$.state') IN (${activePendingSql})
+             AND json_extract(data, '$.state') IN (${pendingSql})
+             AND json_extract(data, '$.repo') = ?
+           ORDER BY rowid DESC
+           LIMIT 1`,
+        )
+        .get(repo),
+    );
   }
   supersededPRs(repo: Repo) {
     const rows = this.q.db
@@ -519,91 +542,90 @@ export class Worker {
     return recent;
   }
   findHeld(repos: Repo[]) {
-    const unique = [...new Set(repos)];
-    if (!unique.length) return [];
-    const qs = unique.map(() => "?").join(",");
-    return this.q.db
-      .query<{ data: string }, string[]>(
-        `SELECT data FROM batches
-         WHERE json_extract(data, '$.repo') IN (${qs})
-           AND json_extract(data, '$.state') IN (${heldSql})
-         ORDER BY rowid DESC`,
-      )
-      .all(...unique)
-      .map((x) => JSON.parse(x.data) as Batch);
+    const filter = repoFilter(repos);
+    if (!filter) return [];
+    return parseBatches(
+      this.q.db
+        .query<BatchRow, string[]>(
+          `SELECT data FROM batches
+           WHERE ${filter.clause}
+             AND json_extract(data, '$.state') IN (${heldSql})
+           ORDER BY rowid DESC`,
+        )
+        .all(...filter.repos),
+    );
   }
   findRecovering(repo: Repo) {
-    return this.q.db
-      .query<{ data: string }, [string]>(
-        `SELECT data FROM batches
-         WHERE json_extract(data, '$.repo') = ?
-           AND json_extract(data, '$.state') = 'recovering'
-         ORDER BY rowid DESC`,
-      )
-      .all(repo)
-      .map((x) => JSON.parse(x.data) as Batch);
+    return parseBatches(
+      this.q.db
+        .query<BatchRow, [string]>(
+          `SELECT data FROM batches
+           WHERE json_extract(data, '$.repo') = ?
+             AND json_extract(data, '$.state') = 'recovering'
+           ORDER BY rowid DESC`,
+        )
+        .all(repo),
+    );
   }
   findWaiting(repos: Repo[]) {
-    const unique = [...new Set(repos)];
-    if (!unique.length) return [];
-    const qs = unique.map(() => "?").join(",");
-    return this.q.db
-      .query<{ data: string }, string[]>(
-        `SELECT data FROM batches
-         WHERE json_extract(data, '$.repo') IN (${qs})
-           AND json_extract(data, '$.state') = 'waiting'
-         ORDER BY rowid DESC`,
-      )
-      .all(...unique)
-      .map((x) => JSON.parse(x.data) as Batch);
+    const filter = repoFilter(repos);
+    if (!filter) return [];
+    return parseBatches(
+      this.q.db
+        .query<BatchRow, string[]>(
+          `SELECT data FROM batches
+           WHERE ${filter.clause}
+             AND json_extract(data, '$.state') = 'waiting'
+           ORDER BY rowid DESC`,
+        )
+        .all(...filter.repos),
+    );
   }
   findPendingFeedback(repos: Repo[]) {
-    const unique = [...new Set(repos)];
-    if (!unique.length) return [];
-    this.q.db.exec(
+    const filter = repoFilter(repos, "b.data");
+    if (!filter) return [];
+    this.q.db.run(
       "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
     );
-    const qs = unique.map(() => "?").join(",");
-    return this.q.db
-      .query<{ data: string }, string[]>(
-        `SELECT b.data FROM batches b
-         WHERE json_extract(b.data, '$.repo') IN (${qs})
-           AND json_extract(b.data, '$.state') = 'done'
-           AND json_extract(b.data, '$.pr') IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)
-         ORDER BY b.rowid DESC`,
-      )
-      .all(...unique)
-      .map((x) => JSON.parse(x.data) as Batch);
+    return parseBatches(
+      this.q.db
+        .query<BatchRow, string[]>(
+          `SELECT b.data FROM batches b
+           WHERE ${filter.clause}
+             AND json_extract(b.data, '$.state') = 'done'
+             AND json_extract(b.data, '$.pr') IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)
+           ORDER BY b.rowid DESC`,
+        )
+        .all(...filter.repos),
+    );
   }
   private hasNewerBatchForPRs(b: Batch) {
     const prs = new Set(b.items.map((i) => i.pr));
     if (!prs.size) return false;
     const rows = this.q.db
-      .query<{ data: string }, [string, string]>(
+      .query<BatchRow, [string, string]>(
         `SELECT data FROM batches
          WHERE json_extract(data, '$.repo') = ?
            AND rowid > (SELECT rowid FROM batches WHERE id = ?)
          ORDER BY rowid DESC`,
       )
       .all(b.repo, b.id);
-    return rows.some((row) => {
-      const other = JSON.parse(row.data) as Batch;
-      return other.items.some((i) => prs.has(i.pr));
-    });
+    return rows.some((row) =>
+      parseBatch(row).items.some((i) => prs.has(i.pr)),
+    );
   }
   private hasPendingOrRecovering(repos: Repo[]) {
-    const unique = [...new Set(repos)];
-    if (!unique.length) return false;
-    const qs = unique.map(() => "?").join(",");
+    const filter = repoFilter(repos);
+    if (!filter) return false;
     return !!this.q.db
       .query<{ ok: number }, string[]>(
         `SELECT 1 AS ok FROM batches
-         WHERE json_extract(data, '$.repo') IN (${qs})
+         WHERE ${filter.clause}
            AND json_extract(data, '$.state') IN ('retryQueued','requeued','recovering')
          LIMIT 1`,
       )
-      .get(...unique);
+      .get(...filter.repos);
   }
   save(b: Batch, state: string, msg = "", reason?: BatchReason) {
     if (b.state === "waiting" && state !== "waiting") {
@@ -681,8 +703,49 @@ export class Worker {
     this.recordRecovery(b, rows, 0);
   }
 
+  private reconcileConcurrency() {
+    const raw = Number(this.env.RECONCILE_CONCURRENCY);
+    return Number.isInteger(raw) && raw > 0 ? raw : inspectConcurrency;
+  }
+
   private async reconcileHolds(enabled: Repo[]) {
-    const holds = this.findHeld(enabled);
+    const now = Date.now();
+    const due = this.findHeld(enabled).filter(
+      (b) =>
+        b.state !== "observing" &&
+        b.items.length > 0 &&
+        !this.controls.stopped(b.repo) &&
+        !(b.recoveryChecked && now - b.recoveryChecked < 5 * 60000),
+    );
+    if (!due.length) return;
+    const concurrency = this.reconcileConcurrency();
+    const limit = createLimiter(concurrency);
+    const limitedClients = new Map<Repo, API>();
+    const limitedClient = (repo: Repo): API => {
+      let api = limitedClients.get(repo);
+      if (!api) {
+        const raw = this.client(repo);
+        api = (path, method, data) => limit(() => raw(path, method, data));
+        limitedClients.set(repo, api);
+      }
+      return api;
+    };
+    const baseCache = new Map<Repo, Promise<string>>();
+    const baseFor = (repo: Repo) => {
+      let pending = baseCache.get(repo);
+      if (!pending) {
+        pending = (async () => {
+          try {
+            return (await limitedClient(repo)("branches/develop")).commit.sha;
+          } catch (error) {
+            baseCache.delete(repo);
+            throw error;
+          }
+        })();
+        baseCache.set(repo, pending);
+      }
+      return pending;
+    };
     const repoHistory = new Map<Repo, Batch[]>();
     const historyFor = (repo: Repo) => {
       let rows = repoHistory.get(repo);
@@ -692,15 +755,8 @@ export class Worker {
       }
       return rows;
     };
-    for (const b of holds) {
-      if (
-        b.state === "observing" ||
-        !b.items.length ||
-        this.controls.stopped(b.repo)
-      )
-        continue;
-      if (b.recoveryChecked && Date.now() - b.recoveryChecked < 5 * 60000)
-        continue;
+    await mapWithConcurrency(due, concurrency, async (b) => {
+      if (this.controls.stopped(b.repo)) return;
       try {
         const history = historyFor(b.repo);
         if (recheckExisting(b)) {
@@ -714,9 +770,14 @@ export class Worker {
                 x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
             )
           ) {
-            const rows = await resolveBatch(this.client(b.repo), b, history);
+            const rows = await resolveBatch(
+              limitedClient(b.repo),
+              b,
+              history,
+              { concurrency, base: () => baseFor(b.repo) },
+            );
             if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
-            continue;
+            return;
           }
           // Wait on the original candidate, with a fresh check before any merge.
           // Do not manufacture another PR to get past a missing check or review.
@@ -732,9 +793,12 @@ export class Worker {
               })),
             );
           }
-          continue;
+          return;
         }
-        const rows = await resolveBatch(this.client(b.repo), b, history);
+        const rows = await resolveBatch(limitedClient(b.repo), b, history, {
+          concurrency,
+          base: () => baseFor(b.repo),
+        });
         if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
       } catch (error) {
         console.warn(
@@ -744,7 +808,7 @@ export class Worker {
           error instanceof Error ? error.message : "read error",
         );
       }
-    }
+    });
   }
 
   private async openPRs(r: Repo, api: API): Promise<OpenPRs> {
@@ -830,7 +894,7 @@ export class Worker {
           j,
         );
     const candidates = jobs.slice(start, end);
-    const chunkSize = 5;
+    const chunkSize = inspectConcurrency;
     let done = false;
     for (let i = 0; i < candidates.length && !done; i += chunkSize) {
       if (this.controls.stopped(r)) throw Error("Orquestador en pausa");

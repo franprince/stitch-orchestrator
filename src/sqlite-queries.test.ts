@@ -9,7 +9,8 @@ import { processingFor } from "./processing";
 import { BlockResolutions } from "./block-resolution";
 import { preliminaryWith } from "./review-report";
 import { ownRepo } from "./loop-api";
-import { reviewTarget } from "./review-requests";
+import { indexHistory, reviewTarget } from "./review-requests";
+import { OrchestratorReviews } from "./orchestrator-reviews";
 import { quota } from "./quota";
 import { publicStatus } from "./health";
 import {
@@ -268,7 +269,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   for (const b of batchFixtures) worker.save({ ...b }, b.state, b.message);
 
   // Mark one done batch as already having feedback sent.
-  q.db.exec(
+  q.db.run(
     "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
   );
   q.db.run("INSERT INTO feedback VALUES(?,?)", ["old-nihongo", "sent"]);
@@ -624,4 +625,653 @@ test("large dataset worker tick executes zero full-table scans and stays bounded
   // Returned rows across the entire tick must be bounded well below the 7,000 stored rows.
   expect(totalRowsReturned).toBeLessThan(200);
   expect(elapsedMs).toBeLessThan(50);
+});
+
+test("repo-filtered batch queries handle empty lists, deduplicate repos, and preserve index plans", () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const now = Date.now();
+
+  const fixtures: Batch[] = [
+    {
+      id: "nihongo-done",
+      repo: "nihongo-renshuu",
+      base_sha: "b1",
+      items: [{ pr: 1, head_sha: "s1", paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 4000,
+      state: "done",
+      pr: 11,
+    },
+    {
+      id: "nihongo-hold",
+      repo: "nihongo-renshuu",
+      base_sha: "b2",
+      items: [{ pr: 2, head_sha: "s2", paths: ["src/b.ts"] }],
+      attempt: 1,
+      started: now - 3000,
+      state: "hold",
+    },
+    {
+      id: "spoty-waiting",
+      repo: "spoty-stats",
+      base_sha: "b3",
+      items: [{ pr: 3, head_sha: "s3", paths: ["src/c.ts"] }],
+      attempt: 1,
+      started: now - 2000,
+      state: "waiting",
+    },
+    {
+      id: "spoty-done",
+      repo: "spoty-stats",
+      base_sha: "b4",
+      items: [{ pr: 4, head_sha: "s4", paths: ["src/d.ts"] }],
+      attempt: 1,
+      started: now - 1000,
+      state: "done",
+      pr: 14,
+    },
+    {
+      id: "other-waiting",
+      repo: "asaichi-coffee",
+      base_sha: "b5",
+      items: [{ pr: 5, head_sha: "s5", paths: ["src/e.ts"] }],
+      attempt: 1,
+      started: now - 500,
+      state: "waiting",
+    },
+  ];
+  for (const b of fixtures) worker.save({ ...b }, b.state);
+
+  // Empty repo arrays must short-circuit without querying or creating the feedback table.
+  expect(worker.listForRepos([])).toEqual([]);
+  expect(worker.findHeld([])).toEqual([]);
+  expect(worker.findWaiting([])).toEqual([]);
+  expect(worker.findPendingFeedback([])).toEqual([]);
+  const feedbackTableBefore = q.db
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'feedback'",
+    )
+    .get();
+  expect(feedbackTableBefore).toBeNull();
+
+  // Duplicate repo entries must deduplicate parameters and preserve exact results and ordering.
+  const executed: { sql: string; params: any[] }[] = [];
+  const origQuery = q.db.query.bind(q.db);
+  (q.db as any).query = (sql: string) => {
+    const stmt = origQuery(sql);
+    const origAll = stmt.all.bind(stmt);
+    stmt.all = (...args: any[]) => {
+      executed.push({ sql, params: args });
+      return origAll(...args);
+    };
+    return stmt;
+  };
+
+  const dupRepos = [
+    "nihongo-renshuu",
+    "spoty-stats",
+    "nihongo-renshuu",
+    "spoty-stats",
+  ];
+  expect(worker.listForRepos(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-done",
+    "spoty-waiting",
+    "nihongo-hold",
+    "nihongo-done",
+  ]);
+  expect(worker.findHeld(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-waiting",
+    "nihongo-hold",
+  ]);
+  expect(worker.findWaiting(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-waiting",
+  ]);
+  expect(worker.findPendingFeedback(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-done",
+    "nihongo-done",
+  ]);
+
+  (q.db as any).query = origQuery;
+
+  // Each query bound only the 2 deduplicated repos and used SQLite expression indexes.
+  expect(executed).toHaveLength(4);
+  const expectedIndexes = [
+    "idx_batches_repo_started",
+    "idx_batches_repo_state",
+    "idx_batches_repo_state",
+    "idx_batches_repo_state",
+  ];
+  for (const [index, { sql, params }] of executed.entries()) {
+    expect(params).toEqual(["nihongo-renshuu", "spoty-stats"]);
+    expect((sql.match(/\?/g) || []).length).toBe(2);
+    const plan = explain(q.db, sql, ...params).join(" | ");
+    expect(plan).toContain(`USING INDEX ${expectedIndexes[index]}`);
+  }
+});
+
+test("Dashboard.snapshot() executes O(1) SQLite queries as open PR count scales and skips unused tables", () => {
+  const countSnapshotQueries = (openBatchPRs: number, openCodexPRs: number) => {
+    const q = new Queue();
+    const worker = new Worker(q);
+    const releases = new Releases(q.db);
+    const allRepos = [...repos, ownRepo];
+    const panel = new Dashboard(
+      worker,
+      releases,
+      allRepos,
+      repos,
+      new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+      repos,
+    );
+    panel.lastTick = Date.now();
+    const now = Date.now();
+
+    q.db.transaction(() => {
+      const insBatch = q.db.prepare("INSERT INTO batches VALUES(?,?)");
+      for (let i = 0; i < 40; i++) {
+        const repo = repos[i % repos.length];
+        insBatch.run(
+          "b-" + i,
+          JSON.stringify({
+            id: "b-" + i,
+            repo,
+            base_sha: "base" + i,
+            items: [{ pr: i + 1, head_sha: "sha" + i, paths: ["src/a.ts"] }],
+            attempt: 1,
+            started: now - (40 - i) * 60_000,
+            state: i % 3 === 0 ? "hold" : "done",
+            pr: i % 3 === 0 ? undefined : 1000 + i,
+            message: i % 3 === 0 ? "Inputs changed" : undefined,
+          }),
+        );
+      }
+      const insMetric = q.db.prepare("INSERT INTO metrics VALUES(?,?,?)");
+      for (let i = 0; i < openBatchPRs; i++) {
+        const repo = repos[i % repos.length];
+        const num = i + 1;
+        const sha = "a".repeat(36) + String(i).padStart(4, "0");
+        insMetric.run(
+          repo,
+          num,
+          JSON.stringify({
+            repo,
+            num,
+            title: "PR " + num,
+            sha,
+            base: "develop",
+            updated: new Date(now - i * 1000).toISOString(),
+            state: "OPEN",
+            draft: false,
+            conflict: i % 4 === 0,
+            scope: { status: "ok" },
+            reviewed: false,
+            modified: false,
+            rejected: false,
+          }),
+        );
+      }
+      for (let i = 0; i < openCodexPRs; i++) {
+        const num = 500 + i;
+        const sha = "b".repeat(36) + String(i).padStart(4, "0");
+        insMetric.run(
+          ownRepo,
+          num,
+          JSON.stringify({
+            repo: ownRepo,
+            num,
+            title: "Orchestrator PR " + num,
+            sha,
+            base: "develop",
+            updated: new Date(now - i * 1000).toISOString(),
+            state: "OPEN",
+            draft: false,
+            conflict: false,
+            scope: { status: "ok" },
+            reviewed: false,
+            modified: false,
+            rejected: false,
+          }),
+        );
+      }
+    })();
+
+    const executedSql: string[] = [];
+    const wrapped = new WeakSet<object>();
+    const origQuery = q.db.query.bind(q.db);
+    const origPrepare = q.db.prepare.bind(q.db);
+    const wrapStmt = (sql: string, stmt: any) => {
+      if (wrapped.has(stmt)) return stmt;
+      wrapped.add(stmt);
+      const origAll = stmt.all.bind(stmt);
+      const origGet = stmt.get.bind(stmt);
+      stmt.all = (...args: any[]) => {
+        executedSql.push(sql);
+        return origAll(...args);
+      };
+      stmt.get = (...args: any[]) => {
+        executedSql.push(sql);
+        return origGet(...args);
+      };
+      return stmt;
+    };
+    (q.db as any).query = (sql: string) => wrapStmt(sql, origQuery(sql));
+    (q.db as any).prepare = (sql: string) => wrapStmt(sql, origPrepare(sql));
+
+    panel.snapshot("csrf");
+
+    (q.db as any).query = origQuery;
+    (q.db as any).prepare = origPrepare;
+    return executedSql;
+  };
+
+  const small = countSnapshotQueries(10, 5);
+  const large = countSnapshotQueries(100, 25);
+  expect(large.length).toBe(small.length);
+  expect(large.length).toBeLessThan(30);
+  expect(large.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(1);
+  expect(large.filter((s) => /\borchestrator_reviews\b/i.test(s)).length).toBe(
+    1,
+  );
+  expect(large.filter((s) => /\bpauses\b/i.test(s)).length).toBeLessThanOrEqual(
+    2,
+  );
+
+  // Skip loading review_requests and orchestrator_reviews when no open row needs them.
+  const noCodex = countSnapshotQueries(10, 0);
+  expect(
+    noCodex.filter((s) => /\borchestrator_reviews\b/i.test(s)).length,
+  ).toBe(0);
+  expect(noCodex.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(1);
+
+  const noBatch = countSnapshotQueries(0, 5);
+  expect(noBatch.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(0);
+  expect(
+    noBatch.filter((s) => /\borchestrator_reviews\b/i.test(s)).length,
+  ).toBe(1);
+});
+
+test("reviewRows() pre-indexed and batched output matches unindexed baseline across edge cases", () => {
+  const runCase = (pauseScope?: string) => {
+    const q = new Queue();
+    const worker = new Worker(q);
+    const releases = new Releases(q.db);
+    const enabledRepos = ["nihongo-renshuu", "spoty-stats", ownRepo];
+    const batchRepos = ["nihongo-renshuu", "spoty-stats"];
+    const panel = new Dashboard(
+      worker,
+      releases,
+      enabledRepos,
+      ["nihongo-renshuu"],
+      new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+      batchRepos,
+    );
+    panel.lastTick = Date.now();
+    const now = Date.now();
+
+    if (pauseScope) {
+      q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [
+        pauseScope,
+        now - 1000,
+      ]);
+    }
+
+    const sha1 = "1".repeat(40);
+    const sha2 = "2".repeat(40);
+    const sha3 = "3".repeat(40);
+    const sha4 = "4".repeat(40);
+    const sha5 = "5".repeat(40);
+    const shaOld = "0".repeat(40);
+    const shaOlder = "9".repeat(40);
+
+    const batches: Batch[] = [
+      {
+        id: "b-dup-pr",
+        repo: "nihongo-renshuu",
+        base_sha: "base1",
+        // Same PR listed twice in one batch to verify deduplication in indexHistory().
+        items: [
+          { pr: 11, head_sha: sha1, paths: ["src/a.ts"] },
+          { pr: 11, head_sha: sha1, paths: ["src/b.ts"] },
+        ],
+        attempt: 1,
+        started: now - 300_000,
+        state: "hold",
+        message: "Blocked",
+        reviewVerdict: "blocked",
+        primaryReviews: [
+          {
+            pr: 11,
+            head_sha: sha1,
+            reviewer: "opus",
+            reasons: [],
+            verdict: "blocked",
+            sha256: "test",
+            primary: { model: "opus", durationMs: 1, verdict: "block", path: "src/a.ts", reason: "test" },
+            validation: { model: "opus", durationMs: 1, verdict: "confirm", path: "src/a.ts", reason: "test" },
+          },
+        ],
+      },
+      {
+        id: "b-obs",
+        repo: "spoty-stats",
+        base_sha: "base2",
+        items: [{ pr: 12, head_sha: sha2, paths: ["src/c.ts"] }],
+        attempt: 1,
+        started: now - 200_000,
+        state: "hold",
+        message: "Observing",
+        recovery: [
+          {
+            pr: 12,
+            sha: sha2,
+            status: "observing",
+            reason: "observing",
+          },
+        ],
+      },
+      {
+        id: "b-queued-conflict",
+        repo: "nihongo-renshuu",
+        base_sha: "base3",
+        items: [{ pr: 13, head_sha: sha3, paths: ["src/d.ts"] }],
+        attempt: 1,
+        started: now - 100_000,
+        state: "hold",
+        message: "Blocked",
+        reviewVerdict: "blocked",
+        recovery: [
+          {
+            pr: 13,
+            sha: sha3,
+            status: "queued",
+            reason: "queued",
+          },
+        ],
+        primaryReviews: [
+          {
+            pr: 13,
+            head_sha: sha3,
+            reviewer: "opus",
+            reasons: [],
+            verdict: "blocked",
+            sha256: "test",
+            primary: { model: "opus", durationMs: 1, verdict: "block", path: "src/a.ts", reason: "test" },
+            validation: { model: "opus", durationMs: 1, verdict: "confirm", path: "src/a.ts", reason: "test" },
+          },
+        ],
+      },
+    ];
+    for (const b of batches) worker.save({ ...b }, b.state, b.message);
+
+    // Seed review_requests (one queued, one errored).
+    q.db.run(
+      "INSERT INTO review_requests(repo,num,sha,error,astraBatch) VALUES(?,?,?,?,?)",
+      ["nihongo-renshuu", 11, sha1, "Previous failure", "b-dup-pr"],
+    );
+    q.db.run(
+      "INSERT INTO review_requests(repo,num,sha,error,astraBatch) VALUES(?,?,?,?,?)",
+      ["spoty-stats", 14, sha4, null, null],
+    );
+
+    // Seed orchestrator_reviews (exact match, older receipts with different requested timestamps, unknown receipt).
+    q.db.run(
+      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
+      [21, shaOlder, now - 5000, 100],
+    );
+    q.db.run(
+      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
+      [21, shaOld, now - 2000, 200],
+    );
+    q.db.run(
+      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
+      [22, sha5, now - 1000, null],
+    );
+    q.db.run(
+      "INSERT INTO orchestrator_reviews(num,sha,requested,comment_id) VALUES(?,?,?,?)",
+      [22, shaOld, now - 500, 300],
+    );
+
+    const rows = [
+      {
+        repo: "nihongo-renshuu",
+        num: 11,
+        title: "Blocked conflict PR",
+        sha: sha1,
+        base: "develop",
+        updated: "2026-12-18T10:00:00Z",
+        state: "OPEN",
+        draft: false,
+        conflict: true,
+        scope: { status: "ok" },
+        reviewed: false,
+        modified: false,
+        rejected: false,
+      },
+      {
+        repo: "spoty-stats",
+        num: 12,
+        title: "Observing PR",
+        sha: sha2,
+        base: "develop",
+        updated: "2026-12-18T09:00:00Z",
+        state: "OPEN",
+        draft: false,
+        conflict: false,
+        scope: { status: "ok" },
+        reviewed: false,
+        modified: false,
+        rejected: false,
+      },
+      {
+        repo: "nihongo-renshuu",
+        num: 13,
+        title: "Queued recovery conflict PR",
+        sha: sha3,
+        base: "develop",
+        updated: "2026-12-18T08:00:00Z",
+        state: "OPEN",
+        draft: false,
+        conflict: true,
+        scope: { status: "ok" },
+        reviewed: false,
+        modified: false,
+        rejected: false,
+      },
+      {
+        repo: "spoty-stats",
+        num: 14,
+        title: "Queued request PR",
+        sha: sha4,
+        base: "develop",
+        updated: "2026-12-18T07:00:00Z",
+        state: "OPEN",
+        draft: false,
+        conflict: false,
+        scope: { status: "ok" },
+        reviewed: false,
+        modified: false,
+        rejected: false,
+      },
+      {
+        repo: ownRepo,
+        num: 21,
+        title: "Orchestrator PR with prior receipts",
+        sha: sha5,
+        base: "develop",
+        updated: "2026-12-18T06:00:00Z",
+        state: "OPEN",
+        draft: false,
+        conflict: false,
+        scope: { status: "ok" },
+        reviewed: false,
+        modified: false,
+        rejected: false,
+      },
+      {
+        repo: ownRepo,
+        num: 22,
+        title: "Orchestrator PR with exact unknown receipt and newer other SHA",
+        sha: sha5,
+        base: "develop",
+        updated: "2026-12-18T05:00:00Z",
+        state: "OPEN",
+        draft: false,
+        conflict: false,
+        scope: { status: "ok" },
+        reviewed: false,
+        modified: false,
+        rejected: false,
+      },
+      {
+        repo: ownRepo,
+        num: 23,
+        title: "Orchestrator clean PR",
+        sha: sha5,
+        base: "develop",
+        updated: "2026-12-18T04:00:00Z",
+        state: "OPEN",
+        draft: false,
+        conflict: false,
+        scope: { status: "ok" },
+        codexReview: "CLEAN",
+        reviewed: true,
+        modified: false,
+        rejected: false,
+      },
+    ];
+    for (const r of rows) {
+      q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+        r.repo,
+        r.num,
+        JSON.stringify(r),
+      ]);
+    }
+
+    // Verify indexHistory deduplicates per batch and matches history.filter().
+    const history = worker.all().filter((b) => enabledRepos.includes(b.repo));
+    const idx = indexHistory(history);
+    expect(idx.byPr.get("nihongo-renshuu:11")).toEqual(
+      history.filter(
+        (b) => b.repo === "nihongo-renshuu" && b.items.some((i) => i.pr === 11),
+      ),
+    );
+
+    // Compute unindexed baseline rows using the original per-row SQLite + history.find/filter logic.
+    const { paused, caps } = worker.controls.read();
+    const baselineResolutions = new BlockResolutions(worker, panel.metrics);
+    const baselineCodex = new OrchestratorReviews(q.db, worker.controls);
+    const metricRows = panel.metrics.rowsForRepos(panel.scopes);
+    const expectedRows = classify(metricRows, history).map((row) => {
+      const active =
+        row.state === "OPEN" &&
+        !row.integrated &&
+        !row.draft &&
+        !row.rejected &&
+        row.base === "develop";
+      const canMerge =
+        active &&
+        row.repo === ownRepo &&
+        !row.conflict &&
+        (row.codexReview === "CLEAN" || row.codexReview === "APPROVED") &&
+        row.reviewDecision !== "REVIEW_REQUIRED" &&
+        row.reviewDecision !== "CHANGES_REQUESTED" &&
+        !paused &&
+        !worker.controls.stopped(ownRepo);
+      let reviewAction: any;
+      if (active) {
+        if (row.repo === ownRepo) {
+          reviewAction = baselineCodex.action(row);
+        } else if (
+          batchRepos.includes(row.repo) &&
+          row.scope?.status !== "sensitive" &&
+          row.scope?.status !== "waiting"
+        ) {
+          const target = reviewTarget(history, row);
+          if (target) {
+            const request = worker.requests.get(row);
+            const recovery = target.parent?.recovery?.find(
+              (i) => i.pr === row.num,
+            );
+            if (
+              request?.error === null ||
+              (recovery?.status === "queued" && recovery.sha === row.sha)
+            )
+              reviewAction = { status: "queued" };
+            else if (
+              paused ||
+              worker.controls.stopped(row.repo) ||
+              caps[row.repo] === 0
+            )
+              reviewAction = { status: "paused" };
+            else reviewAction = { status: "ready", error: request?.error };
+          }
+        }
+      }
+      const resolution =
+        batchRepos.includes(row.repo) && row.repo !== ownRepo
+          ? baselineResolutions.action(history, row)
+          : undefined;
+      const blockedConflict =
+        row.conflict &&
+        !reviewAction &&
+        (resolution?.status === "blocked" || resolution?.status === "manual") &&
+        caps[row.repo] !== 0 &&
+        !history
+          .find((b) => b.id === resolution.batch)
+          ?.recovery?.some((i) => i.pr === row.num && i.status === "queued");
+      const canFix =
+        active &&
+        row.conflict &&
+        row.scope?.status === "ok" &&
+        !paused &&
+        !worker.controls.stopped(row.repo) &&
+        row.reviewDecision !== "CHANGES_REQUESTED" &&
+        (row.repo === ownRepo ||
+          reviewAction?.status === "ready" ||
+          blockedConflict);
+      const conflictFix = canFix
+        ? {
+            ...panel.conflicts.status(row),
+            models: worker.conflictModels.options(row.repo),
+          }
+        : undefined;
+      const updating =
+        conflictFix &&
+        ["applying", "applied", "unknown"].includes(conflictFix.result);
+      return {
+        ...row,
+        conflictFix,
+        resolution:
+          updating || (row.conflict && resolution?.status === "manual")
+            ? undefined
+            : resolution,
+        reviewAction: updating ? undefined : reviewAction,
+        canMerge,
+      };
+    });
+
+    const actualRows = (panel as any).reviewRows(history, metricRows);
+    expect(JSON.stringify(actualRows)).toBe(JSON.stringify(expectedRows));
+
+    // Also verify exact SHA precedence over newer requested timestamp on PR #22,
+    // and latest requested fallback on PR #21.
+    const pr21 = actualRows.find((r: any) => r.num === 21);
+    expect(pr21.reviewAction).toEqual({
+      kind: "codex",
+      status: pauseScope === "*" || pauseScope === ownRepo ? "paused" : "ready",
+      previous: { sha: shaOld, commentId: 200, requested: now - 2000 },
+    });
+    const pr22 = actualRows.find((r: any) => r.num === 22);
+    expect(pr22.reviewAction).toEqual({
+      kind: "codex",
+      status: "unknown",
+      commentId: undefined,
+      requested: now - 1000,
+    });
+  };
+
+  runCase();
+  runCase("nihongo-renshuu");
+  runCase("*");
 });
