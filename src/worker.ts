@@ -18,7 +18,13 @@ import {
   staleApproval,
   unchangedOpusBlock,
 } from "./auto-recovery";
-import { inspectConcurrency, maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
+import {
+  inspectConcurrency,
+  localReviewConcurrency,
+  maxBatchFiles,
+  maxBatchLines,
+  maxBatchSize,
+} from "./batch-limits";
 import {
   allowed,
   changesRequested,
@@ -97,6 +103,7 @@ export type Batch = {
   review?: ReturnType<typeof integrationReview>;
   selector?: Selector;
   primaryReviews?: PrimaryReview[];
+  localDispatchPending?: boolean;
   cloud?: CloudState;
   reviewFix?: boolean;
   reviewVerdict?: "ok" | "blocked" | "unknown";
@@ -348,6 +355,18 @@ export class Worker {
   readonly conflictModels: ConflictModels;
   readonly requests: ReviewRequests;
   private running?: Promise<void>;
+  private localReviews = new Map<string, Promise<void>>();
+  onWake?: () => void;
+
+  async waitForLocalReviews(id?: string) {
+    if (id) {
+      await this.localReviews.get(id);
+      return;
+    }
+    while (this.localReviews.size) {
+      await Promise.all([...this.localReviews.values()]);
+    }
+  }
 
   // Last planning pass only. Never persist diagnostics as job state or use
   // them to decide whether to launch a review.
@@ -1308,7 +1327,6 @@ export class Worker {
     const superseded = Symbol();
     let snapshot = JSON.stringify(b);
     const checkpoint = (state: string, message = "", reason?: BatchReason) => {
-      if (!b.cloud) return this.save(b, state, message, reason);
       this.q.db
         .transaction(() => {
           const row = this.q.db
@@ -1355,26 +1373,26 @@ export class Worker {
         )
           return false;
       } else {
-        for (const item of b.items) {
+        if (stopped()) return false;
+        if (this.controls.elapsed(b.repo, b.started) > 3600000) {
+          checkpoint("hold", remoteReviewTimeout);
+          return false;
+        }
+        const pending: number[] = [];
+        for (const [index, item] of b.items.entries()) {
+          const expectedSha = fix ? fix.sha : item.head_sha;
           const previous = reviews.find((r) => r.pr === item.pr);
           if (previous) {
-            if (previous.head_sha !== fix?.sha) throw Error("Changed repair");
+            if (previous.head_sha !== expectedSha) throw Error("Changed repair");
             continue;
           }
-          const source = fix
-            ? correctedSource(b.repo, b.base_sha, item, fix)
-            : await fromGitHub(api, b.repo, b.base_sha, item);
-          const review = await reviewPR(
-            source,
-            (model, input) => {
-              if (stopped()) throw Error("paused");
-              return this.cli(model, input);
-            },
-            fix ? 2 : b.attempt,
-            b.selector,
-          );
-          reviews.push(review);
-          this.save(b, "awaiting");
+          pending.push(index);
+        }
+        if (pending.length) {
+          if (!this.localReviews.has(b.id)) {
+            this.startLocalReview(b, fix, snapshot, pending);
+          }
+          return false;
         }
       }
       const blocked = reviews.filter((r) => r.verdict === "blocked");
@@ -1396,17 +1414,22 @@ export class Worker {
         checkpoint("hold", "Inputs changed", { code: "inputs_changed" });
         return false;
       }
-      if (inputs === "waiting" && (fix || b.cloud)) {
+      if (inputs === "waiting") {
         if (fix) checkpoint("hold", sourceCIWaiting);
         return false;
       }
-      if (inputs !== "waiting" && this.needsFix(b, inputs.failures)) {
+      if (this.needsFix(b, inputs.failures)) {
         this.queueSourceFix(b, checkpoint);
         return false;
       }
       if (stopped()) throw Error("paused");
       if (b.cloud) {
         b.cloud.phase = fix ? "integration" : "sending";
+        checkpoint("awaiting");
+      } else if (!fix) {
+        // A lost response can still create a remote session. Reserve the send
+        // using the same persisted snapshot as the background review.
+        b.localDispatchPending = true;
         checkpoint("awaiting");
       }
       return true;
@@ -1423,6 +1446,84 @@ export class Worker {
       );
       return false;
     }
+  }
+
+  private startLocalReview(
+    b: Batch,
+    fix: { sha: string; files: Patch[] } | undefined,
+    initialSnapshot: string,
+    pending: number[],
+  ) {
+    const api = this.client(b.repo);
+    const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
+    const superseded = Symbol();
+    const timedOut = Symbol();
+    let snapshot = initialSnapshot;
+    const checkpoint = (state: string, message = "", reason?: BatchReason) => {
+      this.q.db
+        .transaction(() => {
+          const row = this.q.db
+            .query<{ data: string }, [string]>("SELECT data FROM batches WHERE id=?")
+            .get(b.id);
+          if (row?.data !== snapshot) throw superseded;
+          this.save(b, state, message, reason);
+          snapshot = JSON.stringify(b);
+        })
+        .immediate();
+    };
+    const ordered: (PrimaryReview | undefined)[] = b.items.map((item) =>
+      b.primaryReviews?.find((r) => r.pr === item.pr),
+    );
+    let job: Promise<void> | undefined;
+    job = (async () => {
+      await Promise.resolve();
+      try {
+        await mapWithConcurrency(pending, localReviewConcurrency, async (index) => {
+          if (stopped()) throw Error("paused");
+          if (this.controls.elapsed(b.repo, b.started) > 3600000) throw timedOut;
+          const item = b.items[index];
+          const source = fix
+            ? correctedSource(b.repo, b.base_sha, item, fix)
+            : await fromGitHub(api, b.repo, b.base_sha, item);
+          if (stopped()) throw Error("paused");
+          const review = await reviewPR(
+            source,
+            (model, input) => {
+              if (stopped()) throw Error("paused");
+              return this.cli(model, input);
+            },
+            fix ? 2 : b.attempt,
+            b.selector,
+          );
+          if (stopped()) throw Error("paused");
+          ordered[index] = review;
+          b.primaryReviews = ordered.filter((r): r is PrimaryReview => Boolean(r));
+          checkpoint("awaiting");
+        });
+        if (stopped()) throw Error("paused");
+      } catch (error) {
+        if (error === superseded) return;
+        try {
+          if (error === timedOut) {
+            checkpoint("hold", remoteReviewTimeout);
+            return;
+          }
+          // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
+          checkpoint(
+            "hold",
+            stopped()
+              ? "Revisión interrumpida por una pausa."
+              : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
+          );
+        } catch (checkpointError) {
+          if (checkpointError !== superseded) throw checkpointError;
+        }
+      } finally {
+        if (this.localReviews.get(b.id) === job) this.localReviews.delete(b.id);
+        this.onWake?.();
+      }
+    })();
+    this.localReviews.set(b.id, job);
   }
 
   async launch({ astraBatch, resumeRepair, ...plan }: Plan, failedPR?: number) {
@@ -1653,12 +1754,19 @@ export class Worker {
           }
         : {}),
     });
-    const session = await fireRoutine(id, token, text, this.request);
+    let session: string | undefined;
+    try {
+      session = await fireRoutine(id, token, text, this.request);
+    } catch (error) {
+      if (!b.localDispatchPending) throw error;
+      return this.save(b, "hold", "Envío remoto sin confirmar. Revisar antes de repetir.");
+    }
     if (session) {
+      delete b.localDispatchPending;
       b.session = session;
       if (b.cloud) b.cloud.phase = b.reviewFix ? "review" : "integration";
       this.save(b, "awaiting");
-    } else if (b.cloud) {
+    } else if (b.cloud || b.localDispatchPending) {
       this.save(b, "hold", "Claude no confirmó el ID de sesión.");
     }
   }
@@ -1861,6 +1969,11 @@ export class Worker {
         // before resuming the mandatory GitHub reviews on the pinned PRs.
         if (!b.reviewFix) return this.continueReview(b);
       }
+      if (b.localDispatchPending)
+        return this.save(b, "hold", "Envío remoto sin confirmar. Revisar antes de repetir.");
+      if (!b.cloud && b.primaryReviews && !b.reviewFix && !b.session) {
+        return this.continueReview(b);
+      }
       const refs = await api("git/matching-refs/heads/" + branch(b));
       const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch(b));
       if (b.head && b.head !== ref?.object.sha)
@@ -1942,7 +2055,10 @@ export class Worker {
           return this.holdUnknownVerdict(b, head, "Inputs changed", {
             code: "inputs_changed",
           });
-        b.primaryReviews ??= [];
+        if (!b.primaryReviews) {
+          b.primaryReviews = [];
+          if (!b.cloud) this.save(b, "awaiting");
+        }
         if (!(await this.reviewSources(b, c))) return;
       }
       // Keep the validated verdict even if the inputs or CI later change.
