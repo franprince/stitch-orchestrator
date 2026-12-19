@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolveBatch } from "./auto-recovery";
-import { Worker, allowed, type Batch } from "./worker";
+import { allowed } from "./candidate";
+import { Worker, type Batch } from "./worker";
 import { Queue, fullName } from "./queue";
 import { batchSummaries } from "./metrics";
 import { blockedReview } from "./review-report";

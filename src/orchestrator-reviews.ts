@@ -24,7 +24,7 @@ export class OrchestratorReviews {
     public client: (pr: number) => API = orchestratorReviewAPI,
     public mergePull = mergeOrchestratorPR,
   ) {
-    db.exec(`CREATE TABLE IF NOT EXISTS orchestrator_reviews(
+    db.run(`CREATE TABLE IF NOT EXISTS orchestrator_reviews(
       num INTEGER, sha TEXT, requested INTEGER NOT NULL, comment_id INTEGER,
       PRIMARY KEY(num,sha)
     )`);

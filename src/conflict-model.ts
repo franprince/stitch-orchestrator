@@ -1,3 +1,4 @@
+import { createOpenAIResponse } from "./openai-responses";
 import { astraKey } from "./review-selector";
 
 const providers = {
@@ -112,49 +113,26 @@ export class ConflictModels {
     const model = latestModel(family, catalog.data);
     if (!model || !authorized()) throw Error();
     const input = JSON.stringify(blocks);
-    const format = { type: "json_schema", schema };
-    const body = anthropic
-      ? {
-          model,
-          system: instructions,
-          max_tokens: 16384,
-          messages: [{ role: "user", content: input }],
-          output_config: { format },
-        }
-      : {
-          model,
-          instructions,
-          input,
-          store: false,
-          tools: [],
-          max_output_tokens: 16384,
-          text: {
-            format: { ...format, name: "resolve_conflicts", strict: true },
-          },
-        };
-    const response = await this.request(
-      url + (anthropic ? "messages" : "responses"),
-      {
+    let resolvedModel: string;
+    let text: string;
+    if (anthropic) {
+      const response = await this.request(url + "messages", {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
         redirect: "error",
         signal: AbortSignal.timeout(180000),
-        body: JSON.stringify(body),
-      },
-    );
-    if (!response.ok) throw Error();
-    const data = await response.json();
-    if (
-      data.error ||
-      typeof data.model !== "string" ||
-      (data.model !== model &&
-        (anthropic ||
-          !data.model.startsWith(model + "-") ||
-          !/^\d{4}-\d{2}-\d{2}$/.test(data.model.slice(model.length + 1))))
-    )
-      throw Error();
-    let text: string;
-    if (anthropic) {
+        body: JSON.stringify({
+          model,
+          system: instructions,
+          max_tokens: 16384,
+          messages: [{ role: "user", content: input }],
+          output_config: { format: { type: "json_schema", schema } },
+        }),
+      });
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (data.error || typeof data.model !== "string" || data.model !== model)
+        throw Error();
       const parts = data.content.filter((p: any) => p.type === "text");
       if (
         data.role !== "assistant" ||
@@ -162,20 +140,19 @@ export class ConflictModels {
         parts.length !== 1
       )
         throw Error();
+      resolvedModel = data.model;
       text = parts[0].text;
     } else {
-      const messages = data.output.filter((o: any) => o.type === "message");
-      const msg = messages[0];
-      if (
-        data.status !== "completed" ||
-        messages.length !== 1 ||
-        msg.role !== "assistant" ||
-        msg.status !== "completed" ||
-        msg.content.length !== 1 ||
-        msg.content[0].type !== "output_text"
-      )
-        throw Error();
-      text = msg.content[0].text;
+      ({ model: resolvedModel, text } = await createOpenAIResponse({
+        request: this.request,
+        apiKey: key,
+        model,
+        instructions,
+        input,
+        maxOutputTokens: 16384,
+        schemaName: "resolve_conflicts",
+        schema,
+      }));
     }
     const { replacements } = JSON.parse(text);
     if (
@@ -187,7 +164,7 @@ export class ConflictModels {
     )
       throw Error();
     return {
-      model: data.model as string,
+      model: resolvedModel,
       texts: replacements.map((r) => r.text as string),
     };
   }
