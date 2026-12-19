@@ -10,8 +10,13 @@ import { Worker } from "./worker";
 const repo = "spoty-stats";
 const origin = "https://stitch.franprince.dev";
 const sha = (n: number) => n.toString(16).padStart(40, "0");
+const panelSource = uiText("panel.js");
+const postFormSource = panelSource.slice(
+  panelSource.indexOf("async function postForm("),
+  panelSource.indexOf("function mergeAction("),
+);
 
-function fixture() {
+function fixture(manual: number[] = []) {
   const writes: number[] = [];
   const worker = new Worker(
     new Queue(),
@@ -52,6 +57,17 @@ function fixture() {
     id: "parent", state: "hold", repo, attempt: 1, started: Date.now(), base_sha: sha(1),
     items: numbers.map((pr) => ({ pr, head_sha: sha(pr), paths: ["src/ui.ts"] })),
   }, "hold", blockedReview);
+  for (const pr of manual) {
+    worker.save({
+      id: "manual-" + pr, state: "waiting", repo, attempt: 1, started: Date.now(), base_sha: sha(1),
+      items: [{ pr, head_sha: sha(pr), paths: ["src/ui.ts"], lines: 2 }],
+      primaryReviews: [{
+        pr, head_sha: sha(pr), sha256: "hash", reviewer: "haiku", reasons: [],
+        primary: { model: "haiku", durationMs: 1, reason: "test", path: "", verdict: "uncertain" },
+        validation: undefined, verdict: "manual",
+      }],
+    }, "waiting", "Revisión pendiente de comprobación manual.");
+  }
 
   const sid = "f".repeat(64);
   panel.sessions.set(sid, { csrf: "initial", expires: Date.now() + 60000 });
@@ -68,6 +84,7 @@ function fixture() {
     const openPR = (r) => r.state === "OPEN" && !r.integrated;
     const reviewModels = { astra: "Astra" };
     const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
     ${uiText("unblock.js")}
     ${uiText("batch-map.js")}
     return { canUnblock, unblockTask, runUnblock, latestBatches };
@@ -81,6 +98,21 @@ function fixture() {
   }
   return { panel, worker, calls, writes, client, row, run, task, save };
 }
+
+test("bulk reassessment keeps manual PRs separate from discard and skips newly conflicting heads", async () => {
+  const { calls, client, run, row, save, task, worker, writes } = fixture([12, 14]);
+  expect(row(12).processing?.status).toBe("manual");
+  expect(client.canUnblock(row(12))).toBeTrue();
+  expect(client.canUnblock({ ...row(12), resolution: { status: "manual", astra: "paused" } })).toBeFalse();
+  expect(task(12, "discard").action).toBe("reevaluate");
+  save(14, true);
+  const results = await run([task(12), task(13), task(14)]);
+  expect(calls).toEqual(["reevaluate/12", "astra/13", "reevaluate/14"]);
+  expect(results.get(12).result).toBe("queued");
+  expect(results.get(14).result).toBe("error");
+  expect(worker.requests.pending(repo).map((r) => r.astraBatch)).toEqual(["manual-12", "parent"]);
+  expect(writes).toEqual([]);
+});
 
 test("bulk actions prioritize conflicts, isolate stale decisions and only apply approved proposals", async () => {
   const { panel, calls, worker, writes, run, task, save, row } = fixture();
@@ -225,7 +257,12 @@ test("a confirmed individual blocker can fix a conflict unless its recovery is a
 test("a lost write receipt stops further sends and never retries a close", async () => {
   const { task } = fixture();
   const calls: string[] = [];
-  const run = new Function("data", "fetch", uiText("unblock.js") + "\nreturn runUnblock;")(
+  const run = new Function("data", "fetch", `
+    const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
+    ${uiText("unblock.js")}
+    return runUnblock;
+  `)(
     { csrf: "initial" },
     async (_: string, { body }: { body: URLSearchParams }) => {
       calls.push(body.get("action")!);

@@ -1,13 +1,7 @@
 import { expect, test } from "bun:test";
 import { Queue, targets } from "./queue";
-import {
-  Worker,
-  eligible,
-  status,
-  resultError,
-  allowed,
-  type Batch,
-} from "./worker";
+import { allowed, eligible } from "./candidate";
+import { Worker, status, resultError, type Batch } from "./worker";
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
   repo,
@@ -56,9 +50,7 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
   expect(
     resultError(batch(), { ...c, parents: [{ sha: "wrong" }] }),
   ).toBeString();
-  expect(
-    resultError(batch(), { ...c, files: c.files.slice(1) }),
-  ).toBeString();
+  expect(resultError(batch(), { ...c, files: c.files.slice(1) })).toBeString();
   expect(
     resultError(batch(), {
       ...c,
@@ -408,7 +400,7 @@ test("plan rotates offset across ineligible windows and skips /files when metada
     title: "PR " + (i + 1),
     created_at: "2026-01-01T00:00:00Z",
     draft: false,
-    changed_files: i < 15 ? 50 : 1,
+    changed_files: i < 15 ? 300 : 1,
     additions: 10,
     deletions: 0,
     base: { ref: "develop" },

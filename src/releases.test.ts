@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { jobsSucceeded } from "./ci";
 import { Queue } from "./queue";
 import { Releases, nightly, monitor, gate } from "./releases";
 const repo = "nihongo-renshuu";
@@ -394,7 +395,411 @@ test("a moving candidate blocks publication after preparing the description", as
   expect(release.list()[0]).toMatchObject({
     state: "blocked",
     message: "Branches moved while preparing notes",
+    reason: { code: "branches_moved_preparing_notes" },
   });
+});
+
+test("releases persist structured reason codes and parameters for timeouts, CI, and production deployment", async () => {
+  const db = new Queue().db;
+  const r = new Releases(db, () => async (path) => {
+    if (path.startsWith("actions/runs?"))
+      return {
+        workflow_runs: [
+          {
+            event: "push",
+            head_branch: "main",
+            head_sha: "merged",
+            path: ".github/workflows/ci.yml",
+            conclusion: "failure",
+          },
+        ],
+      };
+    throw Error(path);
+  });
+  r.enqueue(repo, "v-timeout", date);
+  const timedOut = r.list()[0];
+  await r.step(timedOut, date.getTime() + 4 * 3600000);
+  expect(r.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Timeout in queued",
+    reason: { code: "timeout", params: { state: "queued" } },
+  });
+
+  r.enqueue(repo, "v-prod-fail", date);
+  const prod = r.list()[0];
+  prod.merge = "merged";
+  r.save(prod, "monitoring");
+  expect(r.list()[0].reason).toBeUndefined();
+  await r.step(prod, date.getTime());
+  expect(r.list()[0]).toMatchObject({
+    state: "failed",
+    message: "Production deployment failed",
+    reason: { code: "production_deployment", params: { state: "failed" } },
+  });
+});
+
+test("jobsSucceeded returns false for empty expectations and verifies name, sha and conclusion", async () => {
+  const calls: string[] = [];
+  const api = async (path: string) => {
+    calls.push(path);
+    return {
+      jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
+    };
+  };
+  expect(await jobsSucceeded(api, 12, dev, [])).toBeFalse();
+  expect(await jobsSucceeded(api, 12, dev, ["Verify"])).toBeTrue();
+  expect(await jobsSucceeded(api, 12, "other", ["Verify"])).toBeFalse();
+  expect(await jobsSucceeded(api, 12, dev, ["Verify", "Missing"])).toBeFalse();
+  expect(calls).toEqual([
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+  ]);
+});
+
+test("resume and pre-PR transitions check branches sequentially in exact order and short-circuit", async () => {
+  // 1. Resume checks develop -> main -> release/<version>, then pre-PR checks main -> develop -> release/<version>.
+  const reads: string[] = [];
+  const db = new Queue().db;
+  const scheduler = new Releases(db, () => async (path, method) => {
+    if (!method && path.startsWith("branches/")) reads.push(path);
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path === "pulls") return { number: 15 };
+    return [];
+  });
+  scheduler.enqueue(repo, x.version, date);
+  scheduler.save(
+    {
+      ...x,
+      state: "creating",
+      dev,
+      main: base,
+      sha: dev,
+      resumeCreation: "pull",
+    },
+    "creating",
+  );
+  await scheduler.tick([repo], date);
+  expect(reads).toEqual([
+    "branches/develop",
+    "branches/main",
+    "branches/release/" + x.version,
+    "branches/main",
+    "branches/develop",
+    "branches/release/" + x.version,
+  ]);
+  expect(scheduler.list()[0].state).toBe("checking");
+
+  // 2. Resume short-circuits when develop moves without querying main or release branch.
+  const resumeShortCircuitReads: string[] = [];
+  const resumeScheduler = new Releases(
+    new Queue().db,
+    () => async (path, method) => {
+      if (method) throw Error("unexpected write");
+      if (path.startsWith("branches/")) resumeShortCircuitReads.push(path);
+      if (path === "branches/develop")
+        return { commit: { sha: "e".repeat(40) } };
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    },
+  );
+  resumeScheduler.enqueue(repo, x.version, date);
+  resumeScheduler.save(
+    {
+      ...x,
+      state: "creating",
+      dev,
+      main: base,
+      sha: dev,
+      resumeCreation: "pull",
+    },
+    "creating",
+  );
+  await resumeScheduler.tick([repo], date);
+  expect(resumeShortCircuitReads).toEqual(["branches/develop"]);
+  expect(resumeScheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Branches moved during pause",
+  });
+
+  // 3. Pre-PR check short-circuits when main moves without querying develop or release branch.
+  const prePrReads: string[] = [];
+  let createdRef = false;
+  const prePrScheduler = new Releases(
+    new Queue().db,
+    () => async (path, method) => {
+      if (path === "git/refs") {
+        createdRef = true;
+        return { object: { sha: dev } };
+      }
+      if (path.startsWith("branches/")) {
+        if (createdRef) prePrReads.push(path);
+        if (createdRef && path === "branches/main")
+          return { commit: { sha: "f".repeat(40) } };
+        return { commit: { sha: path === "branches/main" ? base : dev } };
+      }
+      if (path.startsWith("compare/")) return range;
+      if (path.startsWith("actions/workflows/")) return { state: "active" };
+      if (method) throw Error("unexpected write: " + path);
+      return [];
+    },
+  );
+  await prePrScheduler.tick([repo], date);
+  expect(prePrReads).toEqual(["branches/main"]);
+  expect(prePrScheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Branches moved while preparing notes",
+  });
+});
+
+test("tick runs distinct repositories concurrently up to the configured bound", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  const makeDelayedClient = (
+    delays: Record<string, number>,
+    tracker: { active: number; peak: number; perRepo: Record<string, number> },
+  ) => {
+    return (r: string) => async (path: string) => {
+      tracker.active++;
+      tracker.peak = Math.max(tracker.peak, tracker.active);
+      tracker.perRepo[r] = (tracker.perRepo[r] ?? 0) + 1;
+      try {
+        await Bun.sleep(delays[r] ?? 15);
+        if (path.startsWith("branches/"))
+          return { commit: { sha: path === "branches/main" ? base : dev } };
+        if (path.startsWith("compare/")) return range;
+        if (path.startsWith("actions/workflows/")) return { state: "active" };
+        if (path === "git/refs") return { object: { sha: dev } };
+        if (path === "pulls") return { number: 77 };
+        return [];
+      } finally {
+        tracker.active--;
+      }
+    };
+  };
+
+  // Default concurrency (4): all 4 repos overlap and finish near slowest single repo
+  const parallelTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const delays = {
+    "nihongo-renshuu": 20,
+    "asaichi-coffee": 15,
+    "spoty-stats": 15,
+    "brave-video-downloader": 15,
+  };
+  const parallel = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, parallelTracker),
+  );
+  const startParallel = performance.now();
+  await parallel.tick(repos, date);
+  const parallelMs = performance.now() - startParallel;
+
+  // Serial baseline (concurrency = 1) for direct comparison
+  const serialTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const serial = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, serialTracker),
+    1,
+  );
+  const startSerial = performance.now();
+  await serial.tick(repos, date);
+  const serialMs = performance.now() - startSerial;
+
+  expect(parallelTracker.peak).toBe(4);
+  expect(serialTracker.peak).toBe(1);
+  // Parallel 4-repo run must be substantially faster than serial sum of all 4 repos
+  expect(parallelMs).toBeLessThan(serialMs * 0.6);
+  expect(parallel.list().map((item) => item.state)).toEqual([
+    "checking",
+    "checking",
+    "checking",
+    "checking",
+  ]);
+
+  // Explicit bound override (concurrency = 2): never exceeds 2 concurrent repos
+  const boundedTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const bounded = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, boundedTracker),
+    2,
+  );
+  await bounded.tick(repos, date);
+  expect(boundedTracker.peak).toBe(2);
+  expect(bounded.list().map((item) => item.state)).toEqual([
+    "checking",
+    "checking",
+    "checking",
+    "checking",
+  ]);
+});
+test("a rejected GitHub call or active pause on one repository never blocks sibling repositories", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  const calls: Record<string, number> = {};
+  const db = new Queue().db;
+  const scheduler = new Releases(db, (r) => async (path: string) => {
+    calls[r] = (calls[r] ?? 0) + 1;
+    await Bun.sleep(10);
+    if (r === "asaichi-coffee") throw Error("GitHub 502 Bad Gateway");
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: dev } };
+    if (path === "pulls") return { number: 88 };
+    return [];
+  });
+  // Pre-queue all 4, then pause spoty-stats before tick
+  for (const r of repos) expect(scheduler.enqueue(r, "manual-batch", date)).toBeTrue();
+  scheduler.controls.change(
+    new URLSearchParams({ action: "stop", scope: "spoty-stats", revision: "0" }),
+    repos,
+    repos,
+    +date,
+  );
+
+  await scheduler.tick(repos, new Date(+date - 600000));
+
+  const byRepo = Object.fromEntries(scheduler.list().map((item) => [item.repo, item.state]));
+  expect(byRepo["nihongo-renshuu"]).toBe("checking");
+  expect(byRepo["brave-video-downloader"]).toBe("checking");
+  expect(byRepo["spoty-stats"]).toBe("queued");
+  expect(byRepo["asaichi-coffee"]).toBe("queued");
+  expect(calls["spoty-stats"]).toBeUndefined();
+});
+test("two active releases for the same repository never step concurrently in one tick", async () => {
+  const db = new Queue().db;
+  let active = 0;
+  let peak = 0;
+  const scheduler = new Releases(db, () => async (path: string) => {
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      await Bun.sleep(15);
+      if (path.startsWith("branches/")) return { commit: { sha: base } };
+      if (path.startsWith("compare/")) return { ahead_by: 0 };
+      return [];
+    } finally {
+      active--;
+    }
+  });
+  db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    "v1",
+    JSON.stringify({ repo, version: "v1", state: "queued", start: +date }),
+  ]);
+  db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    "v2",
+    JSON.stringify({ repo, version: "v2", state: "queued", start: +date }),
+  ]);
+
+  await scheduler.tick([repo], new Date(+date - 600000));
+  expect(peak).toBe(1);
+  expect(scheduler.list().map((item) => item.state)).toEqual([
+    "skipped",
+    "skipped",
+  ]);
+});
+test("loadHistory warms multiple repositories concurrently while keeping per-repo order and honoring pauses", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  let activeGlobal = 0;
+  let peakGlobal = 0;
+  const activePerRepo: Record<string, number> = {};
+  const peakPerRepo: Record<string, number> = {};
+  const orderPerRepo: Record<string, string[]> = {};
+  const calls: Record<string, number> = {};
+
+  const db = new Queue().db;
+  const scheduler = new Releases(db, (r) => async (path: string) => {
+    calls[r] = (calls[r] ?? 0) + 1;
+    activeGlobal++;
+    peakGlobal = Math.max(peakGlobal, activeGlobal);
+    activePerRepo[r] = (activePerRepo[r] ?? 0) + 1;
+    peakPerRepo[r] = Math.max(peakPerRepo[r] ?? 0, activePerRepo[r]);
+    try {
+      await Bun.sleep(20);
+      orderPerRepo[r] = [...(orderPerRepo[r] ?? []), path];
+      const headSha = path.includes("b".repeat(40)) ? "b".repeat(40) : dev;
+      return {
+        ...range,
+        commits: [
+          {
+            sha: headSha,
+            commit: { message: "feat: historical change" },
+            parents: [{ sha: base }],
+          },
+        ],
+      };
+    } finally {
+      activePerRepo[r]--;
+      activeGlobal--;
+    }
+  });
+
+  // Seed 2 historical releases per repo
+  for (const r of repos) {
+    for (const [idx, ver] of ["v1", "v2"].entries()) {
+      const headSha = (idx === 0 ? "b" : "d").repeat(40);
+      db.run("INSERT INTO releases VALUES(?,?,?)", [
+        r,
+        ver,
+        JSON.stringify({
+          repo: r,
+          version: ver,
+          state: "done",
+          start: +date + idx,
+          main: base,
+          dev: headSha,
+          sha: headSha,
+          pr: 10 + idx,
+        }),
+      ]);
+    }
+  }
+
+  // Pause spoty-stats before warming history
+  scheduler.controls.change(
+    new URLSearchParams({ action: "stop", scope: "spoty-stats", revision: "0" }),
+    repos,
+    repos,
+    +date,
+  );
+
+  await scheduler.loadHistory(repos);
+
+  // 3 unpaused repos should run concurrently
+  expect(peakGlobal).toBe(3);
+  // Each individual repo must fetch its releases sequentially (peak 1 per repo)
+  for (const r of ["nihongo-renshuu", "asaichi-coffee", "brave-video-downloader"]) {
+    expect(peakPerRepo[r]).toBe(1);
+    expect(scheduler.notes(r, "v1")?.commits).toHaveLength(1);
+    expect(scheduler.notes(r, "v2")?.commits).toHaveLength(1);
+    // list() orders by rowid DESC so v2 (d*40) is processed before v1 (b*40)
+    expect(orderPerRepo[r]).toEqual([
+      "compare/" + base + "..." + "d".repeat(40) + "?per_page=100&page=1",
+      "compare/" + base + "..." + "b".repeat(40) + "?per_page=100&page=1",
+    ]);
+  }
+  // Paused repo stops immediately with zero API calls
+  expect(calls["spoty-stats"]).toBeUndefined();
+  expect(scheduler.notes("spoty-stats", "v1")).toBeNull();
+  expect(scheduler.notes("spoty-stats", "v2")).toBeNull();
 });
 
 test("external fork runs cannot bypass failing release CI or block passing releases", async () => {

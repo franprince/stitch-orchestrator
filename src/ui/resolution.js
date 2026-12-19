@@ -5,10 +5,10 @@ function reviewNode(batch) {
     .map((i) => byPR.get(key(batch.repo, i.pr)))
     .filter((r) => r?.resolution?.batch === batch.id);
   const single = batch.items.length === 1;
-  const target = rows.find((r) => ["blocked", "observing"].includes(r.resolution.status));
+  const target = rows.find((r) => ["blocked", "observing", "manual"].includes(r.resolution.status));
   if (target) {
     const resume = single && target.resolution.status === "observing";
-    const label = resume ? "Retomar" : "Resolver";
+    const label = resume ? "Retomar" : single && target.resolution.status === "manual" ? "Reevaluar" : "Resolver";
     const action = button(
       "node claude retry-node",
       label + " · " + batch.repo + (single ? " #" + target.num : " · lote " + batch.id.slice(0, 7)),
@@ -31,10 +31,10 @@ function resolutionAction(r) {
   if (status === "queued" || status === "closing")
     return span("review-action queued", icon("clock"), status === "queued" ? "Astra en cola" : "Cerrando…");
   const resume = status === "observing";
-  const label = resume ? "Retomar" : "Resolver bloqueo";
+  const label = resume ? "Retomar" : status === "manual" ? "Reevaluar con Astra" : "Resolver bloqueo";
   const control = button(
     "text-link review-action",
-    label + " de " + r.repo + " #" + r.num,
+    label + (status === "manual" ? " · " : " de ") + r.repo + " #" + r.num,
     () => resolutionDialog(r),
     icon(resume ? "play" : "stitch"),
     label,
@@ -45,35 +45,33 @@ function resolutionAction(r) {
 
 function resolutionDialog(r, confirm) {
   const pr = r.repo + " #" + r.num;
-  const { status, batch, astra, stopped, error } = r.resolution;
+  const { status, batch, astra, stopped, error, reassess } = r.resolution;
+  const manual = status === "manual";
   const id = link(r.repo, r.num, pr + " · " + r.title, icon("external"));
-  const meta = span("resolution-meta", "Commit " + r.sha.slice(0, 7) + " · Lote " + batch.slice(0, 7));
+  const meta = span("resolution-meta", "Commit " + r.sha.slice(0, 7) + (batch ? " · Lote " + batch.slice(0, 7) : ""));
   const feedback = el("p", "orange", error || "");
   feedback.setAttribute("role", "alert");
   const panel = div("resolution-panel", id, meta);
   const send = async (action) => {
     for (const control of panel.querySelectorAll("button,input")) control.disabled = true;
-    const body = new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, batch, action });
-    if (action === "astra") body.set("metered", "yes");
+    const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, batch, action });
+    if (action === "astra" || action === "reevaluate") body.set("metered", "yes");
     if (action === "discard") body.set("confirm", "close");
     try {
-      const response = await fetch("/dashboard/resolve", {
-        method: "POST",
-        body,
-        signal: AbortSignal.timeout(95000),
+      const response = await postForm("/dashboard/resolve", body, {
+        timeoutMs: 95000,
+        staleStatuses: [400, 409],
       });
-      if (response.status === 403) return location.reload();
-      if (response.status === 400 || response.status === 409) {
+      if (response.reloaded) return;
+      if (response.stale) {
         feedback.textContent =
           "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
         if (!panel.isConnected) notice(pr + " · " + feedback.textContent, true);
         return;
       }
-      if (!response.ok) throw Error();
-      const { csrf, result } = await response.json();
-      updateCsrf(csrf);
+      const { result } = response.data;
       const messages = {
-        queued: "Resolución con Astra en cola.",
+        queued: manual ? "Reevaluación con Astra en cola." : "Resolución con Astra en cola.",
         observing: "En observación hasta que lo retomes.",
         resumed: "El worker volverá a comprobar el PR.",
         discarded: "PR cerrado en GitHub sin integrar.",
@@ -88,9 +86,16 @@ function resolutionDialog(r, confirm) {
     }
   };
   const resume = status === "observing";
-  if (resume || confirm) {
-    const action = resume ? "resume" : confirm;
+  if (resume || manual || confirm) {
+    const action = resume ? "resume" : manual ? "reevaluate" : confirm;
     const [title, detail, label] = {
+      reevaluate: [
+        "Reevaluar con Astra",
+        reassess === "inspection"
+          ? "Astra revisará el diff de datos o backend y Opus preparará un candidato para tu inspección. El merge seguirá siendo manual."
+          : "Astra revisará este commit por separado. Si Opus verifica la propuesta y pasan los controles y el CI, Stitch podrá integrar el PR en develop.",
+        "Encolar reevaluación",
+      ],
       astra: [
         "Usar Astra",
         "Astra revisará este commit y propondrá una corrección. Opus verificará la propuesta y preparará la integración. Si pasa los controles y el CI, Stitch podrá integrarlo en develop.",
@@ -110,7 +115,7 @@ function resolutionDialog(r, confirm) {
     const cancel = button(
       "btn",
       "Cancelar",
-      () => (resume ? $("detail").close() : resolutionDialog(r)),
+      () => (resume || manual ? $("detail").close() : resolutionDialog(r)),
       "Cancelar",
     );
     const submit = button(
@@ -119,9 +124,13 @@ function resolutionDialog(r, confirm) {
       () => send(action),
       label,
     );
-    if (resume && r.processing?.reason) panel.append(el("p", "orange", r.processing.reason));
+    if ((resume || manual) && r.processing?.reason) panel.append(el("p", "orange", r.processing.reason));
     panel.append(el("p", "", detail));
-    if (action === "astra") {
+    if (manual && astra) {
+      panel.append(el("p", "orange", astra), div("dialog-actions flex", cancel));
+      return showDetail(title, panel);
+    }
+    if (action === "astra" || manual) {
       const consent = Object.assign(el("input"), { type: "checkbox" });
       submit.disabled = true;
       consent.onchange = () => {

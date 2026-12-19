@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { quota } from "./quota";
-import { Worker, allowed, type Batch } from "./worker";
+import { allowed } from "./candidate";
+import { Worker, type Batch } from "./worker";
 import { Queue, fullName } from "./queue";
 import { classifyReview, inspectionOnly } from "./review-model";
 
@@ -754,4 +755,22 @@ test("concurrency is checked again after planning and the single-PR wait can be 
     [solo.repo],
   );
   expect((await solo.worker.plan(solo.repo))?.items).toHaveLength(1);
+});
+
+test("large UI and test changes get their own review without swallowing another PR", async () => {
+  for (const change of ["files", "lines"]) {
+    const { worker, repo, pulls } = batchQueue(2);
+    pulls[0].created_at = new Date(now - 3600001).toISOString();
+    if (change === "files") {
+      pulls[0].paths = Array.from(
+        { length: 46 },
+        (_, i) => "tests/server/suite" + i + ".test.ts",
+      );
+      pulls[0].changed_files = 46;
+    } else pulls[0].additions = 1350;
+    const plan = await worker.plan(repo);
+    expect(plan?.items.map((i) => i.pr)).toEqual([1]);
+    await worker.launch(plan!);
+    expect(worker.all()[0].review?.model).toBe("opus");
+  }
 });

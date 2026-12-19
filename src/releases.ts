@@ -5,10 +5,11 @@ import {
   type Notes,
 } from "./release-notes";
 import { ReviewControls } from "./quota";
+import type { ReleaseReason } from "./reasons";
 import type { Database } from "bun:sqlite";
 import { github, type API } from "./github";
 import { fullName, builtins, type Repo } from "./queue";
-import { actionsGate, workflows } from "./ci";
+import { actionsGate, jobsSucceeded, workflows } from "./ci";
 
 const zone = "America/Argentina/Buenos_Aires";
 export function nightly(now: Date) {
@@ -40,10 +41,52 @@ type Release = {
   merge?: string;
   resumeCreation?: "sync" | "pull";
   message?: string;
+  reason?: ReleaseReason;
 };
-const terminal = ["done", "skipped", "failed", "blocked"];
 export const publishing = (release: Release) =>
   ["creating", "checking", "merging"].includes(release.state);
+function findSuccessfulRun(runs: any[], file: string | undefined) {
+  return runs.find(
+    (r: any) =>
+      r.path === ".github/workflows/" + file && r.conclusion === "success",
+  );
+}
+async function branchesMoved(
+  api: API,
+  expected: ReadonlyArray<readonly [string, string | undefined]>,
+) {
+  for (const [name, sha] of expected) {
+    if ((await api("branches/" + name)).commit.sha !== sha) return true;
+  }
+  return false;
+
+}
+const defaultConcurrency = 4;
+
+async function runBounded<T>(
+  items: T[],
+  limit: number,
+  task: (item: T) => Promise<void>,
+) {
+  if (!items.length) return [];
+  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+  let cursor = 0;
+  const results: PromiseSettledResult<void>[] = new Array(items.length);
+  const workers = Array.from({ length: width }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      try {
+        await task(items[index]);
+        results[index] = { status: "fulfilled", value: undefined };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  });
+  await Promise.allSettled(workers);
+  return results;
+}
+
 export async function gate(x: Release, api: API) {
   if (!x.pr) return "blocked";
   return actionsGate(
@@ -68,33 +111,18 @@ export async function monitor(x: Release, api: API) {
     return "failed";
   if (x.repo === "asaichi-coffee")
     return ["checks.yml", "post-deploy-smoke.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
+      findSuccessfulRun(runs, file),
     )
       ? "done"
       : "monitoring";
   if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
-    const file = workflows[x.repo];
-    const run = runs.find(
-      (r: any) =>
-        r.path === ".github/workflows/" + file && r.conclusion === "success",
-    );
+    const run = findSuccessfulRun(runs, workflows[x.repo]);
     if (!run) return "monitoring";
-    const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
     const expected =
       x.repo === "brave-video-downloader"
         ? ["Koma tests", "Publish Koma"]
         : ["verify", "Production health"];
-    return expected.every((name) =>
-      jobs.jobs.some(
-        (j: any) =>
-          j.head_sha === merged &&
-          j.name === name &&
-          j.conclusion === "success",
-      ),
-    )
+    return (await jobsSucceeded(api, run.id, merged, expected))
       ? "done"
       : "blocked";
   }
@@ -113,12 +141,7 @@ export async function monitor(x: Release, api: API) {
   const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
   if (["failure", "error"].includes(vercel?.state)) return "failed";
   if (
-    !["ci.yml", "release.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
-    )
+    !["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file))
   )
     return "monitoring";
   const deployments = await api(
@@ -139,6 +162,7 @@ export class Releases {
   constructor(
     public db: Database,
     public client: (r: Repo) => API = github,
+    public concurrency = defaultConcurrency,
   ) {
     this.controls = new ReviewControls(db);
     this.client = (r) => this.controls.guard(r, client(r));
@@ -182,7 +206,7 @@ export class Releases {
   }
   // Older releases retain all three pinned SHAs. Rebuild only the local
   // dashboard cache, without making edits to historical PRs on GitHub.
-  async loadHistory(repos: Repo[]) {
+  async loadHistory(repos: Repo[], concurrency = this.concurrency) {
     const query = this.db.prepare<{ data: string }, [string, number]>(
       `SELECT data FROM releases
        WHERE repo = ?
@@ -194,7 +218,8 @@ export class Releases {
        ORDER BY rowid DESC
        LIMIT ?`,
     );
-    for (const repo of repos) {
+    const uniqueRepos = [...new Set(repos)];
+    await runBounded(uniqueRepos, concurrency, async (repo) => {
       for (const row of query.all(repo, 12)) {
         if (this.controls.stopped(repo)) break;
         const x = JSON.parse(row.data) as Release;
@@ -204,7 +229,7 @@ export class Releases {
           console.warn("Release history unavailable", repo, x.version);
         }
       }
-    }
+    });
   }
   list() {
     return this.db
@@ -266,9 +291,11 @@ export class Releases {
     );
     return r.changes === 1;
   }
-  save(x: Release, state: string, message = "") {
+  save(x: Release, state: string, message = "", reason?: ReleaseReason) {
     x.state = state;
     x.message = message;
+    if (reason) x.reason = reason;
+    else delete x.reason;
     this.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
       JSON.stringify(x),
       x.repo,
@@ -290,7 +317,10 @@ export class Releases {
       branch = "release/" + x.version,
       repo = fullName(x.repo);
     if (this.controls.elapsed(x.repo, x.start, now) > 3 * 3600000)
-      return this.save(x, "blocked", "Timeout in " + x.state);
+      return this.save(x, "blocked", "Timeout in " + x.state, {
+        code: "timeout",
+        params: { state: x.state },
+      });
     let first;
     if (x.state === "queued") {
       const dev = (await api("branches/develop")).commit.sha,
@@ -299,7 +329,8 @@ export class Releases {
       if (!Number.isSafeInteger(diff.ahead_by) || diff.ahead_by < 0)
         throw Error("Invalid release comparison");
       if (!diff.behind_by) first = diff;
-      if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes");
+      if (diff.ahead_by === 0)
+        return this.save(x, "skipped", "No changes", { code: "no_changes" });
       for (let page = 1; ; page++) {
         const open = await api(
           "pulls?base=main&state=open&per_page=100&page=" + page,
@@ -312,19 +343,23 @@ export class Releases {
               p.head.ref.startsWith("release/"),
           )
         )
-          return this.save(x, "blocked", "Open release");
+          return this.save(x, "blocked", "Open release", {
+            code: "open_release",
+          });
         if (open.length < 100) break;
       }
       if (
         (await api("actions/workflows/" + workflows[x.repo])).state !== "active"
       )
-        return this.save(x, "blocked", "CI disabled");
+        return this.save(x, "blocked", "CI disabled", { code: "ci_disabled" });
       if (
         (await api("git/matching-refs/heads/" + branch)).some(
           (r: any) => r.ref === "refs/heads/" + branch,
         )
       )
-        return this.save(x, "blocked", "Existing branch");
+        return this.save(x, "blocked", "Existing branch", {
+          code: "existing_branch",
+        });
       x.dev = dev;
       x.main = main;
       if (this.controls.stopped(x.repo)) return;
@@ -334,16 +369,22 @@ export class Releases {
         sha: dev,
       });
       if (ref.object.sha !== dev)
-        return this.save(x, "blocked", "Unexpected branch");
+        return this.save(x, "blocked", "Unexpected branch", {
+          code: "unexpected_branch",
+        });
       x.sha = dev;
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
       if (
-        (await api("branches/develop")).commit.sha !== x.dev ||
-        (await api("branches/main")).commit.sha !== x.main ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["develop", x.dev],
+          ["main", x.main],
+          [branch, x.sha],
+        ])
       )
-        return this.save(x, "blocked", "Branches moved during pause");
+        return this.save(x, "blocked", "Branches moved during pause", {
+          code: "branches_moved_during_pause",
+        });
     }
     if (x.state === "creating" && x.resumeCreation) {
       const { dev, main } = x;
@@ -361,7 +402,9 @@ export class Releases {
           synced.parents[0].sha !== dev ||
           synced.parents[1].sha !== main
         )
-          return this.save(x, "blocked", "Cannot reconcile main");
+          return this.save(x, "blocked", "Cannot reconcile main", {
+            code: "cannot_reconcile_main",
+          });
         x.sha = synced.sha;
         x.resumeCreation = "pull";
         if (this.controls.stopped(x.repo)) return this.save(x, "creating");
@@ -383,11 +426,18 @@ export class Releases {
       );
       // Do not publish a description for a branch that moved during collection.
       if (
-        (await api("branches/main")).commit.sha !== main ||
-        (await api("branches/develop")).commit.sha !== dev ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["main", main],
+          ["develop", dev],
+          [branch, x.sha],
+        ])
       )
-        return this.save(x, "blocked", "Branches moved while preparing notes");
+        return this.save(
+          x,
+          "blocked",
+          "Branches moved while preparing notes",
+          { code: "branches_moved_preparing_notes" },
+        );
       if (this.controls.stopped(x.repo)) return;
       // Persist an ambiguous in-flight write as non-retryable.
       delete x.resumeCreation;
@@ -406,13 +456,20 @@ export class Releases {
         x,
         "blocked",
         "Creation interrupted. Inspect branch before retrying.",
+        { code: "creation_interrupted" },
       );
     if (x.state === "monitoring") {
       const state = await monitor(x, api);
       if (state !== "monitoring")
-        this.save(x, state, "Production deployment " + state);
+        this.save(x, state, "Production deployment " + state, {
+          code: "production_deployment",
+          params: { state },
+        });
       return;
     }
+    if (!x.pr) return this.save(x, "blocked", "Release CI", {
+      code: "release_ci", params: { state: "blocked" },
+    });
     const p = await api("pulls/" + x.pr);
     if (
       p.head.repo?.full_name !== repo ||
@@ -420,16 +477,23 @@ export class Releases {
       p.head.sha !== x.sha ||
       p.base.ref !== "main"
     )
-      return this.save(x, "blocked", "Candidate changed");
+      return this.save(x, "blocked", "Candidate changed", {
+        code: "candidate_changed",
+      });
     if (p.merged) {
       x.merge = p.merge_commit_sha;
       return this.save(x, "monitoring");
     }
     if (p.state !== "open" || p.draft || p.base.sha !== x.main)
-      return this.save(x, "blocked", "Base or PR changed");
+      return this.save(x, "blocked", "Base or PR changed", {
+        code: "base_or_pr_changed",
+      });
     const verdict = await gate(x, api);
     if (verdict === "failed" || verdict === "blocked")
-      return this.save(x, verdict, "Release CI");
+      return this.save(x, verdict, "Release CI", {
+        code: "release_ci",
+        params: { state: verdict },
+      });
     if (
       verdict !== "green" ||
       p.mergeable !== true ||
@@ -441,12 +505,18 @@ export class Releases {
       reviews.length >= 100 ||
       reviews.some((r: any) => r.state === "CHANGES_REQUESTED")
     )
-      return this.save(x, "blocked", "Review requested");
+      return this.save(x, "blocked", "Review requested", {
+        code: "review_requested",
+      });
     if (
-      (await api("branches/main")).commit.sha !== x.main ||
-      (await api("branches/develop")).commit.sha !== x.dev
+      await branchesMoved(api, [
+        ["main", x.main],
+        ["develop", x.dev],
+      ])
     )
-      return this.save(x, "blocked", "Branches moved");
+      return this.save(x, "blocked", "Branches moved", {
+        code: "branches_moved",
+      });
     if (this.controls.stopped(x.repo)) return;
     this.save(x, "merging");
     const result = await api("pulls/" + x.pr + "/merge", "PUT", {
@@ -454,26 +524,37 @@ export class Releases {
       merge_method: "merge",
     });
     if (!result.merged || !result.sha)
-      return this.save(x, "blocked", "Merge rejected");
+      return this.save(x, "blocked", "Merge rejected", {
+        code: "merge_rejected",
+      });
     x.merge = result.sha;
     this.save(x, "monitoring");
   }
-  async tick(repos: Repo[], now = new Date()) {
+  async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
+    const uniqueRepos = [...new Set(repos)];
     const v = nightly(now);
     if (v)
-      for (const r of repos)
+      for (const r of uniqueRepos)
         if (Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
-    for (const x of this.listActive(repos)) {
-      try {
-        await this.step(x, now.getTime());
-      } catch (e) {
-        console.error(
-          "Release",
-          x.repo,
-          x.version,
-          e instanceof Error ? e.message : "failure",
-        );
-      }
+    const byRepo = new Map<Repo, Release[]>();
+    for (const x of this.listActive(uniqueRepos)) {
+      const items = byRepo.get(x.repo);
+      if (items) items.push(x);
+      else byRepo.set(x.repo, [x]);
     }
+    await runBounded([...byRepo.values()], concurrency, async (items) => {
+      for (const x of items) {
+        try {
+          await this.step(x, now.getTime());
+        } catch (e) {
+          console.error(
+            "Release",
+            x.repo,
+            x.version,
+            e instanceof Error ? e.message : "failure",
+          );
+        }
+      }
+    });
   }
 }

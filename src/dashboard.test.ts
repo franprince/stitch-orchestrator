@@ -6,6 +6,7 @@ import { Dashboard } from "./dashboard";
 import { Loops } from "./loops";
 import { ownRepo, StitchLoops } from "./loop-api";
 import { summarize, classify } from "./metrics";
+import { classifyOnboardingError } from "./reasons";
 import { uiText } from "./ui/frame";
 const repo = "nihongo-renshuu";
 const origin = "https://stitch.franprince.dev";
@@ -761,6 +762,188 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(await (await send("/data")).text()).not.toContain("private notes");
 });
 
+test("snapshot serializes structured batch, release, and onboarding reasons", () => {
+  const { panel } = setup();
+  panel.worker.save(
+    {
+      repo,
+      id: "held-reason",
+      attempt: 1,
+      base_sha: "base",
+      started: 1,
+      state: "hold",
+      items: [{ pr: 7, head_sha: "sha7", paths: ["src/a.ts"] }],
+    },
+    "hold",
+    "No result after 1h",
+    { code: "result_timeout" },
+  );
+  panel.releases.enqueue(repo, "v2", new Date(1000));
+  const rel = panel.releases.list()[0];
+  panel.releases.save(rel, "blocked", "Timeout in checking", {
+    code: "timeout",
+    params: { state: "checking" },
+  });
+  panel.onboarding["sample-project"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  };
+  panel.onboarding["broken-project"] = {
+    status: "error",
+    errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
+  };
+  const data = panel.snapshot("token");
+  expect(data.batches[0].reason).toEqual({ code: "result_timeout" });
+  expect(data.releases[0].reason).toEqual({
+    code: "timeout",
+    params: { state: "checking" },
+  });
+  expect(data.onboarding["sample-project"]).toEqual({
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  });
+  expect(data.onboarding["broken-project"]).toEqual({
+    status: "error",
+    errorCode: "github_not_found",
+  });
+  expect(classifyOnboardingError(Error("Invalid workspace ID"))).toBe(
+    "invalid_workspace_id",
+  );
+  expect(classifyOnboardingError(Error("GET pulls HTTP 403"))).toBe(
+    "github_auth_error",
+  );
+  expect(classifyOnboardingError(Error("GET pulls HTTP 429"))).toBe(
+    "github_rate_limited",
+  );
+  expect(classifyOnboardingError(Error("POST git/refs HTTP 500"))).toBe(
+    "github_api_error",
+  );
+  expect(classifyOnboardingError(Error("Workflow de CI inactivo"))).toBe(
+    "ci_workflow_inactive",
+  );
+});
+
+test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
+  const source = uiText("panel.js");
+  const start = source.indexOf("const releaseStates = {");
+  const end = source.indexOf("const active = [");
+  const slice = source.slice(start, end);
+  const helpers = new Function(
+    "span",
+    `${slice}
+    return {
+      batchReasons,
+      legacyBatchMessages,
+      formatBatchReason,
+      releaseReasons,
+      legacyReleaseMessages,
+      formatReleaseReason,
+      policyDeliveryStates,
+      onboardingErrors,
+      formatOnboarding,
+    };`,
+  )((cls: string, text: string) => ({ cls, text }));
+
+  // Every structured batch reason produces localized Spanish copy
+  for (const code of Object.keys(helpers.batchReasons)) {
+    const text = helpers.formatBatchReason({
+      reason: { code, params: { path: "a.ts", paths: ["a.ts"], limit: 2500, next: "1234567" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
+
+  // All 14 legacy English batch hold messages map to Spanish
+  for (const legacy of [
+    "No result after 1h",
+    "Blocked or unexpected result",
+    "Inputs changed",
+    "Candidate changed",
+    "Externally merged",
+    "Candidate or inputs stale",
+    "CI timeout",
+    "Too many checks",
+    "External or infrastructure failure",
+    "Required CI unavailable",
+    "CI failed twice",
+    "Missing Opus routine",
+    "Review required",
+    "Merge declined",
+  ]) {
+    const text = helpers.formatBatchReason({ message: legacy });
+    expect(text).not.toBe(legacy);
+    expect(text.length).toBeGreaterThan(15);
+  }
+
+  // Every structured release reason produces localized Spanish copy
+  for (const code of Object.keys(helpers.releaseReasons)) {
+    const text = helpers.formatReleaseReason({
+      state: "blocked",
+      reason: { code, params: { state: "checking" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
+
+  // All 17 legacy English release messages map to Spanish
+  for (const [legacy, state] of [
+    ["Timeout in checking", "blocked"],
+    ["No changes", "skipped"],
+    ["Open release", "blocked"],
+    ["CI disabled", "blocked"],
+    ["Existing branch", "blocked"],
+    ["Unexpected branch", "blocked"],
+    ["Branches moved during pause", "blocked"],
+    ["Cannot reconcile main", "blocked"],
+    ["Branches moved while preparing notes", "blocked"],
+    ["Creation interrupted. Inspect branch before retrying.", "blocked"],
+    ["Production deployment done", "done"],
+    ["Production deployment failed", "failed"],
+    ["Production deployment blocked", "blocked"],
+    ["Candidate changed", "blocked"],
+    ["Base or PR changed", "blocked"],
+    ["Release CI", "failed"],
+    ["Release CI", "blocked"],
+    ["Review requested", "blocked"],
+    ["Branches moved", "blocked"],
+    ["Merge rejected", "blocked"],
+  ] as const) {
+    const text = helpers.formatReleaseReason({ state, message: legacy });
+    expect(text).not.toBe(legacy);
+    expect(text.length).toBeGreaterThan(15);
+  }
+  expect(
+    helpers.formatReleaseReason({ state: "blocked", message: "Timeout in checking" }),
+  ).toContain("Validando CI");
+  expect(
+    helpers.formatReleaseReason({ state: "failed", message: "Production deployment failed" }),
+  ).toContain("Falló el despliegue");
+
+  // Onboarding delivery tokens and errors render in Spanish without raw tokens/HTTP traces
+  for (const token of ["sent", "pending", "sending", "retry", "unknown"]) {
+    const rendered = helpers.formatOnboarding({
+      status: "ok",
+      routinesReady: true,
+      redirectedPRs: 2,
+      policyDelivery: token,
+    });
+    expect(rendered).toContain("Lotes activos");
+    expect(rendered).toContain("2 PRs redirigidos");
+    expect(rendered).not.toContain(token);
+  }
+  const invalidWorkspace = helpers.formatOnboarding({
+    status: "error",
+    errorCode: "invalid_workspace_id",
+  });
+  expect(invalidWorkspace.cls).toBe("orange");
+  expect(invalidWorkspace.text).not.toContain("Invalid workspace ID");
+  const legacyHttp = helpers.formatOnboarding("GET branches/main HTTP 404");
+  expect(legacyHttp.cls).toBe("orange");
+  expect(legacyHttp.text).not.toContain("HTTP 404");
+});
+
 const batchMapSource = await Bun.file(
   new URL("./ui/batch-map.js", import.meta.url),
 ).text();
@@ -1113,6 +1296,44 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   };
 }
 
+test("global capacity survives map filters and links to the exact project queue", () => {
+  const data = sampleSnapshot();
+  const other = "spoty-stats";
+  const h = createPanelHarness({
+    ...data,
+    quota: { ...data.quota, activeRepos: [repo] },
+    rows: [
+      ...data.rows,
+      { ...data.rows[0], num: 103, repo: other, batchId: undefined,
+        processing: { status: "eligible", reason: "Espera otro PR compatible." } },
+    ],
+    turns: [
+      { repo, status: "active", batchId: "batch-1", eligible: 0 },
+      { repo: other, status: "waiting", eligible: 1, reason: "#103 · Espera otro PR compatible." },
+    ],
+  });
+  const get = (id: string) => h.elements.get(id);
+  get("search").value = "missing";
+  get("repo").value = repo;
+  get("repo").onchange();
+  expect(get("count").textContent).toBe("0 resultados");
+  expect(get("turn-count").textContent).toContain("1/2 lotes activos");
+  expect(get("turn-free").textContent).toContain("1 turno libre");
+  const [active, waiting] = get("turns").children;
+  expect(active.children[1].getAttribute("aria-label")).toContain("Validando CI");
+  expect(waiting.lastElementChild.children[0]).toContain("compatible");
+  waiting.children[0].lastElementChild.click();
+  expect(h.location.hash).toBe("prs");
+  // The browser normalizes location.hash before delivering hashchange.
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  expect(get("repo").value).toBe(other);
+  expect(get("search").value).toBe("");
+  expect(get("filter-label").textContent).toBe("Elegibles");
+  expect(get("count").textContent).toBe("1–1 de 1 PR");
+  expect(get("batch-capacity").hidden).toBeTrue();
+});
+
 test("refresh() skips display() on unchanged payloads, updates status, and clears sync error notices", async () => {
   const initial = sampleSnapshot();
   let nextResponse: Response = new Response(JSON.stringify(initial));
@@ -1454,6 +1675,53 @@ test("#search input debounces displayList() by 150ms and cancels pending timers 
   h.window.onhashchange();
   expect(h.timers.size).toBe(0);
   expect(h.api.getSearchTimer()).toBeNull();
+});
+
+test("onboarding statuses report structured alert flags for ok, incomplete, error, and legacy entries", async () => {
+  const { panel, send, login } = setup();
+  panel.onboarding["healthy-repo"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 2,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["missing-routines"] = {
+    status: "ok",
+    routinesReady: false,
+    redirectedPRs: 0,
+    policyDelivery: "sent",
+  };
+  panel.onboarding["stitch-error"] = {
+    status: "ok",
+    routinesReady: true,
+    redirectedPRs: 1,
+    policyDelivery: "retry",
+  };
+  panel.onboarding["thrown-error"] = {
+    status: "error",
+    errorCode: "github_api_error",
+  };
+  await login();
+  const snapshot = await (await send("/data")).json();
+  const source = uiText("panel.js");
+  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtEnd = source.indexOf("const active = [");
+  const infoStart = source.indexOf("function onboardingInfo(entry)");
+  const infoEnd = source.indexOf("function workerForm(");
+  const helpers = new Function(
+    "span",
+    "data",
+    `${source.slice(fmtStart, fmtEnd)}
+    ${source.slice(infoStart, infoEnd)}
+    return { onboardingInfo, hasOnboardingAlert };`,
+  )((cls: string, text: string) => ({ cls, text }), snapshot);
+
+  expect(helpers.onboardingInfo(snapshot.onboarding["healthy-repo"]).error).toBe(false);
+  expect(helpers.onboardingInfo(snapshot.onboarding["missing-routines"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["stitch-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo(snapshot.onboarding["thrown-error"]).error).toBe(true);
+  expect(helpers.onboardingInfo("GitHub API timeout").error).toBe(true);
+  expect(helpers.hasOnboardingAlert()).toBe(true);
 });
 
 test("requesting Codex never queues integration or authorizes a merge", async () => {
@@ -2045,3 +2313,399 @@ test("the orchestrator can resolve conflicts while remaining outside automated b
   expect(panel.batchRepos).not.toContain(ownRepo);
   expect(panel.publish).not.toContain(ownRepo);
 });
+
+test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuses, and CSRF rotation", async () => {
+  const source = uiText("panel.js");
+  const start = source.indexOf("function updateCsrf(");
+  const end = source.indexOf("function mergeAction(");
+  const slice = source.slice(start, end);
+  const inputs = [{ value: "tok-0" }, { value: "tok-0" }];
+  const data = { csrf: "tok-0" };
+  let reloads = 0;
+  const requests: { url: string; method: string; body: URLSearchParams; hasSignal: boolean }[] = [];
+  let nextResponse: () => Response | Promise<Response> = () => Response.json({ ok: true, csrf: "tok-1" });
+
+  const { postForm, postSelector } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    `${slice}
+    ${uiText("selector.js")}
+    return { postForm, postSelector };`,
+  )(
+    data,
+    { querySelectorAll: () => inputs },
+    { reload: () => { reloads++; } },
+    async (url: string, init: { method: string; body: URLSearchParams; signal?: AbortSignal }) => {
+      requests.push({ url, method: init.method, body: init.body, hasSignal: Boolean(init.signal) });
+      return nextResponse();
+    },
+  );
+
+  // Plain object + default CSRF rotation
+  const ok1 = await postForm("/dashboard/retry-ci", { batch: "b1", head: "h1" }, { timeoutMs: 45000 });
+  expect(ok1).toEqual({ ok: true, data: { ok: true, csrf: "tok-1" } });
+  expect(requests[0].url).toBe("/dashboard/retry-ci");
+  expect(requests[0].method).toBe("POST");
+  expect(requests[0].body.get("csrf")).toBe("tok-0");
+  expect(requests[0].body.get("batch")).toBe("b1");
+  expect(requests[0].hasSignal).toBeTrue();
+  expect(data.csrf).toBe("tok-1");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
+
+  // Preserve repeated fields and leave the token alone if the response omits it.
+  const params = new URLSearchParams([["pick", "a"], ["pick", "b"]]);
+  nextResponse = () => Response.json({ result: "preview", counts: { opus: 1, sonnet: 0, changed: 0, forced: 0 } });
+  const preview = await postForm("/dashboard/selector", params, { timeoutMs: 15000 });
+  expect(preview.ok).toBeTrue();
+  expect(requests[1].body.getAll("pick")).toEqual(["a", "b"]);
+  expect(requests[1].body.get("csrf")).toBe("tok-1");
+  expect(data.csrf).toBe("tok-1");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
+
+  // autoRotateCsrf: false leaves data.csrf untouched even when payload.csrf is present
+  nextResponse = () => Response.json({ result: "refused", csrf: "tok-ignored" });
+  const refused = await postForm("/dashboard/review", { repo: "r" }, { autoRotateCsrf: false });
+  expect(refused).toEqual({ ok: true, data: { result: "refused", csrf: "tok-ignored" } });
+  expect(data.csrf).toBe("tok-1");
+
+  // A closed dialog's preview may arrive after a save in a reopened dialog.
+  let finishPreview!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { finishPreview = resolve; });
+  nextResponse = () => delayed;
+  const pending = postSelector(new URLSearchParams({ action: "preview" }));
+  nextResponse = () => Response.json({ result: "saved", csrf: "tok-2" });
+  await postSelector(new URLSearchParams({ action: "save" }));
+  finishPreview(Response.json({ result: "preview", csrf: "tok-1" }));
+  await pending;
+  expect(data.csrf).toBe("tok-2");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-2", "tok-2"]);
+
+  // 403 reloads by default
+  nextResponse = () => new Response("forbidden", { status: 403 });
+  const reloaded = await postForm("/dashboard/loops", { action: "save" });
+  expect(reloaded).toEqual({ reloaded: true });
+  expect(reloads).toBe(1);
+
+  // reloadOn403: false throws instead of reloading
+  await expect(postForm("/dashboard/resolve", { action: "astra" }, { reloadOn403: false })).rejects.toThrow();
+  expect(reloads).toBe(1);
+
+  // staleStatuses returns { status, stale: true } without throwing
+  nextResponse = () => new Response("conflict", { status: 409 });
+  const stale = await postForm("/dashboard/selector", { action: "save" }, { staleStatuses: [400, 409] });
+  expect(stale).toEqual({ status: 409, stale: true });
+
+  // Non-OK status not in staleStatuses throws
+  nextResponse = () => new Response("server error", { status: 500 });
+  await expect(postForm("/dashboard/conflicts", { action: "status" }, { staleStatuses: [400, 409] })).rejects.toThrow();
+});
+
+test("PR target validation rejects malformed PR numbers and non-oid SHAs without rotating CSRF", async () => {
+  const { panel, send, login } = setupWithLoops([repo, ownRepo]);
+  await login();
+  const sha = "a".repeat(40);
+  const { csrf } = await (await send("/data")).json();
+  const invalidInputs: Record<string, string>[] = [
+    { pr: "0" },
+    { pr: "01" },
+    { pr: "9007199254740992" },
+    { sha: "A".repeat(40) },
+    { sha: "a".repeat(39) },
+  ];
+  const routes: [string, Record<string, string>][] = [
+    ["/review", { csrf, repo, pr: "1", sha, batch: "" }],
+    ["/conflicts", { csrf, repo, pr: "1", sha, action: "status" }],
+    ["/codex-review", { csrf, repo: ownRepo, pr: "1", sha, batch: "" }],
+    [
+      "/orchestrator-merge",
+      { csrf, repo: ownRepo, pr: "1", sha, confirm: "develop", batch: "" },
+    ],
+  ];
+  for (const [path, base] of routes) {
+    for (const bad of invalidInputs) {
+      const res = await send(path, { ...base, ...bad });
+      expect(res.status).toBe(400);
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+      expect(res.headers.get("content-security-policy")).toContain(
+        "default-src 'none'",
+      );
+    }
+  }
+  // CSRF token must remain valid after all 400 responses.
+  const statusRes = await send("/conflicts", {
+    csrf,
+    repo,
+    pr: "1",
+    sha,
+    action: "status",
+  });
+  expect(statusRes.status).toBe(200);
+  expect((await statusRes.json()).csrf).toBe(csrf);
+  expect(
+    (await send("/review", { csrf, repo, pr: "1", sha, batch: "" })).status,
+  ).toBe(409);
+});
+
+test("JSON POST routes preserve status mapping, security headers, side-effect gating, and per-route CSRF rotation", async () => {
+  const env: Record<string, string> = {
+    NIHONGO_RENSHUU_REVIEW_MODE: "github",
+  };
+  for (const role of ["", "OPUS_", "OPUS_VALIDATION_", "HAIKU_REVIEW_"]) {
+    const key = "NIHONGO_RENSHUU_" + role + "ROUTINE_";
+    env[key + "ID"] = "trig_test_" + role;
+    env[key + "TOKEN"] = "token";
+  }
+  const { panel, send, login } = setup("42", env);
+  const stopped = () => false;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo, ownRepo],
+    new StitchLoops("test", () => "", stopped),
+    stopped,
+    panel.metrics,
+  );
+  await login();
+  const sha = "a".repeat(40);
+  let csrf: string = (await (await send("/data")).json()).csrf;
+
+  // 1. /dashboard/retry-ci: 400/409/502 do not rotate CSRF or wake; success rotates CSRF, wakes, and keeps headers.
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  let retryOutcome = "stale";
+  panel.worker.retryCI = async () => retryOutcome;
+
+  expect(
+    (await send("/retry-ci", { csrf, batch: "b1", head: "bad" })).status,
+  ).toBe(400);
+  expect(
+    (await send("/retry-ci", { csrf, batch: "b1", head: sha })).status,
+  ).toBe(409);
+  retryOutcome = "unavailable";
+  expect(
+    (await send("/retry-ci", { csrf, batch: "b1", head: sha })).status,
+  ).toBe(502);
+  expect(wakes).toBe(0);
+
+  retryOutcome = "queued";
+  const retryOk = await send("/retry-ci", { csrf, batch: "b1", head: sha });
+  expect(retryOk.status).toBe(200);
+  expect(retryOk.headers.get("content-type")).toBe(
+    "application/json; charset=utf-8",
+  );
+  expect(retryOk.headers.get("cache-control")).toBe("private, no-store");
+  expect(retryOk.headers.get("content-security-policy")).toContain(
+    "default-src 'none'",
+  );
+  const retryBody = await retryOk.json();
+  expect(retryBody.result).toBe("queued");
+  expect(retryBody.csrf).not.toBe(csrf);
+  expect(wakes).toBe(1);
+  csrf = retryBody.csrf;
+
+  // 2. /dashboard/selector: preview does not rotate CSRF; save does.
+  const selectorForm = {
+    csrf,
+    action: "preview",
+    repo,
+    mode: "github",
+    simple: "haiku",
+    standard: "codex",
+    complex: "codex",
+    metered: "yes",
+    standardBatch: "sonnet",
+    complexBatch: "opus",
+    revision: "0",
+    lines: "250",
+    files: "7",
+  };
+  const previewRes = await send("/selector", selectorForm);
+  expect(previewRes.status).toBe(200);
+  expect(previewRes.headers.get("content-type")).toBe(
+    "application/json; charset=utf-8",
+  );
+  expect(previewRes.headers.get("cache-control")).toBe("private, no-store");
+  const previewBody = await previewRes.json();
+  expect(previewBody.result).toBe("preview");
+  expect(previewBody.csrf).toBe(csrf);
+
+  const saveRes = await send("/selector", { ...selectorForm, action: "save" });
+  expect(saveRes.status).toBe(200);
+  const saveBody = await saveRes.json();
+  expect(saveBody.result).toBe("saved");
+  expect(saveBody.csrf).not.toBe(csrf);
+  csrf = saveBody.csrf;
+
+  // 3. /dashboard/conflicts: action=status does not rotate CSRF.
+  panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+    repo,
+    24,
+    JSON.stringify({
+      repo,
+      num: 24,
+      sha,
+      state: "OPEN",
+      base: "develop",
+      conflict: true,
+      scope: { status: "ok" },
+      updated: "2026-12-18",
+      draft: false,
+      rejected: false,
+    }),
+  ]);
+  const conflictStatusRes = await send("/conflicts", {
+    csrf,
+    repo,
+    pr: "24",
+    sha,
+    action: "status",
+  });
+  expect(conflictStatusRes.status).toBe(200);
+  const conflictStatusBody = await conflictStatusRes.json();
+  expect(conflictStatusBody.result).toBe("ready");
+  expect(conflictStatusBody.csrf).toBe(csrf);
+
+  // 4. /dashboard/codex-review and /dashboard/orchestrator-merge:
+  //    unavailable returns 200 JSON without rotating CSRF; unknown rotates CSRF.
+  panel.worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+    ownRepo,
+    32,
+    JSON.stringify({
+      repo: ownRepo,
+      num: 32,
+      sha,
+      state: "OPEN",
+      base: "develop",
+      conflict: false,
+      draft: false,
+      rejected: false,
+      codexReview: "CLEAN",
+    }),
+  ]);
+  panel.codex.client = () => async () => {
+    throw Error("network error");
+  };
+  const mergeUnavailableRes = await send("/orchestrator-merge", {
+    csrf,
+    repo: ownRepo,
+    pr: "32",
+    sha,
+    confirm: "develop",
+    batch: "",
+  });
+  expect(mergeUnavailableRes.status).toBe(200);
+  const mergeUnavailableBody = await mergeUnavailableRes.json();
+  expect(mergeUnavailableBody).toEqual({ result: "unavailable", csrf });
+
+  panel.codex.client =
+    () =>
+    async (route) => {
+      if (route === "pulls/32")
+        return {
+          number: 32,
+          state: "open",
+          draft: false,
+          merged: false,
+          labels: [],
+          base: { ref: "develop" },
+          mergeable: true,
+          mergeable_state: "clean",
+          head: {
+            ref: "stitch/test",
+            sha,
+            repo: { full_name: "franprince/" + ownRepo },
+          },
+        };
+      if (route === "issues/32/comments?per_page=100")
+        return [
+          {
+            id: 1,
+            user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+            body:
+              "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+              JSON.stringify({
+                code_review: {
+                  status: "completed",
+                  commit_sha: sha,
+                  has_any_findings: false,
+                  has_unresolved_findings: false,
+                },
+              }) +
+              " -->",
+          },
+        ];
+      return [];
+    };
+  panel.codex.mergePull = async () => {
+    throw Error("connection reset");
+  };
+  const mergeUnknownRes = await send("/orchestrator-merge", {
+    csrf,
+    repo: ownRepo,
+    pr: "32",
+    sha,
+    confirm: "develop",
+    batch: "",
+  });
+  expect(mergeUnknownRes.status).toBe(200);
+  const mergeUnknownBody = await mergeUnknownRes.json();
+  expect(mergeUnknownBody.result).toBe("unknown");
+  expect(mergeUnknownBody.csrf).not.toBe(csrf);
+  csrf = mergeUnknownBody.csrf;
+
+  // 5. /dashboard/loops: Dashboard.handle() does not call loops.view() on 400 or 409 error responses.
+  let viewCalls = 0;
+  let inChange = false;
+  const originalChange = panel.loops!.change.bind(panel.loops!);
+  panel.loops!.change = (form) => {
+    inChange = true;
+    try {
+      return originalChange(form);
+    } finally {
+      inChange = false;
+    }
+  };
+  const originalView = panel.loops!.view.bind(panel.loops!);
+  panel.loops!.view = (...args) => {
+    if (!inChange) viewCalls++;
+    return originalView(...args);
+  };
+  expect(
+    (
+      await send("/loops", {
+        csrf,
+        action: "settings",
+        confirm: "settings",
+        revision: "0",
+        limit: "0",
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (
+      await send("/loops", {
+        csrf,
+        action: "settings",
+        confirm: "settings",
+        revision: "99",
+        limit: "2",
+      })
+    ).status,
+  ).toBe(409);
+  expect(viewCalls).toBe(0);
+  const loopsOk = await send("/loops", {
+    csrf,
+    action: "settings",
+    confirm: "settings",
+    revision: "0",
+    limit: "2",
+  });
+  expect(loopsOk.status).toBe(200);
+  const loopsBody = await loopsOk.json();
+  expect(loopsBody.csrf).not.toBe(csrf);
+  expect(viewCalls).toBe(1);
+});
+

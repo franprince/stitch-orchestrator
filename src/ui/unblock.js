@@ -11,11 +11,19 @@ function canUnblock(r) {
   // A conflict needs a new head before a review can address the right diff.
   if (r.conflict)
     return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result);
+  if (r.resolution?.status === "manual") return !r.resolution.stopped && !r.resolution.astra;
   return r.resolution?.status === "blocked" && !r.resolution.stopped;
 }
 
 function unblockTask(r, choice) {
   if (!r.conflict) {
+    if (r.resolution.status === "manual")
+      return {
+        r, action: "reevaluate", disabled: r.resolution.astra,
+        label: r.resolution.reassess === "inspection"
+          ? "Astra y Opus · inspección obligatoria"
+          : "Reevaluar con Astra y Opus",
+      };
     const close = choice === "discard";
     return {
       r, action: choice, disabled: !close && r.resolution.astra,
@@ -36,28 +44,27 @@ function unblockTask(r, choice) {
 // Each write rotates the owner session's CSRF token. Submit in order, using
 // the individual endpoints so every PR has its own checks and receipt.
 async function unblockRequest({ r, action, model, id }) {
-  const review = action === "astra" || action === "discard";
-  const body = new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, action });
+  const review = action === "astra" || action === "reevaluate" || action === "discard";
+  const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, action });
   if (review) {
     body.set("batch", r.resolution.batch);
     body.set("cause", "review");
   }
   if (action === "propose") body.set("model", model);
-  if (action === "propose" || action === "astra") body.set("metered", "yes");
+  if (action === "propose" || action === "astra" || action === "reevaluate") body.set("metered", "yes");
   if (action === "discard") body.set("confirm", "close");
   if (action === "apply") {
     body.set("id", id);
     body.set("confirm", "branch");
   }
-  const response = await fetch(review ? "/dashboard/resolve" : "/dashboard/conflicts", {
-    method: "POST", body, signal: AbortSignal.timeout(action === "discard" ? 95000 : 15000),
+  const response = await postForm(review ? "/dashboard/resolve" : "/dashboard/conflicts", body, {
+    timeoutMs: action === "discard" ? 95000 : 15000,
+    reloadOn403: false,
+    staleStatuses: [400, 409],
   });
-  if (response.status === 400 || response.status === 409)
+  if (response.stale)
     return { result: "error", error: "Cambió el PR, la cola o la configuración. Actualizá el panel." };
-  if (!response.ok) throw Error();
-  const state = await response.json();
-  updateCsrf(state.csrf);
-  return state;
+  return response.data;
 }
 
 async function runUnblock(tasks, current, report) {
@@ -98,7 +105,8 @@ function unblockDialog(rows) {
     linked ? link(r.repo, r.num, prName(r), icon("external")) : el("strong", "", prName(r)),
     span("", r.title), el("code", "", r.sha.slice(0, 7)));
   const conflicts = rows.filter((r) => r.conflict);
-  const reviews = rows.filter((r) => !r.conflict);
+  const reviews = rows.filter((r) => !r.conflict && r.resolution.status === "blocked");
+  const manual = rows.filter((r) => !r.conflict && r.resolution.status === "manual");
   const choices = [];
   const next = el("button", "btn primary");
   const picker = div("unblock-picker");
@@ -149,7 +157,8 @@ function unblockDialog(rows) {
         item.task = unblockTask(r, select?.value);
         input.checked = false;
         input.disabled = !!item.task.disabled;
-        reason.textContent = item.task.disabled || (item.task.action === "status" ? item.task.label : "");
+        reason.textContent = item.task.disabled || (item.task.action === "status" ? item.task.label :
+          item.task.action === "reevaluate" ? r.processing?.reason : "");
       }
       update();
     }
@@ -187,6 +196,9 @@ function unblockDialog(rows) {
     describe();
     group("Revisión bloqueada", reviews, select, note);
   }
+  if (manual.length)
+    group("Manuales", manual, null,
+      el("p", "", "Astra reevaluará cada PR por separado. Opus verificará los cambios antes del CI. Los que requieren inspección seguirán sin merge automático."));
   picker.append(actions(close, next));
   function choose() {
     panel.replaceChildren(picker);
@@ -198,10 +210,10 @@ function unblockDialog(rows) {
     const summary = div("unblock-list");
     const submit = el("button");
     const permissions = div("");
-    const mixed = tasks.filter(({ r }) => !r.conflict).length > 1;
+    const mixed = tasks.filter(({ action }) => action === "astra" || action === "discard").length > 1;
     for (const [i, { r, label, action }] of tasks.entries()) {
       let decision = span(action === "discard" ? "orange" : "purple", label);
-      if (mixed && !r.conflict && !r.resolution.astra) {
+      if (mixed && (action === "astra" || action === "discard") && !r.resolution.astra) {
         decision = reviewSelect("Acción para " + prName(r));
         decision.value = action;
         decision.onchange = () => {
@@ -225,7 +237,7 @@ function unblockDialog(rows) {
       permissions.replaceChildren();
       submit.disabled = false;
       const proposals = tasks.filter((t) => t.action === "propose");
-      const astra = tasks.filter((t) => t.action === "astra");
+      const astra = tasks.filter((t) => t.action === "astra" || t.action === "reevaluate");
       const discard = tasks.filter((t) => t.action === "discard");
       if (proposals.length || astra.length) {
         const usage = [];
