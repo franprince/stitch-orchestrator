@@ -433,7 +433,7 @@ test("an unconfirmed discard leaves the PR paused without automatic writes", asy
 
 test("previously queued manual reviews survive the Astra migration without changing provider", () => {
   const q = new Queue();
-  q.db.exec(
+  q.db.run(
     "CREATE TABLE review_requests(repo TEXT, num INTEGER, sha TEXT, error TEXT, PRIMARY KEY(repo,num,sha))",
   );
   q.db.run("INSERT INTO review_requests VALUES(?,?,?,NULL)", [repo, pr, sha]);
