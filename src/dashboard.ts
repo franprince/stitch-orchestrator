@@ -1,11 +1,16 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { BlockResolutions } from "./block-resolution";
 import { ConflictFixes } from "./conflict-fixes";
 import {
+  type BaseBatchSummary,
   batchDetailData,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
+  dayKey,
+  indexBatches,
+  indexRows,
+  latestBatches,
   prDetailData,
   queryBatches,
   queryPRs,
@@ -30,6 +35,25 @@ import type { Batch, Worker } from "./worker";
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
 const cookie = "__Host-stitch";
+
+function weakEtag(...parts: string[]) {
+  const hash = createHash("sha256");
+  for (const part of parts) {
+    hash.update(part);
+    hash.update("\0");
+  }
+  return `W/"${hash.digest("base64url").slice(0, 24)}"`;
+}
+
+function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const stripWeak = (tag: string) => tag.trim().replace(/^W\//, "");
+  const target = stripWeak(etag);
+  return header.split(",").some((part) => {
+    const trimmed = part.trim();
+    return trimmed === "*" || stripWeak(trimmed) === target;
+  });
+}
 
 type Session = { expires: number; csrf: string };
 
@@ -78,6 +102,16 @@ export class Dashboard {
   private resolutions: BlockResolutions;
   readonly codex: OrchestratorReviews;
   readonly conflicts: ConflictFixes;
+  private dataVersionStmt;
+  private totalChangesStmt;
+  private cachedState?: {
+    version: string;
+    state: ReturnType<Dashboard["computeState"]>;
+  };
+  private cachedSnapshot?: {
+    version: string;
+    base: ReturnType<Dashboard["computeBaseSnapshot"]>;
+  };
   constructor(
     public worker: Worker,
     public releases: Releases,
@@ -90,6 +124,10 @@ export class Dashboard {
     this.resolutions = new BlockResolutions(worker, this.metrics);
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
+    this.dataVersionStmt = worker.q.db.query<{ data_version: number }, []>("PRAGMA data_version");
+    this.totalChangesStmt = worker.q.db.query<{ changes: number }, []>(
+      "SELECT total_changes() AS changes",
+    );
   }
   private reviewRows(history: Batch[], rows: Row[], activeStops?: string[]) {
     const planning = rows.length
@@ -313,7 +351,33 @@ export class Dashboard {
     if (result === "start" || loopChanged) loops?.wake();
     return result;
   }
-  private loadState() {
+  private stateVersion(now = Date.now()) {
+    const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
+    const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+    const lastTickFresh = this.lastTick > 0 && now - this.lastTick < 5 * 60_000 ? 1 : 0;
+    const loopCapacity = this.loops?.capacity();
+    const loopKey = loopCapacity
+      ? `${this.loops!.repos.join(",")}|${loopCapacity.limit}:${loopCapacity.revision}:${loopCapacity.active}:${loopCapacity.pending}`
+      : "";
+    const eligibilityBucket = Math.floor(now / 300_000);
+    return [
+      dataVersion,
+      totalChanges,
+      this.worker.planningRevision,
+      this.conflicts.revision,
+      this.lastTick,
+      lastTickFresh,
+      this.configured ? 1 : 0,
+      JSON.stringify(this.onboarding),
+      loopKey,
+      this.repos.join(","),
+      this.publish.join(","),
+      this.batchRepos.join(","),
+      eligibilityBucket,
+      dayKey(now),
+    ].join("|");
+  }
+  private computeState() {
     // GitHub also syncs Loop projects outside the worker's allowlist.
     const prRepos = this.scopes;
     const enabled = new Set<string>(this.repos);
@@ -379,6 +443,9 @@ export class Dashboard {
           : undefined,
     }));
     const turnList = turns(rows);
+    const byPR = indexRows(rows);
+    const latest = latestBatches(batches);
+    const byBatch = indexBatches(batches);
     return {
       prRepos,
       enabled,
@@ -390,37 +457,57 @@ export class Dashboard {
       sync,
       turns: turnList,
       batches,
+      byPR,
+      latest,
+      byBatch,
     };
   }
-  snapshot(csrf: string) {
-    const { prRepos, enabled, quota, stopped, selectors, rows, turns, batches, stamps, sync } =
-      this.loadState();
+  private loadState(version = this.stateVersion()) {
+    if (this.cachedState?.version === version) return this.cachedState.state;
+    const state = this.computeState();
+    this.cachedState = { version, state };
+    return state;
+  }
+  private computeBaseSnapshot(version: string) {
+    const {
+      prRepos,
+      enabled,
+      quota,
+      stopped,
+      selectors,
+      rows,
+      turns,
+      batches,
+      stamps,
+      sync,
+      byPR,
+      latest,
+      byBatch,
+    } = this.loadState(version);
     // A busy project should not hide another project's most recent release.
     const releases = this.releases
       .listRecentPerRepo(this.repos, 12)
       .sort((a, b) => b.start - a.start);
-    const initialBatches = queryBatches(batches, rows, new URLSearchParams(), stopped);
     const currentBatches = queryBatches(
       batches,
       rows,
       new URLSearchParams({ latest: "1" }),
       stopped,
+      { byPR, latest },
     );
     const initialPRs = queryPRs(
       rows,
       batches,
       new URLSearchParams({ integrated: "0", hideDiscarded: "1" }),
       enabled,
+      undefined,
+      { byPR, byBatch },
     );
-    const includedBatchIds = new Set([
-      ...initialBatches.items.map((b) => b.id),
-      ...currentBatches.items.map((b) => b.id),
-    ]);
-    const batchById = new Map(batches.map((b) => [b.id, b]));
-    const turnBatches: Record<string, (typeof batches)[number]> = {};
+    const includedBatchIds = new Set(currentBatches.items.map((b) => b.id));
+    const turnBatches: Record<string, BaseBatchSummary> = {};
     for (const turn of turns) {
       if (turn.batchId && !includedBatchIds.has(turn.batchId)) {
-        const b = batchById.get(turn.batchId);
+        const b = byBatch.get(turn.batchId);
         if (b) turnBatches[turn.batchId] = b;
       }
     }
@@ -433,13 +520,11 @@ export class Dashboard {
       prBatches: initialPRs.batches,
       turns,
       turnBatches,
-      batches: initialBatches.items,
-      batchesTotal: initialBatches.total,
       currentBatches: currentBatches.items,
       currentBatchesTotal: currentBatches.total,
       unblockTargets: currentBatches.unblockTargets,
       unblockCount: currentBatches.unblockCount,
-      summary: computeSummary(prRepos, rows, batches),
+      summary: computeSummary(prRepos, rows, batches, latest),
       processingCounts: computeProcessingCounts(prRepos, rows),
       charts: computeCharts(prRepos, rows),
       batchRepos: this.batchRepos,
@@ -458,25 +543,35 @@ export class Dashboard {
       repos: this.repos,
       publish: this.publish,
       releases,
-      csrf,
     };
   }
+  snapshot(csrf: string) {
+    const version = this.stateVersion();
+    let base: ReturnType<Dashboard["computeBaseSnapshot"]>;
+    if (this.cachedSnapshot?.version === version) {
+      base = this.cachedSnapshot.base;
+    } else {
+      base = this.computeBaseSnapshot(version);
+      this.cachedSnapshot = { version, base };
+    }
+    return { ...base, csrf };
+  }
   listBatches(params: URLSearchParams) {
-    const { rows, batches, stopped } = this.loadState();
-    return queryBatches(batches, rows, params, stopped);
+    const { rows, batches, stopped, byPR, latest } = this.loadState();
+    return queryBatches(batches, rows, params, stopped, { byPR, latest });
   }
   listPRs(params: URLSearchParams) {
-    const { enabled, rows, batches } = this.loadState();
-    return queryPRs(rows, batches, params, enabled, this.batchRepos);
+    const { enabled, rows, batches, byPR, byBatch } = this.loadState();
+    return queryPRs(rows, batches, params, enabled, this.batchRepos, { byPR, byBatch });
   }
   batchDetail(id: string) {
-    const { rows, batches } = this.loadState();
-    return batchDetailData(id, batches, rows);
+    const { rows, batches, byPR, byBatch } = this.loadState();
+    return batchDetailData(id, batches, rows, { byPR, byBatch });
   }
   prDetail(repo: string, num: number) {
     if (!this.scopes.includes(repo)) return null;
-    const { rows, batches } = this.loadState();
-    return prDetailData(repo, num, rows, batches);
+    const { rows, batches, byPR, byBatch } = this.loadState();
+    return prDetailData(repo, num, rows, batches, { byPR, byBatch });
   }
   async handle(req: Request) {
     const u = new URL(req.url),
@@ -497,6 +592,15 @@ export class Dashboard {
     const json = (body: unknown, status = 200) => {
       headers.set("Content-Type", "application/json; charset=utf-8");
       return Response.json(body, { headers, status });
+    };
+    const conditionalJson = (etag: string, compute: () => unknown) => {
+      headers.set("Cache-Control", "private, no-cache");
+      headers.set("ETag", etag);
+      if (matchesIfNoneMatch(req.headers.get("if-none-match"), etag)) {
+        headers.delete("Content-Type");
+        return new Response(null, { headers, status: 304 });
+      }
+      return json(compute());
     };
     const redirect = (where: string) => {
       headers.set("Location", where);
@@ -526,11 +630,15 @@ export class Dashboard {
     }
     if (req.method === "GET" && path === "/dashboard/batches") {
       if (!session) return respond("", 401);
-      return json(this.listBatches(u.searchParams));
+      const version = this.stateVersion();
+      const etag = weakEtag(path, version, u.search);
+      return conditionalJson(etag, () => this.listBatches(u.searchParams));
     }
     if (req.method === "GET" && path === "/dashboard/prs") {
       if (!session) return respond("", 401);
-      return json(this.listPRs(u.searchParams));
+      const version = this.stateVersion();
+      const etag = weakEtag(path, version, u.search);
+      return conditionalJson(etag, () => this.listPRs(u.searchParams));
     }
     if (req.method === "GET" && path === "/dashboard/batch") {
       if (!session) return respond("", 401);
@@ -551,8 +659,12 @@ export class Dashboard {
     if (req.method === "GET" && (path === "/dashboard" || path === "/dashboard/data")) {
       const refresh = path === "/dashboard/data";
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
+      if (refresh) {
+        const version = this.stateVersion();
+        const etag = weakEtag(path, version, session.csrf);
+        return conditionalJson(etag, () => this.snapshot(session.csrf));
+      }
       const data = this.snapshot(session.csrf);
-      if (refresh) return json(data);
       // A no-referrer policy on a form navigation can turn its Origin into
       // "null". Keep same-origin form provenance and suppress external referrers.
       headers.set("Referrer-Policy", "same-origin");

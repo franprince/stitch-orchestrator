@@ -98,10 +98,10 @@ test("an approved PC retry stays active on the exact head until the fallback end
     status: "active",
     reason: expect.stringContaining("PC"),
   });
-  expect(panel.snapshot("csrf").batches[0].waitingOnPC).toBeTrue();
+  expect(panel.snapshot("csrf").currentBatches[0].waitingOnPC).toBeTrue();
   save(344, "waiting", { ...fields, message: "CI timeout" });
   expect(status(344)?.status).toBe("blocked");
-  expect(panel.snapshot("csrf").batches[0].waitingOnPC).toBeUndefined();
+  expect(panel.snapshot("csrf").currentBatches[0].waitingOnPC).toBeUndefined();
 });
 
 test("free global slots do not let a project start a second batch or bypass PC CI", async () => {

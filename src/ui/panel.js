@@ -1209,7 +1209,7 @@ function canUseSnapshotList(groups) {
     !category &&
     !$("search").value.trim() &&
     filterKeys.every((id) => !$(id).value) &&
-    Array.isArray(groups ? data.batches : data.rows) &&
+    Array.isArray(groups ? (data.currentBatches ?? data.batches) : data.rows) &&
     (groups ||
       !data.rows.some(
         (r) => r.state === "CLOSED" && discardedSource(data.prBatches?.[r.batchId], r.num),
@@ -1374,13 +1374,26 @@ function renderListPage(groups, result, filtered, unassigned) {
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
 }
-async function fetchListPage(url, signal) {
-  const res = await fetch(url, { cache: "no-store", signal });
+const NOT_MODIFIED = Symbol("not-modified");
+let dataEtag = null;
+const listEtags = new Map();
+let lastListUrl = null;
+let lastListData = null;
+
+async function fetchListPage(url, signal, options) {
+  const etag = options?.conditional ? listEtags.get(url) : null;
+  const fetchOpts = etag
+    ? { cache: "no-store", signal, headers: { "If-None-Match": etag } }
+    : { cache: "no-store", signal };
+  const res = await fetch(url, fetchOpts);
   if (res.status === 401) {
     location.replace("/dashboard");
     return null;
   }
+  if (res.status === 304) return NOT_MODIFIED;
   if (!res.ok) throw Error();
+  const nextEtag = res.headers?.get?.("etag");
+  if (nextEtag) listEtags.set(url, nextEtag);
   return res.json();
 }
 async function displayList(prefetched) {
@@ -1464,6 +1477,8 @@ async function displayList(prefetched) {
     return;
   }
   if (canUseSnapshotList(groups)) {
+    lastListUrl = null;
+    lastListData = null;
     renderListPage(groups, snapshotListPage(groups), filtered, unassigned);
     return;
   }
@@ -1471,7 +1486,10 @@ async function displayList(prefetched) {
   listAbort = controller;
   try {
     const result = await fetchListPage(listUrl, controller.signal);
-    if (!result || seq !== listSeq) return;
+    if (!result || result === NOT_MODIFIED || seq !== listSeq) return;
+    lastListUrl = listUrl;
+    lastListData = result;
+    lastListPayload = JSON.stringify(result);
     renderListPage(groups, result, filtered, unassigned);
     if ($("notice").dataset.sync) {
       $("notice").hidden = true;
@@ -3140,6 +3158,7 @@ async function submitMutation(form, submitter, kind) {
       if (kind === "worker") loopPanel.invalidate();
       data = payload.snapshot;
       lastPayload = JSON.stringify(data);
+      dataEtag = null;
       updateCsrf(data.csrf);
       display();
     }
@@ -3204,18 +3223,26 @@ async function refresh() {
     const groups = overview() && !loose;
     const needList = !releases && !loops && !canUseSnapshotList(groups);
     const listUrl = needList ? buildListUrl(groups) : null;
+    const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
+    const dataFetchOpts = dataEtag
+      ? { cache: "no-store", signal, headers: { "If-None-Match": dataEtag } }
+      : { cache: "no-store", signal };
     const [res, prefetchedData] = await Promise.all([
-      fetch("/dashboard/data", { cache: "no-store", signal }),
-      needList ? fetchListPage(listUrl, signal) : Promise.resolve(undefined),
+      fetch("/dashboard/data", dataFetchOpts),
+      needList
+        ? fetchListPage(listUrl, signal, { conditional: canCondList })
+        : Promise.resolve(undefined),
     ]);
     if (res.status === 401 || (needList && prefetchedData === null)) {
       location.replace("/dashboard");
       return;
     }
-    if (!res.ok) throw Error();
-    const raw = await res.text();
+    const dataNotModified = res.status === 304;
+    if (!dataNotModified && !res.ok) throw Error();
+    const nextDataEtag = dataNotModified ? dataEtag : res.headers?.get?.("etag") || null;
+    const raw = dataNotModified ? null : await res.text();
     if (
       revision !== mutationRevision ||
       data.csrf !== csrf ||
@@ -3226,8 +3253,14 @@ async function refresh() {
     }
     if (listSeqAtStart !== listSeq || (needList && listUrl !== buildListUrl(overview() && !loose)))
       return;
-    const rawList = needList && prefetchedData ? JSON.stringify(prefetchedData) : null;
-    if (raw === lastPayload && (!needList || rawList === lastListPayload)) {
+    if (!dataNotModified && nextDataEtag) dataEtag = nextDataEtag;
+    const listNotModified = needList && prefetchedData === NOT_MODIFIED;
+    const resolvedListData = listNotModified ? lastListData : prefetchedData;
+    const rawList =
+      needList && !listNotModified && resolvedListData ? JSON.stringify(resolvedListData) : null;
+    const dataUnchanged = dataNotModified || raw === lastPayload;
+    const listUnchanged = !needList || listNotModified || rawList === lastListPayload;
+    if (dataUnchanged && listUnchanged) {
       if (location.hash === "#loops") {
         await loopPanel.load();
         loopPanel.display();
@@ -3239,16 +3272,26 @@ async function refresh() {
       }
       return;
     }
-    const fresh = JSON.parse(raw);
+    const fresh = dataNotModified ? data : JSON.parse(raw);
     const csrfChanged = fresh.csrf !== data.csrf;
     const prefetchedList =
-      needList && prefetchedData
-        ? { groups, url: listUrl, seq: listSeqAtStart, data: prefetchedData }
+      needList && resolvedListData
+        ? { groups, url: listUrl, seq: listSeqAtStart, data: resolvedListData }
         : undefined;
     const focused = document.activeElement;
-    lastPayload = raw;
-    lastListPayload = rawList;
-    data = fresh;
+    if (!dataNotModified) {
+      lastPayload = raw;
+      data = fresh;
+    }
+    if (needList && !listNotModified && resolvedListData) {
+      lastListUrl = listUrl;
+      lastListData = resolvedListData;
+      lastListPayload = rawList;
+    } else if (!needList) {
+      lastListUrl = null;
+      lastListData = null;
+      lastListPayload = null;
+    }
     if (csrfChanged) updateCsrf(data.csrf);
     if (location.hash === "#loops") await loopPanel.load();
     display(prefetchedList);

@@ -378,7 +378,7 @@ test("a mixed batch can hand only its remaining PR to Astra once, preserving Opu
   expect(s.calls[0].url).toEndWith("/trig_opus/fire");
   expect(s.worker.requests.pending(repo)).toEqual([]);
   expect(s.worker.selectors.read(repo).revision).toBe(0);
-  const [retry, old] = s.data().batches;
+  const [retry, old] = s.panel.listBatches(new URLSearchParams()).items;
   expect(retry).toMatchObject({ manual: true, astra: "ok", isolatedFrom: batch });
   expect(old.recovery?.map((x) => x.next)).toEqual(["sibling", retry.id]);
   expect(JSON.stringify(s.data())).not.toMatch(/private|src\/select/);
@@ -410,7 +410,7 @@ test("no Astra fallback on missing server key, ambiguous call, uncertainty or ch
 test("observation survives restarts, new commits and automatic planning until manual resume", async () => {
   const s = setup();
   expect((await s.send("observe")).status).toBe(200);
-  expect(s.data().batches[0].state).toBe("observing");
+  expect(s.data().currentBatches[0].state).toBe("observing");
   const oldPlan = { repo, items: [s.parent.items[1]], base_sha: base, isolatedFrom: batch };
   await expect(s.boot().launch(oldPlan)).rejects.toThrow("Recovery already claimed");
   s.pull.head.sha = "d".repeat(40);
@@ -442,7 +442,9 @@ test("discard requires owner origin, CSRF, confirmation, current attempt and exa
   expect(s.writes).toEqual([{ path: "pulls/286", method: "PATCH", body: { state: "closed" } }]);
   expect(s.data().rows).toHaveLength(0);
   expect(s.allPRs()[0]).toMatchObject({ state: "CLOSED", integrated: false });
-  expect(s.data().batches[0].recovery?.map((x) => x.status)).toEqual(["sent", "discarded"]);
+  expect(
+    s.panel.listBatches(new URLSearchParams()).items[0].recovery?.map((x) => x.status),
+  ).toEqual(["sent", "discarded"]);
   expect(s.calls).toEqual([]);
 });
 

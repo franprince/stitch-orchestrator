@@ -260,7 +260,8 @@ test("closing two review blockers removes only confirmed sources from the map, r
   const { panel, writes, client, run, task } = fixture();
   await run([task(12, "discard"), task(14, "discard")]);
   expect(writes).toEqual([12, 14]);
-  const { rows: visible, batches } = panel.snapshot("");
+  const { rows: visible } = panel.snapshot("");
+  const batches = panel.listBatches(new URLSearchParams()).items;
   expect(visible.map((r) => r.num).sort()).toEqual([11, 13]);
   const rows = panel.listPRs(new URLSearchParams()).items;
   expect(
