@@ -4,6 +4,7 @@ import { sourceScope } from "./src/candidate";
 import { classifyReview } from "./src/review-model";
 import { fullName, targets, Queue, type Repo } from "./src/queue";
 import { Worker, type Batch } from "./src/worker";
+import { pcWait } from "./src/pc-ci";
 import { Dashboard } from "./src/dashboard";
 import { Releases } from "./src/releases";
 import { GitHubLogin } from "./src/oauth";
@@ -19,6 +20,7 @@ const queue = new Queue();
 const previewEnv: Record<string, string> = {
   NIHONGO_RENSHUU_REVIEW_MODE: "github",
   OPENAI_API_KEY: "fixture",
+  ANTHROPIC_API_KEY: "fixture",
 };
 for (const repo of repos) {
   for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
@@ -38,6 +40,10 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+panel.worker.controls.change(
+  new URLSearchParams("action=save&revision=0&limit=10"),
+  repos,
+);
 const sha = (id: string) =>
   new Bun.CryptoHasher("sha1").update(id).digest("hex");
 panel.worker.client = (repo) => async (path, method) => {
@@ -93,13 +99,15 @@ function addPR(
 ) {
   const repo = loopRepos[index],
     revision = sha(repo + num),
-    conflict = num === 216 || num === 264 || num === 270;
+    conflict = num === 216 || num === 264 || num === 270 || num === 207;
   const filename =
     num === 270
       ? "src/components/game/session-summary-card.tsx"
       : num === 271
         ? "scripts/check.ts"
-        : "src/ui.ts";
+        : num === 287
+          ? "src/server/database.ts"
+          : "src/ui.ts";
   const lines = num === 273 ? 1350 : num % 3 ? 81 : 408;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
@@ -170,6 +178,7 @@ function batch(
     head: sha(repo + first + "head"),
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
+    reason: state === "hold" ? { code: "review_required" } : undefined,
   };
   if (count === 1 && state === "done") {
     b.pr = first;
@@ -177,11 +186,36 @@ function batch(
     b.head = items[0].head_sha;
     items[0].head_sha = sha(repo + first + "original");
   }
+  if (state === "awaiting") {
+    delete b.pr;
+    delete b.head;
+  }
+  if (state === "waiting") {
+    b.pr = first;
+    b.head = items[0].head_sha;
+    b.reviewVerdict = "ok";
+    b.session = "fixture";
+    b.pc = { run: 1, attempt: 1, checkIds: [1] };
+    b.direct = { branch: "stitch/demo", tree: sha(repo + "tree"), result: b.head, ci: { start: started, after: 0 } };
+    b.message = pcWait;
+  }
   if (first === 216 || state === "recovering") {
     delete b.pr;
     delete b.head;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
+    b.reason = { code: "review_blocked" };
+  }
+  if (first === 272) {
+    delete b.pr;
+    delete b.head;
+    b.message = "Revisión pendiente de comprobación manual.";
+    b.primaryReviews = [{
+      pr: first, head_sha: items[0].head_sha, reviewer: "haiku",
+      reasons: ["style"], sha256: "demo", verdict: "manual",
+      primary: { model: "haiku", durationMs: 100, verdict: "uncertain", path: "", reason: "Demo" },
+      validation: undefined,
+    }];
   }
   if (state === "recovering")
     b.recovery = items.map((item) => ({
@@ -201,18 +235,28 @@ for (const repo of loopRepos) {
 for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
+  const releaseState = i === 1 ? "blocked" : i === 2 ? "skipped" : i === 3 ? "failed" : "done";
+  const releaseReason =
+    i === 1
+      ? { code: "timeout", params: { state: "checking" } }
+      : i === 2
+        ? { code: "no_changes" }
+        : i === 3
+          ? { code: "production_deployment", params: { state: "failed" } }
+          : { code: "production_deployment", params: { state: "done" } };
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
     repos[i],
     version,
     JSON.stringify({
       repo: repos[i],
       version,
-      state: i === 2 ? "skipped" : "done",
+      state: releaseState,
       start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
       pr: i === 2 ? undefined : 210 + i,
       main: sha("base" + i),
       dev: sha("head" + i),
       sha: sha("head" + i),
+      reason: releaseReason,
     }),
   ]);
   if (i !== 2) {
@@ -270,16 +314,70 @@ batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
 batch(3, 223, 45, "done", 1);
+batch(3, 230, 23, "awaiting", 1);
 batch(0, 252, 12, "checking", 5);
+batch(1, 332, 12, "waiting", 1);
 batch(2, 286, 7, "recovering", 1);
+batch(0, 272, 61, "hold", 1);
+addPR(2, 287, now - 3 * minute, "OPEN", false);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
 addPR(0, 270, now - 3 * minute, "OPEN", false);
 addPR(0, 271, now - 4 * minute, "OPEN", false);
 addPR(0, 273, now - 6 * minute, "OPEN", false);
+panel.onboarding["sample-project"] = {
+  status: "ok",
+  routinesReady: true,
+  redirectedPRs: 2,
+  policyDelivery: "retry",
+};
+panel.onboarding["pending-project"] = {
+  status: "error",
+  errorCode: "invalid_workspace_id",
+};
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
 addPR(loopRepos.indexOf(ownRepo), 206, now - 2 * minute, "OPEN", false, true);
+addPR(loopRepos.indexOf(ownRepo), 207, now - minute, "OPEN", false);
+panel.conflicts.client = () => async () => {
+  throw Error("Preview only");
+};
+panel.conflicts.prepare = async (_, target, family) => ({
+  branch: "stitch/demo-" + target.num,
+  base: sha("preview-develop"),
+  baseTree: sha("preview-tree"),
+  model: {
+    haiku: "claude-haiku-5-5",
+    opus: "claude-opus-5-5",
+    sonnet: "claude-sonnet-5-5",
+    astra: "gpt-6.3-astra",
+    luna: "gpt-6-luna",
+    terra: "gpt-6.1-terra",
+    fable: "claude-fable-5-2",
+  }[family],
+  changes: [],
+  blocks: [
+    {
+      id: 1,
+      path: "src/ui.ts",
+      before: "export function render() {\n",
+      pr: "  return panel({ contrast: 'high' });\n",
+      ancestor: "  return panel({});\n",
+      develop: "  return panel({ size: 'compact' });\n",
+      text: "  return panel({ contrast: 'high', size: 'compact' });\n",
+      after: "}",
+    },
+  ],
+});
+panel.conflicts.apply = async (_, target) => {
+  const commit = sha(target.sha + "resolved");
+  queue.db.run(
+    `UPDATE metrics SET data=json_set(data,'$.sha',?,'$.modified',json('true'),'$.conflict',json('false'))
+      WHERE repo=? AND num=?`,
+    [commit, target.repo, target.num],
+  );
+  return commit;
+};
 panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
 panel.codex.client =
   (num) =>
@@ -445,12 +543,27 @@ const server = Bun.serve({
           "/dashboard/selector",
           "/dashboard/review",
           "/dashboard/resolve",
+          "/dashboard/conflicts",
           "/dashboard/codex-review",
           "/dashboard/orchestrator-merge",
         ].includes(pathname)
       ) {
         const fields = new URLSearchParams();
         for (const [key, value] of form) fields.append(key, String(value));
+        if (pathname === "/dashboard/conflicts") {
+          const result = panel.fixConflict(fields, () => true);
+          return Response.json(
+            { ...result, csrf },
+            {
+              status:
+                result.result === "invalid"
+                  ? 400
+                  : result.result === "stale"
+                    ? 409
+                    : 200,
+            },
+          );
+        }
         if (pathname === "/dashboard/selector") {
           const change = panel.worker.selectors.change(
             fields,

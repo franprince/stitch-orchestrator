@@ -5,6 +5,58 @@
 .processing-overview { display: grid; gap: 2px; font-size: 13px }
 .processing-overview strong { font-weight: 590 }
 #processing-capacity { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums }
+#batch-capacity {
+  margin: 0 var(--pad) 16px; border: 1px solid var(--border); border-radius: 10px;
+  color: var(--muted); background: var(--inset); font-size: 12px; font-variant-numeric: tabular-nums;
+}
+#batch-capacity summary {
+  display: grid; grid-template-columns: auto 1fr auto; gap: 6px 20px; align-items: center;
+  padding: 11px 15px; line-height: 1.5; border-radius: 9px;
+}
+#batch-capacity summary:hover { background: #ffffff05 }
+.capacity-total { flex-wrap: wrap; gap: 4px 10px }
+#turn-count, .turn-project strong { color: var(--text); font-weight: 590; font-size: 12.5px }
+#turn-meter { display: flex; gap: 3px }
+#turn-meter span { width: 6px; height: 14px; background: #343648; border-radius: 2px }
+#turn-meter .occupied { background: var(--blue) }
+#turn-explanation { border-left: 1px solid #383a4d; padding-left: 20px; color: var(--soft) }
+.capacity-toggle { gap: 6px; color: var(--purple); font-weight: 540 }
+#batch-capacity[open] .capacity-toggle .icon { transform: rotate(180deg) }
+#turns { display: grid; grid-template-columns: repeat(auto-fit, minmax(25%, 1fr)) }
+.project-turn {
+  display: grid; align-content: start; gap: 3px; padding: 11px 12px 12px;
+  background: #ffffff03; border-top: 1px solid var(--border); overflow-wrap: anywhere;
+}
+.project-turn:not(:nth-child(4n+1)) { border-left: 1px solid var(--border) }
+.turn-project { gap: 5px; margin-bottom: 4px }
+.turn-project strong { font-size: 12px }
+.turn-project > span { display: flex }
+.turn-project > span .icon { width: 17px; height: 17px }
+.turn-prs { margin-left: auto; gap: 3px; color: var(--green); white-space: nowrap; font-weight: 540; font-size: 11.5px }
+.turn-batch { width: fit-content; color: var(--blue); gap: 6px; font-weight: 540; text-align: left }
+.turn-batch .dot { width: 6px; height: 6px }
+.turn-batch span:not(.dot) { color: var(--soft); margin-left: 3px; font-weight: 450 }
+.turn-batch .icon, .turn-prs .icon { width: 14px; height: 14px }
+.project-turn[data-status=blocked] .turn-batch, .project-turn[data-status=pc] .turn-batch { color: var(--orange) }
+.turn-reason { color: var(--soft) }
+.turn-prs:hover, .turn-batch:hover, .turn-batch:hover span { color: var(--text) }
+@media(max-width: 1210px) {
+  #batch-capacity summary { grid-template-columns: 1fr auto }
+  #turn-explanation { grid-row: 2; grid-column: 1 / -1; border: 0; padding-left: 0 }
+  #turns { grid-template-columns: repeat(auto-fit, minmax(50%, 1fr)) }
+  .project-turn:nth-child(odd) { border-left: 0 }
+}
+@media(max-width: 700px) {
+  #turns { grid-template-columns: minmax(0,1fr) }
+  .project-turn + .project-turn { border-left: 0 }
+  #batch-capacity summary, .project-turn { padding: 10px 12px }
+  #batch-capacity summary { gap: 6px }
+  #turn-free { width: 100% }
+  .capacity-toggle { font-size: 11.5px; gap: 2px }
+}
+@media(max-width: 370px) {
+  .capacity-toggle { font-size: 0; gap: 0 }
+}
 #processing-options { display: flex; flex-wrap: wrap; gap: 6px }
 #processing-options button {
   display: inline-flex; gap: 7px; padding: 7px 10px; align-items: center;
@@ -56,4 +108,50 @@ dialog .processing-info {
   #processing-options button { padding: 6px 8px; gap: 5px; font-size: 11.5px }
   .processing-overview { display: grid }
   #processing-capacity { font-size: 11.5px }
+}
+
+#unblock {
+  color: var(--purple); border-color: #50406e; background: #252038;
+  height: 34px; padding-inline: 11px; font-size: 12px; gap: 6px;
+}
+#unblock:hover { background: #302646; border-color: var(--purple) }
+#unblock .icon { width: 16px }
+#unblock span { font-weight: 670; font-variant-numeric: tabular-nums }
+#detail:has(.unblock-panel) { width: min(660px, 100% - 28px) }
+.unblock-panel { font-size: 13px }
+.unblock-panel input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--purple) }
+.unblock-panel label { cursor: pointer }
+.unblock-panel :is(.unblock-heading, .unblock-proposal) label { margin: 0; font-size: 14px; font-weight: 620; color: var(--text) }
+.unblock-group + .unblock-group { margin-top: 22px }
+.unblock-heading { justify-content: space-between; flex-wrap: wrap }
+.unblock-panel select { width: auto; max-width: 100%; height: 36px; font-size: 13px }
+.unblock-panel select:has(option[value="discard"]:checked) { color: var(--orange); border-color: #815635 }
+.unblock-heading + p { margin-top: 6px; line-height: 1.5 }
+.unblock-list, .unblock-results {
+  margin-top: 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--inset); max-height: 31dvh; overflow: auto;
+}
+.unblock-row, .unblock-summary {
+  display: flex; align-items: center; gap: 10px;
+  margin: 0; padding: 11px 13px; line-height: 1.4;
+}
+.unblock-row + .unblock-row, .unblock-summary + .unblock-summary { border-top: 1px solid var(--border) }
+.unblock-row:has(:disabled) { cursor: default }
+.unblock-row:has(:checked), .unblock-row:has(:enabled):hover { background: #252038 }
+.unblock-title { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 2px 8px; flex: 1; min-width: 0; color: var(--soft) }
+.unblock-title strong { color: var(--text); font-weight: 590 }
+.unblock-title a { width: fit-content; gap: 5px; font-weight: 590 }
+.unblock-title a .icon { width: 14px; height: 14px }
+.unblock-title code { grid-area: 1 / 2; color: var(--muted); font-size: 12px }
+.unblock-title span { grid-column: 1 / -1; font-weight: 420 }
+.unblock-title span:empty { display: none }
+.unblock-summary > span { width: 36%; text-align: right; color: var(--accent, var(--muted)); font-weight: 520 }
+.unblock-results .unblock-summary:has(> .orange) { flex-direction: column; align-items: stretch; gap: 6px }
+.unblock-results .unblock-summary > .orange { width: auto; text-align: left; overflow-wrap: anywhere }
+.unblock-proposal { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 18px }
+.unblock-proposal > label { margin-bottom: 14px }
+@media(max-width: 610px) {
+  .unblock-panel select { width: 100% }
+  .unblock-summary { flex-direction: column; align-items: stretch; gap: 5px }
+  .unblock-summary > span { width: auto; text-align: left }
 }

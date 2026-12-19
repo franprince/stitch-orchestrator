@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { API } from "./github";
 import type { Batch } from "./worker";
 import { fullName } from "./queue";
+import { fireRoutine } from "./routine";
 import { independentRoutine, astraKey } from "./review-selector";
 import { reviewAstra } from "./astra-review";
 import { decision, prepareReview, type PrimaryReview } from "./primary-review";
@@ -84,25 +85,8 @@ async function fire(
       : {}),
   });
   const started = Date.now();
-  const res = await ctx.request(
-    "https://api.anthropic.com/v1/claude_code/routines/" + config.id + "/fire",
-    {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(30000),
-      headers: {
-        Authorization: "Bearer " + config.token,
-        "Content-Type": "application/json",
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": "experimental-cc-routine-2026-04-01",
-      },
-      body: JSON.stringify({ text }),
-    },
-  );
-  if (!res.ok) throw Error("No se confirmó la rutina");
-  const session = (await res.json()).claude_code_session_id;
-  if (typeof session !== "string" || !/^(?:session|cse)_[\w-]+$/.test(session))
-    throw Error("Sesión de revisión inválida");
+  const session = await fireRoutine(config.id, config.token, text, ctx.request);
+  if (!session) throw Error("Sesión de revisión inválida");
   return { id, session, started };
 }
 
@@ -225,10 +209,24 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job) {
     throw Error("Revisión fuera de alcance");
   const { primary, feedback, pr, head_sha, reviewer, reasons, sha256 } = job;
   if (!primary) throw Error("Revisión primaria incompleta");
+  // A Codex COMMENTED review without inline findings can leave the original
+  // vote inconclusive. On explicit reassessment, send its review IDs to Opus
+  // for a separate decision. Unknown summaries still require inspection.
+  const validateComment =
+    b.astra?.reassess === "manual" &&
+    primary.verdict === "ok" &&
+    feedback.verdict === "uncertain" &&
+    feedback.ids.length > 0 &&
+    feedback.summary?.state !== "UNKNOWN";
   const uncertain =
-    primary.verdict === "uncertain" || feedback.verdict === "uncertain";
+    primary.verdict === "uncertain" ||
+    (feedback.verdict === "uncertain" && !validateComment);
   let validation: PrimaryReview["validation"];
-  if (primary.verdict === "block" || feedback.verdict === "block") {
+  if (
+    primary.verdict === "block" ||
+    feedback.verdict === "block" ||
+    validateComment
+  ) {
     if (!job.validating) {
       await send(ctx, b, async () => {
         job.validating = await fire(ctx, b, job, true);

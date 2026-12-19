@@ -2,6 +2,10 @@
   "name": "stitch-orchestrator",
   "private": true,
   "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": ">=1.4.5"
+  },
   "scripts": {
     "preview": "bun --no-env-file preview.ts",
     "onboard": "bun src/onboard-cli.ts",

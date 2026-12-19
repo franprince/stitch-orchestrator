@@ -197,6 +197,20 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
 .resolution-options .resolution-option:last-child :is(strong,.icon), .btn.discard { color: var(--pink) }
 .resolution-panel .dialog-actions { flex-wrap: wrap }
 .resolution-panel > a { overflow-wrap: anywhere }
+#detail:has(.conflict-preview) { width: min(760px, 100% - 28px) }
+.conflict-preview .fields { margin-bottom: 14px }
+.conflict-block { margin-top: 18px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden }
+.conflict-block > strong { display: block; padding: 10px 14px; font-size: 13px; background: #20212e }
+.conflict-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.conflict-sides > div + div { border-left: 1px solid var(--border) }
+.conflict-block section { background: #142826; color: var(--green) }
+.conflict-block :is(section, .conflict-sides > div, details) { padding: 12px 14px; font-size: 12px }
+.conflict-block details { border-top: 1px solid var(--border); color: var(--muted) }
+.conflict-block pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 0; font: 12px/1.6 monospace; tab-size: 2 }
+@media(max-width: 590px) {
+  .conflict-sides { grid-template-columns: minmax(0, 1fr) }
+  .conflict-sides > div + div { border-left: none; border-top: 1px solid var(--border) }
+}
 dialog .review-action + .review-action { margin-left: 14px }
 .claude:has(.purple) { border-color: #6f58a7; background: #28203f }
 .level { font-size: 11px; line-height: 1.55; font-weight: 530; white-space: nowrap; flex: none; color: var(--accent) }
@@ -237,10 +251,9 @@ dialog .merge-action { margin-top: 16px }
 .review-action .icon { width: 14px; height: 14px }
 .review-action.queued { color: var(--blue) }
 dialog .review-action { margin-top: 16px }
-.association { display: grid; gap: 4px; justify-items: start; text-align: left; font-size: 12px }
+.association { display: grid; gap: 4px; justify-items: start; text-align: left; font-size: 12px; color: var(--muted) }
 .pr-review { display: grid; grid-template-columns: 1fr .92fr 1.13fr; gap: 8px; justify-items: start; align-items: center; font-size: 12px }
 .association .icon { width: 15px; height: 15px }
-.association { color: var(--muted) }
 .association .flex { color: var(--purple); font-weight: 550; gap: 6px; font-size: 13px }
 .association:hover span { color: var(--text) }
 .pagination { padding: 14px var(--pad); border-top: 1px solid var(--line); justify-content: space-between; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums }
@@ -291,6 +304,7 @@ dialog::backdrop { background: #05050cbb; backdrop-filter: blur(5px) }
 body:has(dialog[open]) { overflow: hidden }
 .dismiss { position: absolute; top: 16px; right: 16px }
 #detail:has(.release-notes) { width: min(690px, 100% - 28px) }
+#detail:has(.service-status) { width: min(672px, 100% - 28px) }
 .release-notes { margin-top: 20px; border-top: 1px solid var(--line); overflow-wrap: anywhere; line-height: 1.6; font-size: 14px }
 .release-notes h4 { font-size: 14px; color: var(--soft); margin: 18px 0 6px }
 .release-notes li { margin-bottom: 8px }
@@ -306,14 +320,63 @@ dialog select { height: 44px; font-size: 14px }
 dialog a { font-weight: 550 }
 dialog a .icon { width: 16px }
 .dialog-actions { margin-top: 26px; justify-content: flex-end }
-.pause-controls { margin-top: 12px }
-.pause-controls > .flex { font-size: 13px; justify-content: space-between; padding: 6px 0; border-top: 1px solid var(--line) }
-.pause-controls > .flex:first-of-type { color: var(--purple); font-weight: 650 }
-.pause-controls span { overflow-wrap: anywhere }
-.pause-controls .btn { font-size: 12px; height: 30px; min-width: 90px; padding-inline: 8px }
-.pause-controls .btn:not(:disabled)[aria-label^="Reanudar"] { color: var(--green) }
+.service-tabs {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px;
+  padding: 4px; margin-bottom: 18px; border-radius: 12px;
+  background: var(--inset); border: 1px solid var(--border);
+}
+.service-tab {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  height: 36px; padding: 0 12px; border-radius: 8px; border: 1px solid transparent;
+  font-size: 13.5px; font-weight: 540; color: var(--muted); white-space: nowrap;
+}
+.service-tab:hover { color: var(--text) }
+.service-tab[aria-selected="true"] {
+  background: #27283b; border-color: #3d3e54; color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 3px #0004;
+}
+.tab-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--orange); flex: none }
+.service-panel > p:first-child { margin-top: 0 }
+.service-panel > .fields:first-child { margin-top: 4px }
+.service-panel .settings-status { margin-top: 12px }
+.service-panel .settings-heading:first-child { margin-top: 4px }
+.pause-controls { margin-top: 16px; border-bottom: 1px solid var(--line) }
+.pause-item { padding: 12px 0; border-top: 1px solid var(--line) }
+.pause-row { font-size: 13.5px; justify-content: space-between; gap: 12px }
+.pause-scope { min-width: 0; gap: 10px; flex-wrap: wrap }
+.pause-title { overflow-wrap: anywhere; font-weight: 540 }
+.pause-global .pause-title { color: var(--purple); font-weight: 650 }
+.pause-badge {
+  font-size: 11px; font-weight: 560; padding: 2px 8px; border-radius: 6px;
+  background: #27283b; color: var(--soft); white-space: nowrap;
+}
+.pause-controls .btn { font-size: 12.5px; height: 32px; min-width: 84px; padding-inline: 12px; border-radius: 8px }
+.pause-controls .btn.resume:not(:disabled) {
+  color: var(--green); background: color-mix(in srgb, var(--green) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--green) 40%, var(--border));
+}
+.pause-controls .btn.resume:not(:disabled):hover {
+  background: color-mix(in srgb, var(--green) 20%, var(--panel));
+  border-color: color-mix(in srgb, var(--green) 60%, var(--border));
+  color: var(--green);
+}
+.pause-confirm {
+  margin-top: 12px; padding: 14px 16px; border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--orange) 50%, var(--border));
+  background: color-mix(in srgb, var(--orange) 10%, var(--panel));
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px;
+}
+.pause-confirm p { margin: 0; flex: 1 1 240px; font-size: 13px; color: var(--text); line-height: 1.55 }
+.pause-confirm-actions { gap: 8px; margin-left: auto; flex-shrink: 0 }
+.pause-controls .btn.warn {
+  color: var(--orange); background: color-mix(in srgb, var(--orange) 18%, var(--panel));
+  border-color: color-mix(in srgb, var(--orange) 58%, var(--border)); font-weight: 600;
+}
+.pause-controls .btn.warn:not(:disabled):hover {
+  background: color-mix(in srgb, var(--orange) 28%, var(--panel));
+  border-color: var(--orange); color: #ffd4ae;
+}
 #detail:has(.review-controls) { width: min(672px, 100% - 28px) }
-#detail:has(.review-controls) h2 { margin-bottom: 8px }
 .settings-status { font-size: 12px; flex-wrap: wrap; gap: 5px 14px }
 .settings-status > span:first-child { color: var(--accent); font-weight: 550 }
 .settings-status > span:first-child::before {
@@ -387,6 +450,7 @@ code { color: #c9b7ff; font-size: .98em }
 .input-pr { padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--inset); margin-top: 8px; font-size: 13px }
 .input-pr span { display: block; margin-top: 6px; font-size: 12px }
 dialog .orange { color: var(--orange) }
+dialog .pink { color: var(--pink) }
 #notice { background: #142925; color: var(--green); padding: 13px 40px 13px 16px; border-radius: 12px; position: relative }
 #notice .dismiss { top: 50%; transform: translateY(-50%) }
 #notice.bad { color: var(--orange); background: #302024 }
@@ -425,10 +489,9 @@ dialog .orange { color: var(--orange) }
   .batch-row .project-info strong { font-size: 14px }
   .batch-row .project-icon { width: 32px; height: 32px }
   .outcome { display: flex; flex-direction: row-reverse; align-items: center; gap: 13px }
-  .pr-row { grid-template-columns: minmax(0,1fr) 116px 145px 90px 24px }
+  .pr-row { grid-template-columns: minmax(0,1fr) 116px 145px 90px 24px; row-gap: 8px }
   .pr-row .pr-review { display: flex; grid-area: 2 / 1 / auto / -1; gap: 16px; margin-left: 45px }
   .pr-row.columns .pr-review { display: none }
-  .pr-row { row-gap: 8px }
 }
 @media (max-width: 1080px) {
   .search kbd { display: none }
@@ -473,7 +536,6 @@ dialog .orange { color: var(--orange) }
   .tools { gap: 6px }
   .tools summary { padding: 0 9px }
   .search { width: 168px; gap: 6px }
-  .search kbd { display: none }
   #worker { font-size: 12px }
   .account .quiet { display: none }
   .actions .btn { padding: 0 11px; font-size: 13px }
@@ -490,7 +552,6 @@ dialog .orange { color: var(--orange) }
   :root { --gap: 14px; --pad: 16px }
   .top .wrap { flex-wrap: wrap; height: auto; gap: 0; padding-top: 13px }
   .account .demo, .account .quiet { display: inline-flex }
-  .account .demo { font-size: 9px }
   #worker::after { display: none }
   nav { order: 1; height: 49px; width: 100%; justify-content: space-between; gap: 8px; padding-inline: 2px; margin-top: 5px }
   nav a { gap: 6px }
@@ -618,7 +679,7 @@ dialog .orange { color: var(--orange) }
   dialog h2 { font-size: 20px }
 }
 @media (max-width: 412px) {
-  .tools summary span, .account .quiet, .ci a .icon { display: none }
+  .tools summary span, .ci a .icon { display: none }
   .toolbar { gap: 9px }
   .toolbar h2 { font-size: 15px }
   .switch button { padding-inline: 6px }

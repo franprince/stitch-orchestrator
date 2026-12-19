@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { quota } from "./quota";
-import { Worker, allowed, type Batch } from "./worker";
+import { allowed } from "./candidate";
+import { Worker, type Batch } from "./worker";
 import { Queue, fullName } from "./queue";
 import { classifyReview, inspectionOnly } from "./review-model";
 
@@ -694,6 +695,35 @@ test("when a plan is empty a later eligible repo can use the slot and paused wor
   expect(dispatched).toHaveLength(1);
 });
 
+test("pausing a project frees its slot without losing its batch or refunding quota", async () => {
+  const { worker, configure, dispatched } = projects();
+  configure("limit=6&parallelBatches=1");
+  await worker.tick(repos);
+  const [first] = worker.all();
+  worker.controls.change(
+    new URLSearchParams("action=stop&revision=1&scope=" + first.repo),
+    repos,
+  );
+  expect(worker.budget(repos)).toMatchObject({ activeRepos: [], used: 1 });
+  await worker.tick(repos);
+  expect(worker.budget(repos)).toMatchObject({
+    activeRepos: [repos[1]],
+    used: 2,
+  });
+  expect(worker.findById(first.id)).toEqual(first);
+  worker.controls.change(
+    new URLSearchParams("action=start&revision=2&scope=" + first.repo),
+    repos,
+  );
+  const checked: string[] = [];
+  worker.step = async (b) => {
+    checked.push(b.id);
+  };
+  await worker.tick(repos);
+  expect(checked).toContain(first.id);
+  expect(dispatched).toHaveLength(2);
+});
+
 test("an active step cannot prevent another project from starting or advancing", async () => {
   const { worker, dispatched } = projects();
   await worker.tick([repos[0]]);
@@ -725,4 +755,22 @@ test("concurrency is checked again after planning and the single-PR wait can be 
     [solo.repo],
   );
   expect((await solo.worker.plan(solo.repo))?.items).toHaveLength(1);
+});
+
+test("large UI and test changes get their own review without swallowing another PR", async () => {
+  for (const change of ["files", "lines"]) {
+    const { worker, repo, pulls } = batchQueue(2);
+    pulls[0].created_at = new Date(now - 3600001).toISOString();
+    if (change === "files") {
+      pulls[0].paths = Array.from(
+        { length: 46 },
+        (_, i) => "tests/server/suite" + i + ".test.ts",
+      );
+      pulls[0].changed_files = 46;
+    } else pulls[0].additions = 1350;
+    const plan = await worker.plan(repo);
+    expect(plan?.items.map((i) => i.pr)).toEqual([1]);
+    await worker.launch(plan!);
+    expect(worker.all()[0].review?.model).toBe("opus");
+  }
 });

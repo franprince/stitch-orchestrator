@@ -8,7 +8,8 @@ function latestBatches(history) {
       const key = batch.repo + "/" + pr;
       if (seen.has(key)) return false;
       seen.add(key);
-      return true;
+      // A discarded source must not expose its previous attempt again.
+      return !discardedSource(batch, pr);
     });
     if (items.length)
       rows.push(items.length === batch.items.length ? batch : { ...batch, items });
@@ -16,10 +17,16 @@ function latestBatches(history) {
   return rows;
 }
 
+function discardedSource(batch, pr) {
+  return batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded");
+}
+
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
   if (b.astra === "manual") return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
+  if (b.reassess === "inspection") return "Reevaluación con Astra y Opus. El candidato requiere inspección antes del merge.";
+  if (b.reassess === "manual") return "Reevaluación con Astra · integración con Opus.";
   if (b.astra) return "Resolución con Astra · integración con Opus.";
   if (b.cli || b.cloud) return (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
     (b.integrationSent || b.pr || b.inspected ? "Integración con " + reviewModels[b.review.model] + "." : "Elegí un PR para ver su revisión.");
@@ -47,7 +54,7 @@ function mapNode(kind, phase, name, symbol, caption) {
 function batchMap(b) {
   const { ci, merge } = progress(b);
   const ciStatus = {
-    current: "Validando CI",
+    current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
     waiting: "Sin abrir",
     stopped: b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
@@ -104,7 +111,7 @@ function batchMap(b) {
       control.setAttribute("aria-pressed", String(i === selected));
     const item = b.items[index];
     if (!item) {
-      const count = b.review ? b.review.lines + (b.review.lines === 1 ? " línea" : " líneas") : "Modelo";
+      const count = b.review ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas") : "Modelo";
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }
@@ -125,8 +132,8 @@ function batchMap(b) {
     const { changed, label } = sourceLabel(b, item);
     const level = levels[item.classification?.level || "unknown"][0];
     const size = item.classification
-      ? item.classification.lines + (item.classification.lines === 1 ? " línea" : " líneas")
-      : item.files + (item.files === 1 ? " archivo" : " archivos");
+      ? item.classification.lines + " " + plural(item.classification.lines, "línea", "líneas")
+      : item.files + " " + plural(item.files, "archivo", "archivos");
     const control = button(
       "map-pr" + (changed ? " stale" : ""),
       "Seguir PR #" + item.pr + " · " + label + " · " + level + " · " + size,
