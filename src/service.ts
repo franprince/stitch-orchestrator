@@ -175,6 +175,7 @@ if (cmd === "release") {
     clearTimeout(timer);
     void run();
   };
+  worker.onWake = () => panel.wake();
   async function run() {
     running = true;
     let delay = 120_000;

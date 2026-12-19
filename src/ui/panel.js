@@ -617,12 +617,15 @@ const titleFor = () =>
 const overview = () => !["#prs", "#releases", "#loops"].includes(section());
 const emptySummary = { open: 0, unassigned: 0, integrated: 0, onHold: 0, integratedBatches: 0 };
 let page = 0;
+let listPages = 1;
 let category = "";
 let loose = false;
 let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
 let listSeq = 0;
+let committedListSeq = 0;
+let committedListState = null;
 let searchTimer = null;
 let detailAbort = null;
 let detailSeq = 0;
@@ -1400,25 +1403,34 @@ function renderListPage(groups, result, filtered, unassigned) {
   }
   $("processing").hidden = integrated || groups;
   $("batch-capacity").hidden = !groups || !data.turns?.length;
+  const size = result.pageSize || (groups ? 6 : 10);
+  const total = result.total;
+  const pages = Math.max(1, result.pages || Math.ceil(total / size));
+  listPages = pages;
+  const nextPage = Math.max(0, Math.min(result.page ?? page, pages - 1));
+  if (nextPage !== page) {
+    page = nextPage;
+    syncUrl();
+  }
+  const unblockBtn = $("unblock");
   if (!integrated) {
     if (!groups) processingOptions(result.processingCounts, false);
     const targets = result.unblockTargets || [];
     const count = result.unblockCount ?? targets.length;
-    const button = $("unblock");
-    button.hidden = !count;
-    button.disabled = false;
-    button.lastElementChild.textContent = count;
+    unblockBtn.hidden = !count;
+    unblockBtn.disabled = false;
+    unblockBtn.lastElementChild.textContent = count;
     const seq = listSeq;
     const url = buildListUrl(groups);
-    button.onclick = async () => {
-      if (seq !== listSeq || buildListUrl(groups) !== url) return;
+    unblockBtn.onclick = async () => {
+      if (listAbort || seq !== committedListSeq || buildListUrl(groups) !== url) return;
       if (targets.length) return unblockDialog(targets);
-      button.disabled = true;
+      unblockBtn.disabled = true;
       try {
         const full = await fetchListPage(url + "&targets=1", AbortSignal.timeout(15000));
         if (
           !full ||
-          seq !== listSeq ||
+          seq !== committedListSeq ||
           buildListUrl(groups) !== url ||
           document.querySelector("dialog[open]")
         )
@@ -1426,19 +1438,16 @@ function renderListPage(groups, result, filtered, unassigned) {
         if (full.unblockTargets?.length) unblockDialog(full.unblockTargets);
         else void displayList();
       } catch {
-        if (seq === listSeq) notice("No se pudieron cargar los PRs. Intentá de nuevo.", true);
+        if (seq === committedListSeq)
+          notice("No se pudieron cargar los PRs. Intentá de nuevo.", true);
       } finally {
-        if (seq === listSeq) button.disabled = false;
+        if (seq === committedListSeq) unblockBtn.disabled = false;
       }
     };
-  }
-  const size = result.pageSize || (groups ? 6 : 10);
-  const total = result.total;
-  const pages = Math.max(1, result.pages || Math.ceil(total / size));
-  const nextPage = Math.min(result.page ?? page, pages - 1);
-  if (nextPage !== page) {
-    page = nextPage;
-    syncUrl();
+  } else {
+    unblockBtn.hidden = true;
+    unblockBtn.disabled = false;
+    unblockBtn.onclick = null;
   }
   const start = page * size;
   const headers = groups
@@ -1486,22 +1495,42 @@ function renderListPage(groups, result, filtered, unassigned) {
   $("page").textContent = page + 1 + " / " + pages;
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
-}
-async function fetchListPage(url, signal) {
-  const res = await fetch(url, { cache: "no-store", signal });
-  if (res.status === 401) {
-    location.replace("/dashboard");
-    return null;
+  committedListSeq = listSeq;
+  if (pendingListState) {
+    committedListState = {
+      ...pendingListState,
+      page,
+      pages,
+      unblockHidden: unblockBtn.hidden,
+    };
   }
-  if (!res.ok) throw Error();
-  return res.json();
 }
-async function displayList(prefetched) {
-  const groups = overview() && !loose;
-  const integrated = location.hash === integratedHash;
+let pendingListState = null;
+function applyListState(state) {
+  if (state.hash !== location.hash)
+    history.replaceState(null, "", "/dashboard" + location.search + state.hash);
+  page = state.page;
+  listPages = state.pages;
+  loose = state.loose;
+  category = state.category;
+  processingFilter = state.processingFilter;
+  const repoEl = $("repo");
+  if (repoEl.value !== state.repo) {
+    repoEl.value = state.repo;
+    $("repo-label").textContent = state.repo || "Todos los proyectos";
+  }
+  $("search").value = state.search;
+  $("order").value = state.order;
+  for (const id of filterKeys) $(id).value = state.filters[id] || "";
+  updatePressed();
+}
+function syncListToolbar(groups, integrated, unassigned) {
   const search = $("search");
+  const order = $("order");
+  const stateEl = $("state");
+  const modelEl = $("model");
+  const verdictEl = $("verdict");
   search.placeholder = groups || integrated ? "Buscar PR o lote" : "Buscar PR o motivo";
-  const unassigned = currentSummary().unassigned;
   $("loose-count").textContent = unassigned;
   if (overview()) renderSummary();
   $("modes").hidden = !overview();
@@ -1512,12 +1541,10 @@ async function displayList(prefetched) {
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
   const repo = $("repo").value;
-  const stateSelect = $("state");
-  $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
-  stateSelect.parentElement.hidden = $("eligibility").parentElement.hidden = integrated;
-  stateSelect.querySelector('[value="closed"]').hidden = loose;
-  const orderSelect = $("order");
-  $("order-label").textContent = orderSelect.selectedOptions[0].text;
+  modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
+  stateEl.parentElement.hidden = $("eligibility").parentElement.hidden = integrated;
+  stateEl.querySelector('[value="closed"]').hidden = loose;
+  $("order-label").textContent = order.selectedOptions[0].text;
   $("search-clear").hidden = !search.value;
   const chips = [];
   const activeUrlFilters = [];
@@ -1533,17 +1560,20 @@ async function displayList(prefetched) {
       }),
     );
   }
+  const known = { state: stateEl, model: modelEl, verdict: verdictEl };
+  const filters = {};
   for (const id of filterKeys) {
-    const select = $(id);
-    if (!select.value) continue;
+    const control = known[id] || $(id);
+    filters[id] = control.value;
+    if (!control.value) continue;
     if (visibleFilterControl(id, groups, integrated)) {
       popoverFilterCount++;
-      activeUrlFilters.push([id, select.value]);
+      activeUrlFilters.push([id, control.value]);
     }
-    const label = filterNames[id] + ": " + select.selectedOptions[0].text;
+    const label = filterNames[id] + ": " + control.selectedOptions[0].text;
     chips.push(
       filterChip(label, () => {
-        $(id).value = "";
+        control.value = "";
         page = 0;
         displayList();
       }),
@@ -1565,8 +1595,38 @@ async function displayList(prefetched) {
   $("filters-label").textContent = popoverFilterCount
     ? "Filtros (" + popoverFilterCount + ")"
     : "Filtros";
-  const filtered = chips.length > 0;
-  syncUrl({ repo, q: search.value.trim(), order: orderSelect.value, filters: activeUrlFilters });
+  syncUrl({ repo, q: search.value.trim(), order: order.value, filters: activeUrlFilters });
+  return {
+    filtered: chips.length > 0,
+    state: {
+      hash: location.hash,
+      page,
+      pages: listPages,
+      loose,
+      category,
+      processingFilter,
+      repo,
+      search: search.value,
+      order: order.value,
+      filters,
+    },
+  };
+}
+async function fetchListPage(url, signal) {
+  const res = await fetch(url, { cache: "no-store", signal });
+  if (res.status === 401) {
+    location.replace("/dashboard");
+    return null;
+  }
+  if (!res.ok) throw Error();
+  return res.json();
+}
+async function displayList(prefetched) {
+  const groups = overview() && !loose;
+  const integrated = location.hash === integratedHash;
+  const unassigned = currentSummary().unassigned;
+  const { filtered, state: attemptedState } = syncListToolbar(groups, integrated, unassigned);
+  pendingListState = attemptedState;
 
   const listUrl = buildListUrl(groups);
   const validPrefetched =
@@ -1583,32 +1643,70 @@ async function displayList(prefetched) {
     listAbort = null;
   }
   const seq = ++listSeq;
-  $("unblock").hidden = true;
-  $("unblock").onclick = null;
+  const listEl = $("list");
   if (validPrefetched) {
+    listEl.removeAttribute("aria-busy");
     renderListPage(groups, validPrefetched, filtered, unassigned);
     return;
   }
   if (canUseSnapshotList(groups)) {
+    listEl.removeAttribute("aria-busy");
     renderListPage(groups, snapshotListPage(groups), filtered, unassigned);
     return;
   }
   const controller = new AbortController();
   listAbort = controller;
+  const prevBtn = $("prev");
+  const nextBtn = $("next");
+  const unblockBtn = $("unblock");
+  prevBtn.disabled = true;
+  nextBtn.disabled = true;
+  unblockBtn.disabled = true;
+  listEl.setAttribute("aria-busy", "true");
   try {
     const result = await fetchListPage(listUrl, controller.signal);
-    if (!result || seq !== listSeq) return;
+    if (!result || seq !== listSeq || attemptedState.hash !== location.hash) return;
+    pendingListState = attemptedState;
     renderListPage(groups, result, filtered, unassigned);
-    if ($("notice").dataset.sync) {
-      $("notice").hidden = true;
-      delete $("notice").dataset.sync;
+    const noticeEl = $("notice");
+    if (noticeEl.dataset.sync) {
+      noticeEl.hidden = true;
+      noticeEl.querySelector(".notice-action")?.remove();
+      delete noticeEl.dataset.sync;
     }
   } catch (err) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
-    notice("No se pudo actualizar la lista. Se muestran los últimos datos disponibles.", true);
+    if (attemptedState.hash !== location.hash) return;
+    if (committedListState) {
+      applyListState(committedListState);
+      if (
+        committedListState.repo !== attemptedState.repo ||
+        committedListState.hash !== attemptedState.hash
+      )
+        display(undefined, true);
+      syncListToolbar(
+        overview() && !loose,
+        location.hash === integratedHash,
+        currentSummary().unassigned,
+      );
+      unblockBtn.hidden = committedListState.unblockHidden;
+    }
+    prevBtn.disabled = page === 0;
+    nextBtn.disabled = page + 1 >= listPages;
+    unblockBtn.disabled = false;
+    notice("No se pudo actualizar la lista. Se muestran los últimos datos disponibles.", true, {
+      label: "Reintentar",
+      onClick: () => {
+        if (seq !== listSeq || location.hash !== (committedListState ?? attemptedState).hash)
+          return;
+        applyListState(attemptedState);
+        display();
+      },
+    });
     $("notice").dataset.sync = "error";
   } finally {
     if (listAbort === controller) listAbort = null;
+    if (!listAbort) listEl.removeAttribute("aria-busy");
   }
 }
 
@@ -1619,6 +1717,7 @@ function abortReleaseNotes() {
 }
 function showDetail(title, ...content) {
   abortReleaseNotes();
+  $("detail-content").removeAttribute("aria-busy");
   const heading = el("h2", "", title);
   heading.id = "detail-title";
   heading.tabIndex = -1;
@@ -1848,10 +1947,19 @@ function renderBatchDetail(detail) {
 }
 async function batchDetail(batchOrId) {
   const id = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
+  const title =
+    typeof batchOrId === "object" && batchOrId?.started
+      ? "Lote " + id.slice(0, 7) + " · " + ago(batchOrId.started)
+      : "Lote " + id.slice(0, 7);
   if (detailAbort) detailAbort.abort();
   const controller = new AbortController();
   detailAbort = controller;
   const seq = ++detailSeq;
+  showDetail(
+    title,
+    div("detail-loading flex", span("spinner"), span("", "Cargando detalle del lote…")),
+  );
+  $("detail-content").setAttribute("aria-busy", "true");
   let detail = null;
   try {
     const res = await fetch("/dashboard/batch?" + new URLSearchParams({ id }), {
@@ -1874,6 +1982,7 @@ async function batchDetail(batchOrId) {
     }
   } finally {
     if (detailAbort === controller) detailAbort = null;
+    if (!detailAbort) $("detail-content").removeAttribute("aria-busy");
   }
   if (seq !== detailSeq || !detail) return;
   try {
@@ -2399,6 +2508,11 @@ async function prDetail(r) {
   const controller = new AbortController();
   detailAbort = controller;
   const seq = ++detailSeq;
+  showDetail(
+    r.repo + " #" + r.num,
+    div("detail-loading flex", span("spinner"), span("", "Cargando detalle del PR…")),
+  );
+  $("detail-content").setAttribute("aria-busy", "true");
   try {
     const res = await fetch(
       "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
@@ -2417,6 +2531,7 @@ async function prDetail(r) {
     renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
   } finally {
     if (detailAbort === controller) detailAbort = null;
+    if (!detailAbort) $("detail-content").removeAttribute("aria-busy");
   }
 }
 async function releaseNotes(x, target) {
@@ -2708,27 +2823,40 @@ function workerForm(className, action = "/dashboard/worker") {
 function pauseControls() {
   const form = workerForm("pause-controls");
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
+  const limitInput = data.quota
+    ? Object.assign(el("input"), {
+        type: "hidden",
+        name: "limit",
+        value: data.quota.limit,
+        disabled: true,
+      })
+    : null;
   form.append(action);
+  if (limitInput) form.append(limitInput);
   const closeConfirmations = () => {
     for (const box of form.querySelectorAll(".pause-confirm")) box.hidden = true;
     for (const btn of form.querySelectorAll(".pause-trigger")) btn.hidden = false;
   };
-  for (const repo of ["*", ...data.prRepos]) {
-    const paused = data.stopped.includes(repo);
-    const loopOnly = repo !== "*" && outsideWorker(repo);
-    const title = repo === "*" ? "Orquestador completo" : repo + (loopOnly ? " · Loops y PRs" : "");
-    const disabled = repo !== "*" && stopped("*");
-    const row = div(repo === "*" ? "pause-item pause-global" : "pause-item");
+  const appendRow = ({
+    title,
+    paused,
+    disabled,
+    global = false,
+    summary,
+    submitProps,
+    resumeTitle,
+  }) => {
+    const row = div(global ? "pause-item pause-global" : "pause-item");
     const labelWrap = div("pause-scope flex", span("pause-title", title));
     if (paused) labelWrap.append(span("pause-badge", "En pausa"));
     const header = div("pause-row flex", labelWrap);
     if (paused) {
       const resume = Object.assign(el("button", "btn resume", "Reanudar"), {
         type: "submit",
-        name: "scope",
-        value: repo,
         disabled,
       });
+      submitProps(resume, "resume");
+      if (disabled && resumeTitle) resume.title = resumeTitle;
       resume.setAttribute("aria-label", "Reanudar " + title);
       header.append(resume);
       row.append(header);
@@ -2738,22 +2866,11 @@ function pauseControls() {
         disabled,
       });
       trigger.setAttribute("aria-label", "Pausar " + title);
-      const summary =
-        repo === "*"
-          ? "¿Pausar todo el orquestador? Se detendrán sincronización, revisiones, merges, releases y avisos a Stitch."
-          : loopOnly
-            ? "¿Pausar " +
-              title +
-              "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
-            : "¿Pausar " +
-              repo +
-              "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
       const cancel = Object.assign(el("button", "btn", "Cancelar"), { type: "button" });
       const confirm = Object.assign(el("button", "btn warn", "Confirmar pausa"), {
         type: "submit",
-        name: "scope",
-        value: repo,
       });
+      submitProps(confirm, "pause");
       confirm.setAttribute("aria-label", "Confirmar pausa de " + title);
       const confirmBox = div(
         "pause-confirm",
@@ -2776,12 +2893,60 @@ function pauseControls() {
       row.append(header, confirmBox);
     }
     form.append(row);
+  };
+  const appendRepoRow = (repo) => {
+    const paused = data.stopped.includes(repo);
+    const loopOnly = repo !== "*" && outsideWorker(repo);
+    const title = repo === "*" ? "Orquestador completo" : repo + (loopOnly ? " · Loops y PRs" : "");
+    const summary =
+      repo === "*"
+        ? "¿Pausar todo el orquestador? Se detendrán sincronización, revisiones, merges, releases y avisos a Stitch."
+        : loopOnly
+          ? "¿Pausar " +
+            title +
+            "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
+          : "¿Pausar " +
+            repo +
+            "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
+    appendRow({
+      title,
+      paused,
+      disabled: repo !== "*" && stopped("*"),
+      global: repo === "*",
+      summary,
+      submitProps: (btn) => {
+        btn.name = "scope";
+        btn.value = repo;
+      },
+    });
+  };
+  appendRepoRow("*");
+  if (data.quota) {
+    appendRow({
+      title: "Revisiones de PRs",
+      paused: Boolean(data.quota.paused),
+      disabled: stopped("*"),
+      summary:
+        "¿Pausar las revisiones de PRs? Los lotes en curso, la sincronización y las releases continúan.",
+      resumeTitle: "Primero reanudá el orquestador",
+      submitProps: (btn, mode) => {
+        btn.dataset.action = mode;
+      },
+    });
   }
+  for (const repo of data.prRepos) appendRepoRow(repo);
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!event.submitter?.value) return;
-    action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
-    void submitMutation(form, event.submitter, "worker");
+    const submitter = event.submitter;
+    if (!submitter) return;
+    if (submitter.dataset.action === "pause" || submitter.dataset.action === "resume") {
+      action.value = submitter.dataset.action;
+      if (limitInput) limitInput.disabled = action.value !== "resume";
+    } else if (submitter.value) {
+      action.value = data.stopped.includes(submitter.value) ? "start" : "stop";
+      if (limitInput) limitInput.disabled = true;
+    } else return;
+    void submitMutation(form, submitter, "worker");
   };
   return form;
 }
@@ -2794,7 +2959,7 @@ function settingsGroup(label, summary, ...content) {
   );
 }
 function reviewControls() {
-  const { limit, caps, counts, used, paused, ranges, activeRepos, nextAt } = data.quota;
+  const { limit, caps, counts, used, ranges, activeRepos, nextAt } = data.quota;
   const loops = data.loopCapacity;
   const form = workerForm("review-controls", "/dashboard/worker" + location.hash);
   const setting = (name, title, unit, detail) => {
@@ -2921,22 +3086,14 @@ function reviewControls() {
     ),
   );
   if (nextAt) quota.append(el("p", "orange", "Próximo cupo · " + date(nextAt)));
-  const submit = (value, label, primary = false) =>
-    Object.assign(el("button", primary ? "btn primary" : "btn", label), {
+  const actions = div(
+    "dialog-actions flex",
+    Object.assign(el("button", "btn primary", "Guardar cambios"), {
       type: "submit",
       name: "action",
-      value,
-      formNoValidate: value === "pause",
-    });
-  const actions = div("dialog-actions flex", submit("save", "Guardar cambios", !paused));
-  if (paused) {
-    const resume = submit("resume", "Guardar y reanudar", true);
-    if (stopped("*")) {
-      resume.disabled = true;
-      resume.title = "Primero reanudá el orquestador";
-    }
-    actions.append(resume);
-  } else actions.append(submit("pause", "Pausar revisiones"));
+      value: "save",
+    }),
+  );
   form.append(quota, actions);
   form.onsubmit = (event) => {
     event.preventDefault();
@@ -2998,13 +3155,15 @@ function syncStatusList() {
     }),
   );
 }
-function healthDetail(feedback = null) {
+function healthDetail(options = {}) {
+  const { feedback = null, tab = null } = options && typeof options === "object" ? options : {};
   const activeTab = $("detail").open
     ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
     : null;
-  const status = feedback
-    ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
-    : [];
+  const status =
+    feedback && typeof feedback.message === "string" && feedback.message.trim()
+      ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
+      : [];
   const onboarding = onboardingEntries();
   const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
   const alert = onboarding.some(([, info]) => info.error);
@@ -3078,15 +3237,17 @@ function healthDetail(feedback = null) {
     { id: "pause", label: "Pausa", alert: false, content: pausePanel },
   ];
   const initial =
-    activeTab && tabs.some((tab) => tab.id === activeTab)
-      ? activeTab
-      : !data.worker.healthy || hasSyncError
-        ? "status"
-        : data.stopped?.length
-          ? "pause"
-          : data.quota?.paused || data.quota?.remaining === 0
-            ? "limits"
-            : "status";
+    typeof tab === "string" && tabs.some((entry) => entry.id === tab)
+      ? tab
+      : activeTab && tabs.some((entry) => entry.id === activeTab)
+        ? activeTab
+        : !data.worker.healthy || hasSyncError
+          ? "status"
+          : data.stopped?.length || data.quota?.paused
+            ? "pause"
+            : data.quota?.remaining === 0
+              ? "limits"
+              : "status";
   const tablist = div("service-tabs");
   tablist.setAttribute("role", "tablist");
   tablist.setAttribute("aria-label", "Secciones del estado del servicio");
@@ -3106,26 +3267,26 @@ function healthDetail(feedback = null) {
       for (const btn of pauseRoot.querySelectorAll(".pause-trigger")) btn.hidden = false;
     }
   };
-  for (const tab of tabs) {
-    const btn = el("button", "service-tab", span("", tab.label));
+  for (const entry of tabs) {
+    const btn = el("button", "service-tab", span("", entry.label));
     btn.type = "button";
-    btn.id = "service-tab-" + tab.id;
-    btn.dataset.tab = tab.id;
+    btn.id = "service-tab-" + entry.id;
+    btn.dataset.tab = entry.id;
     btn.setAttribute("role", "tab");
-    btn.setAttribute("aria-controls", "service-panel-" + tab.id);
-    if (tab.alert) {
+    btn.setAttribute("aria-controls", "service-panel-" + entry.id);
+    if (entry.alert) {
       const dot = span("tab-dot");
       dot.setAttribute("aria-label", "Alerta de alta");
       btn.append(dot);
     }
-    btn.onclick = () => selectTab(tab.id);
+    btn.onclick = () => selectTab(entry.id);
     buttons.push(btn);
     tablist.append(btn);
-    const panel = div("service-panel", ...tab.content);
-    panel.id = "service-panel-" + tab.id;
+    const panel = div("service-panel", ...entry.content);
+    panel.id = "service-panel-" + entry.id;
     panel.setAttribute("role", "tabpanel");
     panel.setAttribute("aria-labelledby", btn.id);
-    panels.set(tab.id, panel);
+    panels.set(entry.id, panel);
   }
   tablist.onkeydown = (event) => {
     const index = buttons.indexOf(event.target.closest('[role="tab"]'));
@@ -3218,7 +3379,7 @@ function showStatus(repos = visibleRepos()) {
   );
   $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
-function display(prefetchedList) {
+function display(prefetchedList, keepList = false) {
   $("batch-rule").textContent = batchRule();
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
@@ -3266,7 +3427,7 @@ function display(prefetchedList) {
   } else if (!releases) {
     if (!overview()) metrics();
     if (overview() && data.turns?.length) renderTurns();
-    void displayList(prefetchedList);
+    if (!keepList) void displayList(prefetchedList);
   } else {
     syncUrl();
   }
@@ -3368,7 +3529,7 @@ async function submitMutation(form, submitter, kind) {
       const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
       notice(message, true);
       if (kind === "worker" && form.isConnected && $("detail").open) {
-        healthDetail({ message, bad: true });
+        healthDetail({ feedback: { message, bad: true } });
       }
       if (kind === "release" && currentRelease()) {
         restoreReleaseTarget(body.get("repo"));
@@ -3393,7 +3554,7 @@ async function submitMutation(form, submitter, kind) {
           (result.outcome === "ok" ? "" : "No se pudieron guardar los cambios. Intentá de nuevo."),
       );
       if (feedback) notice(feedback.message, feedback.bad);
-      if (form.isConnected && $("detail").open) healthDetail(feedback);
+      if (form.isConnected && $("detail").open) healthDetail({ feedback });
       return;
     }
     if (payload?.result === "queued" || payload?.result === "busy") {
@@ -3416,7 +3577,7 @@ async function submitMutation(form, submitter, kind) {
     const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
     notice(message, true);
     if (kind === "worker" && form.isConnected && $("detail").open)
-      healthDetail({ message, bad: true });
+      healthDetail({ feedback: { message, bad: true } });
     if (kind === "release" && currentRelease()) $("warning").textContent = message;
   } finally {
     delete form.dataset.busy;
@@ -3552,6 +3713,7 @@ $("detail").onclose = () => {
     detailAbort.abort();
     detailAbort = null;
   }
+  $("detail-content").removeAttribute("aria-busy");
 };
 for (const b of document.querySelectorAll("dialog .dismiss"))
   b.onclick = () => b.closest("dialog").close();
@@ -3645,8 +3807,11 @@ for (const id of filterKeys)
     displayList();
   };
 function paginate(step) {
-  page += step;
-  displayList();
+  if (listAbort) return;
+  const target = Math.max(0, Math.min(page + step, Math.max(0, listPages - 1)));
+  if (target === page) return;
+  page = target;
+  void displayList();
   if ($("workspace").getBoundingClientRect().top < 0)
     $("workspace").scrollIntoView({ block: "start" });
 }

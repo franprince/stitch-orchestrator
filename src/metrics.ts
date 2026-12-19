@@ -285,6 +285,22 @@ function primarySummary(batch: Batch, pr: number) {
     validation: result.validation?.verdict,
   };
 }
+const repoSyncConcurrency = 4;
+const moreFilesConcurrency = 4;
+
+async function runBounded<T>(items: T[], limit: number, task: (item: T) => Promise<void>) {
+  if (!items.length) return;
+  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+  let next = 0;
+  const workers = Array.from({ length: width }, async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await task(item);
+    }
+  });
+  await Promise.all(workers);
+}
+
 export class Metrics {
   constructor(public db: Database) {
     db.run(`
@@ -293,6 +309,9 @@ export class Metrics {
         ON metrics(repo, json_extract(data, '$.updated') DESC);
       CREATE INDEX IF NOT EXISTS idx_metrics_updated
         ON metrics(json_extract(data, '$.updated') DESC);
+      CREATE INDEX IF NOT EXISTS idx_metrics_repo_open
+        ON metrics(repo, num)
+        WHERE json_extract(data, '$.state') = 'OPEN';
       CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
       CREATE TABLE IF NOT EXISTS sync_status(repo TEXT PRIMARY KEY,state TEXT NOT NULL,stamp TEXT NOT NULL,error TEXT);
     `);
@@ -464,28 +483,49 @@ export class Metrics {
       }
       // Fetch the tail only for open, in-scope PRs. Never combine metadata
       // from different revisions, or treat a truncated list as reviewable.
-      for (const p of pending.values()) {
+      const moreFilesPRs = [...pending.values()].filter((p) => {
         const files = p.files;
-        if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles) continue;
+        return (
+          p.state === "OPEN" &&
+          !!files &&
+          files.totalCount <= maxSourceFiles &&
+          !!files.pageInfo?.hasNextPage &&
+          !!files.pageInfo.endCursor &&
+          files.nodes.length < files.totalCount
+        );
+      });
+      let moreFilesError: unknown;
+      let hasMoreFilesError = false;
+      await runBounded(moreFilesPRs, moreFilesConcurrency, async (p) => {
+        const files = p.files;
         let page = files.pageInfo;
-        while (page?.hasNextPage && page.endCursor && files.nodes.length < files.totalCount) {
-          if (pauseIfStopped()) return;
-          const { pullRequest: next } = await graphql(moreFiles, {
-            num: p.number,
-            cursor: page.endCursor,
-          });
-          if (
-            !next ||
-            next.headRefOid !== p.headRefOid ||
-            next.baseRefOid !== p.baseRefOid ||
-            next.files?.totalCount !== files.totalCount ||
-            !next.files.nodes?.length
-          )
-            break;
-          files.nodes.push(...next.files.nodes);
-          page = next.files.pageInfo;
+        try {
+          while (page?.hasNextPage && page.endCursor && files.nodes.length < files.totalCount) {
+            if (hasMoreFilesError || stopped(repo)) return;
+            const { pullRequest: next } = await graphql(moreFiles, {
+              num: p.number,
+              cursor: page.endCursor,
+            });
+            if (hasMoreFilesError || stopped(repo)) return;
+            if (
+              !next ||
+              next.headRefOid !== p.headRefOid ||
+              next.baseRefOid !== p.baseRefOid ||
+              next.files?.totalCount !== files.totalCount ||
+              !next.files.nodes?.length
+            )
+              break;
+            files.nodes.push(...next.files.nodes);
+            page = next.files.pageInfo;
+          }
+        } catch (error) {
+          if (!hasMoreFilesError) {
+            hasMoreFilesError = true;
+            moreFilesError = error;
+          }
         }
-      }
+      });
+      if (hasMoreFilesError) throw moreFilesError;
       if (pauseIfStopped()) return;
       const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
       let written = 0;
@@ -519,13 +559,18 @@ export class Metrics {
       throw error;
     }
   }
-  async poll(repos: Repo[], stopped: (r: Repo) => boolean = () => false) {
-    for (const r of repos)
+  async poll(
+    repos: Repo[],
+    stopped: (r: Repo) => boolean = () => false,
+    request: typeof fetch = fetch,
+  ) {
+    await runBounded(repos, repoSyncConcurrency, async (r) => {
       try {
-        await this.sync(r, fetch, stopped);
+        await this.sync(r, request, stopped);
       } catch (error) {
         console.error("Dashboard sync failed", r, sanitizeSyncError(error));
       }
-    setTimeout(() => void this.poll(repos, stopped), 300000);
+    });
+    setTimeout(() => void this.poll(repos, stopped, request), 300000);
   }
 }
