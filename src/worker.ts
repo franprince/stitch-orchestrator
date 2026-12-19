@@ -580,7 +580,7 @@ export class Worker {
   findPendingFeedback(repos: Repo[]) {
     const filter = repoFilter(repos, "b.data");
     if (!filter) return [];
-    this.q.db.exec(
+    this.q.db.run(
       "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
     );
     return parseBatches(

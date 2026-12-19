@@ -1,4 +1,13 @@
 // Keep edits local to this dialog. A preview never changes the worker.
+function postSelector(body) {
+  return postForm("/dashboard/selector", body, {
+    timeoutMs: 15000,
+    staleStatuses: [400, 409],
+    // A delayed preview can echo a token from before a more recent save.
+    autoRotateCsrf: body.get("action") === "save",
+  });
+}
+
 function selectorDetail() {
   const projects = data.selectors;
   const projectSelect = el("select");
@@ -126,7 +135,7 @@ function selectorDetail() {
       event.preventDefault();
       const action = event.submitter?.value || "preview";
       const body = new URLSearchParams(new FormData(form));
-      for (const [name, value] of Object.entries({ repo, mode, revision, action, csrf: data.csrf }))
+      for (const [name, value] of Object.entries({ repo, mode, revision, action }))
         body.set(name, value);
       const fields = [projectSelect, ...form.elements];
       for (const input of fields) input.disabled = true;
@@ -134,16 +143,16 @@ function selectorDetail() {
       let message,
         error = false;
       try {
-        const response = await fetch("/dashboard/selector", {
-          method: "POST",
-          body,
-          signal: AbortSignal.timeout(15000),
-        });
-        if (response.status === 403) return location.reload();
-        if (response.status === 409) message = "La configuración cambió. Actualizá el panel antes de guardar.";
-        if (response.status === 400) message = "Revisá los modelos y los umbrales disponibles.";
-        if (!response.ok) throw Error();
-        const result = await response.json();
+        const response = await postSelector(body);
+        if (response.reloaded) return;
+        if (response.stale) {
+          error = true;
+          message = response.status === 409
+            ? "La configuración cambió. Actualizá el panel antes de guardar."
+            : "Revisá los modelos y los umbrales disponibles.";
+          return;
+        }
+        const result = response.data;
         if (result.result === "preview") {
           const { opus, sonnet, changed, forced } = result.counts;
           const total = opus + sonnet;
@@ -162,8 +171,6 @@ function selectorDetail() {
               "."
             : "Todavía no hay lotes de este proyecto para simular.";
         } else {
-          data.csrf = result.csrf;
-          for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = data.csrf;
           Object.assign(item, result.selector);
           if (form.isConnected) {
             renderSelector();
