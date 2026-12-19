@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
+import { ownRepo } from "./loop-api";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
@@ -153,6 +154,89 @@ function fixture(manual: number[] = []) {
   }
   return { panel, worker, calls, writes, client, row, run, task, save };
 }
+
+test("bulk Codex requests use the filtered revisions and never enqueue merges or retries", async () => {
+  const { panel, worker, client, calls, run, writes } = fixture();
+  panel.repos = [...panel.repos, ownRepo];
+  function save(num: number, changes = {}) {
+    worker.q.db.run("INSERT OR REPLACE INTO metrics VALUES (?,?,?)", [
+      ownRepo,
+      num,
+      JSON.stringify({
+        repo: ownRepo,
+        num,
+        title: "Manual " + num,
+        sha: sha(num),
+        state: "OPEN",
+        base: "develop",
+        updated: "2026-12-18",
+        ...changes,
+      }),
+    ]);
+  }
+  for (const num of [21, 22, 23, 24, 25]) save(num);
+  save(26, { draft: true });
+  save(27, { codexReview: "CLEAN" });
+  save(28, { base: "main" });
+  save(29, { rejected: true });
+  save(30, { conflict: true });
+  const params = new URLSearchParams({ repo: ownRepo, processing: "manual", pageSize: "1" });
+  expect(panel.listPRs(params)).toMatchObject({ unblockCount: 5, unblockTargets: [] });
+  params.set("targets", "1");
+  const targets = () => panel.listPRs(params).unblockTargets.sort((a, b) => a.num - b.num);
+  const rows = targets();
+  expect(rows.map((r) => r.num)).toEqual([21, 22, 23, 24, 25]);
+  expect(rows.every(client.canUnblock)).toBeTrue();
+  const tasks = rows.map((r) => client.unblockTask(r, "discard"));
+  expect(tasks.every((t) => t.action === "codex")).toBeTrue();
+
+  const request = new URLSearchParams({ repo: ownRepo, pr: "21", sha: sha(21), action: "codex" });
+  for (const confirm of ["", "close", "branch", "develop"]) {
+    request.set("confirm", confirm);
+    expect(await panel.orchestratorAction("review", request, () => true)).toEqual({
+      result: "invalid",
+    });
+  }
+
+  const posted: number[] = [];
+  panel.codex.client = (num) => async (path, method, body) => {
+    if (method === "POST") {
+      expect(path).toBe("issues/" + num + "/comments");
+      expect(body).toEqual({ body: "@codex review" });
+      posted.push(num);
+      if (num === 24) throw Error("lost reply");
+      return { id: 100 + num, body: "@codex review" };
+    }
+    if (path !== "pulls/" + num) return [];
+    return {
+      number: num,
+      state: "open",
+      draft: false,
+      labels: [],
+      merged: false,
+      base: { ref: "develop" },
+      mergeable: num !== 22,
+      head: { ref: "stitch/demo", sha: sha(num), repo: { full_name: fullName(ownRepo) } },
+    };
+  };
+  save(23, { sha: sha(123) });
+  const results = await run(tasks);
+  expect(calls).toEqual(["codex/21", "codex/22", "codex/23", "codex/24", "codex/25"]);
+  expect([...results.values()].map((s) => s.result)).toEqual([
+    "sent",
+    "blocked",
+    "error",
+    "unknown",
+    "sent",
+  ]);
+  expect(posted).toEqual([21, 24, 25]);
+  expect(targets().map((r) => r.num)).toEqual([22, 23]);
+  await run([tasks[0], tasks[3]]);
+  expect(posted).toEqual([21, 24, 25]);
+  expect(writes).toEqual([]);
+  expect(worker.requests.pending(ownRepo)).toEqual([]);
+  expect(worker.all().some((b) => b.repo === ownRepo)).toBeFalse();
+});
 
 test("bulk reassessment keeps manual PRs separate from discard and skips newly conflicting heads", async () => {
   const { calls, client, run, row, save, task, worker, writes } = fixture([12, 14]);

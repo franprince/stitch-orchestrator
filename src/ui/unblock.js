@@ -10,12 +10,15 @@ function canUnblock(r) {
   // A conflict needs a new head before a review can address the right diff.
   if (r.conflict)
     return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result);
+  if (r.reviewAction?.kind === "codex") return r.reviewAction.status === "ready";
   if (r.resolution?.status === "manual") return !r.resolution.stopped && !r.resolution.astra;
   return r.resolution?.status === "blocked" && !r.resolution.stopped;
 }
 
 function unblockTask(r, choice) {
   if (!r.conflict) {
+    if (r.reviewAction?.kind === "codex")
+      return { r, action: "codex", label: "Pedir revisión a Codex" };
     if (r.resolution.status === "manual")
       return {
         r,
@@ -53,6 +56,8 @@ function unblockTask(r, choice) {
 async function unblockRequest({ r, action, model, id }) {
   const review = action === "astra" || action === "reevaluate" || action === "discard";
   const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, action });
+  const codex = action === "codex";
+  if (codex) body.set("confirm", "review");
   if (review) {
     body.set("batch", r.resolution.batch);
     body.set("cause", "review");
@@ -65,8 +70,13 @@ async function unblockRequest({ r, action, model, id }) {
     body.set("id", id);
     body.set("confirm", "branch");
   }
-  const response = await postForm(review ? "/dashboard/resolve" : "/dashboard/conflicts", body, {
-    timeoutMs: action === "discard" ? 95000 : 15000,
+  const endpoint = codex
+    ? "/dashboard/codex-review"
+    : review
+      ? "/dashboard/resolve"
+      : "/dashboard/conflicts";
+  const response = await postForm(endpoint, body, {
+    timeoutMs: action === "discard" ? 95000 : codex ? 45000 : 15000,
     reloadOn403: false,
     staleStatuses: [400, 409],
   });
@@ -125,8 +135,11 @@ function unblockDialog(rows) {
       el("code", "", r.sha.slice(0, 7)),
     );
   const conflicts = rows.filter((r) => r.conflict);
-  const reviews = rows.filter((r) => !r.conflict && r.resolution.status === "blocked");
-  const manual = rows.filter((r) => !r.conflict && r.resolution.status === "manual");
+  const reviews = rows.filter((r) => !r.conflict && r.resolution?.status === "blocked");
+  const manual = rows.filter((r) => !r.conflict && r.resolution?.status === "manual");
+  const codex = rows.filter(
+    (r) => !r.conflict && r.reviewAction?.kind === "codex" && canUnblock(r),
+  );
   const choices = [];
   const next = el("button", "btn primary");
   const picker = div("unblock-picker");
@@ -250,6 +263,17 @@ function unblockDialog(rows) {
         "Astra reevaluará cada PR por separado. Opus verificará los cambios antes del CI. Los que requieren inspección seguirán sin merge automático.",
       ),
     );
+  if (codex.length)
+    group(
+      "Orquestador · Pedir a Codex",
+      codex,
+      null,
+      el(
+        "p",
+        "",
+        "Cada pedido usa cupo de Codex. Los PRs siguen abiertos y el merge se confirma por separado.",
+      ),
+    );
   picker.append(actions(close, next));
   function choose() {
     panel.replaceChildren(picker);
@@ -286,13 +310,20 @@ function unblockDialog(rows) {
       permissions.append(el("label", "selector-consent", input, text));
     }
     function confirmActions() {
-      // Any change of action invalidates both kinds of consent.
+      // Reconfirm all permissions if the selection changes.
       consent.length = 0;
       permissions.replaceChildren();
       submit.disabled = false;
       const proposals = tasks.filter((t) => t.action === "propose");
       const astra = tasks.filter((t) => t.action === "astra" || t.action === "reevaluate");
       const discard = tasks.filter((t) => t.action === "discard");
+      const requests = tasks.filter((t) => t.action === "codex");
+      if (requests.length)
+        requireCheck(
+          "Autorizo publicar @codex review en " +
+            prCount(requests.length) +
+            " de GitHub y usar el cupo de Codex.",
+        );
       if (proposals.length || astra.length) {
         const usage = [];
         if (proposals.length)
@@ -322,7 +353,11 @@ function unblockDialog(rows) {
         : "Confirmar · " + prCount(tasks.length);
     }
     confirmActions();
-    submit.onclick = () => execute(tasks);
+    submit.onclick = () => {
+      if (submit.disabled || !current()) return;
+      submit.disabled = true;
+      return execute(tasks);
+    };
     panel.replaceChildren(
       summary,
       permissions,
@@ -354,6 +389,7 @@ function unblockDialog(rows) {
       proposed: "Propuesta lista",
       applied: "Rama actualizada",
       queued: "Astra en cola",
+      sent: "Revisión solicitada a Codex",
       discarded: "Cerrado y retirado de la lista",
       ready: "Propuesta vencida. Pedí una nueva.",
       unknown: "Actualización sin confirmar. Revisá GitHub.",
@@ -361,8 +397,19 @@ function unblockDialog(rows) {
     };
     await runUnblock(tasks, current, (task, state) => {
       const status = states.get(task);
-      status.textContent = state.error || messages[state.result] || "Revisá el estado del PR.";
-      status.className = ["proposed", "applied", "queued", "discarded"].includes(state.result)
+      const codexMessage =
+        task.action === "codex" &&
+        {
+          refused: "GitHub rechazó el comentario. Revisá los permisos y el cupo.",
+          unavailable: "No se pudo verificar el PR. No se publicó el comentario.",
+          blocked: "GitHub no confirmó que el PR esté libre de conflictos.",
+          unknown: "Pedido sin confirmar. Revisá GitHub antes de repetirlo.",
+        }[state.result];
+      status.textContent =
+        state.error || codexMessage || messages[state.result] || "Revisá el estado del PR.";
+      status.className = ["proposed", "applied", "queued", "discarded", "sent"].includes(
+        state.result,
+      )
         ? "green"
         : ["preparing", "applying"].includes(state.result)
           ? "muted"
