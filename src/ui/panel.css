@@ -1545,7 +1545,9 @@ button.release-row:hover {
   font-size: 13px;
 }
 dialog {
-  padding: 28px;
+  --dialog-pad-x: 28px;
+  --dialog-pad-y: 28px;
+  padding: var(--dialog-pad-y) var(--dialog-pad-x);
   max-height: 88dvh;
   width: min(478px, 100% - 28px);
   max-width: none;
@@ -1555,6 +1557,23 @@ dialog {
   background: var(--panel);
   color: var(--text);
   overflow-wrap: anywhere;
+}
+dialog:has(.dialog-actions, .selector-actions) {
+  padding-bottom: 0;
+}
+#list[aria-busy="true"] {
+  opacity: 0.6;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+.detail-loading {
+  gap: 10px;
+  padding: 18px 0;
+  color: var(--soft);
+  font-size: 14px;
+}
+.detail-loading .spinner {
+  color: var(--blue);
 }
 dialog[open] {
   animation: enter 0.17s ease-out;
@@ -1648,7 +1667,14 @@ dialog a .icon {
   width: 16px;
 }
 .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   margin-top: 26px;
+  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  background: var(--panel);
+  border-top: 1px solid var(--line);
   justify-content: flex-end;
 }
 .service-tabs {
@@ -2154,11 +2180,14 @@ dialog .pink {
 }
 .modal-footer {
   margin-top: 22px;
-  padding-top: 16px;
+  padding: 16px 0 var(--dialog-pad-y, 28px);
   border-top: 1px solid var(--line);
 }
 .modal-footer .dialog-actions {
-  margin-top: 0;
+  position: static;
+  margin: 0;
+  padding: 0;
+  border-top: 0;
 }
 .footer-hint {
   margin-top: 10px;
@@ -2956,7 +2985,8 @@ dialog .pink {
     font-size: 12px;
   }
   dialog {
-    padding: 22px 18px;
+    --dialog-pad-x: 18px;
+    --dialog-pad-y: 22px;
   }
   dialog h2 {
     font-size: 20px;
@@ -3112,9 +3142,16 @@ dialog .pink {
   font-size: 14px;
 }
 .selector-panel .selector-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   flex-wrap: wrap;
   gap: 10px;
   margin-top: 18px;
+  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  background: var(--panel);
+  border-top: 1px solid var(--line);
   justify-content: flex-end;
 }
 .selector-panel .selector-actions .text-link {

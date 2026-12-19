@@ -2191,10 +2191,27 @@ function createPanelHarness(
         options.push(opt);
       },
       append(...nodes: any[]) {
-        this.children.push(...nodes);
+        for (const n of nodes) {
+          if (n && typeof n === "object") n._parent = this;
+          this.children.push(n);
+        }
+      },
+      insertBefore(node: any, _ref: any) {
+        if (node && typeof node === "object") node._parent = this;
+        this.children.push(node);
+        return node;
+      },
+      remove() {
+        if (this._parent?.children) {
+          const idx = this._parent.children.indexOf(this);
+          if (idx >= 0) this._parent.children.splice(idx, 1);
+        }
       },
       replaceChildren(...nodes: any[]) {
         this.children = [...nodes];
+        for (const n of nodes) {
+          if (n && typeof n === "object") n._parent = this;
+        }
         if (id === "list") listRebuilds++;
         if (id === "metrics") metricsRebuilds++;
       },
@@ -2210,7 +2227,14 @@ function createPanelHarness(
       removeAttribute(k: string) {
         attrs.delete(k);
       },
-      querySelector() {
+      querySelector(sel?: string) {
+        if (sel === ".notice-action") {
+          return (
+            this.children.find(
+              (c: any) => typeof c?.className === "string" && c.className.includes("notice-action"),
+            ) ?? null
+          );
+        }
         return makeElement();
       },
       querySelectorAll() {
@@ -2270,7 +2294,11 @@ function createPanelHarness(
       reloads++;
     },
   };
-  const historyObj = { replaceState() {} };
+  const historyObj = {
+    replaceState(_state: unknown, _unused: string, path: string) {
+      locationObj.hash = new URL(path, origin).hash;
+    },
+  };
 
   let nextTimerId = 1;
   const timers = new Map<number, { fn: () => void; ms: number }>();
@@ -2315,6 +2343,9 @@ function createPanelHarness(
       metrics,
       display,
       displayList,
+      paginate,
+      batchDetail,
+      prDetail,
       resetFilters,
       mode,
       showStatus,
@@ -2992,6 +3023,246 @@ test("metrics() renders server-precomputed Buenos Aires sparklines without clien
   }
   const openCard = h.elements.get("metrics").children[0];
   expect(openCard.title).toContain(expectedCounts.join(" · "));
+});
+
+test("paginate clamps bounds, ignores in-flight clicks, and displayList manages aria-busy and #unblock stability", async () => {
+  const initial = sampleSnapshot();
+  const example = initial._allRows[0];
+  const rows = Array.from({ length: 25 }, (_, i) => ({
+    ...example,
+    num: 100 + i,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
+  }));
+  initial._allRows = rows;
+  initial.rows = rows.slice(0, 10);
+  initial.rowsTotal = rows.length;
+  initial.unmergedTotal = rows.length;
+  initial.unblockCount = rows.length;
+
+  const requestedPages: string[] = [];
+  let resolveSlow!: (res: Response) => void;
+  let holdNext = false;
+
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        requestedPages.push(u.searchParams.get("page") ?? "");
+        if (holdNext) {
+          holdNext = false;
+          return new Promise<Response>((resolve) => {
+            resolveSlow = resolve;
+          });
+        }
+        return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+
+  // Initial snapshot render (page 0 of 3, unblock visible with count 25).
+  await h.api.displayList();
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+
+  // Repeatedly paginating backward on page 0 never goes negative or triggers a fetch.
+  h.api.paginate(-1);
+  h.api.paginate(-1);
+  expect(h.api.getPage()).toBe(0);
+  expect(requestedPages).toEqual([]);
+
+  // Start a slow fetch for page 1; verify controls lock, aria-busy="true", and #unblock stays visible but disabled.
+  holdNext = true;
+  h.api.paginate(1);
+  expect(h.api.getPage()).toBe(1);
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeTrue();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeTrue();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBe("true");
+
+  // Rapid clicks while in flight are ignored.
+  h.api.paginate(-1);
+  h.api.paginate(1);
+  expect(h.api.getPage()).toBe(1);
+  expect(requestedPages).toEqual(["1"]);
+
+  // Resolve slow fetch and verify busy clears and pagination updates.
+  const page1Params = new URLSearchParams({ page: "1", pageSize: "10" });
+  resolveSlow(Response.json(queryPRs(rows, initial._allBatches, page1Params)));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+  expect(h.elements.get("prev").disabled).toBeFalse();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeFalse();
+});
+
+test("a failed tab and project change restores the last view until retry", async () => {
+  const initial = sampleSnapshot();
+  let failed = true;
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) =>
+      failed
+        ? new Response("error", { status: 500 })
+        : Response.json(
+            queryPRs(initial._allRows, initial._allBatches, new URL(url, origin).searchParams),
+          ),
+  });
+  await h.api.displayList();
+  const metrics = h.metricsRebuilds;
+  const renders = h.listRebuilds;
+  h.location.hash = "#prs-integrados";
+  h.elements.get("repo").value = repo;
+  h.api.display();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs");
+  expect(h.elements.get("repo").value).toBe("");
+  expect(h.listRebuilds).toBe(renders);
+  expect(h.metricsRebuilds).toBeGreaterThan(metrics + 1);
+  failed = false;
+  h.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs-integrados");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.listRebuilds).toBe(renders + 1);
+});
+
+test("displayList rolls back committed state on error and provides a working Reintentar action", async () => {
+  const initial = sampleSnapshot();
+  const example = initial._allRows[0];
+  const rows = Array.from({ length: 15 }, (_, i) => ({
+    ...example,
+    num: 200 + i,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
+  }));
+  initial._allRows = rows;
+  initial.rows = rows.slice(0, 10);
+  initial.rowsTotal = rows.length;
+  initial.unmergedTotal = rows.length;
+  initial.unblockCount = rows.length;
+
+  let failFetch = false;
+  let fetchCount = 0;
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        fetchCount++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+
+  await h.api.displayList();
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+
+  // Trigger a failing fetch after changing search and page.
+  failFetch = true;
+  h.elements.get("search").value = "205";
+  h.api.setPage(1);
+  await h.api.displayList();
+
+  // State rolled back to committed page 0 and empty search; controls restored.
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeFalse();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+
+  // Notice displays a Reintentar button that repeats the failed fetch.
+  const retryBtn = h.elements.get("notice").querySelector(".notice-action");
+  expect(retryBtn).not.toBeNull();
+  expect(retryBtn.getAttribute("aria-label")).toBe("Reintentar");
+  expect(retryBtn.children).toContain("Reintentar");
+
+  failFetch = false;
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(fetchCount).toBe(2);
+  expect(h.elements.get("search").value).toBe("205");
+  expect(h.elements.get("notice").hidden).toBeTrue();
+  expect(h.elements.get("notice").querySelector(".notice-action")).toBeNull();
+});
+
+test("batchDetail and prDetail open #detail immediately with aria-busy loading state and clear it on completion", async () => {
+  const initial = sampleSnapshot();
+  const batch = {
+    id: "abcdef1234567890",
+    repo: initial.repos[0] || "nihongo-renshuu",
+    state: "done",
+    started: Date.now() - 60000,
+    items: [],
+  };
+  const pr = initial._allRows[0];
+
+  let resolveBatch!: (res: Response) => void;
+  let resolvePR!: (res: Response) => void;
+
+  const h = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/batch") {
+        return new Promise<Response>((resolve) => {
+          resolveBatch = resolve;
+        });
+      }
+      if (u.pathname === "/dashboard/pr") {
+        return new Promise<Response>((resolve) => {
+          resolvePR = resolve;
+        });
+      }
+      return Response.json(initial);
+    },
+  });
+
+  // Batch detail opens immediately with loading state and aria-busy="true".
+  const batchPending = h.api.batchDetail(batch);
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBe("true");
+  resolveBatch(Response.json({ batch, recoveryNext: {} }));
+  await batchPending;
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
+
+  // PR detail opens immediately with loading state and clears aria-busy even on fallback error.
+  const prPending = h.api.prDetail(pr);
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBe("true");
+  resolvePR(new Response("err", { status: 500 }));
+  await prPending;
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
+});
+
+test("panel.css pins .dialog-actions and .selector-panel .selector-actions as sticky opaque footers", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s);
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*background:\s*var\(--panel\);/s);
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s);
+  expect(css).toMatch(
+    /\.selector-panel \.selector-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s,
+  );
+  expect(css).toMatch(
+    /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
+  );
+  expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
