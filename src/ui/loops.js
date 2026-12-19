@@ -684,7 +684,7 @@ function createLoopPanel() {
     page = 0;
     display();
   };
-  $("loop-settings").onclick = healthDetail;
+  $("loop-settings").onclick = () => healthDetail({ tab: "limits" });
   $("loop-prev").onclick = () => {
     page--;
     display();

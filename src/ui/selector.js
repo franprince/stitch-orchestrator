@@ -17,9 +17,9 @@ function selectorDetail() {
   const editor = div("");
   const back = button(
     "text-link",
-    "Volver a configuración",
-    healthDetail,
-    "← Configuración del orquestador",
+    "Volver a Estado del servicio",
+    () => healthDetail({ tab: "status" }),
+    "← Estado del servicio",
   );
   section.append(back, el("label", "", "Proyecto", projectSelect), editor);
   function renderSelector() {
