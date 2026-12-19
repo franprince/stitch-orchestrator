@@ -2,6 +2,18 @@ import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import {
+  canUnblock,
+  discardedSource,
+  fixingCI,
+  hasCodex,
+  matchesRevision,
+  openPR,
+  prStateCode,
+  verdictKey,
+} from "./ui/classification";
+
+export { canUnblock, discardedSource, openPR, prStateCode };
 
 type ReviewAction = {
   kind?: "codex";
@@ -11,7 +23,7 @@ type ReviewAction = {
   requested?: number;
   previous?: { sha: string; commentId: number; requested: number };
 };
-type ClassifiedRow = ReturnType<typeof classify>[number] & {
+export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   conflictFix?: { result?: string; [key: string]: unknown };
   resolution?: ReturnType<BlockResolutions["action"]>;
   reviewAction?: ReviewAction;
@@ -26,7 +38,7 @@ type ProcessingCounts = {
   manual: number;
   closed: number;
 };
-type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
+export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   retryHead?: string;
 };
 type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
@@ -36,7 +48,7 @@ type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   latestBatchId?: string;
   prRow?: ClassifiedRow;
 };
-type BatchSummary = Omit<BaseBatchSummary, "items"> & {
+export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
   items: EnrichedBatchItem[];
   totalItems?: number;
 };
@@ -69,8 +81,6 @@ const DAY_FORMAT = new Intl.DateTimeFormat("en-CA", {
 });
 
 const prKey = (repo: string, num: number) => repo + "/" + num;
-const matchesRevision = (item: { sha: string; finalSha?: string }, sha: string) =>
-  item.sha === sha || Boolean(item.finalSha && item.finalSha === sha);
 
 function parsePage(raw: string | null): number {
   if (!raw || !/^\d+$/.test(raw)) return 0;
@@ -85,32 +95,6 @@ function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE
   return Math.min(n, max);
 }
 
-function openPR(r: ClassifiedRow): boolean {
-  return r.state === "OPEN" && !r.integrated;
-}
-
-function discardedSource(batch: BaseBatchSummary | undefined, pr: number): boolean {
-  return Boolean(batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded"));
-}
-
-function canUnblock(r: ClassifiedRow): boolean {
-  if (!openPR(r)) return false;
-  if (r.conflict) {
-    return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result ?? "");
-  }
-  if (r.resolution?.status === "manual") {
-    return !r.resolution.stopped && !r.resolution.astra;
-  }
-  return r.resolution?.status === "blocked" && !r.resolution.stopped;
-}
-
-function prStateCode(r: ClassifiedRow): "merged" | "closed" | "conflict" | "draft" | "open" {
-  if (r.integrated) return "merged";
-  if (r.state !== "OPEN") return "closed";
-  if (r.conflict) return "conflict";
-  return r.draft ? "draft" : "open";
-}
-
 function matchesCategory(r: ClassifiedRow, category: string): boolean {
   if (!category) return true;
   if (category === "open") return openPR(r);
@@ -122,7 +106,7 @@ function matchesCategory(r: ClassifiedRow, category: string): boolean {
 
 // History arrives newest first. A retry can move just one PR out of a group.
 // Project the compact rows without changing the full attempts used in detail.
-function latestBatches(
+export function latestBatches(
   history: BaseBatchSummary[],
 ): Array<BaseBatchSummary & { totalItems?: number }> {
   const seen = new Set<string>();
@@ -143,54 +127,6 @@ function latestBatches(
       );
   }
   return rows;
-}
-
-function fixingCI(b: BaseBatchSummary | BatchSummary | undefined): boolean {
-  return (
-    b?.state === "awaiting" &&
-    Boolean(b.previous_pr || b.review?.reasons.includes("source-ci-failure"))
-  );
-}
-
-function hasCodex(
-  item: { codexReview?: string; reviewAction?: { status?: string } } | undefined,
-): boolean {
-  return Boolean(item?.codexReview || item?.reviewAction?.status === "sent");
-}
-
-function verdictKey(
-  b: BaseBatchSummary | BatchSummary | undefined,
-  item:
-    | {
-        repo?: string;
-        codexReview?: string;
-        primary?: { verdict?: string };
-      }
-    | undefined,
-  enabledRepos?: ReadonlySet<string>,
-): string {
-  if (b?.astra === "manual") return "manual";
-  if (!b && item?.codexReview === "RUNNING") return "pending";
-  if (
-    !b &&
-    item?.repo &&
-    enabledRepos &&
-    !enabledRepos.has(item.repo) &&
-    (item.codexReview === "CLEAN" || item.codexReview === "APPROVED")
-  )
-    return "ok";
-  if (fixingCI(b)) return "fixing";
-  if (
-    b?.state === "retryQueued" ||
-    b?.reason?.code === "ci_failed_twice" ||
-    b?.message === "CI failed twice" ||
-    b?.message?.startsWith("CI failed twice · ")
-  )
-    return "failed";
-  if ((b?.cli || b?.cloud) && item) {
-    return item.primary?.verdict || (b.state === "awaiting" ? "pending" : "unknown");
-  }
-  return b?.verdict || "unknown";
 }
 
 function matchesReview(
@@ -225,7 +161,7 @@ function matchesReview(
   );
 }
 
-function indexRows(rows: ClassifiedRow[]) {
+export function indexRows(rows: ClassifiedRow[]) {
   const byPR = new Map<string, ClassifiedRow>();
   for (const r of rows) byPR.set(prKey(r.repo, r.num), r);
   return byPR;

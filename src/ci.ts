@@ -56,6 +56,7 @@ export function isOpenDevelopPR(p: any, repo: string, pr: number | undefined): b
     p.head?.repo?.full_name === repo
   );
 }
+
 export type GateResult = {
   state: "waiting" | "green" | "failed" | "blocked";
   detail?: string;

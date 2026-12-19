@@ -151,7 +151,7 @@ const REVIEW_ASSOCIATIONS = new Set([
 ]);
 const DEFAULT_MAX_REVIEW_PAGES = 10;
 
-type ReviewCheckOptions = {
+export type ReviewCheckOptions = {
   ownerId?: string | number;
   maxPages?: number;
 };
