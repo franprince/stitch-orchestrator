@@ -560,7 +560,7 @@ export class Worker {
   findPendingFeedback(repos: Repo[]) {
     const unique = [...new Set(repos)];
     if (!unique.length) return [];
-    this.q.db.exec(
+    this.q.db.run(
       "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
     );
     const qs = unique.map(() => "?").join(",");
