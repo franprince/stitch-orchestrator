@@ -763,8 +763,9 @@ function join(count) {
   return edge;
 }
 function sourceLabel(item) {
-  const changed = Boolean(item.currentSha && !matchesRevision(item, item.currentSha));
-  return { changed, label: changed ? "Versión anterior" : item.title || item.sha.slice(0, 7) };
+  const changed = Boolean(item?.currentSha && !matchesRevision(item, item.currentSha));
+  const fallback = item?.sha ? item.sha.slice(0, 7) : item?.pr != null ? "#" + item.pr : "";
+  return { changed, label: changed ? "Versión anterior" : item?.title || fallback };
 }
 function source(batch, item) {
   const { changed, label } = sourceLabel(item);
@@ -780,7 +781,8 @@ function source(batch, item) {
   a.classList.add("source");
   if (changed) a.classList.add("stale");
   if (conflict) a.classList.add("conflict");
-  a.title = (conflict ? "Con conflictos · " : "") + label + " · " + item.sha.slice(0, 7) + " ↗";
+  const sha = item.sha ? " · " + item.sha.slice(0, 7) : "";
+  a.title = (conflict ? "Con conflictos · " : "") + label + sha + " ↗";
   return a;
 }
 function nodeStatus(status) {
@@ -1286,13 +1288,10 @@ function renderListPage(groups, result, filtered, unassigned) {
     $("unmerged").setAttribute("aria-pressed", String(!integrated));
     $("integrated").setAttribute("aria-pressed", String(integrated));
   }
-  $("processing").hidden = integrated;
+  $("processing").hidden = integrated || groups;
   $("batch-capacity").hidden = !groups || !data.turns?.length;
   if (!integrated) {
-    processingOptions(
-      groups ? data.processingCounts?.[$("repo").value] : result.processingCounts,
-      groups,
-    );
+    if (!groups) processingOptions(result.processingCounts, false);
     const targets = result.unblockTargets || [];
     const count = result.unblockCount ?? targets.length;
     const button = $("unblock");
@@ -1562,13 +1561,14 @@ function renderBatchDetail(detail) {
   for (const item of b.items) {
     const current = Boolean(item.currentSha && matchesRevision(item, item.currentSha));
     const sourceName = "#" + item.pr + (current && item.title ? " · " + item.title : "");
+    const sha = item.sha ? item.sha.slice(0, 7) : "";
     const info = div(
       "input-pr",
       link(b.repo, item.pr, sourceName, icon("external")),
       classification(item),
       span(
         "muted",
-        item.sha.slice(0, 7) + " · " + item.files + " " + plural(item.files, "archivo", "archivos"),
+        (sha ? sha + " · " : "") + item.files + " " + plural(item.files, "archivo", "archivos"),
       ),
     );
     if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
@@ -1725,6 +1725,7 @@ async function batchDetail(batchOrId) {
   const controller = new AbortController();
   detailAbort = controller;
   const seq = ++detailSeq;
+  let detail = null;
   try {
     const res = await fetch("/dashboard/batch?" + new URLSearchParams({ id }), {
       cache: "no-store",
@@ -1735,18 +1736,23 @@ async function batchDetail(batchOrId) {
       return;
     }
     if (!res.ok) throw Error();
-    const detail = await res.json();
-    if (seq !== detailSeq) return;
-    renderBatchDetail(detail);
+    detail = await res.json();
   } catch (err) {
     if (err?.name === "AbortError" || seq !== detailSeq) return;
     if (typeof batchOrId === "object" && batchOrId?.items) {
-      renderBatchDetail({ batch: batchOrId, recoveryNext: {} });
+      detail = { batch: batchOrId, recoveryNext: {} };
     } else {
       showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
+      return;
     }
   } finally {
     if (detailAbort === controller) detailAbort = null;
+  }
+  if (seq !== detailSeq || !detail) return;
+  try {
+    renderBatchDetail(detail);
+  } catch {
+    showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo mostrar el detalle del lote."));
   }
 }
 function ciRetryButton(b) {
@@ -3482,8 +3488,6 @@ if (recoverResult) {
 }
 if (workerResult || releaseResult || recoverResult)
   history.replaceState(null, "", "/dashboard" + location.hash);
-// Keep the global explanation visible without pushing the entire map off a phone screen.
-if (window.matchMedia?.("(max-width: 700px)").matches) $("batch-capacity").open = false;
 display();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {
