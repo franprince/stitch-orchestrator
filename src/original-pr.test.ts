@@ -544,6 +544,12 @@ test("a new failed attempt still needs a repair, other queues still block a stal
 
 test("onboarding only accepts the scoped label event alongside ordinary PR events", () => {
   expect(inspectWorkflow(workflow, ["Verify"])).toBeTrue();
+  const guarded = workflow.replace(
+    "!startsWith(github.head_ref, 'stitch/')",
+    "(github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/'))",
+  );
+  expect(inspectWorkflow(guarded, ["Verify"])).toBeTrue();
+  expect(() => inspectWorkflow(guarded.replace("!= 'labeled'", "== 'labeled'"), ["Verify"])).toThrow();
   for (const invalid of [
     workflow.replace("reopened, ", ""),
     workflow.replace("labeled]", "labeled, edited]"),

@@ -24,6 +24,7 @@ const x = {
   state: "checking",
   start: date.getTime(),
   sha: dev,
+  pr: 42,
   merge: "merged",
 } as const;
 const run = {
@@ -31,6 +32,14 @@ const run = {
   created_at: date.toISOString(),
   head_sha: dev,
   head_branch: "release/" + x.version,
+  head_repository: { full_name: "franprince/" + repo },
+  pull_requests: [
+    {
+      number: x.pr,
+      base: { ref: "main" },
+      head: { ref: "release/" + x.version },
+    },
+  ],
   event: "pull_request",
   status: "completed",
   conclusion: "success",
@@ -75,7 +84,21 @@ test("manual override queues immediately and uses the same CI gate", async () =>
         mergeable_state: "clean",
       };
     if (path.startsWith("actions/runs?"))
-      return { workflow_runs: [{ ...run, head_branch: "release/manual-1" }] };
+      return {
+        workflow_runs: [
+          {
+            ...run,
+            head_branch: "release/manual-1",
+            pull_requests: [
+              {
+                number: 42,
+                base: { ref: "main" },
+                head: { ref: "release/manual-1" },
+              },
+            ],
+          },
+        ],
+      };
     if (path.includes("/jobs?"))
       return {
         jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
@@ -107,11 +130,43 @@ test("manual override queues immediately and uses the same CI gate", async () =>
   expect(r.list()[0].state).toBe("monitoring");
 });
 test("ignore unrelated CI; failed, skipped and absent jobs never pass", async () => {
+  expect(await gate({ ...x, pr: undefined }, async () => ({}))).toBe("blocked");
   for (const patch of [
     { head_branch: "develop" },
     { event: "push" },
     { head_sha: "other" },
     { path: "oops" },
+    { head_repository: { full_name: "external-fork/" + repo } },
+    { head_repository: null },
+    { pull_requests: [] },
+    { pull_requests: undefined },
+    {
+      pull_requests: [
+        {
+          number: 99,
+          base: { ref: "main" },
+          head: { ref: "release/" + x.version },
+        },
+      ],
+    },
+    {
+      pull_requests: [
+        {
+          number: x.pr,
+          base: { ref: "develop" },
+          head: { ref: "release/" + x.version },
+        },
+      ],
+    },
+    {
+      pull_requests: [
+        {
+          number: x.pr,
+          base: { ref: "main" },
+          head: { ref: "release/other" },
+        },
+      ],
+    },
   ])
     expect(
       await gate(x, async () => ({ workflow_runs: [{ ...run, ...patch }] })),
@@ -746,6 +801,177 @@ test("loadHistory warms multiple repositories concurrently while keeping per-rep
   expect(scheduler.notes("spoty-stats", "v1")).toBeNull();
   expect(scheduler.notes("spoty-stats", "v2")).toBeNull();
 });
+
+test("external fork runs cannot bypass failing release CI or block passing releases", async () => {
+  const spoty = "spoty-stats";
+  const version = "nightly-2026-12-17";
+  const releaseBranch = "release/" + version;
+  const workflowPath = ".github/workflows/deployment-persistence.yml";
+
+  // 1. Failing same-repo run (id: 100) + newer passing fork run (id: 101)
+  //    -> Releases.step must NOT merge PR #42 and must mark state as "failed".
+  const bypassWrites: string[] = [];
+  const bypass = new Releases(new Queue().db, () => async (path, method) => {
+    if (method) bypassWrites.push(method + " " + path);
+    if (path === "pulls/42")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "main", sha: base },
+        head: {
+          sha: dev,
+          repo: { full_name: "franprince/" + spoty },
+          ref: releaseBranch,
+        },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 100,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "franprince/" + spoty },
+            pull_requests: [
+              {
+                number: 42,
+                base: { ref: "main" },
+                head: { ref: releaseBranch },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "failure",
+            path: workflowPath,
+          },
+          {
+            id: 101,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "external-fork/" + spoty },
+            pull_requests: [
+              {
+                number: 99,
+                base: { ref: "develop" },
+                head: { ref: releaseBranch },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            path: workflowPath,
+          },
+        ],
+      };
+    if (path.includes("/jobs?"))
+      return {
+        jobs: [{ name: "verify", head_sha: dev, conclusion: "success" }],
+      };
+    if (path.endsWith("/merge")) return { merged: true, sha: "merged" };
+    return [];
+  });
+  bypass.enqueue(spoty, version, date);
+  const failingCandidate = {
+    repo: spoty,
+    version,
+    state: "checking",
+    start: date.getTime(),
+    dev,
+    main: base,
+    sha: dev,
+    pr: 42,
+  };
+  await bypass.step(failingCandidate, date.getTime());
+  expect(bypassWrites).toEqual([]);
+  expect(bypass.list()[0].state).toBe("failed");
+
+  // 2. Passing same-repo run (id: 300) + newer cancelled fork run (id: 301)
+  //    -> Releases.step must ignore run 301 and merge PR #43.
+  const dosWrites: any[] = [];
+  const dos = new Releases(new Queue().db, () => async (path, method, body) => {
+    if (method) dosWrites.push([method, path, body]);
+    if (path === "pulls/43")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "main", sha: base },
+        head: {
+          sha: dev,
+          repo: { full_name: "franprince/" + spoty },
+          ref: releaseBranch,
+        },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 300,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "franprince/" + spoty },
+            pull_requests: [
+              {
+                number: 43,
+                base: { ref: "main" },
+                head: { ref: releaseBranch },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            path: workflowPath,
+          },
+          {
+            id: 301,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "external-fork/" + spoty },
+            pull_requests: [],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "cancelled",
+            path: workflowPath,
+          },
+        ],
+      };
+    if (path === "actions/runs/300/jobs?per_page=100")
+      return {
+        jobs: [{ name: "verify", head_sha: dev, conclusion: "success" }],
+      };
+    if (path === "pulls/43/reviews?per_page=100") return [];
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path.endsWith("main") ? base : dev } };
+    if (path === "pulls/43/merge") return { merged: true, sha: "merged43" };
+    throw Error("unexpected path: " + path);
+  });
+  dos.enqueue(spoty, version, date);
+  const passingCandidate = {
+    repo: spoty,
+    version,
+    state: "checking",
+    start: date.getTime(),
+    dev,
+    main: base,
+    sha: dev,
+    pr: 43,
+  };
+  await dos.step(passingCandidate, date.getTime());
+  expect(dosWrites).toEqual([
+    ["PUT", "pulls/43/merge", { sha: dev, merge_method: "merge" }],
+  ]);
+  expect(dos.list()[0].state).toBe("monitoring");
+});
+
 test("external fork release/ PRs and 100+ fork PRs do not block release creation, while same-repo release/ PRs still do", async () => {
   const forkPage1 = Array.from({ length: 100 }, (_, i) => ({
     number: 1000 + i,

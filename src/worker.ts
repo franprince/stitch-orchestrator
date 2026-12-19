@@ -2033,6 +2033,9 @@ export class Worker {
       return this.save(b, "hold", "Se requiere inspección del backend.", {
         code: "backend_inspection_required",
       });
+    if (!b.pr) return this.save(b, "hold", "Required CI unavailable", {
+      code: "required_ci_unavailable",
+    });
     const p = await api("pulls/" + b.pr);
     if (
       p.base.ref !== "develop" ||
@@ -2102,15 +2105,22 @@ export class Worker {
       verdict = "failed";
     } else if (b.repo !== "nihongo-renshuu" || b.retryAfter) {
       verdict = await actionsGate(
-        {
-          repo: b.repo,
-          sha: b.head,
-          start: b.started,
-          branch: branch(b),
-          original: b.retryAfter
-            ? { pr: b.pr!, base: b.base_sha, after: b.retryAfter }
-            : undefined,
-        },
+        b.retryAfter
+          ? {
+              repo: b.repo,
+              sha: b.head,
+              start: b.started,
+              branch: branch(b),
+              original: { pr: b.pr, base: b.base_sha, after: b.retryAfter },
+            }
+          : {
+              repo: b.repo,
+              sha: b.head,
+              start: b.started,
+              branch: branch(b),
+              pr: b.pr,
+              base: "develop",
+            },
         api,
       );
     }

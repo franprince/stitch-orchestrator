@@ -86,8 +86,13 @@ async function runBounded<T>(
   await Promise.allSettled(workers);
   return results;
 }
-export function gate(x: Release, api: API) {
-  return actionsGate({ ...x, branch: "release/" + x.version }, api);
+
+export async function gate(x: Release, api: API) {
+  if (!x.pr) return "blocked";
+  return actionsGate(
+    { ...x, pr: x.pr, base: "main", branch: "release/" + x.version },
+    api,
+  );
 }
 export async function monitor(x: Release, api: API) {
   const merged = x.merge!;
@@ -462,6 +467,9 @@ export class Releases {
         });
       return;
     }
+    if (!x.pr) return this.save(x, "blocked", "Release CI", {
+      code: "release_ci", params: { state: "blocked" },
+    });
     const p = await api("pulls/" + x.pr);
     if (
       p.head.repo?.full_name !== repo ||

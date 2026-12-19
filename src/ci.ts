@@ -32,7 +32,7 @@ export type PreviousPC = {
   attempt: number;
 };
 export async function latestRun(
-  x: RunTarget & { start?: number; pr?: number },
+  x: RunTarget & { start?: number; pr?: number; base?: string },
   api: API,
 ) {
   const list = await api(
@@ -47,11 +47,20 @@ export async function latestRun(
       r.head_branch === x.branch &&
       r.path === ".github/workflows/" + workflows[x.repo] &&
       (x.start === undefined || Date.parse(r.created_at) >= x.start - 60000) &&
-      (!r.head_repository ||
-        r.head_repository.full_name === fullName(x.repo)) &&
-      (!x.pr ||
-        !r.pull_requests?.length ||
-        r.pull_requests.some((p: any) => p.number === x.pr)),
+      (x.base !== undefined
+        ? r.head_repository?.full_name === fullName(x.repo) &&
+          Array.isArray(r.pull_requests) &&
+          r.pull_requests.some(
+            (p: any) =>
+              p?.number === x.pr &&
+              p?.base?.ref === x.base &&
+              p?.head?.ref === x.branch,
+          )
+        : (!r.head_repository ||
+            r.head_repository.full_name === fullName(x.repo)) &&
+          (!x.pr ||
+            !r.pull_requests?.length ||
+            r.pull_requests.some((p: any) => p.number === x.pr))),
   );
   return matching.sort((a: any, b: any) => b.id - a.id)[0];
 }
@@ -271,10 +280,14 @@ export async function runCursor(
 }
 
 export async function actionsGate(
-  x: RunTarget & {
-    start: number;
-    original?: { pr: number; base: string; after: number };
-  },
+  x: RunTarget & { start: number } & (
+    | { pr: number; base: string; original?: undefined }
+    | {
+        original: { pr: number; base: string; after: number };
+        pr?: undefined;
+        base?: undefined;
+      }
+  ),
   api: API,
 ) {
   const run = await latestRun(x, api);
