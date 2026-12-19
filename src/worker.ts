@@ -450,16 +450,29 @@ export class Worker {
       this.q.db.query<BatchRow, []>("SELECT data FROM batches ORDER BY rowid DESC").all(),
     );
   }
-  listForRepos(repos: Repo[]) {
-    const filter = repoFilter(repos);
+  private queryByRepos(
+    repos: Repo[],
+    extraWhere = "",
+    options?: { alias?: string; beforeQuery?: () => void },
+  ) {
+    const alias = options?.alias;
+    const col = alias ? `${alias}.data` : "data";
+    const filter = repoFilter(repos, col);
     if (!filter) return [];
+    options?.beforeQuery?.();
+    const table = alias ? `batches ${alias}` : "batches";
+    const rowid = alias ? `${alias}.rowid` : "rowid";
+    const where = extraWhere ? `${filter.clause} AND ${extraWhere}` : filter.clause;
     return parseBatches(
       this.q.db
         .query<BatchRow, string[]>(
-          `SELECT data FROM batches WHERE ${filter.clause} ORDER BY rowid DESC`,
+          `SELECT ${col} FROM ${table} WHERE ${where} ORDER BY ${rowid} DESC`,
         )
         .all(...filter.repos),
     );
+  }
+  listForRepos(repos: Repo[]) {
+    return this.queryByRepos(repos);
   }
   findActive() {
     return parseBatches(
@@ -555,18 +568,7 @@ export class Worker {
     return recent;
   }
   findHeld(repos: Repo[]) {
-    const filter = repoFilter(repos);
-    if (!filter) return [];
-    return parseBatches(
-      this.q.db
-        .query<BatchRow, string[]>(
-          `SELECT data FROM batches
-           WHERE ${filter.clause}
-             AND json_extract(data, '$.state') IN (${heldSql})
-           ORDER BY rowid DESC`,
-        )
-        .all(...filter.repos),
-    );
+    return this.queryByRepos(repos, `json_extract(data, '$.state') IN (${heldSql})`);
   }
   findRecovering(repo: Repo) {
     return parseBatches(
@@ -581,34 +583,19 @@ export class Worker {
     );
   }
   findWaiting(repos: Repo[]) {
-    const filter = repoFilter(repos);
-    if (!filter) return [];
-    return parseBatches(
-      this.q.db
-        .query<BatchRow, string[]>(
-          `SELECT data FROM batches
-           WHERE ${filter.clause}
-             AND json_extract(data, '$.state') = 'waiting'
-           ORDER BY rowid DESC`,
-        )
-        .all(...filter.repos),
-    );
+    return this.queryByRepos(repos, "json_extract(data, '$.state') = 'waiting'");
   }
   findPendingFeedback(repos: Repo[]) {
-    const filter = repoFilter(repos, "b.data");
-    if (!filter) return [];
-    this.q.db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
-    return parseBatches(
-      this.q.db
-        .query<BatchRow, string[]>(
-          `SELECT b.data FROM batches b
-           WHERE ${filter.clause}
-             AND json_extract(b.data, '$.state') = 'done'
-             AND json_extract(b.data, '$.pr') IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)
-           ORDER BY b.rowid DESC`,
-        )
-        .all(...filter.repos),
+    return this.queryByRepos(
+      repos,
+      `json_extract(b.data, '$.state') = 'done'
+         AND json_extract(b.data, '$.pr') IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)`,
+      {
+        alias: "b",
+        beforeQuery: () =>
+          this.q.db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)"),
+      },
     );
   }
   private hasNewerBatchForPRs(b: Batch) {
@@ -755,6 +742,13 @@ export class Worker {
       }
       return rows;
     };
+    const resolveAndRecord = async (b: Batch, history: Batch[]) => {
+      const rows = await resolveBatch(limitedClient(b.repo), b, history, {
+        concurrency,
+        base: () => baseFor(b.repo),
+      });
+      if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
+    };
     await mapWithConcurrency(due, concurrency, async (b) => {
       if (this.controls.stopped(b.repo)) return;
       try {
@@ -768,11 +762,7 @@ export class Worker {
               (x) => x.repo === b.repo && x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
             )
           ) {
-            const rows = await resolveBatch(limitedClient(b.repo), b, history, {
-              concurrency,
-              base: () => baseFor(b.repo),
-            });
-            if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
+            await resolveAndRecord(b, history);
             return;
           }
           // Wait on the original candidate, with a fresh check before any merge.
@@ -791,11 +781,7 @@ export class Worker {
           }
           return;
         }
-        const rows = await resolveBatch(limitedClient(b.repo), b, history, {
-          concurrency,
-          base: () => baseFor(b.repo),
-        });
-        if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
+        await resolveAndRecord(b, history);
       } catch (error) {
         console.warn(
           "Recovery pending",
@@ -1769,14 +1755,7 @@ export class Worker {
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
         });
-      if (
-        await changesRequested(api, item.pr, {
-          ownerId: this.env.DASHBOARD_OWNER_ID,
-        })
-      )
-        return this.save(b, "hold", "Review required", {
-          code: "review_required",
-        });
+      if (await this.holdIfChangesRequested(b, api, item.pr)) return;
       if ((await api("branches/develop")).commit.sha !== b.base_sha)
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
@@ -1794,6 +1773,18 @@ export class Worker {
     this.save(b, "checking");
     if (corrected && !(await publishCorrection(api, b.direct.branch, b.head)))
       return this.save(b, "hold", "No se pudo confirmar el cambio de rama.");
+  }
+
+  private async holdIfChangesRequested(b: Batch, api: API, pr: number) {
+    if (!(await changesRequested(api, pr, { ownerId: this.env.DASHBOARD_OWNER_ID }))) return false;
+    this.save(b, "hold", "Review required", { code: "review_required" });
+    return true;
+  }
+
+  private holdUnknownVerdict(b: Batch, head: string, msg: string, reason?: BatchReason) {
+    b.head = head;
+    b.reviewVerdict = "unknown";
+    return this.save(b, "hold", msg, reason);
   }
 
   private async staleCandidate(b: Batch, api: API, p: any, message: string, reason?: BatchReason) {
@@ -1832,13 +1823,10 @@ export class Worker {
       }
       const c = await api("commits/" + ref.object.sha);
       const head = c.sha || ref.object.sha;
-      if (!b.session) {
-        b.head = head;
-        b.reviewVerdict = "unknown";
-        return this.save(b, "hold", "Claude no confirmó el ID de sesión.", {
+      if (!b.session)
+        return this.holdUnknownVerdict(b, head, "Claude no confirmó el ID de sesión.", {
           code: "missing_session_id",
         });
-      }
       const check = resultCheck(b, c, b.proof?.path);
       if (
         check?.reason.code === "session_mismatch" &&
@@ -1866,57 +1854,41 @@ export class Worker {
           missing.length !== 1 ||
           !allowed(missing[0], b.repo) ||
           resultError(b, c, missing[0])
-        ) {
-          b.head = head;
-          b.reviewVerdict = "unknown";
-          return this.save(b, "hold", check.message, check.reason);
-        }
+        )
+          return this.holdUnknownVerdict(b, head, check.message, check.reason);
         const proof = await proveTest(b, missing[0], api);
-        if (!proof) {
-          b.head = head;
-          b.reviewVerdict = "unknown";
-          return this.save(
+        if (!proof)
+          return this.holdUnknownVerdict(
             b,
-            "hold",
+            head,
             check.message + " · No se pudo demostrar equivalencia con develop.",
             { code: "missing_files_unverified", params: { paths: missing } },
           );
-        }
         b.proof = proof;
         console.log("Verified equivalent test", b.id, proof.kind, proof.path);
       }
-      if (b.proof && !(await verifyTest(b, b.proof, api))) {
-        b.head = head;
-        b.reviewVerdict = "unknown";
-        return this.save(b, "hold", "Cambió el test cuya equivalencia se había verificado.", {
-          code: "verified_test_changed",
-        });
-      }
+      if (b.proof && !(await verifyTest(b, b.proof, api)))
+        return this.holdUnknownVerdict(
+          b,
+          head,
+          "Cambió el test cuya equivalencia se había verificado.",
+          { code: "verified_test_changed" },
+        );
       const inputs = await this.inputs(b, api);
-      if (inputs === "waiting") {
-        b.head = head;
-        b.reviewVerdict = "unknown";
-        return this.save(b, "hold", sourceCIWaiting);
-      }
+      if (inputs === "waiting") return this.holdUnknownVerdict(b, head, sourceCIWaiting);
       if (inputs !== "stale" && this.needsFix(b, inputs.failures)) return this.queueSourceFix(b);
       const corrections = await this.verifyCorrections(b, api, c.files);
-      if (!corrections) {
-        b.head = head;
-        b.reviewVerdict = "unknown";
-        return this.save(
+      if (!corrections)
+        return this.holdUnknownVerdict(
           b,
-          "hold",
+          head,
           "No se pudo verificar un cambio en el parche tras el fallo de CI.",
         );
-      }
       if (b.reviewFix && b.cloud?.phase !== "integration") {
-        if (inputs === "stale") {
-          b.head = head;
-          b.reviewVerdict = "unknown";
-          return this.save(b, "hold", "Inputs changed", {
+        if (inputs === "stale")
+          return this.holdUnknownVerdict(b, head, "Inputs changed", {
             code: "inputs_changed",
           });
-        }
         b.primaryReviews ??= [];
         if (!(await this.reviewSources(b, c))) return;
       }
@@ -2056,23 +2028,16 @@ export class Worker {
     } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
     } else if (b.repo !== "nihongo-renshuu" || b.retryAfter) {
+      const gateTarget = {
+        repo: b.repo,
+        sha: b.head,
+        start: b.started,
+        branch: branch(b),
+      };
       const gate = await actionsGate(
         b.retryAfter
-          ? {
-              repo: b.repo,
-              sha: b.head,
-              start: b.started,
-              branch: branch(b),
-              original: { pr: b.pr, base: b.base_sha, after: b.retryAfter },
-            }
-          : {
-              repo: b.repo,
-              sha: b.head,
-              start: b.started,
-              branch: branch(b),
-              pr: b.pr,
-              base: "develop",
-            },
+          ? { ...gateTarget, original: { pr: b.pr, base: b.base_sha, after: b.retryAfter } }
+          : { ...gateTarget, pr: b.pr, base: "develop" },
         api,
       );
       if (gate.runUrl) b.ciUrl = gate.runUrl;
@@ -2111,14 +2076,7 @@ export class Worker {
         }
         const request = await unstarted(api, b.repo, b.head!, run);
         if (request) {
-          if (
-            await changesRequested(api, b.pr!, {
-              ownerId: this.env.DASHBOARD_OWNER_ID,
-            })
-          )
-            return this.save(b, "hold", "Review required", {
-              code: "review_required",
-            });
+          if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
           b.pc = request;
           return this.save(b, "hold", pcWait);
         }
@@ -2180,10 +2138,7 @@ export class Worker {
             ...(ciDetail ? { params: { detail: ciDetail } } : {}),
           },
         );
-      if (await changesRequested(api, b.pr!, { ownerId: this.env.DASHBOARD_OWNER_ID }))
-        return this.save(b, "hold", "Review required", {
-          code: "review_required",
-        });
+      if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
       try {
         reviewCredentials(b.repo, "opus", this.env);
       } catch {
@@ -2241,14 +2196,7 @@ export class Worker {
         });
       return;
     }
-    if (
-      await changesRequested(api, b.pr!, {
-        ownerId: this.env.DASHBOARD_OWNER_ID,
-      })
-    )
-      return this.save(b, "hold", "Review required", {
-        code: "review_required",
-      });
+    if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
     const latest = await this.inputs(b, api);
     if (latest === "stale")
       return this.staleCandidate(b, api, p, "Inputs changed", {
@@ -2270,14 +2218,7 @@ export class Worker {
         current.merge_commit_sha !== p.merge_commit_sha
       )
         return;
-      if (
-        await changesRequested(api, b.pr!, {
-          ownerId: this.env.DASHBOARD_OWNER_ID,
-        })
-      )
-        return this.save(b, "hold", "Review required", {
-          code: "review_required",
-        });
+      if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
     }
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
