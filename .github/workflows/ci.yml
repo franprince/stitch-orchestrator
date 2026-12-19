@@ -44,3 +44,6 @@ jobs:
 
       - name: Run tests
         run: bun test
+
+      - name: Run pc-ci Python tests
+        run: bun run test:pc-ci
