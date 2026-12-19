@@ -14,6 +14,7 @@ const client =
   uiText("resolution.js") +
   uiText("conflicts.js") +
   uiText("unblock.js") +
+  uiText("reasons.js") +
   uiText("panel.js");
 
 export function loginPage(error: boolean) {

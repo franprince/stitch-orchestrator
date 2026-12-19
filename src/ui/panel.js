@@ -328,228 +328,6 @@ function githubReview(r) {
 }
 const itemFor = (b, r) =>
   b ? b.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r;
-const releaseStates = {
-  done: ["Desplegada", "green"],
-  blocked: ["Bloqueada", "orange"],
-  failed: ["Falló", "pink"],
-  monitoring: ["Verificando deploy", "blue"],
-  skipped: ["Sin cambios", "muted"],
-  queued: ["En cola", "purple"],
-  checking: ["Validando CI", "blue"],
-  merging: ["Integrando", "blue"],
-  creating: ["Creando rama", "purple"],
-};
-const batchReasons = {
-  result_timeout:
-    "Claude no devolvió resultado después de una hora. Revisá la sesión o esperá la recuperación automática.",
-  missing_session_id:
-    "Claude no confirmó el identificador de sesión. Revisá el lote antes de reintentar.",
-  review_blocked:
-    "Claude bloqueó el lote durante la revisión. Revisá los PRs de origen para corregir conflictos o comentarios.",
-  backend_requires_opus:
-    "El cambio toca código de backend y requiere revisión con Opus. Verificá la rutina de Opus antes de reintentar.",
-  session_mismatch:
-    "La sesión de Claude del commit no coincide con la esperada. Inspeccioná la rama antes de continuar.",
-  unexpected_base:
-    "El commit generado no parte del commit base esperado de develop. Esperá la recuperación o reintentá sobre develop actualizado.",
-  invalid_result_header:
-    "El formato del commit de resultado no coincide con este lote. Revisá la rama generada por Claude.",
-  empty_result:
-    "El resultado de Claude no incluye cambios. Revisá los PRs de origen o relanzá la revisión.",
-  unexpected_file:
-    "El resultado incluye un archivo inesperado o renombrado fuera del alcance del lote. Revisá el diff antes de integrar.",
-  incomplete_patch: (p) =>
-    (p?.path ? "El parche llegó incompleto para " + p.path + "." : "El parche llegó incompleto.") +
-    " Revisá el tamaño del cambio en el PR de origen.",
-  missing_files: (p) =>
-    (p?.paths?.length
-      ? "Faltan archivos del lote (" + p.paths.join(", ") + ")."
-      : "Faltan archivos del lote.") + " Revisá si el cambio ya estaba en develop.",
-  missing_files_unverified: (p) =>
-    (p?.paths?.length
-      ? "Faltan archivos del lote (" +
-        p.paths.join(", ") +
-        ") y no se pudo demostrar equivalencia con develop."
-      : "Faltan archivos del lote y no se pudo demostrar equivalencia con develop.") +
-    " Revisá el diff manualmente.",
-  diff_too_large: (p) =>
-    "El cambio supera el límite permitido de " +
-    (p?.limit ?? 2500) +
-    " líneas. Dividí el PR en cambios más pequeños.",
-  verified_test_changed:
-    "Cambió el test cuya equivalencia se había verificado. Revisá los cambios antes de volver a integrar.",
-  requeued_develop_advanced:
-    "Se verificó la equivalencia del test, pero develop avanzó durante la revisión. El lote se volverá a revisar automáticamente.",
-  inputs_changed:
-    "Cambiaron develop o los PRs de origen durante el proceso. El worker evaluará la recuperación automáticamente.",
-  inspection_required:
-    "Revisado por Opus. Incluye cambios de datos o de gran tamaño y requiere inspección manual antes de integrar.",
-  backend_inspection_required:
-    "Este cambio de backend requiere inspección manual antes de integrar.",
-  candidate_changed:
-    "El PR de integración cambió fuera del orquestador. Revisá la rama y los commits en GitHub.",
-  externally_merged:
-    "El PR de integración se fusionó manualmente fuera del orquestador. Verificá que los PRs de origen estén cerrados.",
-  candidate_or_inputs_stale:
-    "El PR de integración o los PRs de origen quedaron desactualizados. Revisá el estado en GitHub o esperá la recuperación.",
-  ci_timeout:
-    "El CI superó el tiempo máximo de espera de dos horas. Revisá los checks del PR de integración en GitHub.",
-  too_many_checks:
-    "El commit supera el máximo de 100 checks permitidos para validar automáticamente. Revisá el PR en GitHub.",
-  external_ci_failure:
-    "Falló un check externo o de infraestructura en GitHub. Reejecutá el workflow en el PR de integración.",
-  required_ci_unavailable: (p) =>
-    p?.detail
-      ? "Los checks obligatorios de CI no están disponibles o fueron omitidos: " + p.detail
-      : "Los checks obligatorios de CI no están disponibles o fueron omitidos. Revisá los workflows del repositorio.",
-  ci_failed_twice: (p) =>
-    p?.detail
-      ? "El CI falló en dos intentos consecutivos: " + p.detail
-      : "El CI falló en dos intentos consecutivos. Revisá los logs del PR de integración para corregir el error.",
-  missing_opus_routine:
-    "Falta configurar la rutina de Opus para reintentar tras el fallo de CI. Configurá las credenciales de Opus del proyecto.",
-  ci_retry_queued:
-    "Falló el CI. La corrección con Opus quedó en cola esperando el próximo cupo del proyecto.",
-  ci_state_changed:
-    "Cambió el estado del CI mientras el lote esperaba turno. Revisá el PR de integración en GitHub.",
-  review_required:
-    "Hay cambios solicitados en el PR de integración. Resolvé los comentarios en GitHub para destrabarlo.",
-  merge_declined:
-    "GitHub rechazó el merge del PR de integración. Revisá las reglas de protección de rama o conflictos.",
-  requeued_equivalent_test: (p) =>
-    (p?.path
-      ? "Se verificó que " + p.path + " ya contenía el cambio."
-      : "Se verificó la equivalencia del test.") +
-    " El lote quedó en cola para revisarse sobre develop actualizado.",
-  superseded_equivalent_test: (p) =>
-    "Test equivalente verificado. Continuó en el lote " +
-    (p?.next || "siguiente") +
-    " sobre develop actualizado.",
-  recovery_inputs_changed:
-    "Cambió un PR de origen o el test verificado antes del reintento. Se requiere una nueva inspección.",
-  blocked_or_unexpected:
-    "El resultado original quedó bloqueado o fuera del alcance del lote. Revisá los PRs de origen.",
-};
-const legacyBatchMessages = {
-  "No result after 1h": "result_timeout",
-  "Blocked or unexpected result": "blocked_or_unexpected",
-  "Inputs changed": "inputs_changed",
-  "Candidate changed": "candidate_changed",
-  "Externally merged": "externally_merged",
-  "Candidate or inputs stale": "candidate_or_inputs_stale",
-  "CI timeout": "ci_timeout",
-  "Too many checks": "too_many_checks",
-  "External or infrastructure failure": "external_ci_failure",
-  "Required CI unavailable": "required_ci_unavailable",
-  "CI failed twice": "ci_failed_twice",
-  "Missing Opus routine": "missing_opus_routine",
-  "Review required": "review_required",
-  "Merge declined": "merge_declined",
-};
-function formatReason(dict, code, params) {
-  const entry = dict[code];
-  if (!entry) return "";
-  return typeof entry === "function" ? entry(params) : entry;
-}
-function formatBatchReason(b) {
-  if (b.reason?.code) {
-    const text = formatReason(batchReasons, b.reason.code, b.reason.params);
-    if (text) return text;
-  }
-  if (!b.message) return "";
-  if (b.message.startsWith("Required CI unavailable · "))
-    return formatReason(batchReasons, "required_ci_unavailable", {
-      detail: b.message.slice("Required CI unavailable · ".length),
-    });
-  if (b.message.startsWith("CI failed twice · "))
-    return formatReason(batchReasons, "ci_failed_twice", {
-      detail: b.message.slice("CI failed twice · ".length),
-    });
-  const legacy = legacyBatchMessages[b.message];
-  if (legacy) return formatReason(batchReasons, legacy);
-  return b.message;
-}
-const releaseReasons = {
-  timeout: (p) =>
-    "La release superó el tiempo máximo de espera" +
-    (p?.state && releaseStates[p.state] ? " en la etapa «" + releaseStates[p.state][0] + "»" : "") +
-    ". Revisá el estado del PR y los workflows en GitHub.",
-  no_changes: "No hubo cambios nuevos en develop respecto de main.",
-  open_release:
-    "Ya existe un PR de release abierto hacia main. Cerralo o completalo antes de iniciar otra release.",
-  ci_disabled:
-    "El workflow de CI requerido está desactivado en GitHub. Reactivalo para continuar con la release.",
-  existing_branch:
-    "Ya existe una rama con el nombre de esta release. Revisala o eliminala en GitHub antes de reintentar.",
-  unexpected_branch:
-    "La rama de release creada no coincide con el commit esperado de develop. Revisá la rama en GitHub.",
-  branches_moved_during_pause:
-    "Las ramas main, develop o release cambiaron durante la pausa. Revisá el estado en GitHub y creá una nueva release.",
-  cannot_reconcile_main:
-    "No se pudo reconciliar main con la rama de release por conflictos. Resolvelos manualmente antes de publicar.",
-  branches_moved_preparing_notes:
-    "Las ramas cambiaron mientras se preparaban las notas de la release. Volvé a encolar la release cuando se estabilicen.",
-  creation_interrupted:
-    "La creación de la release se interrumpió a mitad del proceso. Inspeccioná la rama en GitHub antes de reintentar.",
-  production_deployment: (p) =>
-    p?.detail
-      ? p.detail
-      : p?.state === "done"
-        ? "Despliegue en producción verificado correctamente."
-        : p?.state === "failed"
-          ? "Falló el despliegue o la verificación en producción. Revisá los workflows y logs de producción en GitHub."
-          : "La verificación en producción quedó bloqueada. Comprobá los checks y el estado de main en GitHub.",
-  candidate_changed:
-    "El PR o la rama de release se modificó fuera del orquestador. Revisá los commits del PR en GitHub.",
-  base_or_pr_changed:
-    "El PR de release se cerró, pasó a borrador o cambió main. Revisá el PR en GitHub antes de reintentar.",
-  release_ci: (p) =>
-    p?.detail
-      ? p.detail
-      : p?.state === "failed"
-        ? "Falló el CI del PR de release. Revisá los checks fallidos en GitHub."
-        : "El CI de la release quedó bloqueado o con jobs omitidos. Revisá los checks obligatorios en GitHub.",
-  review_requested:
-    "Hay cambios solicitados en el PR de release. Resolvé los comentarios en GitHub para habilitar el merge.",
-  branches_moved:
-    "Cambiaron main o develop antes de hacer merge. Revisá las ramas y volvé a encolar la release.",
-  merge_rejected:
-    "GitHub rechazó el merge del PR de release. Revisá las reglas de protección de main o posibles conflictos.",
-};
-const legacyReleaseMessages = {
-  "No changes": "no_changes",
-  "Open release": "open_release",
-  "CI disabled": "ci_disabled",
-  "Existing branch": "existing_branch",
-  "Unexpected branch": "unexpected_branch",
-  "Branches moved during pause": "branches_moved_during_pause",
-  "Cannot reconcile main": "cannot_reconcile_main",
-  "Branches moved while preparing notes": "branches_moved_preparing_notes",
-  "Creation interrupted. Inspect branch before retrying.": "creation_interrupted",
-  "Candidate changed": "candidate_changed",
-  "Base or PR changed": "base_or_pr_changed",
-  "Review requested": "review_requested",
-  "Branches moved": "branches_moved",
-  "Merge rejected": "merge_rejected",
-};
-function formatReleaseReason(x) {
-  if (x.reason?.code) {
-    const text = formatReason(releaseReasons, x.reason.code, x.reason.params);
-    if (text) return text;
-  }
-  const msg = x.message;
-  if (!msg) return "";
-  if (msg === "Release CI") return formatReason(releaseReasons, "release_ci", { state: x.state });
-  if (msg.startsWith("Timeout in "))
-    return formatReason(releaseReasons, "timeout", { state: msg.slice("Timeout in ".length) });
-  if (msg.startsWith("Production deployment "))
-    return formatReason(releaseReasons, "production_deployment", {
-      state: msg.slice("Production deployment ".length),
-    });
-  const legacy = legacyReleaseMessages[msg];
-  if (legacy) return formatReason(releaseReasons, legacy);
-  return msg;
-}
 const policyDeliveryStates = {
   sent: "Stitch informado",
   pending: "Falta configurar el workspace o token de Stitch",
@@ -1246,7 +1024,7 @@ function buildListUrl(groups) {
   else if (!overview()) {
     const isIntegrated = location.hash === integratedHash;
     params.set("integrated", isIntegrated ? "1" : "0");
-    if (!isIntegrated) params.set("hideDiscarded", "1");
+    params.set("hideDiscarded", "1");
   }
   set("state", $("state").value);
   set("review", $("review").value);
@@ -2521,6 +2299,7 @@ function releaseDetail(x) {
   const hasBranch = !["queued", "skipped"].includes(x.state);
   const content = [badge(releaseState(x.state))];
   const cause = formatReleaseReason(x);
+  const technicalDetail = formatReleaseTechnicalDetail(x);
   if (cause) {
     content.push(
       ["blocked", "failed"].includes(x.state)
@@ -2543,15 +2322,15 @@ function releaseDetail(x) {
     links.append(externalLink(ciHref, "Ver checks en Actions", icon("external")));
   }
   if (links.childElementCount) content.push(links);
-  content.push(
-    fields(
-      ["Versión", x.version],
-      ["Inicio", date(x.start)],
-      ["Ruta", "develop → main"],
-      ["Rama", hasBranch ? branchLink(x.repo, branchName) : branchName],
-      ["PR de release", x.pr ? link(x.repo, x.pr, "#" + x.pr, icon("external")) : "Sin crear"],
-    ),
-  );
+  const detailFields = [
+    ["Versión", x.version],
+    ["Inicio", date(x.start)],
+    ["Ruta", "develop → main"],
+    ["Rama", hasBranch ? branchLink(x.repo, branchName) : branchName],
+    ["PR de release", x.pr ? link(x.repo, x.pr, "#" + x.pr, icon("external")) : "Sin crear"],
+  ];
+  if (technicalDetail) detailFields.push(["Detalle técnico", technicalDetail]);
+  content.push(fields(...detailFields));
   if (["failed", "blocked"].includes(x.state)) {
     const publishEnabled = data.publish.includes(x.repo);
     const paused = stopped(x.repo);

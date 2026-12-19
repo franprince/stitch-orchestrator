@@ -99,6 +99,15 @@ export function parsePageSize(raw: string | null, fallback: number, max = MAX_PA
   return Math.min(n, max);
 }
 
+export function isExcludedDiscardedClosedPR(
+  r: ClassifiedRow,
+  byBatch: ReadonlyMap<string, BaseBatchSummary>,
+): boolean {
+  return (
+    r.state === "CLOSED" && discardedSource(r.batchId ? byBatch.get(r.batchId) : undefined, r.num)
+  );
+}
+
 function matchesCategory(r: ClassifiedRow, category: string): boolean {
   if (!category) return true;
   if (category === "open") return openPR(r);
@@ -246,6 +255,7 @@ export function computeSummary(
 export function computeProcessingCounts(
   repos: Repo[],
   rows: ClassifiedRow[],
+  batches: BaseBatchSummary[] = [],
 ): Record<string, ProcessingCounts> {
   const empty = (): ProcessingCounts => ({
     "": 0,
@@ -257,9 +267,11 @@ export function computeProcessingCounts(
   });
   const result: Record<string, ProcessingCounts> = { "": empty() };
   for (const repo of repos) result[repo] = empty();
+  const byBatch = new Map<string, BaseBatchSummary>();
+  for (const b of batches) byBatch.set(b.id, b);
 
   for (const r of rows) {
-    if (r.integrated) continue;
+    if (r.integrated || isExcludedDiscardedClosedPR(r, byBatch)) continue;
     const targets = [result[""], result[r.repo]].filter(Boolean);
     const status = r.processing?.status;
     for (const bucket of targets) {
@@ -512,21 +524,16 @@ export function queryPRs(
   }
   const hideDiscardedParam = params.get("hideDiscarded") ?? "";
   const hideDiscarded = hideDiscardedParam === "1" || hideDiscardedParam === "true";
-  const showClosed = !hideDiscarded || processing === "closed" || state === "closed";
-  const visibleUnmerged = showClosed
-    ? unmerged
-    : unmerged.filter(
-        (r) =>
-          r.state !== "CLOSED" ||
-          !discardedSource(r.batchId ? byBatch.get(r.batchId) : undefined, r.num),
-      );
+  const visibleUnmerged =
+    hideDiscarded && processing !== "closed" && state !== "closed"
+      ? unmerged.filter((r) => !isExcludedDiscardedClosedPR(r, byBatch))
+      : unmerged;
   const unmergedTotal = visibleUnmerged.length;
   const integratedTotal = merged.length;
 
   const isIntegratedList = integratedParam === "1" || integratedParam === "true";
   const isUnmergedList = integratedParam === "0" || integratedParam === "false";
   const scoped = isIntegratedList ? merged : isUnmergedList ? visibleUnmerged : filtered;
-  const countBase = isIntegratedList ? merged : isUnmergedList ? unmerged : filtered;
 
   const processingCounts: ProcessingCounts = {
     "": scoped.length,
@@ -536,7 +543,7 @@ export function queryPRs(
     manual: 0,
     closed: 0,
   };
-  for (const r of countBase) {
+  for (const r of scoped) {
     const status = r.processing?.status;
     if (status && status in processingCounts) processingCounts[status]++;
   }

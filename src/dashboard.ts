@@ -570,7 +570,7 @@ export class Dashboard {
       unblockTargets: currentBatches.unblockTargets,
       unblockCount: currentBatches.unblockCount,
       summary: computeSummary(prRepos, rows, batches, latest),
-      processingCounts: computeProcessingCounts(prRepos, rows),
+      processingCounts: computeProcessingCounts(prRepos, rows, batches),
       charts: computeCharts(prRepos, rows),
       batchRepos: this.batchRepos,
       selectors,
