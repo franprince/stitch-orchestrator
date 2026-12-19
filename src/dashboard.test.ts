@@ -37,11 +37,12 @@ function setup(owner = "42", env?: Record<string, string>) {
     path: string,
     body?: Record<string, string>,
     from = origin,
+    extraHeaders: Record<string, string> = {},
   ) {
     const r = await panel.handle(
       new Request(origin + "/dashboard" + path, {
         method: body ? "POST" : "GET",
-        headers: { cookie, origin: from },
+        headers: { cookie, origin: from, ...extraHeaders },
         body: body ? new URLSearchParams(body) : undefined,
       }),
     );
@@ -85,25 +86,32 @@ test("private data and manual releases require authentication, same origin and C
   const page = await response.text();
   const csrf = page.match(/name="csrf" value="([a-f0-9]+)"/)![1];
   const data = { csrf, repo, confirm: repo };
-  expect((await send("/release", data, "null")).status).toBe(403);
+  const invalidOrigin = await send("/release", data, "null");
+  expect(invalidOrigin.status).toBe(403);
+  expect(await invalidOrigin.text()).toContain('href="/dashboard"');
   expect((await send("/release", data, "https://example.org")).status).toBe(
     403,
   );
-  expect((await send("/release", { ...data, csrf: "bad" })).status).toBe(403);
-  expect(
-    (
-      await send("/release", {
-        ...data,
-        repo: "spoty-stats",
-        confirm: "spoty-stats",
-      })
-    ).status,
-  ).toBe(400);
+  const badCsrf = await send("/release", { ...data, csrf: "bad" });
+  expect(badCsrf.status).toBe(403);
+  expect(await badCsrf.text()).toContain('href="/dashboard"');
+  const invalidRepo = await send("/release", {
+    ...data,
+    repo: "spoty-stats",
+    confirm: "spoty-stats",
+  });
+  expect(invalidRepo.status).toBe(400);
+  const invalidRepoHtml = await invalidRepo.text();
+  expect(invalidRepoHtml).toContain("Proyecto no habilitado");
+  expect(invalidRepoHtml).toContain('href="/dashboard"');
   expect(panel.releases.list().length).toBe(0);
   expect((await send("/release", data)).headers.get("location")).toContain(
     "queued",
   );
-  expect((await send("/release", data)).status).toBe(403);
+  // Session-scoped CSRF stays valid across consecutive requests in the same session.
+  expect((await send("/release", data)).headers.get("location")).toContain(
+    "busy",
+  );
   expect(panel.releases.list()[0]).toMatchObject({ repo, state: "queued" });
 });
 test("only an authenticated owner can queue one review of the displayed commit", async () => {
@@ -658,8 +666,12 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect(wake).toBe(0);
   expect((await send("/worker", { ...save, csrf })).status).toBe(303);
   expect(wake).toBe(1);
-  expect((await send("/worker", { ...save, csrf })).status).toBe(403);
+  // Replaying an outdated revision with the same session-scoped CSRF returns stale instead of 403.
+  expect(
+    (await send("/worker", { ...save, csrf })).headers.get("location"),
+  ).toContain("stale");
   const updated = await state();
+  expect(updated.csrf).toBe(csrf);
   expect(updated.quota).toMatchObject({
     revision: 1,
     limit: 100,
@@ -671,11 +683,6 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect(new Worker(panel.worker.q).budget(panel.batchRepos)).toEqual(
     updated.quota,
   );
-  expect(
-    (await send("/worker", { ...save, csrf: updated.csrf })).headers.get(
-      "location",
-    ),
-  ).toContain("stale");
   expect(
     (
       await send("/worker", {
@@ -767,6 +774,704 @@ test("release notes are loaded on demand within the signed-in project's scope", 
   expect(r.headers.get("cache-control")).toContain("no-store");
   expect(await r.json()).toEqual({ stats: "private notes" });
   expect(await (await send("/data")).text()).not.toContain("private notes");
+});
+
+test("OAuth login state is stateless across >1000 requests and rejects tampered or expired cookies", async () => {
+  const { panel, send, login } = setup();
+  for (let i = 0; i < 1005; i++) {
+    const res = await panel.handle(new Request(origin + "/dashboard/login"));
+    expect(res.status).toBe(303);
+  }
+  const loginRes = await panel.handle(new Request(origin + "/dashboard/login"));
+  expect(loginRes.status).toBe(303);
+  const setCookie = loginRes.headers.getSetCookie()[0];
+  expect(setCookie).toContain(
+    "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
+  );
+  const cookiePair = setCookie.split(";")[0];
+  expect(cookiePair.length).toBeLessThan(512);
+  const state = new URL(loginRes.headers.get("location")!).searchParams.get(
+    "state",
+  )!;
+  const [, token] = cookiePair.split("=");
+  const [iv, ct, tag] = token.split(".");
+  const flip = (s: string) => (s[0] === "A" ? "B" : "A") + s.slice(1);
+  for (const badCookie of [
+    `__Host-stitch-oauth=${iv}.${flip(ct)}.${tag}`,
+    `__Host-stitch-oauth=${iv}.${ct}.${flip(tag)}`,
+    `__Host-stitch-oauth=${flip(iv)}.${ct}.${tag}`,
+    "__Host-stitch-oauth=not-a-valid-token",
+    "",
+  ]) {
+    const badRes = await panel.handle(
+      new Request(origin + "/dashboard/callback?code=test&state=" + state, {
+        headers: badCookie ? { cookie: badCookie } : {},
+      }),
+    );
+    expect(badRes.status).toBe(403);
+    expect(badRes.headers.getSetCookie()[0]).toContain(
+      "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+  }
+  const mismatch = await panel.handle(
+    new Request(origin + "/dashboard/callback?code=test&state=wrong", {
+      headers: { cookie: cookiePair },
+    }),
+  );
+  expect(mismatch.status).toBe(403);
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 600001;
+    const expired = await panel.handle(
+      new Request(origin + "/dashboard/callback?code=test&state=" + state, {
+        headers: { cookie: cookiePair },
+      }),
+    );
+    expect(expired.status).toBe(403);
+    expect(expired.headers.getSetCookie()[0]).toContain(
+      "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+    );
+  } finally {
+    Date.now = realNow;
+  }
+  const auth = await login();
+  expect(auth.status).toBe(303);
+  expect(auth.headers.get("location")).toBe("/dashboard");
+  expect(auth.headers.getSetCookie()[0]).toContain(
+    "__Host-stitch-oauth=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0",
+  );
+  expect((await send("/data")).status).toBe(200);
+});
+
+test("metrics sync records ok, paused, and sanitized error outcomes in dashboard snapshots", async () => {
+  const { panel, send, login } = setup();
+  await login();
+  const okFetch = (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [],
+          },
+        },
+      },
+    })) as unknown as typeof fetch;
+
+  await panel.metrics.sync(repo, okFetch);
+  await panel.metrics.sync("spoty-stats", okFetch, () => true);
+
+  let data = await (await send("/data")).json();
+  expect(data.stamps.map((s: any) => s.repo)).toEqual([repo]);
+  expect(data.sync).toEqual([
+    expect.objectContaining({ repo, state: "ok", error: null }),
+    expect.objectContaining({ repo: "spoty-stats", state: "ok", stamp: null }),
+  ]);
+
+  const failHttp = (async () =>
+    new Response("secret ghp_1234567890", { status: 502 })) as unknown as typeof fetch;
+  await expect(panel.metrics.sync(repo, failHttp)).rejects.toThrow("GitHub metrics 502");
+
+  const failGraphql = (async () =>
+    Response.json({
+      errors: [{ message: "Bearer ghp_secret query PRs stack trace" }],
+    })) as unknown as typeof fetch;
+  await expect(panel.metrics.sync("spoty-stats", failGraphql)).rejects.toThrow(
+    "GraphQL metrics unavailable",
+  );
+
+  data = await (await send("/data")).json();
+  expect(data.sync).toEqual([
+    expect.objectContaining({ repo, state: "error", error: "HTTP 502" }),
+    expect.objectContaining({
+      repo: "spoty-stats",
+      state: "error",
+      error: "Error de GraphQL",
+    }),
+  ]);
+  expect(JSON.stringify(data.sync)).not.toContain("ghp_");
+  expect(JSON.stringify(data.sync)).not.toContain("query PRs");
+
+  // Pausing spoty-stats immediately reports paused in snapshot without touching nihongo-renshuu
+  const { csrf, quota } = data;
+  await send("/worker", {
+    csrf,
+    scope: "spoty-stats",
+    action: "stop",
+    revision: String(quota.revision),
+  });
+  data = await (await send("/data")).json();
+  expect(data.sync).toEqual([
+    expect.objectContaining({ repo, state: "error", error: "HTTP 502" }),
+    expect.objectContaining({ repo: "spoty-stats", state: "paused", error: null }),
+  ]);
+
+  // Global pause sets worker.state = "paused" and healthy = true even without a recent tick
+  await send("/worker", {
+    csrf: data.csrf,
+    scope: "*",
+    action: "stop",
+    revision: String(data.quota.revision),
+  });
+  data = await (await send("/data")).json();
+  expect(data.worker).toMatchObject({ healthy: true, state: "paused" });
+});
+
+test("dashboard markup unifies unassigned toggle, decouples sort from filters, and renders chip container", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).not.toContain('id="unassigned"');
+  expect(html).toContain('id="loose"');
+  expect(html).toContain('id="search-clear"');
+  expect(html).toContain('id="filter-chips"');
+  const orderIdx = html.indexOf('id="order"');
+  const filtersIdx = html.indexOf('id="filters"');
+  expect(orderIdx).toBeGreaterThan(-1);
+  expect(filtersIdx).toBeGreaterThan(orderIdx);
+});
+
+test("metrics sync computes preliminary eligibility without storing raw paths and snapshot prefers matching worker status", async () => {
+  const { panel } = setup();
+  const sha = (ch: string) => ch.repeat(40);
+  const mkNode = (
+    number: number,
+    oid: string,
+    files: { path: string; changeType: string }[],
+    totalCount: number,
+    additions: number,
+    deletions = 0,
+  ) => ({
+    number,
+    title: "PR #" + number,
+    state: "OPEN",
+    updatedAt: "2026-12-17T10:00:00Z",
+    headRefName: "stitch/pr-" + number,
+    headRefOid: oid,
+    baseRefName: "develop",
+    reviewDecision: null,
+    isDraft: false,
+    isCrossRepository: false,
+    additions,
+    deletions,
+    mergeable: "MERGEABLE",
+    files: { totalCount, nodes: files },
+    commits: { totalCount: 1 },
+    reviews: { totalCount: 0 },
+    labels: { nodes: [] },
+  });
+
+  await panel.metrics.sync(repo, (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              mkNode(101, sha("a"), [{ path: "package.json", changeType: "MODIFIED" }], 1, 10),
+              mkNode(102, sha("b"), [{ path: ".github/workflows/ci.yml", changeType: "MODIFIED" }], 1, 12),
+              mkNode(103, sha("c"), [{ path: "src/migrations/001.sql", changeType: "ADDED" }], 1, 20),
+              mkNode(104, sha("d"), [{ path: "src/a.ts", changeType: "MODIFIED" }], 305, 200),
+              mkNode(105, sha("e"), [{ path: "src/b.ts", changeType: "RENAMED" }], 1, 30),
+              mkNode(106, sha("f"), [{ path: "src/clean.ts", changeType: "MODIFIED" }], 1, 40),
+            ],
+          },
+        },
+      },
+    })) as unknown as typeof fetch);
+
+  // Worker records authoritative solo-wait for #106 on current SHA,
+  // integrating wait for #101 (must not mask permanent GraphQL exclusion),
+  // and stale worker status for #105 on an old SHA (must fall back to preliminary).
+  panel.worker.recordEligibility(repo, 106, sha("f"), {
+    status: "waiting",
+    reason: "solo-wait",
+    until: Date.now() + 20 * 60000,
+    source: "worker",
+  });
+  panel.worker.recordEligibility(repo, 101, sha("a"), {
+    status: "waiting",
+    reason: "integrating",
+    source: "worker",
+  });
+  panel.worker.recordEligibility(repo, 105, sha("0"), {
+    status: "waiting",
+    reason: "file-overlap",
+    source: "worker",
+  });
+
+  const snap = panel.snapshot("tok");
+  const byNum = new Map(snap.rows.map((r) => [r.num, r]));
+  expect(byNum.get(101)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "preliminary",
+  });
+  expect(byNum.get(102)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "preliminary",
+  });
+  expect(byNum.get(103)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "preliminary",
+  });
+  expect(byNum.get(104)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-files"],
+    files: 305,
+    source: "preliminary",
+  });
+  expect(byNum.get(105)?.eligibility).toMatchObject({
+    status: "excluded",
+    reasons: ["renamed-files"],
+    source: "preliminary",
+  });
+  expect(byNum.get(106)?.eligibility).toMatchObject({
+    status: "waiting",
+    reason: "solo-wait",
+    source: "worker",
+  });
+
+  // Data minimization: raw file paths must never be persisted in metrics or served in snapshot.
+  const rawMetrics = panel.worker.q.db
+    .query<{ data: string }, []>("SELECT data FROM metrics")
+    .all()
+    .map((x) => x.data)
+    .join("\n");
+  const serialized = JSON.stringify(snap) + "\n" + rawMetrics;
+  for (const path of [
+    "package.json",
+    ".github/workflows/ci.yml",
+    "src/migrations/001.sql",
+    "src/clean.ts",
+  ]) {
+    expect(serialized).not.toContain(path);
+  }
+});
+
+test("dashboard UI renders eligibility badges, blocker details without 1h wait text, and eligibility filter", async () => {
+  const { panel, send, login } = setup();
+  const db = panel.worker.q.db;
+  const rows = [
+    {
+      repo,
+      num: 201,
+      title: "Touches restricted file",
+      sha: "a".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:00:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "excluded",
+        reasons: ["restricted-paths"],
+        files: 1,
+        lines: 20,
+        restricted: 1,
+        source: "preliminary",
+      },
+    },
+    {
+      repo,
+      num: 202,
+      title: "Too large and renamed",
+      sha: "b".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:01:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "excluded",
+        reasons: [
+          "too-many-files",
+          "too-many-lines",
+          "too-many-non-backend-lines",
+          "renamed-files",
+        ],
+        files: 305,
+        lines: 2700,
+        renamed: 2,
+        source: "worker",
+      },
+    },
+    {
+      repo,
+      num: 203,
+      title: "Waiting solo PR",
+      sha: "c".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:02:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "waiting",
+        reason: "solo-wait",
+        until: Date.now() + 25 * 60000,
+        source: "worker",
+      },
+    },
+    {
+      repo,
+      num: 204,
+      title: "Blocked by integration PR",
+      sha: "d".repeat(40),
+      base: "develop",
+      updated: "2026-12-17T10:03:00Z",
+      state: "OPEN",
+      draft: false,
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      eligibility: {
+        status: "waiting",
+        reason: "integrating",
+        source: "worker",
+      },
+    },
+  ];
+  for (const r of rows) {
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [repo, r.num, JSON.stringify(r)]);
+  }
+  await login();
+  const page = await (await send("")).text();
+  expect(page).toContain('id="eligibility"');
+  expect(page).toContain('value="excluded">Revisión manual</option>');
+  expect(page).toContain('value="waiting">Esperando lote</option>');
+
+  // Execute the panel script against a minimal DOM harness to verify rendering branches.
+  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  const makeNode = (tag: string): any => {
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      children: [],
+      dataset: {},
+      attributes: {},
+      value: "",
+      hidden: false,
+      open: false,
+      disabled: false,
+      title: "",
+      selectedOptions: [{ text: "" }],
+      parentElement: { hidden: false },
+      classList: {
+        toggle: () => {},
+        add: () => {},
+      },
+      setAttribute(k: string, v: string) {
+        this.attributes[k] = v;
+      },
+      removeAttribute(k: string) {
+        delete this.attributes[k];
+      },
+      getAttribute(k: string) {
+        return this.attributes[k];
+      },
+      hasAttribute(k: string) {
+        return k in this.attributes;
+      },
+      get lastElementChild() {
+        return this.children[this.children.length - 1];
+      },
+      append(...items: any[]) {
+        this.children.push(...items);
+      },
+      replaceChildren(...items: any[]) {
+        this.children = [...items];
+      },
+      querySelector: () => makeNode("div"),
+      querySelectorAll: () => [],
+      add() {},
+      focus() {},
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+      get textContent(): string {
+        return this.children
+          .map((c: any) => (typeof c === "string" || typeof c === "number" ? String(c) : c.textContent))
+          .join(" ");
+      },
+      set textContent(v: string) {
+        this.children = [v];
+      },
+    };
+    return node;
+  };
+  const elements = new Map<string, any>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) elements.set(id, makeNode("div"));
+    return elements.get(id);
+  };
+  getEl("unblock").append(makeNode("span"));
+  const doc: any = {
+    hidden: false,
+    activeElement: { isConnected: true },
+    getElementById: getEl,
+    createElement: (tag: string) => makeNode(tag),
+    createElementNS: (_ns: string, tag: string) => makeNode(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+  const fn = new Function(
+    "document",
+    "window",
+    "location",
+    "history",
+    "Option",
+    "setInterval",
+    "setTimeout",
+    "clearTimeout",
+    "fetch",
+    code + "\nreturn { reason, prDetail: pr => renderPRDetail({pr}), displayList, data, $ };",
+  );
+  const api = fn(
+    doc,
+    { scrollTo: () => {} },
+    { hash: "", search: "", replace: () => {}, reload: () => {} },
+    { replaceState: () => {} },
+    function Option(text: string, value: string) {
+      return { text, value };
+    },
+    () => 0,
+    () => 0,
+    () => {},
+    async (url: string) => {
+      const { pathname, searchParams } = new URL(url, origin);
+      return Response.json(pathname.endsWith("/prs") ? panel.listPRs(searchParams) : panel.listBatches(searchParams));
+    },
+  );
+  const snapRows = api.data.rows;
+  const r201 = snapRows.find((r: any) => r.num === 201);
+  const r202 = snapRows.find((r: any) => r.num === 202);
+  const r203 = snapRows.find((r: any) => r.num === 203);
+  const r204 = snapRows.find((r: any) => r.num === 204);
+
+  expect(api.reason(r201).textContent).toContain("Revisión manual");
+  expect(api.reason(r201).textContent).toContain("Ruta restringida");
+  expect(api.reason(r202).textContent).toContain("Revisión manual");
+  expect(api.reason(r202).textContent).toContain("Más de 299 archivos · 305 archivos");
+  expect(api.reason(r203).textContent).toContain("Esperando lote");
+  expect(api.reason(r203).textContent).toContain("En espera · faltan");
+  expect(api.reason(r204).textContent).toContain("Esperando lote");
+  expect(api.reason(r204).textContent).toContain("Lote en integración");
+
+  // Detail dialog for excluded PRs must list blockers and NEVER show the 1h batching message
+  api.prDetail(r201);
+  const detail201 = getEl("detail-content").textContent;
+  expect(detail201).toContain("Revisión manual");
+  expect(detail201).toContain("ruta restringida");
+  expect(detail201).not.toContain("después de una hora");
+
+  api.prDetail(r202);
+  const detail202 = getEl("detail-content").textContent;
+  expect(detail202).toContain("299 archivos");
+  expect(detail202).toContain("2500 líneas");
+  expect(detail202).toContain("1250 líneas");
+  expect(detail202).toContain("renombrados");
+  expect(detail202).not.toContain("después de una hora");
+
+  // Detail dialog for waiting PRs displays accurate wait states
+  api.prDetail(r203);
+  expect(getEl("detail-content").textContent).toContain("en espera (faltan");
+  api.prDetail(r204);
+  expect(getEl("detail-content").textContent).toContain("PR de integración abierto");
+
+  // Eligibility filter isolates excluded vs waiting PRs
+  const eligibleNumbers = (eligibility: string) => panel.listPRs(new URLSearchParams({ eligibility })).items.map(r => r.num).sort();
+  expect(eligibleNumbers("excluded")).toEqual([201, 202]);
+  expect(eligibleNumbers("waiting")).toEqual([203, 204]);
+
+  // Verify hoisted eligibility filter and active filter label via displayList()
+  getEl("eligibility").value = "excluded";
+  getEl("eligibility").selectedOptions = [{ text: "Revisión manual" }];
+  await api.displayList();
+  expect(getEl("filter-chips").textContent).toContain("Elegibilidad: Revisión manual");
+
+});
+
+test("JSON fetch mutations return snapshots, preserve session CSRF, report conflicts, and handle expired sessions", async () => {
+  const { panel, send, login } = setup();
+  const acceptJson = { accept: "application/json" };
+  let wake = 0;
+  panel.wake = () => {
+    wake++;
+  };
+
+  // Expired/missing session returns 401 JSON for fetch mutations.
+  const unauth = await send("/worker", { action: "pause", revision: "0" }, origin, acceptJson);
+  expect(unauth.status).toBe(401);
+  expect(unauth.headers.get("content-type")).toContain("application/json");
+
+  await login();
+  const initial = await (await send("/data")).json();
+  const csrf = initial.csrf;
+
+  // Invalid worker mutation returns 400 JSON with error text and snapshot.
+  const invalidWorker = await send(
+    "/worker",
+    { action: "save", limit: "0", batchSize: "3", revision: "0", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(invalidWorker.status).toBe(400);
+  expect(invalidWorker.headers.get("content-type")).toContain("application/json");
+  expect(await invalidWorker.json()).toMatchObject({
+    result: "invalid",
+    error: "Límites inválidos",
+    snapshot: { csrf, quota: { revision: 0 } },
+  });
+
+  // Valid worker mutation returns 200 JSON with updated snapshot and stable CSRF.
+  const saved = await send(
+    "/worker",
+    { action: "resume", limit: "50", batchSize: "4", revision: "0", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(saved.status).toBe(200);
+  expect(wake).toBe(1);
+  const savedBody = await saved.json();
+  expect(savedBody).toMatchObject({
+    result: "resume",
+    snapshot: {
+      csrf,
+      quota: { revision: 1, limit: 50, batchSize: 4, paused: false },
+    },
+  });
+
+  // Stale revision returns 409 JSON with the latest server snapshot.
+  const stale = await send(
+    "/worker",
+    { action: "save", limit: "25", batchSize: "2", revision: "0", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({
+    result: "stale",
+    snapshot: {
+      csrf,
+      quota: { revision: 1, limit: 50, batchSize: 4 },
+    },
+  });
+
+  // Pause repo and verify release returns 409 blocked JSON with snapshot.
+  const stopped = await send(
+    "/worker",
+    { action: "stop", scope: repo, revision: "1", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(stopped.status).toBe(200);
+  expect((await stopped.json()).snapshot.stopped).toEqual([repo]);
+
+  const blocked = await send(
+    "/release",
+    { repo, confirm: repo, csrf },
+    origin,
+    acceptJson,
+  );
+  expect(blocked.status).toBe(409);
+  expect(await blocked.json()).toMatchObject({
+    result: "blocked",
+    snapshot: { csrf, stopped: [repo] },
+  });
+
+  // Resume repo, enqueue release (queued), then enqueue again (busy) with same session CSRF.
+  const resumed = await send(
+    "/worker",
+    { action: "start", scope: repo, revision: "2", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(resumed.status).toBe(200);
+  expect(wake).toBe(2);
+
+  const queued = await send(
+    "/release",
+    { repo, confirm: repo, csrf },
+    origin,
+    acceptJson,
+  );
+  expect(queued.status).toBe(200);
+  expect(await queued.json()).toMatchObject({
+    result: "queued",
+    snapshot: {
+      csrf,
+      releases: [expect.objectContaining({ repo, state: "queued" })],
+    },
+  });
+
+  const busy = await send(
+    "/release",
+    { repo, confirm: repo, csrf },
+    origin,
+    acceptJson,
+  );
+  expect(busy.status).toBe(200);
+  expect(await busy.json()).toMatchObject({
+    result: "busy",
+    snapshot: { csrf },
+  });
+
+  // Invalid release project returns 400 JSON with error and snapshot.
+  const invalidRelease = await send(
+    "/release",
+    { repo: "spoty-stats", confirm: "spoty-stats", csrf },
+    origin,
+    acceptJson,
+  );
+  expect(invalidRelease.status).toBe(400);
+  expect(await invalidRelease.json()).toMatchObject({
+    result: "invalid",
+    error: "Proyecto no habilitado",
+    snapshot: { csrf },
+  });
+
+  // Bad CSRF still returns 403 JSON.
+  const badCsrf = await send(
+    "/release",
+    { repo, confirm: repo, csrf: "wrong" },
+    origin,
+    acceptJson,
+  );
+  expect(badCsrf.status).toBe(403);
+  expect(badCsrf.headers.get("content-type")).toContain("application/json");
+
+  // Non-JSON worker validation error returns styled gatePage HTML with link to /dashboard.
+  const htmlInvalid = await send("/worker", {
+    action: "save",
+    limit: "0",
+    revision: "3",
+    csrf,
+  });
+  expect(htmlInvalid.status).toBe(400);
+  const html = await htmlInvalid.text();
+  expect(html).toContain("Límites inválidos");
+  expect(html).toContain('href="/dashboard"');
+  expect(html).toContain('class="gate"');
+
+  // Logout remains a full-page 303 redirect and invalidates the session.
+  expect((await send("/logout", { csrf })).status).toBe(303);
+  expect(
+    (await send("/worker", { action: "pause", revision: "3", csrf }, origin, acceptJson)).status,
+  ).toBe(401);
+
 });
 
 test("Dashboard.snapshot() scans batches at most once and new endpoints require auth with security headers", async () => {
@@ -1740,16 +2445,15 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   return {
     _allRows: baseRows,
     _allBatches: baseBatches,
-    rows: initialPRs.items,
     rowsTotal: initialPRs.total,
     unmergedTotal: initialPRs.unmergedTotal,
     integratedTotal: initialPRs.integratedTotal,
     prBatches: initialPRs.batches,
-    batches: initialBatches.items,
     batchesTotal: initialBatches.total,
     currentBatches: currentBatches.items,
     currentBatchesTotal: currentBatches.total,
     unblockTargets: currentBatches.unblockTargets,
+    unblockCount: currentBatches.unblockCount,
     summary: computeSummary(prRepos, baseRows, baseBatches),
     processingCounts: computeProcessingCounts(prRepos, baseRows),
     charts: computeCharts(prRepos, baseRows, now),
@@ -1821,7 +2525,8 @@ test("global capacity survives map filters and links to the exact project queue"
   await new Promise((r) => setTimeout(r, 0));
   expect(get("repo").value).toBe(other);
   expect(get("search").value).toBe("");
-  expect(get("filter-label").textContent).toBe("Elegibles");
+  expect(get("filter-chips").children).toHaveLength(1);
+  expect(get("filter-chips").children[0].children[0].children[0]).toBe("Procesamiento: Elegibles");
   expect(get("count").textContent).toBe("1–1 de 1 PR");
   expect(get("batch-capacity").hidden).toBeTrue();
 });
@@ -2153,6 +2858,47 @@ test("#search input debounces displayList() by 150ms and cancels pending timers 
   h.window.onhashchange();
   expect(h.timers.size).toBe(0);
   expect(h.api.getSearchTimer()).toBeNull();
+});
+
+test("dashboard client assets harden release notes, refresh, and state fallbacks", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  // Continuous spinner animation during slow refreshes
+  expect(page).toContain("#refresh[aria-busy] .icon { animation: spin .55s linear infinite }");
+
+  const code = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  expect(() => new Function(code)).not.toThrow();
+
+  // Release notes cancellation, 401 login link, 404 separation, and transient retry
+  expect(code).toContain("new AbortController()");
+  expect(code).toContain("AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])");
+  expect(code).toContain("abortReleaseNotes()");
+  expect(code).toContain('error?.name === "AbortError"');
+  expect(code).toContain('login.href = "/dashboard/login"');
+  expect(code).toContain("if (response.status === 404)");
+  expect(code).toContain('"Reintentar cargar notas"');
+
+  // Dialog catch-up refresh, notice retry cleanup, and null-safe focus restoration
+  expect(code).toContain("let pendingRefresh = false;");
+  expect(code).toContain("pendingRefresh = true;");
+  expect(code).toContain('dialog.addEventListener("close"');
+  expect(code).toContain("pendingRefresh && !document.hidden && !document.querySelector(\"dialog[open]\")");
+  expect(code).toContain('box.querySelector(".notice-action")?.remove()');
+  expect(code).toContain('{ label: "Reintentar", onClick: () => refresh() }');
+  expect(code).toContain("if (focused && !focused.isConnected)");
+
+  // Fallback dictionary lookups, normalized batch-map verdict, and quota guards
+  expect(code).toContain("Object.hasOwn(levels, detail?.level) ? levels[detail.level] : levels.unknown");
+  expect(code).toContain("Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown");
+  expect(code).toContain("Object.hasOwn(releaseStates, state) ? releaseStates[state] : [state || \"Desconocido\", \"muted\"]");
+  expect(code).toContain("const verdict = verdictKey(b);");
+  expect(code).toContain("(verdicts[verdict] || verdicts.unknown)[0]");
+  expect(code).toContain("Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown");
+  expect(code).toContain('["revision", data.quota?.revision ?? 0]');
+  expect(code).toContain("const limitsPanel = data.quota");
+  expect(code).toContain("const pausePanel = data.stopped");
 });
 
 test("onboarding statuses report structured alert flags for ok, incomplete, error, and legacy entries", async () => {
@@ -2559,6 +3305,45 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
     ).status,
   ).toBe(303);
   expect(panel.loops.view().projects[0].paused).toBeTrue();
+});
+
+test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars, and mobile layout rules", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  // Static modal triggers expose aria-haspopup="dialog"
+  expect(page).toContain('id="worker" aria-haspopup="dialog"');
+  expect(page).toContain('id="new" aria-haspopup="dialog"');
+  expect(page).toContain('id="loop-settings" aria-haspopup="dialog"');
+  const helpButtons = page.match(/<button[^>]*data-help[^>]*>/g) ?? [];
+  expect(helpButtons.length).toBeGreaterThanOrEqual(3);
+  for (const tag of helpButtons) {
+    expect(tag).toContain('aria-haspopup="dialog"');
+  }
+
+  // Dynamic modal triggers and showDetail focus handling
+  const script = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  expect(script).toContain('association.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain('more.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain('help.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain('row.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain("heading.tabIndex = -1");
+  expect(script).toContain("heading.focus({ preventScroll: true })");
+
+  // Desktop scrollbar stability and expandable batch-map source rows
+  const style = page.match(/<style>([\s\S]*?)<\/style>/)![1];
+  expect(style).toMatch(/:root\s*\{[^}]*scrollbar-gutter:\s*stable/);
+  expect(style).toContain("grid-auto-rows: minmax(86px, 1fr)");
+  expect(style).toMatch(/\.map-track \.join\s*\{[^}]*align-self:\s*stretch/);
+
+  // Mobile tap targets >= 24px and visible sync stamp / loose-count / header help
+  expect(style).not.toMatch(/\.more\s*\{\s*width:\s*(?:1\d|2[0-3])px/);
+  expect(style).not.toMatch(/\.toolbar \.quiet\s*\{\s*width:\s*(?:1\d|2[0-3])px/);
+  expect(style).not.toContain(".overview #stamp");
+  expect(style).not.toMatch(/\.account \.quiet\s*\{\s*display:\s*none/);
+  expect(style).not.toMatch(/#loose-count\s*\{\s*display:\s*none/);
+  expect(style).toMatch(/\.sources,\s*\.map-sources\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
 });
 
 test("changing a selector requires login, same origin, current CSRF and revision; preview is read-only", async () => {
@@ -3203,3 +3988,78 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   expect(viewCalls).toBe(1);
 });
 
+
+test("preliminary eligibility respects only reviewed modifications for this project and PR", () => {
+  const node = {
+    number: 294, state: "OPEN", commits: { totalCount: 1 }, headRefOid: "a".repeat(40),
+    additions: 1, deletions: 1, labels: { nodes: [] }, reviews: { totalCount: 0 },
+    files: { totalCount: 2, nodes: ["eslint.config.js", "vite.config.ts"].map(path => ({ path, changeType: "MODIFIED" })) },
+  };
+  expect(summarize(node, "spoty-stats").eligibility?.status).toBe("eligible");
+  expect(summarize({ ...node, number: 295 }, "spoty-stats").eligibility?.status).toBe("excluded");
+  node.files.nodes[0].changeType = "ADDED";
+  expect(summarize(node, "spoty-stats").eligibility?.status).toBe("excluded");
+});
+
+test("dashboard expires old planning reasons even without another worker cycle", () => {
+  const { panel } = setup();
+  panel.worker.recordEligibility(repo, 17, "a".repeat(40), { status: "waiting", reason: "integrating", source: "worker" });
+  expect(panel.worker.eligibility().size).toBe(1);
+  panel.worker.q.db.run("UPDATE pr_eligibility SET updated = ?", [Date.now() - 301_000]);
+  expect(panel.worker.eligibility().size).toBe(0);
+});
+
+test("a paused release target never confirms the next available project", () => {
+  const panel = uiText("panel.js");
+  const nodes = {
+    target: { get value() { return selected; }, set value(value: string) { selected = value === "other" ? value : ""; } },
+    confirmRepo: { value: "original" }, warning: { textContent: "" }, submit: { disabled: false },
+  };
+  let selected = "other";
+  const restore = new Function("$", "data", panel.slice(panel.indexOf("function restoreReleaseTarget("), panel.indexOf("const stopped = (repo)")) + "\nreturn restoreReleaseTarget;")(
+    (key: keyof typeof nodes) => nodes[key], { releases: [] });
+  restore("original");
+  expect(nodes.confirmRepo.value).toBe("");
+  expect(nodes.submit.disabled).toBeTrue();
+  restore("other");
+  expect(nodes.confirmRepo.value).toBe("other");
+  expect(nodes.submit.disabled).toBeFalse();
+});
+
+test("polling cannot replace a newer filter or its bulk action with a stale page", async () => {
+  const initial = sampleSnapshot();
+  let resolvePage!: (res: Response) => void;
+  const slow = new Promise<Response>((resolve) => { resolvePage = resolve; });
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/data") return Response.json({ ...initial, csrf: "old-session" });
+      if (u.searchParams.get("order") === "old") return slow;
+      return Response.json(queryPRs(initial._allRows, initial._allBatches, u.searchParams));
+    },
+  });
+  h.elements.get("order").value = "old";
+  const polling = h.api.refresh();
+  h.elements.get("order").value = "";
+  h.elements.get("search").value = "no such pull request";
+  await h.api.displayList();
+  expect(h.elements.get("count").textContent).toBe("0 resultados");
+  resolvePage(Response.json(queryPRs(initial._allRows, initial._allBatches, new URLSearchParams())));
+  await polling;
+  expect(h.api.getData().csrf).toBe(initial.csrf);
+  expect(h.elements.get("count").textContent).toBe("0 resultados");
+  expect(h.elements.get("unblock").hidden).toBeTrue();
+});
+
+test("large unblock selections are counted on list reads and loaded only on request", () => {
+  const example = sampleSnapshot()._allRows[0];
+  const rows = Array.from({ length: 80 }, (_, i) => ({
+    ...example, num: i + 1, state: "OPEN", integrated: false,
+    conflict: false, resolution: { status: "blocked", stopped: false },
+  }));
+  const params = new URLSearchParams({ pageSize: "1" });
+  expect(queryPRs(rows, [], params)).toMatchObject({ unblockCount: 80, unblockTargets: [] });
+  params.set("targets", "1");
+  expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
+});

@@ -376,6 +376,15 @@ export function computeCharts(
   return result;
 }
 
+// Avoid serializing every matching PR on each poll. The confirmation dialog
+// requests the complete selection on demand if it exceeds one page.
+function bulkSelection(params: URLSearchParams, rows: ClassifiedRow[], pageSize: number) {
+  return {
+    unblockCount: rows.length,
+    unblockTargets: rows.length <= pageSize || params.get("targets") === "1" ? rows : [],
+  };
+}
+
 export function queryBatches(
   batches: BaseBatchSummary[],
   rows: ClassifiedRow[],
@@ -485,7 +494,7 @@ export function queryBatches(
     .slice(start, start + pageSize)
     .map((b) => enrichBatch(b, byPR));
 
-  return { items, total, page, pageSize, pages, unblockTargets };
+  return { items, total, page, pageSize, pages, ...bulkSelection(params, unblockTargets, pageSize) };
 }
 
 export function queryPRs(
@@ -493,6 +502,7 @@ export function queryPRs(
   batches: BaseBatchSummary[],
   params: URLSearchParams,
   enabledRepos?: ReadonlySet<string>,
+  batchRepos?: readonly string[],
 ) {
   const byBatch = new Map<string, BaseBatchSummary>();
   for (const b of batches) byBatch.set(b.id, b);
@@ -503,6 +513,7 @@ export function queryPRs(
   const loose = looseParam === "1" || looseParam === "true";
   const integratedParam = params.get("integrated") ?? "";
   const state = params.get("state") ?? "";
+  const eligibility = params.get("eligibility") ?? "";
   const review = params.get("review") ?? "";
   const base = params.get("base") ?? "";
   const level = params.get("level") ?? "";
@@ -519,6 +530,11 @@ export function queryPRs(
 
   const filtered = rows.filter((r) => {
     if (repo && r.repo !== repo) return false;
+    if (eligibility) {
+      if (!r.eligibility || r.batchId || r.state !== "OPEN" || r.draft || r.base !== "develop" ||
+          (batchRepos && !batchRepos.includes(r.repo)) || (enabledRepos && !enabledRepos.has(r.repo))) return false;
+      if ((r.eligibility.status === "excluded" ? "excluded" : "waiting") !== eligibility) return false;
+    }
     if (loose && (!openPR(r) || r.batchId)) return false;
     const batch = r.batchId ? byBatch.get(r.batchId) : undefined;
     const item = batch
@@ -639,7 +655,7 @@ export function queryPRs(
     unmergedTotal,
     integratedTotal,
     processingCounts,
-    unblockTargets,
+    ...bulkSelection(params, unblockTargets, pageSize),
     page,
     pageSize,
     pages,

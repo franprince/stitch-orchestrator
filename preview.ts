@@ -8,7 +8,7 @@ import { pcWait } from "./src/pc-ci";
 import { Dashboard } from "./src/dashboard";
 import { Releases } from "./src/releases";
 import { GitHubLogin } from "./src/oauth";
-import { dashboardPage, loginPage } from "./src/page";
+import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { statusResponse } from "./src/health";
 import { assetPolicy } from "./src/ui/frame";
 import { Loops } from "./src/loops";
@@ -96,6 +96,7 @@ function addPR(
   modified = false,
   rejected = false,
   base = "develop",
+  eligibility?: unknown,
 ) {
   const repo = loopRepos[index],
     revision = sha(repo + num),
@@ -129,6 +130,7 @@ function addPR(
         lines,
         conflict,
       }),
+      eligibility,
       reviewDecision: rejected
         ? "CHANGES_REQUESTED"
         : reviewed && num % 2
@@ -305,8 +307,40 @@ for (let d = 0; d < 14; d++) {
       i < modified,
       i >= open && i < open + rejected,
       n % 5 ? "develop" : "main",
+      i < open && n % 5
+        ? { status: "eligible", source: "preliminary" }
+        : undefined,
     );
 }
+addPR(0, 401, now - 18 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["restricted-paths"],
+  files: 3,
+  lines: 42,
+  restricted: 1,
+  source: "preliminary",
+});
+addPR(1, 402, now - 42 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["too-many-files"],
+  files: 310,
+  lines: 920,
+  source: "worker",
+});
+addPR(2, 403, now - 65 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["renamed-files", "too-many-non-backend-lines"],
+  files: 12,
+  lines: 1480,
+  renamed: 2,
+  source: "worker",
+});
+addPR(3, 404, now - 36 * minute, "OPEN", true, false, false, "develop", {
+  status: "waiting",
+  reason: "solo-wait",
+  until: now + 24 * minute,
+  source: "worker",
+});
 batch(2, 240, 5640, "done");
 batch(0, 244, 4130, "done");
 batch(1, 308, 2400, "done");
@@ -528,93 +562,143 @@ const server = Bun.serve({
     const { pathname, origin } = new URL(req.url);
     panel.lastTick = Date.now() - minute;
     if (!pathname.startsWith("/dashboard"))
-      return statusResponse(req, panel.lastTick);
+      return statusResponse(req, panel.lastTick, {
+        configured: true,
+        paused: panel.worker.controls.stopped("*"),
+      });
     if (req.method === "POST") {
+      const wantsJson =
+        req.headers.get("accept")?.includes("application/json") ?? false;
+      const htmlError = (
+        title: string,
+        heading: string,
+        message: string,
+        status: number,
+      ) =>
+        new Response(errorPage(title, heading, message), {
+          status,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
       if (req.headers.get("origin") !== origin)
-        return new Response(null, { status: 403 });
-      const form = await req.formData();
-      if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
+        return wantsJson
+          ? Response.json({ error: "Solicitud no autorizada." }, { status: 403 })
+          : htmlError(
+              "Solicitud rechazada",
+              "No se pudo validar la solicitud",
+              "El pedido no provino del panel. Volvé al panel e intentá de nuevo.",
+              403,
+            );
+      const form = new URLSearchParams(await req.text());
+      if (form.get("csrf") !== csrf)
+        return wantsJson
+          ? Response.json(
+              { error: "La sesión cambió. Recargá el panel e intentá de nuevo." },
+              { status: 403 },
+            )
+          : htmlError(
+              "Solicitud rechazada",
+              "No se pudo validar la solicitud",
+              "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
+              403,
+            );
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
+      if (pathname === "/dashboard/selector") {
+        const change = panel.worker.selectors.change(
+          form,
+          repos,
+          panel.worker.all(),
+        );
+        return Response.json(
+          { ...change, csrf },
+          {
+            status:
+              change.result === "invalid"
+                ? 400
+                : change.result === "stale"
+                  ? 409
+                  : 200,
+          },
+        );
+      }
+      if (pathname === "/dashboard/conflicts") {
+        const result = panel.fixConflict(form, () => true);
+        return Response.json(
+          { ...result, csrf },
+          {
+            status:
+              result.result === "invalid"
+                ? 400
+                : result.result === "stale"
+                  ? 409
+                  : 200,
+          },
+        );
+      }
       if (
-        [
-          "/dashboard/loops",
-          "/dashboard/worker",
-          "/dashboard/selector",
-          "/dashboard/review",
-          "/dashboard/resolve",
-          "/dashboard/conflicts",
-          "/dashboard/codex-review",
-          "/dashboard/orchestrator-merge",
-        ].includes(pathname)
+        pathname === "/dashboard/codex-review" ||
+        pathname === "/dashboard/orchestrator-merge"
       ) {
-        const fields = new URLSearchParams();
-        for (const [key, value] of form) fields.append(key, String(value));
-        if (pathname === "/dashboard/conflicts") {
-          const result = panel.fixConflict(fields, () => true);
-          return Response.json(
-            { ...result, csrf },
-            {
-              status:
-                result.result === "invalid"
-                  ? 400
-                  : result.result === "stale"
-                    ? 409
-                    : 200,
-            },
-          );
-        }
-        if (pathname === "/dashboard/selector") {
-          const change = panel.worker.selectors.change(
-            fields,
-            repos,
-            panel.worker.all(),
-          );
-          return Response.json(
-            { ...change, csrf },
-            {
-              status:
-                change.result === "invalid"
-                  ? 400
-                  : change.result === "stale"
-                    ? 409
-                    : 200,
-            },
-          );
-        }
-        if (
-          pathname === "/dashboard/codex-review" ||
-          pathname === "/dashboard/orchestrator-merge"
-        ) {
-          const result = await panel.orchestratorAction(
-            pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
-            fields,
-            () => true,
-          );
-          return Response.json(
-            { ...result, csrf },
-            { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
-          );
-        }
-        if (pathname === "/dashboard/review" || pathname === "/dashboard/resolve") {
-          const result = pathname === "/dashboard/review" ? panel.requestReview(fields)
-            : await panel.resolveBlock(fields, () => true);
-          return Response.json(
-            { result, csrf },
-            { status: result === "invalid" ? 400 : result === "stale" ? 409 : 200 },
-          );
-        }
-        if (pathname === "/dashboard/loops") {
-          const result = loops.change(fields);
-          if (result === "invalid" || result === "stale")
-            return new Response(null, { status: 409 });
+        const result = await panel.orchestratorAction(
+          pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
+          form,
+          () => true,
+        );
+        return Response.json(
+          { ...result, csrf },
+          { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
+        );
+      }
+      if (pathname === "/dashboard/review" || pathname === "/dashboard/resolve") {
+        const result =
+          pathname === "/dashboard/review"
+            ? panel.requestReview(form)
+            : await panel.resolveBlock(form, () => true);
+        return Response.json(
+          { result, csrf },
+          { status: result === "invalid" ? 400 : result === "stale" ? 409 : 200 },
+        );
+      }
+      if (pathname === "/dashboard/loops") {
+        const result = loops.change(form);
+        if (result === "invalid" || result === "stale")
+          return new Response(null, { status: 409 });
+        await loops.tick();
+        return Response.json({ result, csrf, board: loops.view() });
+      }
+      if (pathname === "/dashboard/worker") {
+        const result = panel.changeWorker(form);
+        if (result === "invalid")
+          return wantsJson
+            ? Response.json(
+                {
+                  result,
+                  error: "Límites inválidos",
+                  snapshot: panel.snapshot(csrf),
+                },
+                { status: 400 },
+              )
+            : htmlError(
+                "Límites inválidos",
+                "Límites inválidos",
+                "Revisá los valores ingresados y volvé a intentar desde el panel.",
+                400,
+              );
+        if (result === "stale")
+          return wantsJson
+            ? Response.json(
+                { result, snapshot: panel.snapshot(csrf) },
+                { status: 409 },
+              )
+            : Response.redirect(origin + "/dashboard?worker=stale", 303);
+        if (result === "start" || result === "save" || result === "resume")
           await loops.tick();
-          return Response.json({ result, csrf, board: loops.view() });
-        }
-        const result = panel.changeWorker(fields);
-        if (result === "invalid") return new Response("Límites inválidos", { status: 400 });
-        if (result === "start" || result === "save" || result === "resume") await loops.tick();
-        return Response.redirect(origin + "/dashboard?worker=" + result, 303);
+        return wantsJson
+          ? Response.json({ result, snapshot: panel.snapshot(csrf) })
+          : Response.redirect(origin + "/dashboard?worker=" + result, 303);
       }
       const repo = form.get("repo") as Repo;
       if (
@@ -622,12 +706,38 @@ const server = Bun.serve({
         !repos.includes(repo) ||
         form.get("confirm") !== repo
       )
-        return new Response(null, { status: 400 });
+        return wantsJson
+          ? Response.json(
+              {
+                result: "invalid",
+                error: "Proyecto no habilitado",
+                snapshot: panel.snapshot(csrf),
+              },
+              { status: 400 },
+            )
+          : htmlError(
+              "Proyecto no habilitado",
+              "Proyecto no habilitado",
+              "Este proyecto no está habilitado para releases manuales o la confirmación no coincide.",
+              400,
+            );
+      if (panel.worker.controls.stopped(repo))
+        return wantsJson
+          ? Response.json(
+              {
+                result: "blocked",
+                error:
+                  "El proyecto está en pausa. Reanudalo para crear una release.",
+                snapshot: panel.snapshot(csrf),
+              },
+              { status: 409 },
+            )
+          : Response.redirect(origin + "/dashboard?worker=blocked", 303);
       const ok = panel.releases.enqueue(repo, "demo-" + Date.now());
-      return Response.redirect(
-        origin + "/dashboard?release=" + (ok ? "queued" : "busy"),
-        303,
-      );
+      const result = ok ? "queued" : "busy";
+      return wantsJson
+        ? Response.json({ result, snapshot: panel.snapshot(csrf) })
+        : Response.redirect(origin + "/dashboard?release=" + result, 303);
     }
     if (pathname === "/dashboard/loops") return Response.json(loops.view());
     if (pathname === "/dashboard/release-notes") {

@@ -6,6 +6,23 @@ import { checks, workflows } from "./ci-config";
 import { unstarted } from "./pc-ci";
 export { checks, workflows };
 
+export async function jobsSucceeded(
+  api: API,
+  runId: number,
+  sha: string | undefined,
+  expected: string[],
+) {
+  const jobs = await api("actions/runs/" + runId + "/jobs?per_page=100");
+  return (
+    expected.length > 0 &&
+    expected.every((name) =>
+      jobs.jobs.some(
+        (j: any) =>
+          j.name === name && j.conclusion === "success" && j.head_sha === sha,
+      ),
+    )
+  );
+}
 type RunTarget = { repo: Repo; sha?: string; branch: string };
 export type PreviousPC = {
   base: string;
@@ -15,7 +32,7 @@ export type PreviousPC = {
   attempt: number;
 };
 export async function latestRun(
-  x: RunTarget & { start?: number; pr?: number },
+  x: RunTarget & { start?: number; pr?: number; base?: string },
   api: API,
 ) {
   const list = await api(
@@ -30,11 +47,20 @@ export async function latestRun(
       r.head_branch === x.branch &&
       r.path === ".github/workflows/" + workflows[x.repo] &&
       (x.start === undefined || Date.parse(r.created_at) >= x.start - 60000) &&
-      (!r.head_repository ||
-        r.head_repository.full_name === fullName(x.repo)) &&
-      (!x.pr ||
-        !r.pull_requests?.length ||
-        r.pull_requests.some((p: any) => p.number === x.pr)),
+      (x.base !== undefined
+        ? r.head_repository?.full_name === fullName(x.repo) &&
+          Array.isArray(r.pull_requests) &&
+          r.pull_requests.some(
+            (p: any) =>
+              p?.number === x.pr &&
+              p?.base?.ref === x.base &&
+              p?.head?.ref === x.branch,
+          )
+        : (!r.head_repository ||
+            r.head_repository.full_name === fullName(x.repo)) &&
+          (!x.pr ||
+            !r.pull_requests?.length ||
+            r.pull_requests.some((p: any) => p.number === x.pr))),
   );
   return matching.sort((a: any, b: any) => b.id - a.id)[0];
 }
@@ -254,10 +280,14 @@ export async function runCursor(
 }
 
 export async function actionsGate(
-  x: RunTarget & {
-    start: number;
-    original?: { pr: number; base: string; after: number };
-  },
+  x: RunTarget & { start: number } & (
+    | { pr: number; base: string; original?: undefined }
+    | {
+        original: { pr: number; base: string; after: number };
+        pr?: undefined;
+        base?: undefined;
+      }
+  ),
   api: API,
 ) {
   const run = await latestRun(x, api);
@@ -280,14 +310,7 @@ export async function actionsGate(
   }
   if (run.conclusion === "failure") return "failed";
   if (run.conclusion !== "success") return "blocked";
-  const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
-  return checks[x.repo].length &&
-    checks[x.repo].every((name) =>
-      jobs.jobs.some(
-        (j: any) =>
-          j.name === name && j.conclusion === "success" && j.head_sha === x.sha,
-      ),
-    )
+  return (await jobsSucceeded(api, run.id, x.sha, checks[x.repo]))
     ? "green"
     : "blocked";
 }

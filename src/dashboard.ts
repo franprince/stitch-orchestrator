@@ -24,7 +24,7 @@ import { ConflictFixes } from "./conflict-fixes";
 import { oid } from "./review-patch";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
-import { dashboardPage, loginPage } from "./page";
+import { dashboardPage, errorPage, loginPage } from "./page";
 import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
@@ -72,6 +72,7 @@ function actionResponse(
 export class Dashboard {
   sessions = new Map<string, Session>();
   lastTick = 0;
+  configured = true;
   wake = () => {};
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
@@ -96,13 +97,16 @@ export class Dashboard {
     this.conflicts = new ConflictFixes(worker);
   }
   private reviewRows(history: Batch[], rows: Row[], activeStops?: string[]) {
+    const planning = rows.length
+      ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
+      : undefined;
     const controls = this.worker.controls;
     const controlState = controls.read();
     const { paused, caps } = controlState;
     const stopSet = new Set(activeStops ?? controls.stops());
     const isStopped = (repo: string) => stopSet.has("*") || stopSet.has(repo);
     const batchRepoSet = new Set(this.batchRepos);
-    const classified = classify(rows, history);
+    const classified = classify(rows, history, planning);
     const hasOpenBatchRow = classified.some(
       (row) =>
         row.state === "OPEN" &&
@@ -346,14 +350,42 @@ export class Dashboard {
     const prRepos = this.scopes;
     const enabled = new Set<string>(this.repos);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
+    const stamps = this.metrics
+      .stamps()
+      .filter((r) => prRepos.includes(r.repo));
+    const stopped = this.worker.controls
+      .stops()
+      .filter((s) => s === "*" || prRepos.includes(s));
+    const recordedSync = new Map(
+      this.metrics
+        .syncStatuses()
+        .filter((r) => prRepos.includes(r.repo))
+        .map((r) => [r.repo, r]),
+    );
+    const sync = prRepos.map((repo) => {
+      const rec = recordedSync.get(repo);
+      const fetchedStamp = stamps.find((s) => s.repo === repo)?.stamp ?? null;
+      if (stopped.includes("*") || stopped.includes(repo)) {
+        return {
+          repo,
+          state: "paused" as const,
+          stamp: fetchedStamp,
+          error: null,
+        };
+      }
+      if (rec && rec.state !== "paused") return rec;
+      return {
+        repo,
+        state: "ok" as const,
+        stamp: fetchedStamp,
+        error: null,
+      };
+    });
     const selectors = this.batchRepos
       .filter((repo) => this.worker.selectors.configured(repo))
       .map((repo) => this.worker.selectors.view(repo));
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
     const quota = this.worker.budget(this.batchRepos);
-    const stopped = this.worker.controls
-      .stops()
-      .filter((s) => s === "*" || prRepos.includes(s));
     const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
@@ -393,12 +425,13 @@ export class Dashboard {
       stopped,
       selectors,
       rows,
+      stamps, sync,
       turns: turnList,
       batches,
     };
   }
   snapshot(csrf: string) {
-    const { prRepos, enabled, quota, stopped, selectors, rows, turns, batches } =
+    const { prRepos, enabled, quota, stopped, selectors, rows, turns, batches, stamps, sync } =
       this.loadState();
     // A busy project should not hide another project's most recent release.
     const releases = this.releases
@@ -419,7 +452,7 @@ export class Dashboard {
     const initialPRs = queryPRs(
       rows,
       batches,
-      new URLSearchParams({ integrated: "0" }),
+      new URLSearchParams({ integrated: "0", hideDiscarded: "1" }),
       enabled,
     );
     const includedBatchIds = new Set([
@@ -448,6 +481,7 @@ export class Dashboard {
       currentBatches: currentBatches.items,
       currentBatchesTotal: currentBatches.total,
       unblockTargets: currentBatches.unblockTargets,
+      unblockCount: currentBatches.unblockCount,
       summary: computeSummary(prRepos, rows, batches),
       processingCounts: computeProcessingCounts(prRepos, rows),
       charts: computeCharts(prRepos, rows),
@@ -458,8 +492,12 @@ export class Dashboard {
       loopRepos: this.loops?.repos ?? [],
       loopCapacity: this.loops?.capacity(),
       onboarding: this.onboarding,
-      stamps: this.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
-      worker: publicStatus(this.lastTick),
+      stamps,
+      sync,
+      worker: publicStatus(this.lastTick, {
+        configured: this.configured,
+        paused: stopped.includes("*"),
+      }),
       repos: this.repos,
       publish: this.publish,
       releases,
@@ -472,7 +510,7 @@ export class Dashboard {
   }
   listPRs(params: URLSearchParams) {
     const { enabled, rows, batches } = this.loadState();
-    return queryPRs(rows, batches, params, enabled);
+    return queryPRs(rows, batches, params, enabled, this.batchRepos);
   }
   batchDetail(id: string) {
     const { rows, batches } = this.loadState();
@@ -500,14 +538,16 @@ export class Dashboard {
     );
     const respond = (body: string, status = 200) =>
       new Response(body, { headers, status });
-    const json = (payload: unknown) => {
+    const json = (body: unknown, status = 200) => {
       headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json(payload, { headers });
+      return Response.json(body, { headers, status });
     };
     const redirect = (where: string) => {
       headers.set("Location", where);
       return respond("", 303);
     };
+    const wantsJson =
+      req.headers.get("accept")?.includes("application/json") ?? false;
     if (!this.login.ready) return respond("No disponible", 503);
     const now = Date.now();
     for (const [k, v] of this.sessions)
@@ -571,13 +611,8 @@ export class Dashboard {
       headers.set("Referrer-Policy", "same-origin");
       return respond(dashboardPage(data, nonce));
     }
-    if (req.method === "GET" && path === "/dashboard/login") {
-      try {
-        return redirect(this.login.begin(headers));
-      } catch {
-        return respond(loginPage(true), 429);
-      }
-    }
+    if (req.method === "GET" && path === "/dashboard/login")
+      return redirect(this.login.begin(headers));
     if (req.method === "GET" && path === "/dashboard/callback") {
       headers.set(
         "Set-Cookie",
@@ -601,14 +636,36 @@ export class Dashboard {
       return redirect("/dashboard");
     }
     if (req.method !== "POST") return respond("", 405);
+    const forbidden = (message: string) =>
+      wantsJson
+        ? json({ error: message }, 403)
+        : respond(
+            errorPage(
+              "Solicitud rechazada",
+              "No se pudo validar la solicitud",
+              message,
+            ),
+            403,
+          );
     if (
       req.headers.get("origin") !== origin ||
       req.headers.get("content-type")?.split(";")[0] !==
         "application/x-www-form-urlencoded"
     )
-      return respond("", 403);
+      return forbidden(
+        "El pedido no provino del panel. Volvé al panel e intentá de nuevo.",
+      );
     const form = new URLSearchParams(await req.text());
-    if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
+    if (!session) {
+      if (wantsJson) return json({ error: "Sesión vencida." }, 401);
+      return forbidden(
+        "Tu sesión venció. Volvé al panel para iniciar sesión de nuevo.",
+      );
+    }
+    if (form.get("csrf") !== session.csrf)
+      return forbidden(
+        "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
+      );
     const authorized = () =>
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
@@ -696,21 +753,76 @@ export class Dashboard {
     }
     if (path === "/dashboard/worker") {
       const result = this.changeWorker(form);
-      if (result === "invalid") return respond("Límites inválidos", 400);
-      if (result === "stale") return redirect("/dashboard?worker=stale");
-      session.csrf = random();
+      if (result === "invalid") {
+        if (wantsJson)
+          return json(
+            {
+              result,
+              error: "Límites inválidos",
+              snapshot: this.snapshot(session.csrf),
+            },
+            400,
+          );
+        return respond(
+          errorPage(
+            "Límites inválidos",
+            "Límites inválidos",
+            "Revisá los valores ingresados y volvé a intentar desde el panel.",
+          ),
+          400,
+        );
+      }
+      if (result === "stale") {
+        if (wantsJson)
+          return json(
+            { result, snapshot: this.snapshot(session.csrf) },
+            409,
+          );
+        return redirect("/dashboard?worker=stale");
+      }
+      if (wantsJson)
+        return json({ result, snapshot: this.snapshot(session.csrf) });
       return redirect("/dashboard?worker=" + result);
     }
     if (path !== "/dashboard/release") return respond("", 404);
     const repo = form.get("repo") as Repo;
-    if (!this.publish.includes(repo) || form.get("confirm") !== repo)
-      return respond("Proyecto no habilitado", 400);
-    if (this.worker.controls.stopped(repo))
+    if (!this.publish.includes(repo) || form.get("confirm") !== repo) {
+      if (wantsJson)
+        return json(
+          {
+            result: "invalid",
+            error: "Proyecto no habilitado",
+            snapshot: this.snapshot(session.csrf),
+          },
+          400,
+        );
+      return respond(
+        errorPage(
+          "Proyecto no habilitado",
+          "Proyecto no habilitado",
+          "Este proyecto no está habilitado para releases manuales o la confirmación no coincide.",
+        ),
+        400,
+      );
+    }
+    if (this.worker.controls.stopped(repo)) {
+      if (wantsJson)
+        return json(
+          {
+            result: "blocked",
+            error: "El proyecto está en pausa. Reanudalo para crear una release.",
+            snapshot: this.snapshot(session.csrf),
+          },
+          409,
+        );
       return redirect("/dashboard?worker=blocked");
+    }
     const version =
       "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
     const ok = this.releases.enqueue(repo, version);
-    session.csrf = random();
-    return redirect("/dashboard?release=" + (ok ? "queued" : "busy"));
+    const result = ok ? "queued" : "busy";
+    if (wantsJson)
+      return json({ result, snapshot: this.snapshot(session.csrf) });
+    return redirect("/dashboard?release=" + result);
   }
 }
