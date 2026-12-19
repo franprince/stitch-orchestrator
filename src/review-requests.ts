@@ -95,16 +95,67 @@ function astraTarget(
     return { parent: b };
 }
 
+export type HistoryIndex = {
+  byPr: Map<string, Batch[]>;
+  byId: Map<string, Batch>;
+};
+
+export type ReviewRequestEntry = {
+  error: string | null;
+  astraBatch: string | null;
+};
+
+export type ReviewRequestMap = Map<string, ReviewRequestEntry>;
+
+export function reviewRequestKey({
+  repo,
+  num,
+  sha,
+}: Pick<ReviewRequest, "repo" | "num" | "sha">) {
+  return `${repo}:${num}:${sha}`;
+}
+
+export function indexHistory(history: Batch[]): HistoryIndex {
+  const byPr = new Map<string, Batch[]>();
+  const byId = new Map<string, Batch>();
+  for (const b of history) {
+    if (!byId.has(b.id)) byId.set(b.id, b);
+    if (b.items.length === 0) continue;
+    if (b.items.length === 1) {
+      const key = `${b.repo}:${b.items[0].pr}`;
+      const list = byPr.get(key);
+      if (list) list.push(b);
+      else byPr.set(key, [b]);
+      continue;
+    }
+    const seen = new Set<number>();
+    for (const item of b.items) {
+      if (seen.has(item.pr)) continue;
+      seen.add(item.pr);
+      const key = `${b.repo}:${item.pr}`;
+      const list = byPr.get(key);
+      if (list) list.push(b);
+      else byPr.set(key, [b]);
+    }
+  }
+  return { byPr, byId };
+}
+
 // A manual retry may repeat a known failed revision. It must still respect
 // uncertain dispatches, inspections, and the original integration candidate.
 export function reviewTarget(
   history: Batch[],
   request: ReviewRequest,
+  indexed?: HistoryIndex | Batch[],
 ): Target | undefined {
   const { repo, num, sha, astraBatch } = request;
-  const prior = history.filter(
-    (b) => b.repo === repo && b.items.some((i) => i.pr === num),
-  );
+  const prior = Array.isArray(indexed)
+    ? indexed
+    : indexed
+      ? (indexed.byPr.get(`${repo}:${num}`) ?? [])
+      : history.filter(
+          (b) => b.repo === repo && b.items.some((i) => i.pr === num),
+        );
   if (prior.some((b) => b.state === "done" && includesRevision(b, num, sha)))
     return;
   const last = prior[0];
@@ -149,6 +200,28 @@ export class ReviewRequests {
         "SELECT error,astraBatch FROM review_requests WHERE repo=? AND num=? AND sha=?",
       )
       .get(repo, num, sha);
+  }
+  allByKey(): ReviewRequestMap {
+    const map: ReviewRequestMap = new Map();
+    const rows = this.db
+      .query<
+        {
+          repo: Repo;
+          num: number;
+          sha: string;
+          error: string | null;
+          astraBatch: string | null;
+        },
+        []
+      >("SELECT repo,num,sha,error,astraBatch FROM review_requests")
+      .all();
+    for (const r of rows) {
+      map.set(reviewRequestKey(r), {
+        error: r.error,
+        astraBatch: r.astraBatch,
+      });
+    }
+    return map;
   }
   enqueue({ repo, num, sha, astraBatch }: ReviewRequest) {
     return !!this.db.run(
