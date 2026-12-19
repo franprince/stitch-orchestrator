@@ -17,12 +17,16 @@ Run the exact commands executed by the `Verify` job in `.github/workflows/ci.yml
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
+bun run check
 bun run typecheck
 bun test
+bun run test:pc-ci
 ```
 
 - `bun install --frozen-lockfile --ignore-scripts` verifies that `bun.lock` is in sync with `package.json` and installs locked dependencies (including `typescript` required by `src/equivalence.ts`) without executing lifecycle scripts.
+- `bun run check` runs strict Biome linting, formatting, and assist checks (`biome check --error-on-warnings .`) and exits non-zero on any error or warning.
 - `bun test` runs the full test suite (`package.json` `"test"` script) and must exit with status `0`.
+- `bun run test:pc-ci` runs `python3 -B -m unittest discover -s tools/pc-ci -v` offline to verify the `tools/pc-ci` fallback dispatcher unit tests.
 
 ## CI & Deployment Boundaries
 
@@ -34,7 +38,7 @@ bun test
 - Keep `strict: true` and `noEmit: true` in `tsconfig.json`. Do not silence compiler errors with `@ts-ignore`, `@ts-nocheck`, or loose `any` casts.
 - Keep `typescript` in `dependencies` (not `devDependencies`). `Dockerfile` installs production dependencies with `bun install --frozen-lockfile --production --ignore-scripts`, and `src/equivalence.ts` imports `typescript` at runtime.
 - Keep `@types/bun` in `devDependencies` so production Docker images remain minimal.
-- `tsconfig.json` is scoped to `src/**/*.ts` and `preview.ts`; browser JavaScript files (`src/ui/batch-map.js` and `src/ui/panel.js`) are intentionally excluded.
+- `tsconfig.json` is scoped to `src/**/*.ts`, `preview.ts`, and `tools/**/*.ts`; browser JavaScript files (`src/ui/batch-map.js` and `src/ui/panel.js`) are intentionally excluded.
 
 ## Biome and Git hooks
 
@@ -62,6 +66,7 @@ bun run lint         # Strict lint check across TypeScript, JavaScript, and CSS 
 bun run format:check # Strict formatting check without modifying files
 bun run format       # Apply Biome formatting in place
 bun test             # Run the full Bun test suite
+bun run test:pc-ci   # Run the offline tools/pc-ci Python unittest suite
 ```
 
 ## Guardrails
