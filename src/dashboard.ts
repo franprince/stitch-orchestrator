@@ -579,9 +579,12 @@ export class Dashboard {
       return redirect("/dashboard");
     }
     if (req.method !== "POST") return respond("", 405);
-    const forbidden = (message: string) =>
+    const forbidden = (
+      message: string,
+      code: "invalid_origin" | "csrf_mismatch" | "session_expired",
+    ) =>
       wantsJson
-        ? json({ error: message }, 403)
+        ? json({ error: message, code }, 403)
         : respond(
             errorPage("Solicitud rechazada", "No se pudo validar la solicitud", message),
             403,
@@ -590,15 +593,22 @@ export class Dashboard {
       req.headers.get("origin") !== origin ||
       req.headers.get("content-type")?.split(";")[0] !== "application/x-www-form-urlencoded"
     )
-      return forbidden("El pedido no provino del panel. Volvé al panel e intentá de nuevo.");
+      return forbidden(
+        "El pedido no provino del panel. Volvé al panel e intentá de nuevo.",
+        "invalid_origin",
+      );
     const form = new URLSearchParams(await req.text());
     if (!session) {
-      if (wantsJson) return json({ error: "Sesión vencida." }, 401);
-      return forbidden("Tu sesión venció. Volvé al panel para iniciar sesión de nuevo.");
+      if (wantsJson) return json({ error: "Sesión vencida.", code: "session_expired" }, 401);
+      return forbidden(
+        "Tu sesión venció. Volvé al panel para iniciar sesión de nuevo.",
+        "session_expired",
+      );
     }
     if (form.get("csrf") !== session.csrf)
       return forbidden(
         "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
+        "csrf_mismatch",
       );
     const authorized = () =>
       this.sessions.get(sid) === session &&
