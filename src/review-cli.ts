@@ -1,6 +1,15 @@
-import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+const AUTH_CACHE_TTL_MS = 60_000;
+const authCache = new Map<string, number>();
+const authInFlight = new Map<string, Promise<void>>();
+
+export function clearAuthCache() {
+  authCache.clear();
+  authInFlight.clear();
+}
 
 const codexModel = "gpt-6.3-astra";
 
@@ -134,7 +143,7 @@ export function codexResult(output: string) {
 
 export async function runCLI(name: string, input: string, json = true) {
   const { cli, args, status } = reviewer(name, json);
-  const cwd = mkdtempSync(join(tmpdir(), "review-local-"));
+  const cwd = await mkdtemp(join(tmpdir(), "review-local-"));
   const env = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
@@ -144,12 +153,12 @@ export async function runCLI(name: string, input: string, json = true) {
   // Capture it on a regular file in the private temporary directory.
   async function invoke(argv: string[], prompt?: string) {
     const file = join(cwd, "output");
-    const fd = openSync(file, "w", 0o600);
+    const handle = await open(file, "w", 0o600);
     try {
       const proc = Bun.spawn([cli, ...argv], {
         cwd,
         env,
-        stdout: fd,
+        stdout: handle.fd,
         stderr: "pipe",
         stdin: prompt ? Buffer.from(prompt) : "ignore",
         timeout: 600_000,
@@ -157,23 +166,43 @@ export async function runCLI(name: string, input: string, json = true) {
       const [code, err] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
       return {
         success: code === 0,
-        output: readFileSync(file, "utf8").trim(),
+        output: (await readFile(file, "utf8")).trim(),
         err,
       };
     } finally {
-      closeSync(fd);
+      await handle.close();
     }
   }
+  async function ensureAuth() {
+    const expiresAt = authCache.get(cli);
+    if (expiresAt !== undefined && Date.now() < expiresAt) return;
+    let pending = authInFlight.get(cli);
+    if (!pending) {
+      pending = (async () => {
+        const auth = await invoke(status);
+        if (!auth.success || !subscription(cli, auth.output || auth.err.trim())) {
+          authCache.delete(cli);
+          throw Error(
+            "Se requiere iniciar sesión con la suscripción de " +
+              (cli === "codex" ? "ChatGPT" : "Claude"),
+          );
+        }
+        authCache.set(cli, Date.now() + AUTH_CACHE_TTL_MS);
+      })().finally(() => {
+        if (authInFlight.get(cli) === pending) authInFlight.delete(cli);
+      });
+      authInFlight.set(cli, pending);
+    }
+    await pending;
+  }
   try {
-    const auth = await invoke(status);
-    if (!auth.success || !subscription(cli, auth.output || auth.err.trim()))
-      throw Error(
-        "Se requiere iniciar sesión con la suscripción de " +
-          (cli === "codex" ? "ChatGPT" : "Claude"),
-      );
+    await ensureAuth();
     const start = Date.now();
     const { success, output, err } = await invoke(args, input);
     const durationMs = Date.now() - start;
+    if (!success || /authentication_error/i.test(err + output)) {
+      authCache.delete(cli);
+    }
     if (!success || !output) {
       // Don't print command logs or account details on failure.
       const category = (err + output).match(
@@ -191,6 +220,6 @@ export async function runCLI(name: string, input: string, json = true) {
     const result = cli === "codex" ? codexResult(output) : claudeResult(name, output);
     return { durationMs, ...result };
   } finally {
-    rmSync(cwd, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
   }
 }

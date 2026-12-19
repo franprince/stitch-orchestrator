@@ -18,7 +18,13 @@ import {
   staleApproval,
   unchangedOpusBlock,
 } from "./auto-recovery";
-import { inspectConcurrency, maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
+import {
+  inspectConcurrency,
+  localReviewConcurrency,
+  maxBatchFiles,
+  maxBatchLines,
+  maxBatchSize,
+} from "./batch-limits";
 import {
   allowed,
   changesRequested,
@@ -97,6 +103,7 @@ export type Batch = {
   review?: ReturnType<typeof integrationReview>;
   selector?: Selector;
   primaryReviews?: PrimaryReview[];
+  localDispatchPending?: boolean;
   cloud?: CloudState;
   reviewFix?: boolean;
   reviewVerdict?: "ok" | "blocked" | "unknown";
@@ -348,6 +355,18 @@ export class Worker {
   readonly conflictModels: ConflictModels;
   readonly requests: ReviewRequests;
   private running?: Promise<void>;
+  private localReviews = new Map<string, Promise<void>>();
+  onWake?: () => void;
+
+  async waitForLocalReviews(id?: string) {
+    if (id) {
+      await this.localReviews.get(id);
+      return;
+    }
+    while (this.localReviews.size) {
+      await Promise.all([...this.localReviews.values()]);
+    }
+  }
 
   // Last planning pass only. Never persist diagnostics as job state or use
   // them to decide whether to launch a review.
@@ -1324,7 +1343,6 @@ export class Worker {
     const superseded = Symbol();
     let snapshot = JSON.stringify(b);
     const checkpoint = (state: string, message = "", reason?: BatchReason) => {
-      if (!b.cloud) return this.save(b, state, message, reason);
       this.q.db
         .transaction(() => {
           const row = this.q.db
@@ -1371,26 +1389,26 @@ export class Worker {
         )
           return false;
       } else {
-        for (const item of b.items) {
+        if (stopped()) return false;
+        if (this.controls.elapsed(b.repo, b.started) > 3600000) {
+          checkpoint("hold", remoteReviewTimeout);
+          return false;
+        }
+        const pending: number[] = [];
+        for (const [index, item] of b.items.entries()) {
+          const expectedSha = fix ? fix.sha : item.head_sha;
           const previous = reviews.find((r) => r.pr === item.pr);
           if (previous) {
-            if (previous.head_sha !== fix?.sha) throw Error("Changed repair");
+            if (previous.head_sha !== expectedSha) throw Error("Changed repair");
             continue;
           }
-          const source = fix
-            ? correctedSource(b.repo, b.base_sha, item, fix)
-            : await fromGitHub(api, b.repo, b.base_sha, item);
-          const review = await reviewPR(
-            source,
-            (model, input) => {
-              if (stopped()) throw Error("paused");
-              return this.cli(model, input);
-            },
-            fix ? 2 : b.attempt,
-            b.selector,
-          );
-          reviews.push(review);
-          this.save(b, "awaiting");
+          pending.push(index);
+        }
+        if (pending.length) {
+          if (!this.localReviews.has(b.id)) {
+            this.startLocalReview(b, fix, snapshot, pending);
+          }
+          return false;
         }
       }
       const blocked = reviews.filter((r) => r.verdict === "blocked");
@@ -1412,17 +1430,22 @@ export class Worker {
         checkpoint("hold", "Inputs changed", { code: "inputs_changed" });
         return false;
       }
-      if (inputs === "waiting" && (fix || b.cloud)) {
+      if (inputs === "waiting") {
         if (fix) checkpoint("hold", sourceCIWaiting);
         return false;
       }
-      if (inputs !== "waiting" && this.needsFix(b, inputs.failures)) {
+      if (this.needsFix(b, inputs.failures)) {
         this.queueSourceFix(b, checkpoint);
         return false;
       }
       if (stopped()) throw Error("paused");
       if (b.cloud) {
         b.cloud.phase = fix ? "integration" : "sending";
+        checkpoint("awaiting");
+      } else if (!fix) {
+        // A lost response can still create a remote session. Reserve the send
+        // using the same persisted snapshot as the background review.
+        b.localDispatchPending = true;
         checkpoint("awaiting");
       }
       return true;
@@ -1439,6 +1462,84 @@ export class Worker {
       );
       return false;
     }
+  }
+
+  private startLocalReview(
+    b: Batch,
+    fix: { sha: string; files: Patch[] } | undefined,
+    initialSnapshot: string,
+    pending: number[],
+  ) {
+    const api = this.client(b.repo);
+    const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
+    const superseded = Symbol();
+    const timedOut = Symbol();
+    let snapshot = initialSnapshot;
+    const checkpoint = (state: string, message = "", reason?: BatchReason) => {
+      this.q.db
+        .transaction(() => {
+          const row = this.q.db
+            .query<{ data: string }, [string]>("SELECT data FROM batches WHERE id=?")
+            .get(b.id);
+          if (row?.data !== snapshot) throw superseded;
+          this.save(b, state, message, reason);
+          snapshot = JSON.stringify(b);
+        })
+        .immediate();
+    };
+    const ordered: (PrimaryReview | undefined)[] = b.items.map((item) =>
+      b.primaryReviews?.find((r) => r.pr === item.pr),
+    );
+    let job: Promise<void> | undefined;
+    job = (async () => {
+      await Promise.resolve();
+      try {
+        await mapWithConcurrency(pending, localReviewConcurrency, async (index) => {
+          if (stopped()) throw Error("paused");
+          if (this.controls.elapsed(b.repo, b.started) > 3600000) throw timedOut;
+          const item = b.items[index];
+          const source = fix
+            ? correctedSource(b.repo, b.base_sha, item, fix)
+            : await fromGitHub(api, b.repo, b.base_sha, item);
+          if (stopped()) throw Error("paused");
+          const review = await reviewPR(
+            source,
+            (model, input) => {
+              if (stopped()) throw Error("paused");
+              return this.cli(model, input);
+            },
+            fix ? 2 : b.attempt,
+            b.selector,
+          );
+          if (stopped()) throw Error("paused");
+          ordered[index] = review;
+          b.primaryReviews = ordered.filter((r): r is PrimaryReview => Boolean(r));
+          checkpoint("awaiting");
+        });
+        if (stopped()) throw Error("paused");
+      } catch (error) {
+        if (error === superseded) return;
+        try {
+          if (error === timedOut) {
+            checkpoint("hold", remoteReviewTimeout);
+            return;
+          }
+          // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
+          checkpoint(
+            "hold",
+            stopped()
+              ? "Revisión interrumpida por una pausa."
+              : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
+          );
+        } catch (checkpointError) {
+          if (checkpointError !== superseded) throw checkpointError;
+        }
+      } finally {
+        if (this.localReviews.get(b.id) === job) this.localReviews.delete(b.id);
+        this.onWake?.();
+      }
+    })();
+    this.localReviews.set(b.id, job);
   }
 
   async launch({ astraBatch, resumeRepair, ...plan }: Plan, failedPR?: number) {
@@ -1669,12 +1770,19 @@ export class Worker {
           }
         : {}),
     });
-    const session = await fireRoutine(id, token, text, this.request);
+    let session: string | undefined;
+    try {
+      session = await fireRoutine(id, token, text, this.request);
+    } catch (error) {
+      if (!b.localDispatchPending) throw error;
+      return this.save(b, "hold", "Envío remoto sin confirmar. Revisar antes de repetir.");
+    }
     if (session) {
+      delete b.localDispatchPending;
       b.session = session;
       if (b.cloud) b.cloud.phase = b.reviewFix ? "review" : "integration";
       this.save(b, "awaiting");
-    } else if (b.cloud) {
+    } else if (b.cloud || b.localDispatchPending) {
       this.save(b, "hold", "Claude no confirmó el ID de sesión.");
     }
   }
@@ -1685,77 +1793,138 @@ export class Worker {
     b: Batch,
     api: API,
     checkCI = true,
-    stopped?: () => boolean,
-  ): Promise<"stale" | "waiting" | { failures: SourceFailure[]; sources: Map<number, Proposal> }> {
-    if ((await api("branches/develop")).commit.sha !== b.base_sha) return "stale";
+    stopped: () => boolean = () => this.controls.stopped(b.repo),
+    knownPR?: { number: number },
+  ): Promise<
+    | "stale"
+    | "waiting"
+    | {
+        failures: SourceFailure[];
+        sources: Map<number, Proposal>;
+      }
+  > {
+    const limit = createLimiter(inspectConcurrency);
+    const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+    if ((await limitedApi("branches/develop")).commit.sha !== b.base_sha) return "stale";
+    const parentIds = new Set<string>();
     for (const i of b.items) {
       const parentId = i.queuedReview?.parent ?? b.isolatedFrom;
-      if (!parentId) continue;
-      const parent = this.findById(parentId);
-      if (!parent || parent.repo !== b.repo || !(await this.priorReady(api, parent)))
-        return "stale";
+      if (parentId) parentIds.add(parentId);
     }
+    if (parentIds.size) {
+      const parents: Batch[] = [];
+      for (const parentId of parentIds) {
+        const parent = this.findById(parentId);
+        if (!parent || parent.repo !== b.repo) return "stale";
+        parents.push(parent);
+      }
+      let parentStale = false;
+      await mapWithConcurrency(parents, inspectConcurrency, async (parent) => {
+        if (parentStale) return;
+        if (stopped()) throw Error("Orquestador en pausa");
+        if (!(await this.priorReady(limitedApi, parent))) parentStale = true;
+      });
+      if (parentStale) return "stale";
+    }
+    const queued = b.manual || b.isolatedFrom || b.items.some((i) => i.queuedReview);
+    const itemResults = new Array<
+      | {
+          pr: number;
+          proposal?: Proposal;
+          failure?: SourceFailure;
+        }
+      | undefined
+    >(b.items.length);
+    let stale = false;
+    let waiting = false;
+    await mapWithConcurrency(b.items, inspectConcurrency, async (i, index) => {
+      if (stale || waiting) return;
+      if (stopped()) throw Error("Orquestador en pausa");
+      if (!(await unchangedUIBase(limitedApi, b.repo, i, b.base_sha, inspectConcurrency))) {
+        stale = true;
+        return;
+      }
+      if (stale) return;
+      if (stopped()) throw Error("Orquestador en pausa");
+      const source =
+        b.direct && knownPR?.number === i.pr ? knownPR : await limitedApi("pulls/" + i.pr);
+      if (b.direct) {
+        // The reviewed input stays immutable even if we put the validated
+        // correction on its branch. That new head has its own CI gate.
+        if (!originalOpen(b, source, b.head!)) {
+          stale = true;
+          return;
+        }
+        return;
+      }
+      if (!eligible(source, b.repo, i.head_sha)) {
+        stale = true;
+        return;
+      }
+      if (b.astra?.reassess && (source.mergeable === false || source.mergeable_state === "dirty")) {
+        stale = true;
+        return;
+      }
+      if ((b.cloud || queued) && source.labels?.some(rejectionLabel)) {
+        stale = true;
+        return;
+      }
+      if (queued) {
+        if (source.auto_merge) {
+          stale = true;
+          return;
+        }
+        if (stale) return;
+        if (stopped()) throw Error("Orquestador en pausa");
+        if (
+          await changesRequested(limitedApi, i.pr, {
+            ownerId: this.env.DASHBOARD_OWNER_ID,
+          })
+        ) {
+          stale = true;
+          return;
+        }
+      }
+      let failure: SourceFailure | undefined;
+      if (checkCI) {
+        if (stale || waiting) return;
+        if (stopped()) throw Error("Orquestador en pausa");
+        const ci = await sourceCI(
+          limitedApi,
+          b.repo,
+          i,
+          source.head.ref,
+          i.queuedReview?.previousPC ?? b.previousPC,
+        );
+        if (ci === "waiting") {
+          waiting = true;
+          return;
+        }
+        if (ci) failure = ci;
+      }
+      itemResults[index] = {
+        pr: i.pr,
+        proposal: { title: source.title, body: source.body },
+        failure,
+      };
+    });
+    if (stale) return "stale";
+    if (waiting) return "waiting";
+    if (
+      b.cloud?.phase === "integration" &&
+      !(await reviewsUnchanged(b, limitedApi, {
+        concurrency: inspectConcurrency,
+        stopped,
+      }))
+    )
+      return "stale";
     const failures: SourceFailure[] = [];
     const sources = new Map<number, Proposal>();
-    const queued = b.manual || b.isolatedFrom || b.items.some((i) => i.queuedReview);
-    type ItemInput =
-      | { status: "stale" }
-      | { status: "waiting" }
-      | { status: "ok"; pr: number; proposal?: Proposal; failure?: SourceFailure };
-    for (let idx = 0; idx < b.items.length; idx += inspectConcurrency) {
-      if (stopped?.()) throw Error("Revisión interrumpida");
-      const chunk = b.items.slice(idx, idx + inspectConcurrency);
-      const settled = await Promise.allSettled(
-        chunk.map(async (i): Promise<ItemInput> => {
-          if (!(await unchangedUIBase(api, b.repo, i, b.base_sha))) return { status: "stale" };
-          const source = await api("pulls/" + i.pr);
-          if (b.direct) {
-            // The reviewed input stays immutable even if we put the validated
-            // correction on its branch. That new head has its own CI gate.
-            if (!originalOpen(b, source, b.head!)) return { status: "stale" };
-            return { status: "ok", pr: i.pr };
-          }
-          if (!eligible(source, b.repo, i.head_sha)) return { status: "stale" };
-          if (
-            b.astra?.reassess &&
-            (source.mergeable === false || source.mergeable_state === "dirty")
-          )
-            return { status: "stale" };
-          const proposal: Proposal = { title: source.title, body: source.body };
-          if ((b.cloud || queued) && source.labels?.some(rejectionLabel))
-            return { status: "stale" };
-          if (
-            queued &&
-            (source.auto_merge ||
-              (await changesRequested(api, i.pr, {
-                ownerId: this.env.DASHBOARD_OWNER_ID,
-              })))
-          )
-            return { status: "stale" };
-          if (!checkCI) return { status: "ok", pr: i.pr, proposal };
-          const ci = await sourceCI(
-            api,
-            b.repo,
-            i,
-            source.head.ref,
-            i.queuedReview?.previousPC ?? b.previousPC,
-          );
-          if (ci === "waiting") return { status: "waiting" };
-          return { status: "ok", pr: i.pr, proposal, failure: ci || undefined };
-        }),
-      );
-      if (stopped?.()) throw Error("Revisión interrumpida");
-      for (const entry of settled) {
-        if (entry.status === "rejected") throw entry.reason;
-        const result = entry.value;
-        if (result.status === "stale") return "stale";
-        if (result.status === "waiting") return "waiting";
-        if (result.proposal) sources.set(result.pr, result.proposal);
-        if (result.failure) failures.push(result.failure);
-      }
+    for (const entry of itemResults) {
+      if (!entry) continue;
+      if (entry.proposal) sources.set(entry.pr, entry.proposal);
+      if (entry.failure) failures.push(entry.failure);
     }
-    if (b.cloud?.phase === "integration" && !(await reviewsUnchanged(b, api, { stopped })))
-      return "stale";
     return { failures, sources };
   }
   // A repair is tested on the candidate. The source branch still points to
@@ -1780,19 +1949,37 @@ export class Worker {
     save("retryQueued", "Falló el CI de origen. Corrección con Opus en cola.");
   }
   private async verifyCorrections(b: Batch, api: API, files: Patch[]) {
-    const corrections: Corrections = { sources: new Map() };
-    const compare = (sha: string, paths: string[]) =>
-      compareEdits(api, b.base_sha, sha, paths, files);
+    const targets: Item[] = [];
     for (const failure of b.sourceFailures ?? []) {
       const item = b.items.find((i) => i.pr === failure.pr && i.head_sha === failure.head_sha);
       if (!item) return;
-      const diff = await compare(item.head_sha, item.paths);
-      if (!diff.differentLines) return;
-      corrections.sources.set(item.pr, diff);
+      targets.push(item);
     }
-    if (!b.previous_pr) return corrections;
-    const prior = this.findByPR(b.repo, b.previous_pr);
-    if (!prior?.head) return;
+    const prior = b.previous_pr ? this.findByPR(b.repo, b.previous_pr) : undefined;
+    if (b.previous_pr && !prior?.head) return;
+    const limit = createLimiter(inspectConcurrency);
+    const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+    const compare = (sha: string, paths: string[]) =>
+      compareEdits(limitedApi, b.base_sha, sha, paths, files);
+    const diffs = new Array<Awaited<ReturnType<typeof compareEdits>> | undefined>(targets.length);
+    let invalid = false;
+    await mapWithConcurrency(targets, inspectConcurrency, async (item, index) => {
+      if (invalid) return;
+      if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+      const diff = await compare(item.head_sha, item.paths);
+      if (!diff.differentLines) {
+        invalid = true;
+        return;
+      }
+      diffs[index] = diff;
+    });
+    if (invalid) return;
+    const corrections: Corrections = { sources: new Map() };
+    for (let index = 0; index < targets.length; index++) {
+      const diff = diffs[index];
+      if (diff) corrections.sources.set(targets[index].pr, diff);
+    }
+    if (!prior?.head) return corrections;
     const previous = await compare(
       prior.head,
       b.items.flatMap((i) => i.paths),
@@ -1877,6 +2064,11 @@ export class Worker {
         // before resuming the mandatory GitHub reviews on the pinned PRs.
         if (!b.reviewFix) return this.continueReview(b);
       }
+      if (b.localDispatchPending)
+        return this.save(b, "hold", "Envío remoto sin confirmar. Revisar antes de repetir.");
+      if (!b.cloud && b.primaryReviews && !b.reviewFix && !b.session) {
+        return this.continueReview(b);
+      }
       const refs = await api("git/matching-refs/heads/" + branch(b));
       const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch(b));
       if (b.head && b.head !== ref?.object.sha)
@@ -1958,7 +2150,10 @@ export class Worker {
           return this.holdUnknownVerdict(b, head, "Inputs changed", {
             code: "inputs_changed",
           });
-        b.primaryReviews ??= [];
+        if (!b.primaryReviews) {
+          b.primaryReviews = [];
+          if (!b.cloud) this.save(b, "awaiting");
+        }
         if (!(await this.reviewSources(b, c))) return;
       }
       // Keep the validated verdict even if the inputs or CI later change.
@@ -2045,9 +2240,15 @@ export class Worker {
         });
       if (b.direct) return this.save(b, "done");
       this.save(b, "closing");
-      for (const i of b.items)
-        if (eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
-          await api("pulls/" + i.pr, "PATCH", { state: "closed" });
+      const limit = createLimiter(inspectConcurrency);
+      const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+      await mapWithConcurrency(b.items, inspectConcurrency, async (i) => {
+        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        if (eligible(await limitedApi("pulls/" + i.pr), b.repo, i.head_sha)) {
+          if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+          await limitedApi("pulls/" + i.pr, "PATCH", { state: "closed" });
+        }
+      });
       return this.save(b, "done");
     }
     if (b.direct && b.state === "closing") return;
@@ -2063,7 +2264,7 @@ export class Worker {
       this.controls.elapsed(b.repo, b.started) <= 7200000
     )
       return;
-    const inputs = await this.inputs(b, api);
+    const inputs = await this.inputs(b, api, true, undefined, b.direct ? p : undefined);
     if (inputs === "stale")
       return this.staleCandidate(b, api, p, "Candidate or inputs stale", {
         code: "candidate_or_inputs_stale",
@@ -2078,7 +2279,9 @@ export class Worker {
     let verdict: ReturnType<typeof status> | "blocked" | undefined;
     let ciDetail: string | undefined;
     if (b.direct) {
-      const res = await checkOriginal(api, b, p, () => this.save(b, "checking"));
+      const res = await checkOriginal(api, b, p, () => this.save(b, "checking"), {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      });
       if (typeof res === "string") {
         if (res === "review")
           return this.save(b, "hold", "Review required", {
