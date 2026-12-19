@@ -1,13 +1,7 @@
 import { expect, test } from "bun:test";
 import { Queue, targets } from "./queue";
-import {
-  Worker,
-  eligible,
-  status,
-  resultError,
-  allowed,
-  type Batch,
-} from "./worker";
+import { allowed, eligible } from "./candidate";
+import { Worker, status, resultError, type Batch } from "./worker";
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
   repo,

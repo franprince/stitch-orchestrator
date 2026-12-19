@@ -1256,19 +1256,18 @@ function ciRetryButton(b) {
   const send = button("text-link", label, async () => {
     send.disabled = true;
     send.textContent = "Comprobando el lote…";
-    const body = new URLSearchParams({ csrf: data.csrf, batch: b.id, head: b.retryHead });
     try {
-      const res = await fetch("/dashboard/retry-ci", {
-        method: "POST", body, signal: AbortSignal.timeout(45000),
-      });
-      if (res.status === 403) return location.reload();
-      if (res.status === 409) {
+      const res = await postForm(
+        "/dashboard/retry-ci",
+        { batch: b.id, head: b.retryHead },
+        { timeoutMs: 45000, staleStatuses: [409] },
+      );
+      if (res.reloaded) return;
+      if (res.stale) {
         send.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
         return;
       }
-      if (!res.ok) throw Error();
-      const { csrf, result } = await res.json();
-      updateCsrf(csrf);
+      const { result } = res.data;
       if (result === "refused") {
         send.textContent = "GitHub rechazó el pedido. Revisá los permisos y el cupo antes de reintentar.";
         return;
@@ -1304,6 +1303,30 @@ function updateCsrf(csrf) {
   data.csrf = csrf;
   for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = csrf;
 }
+async function postForm(url, fields, options = {}) {
+  const {
+    timeoutMs = 15000,
+    reloadOn403 = true,
+    staleStatuses = [],
+    autoRotateCsrf = true,
+  } = options;
+  const body = new URLSearchParams(fields);
+  body.set("csrf", data.csrf);
+  const res = await fetch(url, {
+    method: "POST",
+    body,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (reloadOn403 && res.status === 403) {
+    location.reload();
+    return { reloaded: true };
+  }
+  if (staleStatuses.includes(res.status)) return { status: res.status, stale: true };
+  if (!res.ok) throw Error();
+  const payload = await res.json();
+  if (autoRotateCsrf && payload?.csrf) updateCsrf(payload.csrf);
+  return { ok: true, data: payload };
+}
 function mergeAction(r) {
   const action = button(
     "btn merge-action", "Mergear " + r.repo + " #" + r.num,
@@ -1335,16 +1358,14 @@ function confirmMerge(r) {
       if (!submit.isConnected || !$("detail").open) notice(pr + " · " + message, true);
     }
     try {
-      const res = await fetch("/dashboard/orchestrator-merge", {
-        method: "POST",
-        body: new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base }),
-        signal: AbortSignal.timeout(60000),
-      });
-      if (res.status === 403) return location.reload();
-      if (res.status === 400 || res.status === 409) return failed(errors.stale);
-      if (!res.ok) throw Error();
-      const { result, csrf, commit } = await res.json();
-      updateCsrf(csrf);
+      const res = await postForm(
+        "/dashboard/orchestrator-merge",
+        { repo: r.repo, pr: r.num, sha: r.sha, confirm: r.base },
+        { timeoutMs: 60000, staleStatuses: [400, 409] },
+      );
+      if (res.reloaded) return;
+      if (res.stale) return failed(errors.stale);
+      const { result, commit } = res.data;
       if (result !== "merged") return failed(errors[result] || errors.unknown);
       if (submit.isConnected) $("detail").close();
       const current = byPR.get(key(r.repo, r.num));
@@ -1390,20 +1411,18 @@ function confirmReview(r) {
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
   const send = button("btn primary", submit, async () => {
     send.disabled = true;
-    const body = new URLSearchParams({
-      csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "",
-    });
     try {
-      const res = await fetch(codex ? "/dashboard/codex-review" : "/dashboard/review", {
-        method: "POST", body, signal: AbortSignal.timeout(codex ? 45000 : 15000),
-      });
-      if (res.status === 403) return location.reload();
-      if (res.status === 400 || res.status === 409) {
+      const res = await postForm(
+        codex ? "/dashboard/codex-review" : "/dashboard/review",
+        { repo: r.repo, pr: r.num, sha: r.sha, batch: r.batchId || "" },
+        { timeoutMs: codex ? 45000 : 15000, staleStatuses: [400, 409], autoRotateCsrf: false },
+      );
+      if (res.reloaded) return;
+      if (res.stale) {
         feedback.textContent = "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
         return;
       }
-      if (!res.ok) throw Error();
-      const { csrf, result, commentId } = await res.json();
+      const { csrf, result, commentId } = res.data;
       if (result === "refused" || result === "unavailable") {
         feedback.textContent = result === "refused"
           ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
