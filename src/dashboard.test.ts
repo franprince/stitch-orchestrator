@@ -903,6 +903,20 @@ test("metrics sync records ok, paused, and sanitized error outcomes in dashboard
   expect(data.worker).toMatchObject({ healthy: true, state: "paused" });
 });
 
+test("dashboard markup unifies unassigned toggle, decouples sort from filters, and renders chip container", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).not.toContain('id="unassigned"');
+  expect(html).toContain('id="loose"');
+  expect(html).toContain('id="search-clear"');
+  expect(html).toContain('id="filter-chips"');
+  const orderIdx = html.indexOf('id="order"');
+  const filtersIdx = html.indexOf('id="filters"');
+  expect(orderIdx).toBeGreaterThan(-1);
+  expect(filtersIdx).toBeGreaterThan(orderIdx);
+});
+
 test("snapshot serializes structured batch, release, and onboarding reasons", () => {
   const { panel } = setup();
   panel.worker.save(
@@ -1470,7 +1484,8 @@ test("global capacity survives map filters and links to the exact project queue"
   h.window.onhashchange();
   expect(get("repo").value).toBe(other);
   expect(get("search").value).toBe("");
-  expect(get("filter-label").textContent).toBe("Elegibles");
+  expect(get("filter-chips").children).toHaveLength(1);
+  expect(get("filter-chips").children[0].children[0].children[0]).toBe("Procesamiento: Elegibles");
   expect(get("count").textContent).toBe("1–1 de 1 PR");
   expect(get("batch-capacity").hidden).toBeTrue();
 });

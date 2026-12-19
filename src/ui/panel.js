@@ -814,19 +814,28 @@ function prMatches(r, filters) {
   }
   return (prSearch.get(key(r.repo, r.num)) || "").includes(filters.query);
 }
-function emptyList(groups, filtered, unassigned, otherCount) {
+function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount) {
   const box = div("empty");
   const integrated = location.hash === integratedHash;
-  if (filtered && otherCount) {
+  if ((hasFilters || hasQuery) && otherCount) {
     const jump = el("a", "text-link", integrated ? "Ver PRs sin integrar" : "Ver PRs integrados", icon("arrow"));
     jump.href = integrated ? "#prs" : integratedHash;
     const count = otherCount === 1 ? "un resultado" : otherCount + " resultados";
     box.append(icon("search"), el("h3", "", "Hay " + count + " en la otra lista."), jump);
-  } else if (filtered) {
+  } else if (hasFilters || hasQuery) {
+    const actions = [];
+    if (hasFilters) actions.push(button("text-link", "Limpiar filtros", () => $("clear").click(), "Limpiar filtros"));
+    if (hasQuery) actions.push(button("text-link", "Limpiar búsqueda", () => $("search-clear").click(), "Limpiar búsqueda"));
     box.append(
       icon("search"),
-      el("h3", "", "No hay resultados con estos filtros."),
-      button("text-link", "Limpiar filtros", () => $("clear").click(), "Limpiar filtros"),
+      el(
+        "h3",
+        "",
+        hasFilters
+          ? "No hay resultados con estos filtros."
+          : "No hay resultados para esta búsqueda.",
+      ),
+      div("empty-actions flex", ...actions),
     );
   } else if (groups) {
     const help = button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help"));
@@ -861,22 +870,45 @@ function emptyList(groups, filtered, unassigned, otherCount) {
   }
   return box;
 }
-const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
+const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict"];
+const filterNames = {
+  stage: "Estado",
+  state: "Estado",
+  base: "Rama base",
+  review: "Revisión",
+  level: "Clasificación",
+  model: "Modelo",
+  verdict: "Veredicto",
+};
 function resetFilters() {
   clearSearchTimer();
   category = "";
   processingFilter = "";
   page = 0;
-  for (const id of [...filterKeys, "search"]) $(id).value = "";
+  for (const id of filterKeys) $(id).value = "";
   updatePressed();
 }
-function renderSummary(rows, unassigned, filters) {
+function reconcileCategory() {
+  const state = $("state").value;
+  const review = $("review").value;
+  if (
+    (category === "open" && (state === "closed" || state === "merged")) ||
+    ((category === "reviewed" || category === "rejected") && review === "pending")
+  ) {
+    category = "";
+    updatePressed();
+  }
+}
+function filterChip(label, clear) {
+  const remove = button("chip-remove", "Quitar filtro " + label, clear, icon("close"));
+  remove.type = "button";
+  return span("filter-chip", span("", label), remove);
+}
+function renderSummary(rows, filters) {
   const count = (id, n, singular, pluralForm) =>
     $(id).replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
   count("open-pr", rows.filter(openPR).length, "PR abierto", "PRs abiertos");
-  count("unassigned", unassigned, "sin lote");
   count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
-  $("unassigned").setAttribute("aria-pressed", String(loose));
 
   const batches = filters.repo ? currentBatches.filter((b) => b.repo === filters.repo) : currentBatches;
   for (const [id, stage, singular, plural] of [
@@ -922,7 +954,7 @@ function displayList() {
   const all = filters.repo ? data.rows.filter((r) => r.repo === filters.repo) : data.rows;
   const ungrouped = all.filter((r) => openPR(r) && !r.batchId);
   $("loose-count").textContent = ungrouped.length;
-  if (overview()) renderSummary(all, ungrouped.length, filters);
+  if (overview()) renderSummary(all, filters);
   $("modes").hidden = !overview();
   $("pr-lists").hidden = overview();
   $("groups").setAttribute("aria-pressed", String(groups));
@@ -933,12 +965,45 @@ function displayList() {
   $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
   $("state").parentElement.hidden = integrated;
   $("state").querySelector('[value="closed"]').hidden = loose;
-  const labels = filterKeys.filter((id) => filters[id]).map((id) => $(id).selectedOptions[0].text);
-  if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
-  if (processingFilter) labels.push(processingStates[processingFilter][1]);
-  $("filter-bar").hidden = !labels.length;
-  $("filter-label").textContent = labels.join(" · ");
-  $("filters").classList.toggle("filtered", !!labels.length);
+  $("order-label").textContent = $("order").selectedOptions[0].text;
+  $("search-clear").hidden = !search.value;
+  const chips = [];
+  if (category) {
+    const label = "Categoría: " + categories.find(([k]) => k === category)[1];
+    chips.push(
+      filterChip(label, () => {
+        category = "";
+        page = 0;
+        updatePressed();
+        displayList();
+      }),
+    );
+  }
+  for (const id of filterKeys) {
+    if (!filters[id]) continue;
+    const label = filterNames[id] + ": " + $(id).selectedOptions[0].text;
+    chips.push(
+      filterChip(label, () => {
+        $(id).value = "";
+        page = 0;
+        displayList();
+      }),
+    );
+  }
+  if (processingFilter) {
+    const label = "Procesamiento: " + processingStates[processingFilter][1];
+    chips.push(
+      filterChip(label, () => {
+        processingFilter = "";
+        page = 0;
+        displayList();
+      }),
+    );
+  }
+  $("filter-chips").replaceChildren(...chips);
+  $("filter-bar").hidden = !chips.length;
+  $("filters").classList.toggle("filtered", !!chips.length);
+  $("filters-label").textContent = chips.length ? "Filtros (" + chips.length + ")" : "Filtros";
   const history = ["active", "superseded", "discarded"].includes(filters.stage) ||
     (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
   const filtered = groups
@@ -974,7 +1039,7 @@ function displayList() {
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
   const rows = results.slice(start, start + size).map(groups ? batchRow : prRow);
   $("list").replaceChildren(
-    ...(total ? [head, ...rows] : [emptyList(groups, labels.length || query, ungrouped.length, processingFilter ? 0 : filtered.length)]),
+    ...(total ? [head, ...rows] : [emptyList(groups, chips.length > 0, !!query, ungrouped.length, processingFilter ? 0 : filtered.length)]),
   );
   $("count").textContent = total
     ? start +
@@ -2067,14 +2132,19 @@ $("notice").querySelector("button").onclick = () => {
 };
 function mode(unassigned) {
   clearSearchTimer();
-  const query = $("search").value;
+  if (loose === unassigned) return;
   loose = unassigned;
-  resetFilters();
-  $("search").value = query;
+  page = 0;
+  category = "";
+  processingFilter = "";
+  const inapplicable = unassigned ? ["stage", "state", "model", "verdict"] : ["state", "review", "base"];
+  for (const id of inapplicable) $(id).value = "";
+  updatePressed();
   displayList();
 }
 $("open-pr").onclick = () => {
   category = "open";
+  $("state").value = "";
   location.hash = "prs";
 };
 $("unmerged").onclick = () => {
@@ -2083,13 +2153,8 @@ $("unmerged").onclick = () => {
 $("integrated").onclick = $("integrated-pr").onclick = () => {
   location.hash = integratedHash;
 };
-$("unassigned").onclick = () => {
-  resetFilters();
-  loose = !loose;
-  displayList();
-};
 function toggleStage(stage) {
-  const selected = $("stage").value === stage;
+  const selected = !loose && $("stage").value === stage;
   resetFilters();
   loose = false;
   if (!selected) $("stage").value = stage;
@@ -2112,8 +2177,20 @@ $("search").oninput = () => {
     displayList();
   }, 150);
 };
+$("search-clear").onclick = () => {
+  clearSearchTimer();
+  $("search").value = "";
+  page = 0;
+  displayList();
+  $("search").focus();
+};
+$("order").onchange = () => {
+  page = 0;
+  displayList();
+};
 for (const id of filterKeys)
   $(id).onchange = () => {
+    reconcileCategory();
     page = 0;
     displayList();
   };
@@ -2138,6 +2215,7 @@ window.onhashchange = ({ oldURL } = {}) => {
   loopPanel.reset();
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
+  $("search").value = "";
   category = filter;
   processingFilter = requestedProcessing;
   requestedProcessing = "";
