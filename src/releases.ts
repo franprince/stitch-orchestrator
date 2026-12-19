@@ -7,9 +7,9 @@ import {
 import { ReviewControls } from "./quota";
 import type { ReleaseReason } from "./reasons";
 import type { Database } from "bun:sqlite";
-import { github, type API } from "./github";
+import { changesRequested, github, type API } from "./github";
 import { fullName, builtins, type Repo } from "./queue";
-import { actionsGate, actionsRunUrl, workflows } from "./ci";
+import { actionsGate, actionsRunUrl, missingJobs, workflows, type GateResult } from "./ci";
 
 const zone = "America/Argentina/Buenos_Aires";
 export function nightly(now: Date) {
@@ -51,8 +51,54 @@ export type MonitorResult = {
 };
 export const publishing = (release: Release) =>
   ["creating", "checking", "merging"].includes(release.state);
-export function gate(x: Release, api: API) {
-  return actionsGate({ ...x, branch: "release/" + x.version }, api);
+function findSuccessfulRun(runs: any[], file: string | undefined) {
+  return runs.find(
+    (r: any) =>
+      r.path === ".github/workflows/" + file && r.conclusion === "success",
+  );
+}
+async function branchesMoved(
+  api: API,
+  expected: ReadonlyArray<readonly [string, string | undefined]>,
+) {
+  for (const [name, sha] of expected) {
+    if ((await api("branches/" + name)).commit.sha !== sha) return true;
+  }
+  return false;
+
+}
+const defaultConcurrency = 4;
+
+async function runBounded<T>(
+  items: T[],
+  limit: number,
+  task: (item: T) => Promise<void>,
+) {
+  if (!items.length) return [];
+  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
+  let cursor = 0;
+  const results: PromiseSettledResult<void>[] = new Array(items.length);
+  const workers = Array.from({ length: width }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      try {
+        await task(items[index]);
+        results[index] = { status: "fulfilled", value: undefined };
+      } catch (reason) {
+        results[index] = { status: "rejected", reason };
+      }
+    }
+  });
+  await Promise.allSettled(workers);
+  return results;
+}
+
+export async function gate(x: Release, api: API): Promise<GateResult> {
+  if (!x.pr) return { state: "blocked" };
+  return actionsGate(
+    { ...x, pr: x.pr, base: "main", branch: "release/" + x.version },
+    api,
+  );
 }
 export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const merged = x.merge!;
@@ -96,43 +142,21 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
         r.conclusion === "success",
     );
     return ["checks.yml", "post-deploy-smoke.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
+      findSuccessfulRun(runs, file),
     )
       ? { state: "done", runUrl: actionsRunUrl(x.repo, smoke) }
       : { state: "monitoring" };
   }
   if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
     const file = workflows[x.repo];
-    const run = runs.find(
-      (r: any) =>
-        r.path === ".github/workflows/" + file && r.conclusion === "success",
-    );
+    const run = findSuccessfulRun(runs, file);
     if (!run) return { state: "monitoring" };
     const runUrl = actionsRunUrl(x.repo, run);
-    const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
-    const allJobs = jobs?.jobs ?? [];
     const expected =
       x.repo === "brave-video-downloader"
         ? ["Koma tests", "Publish Koma"]
         : ["verify", "Production health"];
-    const missing: string[] = [];
-    for (const name of expected) {
-      const passed = allJobs.some(
-        (j: any) =>
-          j.head_sha === merged && j.name === name && j.conclusion === "success",
-      );
-      if (!passed) {
-        const seen = allJobs.find(
-          (j: any) => j.head_sha === merged && j.name === name,
-        );
-        missing.push(
-          seen?.conclusion ? `${name} (${seen.conclusion})` : `${name} (ausente)`,
-        );
-      }
-    }
+    const missing = await missingJobs(api, run.id, merged, expected);
     return missing.length
       ? {
           state: "blocked",
@@ -167,12 +191,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
       r.path === ".github/workflows/release.yml" && r.conclusion === "success",
   );
   if (
-    !["ci.yml", "release.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
-    )
+    !["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file))
   )
     return { state: "monitoring" };
   const runUrl = actionsRunUrl(x.repo, releaseRun);
@@ -199,6 +218,7 @@ export class Releases {
   constructor(
     public db: Database,
     public client: (r: Repo) => API = github,
+    public concurrency = defaultConcurrency,
   ) {
     this.controls = new ReviewControls(db);
     this.client = (r) => this.controls.guard(r, client(r));
@@ -242,7 +262,7 @@ export class Releases {
   }
   // Older releases retain all three pinned SHAs. Rebuild only the local
   // dashboard cache, without making edits to historical PRs on GitHub.
-  async loadHistory(repos: Repo[]) {
+  async loadHistory(repos: Repo[], concurrency = this.concurrency) {
     const query = this.db.prepare<{ data: string }, [string, number]>(
       `SELECT data FROM releases
        WHERE repo = ?
@@ -254,7 +274,8 @@ export class Releases {
        ORDER BY rowid DESC
        LIMIT ?`,
     );
-    for (const repo of repos) {
+    const uniqueRepos = [...new Set(repos)];
+    await runBounded(uniqueRepos, concurrency, async (repo) => {
       for (const row of query.all(repo, 12)) {
         if (this.controls.stopped(repo)) break;
         const x = JSON.parse(row.data) as Release;
@@ -264,7 +285,7 @@ export class Releases {
           console.warn("Release history unavailable", repo, x.version);
         }
       }
-    }
+    });
   }
   list() {
     return this.db
@@ -411,9 +432,11 @@ export class Releases {
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
       if (
-        (await api("branches/develop")).commit.sha !== x.dev ||
-        (await api("branches/main")).commit.sha !== x.main ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["develop", x.dev],
+          ["main", x.main],
+          [branch, x.sha],
+        ])
       )
         return this.save(x, "blocked", "Branches moved during pause", {
           code: "branches_moved_during_pause",
@@ -459,9 +482,11 @@ export class Releases {
       );
       // Do not publish a description for a branch that moved during collection.
       if (
-        (await api("branches/main")).commit.sha !== main ||
-        (await api("branches/develop")).commit.sha !== dev ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["main", main],
+          ["develop", dev],
+          [branch, x.sha],
+        ])
       )
         return this.save(
           x,
@@ -507,6 +532,9 @@ export class Releases {
         );
       return;
     }
+    if (!x.pr) return this.save(x, "blocked", "Release CI", {
+      code: "release_ci", params: { state: "blocked" },
+    });
     const p = await api("pulls/" + x.pr);
     if (
       p.head.repo?.full_name !== repo ||
@@ -541,17 +569,15 @@ export class Releases {
       p.mergeable_state !== "clean"
     )
       return;
-    const reviews = await api("pulls/" + x.pr + "/reviews?per_page=100");
-    if (
-      reviews.length >= 100 ||
-      reviews.some((r: any) => r.state === "CHANGES_REQUESTED")
-    )
+    if (await changesRequested(api, x.pr!))
       return this.save(x, "blocked", "Review requested", {
         code: "review_requested",
       });
     if (
-      (await api("branches/main")).commit.sha !== x.main ||
-      (await api("branches/develop")).commit.sha !== x.dev
+      await branchesMoved(api, [
+        ["main", x.main],
+        ["develop", x.dev],
+      ])
     )
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",
@@ -569,22 +595,31 @@ export class Releases {
     x.merge = result.sha;
     this.save(x, "monitoring");
   }
-  async tick(repos: Repo[], now = new Date()) {
+  async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
+    const uniqueRepos = [...new Set(repos)];
     const v = nightly(now);
     if (v)
-      for (const r of repos)
+      for (const r of uniqueRepos)
         if (Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
-    for (const x of this.listActive(repos)) {
-      try {
-        await this.step(x, now.getTime());
-      } catch (e) {
-        console.error(
-          "Release",
-          x.repo,
-          x.version,
-          e instanceof Error ? e.message : "failure",
-        );
-      }
+    const byRepo = new Map<Repo, Release[]>();
+    for (const x of this.listActive(uniqueRepos)) {
+      const items = byRepo.get(x.repo);
+      if (items) items.push(x);
+      else byRepo.set(x.repo, [x]);
     }
+    await runBounded([...byRepo.values()], concurrency, async (items) => {
+      for (const x of items) {
+        try {
+          await this.step(x, now.getTime());
+        } catch (e) {
+          console.error(
+            "Release",
+            x.repo,
+            x.version,
+            e instanceof Error ? e.message : "failure",
+          );
+        }
+      }
+    });
   }
 }

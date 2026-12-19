@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { jobsSucceeded } from "./ci";
 import { Queue } from "./queue";
 import { Releases, nightly, monitor, gate } from "./releases";
 const repo = "nihongo-renshuu";
@@ -23,6 +24,7 @@ const x = {
   state: "checking",
   start: date.getTime(),
   sha: dev,
+  pr: 42,
   merge: "merged",
 } as const;
 const run = {
@@ -30,6 +32,14 @@ const run = {
   created_at: date.toISOString(),
   head_sha: dev,
   head_branch: "release/" + x.version,
+  head_repository: { full_name: "franprince/" + repo },
+  pull_requests: [
+    {
+      number: x.pr,
+      base: { ref: "main" },
+      head: { ref: "release/" + x.version },
+    },
+  ],
   event: "pull_request",
   status: "completed",
   conclusion: "success",
@@ -74,7 +84,21 @@ test("manual override queues immediately and uses the same CI gate", async () =>
         mergeable_state: "clean",
       };
     if (path.startsWith("actions/runs?"))
-      return { workflow_runs: [{ ...run, head_branch: "release/manual-1" }] };
+      return {
+        workflow_runs: [
+          {
+            ...run,
+            head_branch: "release/manual-1",
+            pull_requests: [
+              {
+                number: 42,
+                base: { ref: "main" },
+                head: { ref: "release/manual-1" },
+              },
+            ],
+          },
+        ],
+      };
     if (path.includes("/jobs?"))
       return {
         jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
@@ -106,11 +130,43 @@ test("manual override queues immediately and uses the same CI gate", async () =>
   expect(r.list()[0].state).toBe("monitoring");
 });
 test("ignore unrelated CI; failed, skipped and absent jobs never pass", async () => {
+  expect((await gate({ ...x, pr: undefined }, async () => ({}))).state).toBe("blocked");
   for (const patch of [
     { head_branch: "develop" },
     { event: "push" },
     { head_sha: "other" },
     { path: "oops" },
+    { head_repository: { full_name: "external-fork/" + repo } },
+    { head_repository: null },
+    { pull_requests: [] },
+    { pull_requests: undefined },
+    {
+      pull_requests: [
+        {
+          number: 99,
+          base: { ref: "main" },
+          head: { ref: "release/" + x.version },
+        },
+      ],
+    },
+    {
+      pull_requests: [
+        {
+          number: x.pr,
+          base: { ref: "develop" },
+          head: { ref: "release/" + x.version },
+        },
+      ],
+    },
+    {
+      pull_requests: [
+        {
+          number: x.pr,
+          base: { ref: "main" },
+          head: { ref: "release/other" },
+        },
+      ],
+    },
   ])
     expect(
       (await gate(x, async () => ({ workflow_runs: [{ ...run, ...patch }] })))
@@ -425,6 +481,675 @@ test("releases persist structured reason codes and parameters for timeouts, CI, 
     },
   });
 });
+
+test("jobsSucceeded returns false for empty expectations and verifies name, sha and conclusion", async () => {
+  const calls: string[] = [];
+  const api = async (path: string) => {
+    calls.push(path);
+    return {
+      jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
+    };
+  };
+  expect(await jobsSucceeded(api, 12, dev, [])).toBeFalse();
+  expect(await jobsSucceeded(api, 12, dev, ["Verify"])).toBeTrue();
+  expect(await jobsSucceeded(api, 12, "other", ["Verify"])).toBeFalse();
+  expect(await jobsSucceeded(api, 12, dev, ["Verify", "Missing"])).toBeFalse();
+  expect(calls).toEqual([
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+  ]);
+});
+
+test("resume and pre-PR transitions check branches sequentially in exact order and short-circuit", async () => {
+  // 1. Resume checks develop -> main -> release/<version>, then pre-PR checks main -> develop -> release/<version>.
+  const reads: string[] = [];
+  const db = new Queue().db;
+  const scheduler = new Releases(db, () => async (path, method) => {
+    if (!method && path.startsWith("branches/")) reads.push(path);
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path === "pulls") return { number: 15 };
+    return [];
+  });
+  scheduler.enqueue(repo, x.version, date);
+  scheduler.save(
+    {
+      ...x,
+      state: "creating",
+      dev,
+      main: base,
+      sha: dev,
+      resumeCreation: "pull",
+    },
+    "creating",
+  );
+  await scheduler.tick([repo], date);
+  expect(reads).toEqual([
+    "branches/develop",
+    "branches/main",
+    "branches/release/" + x.version,
+    "branches/main",
+    "branches/develop",
+    "branches/release/" + x.version,
+  ]);
+  expect(scheduler.list()[0].state).toBe("checking");
+
+  // 2. Resume short-circuits when develop moves without querying main or release branch.
+  const resumeShortCircuitReads: string[] = [];
+  const resumeScheduler = new Releases(
+    new Queue().db,
+    () => async (path, method) => {
+      if (method) throw Error("unexpected write");
+      if (path.startsWith("branches/")) resumeShortCircuitReads.push(path);
+      if (path === "branches/develop")
+        return { commit: { sha: "e".repeat(40) } };
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    },
+  );
+  resumeScheduler.enqueue(repo, x.version, date);
+  resumeScheduler.save(
+    {
+      ...x,
+      state: "creating",
+      dev,
+      main: base,
+      sha: dev,
+      resumeCreation: "pull",
+    },
+    "creating",
+  );
+  await resumeScheduler.tick([repo], date);
+  expect(resumeShortCircuitReads).toEqual(["branches/develop"]);
+  expect(resumeScheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Branches moved during pause",
+  });
+
+  // 3. Pre-PR check short-circuits when main moves without querying develop or release branch.
+  const prePrReads: string[] = [];
+  let createdRef = false;
+  const prePrScheduler = new Releases(
+    new Queue().db,
+    () => async (path, method) => {
+      if (path === "git/refs") {
+        createdRef = true;
+        return { object: { sha: dev } };
+      }
+      if (path.startsWith("branches/")) {
+        if (createdRef) prePrReads.push(path);
+        if (createdRef && path === "branches/main")
+          return { commit: { sha: "f".repeat(40) } };
+        return { commit: { sha: path === "branches/main" ? base : dev } };
+      }
+      if (path.startsWith("compare/")) return range;
+      if (path.startsWith("actions/workflows/")) return { state: "active" };
+      if (method) throw Error("unexpected write: " + path);
+      return [];
+    },
+  );
+  await prePrScheduler.tick([repo], date);
+  expect(prePrReads).toEqual(["branches/main"]);
+  expect(prePrScheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Branches moved while preparing notes",
+  });
+});
+
+test("tick runs distinct repositories concurrently up to the configured bound", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  const makeDelayedClient = (
+    delays: Record<string, number>,
+    tracker: { active: number; peak: number; perRepo: Record<string, number> },
+  ) => {
+    return (r: string) => async (path: string) => {
+      tracker.active++;
+      tracker.peak = Math.max(tracker.peak, tracker.active);
+      tracker.perRepo[r] = (tracker.perRepo[r] ?? 0) + 1;
+      try {
+        await Bun.sleep(delays[r] ?? 15);
+        if (path.startsWith("branches/"))
+          return { commit: { sha: path === "branches/main" ? base : dev } };
+        if (path.startsWith("compare/")) return range;
+        if (path.startsWith("actions/workflows/")) return { state: "active" };
+        if (path === "git/refs") return { object: { sha: dev } };
+        if (path === "pulls") return { number: 77 };
+        return [];
+      } finally {
+        tracker.active--;
+      }
+    };
+  };
+
+  // Default concurrency (4): all 4 repos overlap and finish near slowest single repo
+  const parallelTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const delays = {
+    "nihongo-renshuu": 20,
+    "asaichi-coffee": 15,
+    "spoty-stats": 15,
+    "brave-video-downloader": 15,
+  };
+  const parallel = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, parallelTracker),
+  );
+  const startParallel = performance.now();
+  await parallel.tick(repos, date);
+  const parallelMs = performance.now() - startParallel;
+
+  // Serial baseline (concurrency = 1) for direct comparison
+  const serialTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const serial = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, serialTracker),
+    1,
+  );
+  const startSerial = performance.now();
+  await serial.tick(repos, date);
+  const serialMs = performance.now() - startSerial;
+
+  expect(parallelTracker.peak).toBe(4);
+  expect(serialTracker.peak).toBe(1);
+  // Parallel 4-repo run must be substantially faster than serial sum of all 4 repos
+  expect(parallelMs).toBeLessThan(serialMs * 0.6);
+  expect(parallel.list().map((item) => item.state)).toEqual([
+    "checking",
+    "checking",
+    "checking",
+    "checking",
+  ]);
+
+  // Explicit bound override (concurrency = 2): never exceeds 2 concurrent repos
+  const boundedTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const bounded = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, boundedTracker),
+    2,
+  );
+  await bounded.tick(repos, date);
+  expect(boundedTracker.peak).toBe(2);
+  expect(bounded.list().map((item) => item.state)).toEqual([
+    "checking",
+    "checking",
+    "checking",
+    "checking",
+  ]);
+});
+test("a rejected GitHub call or active pause on one repository never blocks sibling repositories", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  const calls: Record<string, number> = {};
+  const db = new Queue().db;
+  const scheduler = new Releases(db, (r) => async (path: string) => {
+    calls[r] = (calls[r] ?? 0) + 1;
+    await Bun.sleep(10);
+    if (r === "asaichi-coffee") throw Error("GitHub 502 Bad Gateway");
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: dev } };
+    if (path === "pulls") return { number: 88 };
+    return [];
+  });
+  // Pre-queue all 4, then pause spoty-stats before tick
+  for (const r of repos) expect(scheduler.enqueue(r, "manual-batch", date)).toBeTrue();
+  scheduler.controls.change(
+    new URLSearchParams({ action: "stop", scope: "spoty-stats", revision: "0" }),
+    repos,
+    repos,
+    +date,
+  );
+
+  await scheduler.tick(repos, new Date(+date - 600000));
+
+  const byRepo = Object.fromEntries(scheduler.list().map((item) => [item.repo, item.state]));
+  expect(byRepo["nihongo-renshuu"]).toBe("checking");
+  expect(byRepo["brave-video-downloader"]).toBe("checking");
+  expect(byRepo["spoty-stats"]).toBe("queued");
+  expect(byRepo["asaichi-coffee"]).toBe("queued");
+  expect(calls["spoty-stats"]).toBeUndefined();
+});
+test("two active releases for the same repository never step concurrently in one tick", async () => {
+  const db = new Queue().db;
+  let active = 0;
+  let peak = 0;
+  const scheduler = new Releases(db, () => async (path: string) => {
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      await Bun.sleep(15);
+      if (path.startsWith("branches/")) return { commit: { sha: base } };
+      if (path.startsWith("compare/")) return { ahead_by: 0 };
+      return [];
+    } finally {
+      active--;
+    }
+  });
+  db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    "v1",
+    JSON.stringify({ repo, version: "v1", state: "queued", start: +date }),
+  ]);
+  db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    "v2",
+    JSON.stringify({ repo, version: "v2", state: "queued", start: +date }),
+  ]);
+
+  await scheduler.tick([repo], new Date(+date - 600000));
+  expect(peak).toBe(1);
+  expect(scheduler.list().map((item) => item.state)).toEqual([
+    "skipped",
+    "skipped",
+  ]);
+});
+test("loadHistory warms multiple repositories concurrently while keeping per-repo order and honoring pauses", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  let activeGlobal = 0;
+  let peakGlobal = 0;
+  const activePerRepo: Record<string, number> = {};
+  const peakPerRepo: Record<string, number> = {};
+  const orderPerRepo: Record<string, string[]> = {};
+  const calls: Record<string, number> = {};
+
+  const db = new Queue().db;
+  const scheduler = new Releases(db, (r) => async (path: string) => {
+    calls[r] = (calls[r] ?? 0) + 1;
+    activeGlobal++;
+    peakGlobal = Math.max(peakGlobal, activeGlobal);
+    activePerRepo[r] = (activePerRepo[r] ?? 0) + 1;
+    peakPerRepo[r] = Math.max(peakPerRepo[r] ?? 0, activePerRepo[r]);
+    try {
+      await Bun.sleep(20);
+      orderPerRepo[r] = [...(orderPerRepo[r] ?? []), path];
+      const headSha = path.includes("b".repeat(40)) ? "b".repeat(40) : dev;
+      return {
+        ...range,
+        commits: [
+          {
+            sha: headSha,
+            commit: { message: "feat: historical change" },
+            parents: [{ sha: base }],
+          },
+        ],
+      };
+    } finally {
+      activePerRepo[r]--;
+      activeGlobal--;
+    }
+  });
+
+  // Seed 2 historical releases per repo
+  for (const r of repos) {
+    for (const [idx, ver] of ["v1", "v2"].entries()) {
+      const headSha = (idx === 0 ? "b" : "d").repeat(40);
+      db.run("INSERT INTO releases VALUES(?,?,?)", [
+        r,
+        ver,
+        JSON.stringify({
+          repo: r,
+          version: ver,
+          state: "done",
+          start: +date + idx,
+          main: base,
+          dev: headSha,
+          sha: headSha,
+          pr: 10 + idx,
+        }),
+      ]);
+    }
+  }
+
+  // Pause spoty-stats before warming history
+  scheduler.controls.change(
+    new URLSearchParams({ action: "stop", scope: "spoty-stats", revision: "0" }),
+    repos,
+    repos,
+    +date,
+  );
+
+  await scheduler.loadHistory(repos);
+
+  // 3 unpaused repos should run concurrently
+  expect(peakGlobal).toBe(3);
+  // Each individual repo must fetch its releases sequentially (peak 1 per repo)
+  for (const r of ["nihongo-renshuu", "asaichi-coffee", "brave-video-downloader"]) {
+    expect(peakPerRepo[r]).toBe(1);
+    expect(scheduler.notes(r, "v1")?.commits).toHaveLength(1);
+    expect(scheduler.notes(r, "v2")?.commits).toHaveLength(1);
+    // list() orders by rowid DESC so v2 (d*40) is processed before v1 (b*40)
+    expect(orderPerRepo[r]).toEqual([
+      "compare/" + base + "..." + "d".repeat(40) + "?per_page=100&page=1",
+      "compare/" + base + "..." + "b".repeat(40) + "?per_page=100&page=1",
+    ]);
+  }
+  // Paused repo stops immediately with zero API calls
+  expect(calls["spoty-stats"]).toBeUndefined();
+  expect(scheduler.notes("spoty-stats", "v1")).toBeNull();
+  expect(scheduler.notes("spoty-stats", "v2")).toBeNull();
+});
+
+test("external fork runs cannot bypass failing release CI or block passing releases", async () => {
+  const spoty = "spoty-stats";
+  const version = "nightly-2026-12-17";
+  const releaseBranch = "release/" + version;
+  const workflowPath = ".github/workflows/deployment-persistence.yml";
+
+  // 1. Failing same-repo run (id: 100) + newer passing fork run (id: 101)
+  //    -> Releases.step must NOT merge PR #42 and must mark state as "failed".
+  const bypassWrites: string[] = [];
+  const bypass = new Releases(new Queue().db, () => async (path, method) => {
+    if (method) bypassWrites.push(method + " " + path);
+    if (path === "pulls/42")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "main", sha: base },
+        head: {
+          sha: dev,
+          repo: { full_name: "franprince/" + spoty },
+          ref: releaseBranch,
+        },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 100,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "franprince/" + spoty },
+            pull_requests: [
+              {
+                number: 42,
+                base: { ref: "main" },
+                head: { ref: releaseBranch },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "failure",
+            path: workflowPath,
+          },
+          {
+            id: 101,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "external-fork/" + spoty },
+            pull_requests: [
+              {
+                number: 99,
+                base: { ref: "develop" },
+                head: { ref: releaseBranch },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            path: workflowPath,
+          },
+        ],
+      };
+    if (path.includes("/jobs?"))
+      return {
+        jobs: [{ name: "verify", head_sha: dev, conclusion: "success" }],
+      };
+    if (path.endsWith("/merge")) return { merged: true, sha: "merged" };
+    return [];
+  });
+  bypass.enqueue(spoty, version, date);
+  const failingCandidate = {
+    repo: spoty,
+    version,
+    state: "checking",
+    start: date.getTime(),
+    dev,
+    main: base,
+    sha: dev,
+    pr: 42,
+  };
+  await bypass.step(failingCandidate, date.getTime());
+  expect(bypassWrites).toEqual([]);
+  expect(bypass.list()[0].state).toBe("failed");
+
+  // 2. Passing same-repo run (id: 300) + newer cancelled fork run (id: 301)
+  //    -> Releases.step must ignore run 301 and merge PR #43.
+  const dosWrites: any[] = [];
+  const dos = new Releases(new Queue().db, () => async (path, method, body) => {
+    if (method) dosWrites.push([method, path, body]);
+    if (path === "pulls/43")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "main", sha: base },
+        head: {
+          sha: dev,
+          repo: { full_name: "franprince/" + spoty },
+          ref: releaseBranch,
+        },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 300,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "franprince/" + spoty },
+            pull_requests: [
+              {
+                number: 43,
+                base: { ref: "main" },
+                head: { ref: releaseBranch },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            path: workflowPath,
+          },
+          {
+            id: 301,
+            created_at: date.toISOString(),
+            head_sha: dev,
+            head_branch: releaseBranch,
+            head_repository: { full_name: "external-fork/" + spoty },
+            pull_requests: [],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "cancelled",
+            path: workflowPath,
+          },
+        ],
+      };
+    if (path === "actions/runs/300/jobs?per_page=100")
+      return {
+        jobs: [{ name: "verify", head_sha: dev, conclusion: "success" }],
+      };
+    if (path === "pulls/43/reviews?per_page=100&page=1") return [];
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path.endsWith("main") ? base : dev } };
+    if (path === "pulls/43/merge") return { merged: true, sha: "merged43" };
+    throw Error("unexpected path: " + path);
+  });
+  dos.enqueue(spoty, version, date);
+  const passingCandidate = {
+    repo: spoty,
+    version,
+    state: "checking",
+    start: date.getTime(),
+    dev,
+    main: base,
+    sha: dev,
+    pr: 43,
+  };
+  await dos.step(passingCandidate, date.getTime());
+  expect(dosWrites).toEqual([
+    ["PUT", "pulls/43/merge", { sha: dev, merge_method: "merge" }],
+  ]);
+  expect(dos.list()[0].state).toBe("monitoring");
+});
+
+function releaseWithReviews(reviewsForPage: (page: number) => any) {
+  let merged = false;
+  const reviewPaths: string[] = [];
+  const scheduler = new Releases(new Queue().db, () => async (path, method) => {
+    if (method === "PUT") {
+      merged = true;
+      return { merged: true, sha: "merged" };
+    }
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path.endsWith("main") ? base : dev } };
+    if (path === "pulls/42")
+      return {
+        state: "open",
+        base: { ref: "main", sha: base },
+        head: {
+          sha: dev,
+          repo: { full_name: "franprince/" + repo },
+          ref: "release/" + x.version,
+        },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [run] };
+    if (path.includes("/jobs?"))
+      return {
+        jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
+      };
+    if (path.startsWith("pulls/42/reviews?")) {
+      reviewPaths.push(path);
+      const page = Number(new URLSearchParams(path.split("?")[1]).get("page"));
+      return reviewsForPage(page);
+    }
+    throw Error(path);
+  });
+  const candidate = { ...x, main: base, dev, pr: 42 };
+  scheduler.enqueue(repo, x.version, date);
+  scheduler.save(candidate, "checking");
+  return { scheduler, candidate, reviewPaths, isMerged: () => merged };
+}
+
+test("ignore untrusted NONE change-request reviews in Releases.step", async () => {
+  const { scheduler, candidate, isMerged } = releaseWithReviews(() => [
+    {
+      id: 1001,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 999999, login: "external-user" },
+    },
+  ]);
+  await scheduler.step(candidate, date.getTime());
+  expect(scheduler.list()[0].state).toBe("monitoring");
+  expect(isMerged()).toBeTrue();
+});
+
+test("halt Releases.step on active CHANGES_REQUESTED from authorized maintainers", async () => {
+  for (const association of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+    const { scheduler, candidate, isMerged } = releaseWithReviews(() => [
+      {
+        id: 3001,
+        state: "CHANGES_REQUESTED",
+        author_association: association,
+        user: { id: 42, login: "maintainer" },
+      },
+    ]);
+    await scheduler.step(candidate, date.getTime());
+    expect(scheduler.list()[0]).toMatchObject({
+      state: "blocked",
+      message: "Review requested",
+    });
+    expect(isMerged()).toBeFalse();
+  }
+});
+
+test("subsequent approval supersedes earlier CHANGES_REQUESTED in Releases.step", async () => {
+  const { scheduler, candidate, isMerged } = releaseWithReviews(() => [
+    {
+      id: 10,
+      state: "CHANGES_REQUESTED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T01:00:00Z",
+      user: { id: 42, login: "owner" },
+    },
+    {
+      id: 11,
+      state: "APPROVED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T02:00:00Z",
+      user: { id: 42, login: "owner" },
+    },
+  ]);
+  await scheduler.step(candidate, date.getTime());
+  expect(scheduler.list()[0].state).toBe("monitoring");
+  expect(isMerged()).toBeTrue();
+});
+
+test("paginate release reviews past 100 external entries and block if authorized review appears on a later page", async () => {
+  const makeUntrusted = (offset: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: offset + i + 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 8000 + offset + i, login: "ext" },
+    }));
+
+  const pass = releaseWithReviews((page) =>
+    page === 1 ? makeUntrusted(0, 100) : makeUntrusted(100, 15),
+  );
+  await pass.scheduler.step(pass.candidate, date.getTime());
+  expect(pass.scheduler.list()[0].state).toBe("monitoring");
+  expect(pass.isMerged()).toBeTrue();
+  expect(pass.reviewPaths).toEqual([
+    "pulls/42/reviews?per_page=100&page=1",
+    "pulls/42/reviews?per_page=100&page=2",
+  ]);
+
+  const blocked = releaseWithReviews((page) =>
+    page === 1
+      ? makeUntrusted(0, 100)
+      : [
+          {
+            id: 500,
+            state: "CHANGES_REQUESTED",
+            author_association: "OWNER",
+            user: { id: 42, login: "owner" },
+          },
+        ],
+  );
+  await blocked.scheduler.step(blocked.candidate, date.getTime());
+  expect(blocked.scheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Review requested",
+  });
+  expect(blocked.isMerged()).toBeFalse();
+});
+
 test("external fork release/ PRs and 100+ fork PRs do not block release creation, while same-repo release/ PRs still do", async () => {
   const forkPage1 = Array.from({ length: 100 }, (_, i) => ({
     number: 1000 + i,

@@ -65,7 +65,6 @@ function parsePRQuery(query) {
 }
 const timeZone = "America/Argentina/Buenos_Aires";
 const localDate = new Intl.DateTimeFormat("es-AR", { timeZone, dateStyle: "medium", timeStyle: "short" });
-const day = new Intl.DateTimeFormat("en-CA", { timeZone });
 const date = (stamp) => (stamp ? localDate.format(new Date(stamp)) : "Sin registro");
 function ago(stamp) {
   const minutes = Math.max(0, Math.floor((Date.now() - new Date(stamp).getTime()) / 60000));
@@ -179,7 +178,7 @@ const verdicts = {
 };
 function classification(item) {
   const detail = item?.classification ?? item?.preliminary;
-  const [label, color] = levels[detail?.level || "unknown"];
+  const [label, color] = Object.hasOwn(levels, detail?.level) ? levels[detail.level] : levels.unknown;
   const chip = span("level " + color, label);
   chip.title = detail ? selection(detail) : "No hay datos de clasificación para este SHA.";
   if (item?.preliminary) {
@@ -201,7 +200,9 @@ function modelName(batch, item) {
 }
 function cliDescription(primary) {
   const validation = { pending: "Esperando a Opus", confirm: "Opus confirmó", dismiss: "Opus descartó", uncertain: "Opus pidió revisión manual" };
-  return [reviewModels[primary.model], levels[primary.tier]?.[0], selection(primary), validation[primary.validation], verdicts[primary.verdict][0]].filter(Boolean).join(" · ");
+  const tier = Object.hasOwn(levels, primary.tier) ? levels[primary.tier][0] : null;
+  const verdict = (Object.hasOwn(verdicts, primary.verdict) ? verdicts[primary.verdict] : verdicts.unknown)[0];
+  return [reviewModels[primary.model], tier, selection(primary), validation[primary.validation], verdict].filter(Boolean).join(" · ");
 }
 function modelLabel(batch, item) {
   const name = modelName(batch, item);
@@ -215,26 +216,24 @@ function verdictKey(batch, item) {
   if (!batch && item?.codexReview === "RUNNING") return "pending";
   if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview)) return "ok";
   if (fixingCI(batch)) return "fixing";
-  if (
-    batch?.state === "retryQueued" ||
-    batch?.reason?.code === "ci_failed_twice" ||
-    batch?.message === "CI failed twice" ||
-    batch?.message?.startsWith("CI failed twice · ")
-  )
-    return "failed";
-  if ((batch?.cli || batch?.cloud) && item) return item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown");
-  return batch?.verdict || "unknown";
+  if (batch?.state === "retryQueued" || batch?.reason?.code === "ci_failed_twice" || batch?.message === "CI failed twice" || batch?.message?.startsWith("CI failed twice · ")) return "failed";
+  const key = (batch?.cli || batch?.cloud) && item
+    ? item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown")
+    : batch?.verdict;
+  return Object.hasOwn(verdicts, key) ? key : "unknown";
 }
 function verdictLabel(batch, item) {
   if (!batch && item && outsideWorker(item.repo)) {
     if (item.codexReview) {
       const state = item.codexReview;
       const color = ["CLEAN", "APPROVED"].includes(state) ? "green" : state === "RUNNING" ? "purple" : "orange";
-      return span("verdict " + color, state === "UNKNOWN" ? "Sin confirmar" : codexStates[state]);
+      const label = state === "UNKNOWN" ? "Sin confirmar" : (Object.hasOwn(codexStates, state) ? codexStates[state] : state);
+      return span("verdict " + color, label);
     }
     if (item.reviewAction?.status === "sent") return span("verdict blue", "Solicitada");
   }
-  const [label, color, symbol] = verdicts[verdictKey(batch, item)];
+  const key = verdictKey(batch, item);
+  const [label, color, symbol] = Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown;
   const result = span("flex verdict " + color, icon(symbol), label);
   result.title = item?.primary ? cliDescription(item.primary) : "Revisión de código. El CI se valida por separado.";
   return result;
@@ -533,9 +532,6 @@ function formatOnboarding(entry) {
   return onboardingErrors.onboarding_failed;
 }
 const active = ["awaiting", "checking", "merging", "closing"];
-const key = (repo, num) => repo + "/" + num;
-const openPR = (r) => r.state === "OPEN" && !r.integrated;
-const matches = (r, category) => !category || (category === "open" ? openPR(r) : r[category]);
 const selectedRepo = (r) => !$("repo").value || r.repo === $("repo").value;
 const outsideWorker = (repo) => !!repo && !data.repos.includes(repo);
 const integratedHash = "#prs-integrados";
@@ -543,11 +539,16 @@ const section = (hash = location.hash) => hash === integratedHash ? "#prs" : has
 const titleFor = () =>
   ({ "#prs": "Pull requests", "#releases": "Releases", "#loops": "Loops" })[section()] || "Mapa de lotes";
 const overview = () => !["#prs", "#releases", "#loops"].includes(section());
+const emptySummary = { open: 0, unassigned: 0, integrated: 0, onHold: 0, integratedBatches: 0 };
 let page = 0;
 let category = "";
 let loose = false;
-let byPR, byBatch, currentBatches, prSearch, batchSearch;
+let byBatch = new Map();
+let listAbort = null;
+let listSeq = 0;
 let searchTimer = null;
+let detailAbort = null;
+let detailSeq = 0;
 function clearSearchTimer() {
   clearTimeout(searchTimer);
   searchTimer = null;
@@ -591,26 +592,11 @@ function sparkline(counts, name) {
   return chart;
 }
 function metrics() {
-  const repo = $("repo").value;
-  const rows = repo ? data.rows.filter((r) => r.repo === repo) : data.rows;
-  const today = Date.now();
-  const days = Array.from({ length: 14 }, (_, i) => day.format(today - (13 - i) * 86400000));
-  const dayIndex = new Map(days.map((d, i) => [d, i]));
-  const cutoff = today - 15 * 86400000;
-  const buckets = rows.map((r) => {
-    const ts = r.updated ? Date.parse(r.updated) : NaN;
-    if (!Number.isFinite(ts) || ts < cutoff) return -1;
-    return dayIndex.get(day.format(ts)) ?? -1;
-  });
+  const repoCharts = data.charts?.[$("repo").value];
   $("metrics").replaceChildren(
     ...categories.map(([id, label, symbol, color]) => {
-      const counts = days.map(() => 0);
-      let total = 0;
-      rows.forEach((r, i) => {
-        if (!matches(r, id)) return;
-        total++;
-        if (buckets[i] >= 0) counts[buckets[i]]++;
-      });
+      const entry = repoCharts?.[id] || { total: 0, counts: Array(14).fill(0) };
+      const { total, counts } = entry;
       const card = button(
         "card metric " + color,
         label + " · " + total,
@@ -620,7 +606,7 @@ function metrics() {
           category = next;
           if (next === "open" && location.hash !== "#prs") location.hash = "prs";
           else {
-            displayList();
+            void displayList();
             updatePressed();
           }
         },
@@ -641,7 +627,8 @@ function updatePressed() {
 }
 
 function batchRule() {
-  const { batchSize, singleMinutes } = data.quota;
+  const batchSize = data.quota?.batchSize ?? 5;
+  const singleMinutes = data.quota?.singleMinutes ?? 0;
   const size = batchSize === 1 ? "Se revisa un PR por lote."
     : "Se agrupan hasta " + batchSize + " PRs sin archivos en común.";
   return size + (singleMinutes ? " Un PR solo espera " + singleMinutes + " min desde su creación."
@@ -666,13 +653,12 @@ function join(count) {
   return edge;
 }
 function sourceLabel(batch, item) {
-  const row = byPR.get(key(batch.repo, item.pr));
-  const changed = row && !matchesRevision(item, row.sha);
-  return { changed, label: changed ? "Versión anterior" : row?.title || item.sha.slice(0, 7) };
+  const changed = Boolean(item.currentSha && !matchesRevision(item, item.currentSha));
+  return { changed, label: changed ? "Versión anterior" : item.title || item.sha.slice(0, 7) };
 }
 function source(batch, item) {
   const { changed, label } = sourceLabel(batch, item);
-  const conflict = !changed && byPR.get(key(batch.repo, item.pr))?.conflict;
+  const conflict = !changed && Boolean(item.conflict);
   const a = link(
     batch.repo,
     item.pr,
@@ -732,14 +718,14 @@ function pipeline(batch) {
 function batchRow(b) {
   const state = batchStage(b);
   const number = "Lote " + b.id.slice(0, 7);
-  const full = byBatch.get(b.id);
-  const suffix = full.items.length !== b.items.length
-    ? " · " + b.items.length + " de " + full.items.length + " PRs"
+  const totalItems = b.totalItems ?? b.items.length;
+  const suffix = totalItems !== b.items.length
+    ? " · " + b.items.length + " de " + totalItems + " PRs"
     : b.attempt > 1 ? " · Reintento" : b.manual ? " · Manual" : b.isolatedFrom || b.items.some((i) => i.parentBatch) ? " · Recuperación" : "";
   const more = button(
     "quiet more",
     "Ampliar mapa · " + number + " de " + b.repo,
-    () => batchDetail(full),
+    () => batchDetail(b),
     icon("next"),
   );
   more.title = "Ampliar mapa y ver detalle";
@@ -767,6 +753,130 @@ function prState(r) {
   if (r.conflict) return ["Con conflictos", "orange", "conflict"];
   return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
 }
+const exclusionLabels = {
+  "restricted-paths": "Ruta restringida",
+  "too-many-files": "Más de 299 archivos",
+  "too-many-lines": "Más de 2500 líneas",
+  "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
+  "renamed-files": "Archivo renombrado",
+};
+function exclusionSummary(e) {
+  const primary = e.reasons?.[0];
+  const base = exclusionLabels[primary] || "Excluido de lotes";
+  let detail = "";
+  if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
+  else if (
+    (primary === "too-many-lines" || primary === "too-many-non-backend-lines") &&
+    e.lines
+  )
+    detail = e.lines + " líneas";
+  else if (primary === "restricted-paths" && e.restricted > 1)
+    detail = e.restricted + " archivos";
+  else if (primary === "renamed-files" && e.renamed > 1)
+    detail = e.renamed + " archivos";
+  const extra = e.reasons?.length > 1 ? "+" + (e.reasons.length - 1) + " más" : "";
+  return [base, detail, extra].filter(Boolean).join(" · ");
+}
+function exclusionDetail(code, e) {
+  if (code === "restricted-paths") {
+    return e.restricted > 1
+      ? "Modifica " + e.restricted + " rutas restringidas o fuera de los directorios permitidos para agrupación automática."
+      : "Toca una ruta restringida o fuera de los directorios permitidos para agrupación automática.";
+  }
+  if (code === "too-many-files")
+    return "Supera el máximo de 299 archivos modificados" + (e.files ? " (" + e.files + " archivos)." : ".");
+  if (code === "too-many-lines")
+    return "Supera el máximo de 2500 líneas modificadas" + (e.lines ? " (" + e.lines + " líneas)." : ".");
+  if (code === "too-many-non-backend-lines")
+    return (
+      "Supera el máximo de 1250 líneas para cambios sin código de backend" +
+      (e.lines ? " (" + e.lines + " líneas)." : ".")
+    );
+  if (code === "renamed-files") {
+    return e.renamed > 1
+      ? "Incluye " + e.renamed + " archivos renombrados, que no se agrupan automáticamente."
+      : "Incluye un archivo renombrado, que no se agrupa automáticamente.";
+  }
+  return "No cumple las reglas de agrupación automática.";
+}
+function waitSummary(e) {
+  if (e.status === "eligible") return "Apto · próximo ciclo";
+  if (e.reason === "solo-wait") {
+    const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
+    return left > 0 ? "En espera · faltan " + left + " min" : "Listo para el próximo ciclo";
+  }
+  if (e.reason === "integrating") return "Lote en integración";
+  if (e.reason === "file-overlap") return "Comparte archivos con otro PR";
+  if (e.reason === "batch-capacity") return "Sin espacio en el lote actual";
+  if (e.reason === "reserved") return "En recuperación de lote previo";
+  if (e.reason === "incomplete-files") return "Archivos pendientes de validar";
+  return "En espera";
+}
+function waitDetail(e) {
+  if (e.status === "eligible")
+    return "Este PR es apto para agrupación automática. " + batchRule();
+  if (e.reason === "solo-wait") {
+    const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
+    return left > 0
+      ? "Este PR es apto para agrupación. Está en espera (faltan " +
+          left +
+          " min) por si aparece otro PR compatible antes de revisarlo solo."
+      : "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.";
+  }
+  if (e.reason === "integrating")
+    return "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.";
+  if (e.reason === "file-overlap")
+    return "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.";
+  if (e.reason === "batch-capacity")
+    return "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.";
+  if (e.reason === "reserved")
+    return "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.";
+  if (e.reason === "incomplete-files")
+    return "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.";
+  return batchRule();
+}
+function eligibilityKind(r) {
+  if (
+    r.batchId ||
+    outsideWorker(r.repo) ||
+    r.state !== "OPEN" ||
+    r.draft ||
+    r.base !== "develop" ||
+    !data.batchRepos.includes(r.repo) ||
+    !r.eligibility
+  )
+    return "";
+  if (r.eligibility.status === "excluded") return "excluded";
+  if (r.eligibility.status === "waiting" || r.eligibility.status === "eligible") return "waiting";
+  return "";
+}
+function reason(r) {
+  if (r.integrated) return span("muted", "En " + r.base);
+  if (outsideWorker(r.repo)) return span("muted", "Merge manual");
+  if (r.base !== "develop") return span("muted", "Destino " + r.base);
+  if (r.draft) return span("muted", "Borrador");
+  if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
+  if (r.state !== "OPEN") return span("muted", "Sin asociación");
+  if (r.eligibility?.status === "excluded") {
+    const cell = div(
+      "eligibility-cell",
+      badge(["Revisión manual", "orange"]),
+      span("eligibility-note", exclusionSummary(r.eligibility)),
+    );
+    cell.title = r.eligibility.reasons.map((c) => exclusionDetail(c, r.eligibility)).join(" ");
+    return cell;
+  }
+  if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
+    const cell = div(
+      "eligibility-cell",
+      badge(["Esperando lote", "blue"]),
+      span("eligibility-note", waitSummary(r.eligibility)),
+    );
+    cell.title = waitDetail(r.eligibility);
+    return cell;
+  }
+  return span("muted", "Sin lote");
+}
 function prRow(r) {
   const b = byBatch.get(r.batchId);
   const title = link(r.repo, r.num, r.title);
@@ -786,7 +896,7 @@ function prRow(r) {
     review.className = "pr-review-inline flex";
     info.append(review);
   }
-  let association = r.canMerge ? mergeAction(r) : span("muted", r.integrated ? "En " + r.base : "Sin lote");
+  let association = r.canMerge ? mergeAction(r) : reason(r);
   if (b) {
     const others = otherPRs(b, r.num);
     association = button(
@@ -796,6 +906,7 @@ function prRow(r) {
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
       span("", b.originalBranch ? "Individual · PR original" : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : "")),
     );
+    association.setAttribute("aria-haspopup", "dialog");
   }
   const group = div("pr-assignment");
   if (b || r.canMerge || !r.reviewAction) group.append(association);
@@ -805,6 +916,7 @@ function prRow(r) {
     group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button("quiet more", "Ver PR #" + r.num + " de " + r.repo, () => prDetail(r), icon("next"));
+  more.setAttribute("aria-haspopup", "dialog");
   const row = div(
     "pr-row",
     div("flex", span("project-icon " + r.repo, icon(r.repo)), info),
@@ -816,63 +928,33 @@ function prRow(r) {
   );
   return bindRowClick(row, more);
 }
-function matchesReview(b, item, filters) {
-  const reviewer = b?.astra ? "astra" : fixingCI(b) ? "opus" : !b && hasCodex(item) ? "codex" : b?.cli || b?.cloud ? item?.primary?.model : b?.review?.model;
-  if (filters.model && (reviewer || "unknown") !== filters.model) return false;
-  if (filters.verdict && verdictKey(b, item) !== filters.verdict) return false;
-  return !filters.level || (item?.classification?.level || item?.preliminary?.level || "unknown") === filters.level;
-}
-function batchSearchText(b) {
-  const terms = [b.repo, b.id, b.review?.model, b.astra && "astra", b.pr && "#" + b.pr, b.previous_pr && "#" + b.previous_pr];
-  for (const i of b.items) {
-    const r = byPR.get(key(b.repo, i.pr));
-    terms.push("#" + i.pr, i.sha, i.finalSha, i.primary?.model, r && matchesRevision(i, r.sha) ? r.title : "");
-  }
-  return terms.join(" ").toLowerCase();
-}
-function batchMatches(b, filters) {
-  if (!b.items.some((item) => matchesReview(b, item, filters))) return false;
-  if (filters.stage === "observing" || filters.stage === "discarded") {
-    if (!b.recovery?.some((x) => x.status === filters.stage && b.items.some((i) => i.pr === x.pr))) return false;
-  } else if (filters.stage === "active" ? !active.includes(b.state) || stopped(b.repo) : filters.stage && b.state !== filters.stage) return false;
-  if (!filters.query) return true;
-  // Short PR numbers also occur by chance in SHAs. Match the numbered
-  // inputs and integration PRs first to keep the diagram unambiguous.
-  if (filters.prNumber !== null) {
-    return b.pr === filters.prNumber || b.previous_pr === filters.prNumber || b.items.some((i) => i.pr === filters.prNumber);
-  }
-  return (batchSearch.get(b) ?? batchSearchText(b)).includes(filters.query);
-}
-function prMatches(r, filters) {
-  const batch = byBatch.get(r.batchId);
-  if (!matchesReview(batch, itemFor(batch, r), filters)) return false;
-  if (!matches(r, category) || (filters.base && r.base !== filters.base)) return false;
-  if (filters.state === "open" || filters.state === "draft") {
-    if (!openPR(r) || !!r.draft !== (filters.state === "draft")) return false;
-  } else if (filters.state && prState(r)[2] !== filters.state) return false;
-  if (filters.review === "pending" ? r.reviewed || r.rejected : filters.review && !r[filters.review]) return false;
-  if (!filters.query) return true;
-  if (filters.prNumber !== null) {
-    if (r.num === filters.prNumber || r.batch === filters.prNumber) return true;
-    return !filters.query.startsWith("#") && r.processing?.reason.match(/\d+/g)?.includes(filters.query);
-  }
-  return (prSearch.get(key(r.repo, r.num)) || "").includes(filters.query);
-}
-function emptyList(groups, filtered, unassigned, otherCount) {
+const openPR = (r) => r.state === "OPEN" && !r.integrated;
+function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount) {
   const box = div("empty");
   const integrated = location.hash === integratedHash;
-  if (filtered && otherCount) {
+  if ((hasFilters || hasQuery) && otherCount) {
     const jump = el("a", "text-link", integrated ? "Ver PRs sin integrar" : "Ver PRs integrados", icon("arrow"));
     jump.href = integrated ? "#prs" : integratedHash;
     const count = otherCount === 1 ? "un resultado" : otherCount + " resultados";
     box.append(icon("search"), el("h3", "", "Hay " + count + " en la otra lista."), jump);
-  } else if (filtered) {
+  } else if (hasFilters || hasQuery) {
+    const actions = [];
+    if (hasFilters) actions.push(button("text-link", "Limpiar filtros", () => $("clear").click(), "Limpiar filtros"));
+    if (hasQuery) actions.push(button("text-link", "Limpiar búsqueda", () => $("search-clear").click(), "Limpiar búsqueda"));
     box.append(
       icon("search"),
-      el("h3", "", "No hay resultados con estos filtros."),
-      button("text-link", "Limpiar filtros", () => $("clear").click(), "Limpiar filtros"),
+      el(
+        "h3",
+        "",
+        hasFilters
+          ? "No hay resultados con estos filtros."
+          : "No hay resultados para esta búsqueda.",
+      ),
+      div("empty-actions flex", ...actions),
     );
   } else if (groups) {
+    const help = button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help"));
+    help.setAttribute("aria-haspopup", "dialog");
     box.append(
       el("h3", "", "Todavía no hay lotes"),
       div(
@@ -893,7 +975,7 @@ function emptyList(groups, filtered, unassigned, otherCount) {
             "Ver PRs sin lote",
             icon("arrow"),
           )
-        : button("text-link", "Cómo funciona", () => $("help").showModal(), "Cómo funciona", icon("help")),
+        : help,
     );
   } else {
     const message = loose
@@ -903,120 +985,189 @@ function emptyList(groups, filtered, unassigned, otherCount) {
   }
   return box;
 }
-const filterKeys = ["stage", "state", "base", "review", "level", "model", "verdict", "order"];
+const filterKeys = ["stage", "state", "eligibility", "base", "review", "level", "model", "verdict"];
+const filterNames = {
+  eligibility: "Elegibilidad",
+  stage: "Estado",
+  state: "Estado",
+  base: "Rama base",
+  review: "Revisión",
+  level: "Clasificación",
+  model: "Modelo",
+  verdict: "Veredicto",
+};
 function resetFilters() {
   clearSearchTimer();
   category = "";
   processingFilter = "";
   page = 0;
-  for (const id of [...filterKeys, "search"]) $(id).value = "";
+  for (const id of filterKeys) $(id).value = "";
   updatePressed();
 }
-function renderSummary(rows, unassigned, filters) {
+function reconcileCategory() {
+  const state = $("state").value;
+  const review = $("review").value;
+  if (
+    (category === "open" && (state === "closed" || state === "merged")) ||
+    ((category === "reviewed" || category === "rejected") && review === "pending")
+  ) {
+    category = "";
+    updatePressed();
+  }
+}
+function filterChip(label, clear) {
+  const remove = button("chip-remove", "Quitar filtro " + label, clear, icon("close"));
+  remove.type = "button";
+  return span("filter-chip", span("", label), remove);
+}
+function currentSummary() {
+  return data.summary?.[$("repo").value] || emptySummary;
+}
+function renderSummary() {
+  const s = currentSummary();
   const count = (id, n, singular, pluralForm) =>
     $(id).replaceChildren(el("strong", "", n), " " + plural(n, singular, pluralForm));
-  count("open-pr", rows.filter(openPR).length, "PR abierto", "PRs abiertos");
-  count("unassigned", unassigned, "sin lote");
-  count("integrated-pr", rows.filter((r) => r.integrated).length, "PR integrado", "PRs integrados");
-  $("unassigned").setAttribute("aria-pressed", String(loose));
-
-  const batches = filters.repo ? currentBatches.filter((b) => b.repo === filters.repo) : currentBatches;
-  for (const [id, stage, singular, plural] of [
-    ["on-hold", "hold", "lote en pausa", "lotes en pausa"],
-    ["integrated-batches", "done", "lote integrado", "lotes integrados"],
+  count("open-pr", s.open, "PR abierto", "PRs abiertos");
+  count("integrated-pr", s.integrated, "PR integrado", "PRs integrados");
+  for (const [id, stage, n, singular, pluralForm] of [
+    ["on-hold", "hold", s.onHold, "lote en pausa", "lotes en pausa"],
+    ["integrated-batches", "done", s.integratedBatches, "lote integrado", "lotes integrados"],
   ]) {
-    count(id, batches.filter((b) => b.state === stage).length, singular, plural);
-    $(id).setAttribute("aria-pressed", String(!loose && filters.stage === stage));
+    count(id, n, singular, pluralForm);
+    $(id).setAttribute("aria-pressed", String(!loose && $("stage").value === stage));
   }
 }
-function prList(rows, integrated, filters) {
-  const unmerged = [], merged = [];
-  for (const r of rows) (r.integrated ? merged : unmerged).push(r);
-  const showClosed = processingFilter === "closed" || filters.state === "closed";
-  const visible = showClosed ? unmerged : unmerged.filter((r) =>
-    r.state !== "CLOSED" || !discardedSource(byBatch.get(r.batchId), r.num));
-  $("unmerged-count").textContent = visible.length;
-  $("integrated-count").textContent = merged.length;
-  $("unmerged").setAttribute("aria-pressed", String(!integrated));
-  $("integrated").setAttribute("aria-pressed", String(integrated));
-  if (!integrated) processingOptions(unmerged, false, visible.length);
-  return integrated ? merged : visible;
+function canUseSnapshotList(groups) {
+  return (
+    !$("repo").value &&
+    !loose &&
+    !processingFilter &&
+    !$("order").value &&
+    (groups || location.hash !== integratedHash) &&
+    page === 0 &&
+    !category &&
+    !$("search").value.trim() &&
+    filterKeys.every((id) => !$(id).value) &&
+    Array.isArray(groups ? data.batches : data.rows) &&
+    (groups || !data.rows.some((r) => r.state === "CLOSED" && discardedSource(data.prBatches?.[r.batchId], r.num)))
+  );
 }
-function displayList() {
-  const groups = overview() && !loose;
-  const integrated = location.hash === integratedHash;
-  const search = $("search");
-  search.placeholder = groups || integrated ? "Buscar PR o lote" : "Buscar PR o motivo";
-  const query = search.value.trim().toLowerCase();
-  const filters = {
-    repo: $("repo").value,
-    stage: $("stage").value,
-    state: $("state").value,
-    review: $("review").value,
-    base: $("base").value,
-    level: $("level").value,
-    model: $("model").value,
-    verdict: $("verdict").value,
-    order: $("order").value,
-    query,
-    prNumber: parsePRQuery(query),
+function snapshotListPage(groups) {
+  const pageSize = groups ? 6 : 10;
+  const items = groups ? (data.currentBatches ?? data.batches) : data.rows;
+  const total = groups
+    ? (data.currentBatchesTotal ?? data.batchesTotal ?? items.length)
+    : (data.rowsTotal ?? items.length);
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  return {
+    items,
+    batches: groups ? {} : (data.prBatches || {}),
+    total,
+    unmergedTotal: data.unmergedTotal ?? total,
+    integratedTotal: data.integratedTotal ?? 0,
+    processingCounts: data.processingCounts?.[""],
+    unblockTargets: data.unblockTargets || [],
+    unblockCount: data.unblockCount,
+    page: 0,
+    pageSize,
+    pages,
   };
-  const all = filters.repo ? data.rows.filter((r) => r.repo === filters.repo) : data.rows;
-  const ungrouped = all.filter((r) => openPR(r) && !r.batchId);
-  $("loose-count").textContent = ungrouped.length;
-  if (overview()) renderSummary(all, ungrouped.length, filters);
-  $("modes").hidden = !overview();
-  $("pr-lists").hidden = overview();
-  $("groups").setAttribute("aria-pressed", String(groups));
-  $("loose").setAttribute("aria-pressed", String(loose));
-  $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
-  $("batch-filter").hidden = !groups;
-  $("pr-filter").hidden = groups;
-  $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
-  $("state").parentElement.hidden = integrated;
-  $("state").querySelector('[value="closed"]').hidden = loose;
-  const labels = filterKeys.filter((id) => filters[id]).map((id) => $(id).selectedOptions[0].text);
-  if (category) labels.unshift(categories.find(([k]) => k === category)[1]);
-  if (processingFilter) labels.push(processingStates[processingFilter][1]);
-  $("filter-bar").hidden = !labels.length;
-  $("filter-label").textContent = labels.join(" · ");
-  $("filters").classList.toggle("filtered", !!labels.length);
-  const history = ["active", "superseded", "discarded"].includes(filters.stage) ||
-    (query.length >= 7 && data.batches.some((b) => b.id.startsWith(query)));
-  const filtered = groups
-    ? (history ? data.batches : currentBatches).filter((b) => (!filters.repo || b.repo === filters.repo) && batchMatches(b, filters))
-    : (loose ? ungrouped : all).filter((r) => prMatches(r, filters));
-  const list = overview() ? filtered : prList(filtered, integrated, filters);
+}
+function buildListUrl(groups) {
+  const params = new URLSearchParams();
+  const set = (k, v) => {
+    if (v) params.set(k, v);
+  };
+  set("repo", $("repo").value);
+  set("q", $("search").value.trim());
+  set("order", $("order").value);
+  set("level", $("level").value);
+  params.set("page", String(page));
+  if (groups) {
+    params.set("latest", "1");
+    set("stage", $("stage").value);
+    set("model", $("model").value);
+    set("verdict", $("verdict").value);
+    params.set("pageSize", "6");
+    return "/dashboard/batches?" + params;
+  }
+  set("category", category);
+  set("processing", processingFilter);
+  if (loose) params.set("loose", "1");
+  else if (!overview()) {
+    const isIntegrated = location.hash === integratedHash;
+    params.set("integrated", isIntegrated ? "1" : "0");
+    if (!isIntegrated) params.set("hideDiscarded", "1");
+  }
+  set("state", $("state").value);
+  set("review", $("review").value);
+  set("eligibility", $("eligibility").value);
+  set("base", $("base").value);
+  set("model", $("model").value);
+  set("verdict", $("verdict").value);
+  params.set("pageSize", "10");
+  return "/dashboard/prs?" + params;
+}
+function renderListPage(groups, result, filtered, unassigned) {
+  const integrated = location.hash === integratedHash;
+  byBatch = new Map();
+  if (groups) {
+    for (const b of result.items) byBatch.set(b.id, b);
+  } else if (result.batches) {
+    for (const [id, b] of Object.entries(result.batches)) byBatch.set(id, b);
+  }
+  if (!overview()) {
+    $("unmerged-count").textContent = result.unmergedTotal ?? 0;
+    $("integrated-count").textContent = result.integratedTotal ?? 0;
+    $("unmerged").setAttribute("aria-pressed", String(!integrated));
+    $("integrated").setAttribute("aria-pressed", String(integrated));
+  }
   $("processing").hidden = integrated;
   $("batch-capacity").hidden = !groups || !data.turns?.length;
-  if (overview()) processingOptions(groups ? all.filter((r) => !r.integrated) : list, groups);
-  const results = processingFilter ? list.filter((r) => r.processing?.status === processingFilter) : list;
-  if (filters.order) results.reverse();
   if (!integrated) {
-    const filterBatches = query || filterKeys.some((id) => id !== "order" && filters[id]);
-    const candidates = groups ? (filterBatches ? batchSources(results, filters) : all) : results;
-    const targets = candidates.filter(canUnblock);
-    $("unblock").hidden = !targets.length;
-    $("unblock").lastElementChild.textContent = targets.length;
-    $("unblock").onclick = () => unblockDialog(targets);
+    processingOptions(groups ? data.processingCounts?.[$("repo").value] : result.processingCounts, groups);
+    const targets = result.unblockTargets || [];
+    const count = result.unblockCount ?? targets.length;
+    const button = $("unblock");
+    button.hidden = !count;
+    button.disabled = false;
+    button.lastElementChild.textContent = count;
+    const seq = listSeq;
+    const url = buildListUrl(groups);
+    button.onclick = async () => {
+      if (seq !== listSeq || buildListUrl(groups) !== url) return;
+      if (targets.length) return unblockDialog(targets);
+      button.disabled = true;
+      try {
+        const full = await fetchListPage(url + "&targets=1", AbortSignal.timeout(15000));
+        if (!full || seq !== listSeq || buildListUrl(groups) !== url || document.querySelector("dialog[open]")) return;
+        if (full.unblockTargets?.length) unblockDialog(full.unblockTargets);
+        else void displayList();
+      } catch {
+        if (seq === listSeq) notice("No se pudieron cargar los PRs. Intentá de nuevo.", true);
+      } finally {
+        if (seq === listSeq) button.disabled = false;
+      }
+    };
   }
-  const size = groups ? 6 : 10;
-  const total = results.length,
-    pages = Math.max(1, Math.ceil(total / size));
-  page = Math.min(page, pages - 1);
+  const size = result.pageSize || (groups ? 6 : 10);
+  const total = result.total;
+  const pages = Math.max(1, result.pages || Math.ceil(total / size));
+  page = Math.min(result.page ?? page, pages - 1);
   const start = page * size;
   const headers = groups
     ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
-    : ["Pull request", "GitHub", integrated ? "Revisión" : "Procesamiento", outsideWorker(filters.repo) ? "Acciones" : "Lote y acciones", "Actualizado"];
+    : ["Pull request", "GitHub", integrated ? "Revisión" : "Procesamiento", outsideWorker($("repo").value) ? "Acciones" : "Lote y acciones", "Actualizado"];
   const labelsRow = headers.map((h) => span("", h));
   if (groups) labelsRow.splice(1, 4, div("rail-labels", ...labelsRow.slice(1, 5)));
   else if (integrated)
     labelsRow[2] = div("pr-review", span("", "Clasificación"), span("", "Modelo"), span("", "Veredicto"));
   else labelsRow[2].className = "processing-heading";
   const head = div((groups ? "batch-row" : "pr-row") + " columns", ...labelsRow);
-  const rows = results.slice(start, start + size).map(groups ? batchRow : prRow);
+  const rows = result.items.map(groups ? batchRow : prRow);
+  const otherCount = overview() || processingFilter ? 0 : (integrated ? (result.unmergedTotal ?? 0) : (result.integratedTotal ?? 0));
   $("list").replaceChildren(
-    ...(total ? [head, ...rows] : [emptyList(groups, labels.length || query, ungrouped.length, processingFilter ? 0 : filtered.length)]),
+    ...(total ? [head, ...rows] : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount)]),
   );
   $("count").textContent = total
     ? start +
@@ -1032,20 +1183,141 @@ function displayList() {
   $("prev").disabled = page === 0;
   $("next").disabled = page + 1 >= pages;
 }
+async function fetchListPage(url, signal) {
+  const res = await fetch(url, { cache: "no-store", signal });
+  if (res.status === 401) {
+    location.replace("/dashboard");
+    return null;
+  }
+  if (!res.ok) throw Error();
+  return res.json();
+}
+async function displayList(prefetched) {
+  const groups = overview() && !loose;
+  const integrated = location.hash === integratedHash;
+  const search = $("search");
+  search.placeholder = groups || integrated ? "Buscar PR o lote" : "Buscar PR o motivo";
+  const query = search.value.trim().toLowerCase();
+  const unassigned = currentSummary().unassigned;
+  $("loose-count").textContent = unassigned;
+  if (overview()) renderSummary();
+  $("modes").hidden = !overview();
+  $("pr-lists").hidden = overview();
+  $("groups").setAttribute("aria-pressed", String(groups));
+  $("loose").setAttribute("aria-pressed", String(loose));
+  $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
+  $("batch-filter").hidden = !groups;
+  $("pr-filter").hidden = groups;
+  $("model").parentElement.hidden = $("verdict").parentElement.hidden = loose;
+  $("state").parentElement.hidden = integrated;
+  $("state").querySelector('[value="closed"]').hidden = loose;
+  $("order-label").textContent = $("order").selectedOptions[0].text;
+  $("search-clear").hidden = !search.value;
+  const chips = [];
+  if (category) {
+    const label = "Categoría: " + categories.find(([k]) => k === category)[1];
+    chips.push(
+      filterChip(label, () => {
+        category = "";
+        page = 0;
+        updatePressed();
+        displayList();
+      }),
+    );
+  }
+  for (const id of filterKeys) {
+    if (!$(id).value) continue;
+    const label = filterNames[id] + ": " + $(id).selectedOptions[0].text;
+    chips.push(
+      filterChip(label, () => {
+        $(id).value = "";
+        page = 0;
+        displayList();
+      }),
+    );
+  }
+  if (processingFilter) {
+    const label = "Procesamiento: " + processingStates[processingFilter][1];
+    chips.push(
+      filterChip(label, () => {
+        processingFilter = "";
+        page = 0;
+        displayList();
+      }),
+    );
+  }
+  $("filter-chips").replaceChildren(...chips);
+  $("filter-bar").hidden = !chips.length;
+  $("filters").classList.toggle("filtered", !!chips.length);
+  $("filters-label").textContent = chips.length ? "Filtros (" + chips.length + ")" : "Filtros";
+  const filtered = chips.length > 0;
 
+  const listUrl = buildListUrl(groups);
+  const validPrefetched =
+    prefetched &&
+    prefetched.seq === listSeq &&
+    prefetched.groups === groups &&
+    prefetched.url === listUrl
+      ? prefetched.data
+      : undefined;
+
+  clearSearchTimer();
+  if (listAbort) {
+    listAbort.abort();
+    listAbort = null;
+  }
+  const seq = ++listSeq;
+  $("unblock").hidden = true;
+  $("unblock").onclick = null;
+  if (validPrefetched) {
+    renderListPage(groups, validPrefetched, filtered, unassigned);
+    return;
+  }
+  if (canUseSnapshotList(groups)) {
+    renderListPage(groups, snapshotListPage(groups), filtered, unassigned);
+    return;
+  }
+  const controller = new AbortController();
+  listAbort = controller;
+  try {
+    const result = await fetchListPage(listUrl, controller.signal);
+    if (!result || seq !== listSeq) return;
+    renderListPage(groups, result, filtered, unassigned);
+    if ($("notice").dataset.sync) {
+      $("notice").hidden = true;
+      delete $("notice").dataset.sync;
+    }
+  } catch (err) {
+    if (err?.name === "AbortError" || seq !== listSeq) return;
+    notice("No se pudo actualizar la lista. Se muestran los últimos datos disponibles.", true);
+    $("notice").dataset.sync = "error";
+  } finally {
+    if (listAbort === controller) listAbort = null;
+  }
+}
+
+let releaseNotesController = null;
+function abortReleaseNotes() {
+  releaseNotesController?.abort();
+  releaseNotesController = null;
+}
 function showDetail(title, ...content) {
+  abortReleaseNotes();
   const heading = el("h2", "", title);
   heading.id = "detail-title";
+  heading.tabIndex = -1;
   $("detail-content").replaceChildren(heading, ...content);
   if (!$("detail").open) $("detail").showModal();
   $("detail").scrollTop = 0;
+  heading.focus({ preventScroll: true });
 }
 function fields(...entries) {
   const list = el("dl", "fields");
   for (const [label, val] of entries) list.append(el("dt", "", label), el("dd", "", val));
   return list;
 }
-function batchDetail(b) {
+function renderBatchDetail(detail) {
+  const b = detail.batch;
   const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
   const branchName = b.originalBranch || "claude/stitch-" + b.id;
@@ -1090,9 +1362,8 @@ function batchDetail(b) {
   }
   content.push(links);
   for (const item of b.items) {
-    const r = byPR.get(key(b.repo, item.pr));
-    const current = r && matchesRevision(item, r.sha);
-    const sourceName = "#" + item.pr + (current ? " · " + r.title : "");
+    const current = Boolean(item.currentSha && matchesRevision(item, item.currentSha));
+    const sourceName = "#" + item.pr + (current && item.title ? " · " + item.title : "");
     const info = div(
       "input-pr",
       link(b.repo, item.pr, sourceName, icon("external")),
@@ -1122,13 +1393,14 @@ function batchDetail(b) {
         el(
           "p",
           "orange",
-          r
-            ? "El SHA actual es " + r.sha.slice(0, 7) + ". Este lote usa una versión anterior."
+          item.currentSha
+            ? "El SHA actual es " + item.currentSha.slice(0, 7) + ". Este lote usa una versión anterior."
             : "PR aún sin sincronizar.",
         ),
       );
-    else if (r.batchId !== b.id) info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
-    const origin = byBatch.get(item.parentBatch);
+    else if (item.latestBatchId && item.latestBatchId !== b.id)
+      info.append(el("p", "muted", "Este PR tiene otro intento más reciente."));
+    const origin = item.parentBatch && detail.itemParents?.[item.parentBatch];
     if (origin) info.append(batchLink(origin, "Lote de origen de #" + item.pr));
     const recovery = b.recovery?.find((x) => x.pr === item.pr);
     if (recovery) {
@@ -1136,16 +1408,17 @@ function batchDetail(b) {
       const version = recovery.sha && recovery.sha !== item.sha ? " · " + recovery.sha.slice(0, 7) : "";
       info.append(el("p", recovery.status === "sensitive" ? "orange" : "muted",
         labels[recovery.status] + version + " · " + recovery.reason));
-      const next = byBatch.get(recovery.next);
+      const next = recovery.next && detail.recoveryNext?.[recovery.next];
       if (next) info.append(batchLink(next, "Ver intento de #" + item.pr));
     }
-    if (current && r.batchId === b.id) {
+    const r = item.prRow;
+    if (current && r && r.batchId === b.id) {
       if (r.processing) info.append(processingInfo(r));
       if (r.conflict) info.append(el("p", "orange", "Con conflictos · base " + r.base));
       if (r.conflictFix) info.append(conflictAction(r));
     }
     if (r?.resolution?.batch === b.id) info.append(resolutionAction(r));
-    if (current && r.batchId === b.id && r.reviewAction && (!r.resolution || r.reviewAction.status === "ready"))
+    if (current && r && r.batchId === b.id && r.reviewAction && (!r.resolution || r.reviewAction.status === "ready"))
       info.append(reviewAction(r));
     originals.append(info);
   }
@@ -1177,16 +1450,12 @@ function batchDetail(b) {
   );
   if (b.retryHead) integration.append(ciRetryButton(b));
   content.push(div("map-details", originals, integration));
-  const index = data.batches.findIndex((a) => a.id === b.id);
-  const previous = b.previous_pr && data.batches.find((a, i) => i > index && a.repo === b.repo && a.pr === b.previous_pr);
-  const next = b.pr && data.batches.findLast((a, i) => i < index && a.repo === b.repo && a.previous_pr === b.pr);
-  const parent = byBatch.get(b.isolatedFrom);
-  if (parent) content.push(batchLink(parent, "Lote de origen"));
-  if (previous) content.push(batchLink(previous, "Intento anterior"));
+  if (detail.parent) content.push(batchLink(detail.parent, "Lote de origen"));
+  if (detail.previous) content.push(batchLink(detail.previous, "Intento anterior"));
   else if (b.previous_pr)
     content.push(link(b.repo, b.previous_pr, "PR anterior #" + b.previous_pr, icon("external")));
-  if (next) content.push(batchLink(next, "Siguiente intento"));
-  if (b.state === "hold") {
+  if (detail.next) content.push(batchLink(detail.next, "Siguiente intento"));
+  if (b.state === "hold" && data.batchRepos.includes(b.repo)) {
     const paused = stopped(b.repo);
     const form = el("form", "modal-footer");
     form.method = "post";
@@ -1217,6 +1486,36 @@ function batchDetail(b) {
     content.push(form);
   }
   showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
+}
+async function batchDetail(batchOrId) {
+  const id = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
+  if (detailAbort) detailAbort.abort();
+  const controller = new AbortController();
+  detailAbort = controller;
+  const seq = ++detailSeq;
+  try {
+    const res = await fetch("/dashboard/batch?" + new URLSearchParams({ id }), {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (res.status === 401) {
+      location.replace("/dashboard");
+      return;
+    }
+    if (!res.ok) throw Error();
+    const detail = await res.json();
+    if (seq !== detailSeq) return;
+    renderBatchDetail(detail);
+  } catch (err) {
+    if (err?.name === "AbortError" || seq !== detailSeq) return;
+    if (typeof batchOrId === "object" && batchOrId?.items) {
+      renderBatchDetail({ batch: batchOrId, recoveryNext: {} });
+    } else {
+      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
+    }
+  } finally {
+    if (detailAbort === controller) detailAbort = null;
+  }
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
@@ -1253,7 +1552,7 @@ function ciRetryButton(b) {
 }
 function batchLink(b, title) {
   const label = title + " · " + b.id.slice(0, 7) + (b.pr ? " → #" + b.pr : "");
-  return button("text-link related", label, () => batchDetail(b), label, icon("next"));
+  return button("text-link related", label, () => void batchDetail(b.id), label, icon("next"));
 }
 function requestLink(r, request, label) {
   const receipt = link(r.repo, r.num, label, icon("external"));
@@ -1335,10 +1634,16 @@ function confirmMerge(r) {
       const { result, commit } = res.data;
       if (result !== "merged") return failed(errors[result] || errors.unknown);
       if (submit.isConnected) $("detail").close();
-      const current = byPR.get(key(r.repo, r.num));
-      if (current?.sha === r.sha)
-        Object.assign(current, { state: "MERGED", integrated: true, processing: undefined, reviewAction: undefined, canMerge: false, updated: new Date().toISOString() });
+      Object.assign(r, { state: "MERGED", integrated: true, processing: undefined, reviewAction: undefined, canMerge: false, updated: new Date().toISOString() });
+      if (data.rows) {
+        const idx = data.rows.findIndex((x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha);
+        if (idx >= 0) data.rows.splice(idx, 1);
+      }
+      if (typeof data.unmergedTotal === "number" && data.unmergedTotal > 0) data.unmergedTotal--;
+      if (typeof data.rowsTotal === "number" && data.rowsTotal > 0) data.rowsTotal--;
+      if (typeof data.integratedTotal === "number") data.integratedTotal++;
       display();
+      void refresh();
       notice(pr + " integrado en develop · " + commit.slice(0, 7));
     } catch {
       failed(errors.unknown);
@@ -1398,9 +1703,12 @@ function confirmReview(r) {
         return;
       }
       updateCsrf(csrf);
-      r.reviewAction = codex
+      const nextAction = codex
         ? { kind: "codex", status: result, commentId, requested: Date.now() }
         : { status: "queued" };
+      r.reviewAction = nextAction;
+      const cached = data.rows?.find((x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha);
+      if (cached) cached.reviewAction = nextAction;
       if (send.isConnected) $("detail").close();
       display();
       void refresh();
@@ -1422,23 +1730,35 @@ function confirmReview(r) {
     el("p", "", codex
       ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
       : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop."),
-    ...(!codex && !data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
+    ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo) ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")] : []),
     feedback,
     div("dialog-actions flex", cancel, send),
   );
 }
-function prDetail(r) {
-  const batch = byBatch.get(r.batchId);
+function renderPRDetail(detail) {
+  const r = detail.pr;
+  const batch = detail.batch;
   const item = itemFor(batch, r);
-  const detail = item?.classification ?? r.preliminary;
+  const kind = eligibilityKind(r);
+  const detailInfo = item?.classification ?? r.preliminary;
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
     fields(
       ["Estado", badge(prState(r))],
       ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
+      ...(kind
+        ? [[
+            "Elegibilidad",
+            badge(
+              r.eligibility.status === "excluded"
+                ? ["Revisión manual", "orange"]
+                : ["Esperando lote", "blue"],
+            ),
+          ]]
+        : []),
       [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
-      ...(detail ? [["Criterio del PR", selection(detail)]] : []),
+      ...(detailInfo ? [["Criterio del PR", selection(detailInfo)]] : []),
       ["Revisor principal", modelLabel(batch, item)],
       ...(item?.primary ? [[batch?.cloud ? "Revisión en la nube" : "Revisión por CLI", cliDescription(item.primary)]] : []),
       ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
@@ -1469,36 +1789,108 @@ function prDetail(r) {
           "Stitch estima la clasificación a partir de los archivos y cambios que informa GitHub. El worker la confirma al revisar el diff completo.",
         ),
       );
-    if (r.processing?.status === "eligible") content.push(el("p", "", batchRule()));
-  }
-  for (const b of data.batches) {
-    if (b.repo !== r.repo) continue;
-    const item = b.items.find((i) => i.pr === r.num);
-    if (item)
+    if (r.base !== "develop") {
+      content.push(el("p", "", "No hay lote asociado a este SHA. Stitch solo agrupa PRs que apuntan a develop."));
+    } else if (r.draft) {
+      content.push(el("p", "", "No hay lote asociado a este SHA. Stitch omite los borradores."));
+    } else if (!data.batchRepos.includes(r.repo)) {
       content.push(
-        batchLink(
-          b,
-          b.id === r.batchId ? "Lote" : !matchesRevision(item, r.sha) ? "Versión anterior" : "Intento anterior",
+        el("p", "", "No hay lote asociado a este SHA. El procesamiento de lotes está desactivado para este proyecto."),
+      );
+    } else if (r.state !== "OPEN") {
+      content.push(el("p", "", "No hay lote asociado a este SHA."));
+    } else if (r.eligibility?.status === "excluded") {
+      const blockers = el(
+        "ul",
+        "eligibility-blockers",
+        ...r.eligibility.reasons.map((code) => el("li", "", exclusionDetail(code, r.eligibility))),
+      );
+      content.push(
+        el(
+          "p",
+          "orange",
+          "Este PR está excluido de la agrupación automática y requiere revisión manual en GitHub.",
+        ),
+        blockers,
+        el(
+          "p",
+          "muted",
+          r.eligibility.source === "preliminary"
+            ? "Evaluación preliminar con datos de GitHub. Stitch no incluirá este PR en un lote automático."
+            : "Confirmado por el worker para este SHA. Stitch no incluirá este PR en un lote automático.",
         ),
       );
+    } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
+      content.push(el("p", "", "No hay lote asociado a este SHA. " + waitDetail(r.eligibility)));
+    } else if (!r.processing || r.processing.status === "eligible") {
+      content.push(el("p", "", "No hay lote asociado a este SHA. " + batchRule()));
+    }
+  }
+  for (const entry of detail.history || []) {
+    content.push(
+      batchLink(
+        entry,
+        entry.id === r.batchId ? "Lote" : !matchesRevision(entry, r.sha) ? "Versión anterior" : "Intento anterior",
+      ),
+    );
   }
   showDetail(r.repo + " #" + r.num, ...content);
 }
+async function prDetail(r) {
+  if (detailAbort) detailAbort.abort();
+  const controller = new AbortController();
+  detailAbort = controller;
+  const seq = ++detailSeq;
+  try {
+    const res = await fetch(
+      "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
+      { cache: "no-store", signal: controller.signal },
+    );
+    if (res.status === 401) {
+      location.replace("/dashboard");
+      return;
+    }
+    if (!res.ok) throw Error();
+    const detail = await res.json();
+    if (seq !== detailSeq) return;
+    renderPRDetail(detail);
+  } catch (err) {
+    if (err?.name === "AbortError" || seq !== detailSeq) return;
+    renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+  } finally {
+    if (detailAbort === controller) detailAbort = null;
+  }
+}
 async function releaseNotes(x, target) {
+  abortReleaseNotes();
+  const controller = new AbortController();
+  releaseNotesController = controller;
   const ref = (path, title) => githubLink(x.repo, path, "", title);
   const commit = sha => ref("/commit/" + sha, sha.slice(0, 8));
   const pull = n => ref("/pull/" + n, "#" + n);
   try {
     const query = new URLSearchParams({repo: x.repo, version: x.version});
     const response = await fetch("/dashboard/release-notes?" + query, {
-      cache: "no-store", signal: AbortSignal.timeout(15000),
+      cache: "no-store",
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
     });
+    if (controller.signal.aborted) return;
     if (response.status === 401) {
-      target.textContent = "Volvé a iniciar sesión para ver las notas.";
+      const login = el("a", "text-link", "Iniciar sesión");
+      login.href = "/dashboard/login";
+      target.replaceChildren(el("p", "", "Volvé a iniciar sesión para ver las notas."), login);
+      return;
+    }
+    if (response.status === 404) {
+      target.replaceChildren(
+        el("p", "", "Notas locales no disponibles."),
+        ref("/compare/" + x.main + "..." + x.sha, "Ver los cambios en GitHub ↗"),
+      );
       return;
     }
     if (!response.ok) throw Error();
     const notes = await response.json();
+    if (controller.signal.aborted) return;
     target.replaceChildren(el("h3", "", "Cambios incluidos"), el("p", "", notes.stats));
     target.append(ref("/compare/" + x.main + "..." + x.sha, "Comparar los cambios en GitHub ↗"));
     const categories = new Map();
@@ -1520,14 +1912,32 @@ async function releaseNotes(x, target) {
       files.append(el("li", "", path, span("muted", " · +" + f.additions + " / −" + f.deletions)));
     }
     target.append(el("details", "", el("summary", "", notes.capped ? "Primeros 300 archivos" : "Archivos (" + notes.files.length + ")"), files));
-  } catch {
-    target.replaceChildren(el("p", "", "Notas locales no disponibles."),ref("/compare/" + x.main + "..." + x.sha, "Ver los cambios en GitHub ↗"));
+  } catch (error) {
+    if (controller.signal.aborted || error?.name === "AbortError") return;
+    const retry = button(
+      "text-link",
+      "Reintentar cargar notas",
+      () => {
+        target.textContent = "Cargando cambios…";
+        void releaseNotes(x, target);
+      },
+      "Reintentar",
+    );
+    target.replaceChildren(
+      el("p", "", "No se pudieron cargar las notas locales."),
+      div("release-notes-actions", retry, ref("/compare/" + x.main + "..." + x.sha, "Ver los cambios en GitHub ↗")),
+    );
+  } finally {
+    if (releaseNotesController === controller) releaseNotesController = null;
   }
+}
+function releaseState(state) {
+  return Object.hasOwn(releaseStates, state) ? releaseStates[state] : [state || "Desconocido", "muted"];
 }
 function releaseDetail(x) {
   const branchName = "release/" + x.version;
   const hasBranch = !["queued", "skipped"].includes(x.state);
-  const content = [badge(releaseStates[x.state])];
+  const content = [badge(releaseState(x.state))];
   const cause = formatReleaseReason(x);
   if (cause) {
     content.push(
@@ -1597,18 +2007,19 @@ function releaseDetail(x) {
     );
     content.push(form);
   }
+  let notes = null;
   if (x.pr && x.main && x.sha) {
-    const notes = div("release-notes", "Cargando cambios…");
+    notes = div("release-notes", "Cargando cambios…");
     notes.setAttribute("aria-live", "polite");
     content.push(notes);
-    void releaseNotes(x, notes);
   }
   showDetail(x.repo, ...content);
+  if (notes) void releaseNotes(x, notes);
 }
-function releaseRow(repo, x) {
+function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);
   const status = x
-    ? releaseStates[x.state]
+    ? releaseState(x.state)
     : enabled
       ? ["Programada", "purple"]
       : ["No habilitada", "muted"];
@@ -1620,8 +2031,11 @@ function releaseRow(repo, x) {
   const row = x
     ? button("release-row flex", repo + " " + x.version + " · " + status[0], () => releaseDetail(x))
     : div("release-row flex");
-  row.append(project(repo, span("", subtitle)), badge(stopped(repo) ? ["En pausa", "orange"] : status));
+  const badges = div("release-badges flex", badge(status));
+  if (showPause && stopped(repo)) badges.append(span("badge orange pause-tag", "En pausa"));
+  row.append(project(repo, span("", subtitle)), badges);
   if (x) {
+    row.setAttribute("aria-haspopup", "dialog");
     row.append(icon("next"));
     row.title = date(x.start) + " · Buenos Aires";
   }
@@ -1639,15 +2053,21 @@ function showReleases(repos) {
       releaseRow(
         repo,
         recent.find((x) => x.repo === repo),
+        true,
       ),
     ),
   );
   if (!repos.length) $("projects").append(div("empty", "No hay proyectos habilitados."));
   $("deploys").replaceChildren(
     ...(recent.length
-      ? recent.map((x) => releaseRow(x.repo, x))
+      ? recent.map((x) => releaseRow(x.repo, x, false))
       : [div("empty", "No hay releases registradas.")]),
   );
+}
+function restoreReleaseTarget(requested) {
+  // Setting a missing option clears the selection. A new target always needs explicit confirmation.
+  $("target").value = requested;
+  confirmRepo();
 }
 function confirmRepo() {
   const repo = $("target").value;
@@ -1684,7 +2104,7 @@ function workerForm(className, action = "/dashboard/worker") {
   const form = el("form", className);
   form.method = "post";
   form.action = action;
-  for (const [name, value] of [["csrf", data.csrf], ["revision", data.quota.revision]]) {
+  for (const [name, value] of [["csrf", data.csrf], ["revision", data.quota?.revision ?? 0]]) {
     form.append(Object.assign(el("input"), { type: "hidden", name, value }));
   }
   return form;
@@ -1751,8 +2171,10 @@ function pauseControls() {
     form.append(row);
   }
   form.onsubmit = (event) => {
-    if (!event.submitter || !event.submitter.value) return event.preventDefault();
+    event.preventDefault();
+    if (!event.submitter || !event.submitter.value) return;
     action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
+    void submitMutation(form, event.submitter, "worker");
   };
   return form;
 }
@@ -1851,14 +2273,66 @@ function reviewControls() {
     actions.append(resume);
   } else actions.append(submit("pause", "Pausar revisiones"));
   form.append(quota, actions);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    const submitter = event.submitter || form.querySelector('button[type="submit"]:not(:disabled)');
+    if (!submitter) return;
+    void submitMutation(form, submitter, "worker");
+  };
   return form;
 }
 function syncDetail(repo) {
-  const stamp = data.stamps.find((s) => s.repo === repo)?.stamp;
-  return (stopped(repo) ? "En pausa · " : "") + date(stamp);
+  const entry = (data.sync || []).find((s) => s.repo === repo);
+  const stamp = entry?.stamp || data.stamps.find((s) => s.repo === repo)?.stamp;
+  if (stopped(repo) || entry?.state === "paused") return "En pausa · " + date(stamp);
+  if (entry?.state === "error") {
+    return "Error: " + (entry.error || "Error de sincronización") + (stamp ? " · " + date(stamp) : "");
+  }
+  return date(stamp);
 }
-function healthDetail() {
+function syncStatusList() {
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  return div(
+    "sync-list",
+    ...(data.prRepos || data.repos).map((repo) => {
+      const entry = syncByRepo.get(repo);
+      const fetchedStamp = data.stamps.find((s) => s.repo === repo)?.stamp;
+      let color = "muted",
+        detail = "Sin registro",
+        title = "Sin registro";
+      if (stopped(repo) || entry?.state === "paused") {
+        const stamp = entry?.stamp || fetchedStamp;
+        color = "orange";
+        detail = stamp ? "En pausa · " + ago(stamp) : "En pausa";
+        title = stamp ? "En pausa · Última sincronización · " + date(stamp) + " · Buenos Aires" : "En pausa";
+      } else if (entry?.state === "error") {
+        const reason = entry.error || "Error de sincronización";
+        color = "pink";
+        detail = "Error: " + reason + (entry.stamp ? " · " + ago(entry.stamp) : "");
+        title = (entry.stamp ? date(entry.stamp) + " · Buenos Aires · " : "") + reason;
+      } else {
+        const stamp = entry?.stamp || fetchedStamp;
+        if (stamp) {
+          color = "green";
+          detail = "Sincronizado " + ago(stamp);
+          title = date(stamp) + " · Buenos Aires";
+        }
+      }
+      const item = div("sync-item flex " + color, span("dot"), el("strong", "", repo), span("sync-detail", detail));
+      item.title = title;
+      return item;
+    }),
+  );
+}
+function healthDetail(feedback = null) {
+  const activeTab = $("detail").open
+    ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
+    : null;
+  const status = feedback
+    ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
+    : [];
   const onboarding = onboardingEntries();
+  const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
   const alert = onboarding.some(([, info]) => info.error);
   const statusPanel = [
     fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
@@ -1873,7 +2347,7 @@ function healthDetail() {
       ])),
     ] : []),
     el("h3", "", "Sincronización con GitHub"),
-    fields(...data.prRepos.map((repo) => [repo, syncDetail(repo)])),
+    syncStatusList(),
     el(
       "p",
       "",
@@ -1898,13 +2372,15 @@ function healthDetail() {
     { id: "limits", label: "Límites", alert: false, content: limitsPanel },
     { id: "pause", label: "Pausa", alert: false, content: pausePanel },
   ];
-  const initial = !data.worker.healthy
-    ? "status"
-    : data.stopped?.length
-      ? "pause"
-      : data.quota?.paused || data.quota?.remaining === 0
-        ? "limits"
-        : "status";
+  const initial = activeTab && tabs.some((tab) => tab.id === activeTab)
+    ? activeTab
+    : !data.worker.healthy || hasSyncError
+      ? "status"
+      : data.stopped?.length
+        ? "pause"
+        : data.quota?.paused || data.quota?.remaining === 0
+          ? "limits"
+          : "status";
   const tablist = div("service-tabs");
   tablist.setAttribute("role", "tablist");
   tablist.setAttribute("aria-label", "Secciones del estado del servicio");
@@ -1964,59 +2440,73 @@ function healthDetail() {
     }
   };
   selectTab(initial);
-  showDetail("Estado del servicio", div("service-status", tablist, ...panels.values()));
+  showDetail("Estado del servicio", ...status, div("service-status", tablist, ...panels.values()));
 }
-const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos);
+const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
 function showStatus(repos = visibleRepos()) {
   // Full pauses freeze the saved snapshot. Review limits do not stop imports.
-  const syncing = repos.filter((repo) => !stopped(repo));
-  const paused = repos.length - syncing.length;
-  const stamps = data.stamps.filter((s) => syncing.includes(s.repo));
-  const last = stamps.map((s) => s.stamp).sort()[0];
-  const partial = stamps.length < syncing.length;
-  let label;
-  if (!repos.length) label = "Sin proyectos habilitados";
-  else if (!syncing.length) label = "Sincronización en pausa";
-  else {
+  const activeRepos = repos.filter((repo) => !stopped(repo));
+  const paused = repos.length - activeRepos.length;
+  const syncByRepo = new Map((data.sync || []).map((s) => [s.repo, s]));
+  const errors = activeRepos
+    .map((repo) => syncByRepo.get(repo))
+    .filter((s) => s?.state === "error");
+  const activeStamps = data.stamps.filter((s) => activeRepos.includes(s.repo));
+  const last = activeStamps.map((s) => s.stamp).sort()[0];
+  const partial = activeStamps.length < activeRepos.length;
+  let label,
+    stale = false,
+    hasError = false;
+  if (!repos.length) {
+    label = "Sin proyectos habilitados";
+  } else if (!activeRepos.length) {
+    label = "Sincronización en pausa";
+  } else if (errors.length) {
+    hasError = true;
+    label =
+      activeRepos.length === 1
+        ? "Error de sincronización"
+        : "Error de sincronización · " + errors.length + (errors.length === 1 ? " repo" : " repos");
+  } else {
     label = partial
-      ? "Sincronización parcial · " + stamps.length + "/" + syncing.length
+      ? "Sincronización parcial · " + activeStamps.length + "/" + activeRepos.length
       : "Sincronizado " + ago(last);
     if (paused) label += " · " + paused + " en pausa";
+    stale = !last || partial || Date.now() - Date.parse(last) > 900000;
   }
   $("stamp").textContent = label;
-  const stale = partial || (!!last && Date.now() - Date.parse(last) > 900000);
   $("refresh").classList.toggle("stale-sync", stale);
+  $("refresh").classList.toggle("sync-error", hasError);
   $("refresh").title = ["Actualizar panel", ...repos.map((repo) => repo + " · " + syncDetail(repo))].join("\n");
-  const { healthy, updated } = data.worker;
+  const { healthy, state, updated } = data.worker;
   const onboardingAlert = hasOnboardingAlert();
-  $("worker-label").textContent = healthy
-    ? stopped("*") ? "Pausa global"
-      : data.stopped?.length ? "Pausa parcial"
-      : data.quota?.paused ? "Revisiones en pausa"
-      : data.quota?.remaining === 0 ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
-      : onboardingAlert ? "Alerta de alta"
-      : "Worker activo"
-    : updated
-      ? "Sin actividad reciente"
-      : "Sin ciclos";
+  $("worker-label").textContent =
+    state === "unconfigured"
+      ? "Sin configuración"
+      : state === "paused" || stopped("*")
+        ? "Pausa global"
+        : !healthy
+          ? updated
+            ? "Sin actividad reciente"
+            : "Sin ciclos"
+          : data.stopped?.length
+            ? "Pausa parcial"
+            : data.quota?.paused
+              ? "Revisiones en pausa"
+              : data.quota?.remaining === 0
+                ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+                : onboardingAlert
+                  ? "Alerta de alta"
+                  : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
-  $("worker").classList.toggle("limited", !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0 || onboardingAlert);
+  $("worker").classList.toggle(
+    "limited",
+    state === "paused" || !!data.stopped?.length || !!data.quota?.paused || data.quota?.remaining === 0 || onboardingAlert,
+  );
   $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
 }
-function display() {
+function display(prefetchedList) {
   $("batch-rule").textContent = batchRule();
-  byPR = new Map(data.rows.map((r) => [key(r.repo, r.num), r]));
-  byBatch = new Map(data.batches.map((b) => [b.id, b]));
-  currentBatches = latestBatches(data.batches);
-  prSearch = new Map(
-    data.rows.map((r) => [
-      key(r.repo, r.num),
-      [r.repo, r.title, "#" + r.num, r.batchId, r.batch && "#" + r.batch, r.processing?.reason].join(" ").toLowerCase(),
-    ]),
-  );
-  batchSearch = new Map();
-  for (const b of data.batches) batchSearch.set(b, batchSearchText(b));
-  for (const b of currentBatches) if (!batchSearch.has(b)) batchSearch.set(b, batchSearchText(b));
   const releases = location.hash === "#releases";
   const loops = location.hash === "#loops";
   // The project filter follows the full GitHub sync scope across tabs.
@@ -2040,47 +2530,185 @@ function display() {
   $("publication").hidden = section() === "#prs" || loops;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
+  const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
   const target = $("target").value;
   $("target").replaceChildren(...canPublish.map((r) => new Option(r, r)));
-  if (canPublish.includes(target)) $("target").value = target;
-  const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
-  const pausedPublish = publishEnabled && (repo ? stopped(repo) : canPublish.length === 0);
+  if ($("modal").open) restoreReleaseTarget(target);
+  else if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
-  $("new").title = !$("new").disabled
-    ? "Crear release manual"
-    : pausedPublish
-      ? "Proyecto en pausa"
-      : "Releases no habilitadas";
+  $("new").title = $("new").disabled
+    ? publishEnabled
+      ? "Releases en pausa"
+      : "Releases no habilitadas"
+    : "Crear release manual";
   showStatus(visible);
   if (loops) {
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
     if (overview() && data.turns?.length) renderTurns();
-    displayList();
+    void displayList(prefetchedList);
   }
   if (!$("publication").hidden) showReleases(visible);
 }
-function notice(message, bad = false) {
-  $("notice").hidden = false;
-  $("notice").classList.toggle("bad", bad);
-  $("notice").firstElementChild.textContent = message;
+function notice(message, bad = false, action = null) {
+  const box = $("notice");
+  box.hidden = false;
+  box.classList.toggle("bad", bad);
+  delete box.dataset.sync;
+  box.firstElementChild.textContent = message;
+  box.querySelector(".notice-action")?.remove();
+  if (action) {
+    const retry = button("text-link notice-action", action.label, action.onClick, action.label);
+    box.insertBefore(retry, box.querySelector(".dismiss"));
+  }
+}
+function workerFeedback(result, fallback = "") {
+  const messages = {
+    save: "Configuración guardada. " + (data.quota?.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
+    resume: "Revisiones reanudadas. " + (data.quota?.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
+    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
+    start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
+    stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
+    blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
+    stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
+  };
+  if (Object.hasOwn(messages, result)) {
+    return { message: messages[result], bad: result === "stale" || result === "blocked" };
+  }
+  return fallback ? { message: fallback, bad: true } : null;
+}
+function releaseFeedback(result) {
+  return {
+    message:
+      result === "queued"
+        ? "Release en cola. El worker la procesará en el próximo ciclo."
+        : "Ya hay una release pendiente para ese proyecto.",
+    bad: result !== "queued",
+  };
+}
+let mutationRevision = 0;
+let releaseDialog = 0;
+async function submitMutation(form, submitter, kind) {
+  if (form.dataset.busy === "1") return;
+  const body = new URLSearchParams();
+  for (const [name, value] of new FormData(form, submitter || undefined)) body.append(name, String(value));
+  const controls = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
+  const previous = controls.map((control) => control.disabled);
+  const revision = ++mutationRevision;
+  const dialog = releaseDialog;
+  const currentRelease = () => $("modal").open && releaseDialog === dialog;
+  let refreshedModal = false;
+  form.dataset.busy = "1";
+  for (const control of controls) control.disabled = true;
+  try {
+    const res = await fetch(form.getAttribute("action"), {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status === 401) {
+      location.replace("/dashboard");
+      return;
+    }
+    const payload = res.headers.get("content-type")?.includes("application/json")
+      ? await res.json()
+      : null;
+    if (revision !== mutationRevision || data.csrf !== body.get("csrf")) {
+      pendingRefresh = true;
+      return;
+    }
+    if (payload?.snapshot) {
+      if (kind === "worker") loopPanel.invalidate();
+      data = payload.snapshot;
+      lastPayload = JSON.stringify(data);
+      updateCsrf(data.csrf);
+      display();
+    }
+    if (kind === "worker") {
+      const feedback = workerFeedback(
+        payload?.result,
+        payload?.error || (res.ok ? "" : "No se pudieron guardar los cambios. Intentá de nuevo."),
+      );
+      if (feedback) notice(feedback.message, feedback.bad);
+      if (form.isConnected && $("detail").open) healthDetail(feedback);
+      return;
+    }
+    if (payload?.result === "queued" || payload?.result === "busy") {
+      if (currentRelease()) $("modal").close();
+      const feedback = releaseFeedback(payload.result);
+      notice(feedback.message, feedback.bad);
+      return;
+    }
+    const message =
+      workerFeedback(payload?.result)?.message ||
+      payload?.error ||
+      "No se pudo crear la release. Intentá de nuevo.";
+    if (currentRelease() && payload?.snapshot) {
+      restoreReleaseTarget(body.get("repo"));
+      refreshedModal = true;
+    }
+    if (currentRelease()) $("warning").textContent = message;
+    notice(message, true);
+  } catch {
+    const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
+    notice(message, true);
+    if (kind === "worker" && form.isConnected && $("detail").open) healthDetail({ message, bad: true });
+    if (kind === "release" && currentRelease()) $("warning").textContent = message;
+  } finally {
+    delete form.dataset.busy;
+    if (form.isConnected && !refreshedModal && (kind === "worker" || currentRelease())) {
+      controls.forEach((control, index) => {
+        control.disabled = previous[index];
+      });
+    }
+  }
 }
 let lastPayload = JSON.stringify(data);
+let lastListPayload = null;
 let refreshing = false;
+let pendingRefresh = false;
 async function refresh() {
-  if (refreshing || document.hidden || document.querySelector("dialog[open]")) return;
+  if (refreshing || document.hidden) return;
+  if (document.querySelector("dialog[open]")) {
+    pendingRefresh = true;
+    return;
+  }
+  pendingRefresh = false;
+  const revision = mutationRevision;
+  const csrf = data.csrf;
   refreshing = true;
   $("refresh").setAttribute("aria-busy", "true");
   try {
-    const res = await fetch("/dashboard/data", { cache: "no-store", signal: AbortSignal.timeout(15000) });
-    if (res.status === 401) {
+    const releases = location.hash === "#releases";
+    const loops = location.hash === "#loops";
+    const groups = overview() && !loose;
+    const needList = !releases && !loops && !canUseSnapshotList(groups);
+    const listUrl = needList ? buildListUrl(groups) : null;
+    const listSeqAtStart = listSeq;
+    const signal = AbortSignal.timeout(15000);
+    const [res, prefetchedData] = await Promise.all([
+      fetch("/dashboard/data", { cache: "no-store", signal }),
+      needList ? fetchListPage(listUrl, signal) : Promise.resolve(undefined),
+    ]);
+    if (res.status === 401 || (needList && prefetchedData === null)) {
       location.replace("/dashboard");
       return;
     }
     if (!res.ok) throw Error();
     const raw = await res.text();
-    if (raw === lastPayload) {
+    if (revision !== mutationRevision || data.csrf !== csrf || document.querySelector("dialog[open]")) {
+      pendingRefresh = true;
+      return;
+    }
+    if (listSeqAtStart !== listSeq || (needList && listUrl !== buildListUrl(overview() && !loose))) return;
+    const rawList = needList && prefetchedData ? JSON.stringify(prefetchedData) : null;
+    if (raw === lastPayload && (!needList || rawList === lastListPayload)) {
       if (location.hash === "#loops") {
         await loopPanel.load();
         loopPanel.display();
@@ -2093,15 +2721,18 @@ async function refresh() {
       return;
     }
     const fresh = JSON.parse(raw);
-    if (fresh.csrf !== data.csrf) {
-      location.reload();
-      return;
-    }
+    const csrfChanged = fresh.csrf !== data.csrf;
+    const prefetchedList =
+      needList && prefetchedData
+        ? { groups, url: listUrl, seq: listSeqAtStart, data: prefetchedData }
+        : undefined;
     const focused = document.activeElement;
     lastPayload = raw;
+    lastListPayload = rawList;
     data = fresh;
+    if (csrfChanged) updateCsrf(data.csrf);
     if (location.hash === "#loops") await loopPanel.load();
-    display();
+    display(prefetchedList);
     // A live update should not drop keyboard focus from a row or chart.
     if (focused && !focused.isConnected) {
       const attr = focused.hasAttribute("href") ? "href" : "aria-label";
@@ -2110,18 +2741,23 @@ async function refresh() {
     }
     if ($("notice").dataset.sync) {
       $("notice").hidden = true;
+      $("notice").querySelector(".notice-action")?.remove();
       delete $("notice").dataset.sync;
     }
   } catch {
+    notice(
+      "No se pudo actualizar el panel. Se muestran los últimos datos disponibles.",
+      true,
+      { label: "Reintentar", onClick: () => refresh() },
+    );
     $("notice").dataset.sync = "error";
-    notice("No se pudo actualizar el panel. Se muestran los últimos datos disponibles.", true);
   } finally {
     refreshing = false;
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
   }
 }
 const loopPanel = createLoopPanel();
-$("worker").onclick = healthDetail;
+$("worker").onclick = () => healthDetail();
 $("refresh").onclick = () => refresh();
 $("repo").onchange = () => {
   page = 0;
@@ -2130,29 +2766,54 @@ $("repo").onchange = () => {
 };
 $("target").onchange = confirmRepo;
 $("new").onclick = () => {
+  releaseDialog++;
   if ($("repo").value) $("target").value = $("repo").value;
   confirmRepo();
   $("modal").showModal();
 };
 $("cancel").onclick = () => $("modal").close();
-$("modal").querySelector("form").onsubmit = () => {
-  $("submit").disabled = true;
+$("modal").querySelector("form").onsubmit = (event) => {
+  event.preventDefault();
+  void submitMutation(event.currentTarget, event.submitter || $("submit"), "release");
+};
+for (const dialog of document.querySelectorAll("dialog")) {
+  dialog.addEventListener("close", () => {
+    if (dialog.id === "detail") abortReleaseNotes();
+    if (pendingRefresh && !document.hidden && !document.querySelector("dialog[open]")) {
+      pendingRefresh = false;
+      void refresh();
+    }
+  });
+}
+$("detail").onclose = () => {
+  detailSeq++;
+  if (detailAbort) {
+    detailAbort.abort();
+    detailAbort = null;
+  }
 };
 for (const b of document.querySelectorAll("dialog .dismiss")) b.onclick = () => b.closest("dialog").close();
 for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => $("help").showModal();
-$("notice").querySelector("button").onclick = () => {
+$("notice").querySelector(".dismiss").onclick = () => {
   $("notice").hidden = true;
+  $("notice").querySelector(".notice-action")?.remove();
+  delete $("notice").dataset.sync;
 };
 function mode(unassigned) {
   clearSearchTimer();
-  const query = $("search").value;
+  if (loose === unassigned) return;
   loose = unassigned;
-  resetFilters();
-  $("search").value = query;
+  page = 0;
+  category = "";
+  processingFilter = "";
+  const inapplicable = unassigned ? ["stage", "state", "model", "verdict"] : ["state", "eligibility", "review", "base"];
+  for (const id of inapplicable) $(id).value = "";
+  updatePressed();
   displayList();
 }
 $("open-pr").onclick = () => {
   category = "open";
+  $("state").value = "";
   location.hash = "prs";
 };
 $("unmerged").onclick = () => {
@@ -2161,13 +2822,8 @@ $("unmerged").onclick = () => {
 $("integrated").onclick = $("integrated-pr").onclick = () => {
   location.hash = integratedHash;
 };
-$("unassigned").onclick = () => {
-  resetFilters();
-  loose = !loose;
-  displayList();
-};
 function toggleStage(stage) {
-  const selected = $("stage").value === stage;
+  const selected = !loose && $("stage").value === stage;
   resetFilters();
   loose = false;
   if (!selected) $("stage").value = stage;
@@ -2184,14 +2840,31 @@ $("clear").onclick = $("reset").onclick = () => {
 };
 $("search").oninput = () => {
   clearSearchTimer();
+  if (listAbort) {
+    listAbort.abort();
+    listAbort = null;
+  }
+  listSeq++;
   searchTimer = setTimeout(() => {
     searchTimer = null;
     page = 0;
-    displayList();
+    void displayList();
   }, 150);
+};
+$("search-clear").onclick = () => {
+  clearSearchTimer();
+  $("search").value = "";
+  page = 0;
+  displayList();
+  $("search").focus();
+};
+$("order").onchange = () => {
+  page = 0;
+  displayList();
 };
 for (const id of filterKeys)
   $(id).onchange = () => {
+    reconcileCategory();
     page = 0;
     displayList();
   };
@@ -2216,6 +2889,7 @@ window.onhashchange = ({ oldURL } = {}) => {
   loopPanel.reset();
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
+  $("search").value = "";
   category = filter;
   processingFilter = requestedProcessing;
   requestedProcessing = "";
@@ -2251,25 +2925,13 @@ document.addEventListener("keydown", (event) => {
 const params = new URLSearchParams(location.search);
 const workerResult = params.get("worker");
 if (workerResult) {
-  const messages = {
-    save: "Configuración guardada. " + (data.quota.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
-    resume: "Revisiones reanudadas. " + (data.quota.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
-    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
-    start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
-    stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
-    blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
-    stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
-  };
-  if (Object.hasOwn(messages, workerResult)) notice(messages[workerResult], workerResult === "stale" || workerResult === "blocked");
+  const feedback = workerFeedback(workerResult);
+  if (feedback) notice(feedback.message, feedback.bad);
 }
 const releaseResult = params.get("release");
 if (releaseResult) {
-  notice(
-    releaseResult === "queued"
-      ? "Release en cola. El worker la procesará en el próximo ciclo."
-      : "Ya hay una release pendiente para ese proyecto.",
-    releaseResult !== "queued",
-  );
+  const feedback = releaseFeedback(releaseResult);
+  notice(feedback.message, feedback.bad);
 }
 const recoverResult = params.get("recover");
 if (recoverResult) {
