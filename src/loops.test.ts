@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Dashboard } from "./dashboard";
 import {
   type Board,
   type LoopAPI,
@@ -10,8 +11,10 @@ import {
 } from "./loop-api";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
+import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
-import type { Batch } from "./worker";
+import { Releases } from "./releases";
+import { type Batch, Worker } from "./worker";
 
 const ws = "workspaces/w";
 const repo = "nihongo-renshuu";
@@ -807,4 +810,161 @@ test("Loops.run() dispatches in a single snapshot pass and enforces live limit c
   expect(started).toEqual(["r1-s1", "r1-s2"]);
   expect(origView(false).active).toBe(2);
   expect(loops.capacity()).toMatchObject({ active: 2, pending: 3, limit: 2 });
+});
+
+test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics JSON.parse, and run archive lookup once on archive/restore", async () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    [repo],
+    [repo],
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+  );
+  const source: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: [],
+    tasks: [
+      { ...task("merged", "COMPLETED"), pr: 10 },
+      { ...task("closed", "COMPLETED"), pr: 11 },
+      { ...task("open", "COMPLETED"), pr: 12 },
+      { ...task("ambiguous", "COMPLETED"), pr: 10, ambiguousPR: true },
+      task("cancelled", "CANCELLED"),
+      task("failed", "FAILED"),
+    ],
+  };
+  const api: LoopAPI = {
+    read: async () => structuredClone(source),
+    check: async () => true,
+    start: async (_r, _b, s) => task(s.id),
+  };
+  const loops = new Loops(q.db, [repo], api, () => false, panel.metrics);
+  panel.loops = loops;
+
+  q.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  // Seed historical PR rows alongside the board's terminal PRs.
+  q.db.transaction(() => {
+    for (let i = 1; i <= 200; i++) {
+      const state = i === 12 ? "OPEN" : i % 2 === 0 ? "MERGED" : "CLOSED";
+      q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+        repo,
+        i,
+        JSON.stringify({ repo, num: i, state, updated: "2026-12-18T00:00:00Z" }),
+      ]);
+    }
+  })();
+
+  await loops.tick();
+
+  let rowsCalls = 0;
+  let closedKeysCalls = 0;
+  const origRows = panel.metrics.rows.bind(panel.metrics);
+  panel.metrics.rows = () => {
+    rowsCalls++;
+    return origRows();
+  };
+  const origClosedKeys = panel.metrics.closedKeys.bind(panel.metrics);
+  panel.metrics.closedKeys = (targets) => {
+    closedKeysCalls++;
+    return origClosedKeys(targets);
+  };
+
+  let metricsParses = 0;
+  const origParse = JSON.parse;
+  JSON.parse = ((text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+    if (typeof text === "string" && text.includes('"updated":"2026-12-18T00:00:00Z"')) {
+      metricsParses++;
+    }
+    return origParse(text, reviver);
+  }) as typeof JSON.parse;
+
+  try {
+    const initial = loops.view();
+    expect(rowsCalls).toBe(0);
+    expect(closedKeysCalls).toBe(1);
+    expect(metricsParses).toBe(0);
+    expect(initial.projects[0].tasks.map((t) => Boolean(t.archiveKey))).toEqual([
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+    ]);
+
+    const sid = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    panel.sessions.set(sid, { csrf, expires: Date.now() + 60_000 });
+    const postLoops = async (fields: Record<string, string>) => {
+      const body = new URLSearchParams({ csrf, ...fields });
+      return panel.handle(
+        new Request("https://stitch.franprince.dev/dashboard/loops", {
+          method: "POST",
+          headers: {
+            cookie: "__Host-stitch=" + sid,
+            origin: "https://stitch.franprince.dev",
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: body.toString(),
+        }),
+      );
+    };
+
+    const key = initial.projects[0].tasks[0].archiveKey!;
+    closedKeysCalls = 0;
+    const archiveRes = await postLoops({
+      action: "archive",
+      revision: "0",
+      confirm: "archive:1",
+      pick: key,
+    });
+    expect(archiveRes.status).toBe(200);
+    const archiveBody = await archiveRes.json();
+    expect(archiveBody.result).toBe("archived");
+    expect(archiveBody.csrf).not.toBe(csrf);
+    expect(rowsCalls).toBe(0);
+    expect(closedKeysCalls).toBe(1);
+    expect(metricsParses).toBe(0);
+    expect(archiveBody.board).toEqual(loops.view());
+    csrf = archiveBody.csrf;
+
+    closedKeysCalls = 0;
+    const restoreRes = await postLoops({
+      action: "restore",
+      revision: "0",
+      confirm: "restore:1",
+      pick: key,
+    });
+    expect(restoreRes.status).toBe(200);
+    const restoreBody = await restoreRes.json();
+    expect(restoreBody.result).toBe("restored");
+    expect(restoreBody.csrf).not.toBe(csrf);
+    expect(rowsCalls).toBe(0);
+    expect(closedKeysCalls).toBe(1);
+    expect(metricsParses).toBe(0);
+    expect(restoreBody.board).toEqual(loops.view());
+    csrf = restoreBody.csrf;
+
+    // 400 and 409 preserve status codes without rotating CSRF.
+    const invalidRes = await postLoops({
+      action: "archive",
+      revision: "0",
+      confirm: "archive:99",
+      pick: key,
+    });
+    expect(invalidRes.status).toBe(400);
+    const staleRes = await postLoops({
+      action: "archive",
+      revision: "99",
+      confirm: "archive:1",
+      pick: key,
+    });
+    expect(staleRes.status).toBe(409);
+    expect(panel.sessions.get(sid)?.csrf).toBe(csrf);
+  } finally {
+    JSON.parse = origParse;
+  }
 });

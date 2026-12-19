@@ -11,7 +11,7 @@ import {
   terminal,
   WrongProject,
 } from "./loop-api";
-import { classify, type Metrics, type Row } from "./metrics";
+import { classify, type Metrics } from "./metrics";
 import type { Batch } from "./worker";
 
 type Snapshot = { board: Board; at: number; error?: string };
@@ -121,12 +121,10 @@ export class Loops {
 
   // The archive is only a display preference. A reopened PR, changed task,
   // or stale GitHub sync brings the entry back into the visible history.
-  private archiveKeys(rows: Row[]) {
-    const done = new Set(
-      rows
-        .filter((r) => r.state === "MERGED" || r.state === "CLOSED")
-        .map((r) => r.repo + "/" + r.num),
-    );
+  private archiveKeys(targets: { repo: string; num: number }[]) {
+    const done = targets.length
+      ? (this.metrics?.closedKeys(targets) ?? new Set<string>())
+      : new Set<string>();
     const saved = new Set(
       this.db
         .query<{ key: string }, []>("SELECT key FROM loop_archive")
@@ -143,13 +141,13 @@ export class Loops {
     };
   }
 
-  private syncedPRs(now: number) {
-    const fresh =
+  private freshRepos(now: number) {
+    return new Set(
       this.metrics
         ?.stamps()
         .filter((r) => this.repos.includes(r.repo) && recentSync(Date.parse(r.stamp), now))
-        .map((r) => r.repo) ?? [];
-    return { fresh, rows: this.metrics?.rowsForRepos(fresh) ?? [] };
+        .map((r) => r.repo) ?? [],
+    );
   }
 
   private allOrders(): Map<string, Order[]> {
@@ -169,12 +167,11 @@ export class Loops {
     return grouped;
   }
 
-  private snapshot(archiveRows?: Row[]) {
-    const keys = archiveRows && this.archiveKeys(archiveRows);
+  private snapshot(withArchive = false, now = Date.now(), fresh?: Set<string>) {
     const settings = this.settings();
     const grouped = this.allOrders();
     const pending: Order[] = [];
-    const projects = this.repos.map((repo) => {
+    const entries = this.repos.map((repo) => {
       const snapshot = this.boards.get(repo);
       const board = snapshot?.board;
       const paused = this.stopped(repo);
@@ -194,12 +191,6 @@ export class Loops {
           )
           .map(local),
       ];
-      const tasks = all.map((t) => {
-        const archive = board && ready && keys?.(repo, board.workspace, t);
-        return archive
-          ? { ...t, ...archive }
-          : (t as LoopTask & { archiveKey?: string; archived?: boolean });
-      });
       const solutions =
         board?.solutions.filter(
           (s) =>
@@ -207,34 +198,58 @@ export class Loops {
               (o) => !["SKIPPED", "CANCELLED", "REFUSED"].includes(o.state) && overlaps(o.item, s),
             ),
         ) ?? [];
-      return {
-        repo,
-        paused,
-        error,
-        ready,
-        at: snapshot?.at ?? 0,
-        goals: board?.goals ?? [],
-        solutions,
-        tasks,
-      };
+      return { repo, snapshot, board, paused, error, ready, all, solutions };
     });
+    let keys: ReturnType<Loops["archiveKeys"]> | undefined;
+    if (withArchive) {
+      const freshSet = fresh ?? this.freshRepos(now);
+      const targets: { repo: string; num: number }[] = [];
+      for (const entry of entries) {
+        if (!entry.ready || !freshSet.has(entry.repo)) continue;
+        for (const t of entry.all) {
+          if (t.pr && terminal.has(t.state) && !t.ambiguousPR) {
+            targets.push({ repo: entry.repo, num: t.pr });
+          }
+        }
+      }
+      keys = this.archiveKeys(targets);
+    }
+    const projects = entries.map(
+      ({ repo, snapshot, board, paused, error, ready, all, solutions }) => {
+        const tasks = all.map((t) => {
+          const archive = board && ready && keys?.(repo, board.workspace, t);
+          return archive
+            ? { ...t, ...archive }
+            : (t as LoopTask & { archiveKey?: string; archived?: boolean });
+        });
+        return {
+          repo,
+          paused,
+          error,
+          ready,
+          at: snapshot?.at ?? 0,
+          goals: board?.goals ?? [],
+          solutions,
+          tasks,
+        };
+      },
+    );
     pending.sort((a, b) => a.created - b.created);
     const active = projects.reduce((n, p) => n + p.tasks.filter(busy).length, 0);
     return { projects, active, pending, ...settings };
   }
 
-  // Keep advice out of reservations, archive changes and the polling loop.
-  view(withArchive = true) {
-    const now = Date.now();
-    const { fresh, rows } = this.syncedPRs(now);
-    const { pending: _, ...inventory } = this.snapshot(withArchive ? rows : undefined);
+  private withAdvice(
+    inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">,
+    fresh: Set<string>,
+    now: number,
+  ) {
     const pending = inventory.projects
-      .filter((p) => p.ready && p.solutions.length && fresh.includes(p.repo))
+      .filter((p) => p.ready && p.solutions.length && fresh.has(p.repo))
       .map((p) => p.repo);
-    const pulls = classify(
-      rows.filter((r) => pending.includes(r.repo)),
-      this.batches?.(pending) ?? [],
-    );
+    const pulls = pending.length
+      ? classify(this.metrics?.rowsForRepos(pending) ?? [], this.batches?.(pending) ?? [])
+      : [];
     const byRepo = Map.groupBy(pulls, (r) => r.repo);
     const projects = inventory.projects.map((p) => {
       const prs = pending.includes(p.repo) ? (byRepo.get(p.repo) ?? []) : undefined;
@@ -247,17 +262,32 @@ export class Loops {
     return { ...inventory, projects };
   }
 
-  change(form: URLSearchParams) {
+  // Keep advice out of reservations, archive changes and the polling loop.
+  view(withArchive = true) {
+    const now = Date.now();
+    const fresh = this.freshRepos(now);
+    const { pending: _, ...inventory } = this.snapshot(withArchive, now, fresh);
+    return this.withAdvice(inventory, fresh, now);
+  }
+
+  private runChange(form: URLSearchParams, withBoard: boolean) {
+    let archivedState:
+      | {
+          inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">;
+          fresh: Set<string>;
+          now: number;
+        }
+      | undefined;
     const result = this.db
       .transaction(() => {
         const action = form.get("action");
-        const { projects, revision } = this.snapshot(
-          action === "archive" || action === "restore"
-            ? this.syncedPRs(Date.now()).rows
-            : undefined,
-        );
+        const isArchiveAction = action === "archive" || action === "restore";
+        const now = isArchiveAction ? Date.now() : 0;
+        const fresh = isArchiveAction ? this.freshRepos(now) : undefined;
+        const snap = this.snapshot(isArchiveAction, now, fresh);
+        const { projects, revision } = snap;
         if (form.get("revision") !== String(revision)) return "stale";
-        if (action === "archive" || action === "restore") {
+        if (isArchiveAction) {
           const keys = form.getAll("pick");
           if (
             !keys.length ||
@@ -277,6 +307,26 @@ export class Loops {
             if (action === "archive")
               this.db.run("INSERT INTO loop_archive VALUES(?,?)", [key, Date.now()]);
             else this.db.run("DELETE FROM loop_archive WHERE key=?", [key]);
+          }
+          if (withBoard) {
+            const toggled = new Set(keys);
+            const nextArchived = action === "archive";
+            const { pending: _, ...rest } = snap;
+            archivedState = {
+              inventory: {
+                ...rest,
+                projects: rest.projects.map((p) => ({
+                  ...p,
+                  tasks: p.tasks.map((t) =>
+                    t.archiveKey && toggled.has(t.archiveKey)
+                      ? { ...t, archived: nextArchived }
+                      : t,
+                  ),
+                })),
+              },
+              fresh: fresh!,
+              now,
+            };
           }
           return action === "archive" ? "archived" : "restored";
         }
@@ -321,7 +371,19 @@ export class Loops {
       })
       .immediate();
     if (result === "queued" || result === "saved") this.wake();
-    return result;
+    if (!withBoard || result === "invalid" || result === "stale") return { result };
+    const board = archivedState
+      ? this.withAdvice(archivedState.inventory, archivedState.fresh, archivedState.now)
+      : this.view();
+    return { result, board };
+  }
+
+  change(form: URLSearchParams) {
+    return this.runChange(form, false).result;
+  }
+
+  mutate(form: URLSearchParams) {
+    return this.runChange(form, true);
   }
 
   private async sync(repo: string) {
