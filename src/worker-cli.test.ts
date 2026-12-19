@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { resolveBatch } from "./auto-recovery";
 import type { API } from "./github";
 import { batchSummaries } from "./metrics";
-import type { ReviewCall } from "./primary-review";
+import type { PrimaryReview, ReviewCall } from "./primary-review";
 import { fullName, Queue } from "./queue";
 import { Worker } from "./worker";
 
@@ -149,6 +149,8 @@ test("failed CI routes to a fix before the CLI gate reviews the corrected commit
     return api(p, method, body);
   };
   await worker.tick([repo]);
+  await worker.waitForLocalReviews();
+  await worker.tick([repo]);
   expect(calls).toEqual(["codex", "opus"]);
   expect(inputs[0]).toContain(fixed);
   expect(inputs[0]).toContain("+corrected");
@@ -161,6 +163,8 @@ test("a dashboard request uses the same CLI gate and cannot bypass Opus", async 
   const request = { repo, num: 10, sha: plan.items[0].head_sha };
   expect(worker.requests.enqueue(request)).toBeTrue();
   await worker.tick([repo]);
+  await worker.waitForLocalReviews();
+  await worker.step(worker.all()[0]);
   expect(calls).toEqual(["haiku", "opus"]);
   expect(routines).toEqual([]);
   expect(writes).toEqual([]);
@@ -174,6 +178,8 @@ test("a dashboard request uses the same CLI gate and cannot bypass Opus", async 
 test("a confirmed blocker stops integration and lets only an approved sibling recover", async () => {
   const { worker, calls, writes, routines, plan, api } = setup(["ok", "block", "confirm"], 2);
   await worker.launch(plan);
+  await worker.waitForLocalReviews();
+  await worker.step(worker.all()[0]);
   expect(calls).toEqual(["haiku", "codex", "opus"]);
   expect(writes).toEqual([]);
   expect(routines).toEqual([]);
@@ -196,9 +202,11 @@ test("a confirmed blocker stops integration and lets only an approved sibling re
   expect((await resolveBatch(api, b, [b])).map((r) => r.status)).toEqual(["queued", "waiting"]);
 });
 test("a dismissal hands off only the pinned approved inputs for integration", async () => {
-  const { worker, calls, routines, plan } = setup(["block", "dismiss", "ok"], 2);
+  const { worker, calls, routines, plan } = setup(["block", "ok", "dismiss"], 2);
   await worker.launch(plan);
-  expect(calls).toEqual(["haiku", "opus", "codex"]);
+  await worker.waitForLocalReviews();
+  await worker.step(worker.all()[0]);
+  expect(calls).toEqual(["haiku", "codex", "opus"]);
   expect(routines).toHaveLength(1);
   expect(routines[0].primary_review[0]).toEqual({
     pr: 10,
@@ -230,6 +238,8 @@ test("stale base or PR, pauses, uncertainty and malformed CLI responses never ca
     if (index === 1) changes.head = true;
     if (index === 2) changes.paused = true;
     await worker.launch(plan);
+    await worker.waitForLocalReviews();
+    if (worker.all()[0].state === "awaiting") await worker.step(worker.all()[0]);
     const [b] = worker.all();
     expect(b.state).toBe("hold");
     expect(b.reviewVerdict).toBeUndefined();
@@ -238,4 +248,280 @@ test("stale base or PR, pauses, uncertainty and malformed CLI responses never ca
     expect(b.message).not.toContain("private CLI output");
     if (index === 7) expect(calls).toEqual(["haiku"]);
   }
+});
+
+function batchSetup(count: number, cliImpl: ReviewCall, q = new Queue()) {
+  const batchItems = Array.from({ length: count }, (_, i) => ({
+    pr: 100 + i,
+    head_sha: String(i + 1)
+      .padStart(2, "0")
+      .repeat(20),
+    paths: [`src/file-${i}.ts`],
+    lines: 2,
+  }));
+  const routines: any[] = [];
+  const api: API = async (p, m) => {
+    if (m && m !== "GET") throw Error("unexpected write: " + p);
+    if (p === "branches/develop") return { commit: { sha: base_sha } };
+    if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
+    if (p.startsWith("pulls?"))
+      return batchItems.map((item) => ({
+        number: item.pr,
+        title: `Update ${item.pr}`,
+        created_at: "2026-12-18T00:00:00Z",
+        base: { ref: "develop" },
+        head: {
+          sha: item.head_sha,
+          ref: `stitch/pr-${item.pr}`,
+          repo: { full_name: fullName(repo) },
+        },
+        state: "open",
+        draft: false,
+        additions: 1,
+        deletions: 1,
+        changed_files: 1,
+      }));
+    const item = batchItems.find(
+      (x) => p.includes(x.head_sha) || p.startsWith("pulls/" + x.pr),
+    );
+    if (!item) throw Error("Unexpected API request: " + p);
+    if (p.includes("/reviews?")) return [];
+    const files = [
+      {
+        filename: item.paths[0],
+        status: "modified",
+        patch: "@@ -1 +1 @@\n-old\n+new",
+        additions: 1,
+        deletions: 1,
+      },
+    ];
+    if (p.startsWith("compare/"))
+      return {
+        base_commit: { sha: base_sha },
+        merge_base_commit: { sha: base_sha },
+        files,
+      };
+    if (p.includes("/files?")) return files;
+    if (p === "pulls/" + item.pr)
+      return {
+        number: item.pr,
+        title: `Update ${item.pr}`,
+        created_at: "2026-12-18T00:00:00Z",
+        base: { ref: "develop" },
+        head: {
+          sha: item.head_sha,
+          ref: `stitch/pr-${item.pr}`,
+          repo: { full_name: fullName(repo) },
+        },
+        state: "open",
+        draft: false,
+        additions: 1,
+        deletions: 1,
+        changed_files: 1,
+      };
+    throw Error("Unexpected API request: " + p);
+  };
+  const request = (async (_url: string, o: RequestInit) => {
+    routines.push(JSON.parse(JSON.parse(String(o.body)).text));
+    return Response.json({ claude_code_session_id: "cse_valid" });
+  }) as unknown as typeof fetch;
+  const worker = new Worker(
+    q,
+    () => api,
+    request,
+    {
+      NIHONGO_RENSHUU_REVIEW_MODE: "codex",
+      NIHONGO_RENSHUU_ROUTINE_ID: "trig_test",
+      NIHONGO_RENSHUU_ROUTINE_TOKEN: "fake",
+      NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
+      NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "fake",
+    },
+    cliImpl,
+  );
+  return { worker, batchItems, routines, q, api, request };
+}
+
+test("Worker.tick does not block on local CLI reviews, bounds concurrency to 3, and unblocks retryCI", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let wakes = 0;
+  const { worker, batchItems, routines } = batchSetup(15, async (model, input) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await Bun.sleep(50);
+      const match = input.match(/"pr":(\d+)/);
+      const pr = match ? Number(match[1]) : 100;
+      return {
+        model,
+        durationMs: 50,
+        review: JSON.stringify({ verdict: "ok", reason: `checked #${pr}`, path: "" }),
+      };
+    } finally {
+      inFlight--;
+    }
+  });
+  worker.onWake = () => {
+    wakes++;
+  };
+  worker.controls.change(
+    new URLSearchParams({
+      action: "save",
+      revision: String(worker.controls.read().revision),
+      limit: "6",
+      batchSize: "15",
+    }),
+    [repo],
+  );
+
+  const tickStart = performance.now();
+  await worker.tick([repo]);
+  const tickElapsed = performance.now() - tickStart;
+  expect(tickElapsed).toBeLessThan(50);
+
+  // retryCI must acquire the worker lock immediately while local CLI reviews run in background.
+  const retryStart = performance.now();
+  const retryResult = await worker.retryCI("nonexistent", "a".repeat(40), [repo], () => true);
+  const retryElapsed = performance.now() - retryStart;
+  expect(retryResult).toBe("stale");
+  expect(retryElapsed).toBeLessThan(50);
+
+  // Subsequent ticks while background reviews are running must also return immediately.
+  const secondTickStart = performance.now();
+  await worker.tick([repo]);
+  expect(performance.now() - secondTickStart).toBeLessThan(50);
+
+  await worker.waitForLocalReviews();
+  expect(maxInFlight).toBe(3);
+  expect(wakes).toBeGreaterThanOrEqual(1);
+
+  await worker.tick([repo]);
+  const [b] = worker.all();
+  expect(b.state).toBe("awaiting");
+  expect(b.session).toBe("cse_valid");
+  expect(b.primaryReviews?.map((r) => r.pr)).toEqual(batchItems.map((i) => i.pr));
+  expect(routines).toHaveLength(1);
+  expect(routines[0].primary_review.map((r: any) => r.pr)).toEqual(batchItems.map((i) => i.pr));
+});
+
+test("pausing mid-batch stops subsequent CLI calls and transitions batch to hold without invoking routine", async () => {
+  let started = 0;
+  const { worker, batchItems, routines } = batchSetup(9, async (model) => {
+    started++;
+    if (started === 1) {
+      worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+    }
+    await Bun.sleep(20);
+    return {
+      model,
+      durationMs: 20,
+      review: JSON.stringify({ verdict: "ok", reason: "ok", path: "" }),
+    };
+  });
+
+  await worker.launch({ repo, base_sha, items: batchItems });
+  await worker.waitForLocalReviews();
+
+  expect(started).toBeLessThan(batchItems.length);
+  expect(routines).toEqual([]);
+  const [b] = worker.all();
+  expect(b.state).toBe("hold");
+  expect(b.message).toBe("Revisión interrumpida por una pausa.");
+});
+
+test("restarting Worker against SQLite with a partially reviewed awaiting batch resumes only remaining PRs", async () => {
+  const q = new Queue();
+  const reviewedPRs: number[] = [];
+  const { worker: first, batchItems } = batchSetup(4, async () => {
+    throw Error("should not run on first worker");
+  }, q);
+
+  // Seed SQLite with an awaiting batch that already completed PRs 0 and 1 before restart.
+  const preReviewed: PrimaryReview[] = batchItems.slice(0, 2).map((item) => ({
+    pr: item.pr,
+    head_sha: item.head_sha,
+    sha256: "d".repeat(64),
+    reviewer: "codex",
+    reasons: [],
+    primary: {
+      model: "codex",
+      durationMs: 1,
+      verdict: "ok",
+      reason: "already checked",
+      path: "",
+    },
+    validation: undefined,
+    verdict: "ok",
+  }));
+  const batchId = "deadbeef".repeat(4);
+  const seeded = {
+    id: batchId,
+    repo,
+    base_sha,
+    items: batchItems,
+    review: { model: "sonnet" as const, lines: 8, files: 4, reasons: [] },
+    primaryReviews: preReviewed,
+    attempt: 1,
+    started: Date.now(),
+    state: "awaiting",
+  };
+  first.q.db
+    .query("INSERT INTO batches(id, data) VALUES (?, ?)")
+    .run(batchId, JSON.stringify(seeded));
+
+  // Restart: create a fresh Worker instance against the same SQLite Queue.
+  const { worker: restarted, routines } = batchSetup(
+    4,
+    async (model, input) => {
+      const match = input.match(/"pr":(\d+)/);
+      const pr = match ? Number(match[1]) : 0;
+      reviewedPRs.push(pr);
+      return {
+        model,
+        durationMs: 1,
+        review: JSON.stringify({ verdict: "ok", reason: "checked", path: "" }),
+      };
+    },
+    q,
+  );
+
+  await restarted.tick([repo]);
+  await restarted.waitForLocalReviews();
+  await restarted.tick([repo]);
+
+  expect(reviewedPRs.sort((a, b) => a - b)).toEqual([batchItems[2].pr, batchItems[3].pr]);
+  const [b] = restarted.all();
+  expect(b.state).toBe("awaiting");
+  expect(b.session).toBe("cse_valid");
+  expect(b.primaryReviews?.map((r) => r.pr)).toEqual(batchItems.map((i) => i.pr));
+  expect(routines).toHaveLength(1);
+});
+
+test("background local CLI job does not overwrite a batch modified externally in SQLite", async () => {
+  let releaseCli!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseCli = resolve;
+  });
+  const { worker, batchItems } = batchSetup(2, async (model) => {
+    await gate;
+    return {
+      model,
+      durationMs: 1,
+      review: JSON.stringify({ verdict: "ok", reason: "ok", path: "" }),
+    };
+  });
+
+  await worker.launch({ repo, base_sha, items: batchItems });
+  const [launched] = worker.all();
+  const modified = { ...launched, state: "hold", message: "External operator hold" };
+  worker.q.db
+    .query("UPDATE batches SET data=? WHERE id=?")
+    .run(JSON.stringify(modified), launched.id);
+
+  releaseCli();
+  await worker.waitForLocalReviews();
+
+  const [after] = worker.all();
+  expect(after.state).toBe("hold");
+  expect(after.message).toBe("External operator hold");
 });

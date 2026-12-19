@@ -12,3 +12,5 @@ export const maxBatchFiles = 300;
 export const maxSourceFiles = maxBatchFiles - 1;
 // Shared cap for concurrent GitHub inspection and hold reconciliation calls.
 export const inspectConcurrency = 5;
+// Cap for concurrent local CLI review subprocesses per batch.
+export const localReviewConcurrency = 3;
