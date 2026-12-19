@@ -11,6 +11,7 @@ import {
   subscription,
 } from "./review-local";
 import { estimate } from "./review-cost";
+import { git as hardenedGit, gitDiff } from "./git-diff";
 import { fromGit } from "./review-pr";
 import { route } from "../src/review-patch";
 
@@ -236,6 +237,95 @@ test("reviews pinned patches on a divergent base without checking out or exposin
     expect(git("rev-parse", "HEAD")).toBe(sensitive);
     expect(git("diff")).toContain("+uncommitted");
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("git and gitDiff isolate config, preserve --find-renames override order, and reject invalid refs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "git-diff-fixture-"));
+  const globalConfig = join(dir, "global.gitconfig");
+  const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+  const runGit = (...args: string[]) =>
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+    }).trim();
+  const commit = (message: string) => {
+    runGit(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-qm",
+      message,
+    );
+    return runGit("rev-parse", "HEAD");
+  };
+  try {
+    runGit("init", "-q");
+    writeFileSync(
+      globalConfig,
+      "[color]\n\tdiff = always\n[diff]\n\texternal = false\n[test]\n\tleaked = yes\n",
+    );
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+
+    // Also set hostile local repo config that gitDiff hardening flags must override
+    runGit("config", "color.diff", "always");
+    runGit("config", "diff.external", "false");
+
+    writeFileSync(join(dir, "file.txt"), "line one\nline two\nline three\n");
+    runGit("add", "file.txt");
+    const base = commit("initial");
+
+    writeFileSync(join(dir, "file.txt"), "line one\nline two modified\nline three\n");
+    runGit("add", "file.txt");
+    const modified = commit("modify");
+
+    runGit("mv", "file.txt", "renamed.txt");
+    const renamed = commit("rename");
+
+    // Global config is ignored by hardened git()
+    expect(() => hardenedGit(dir, "config", "--get", "test.leaked")).toThrow();
+
+    // gitDiff ignores color.diff=always and diff.external=false
+    const patch = gitDiff(dir, base, modified, "--");
+    expect(patch).toContain("+line two modified");
+    expect(patch).not.toContain("\x1b[");
+
+    // Default gitDiff disables renames (--no-renames)
+    const noRenamesRaw = gitDiff(dir, "--raw", "-z", modified, renamed, "--");
+    expect(noRenamesRaw).not.toMatch(/R\d{2,3}/);
+    expect(noRenamesRaw).toContain(" D\0file.txt\0");
+    expect(noRenamesRaw).toContain(" A\0renamed.txt\0");
+
+    // Passing --find-renames overrides --no-renames because ...args comes after
+    const withRenamesRaw = gitDiff(
+      dir,
+      "--find-renames",
+      "--raw",
+      "-z",
+      modified,
+      renamed,
+      "--",
+    );
+    expect(withRenamesRaw).toMatch(/R100\0file\.txt\0renamed\.txt\0/);
+
+    // Invalid refs throw in both git() and gitDiff()
+    expect(() =>
+      hardenedGit(dir, "merge-base", "0000000000000000000000000000000000000000", modified),
+    ).toThrow();
+    expect(() =>
+      gitDiff(dir, "0000000000000000000000000000000000000000", modified, "--"),
+    ).toThrow();
+  } finally {
+    if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
     rmSync(dir, { recursive: true, force: true });
   }
 });

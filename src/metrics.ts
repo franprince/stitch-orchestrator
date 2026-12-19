@@ -13,9 +13,9 @@ const filePage =
 const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"franprince",name:$repo){
  pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
-const query = (openOnly: boolean) => `query PRs($repo:String!,$after:String){
+const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
  repository(owner:"franprince",name:$repo){
- pullRequests(first:50,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
+ pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
  nodes{number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository
  additions deletions mergeable files(first:${filePageSize}){${filePage}}
@@ -310,6 +310,8 @@ export class Metrics {
     stopped: (r: Repo) => boolean = () => false,
   ) {
     const prev = this.stamps().find((x) => x.repo === repo)?.stamp;
+    const cutoff = prev ? Date.parse(prev) - 300000 : null;
+    const first = prev ? 10 : 50;
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending = new Map<number, any>();
@@ -341,18 +343,26 @@ export class Metrics {
       }: {
         nodes: any[];
         pageInfo: { hasNextPage: boolean; endCursor: string | null };
-      } = (await graphql(query(openOnly), { after })).pullRequests;
-      for (const p of nodes)
+      } = (
+        await graphql(query(openOnly), {
+          first: openOnly ? 50 : first,
+          after,
+        })
+      ).pullRequests;
+      let stale = false;
+      for (const p of nodes) {
+        if (!openOnly && cutoff !== null) {
+          const updated = Date.parse(p.updatedAt);
+          if (Number.isFinite(updated) && updated < cutoff) {
+            stale = true;
+            break;
+          }
+        }
         if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
           pending.set(p.number, p);
+      }
       after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-      if (
-        !openOnly &&
-        after &&
-        prev &&
-        nodes.length &&
-        Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000
-      ) {
+      if (!openOnly && stale) {
         // A change to the base can introduce or resolve a conflict without
         // touching the source PR's updatedAt. Refresh older open PRs too.
         const open = this.db
@@ -400,6 +410,7 @@ export class Metrics {
     const old = this.db.prepare(
       "SELECT data FROM metrics WHERE repo=? AND num=?",
     );
+    let written = 0;
     this.db.transaction(() => {
       for (const p of pending.values()) {
         const existing = old.get(repo, p.number) as { data: string } | null;
@@ -418,15 +429,18 @@ export class Metrics {
         )
           continue;
         const row = summarize(p, repo, previous);
+        const next = JSON.stringify(row);
+        if (existing?.data === next) continue;
         this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
           repo,
           p.number,
-          JSON.stringify(row),
+          next,
         ]);
+        written++;
       }
       this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
     })();
-    console.log("Dashboard sync", repo, pending.size);
+    console.log("Dashboard sync", repo, written);
   }
   async poll(repos: Repo[], stopped: (r: Repo) => boolean = () => false) {
     for (const r of repos)

@@ -290,11 +290,4 @@ export async function inspectSource(
   };
 }
 
-export async function changesRequested(api: API, pr: number) {
-  const reviews = await api("pulls/" + pr + "/reviews?per_page=100");
-  return (
-    !Array.isArray(reviews) ||
-    reviews.length >= 100 ||
-    reviews.some((x) => x.state === "CHANGES_REQUESTED")
-  );
-}
+export { changesRequested } from "./github";
