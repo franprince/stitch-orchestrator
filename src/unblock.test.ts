@@ -396,3 +396,67 @@ test("a lost write receipt stops further sends and never retries a close", async
   expect(errors[0]).toContain("Sin confirmación");
   expect(errors[1]).toContain("Sin enviar");
 });
+
+test("mid-run 401 session_expired stops queued items, preserves completed receipts, and reports session expiry", async () => {
+  const { panel, task } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const calls: string[] = [];
+  let acceptHeader = "";
+  const send = async (
+    path: string,
+    { body, headers }: { body: URLSearchParams; headers?: Record<string, string> },
+  ) => {
+    acceptHeader = headers?.Accept ?? "";
+    calls.push(body.get("action") + "/" + body.get("pr"));
+    // Expire the session right before the second request
+    if (calls.length === 2) panel.sessions.delete(sid);
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: {
+          cookie: "__Host-stitch=" + sid,
+          origin,
+          ...(headers ?? {}),
+        },
+      }),
+    );
+  };
+  const { runUnblock } = new Function(
+    "data",
+    "fetch",
+    "setTimeout",
+    `
+    const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
+    ${uiText("unblock.js")}
+    return { runUnblock };
+  `,
+  )(data, send, queueMicrotask);
+
+  const results = new Map<number, { result: string; error?: string }>();
+  const outcome = await runUnblock(
+    [task(12), task(13), task(14)],
+    () => true,
+    ({ r }: { r: { num: number } }, state: { result: string; error?: string }) => {
+      results.set(r.num, state);
+    },
+  );
+  expect(acceptHeader).toBe("application/json");
+  expect(outcome).toEqual({ sessionExpired: true });
+  // Only PR #12 (succeeded) and PR #13 (401) were sent; PR #14 was stopped before sending
+  expect(calls).toEqual(["astra/12", "astra/13"]);
+  // Completed PR #12 keeps its receipt
+  expect(results.get(12)?.result).toBe("queued");
+  // Expired PR #13 reports session expiry instead of generic unconfirmed error
+  expect(results.get(13)).toMatchObject({
+    result: "session_expired",
+  });
+  expect(results.get(13)?.error).toContain("Tu sesión venció");
+  expect(results.get(13)?.error).not.toContain("Sin confirmación");
+  // Queued PR #14 is marked not sent due to session expiry
+  expect(results.get(14)?.result).toBe("session_expired");
+  expect(results.get(14)?.error).toContain("Sin enviar");
+  expect(results.get(14)?.error).toContain("sesión venció");
+});
