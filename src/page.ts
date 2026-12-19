@@ -90,6 +90,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="unmerged">Sin integrar <span id="unmerged-count"></span></button>
       <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
+    <button class="btn" id="unblock" aria-haspopup="dialog" title="Conflictos, bloqueos y revisiones manuales que podés gestionar en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
     <div class="flex tools">
       <div class="search flex">
         <label class="search-field flex" for="search">${icon("search")}
@@ -182,10 +183,9 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <strong id="processing-title">PRs sin integrar</strong>
       <span id="processing-capacity"></span>
     </div>
-    <button class="btn" id="unblock" aria-haspopup="dialog" title="Conflictos, bloqueos y revisiones manuales que podés gestionar en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
     <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
   </section>
-  <details id="batch-capacity" open hidden>
+  <details id="batch-capacity" hidden>
     <summary>
       <span class="capacity-total flex">
         <span id="turn-meter" aria-hidden="true"></span>
@@ -255,7 +255,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <h3>Procesamiento de los PRs</h3>
   <p>En <strong>Lotes → Por proyecto</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. Abrí el lote para ver su progreso o tocá el número de elegibles para ver qué espera cada PR.</p>
   <p>El CI de respaldo en la PC libera el turno. Para un PR original, el proyecto espera el resultado hasta dos horas desde el pedido de CI, sin contar las pausas. La hora indicada marca el límite de esa espera. Antes de iniciar el siguiente lote, el worker vuelve a comprobar la cola y el cupo.</p>
-  <p>En <strong>Resumen</strong>, elegí un contador de PRs sin integrar para ver los motivos. En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores filtran la lista. Cada PR aparece en un solo grupo según su versión actual.</p>
+  <p>En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores de PRs sin integrar filtran la lista en el lugar. Cada PR aparece en un solo grupo según su versión actual.</p>
   <dl class="guide">
     <dt>Elegible</dt><dd>Puede entrar en un lote. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
     <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. El CI de respaldo en la PC puede continuar mientras otros proyectos usan los turnos disponibles.</dd>

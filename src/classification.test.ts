@@ -83,6 +83,7 @@ describe("shared classification module", () => {
   test("classic script execution without module matches Bun module exports", () => {
     const classic = loadClassicScript();
 
+    const resolution = { batch: "test", reassess: undefined, astra: undefined, error: undefined };
     const rows = [
       makeRow({ state: "OPEN", integrated: false }),
       makeRow({ state: "OPEN", integrated: true }),
@@ -90,13 +91,22 @@ describe("shared classification module", () => {
       makeRow({ state: "OPEN", conflict: true, conflictFix: { result: "ready" } }),
       makeRow({ state: "OPEN", conflict: true, conflictFix: { result: "applied" } }),
       makeRow({ state: "OPEN", draft: true }),
-      makeRow({ state: "OPEN", resolution: { status: "manual", stopped: false } as any }),
       makeRow({
         state: "OPEN",
-        resolution: { status: "manual", stopped: false, astra: "running" } as any,
+        resolution: { ...resolution, status: "manual", reassess: "manual", stopped: false },
       }),
-      makeRow({ state: "OPEN", resolution: { status: "blocked", stopped: false } as any }),
-      makeRow({ state: "OPEN", resolution: { status: "blocked", stopped: true } as any }),
+      makeRow({
+        state: "OPEN",
+        resolution: {
+          ...resolution,
+          status: "manual",
+          reassess: "manual",
+          stopped: false,
+          astra: "running",
+        },
+      }),
+      makeRow({ state: "OPEN", resolution: { ...resolution, status: "blocked", stopped: false } }),
+      makeRow({ state: "OPEN", resolution: { ...resolution, status: "blocked", stopped: true } }),
     ];
 
     for (const row of rows) {
@@ -137,7 +147,13 @@ describe("shared classification module", () => {
       fixingCI(
         makeBatch({
           state: "awaiting",
-          review: { model: "opus", reasons: ["source-ci-failure"] } as any,
+          review: {
+            model: "opus",
+            reasons: ["source-ci-failure"],
+            files: 1,
+            lines: 1,
+            thresholds: { files: 5, lines: 100 },
+          },
         }),
       ),
     ).toBe(true);
