@@ -1,6 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mapWithConcurrency } from "./auto-recovery";
+import { inspectConcurrency } from "./batch-limits";
 import { allowed, changesRequested, eligible, sourceScope } from "./candidate";
 import type { Conflict, ConflictModels, Family } from "./conflict-model";
 import { blobHash, blobLimit, readBlob } from "./equivalence";
@@ -95,15 +97,19 @@ function same(a?: Entry, b?: Entry) {
 // Git returns the conflict count as the exit status (capped at 127).
 // Fixed filenames in a private directory keep PR data out of argv and paths.
 async function mergeFile(path: string, pr: string, ancestor: string, develop: string) {
-  const cwd = mkdtempSync(join(tmpdir(), "stitch-merge-"));
+  for (const text of [pr, ancestor, develop]) {
+    if (markers.test(text))
+      throw new ConflictError(
+        `${path} ya contiene marcadores de conflicto. Revisá el archivo manualmente.`,
+      );
+  }
+  const cwd = await mkdtemp(join(tmpdir(), "stitch-merge-"));
   try {
-    for (const [name, text] of Object.entries({ pr, ancestor, develop })) {
-      if (markers.test(text))
-        throw new ConflictError(
-          `${path} ya contiene marcadores de conflicto. Revisá el archivo manualmente.`,
-        );
-      writeFileSync(join(cwd, name), text);
-    }
+    await Promise.all([
+      writeFile(join(cwd, "pr"), pr),
+      writeFile(join(cwd, "ancestor"), ancestor),
+      writeFile(join(cwd, "develop"), develop),
+    ]);
     const proc = Bun.spawn(["git", "merge-file", "-p", "--diff3", "pr", "ancestor", "develop"], {
       cwd,
       env: { PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
@@ -131,7 +137,7 @@ async function mergeFile(path: string, pr: string, ancestor: string, develop: st
       );
     return parts;
   } finally {
-    rmSync(cwd, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
   }
 }
 
@@ -185,6 +191,7 @@ export async function prepareConflict(
   const changes: Change[] = [];
   const blocks: Conflict[] = [];
   const pending: { path: string; parts: string[]; start: number }[] = [];
+  const conflicting: { path: string; a?: Entry; b: Entry; c: Entry }[] = [];
   for (const path of changed) {
     const a = original.entries.get(path),
       b = head.entries.get(path),
@@ -209,12 +216,22 @@ export async function prepareConflict(
       throw new ConflictError(
         `${path} supera el límite de ${blobLimit / 1024} KiB. Resolvé el conflicto manualmente.`,
       );
-    const texts = await Promise.all([b, a, c].map((e) => (e ? readBlob(api, e.sha) : "")));
-    if (!texts.every((s): s is string => s !== undefined))
-      throw new ConflictError(
-        `No se pudo verificar el contenido de ${path} como texto UTF-8. Revisá el archivo en GitHub.`,
-      );
-    const parts = await mergeFile(path, texts[0], texts[1], texts[2]);
+    conflicting.push({ path, a, b, c });
+  }
+  const merged = await mapWithConcurrency(
+    conflicting,
+    inspectConcurrency,
+    async ({ path, a, b, c }) => {
+      const texts = await Promise.all([b, a, c].map((e) => (e ? readBlob(api, e.sha) : "")));
+      if (!texts.every((s): s is string => s !== undefined))
+        throw new ConflictError(
+          `No se pudo verificar el contenido de ${path} como texto UTF-8. Revisá el archivo en GitHub.`,
+        );
+      const parts = await mergeFile(path, texts[0], texts[1], texts[2]);
+      return { path, parts };
+    },
+  );
+  for (const { path, parts } of merged) {
     pending.push({ path, parts, start: blocks.length });
     for (let i = 0; i + 4 < parts.length; i += 4) {
       blocks.push({
