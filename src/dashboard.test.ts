@@ -13,7 +13,7 @@ import { Loops } from "./loops";
 import { classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
 import { Queue } from "./queue";
-import { classifyOnboardingError } from "./reasons";
+import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
@@ -1959,13 +1959,15 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
 });
 
 test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
+  const reasonsCode = uiText("reasons.js");
   const source = uiText("panel.js");
-  const start = source.indexOf("const releaseStates = {");
+  const start = source.indexOf("const policyDeliveryStates = {");
   const end = source.indexOf("const active = [");
   const slice = source.slice(start, end);
   const helpers = new Function(
     "span",
-    `${slice}
+    `${reasonsCode}
+    ${slice}
     return {
       batchReasons,
       legacyBatchMessages,
@@ -1973,11 +1975,21 @@ test("panel formatters localize all structured reasons, legacy English rows, and
       releaseReasons,
       legacyReleaseMessages,
       formatReleaseReason,
+      formatReleaseTechnicalDetail,
       policyDeliveryStates,
       onboardingErrors,
       formatOnboarding,
     };`,
   )((cls: string, text: string) => ({ cls, text }));
+
+  // Every BatchReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of BATCH_REASON_CODES) {
+    expect(Object.hasOwn(helpers.batchReasons, code)).toBeTrue();
+    const text = helpers.formatBatchReason({
+      reason: { code, params: { path: "a.ts", paths: ["a.ts"], limit: 2500, next: "1234567" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
 
   // Every structured batch reason produces localized Spanish copy
   for (const code of Object.keys(helpers.batchReasons)) {
@@ -2008,6 +2020,37 @@ test("panel formatters localize all structured reasons, legacy English rows, and
     expect(text).not.toBe(legacy);
     expect(text.length).toBeGreaterThan(15);
   }
+
+  // Every ReleaseReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of RELEASE_REASON_CODES) {
+    expect(Object.hasOwn(helpers.releaseReasons, code)).toBeTrue();
+    const text = helpers.formatReleaseReason({
+      state: "failed",
+      reason: {
+        code,
+        params: {
+          state: "checking",
+          workflow: "ci.yml",
+          jobs: ["build"],
+          conclusion: "failure",
+          sha: "deadbee",
+          target: "production",
+          vercelState: "error",
+          technicalDetail: "Build failed on edge",
+        },
+      },
+    });
+    expect(text.length).toBeGreaterThan(10);
+    expect(text).not.toMatch(/\b(failure|error|cancelled|timed_out|Build failed on edge)\b/);
+  }
+  expect(
+    helpers.formatReleaseTechnicalDetail({
+      reason: {
+        code: "production_vercel_failed",
+        params: { target: "production", vercelState: "error", technicalDetail: "Build failed" },
+      },
+    }),
+  ).toBe("Build failed");
 
   // Every structured release reason produces localized Spanish copy
   for (const code of Object.keys(helpers.releaseReasons)) {
@@ -2080,8 +2123,10 @@ const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.u
 const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
 const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
+const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
 const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
 const loopsSource = uiText("loops.js");
+const selectorSource = uiText("selector.js");
 
 function createPanelHarness(
   initialData: Record<string, any>,
@@ -2129,6 +2174,21 @@ function createPanelHarness(
       open: false,
       isConnected: true,
       value: "",
+      validity: { valid: true },
+      get valueAsNumber() {
+        return Number(this.value);
+      },
+      setCustomValidity(_msg: string) {},
+      get elements() {
+        const named: Record<string, any> = {};
+        const visit = (node: any) => {
+          if (!node || typeof node !== "object") return;
+          if (node.name) named[node.name] = node;
+          for (const child of node.children ?? []) visit(child);
+        };
+        visit(this);
+        return named;
+      },
       dataset: {} as Record<string, string>,
       children: [] as any[],
       classList: makeClassList(),
@@ -2153,13 +2213,31 @@ function createPanelHarness(
         return options.findIndex((o) => o.value === this.value);
       },
       add(opt: any) {
+        if (!options.length && !this.value) this.value = opt.value;
         options.push(opt);
       },
       append(...nodes: any[]) {
-        this.children.push(...nodes);
+        for (const n of nodes) {
+          if (n && typeof n === "object") n._parent = this;
+          this.children.push(n);
+        }
+      },
+      insertBefore(node: any, _ref: any) {
+        if (node && typeof node === "object") node._parent = this;
+        this.children.push(node);
+        return node;
+      },
+      remove() {
+        if (this._parent?.children) {
+          const idx = this._parent.children.indexOf(this);
+          if (idx >= 0) this._parent.children.splice(idx, 1);
+        }
       },
       replaceChildren(...nodes: any[]) {
         this.children = [...nodes];
+        for (const n of nodes) {
+          if (n && typeof n === "object") n._parent = this;
+        }
         if (id === "list") listRebuilds++;
         if (id === "metrics") metricsRebuilds++;
       },
@@ -2175,7 +2253,14 @@ function createPanelHarness(
       removeAttribute(k: string) {
         attrs.delete(k);
       },
-      querySelector() {
+      querySelector(sel?: string) {
+        if (sel === ".notice-action") {
+          return (
+            this.children.find(
+              (c: any) => typeof c?.className === "string" && c.className.includes("notice-action"),
+            ) ?? null
+          );
+        }
         return makeElement();
       },
       querySelectorAll() {
@@ -2235,7 +2320,11 @@ function createPanelHarness(
       reloads++;
     },
   };
-  const historyObj = { replaceState() {} };
+  const historyObj = {
+    replaceState(_state: unknown, _unused: string, path: string) {
+      locationObj.hash = new URL(path, origin).hash;
+    },
+  };
 
   let nextTimerId = 1;
   const timers = new Map<number, { fn: () => void; ms: number }>();
@@ -2270,15 +2359,20 @@ function createPanelHarness(
     `${classificationSource}
     ${batchMapSource}
     ${loopsSource}
+    ${selectorSource}
     ${processingSource}
     ${resolutionSource}
     ${unblockSource}
+    ${reasonsSource}
     ${panelSource}
     return {
       refresh,
       metrics,
       display,
       displayList,
+      paginate,
+      batchDetail,
+      prDetail,
       resetFilters,
       mode,
       showStatus,
@@ -2444,7 +2538,7 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     unblockTargets: currentBatches.unblockTargets,
     unblockCount: currentBatches.unblockCount,
     summary: computeSummary(prRepos, baseRows, baseBatches),
-    processingCounts: computeProcessingCounts(prRepos, baseRows),
+    processingCounts: computeProcessingCounts(prRepos, baseRows, baseBatches),
     charts: computeCharts(prRepos, baseRows, now),
     batchRepos: [repo, "spoty-stats"],
     quota: {
@@ -2619,6 +2713,196 @@ test("returning to Loops refreshes the advice before offering tasks", async () =
   expect(text(get("loop-list"))).toContain("Esperá la actualización de GitHub.");
 });
 
+test("healthDetail validates feedback, routes #loop-settings to Límites, unifies pause controls, and matches selector back link", async () => {
+  const walk = (node: any, visit: (el: any) => void) => {
+    if (!node || typeof node !== "object") return;
+    visit(node);
+    for (const child of node.children ?? []) walk(child, visit);
+  };
+  const findAll = (root: any, pred: (el: any) => boolean) => {
+    const out: any[] = [];
+    walk(root, (el) => {
+      if (pred(el)) out.push(el);
+    });
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  const snap = sampleSnapshot({
+    stopped: [],
+    quota: {
+      limit: 10,
+      used: 2,
+      remaining: 8,
+      paused: false,
+      revision: 3,
+      caps: {},
+      counts: { [repo]: 2 },
+      activeRepos: [],
+      nextAt: null,
+      busySeconds: 30,
+      idleSeconds: 120,
+      singleMinutes: 60,
+      batchSize: 5,
+      parallelBatches: 4,
+      ranges: {
+        busySeconds: [5, 300],
+        idleSeconds: [10, 600],
+        singleMinutes: [0, 1440],
+        batchSize: [1, 10],
+        parallelBatches: [1, 8],
+        loopLimit: [1, 20],
+      },
+    },
+    selectors: [
+      {
+        repo,
+        mode: "github",
+        revision: 0,
+        models: ["haiku", "codex"],
+        integrations: ["sonnet", "opus"],
+        bounds: { complexLines: [1, 5000], complexFiles: [1, 100] },
+        defaults: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+        settings: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+      },
+    ],
+  });
+  const h = createPanelHarness(snap);
+
+  // 1. Clicking #worker with a click event never renders <p role="status">undefined</p>.
+  h.elements.get("worker").onclick({ type: "click" });
+  const detailContent = h.elements.get("detail-content");
+  expect(textOf(findAll(detailContent, (el) => el.id === "detail-title")[0])).toBe(
+    "Estado del servicio",
+  );
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(0);
+
+  // 2. Selector de modelos back button matches modal title and returns to Estado without undefined banner.
+  const selectorLink = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el).includes("Selector de modelos"),
+  )[0];
+  expect(selectorLink).toBeDefined();
+  selectorLink.onclick({ type: "click" });
+  const backLink = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && el.className.includes("text-link"),
+  )[0];
+  expect(textOf(backLink)).toBe("← Estado del servicio");
+  expect(backLink.getAttribute("aria-label")).toBe("Volver a Estado del servicio");
+  backLink.onclick({ type: "click" });
+  expect(textOf(findAll(detailContent, (el) => el.id === "detail-title")[0])).toBe(
+    "Estado del servicio",
+  );
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(0);
+  const statusTab = findAll(detailContent, (el) => el.id === "service-tab-status")[0];
+  expect(statusTab.getAttribute("aria-selected")).toBe("true");
+
+  // 3. Clicking #loop-settings routes directly to Límites with no undefined banner and only Guardar cambios.
+  h.elements.get("detail").open = false;
+  h.elements.get("loop-settings").onclick({ type: "click" });
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(0);
+  const limitsTab = findAll(detailContent, (el) => el.id === "service-tab-limits")[0];
+  expect(limitsTab.getAttribute("aria-selected")).toBe("true");
+  const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
+  const limitSubmits = findAll(
+    limitsPanel,
+    (el) => el.tagName === "BUTTON" && el.type === "submit",
+  );
+  expect(limitSubmits).toHaveLength(1);
+  expect(textOf(limitSubmits[0])).toBe("Guardar cambios");
+
+  // 4. Pausa tab includes Revisiones de PRs with inline confirmation.
+  const pausePanel = findAll(detailContent, (el) => el.id === "service-panel-pause")[0];
+  const pauseReviewsBtn = findAll(
+    pausePanel,
+    (el) => el.getAttribute?.("aria-label") === "Pausar Revisiones de PRs",
+  )[0];
+  const confirmReviewsBtn = findAll(
+    pausePanel,
+    (el) => el.getAttribute?.("aria-label") === "Confirmar pausa de Revisiones de PRs",
+  )[0];
+  expect(pauseReviewsBtn).toBeDefined();
+  expect(confirmReviewsBtn).toBeDefined();
+  expect(confirmReviewsBtn.dataset.action).toBe("pause");
+
+  // 5. During global pause, Revisiones de PRs resume button is disabled while #loop-settings still opens Límites.
+  const pausedSnap = structuredClone(snap);
+  pausedSnap.stopped = ["*"];
+  pausedSnap.quota.paused = true;
+  const hPaused = createPanelHarness(pausedSnap);
+  hPaused.elements.get("loop-settings").onclick({ type: "click" });
+  const pausedContent = hPaused.elements.get("detail-content");
+  expect(
+    findAll(pausedContent, (el) => el.id === "service-tab-limits")[0].getAttribute("aria-selected"),
+  ).toBe("true");
+  const pausedPausePanel = findAll(pausedContent, (el) => el.id === "service-panel-pause")[0];
+  const resumeReviewsBtn = findAll(
+    pausedPausePanel,
+    (el) => el.getAttribute?.("aria-label") === "Reanudar Revisiones de PRs",
+  )[0];
+  expect(resumeReviewsBtn).toBeDefined();
+  expect(resumeReviewsBtn.dataset.action).toBe("resume");
+  expect(resumeReviewsBtn.disabled).toBeTrue();
+
+  // 6. Backend /dashboard/worker contract supports pause and resume with current limit preserved.
+  const { panel, login, send } = setup();
+  await login();
+  const initial = panel.snapshot("tok");
+  const csrf = (await (await send("/data")).json()).csrf;
+  const pausedRes = await send(
+    "/worker",
+    {
+      csrf,
+      revision: String(initial.quota.revision),
+      action: "pause",
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(pausedRes.status).toBe(200);
+  const pausedBody = await pausedRes.json();
+  expect(pausedBody.result).toBe("pause");
+  expect(pausedBody.snapshot.quota.paused).toBeTrue();
+
+  const resumedRes = await send(
+    "/worker",
+    {
+      csrf: pausedBody.snapshot.csrf,
+      revision: String(pausedBody.snapshot.quota.revision),
+      action: "resume",
+      limit: String(pausedBody.snapshot.quota.limit),
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(resumedRes.status).toBe(200);
+  const resumedBody = await resumedRes.json();
+  expect(resumedBody.result).toBe("resume");
+  expect(resumedBody.snapshot.quota.paused).toBeFalse();
+  expect(resumedBody.snapshot.quota.limit).toBe(initial.quota.limit);
+});
+
 test("global capacity survives map filters and links to the exact project queue", async () => {
   const data = sampleSnapshot();
   const other = "spoty-stats";
@@ -2707,6 +2991,133 @@ test("refresh() skips display() on unchanged payloads, updates status, and clear
   expect(h.listRebuilds).toBe(0);
 });
 
+test("discarded PRs stay out of normal totals and remain accessible in the explicit closed filters", async () => {
+  const { panel } = setup();
+  const { worker } = panel;
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+  await panel.metrics.sync(repo, (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                number: 101,
+                title: "Open eligible PR",
+                state: "OPEN",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/101",
+                headRefOid: sha(101),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/a.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 102,
+                title: "Regular closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/102",
+                headRefOid: sha(102),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/b.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 103,
+                title: "Discarded closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/103",
+                headRefOid: sha(103),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/c.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+            ],
+          },
+        },
+      },
+    })) as unknown as typeof fetch);
+
+  worker.save(
+    {
+      id: "batch-discarded-103",
+      repo,
+      started: Date.now(),
+      attempt: 1,
+      state: "hold",
+      base_sha: "base",
+      items: [{ pr: 103, head_sha: sha(103), paths: ["src/c.ts"] }],
+      recovery: [{ pr: 103, sha: sha(103), status: "discarded", reason: "Descartado." }],
+    },
+    "hold",
+  );
+
+  const snap = panel.snapshot("csrf-token");
+  expect(snap.unmergedTotal).toBe(2);
+  expect(snap.rowsTotal).toBe(2);
+  expect(snap.rows.map((r) => r.num)).toEqual([101, 102]);
+  expect(snap.processingCounts[""]).toEqual({
+    "": 2,
+    eligible: 1,
+    active: 0,
+    blocked: 0,
+    manual: 0,
+    closed: 1,
+  });
+  expect(snap.processingCounts[repo]).toEqual(snap.processingCounts[""]);
+
+  const listAll = panel.listPRs(new URLSearchParams({ integrated: "0", hideDiscarded: "1" }));
+  expect(listAll.unmergedTotal).toBe(2);
+  expect(listAll.total).toBe(2);
+  expect(listAll.processingCounts).toEqual(snap.processingCounts[""]);
+
+  for (const filter of ["processing", "state"]) {
+    const closed = panel.listPRs(
+      new URLSearchParams({ integrated: "0", hideDiscarded: "1", [filter]: "closed" }),
+    );
+    expect(closed.total).toBe(2);
+    expect(closed.items.map((r) => r.num).sort()).toEqual([102, 103]);
+  }
+
+  // Initial panel load via snapshotListPage renders matching Sin integrar and Todos counts
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") return Response.json(panel.listPRs(u.searchParams));
+      return Response.json(snap);
+    },
+  });
+  await h.api.displayList();
+  expect(Number(h.elements.get("unmerged-count").textContent)).toBe(2);
+  const chips = Object.fromEntries(
+    h.elements
+      .get("processing-options")
+      .children.map((btn: any) => [btn.dataset.status, btn.lastElementChild.textContent]),
+  );
+  expect(chips[""]).toBe(2);
+  expect(chips.eligible).toBe(1);
+  expect(chips.closed).toBe(1);
+});
+
 test("metrics() renders server-precomputed Buenos Aires sparklines without client-side Intl.DateTimeFormat calls", () => {
   const realNow = Date.now;
   // Pin to 01:30 UTC (22:30 previous day in America/Argentina/Buenos_Aires, UTC-3)
@@ -2766,6 +3177,246 @@ test("metrics() renders server-precomputed Buenos Aires sparklines without clien
   }
   const openCard = h.elements.get("metrics").children[0];
   expect(openCard.title).toContain(expectedCounts.join(" · "));
+});
+
+test("paginate clamps bounds, ignores in-flight clicks, and displayList manages aria-busy and #unblock stability", async () => {
+  const initial = sampleSnapshot();
+  const example = initial._allRows[0];
+  const rows = Array.from({ length: 25 }, (_, i) => ({
+    ...example,
+    num: 100 + i,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
+  }));
+  initial._allRows = rows;
+  initial.rows = rows.slice(0, 10);
+  initial.rowsTotal = rows.length;
+  initial.unmergedTotal = rows.length;
+  initial.unblockCount = rows.length;
+
+  const requestedPages: string[] = [];
+  let resolveSlow!: (res: Response) => void;
+  let holdNext = false;
+
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        requestedPages.push(u.searchParams.get("page") ?? "");
+        if (holdNext) {
+          holdNext = false;
+          return new Promise<Response>((resolve) => {
+            resolveSlow = resolve;
+          });
+        }
+        return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+
+  // Initial snapshot render (page 0 of 3, unblock visible with count 25).
+  await h.api.displayList();
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+
+  // Repeatedly paginating backward on page 0 never goes negative or triggers a fetch.
+  h.api.paginate(-1);
+  h.api.paginate(-1);
+  expect(h.api.getPage()).toBe(0);
+  expect(requestedPages).toEqual([]);
+
+  // Start a slow fetch for page 1; verify controls lock, aria-busy="true", and #unblock stays visible but disabled.
+  holdNext = true;
+  h.api.paginate(1);
+  expect(h.api.getPage()).toBe(1);
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeTrue();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeTrue();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBe("true");
+
+  // Rapid clicks while in flight are ignored.
+  h.api.paginate(-1);
+  h.api.paginate(1);
+  expect(h.api.getPage()).toBe(1);
+  expect(requestedPages).toEqual(["1"]);
+
+  // Resolve slow fetch and verify busy clears and pagination updates.
+  const page1Params = new URLSearchParams({ page: "1", pageSize: "10" });
+  resolveSlow(Response.json(queryPRs(rows, initial._allBatches, page1Params)));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+  expect(h.elements.get("prev").disabled).toBeFalse();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeFalse();
+});
+
+test("a failed tab and project change restores the last view until retry", async () => {
+  const initial = sampleSnapshot();
+  let failed = true;
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) =>
+      failed
+        ? new Response("error", { status: 500 })
+        : Response.json(
+            queryPRs(initial._allRows, initial._allBatches, new URL(url, origin).searchParams),
+          ),
+  });
+  await h.api.displayList();
+  const metrics = h.metricsRebuilds;
+  const renders = h.listRebuilds;
+  h.location.hash = "#prs-integrados";
+  h.elements.get("repo").value = repo;
+  h.api.display();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs");
+  expect(h.elements.get("repo").value).toBe("");
+  expect(h.listRebuilds).toBe(renders);
+  expect(h.metricsRebuilds).toBeGreaterThan(metrics + 1);
+  failed = false;
+  h.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs-integrados");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.listRebuilds).toBe(renders + 1);
+});
+
+test("displayList rolls back committed state on error and provides a working Reintentar action", async () => {
+  const initial = sampleSnapshot();
+  const example = initial._allRows[0];
+  const rows = Array.from({ length: 15 }, (_, i) => ({
+    ...example,
+    num: 200 + i,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
+  }));
+  initial._allRows = rows;
+  initial.rows = rows.slice(0, 10);
+  initial.rowsTotal = rows.length;
+  initial.unmergedTotal = rows.length;
+  initial.unblockCount = rows.length;
+
+  let failFetch = false;
+  let fetchCount = 0;
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        fetchCount++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+
+  await h.api.displayList();
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+
+  // Trigger a failing fetch after changing search and page.
+  failFetch = true;
+  h.elements.get("search").value = "205";
+  h.api.setPage(1);
+  await h.api.displayList();
+
+  // State rolled back to committed page 0 and empty search; controls restored.
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeFalse();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+
+  // Notice displays a Reintentar button that repeats the failed fetch.
+  const retryBtn = h.elements.get("notice").querySelector(".notice-action");
+  expect(retryBtn).not.toBeNull();
+  expect(retryBtn.getAttribute("aria-label")).toBe("Reintentar");
+  expect(retryBtn.children).toContain("Reintentar");
+
+  failFetch = false;
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(fetchCount).toBe(2);
+  expect(h.elements.get("search").value).toBe("205");
+  expect(h.elements.get("notice").hidden).toBeTrue();
+  expect(h.elements.get("notice").querySelector(".notice-action")).toBeNull();
+});
+
+test("batchDetail and prDetail open #detail immediately with aria-busy loading state and clear it on completion", async () => {
+  const initial = sampleSnapshot();
+  const batch = {
+    id: "abcdef1234567890",
+    repo: initial.repos[0] || "nihongo-renshuu",
+    state: "done",
+    started: Date.now() - 60000,
+    items: [],
+  };
+  const pr = initial._allRows[0];
+
+  let resolveBatch!: (res: Response) => void;
+  let resolvePR!: (res: Response) => void;
+
+  const h = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/batch") {
+        return new Promise<Response>((resolve) => {
+          resolveBatch = resolve;
+        });
+      }
+      if (u.pathname === "/dashboard/pr") {
+        return new Promise<Response>((resolve) => {
+          resolvePR = resolve;
+        });
+      }
+      return Response.json(initial);
+    },
+  });
+
+  // Batch detail opens immediately with loading state and aria-busy="true".
+  const batchPending = h.api.batchDetail(batch);
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBe("true");
+  resolveBatch(Response.json({ batch, recoveryNext: {} }));
+  await batchPending;
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
+
+  // PR detail opens immediately with loading state and clears aria-busy even on fallback error.
+  const prPending = h.api.prDetail(pr);
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBe("true");
+  resolvePR(new Response("err", { status: 500 }));
+  await prPending;
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
+});
+
+test("panel.css pins .dialog-actions and .selector-panel .selector-actions as sticky opaque footers", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s);
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*background:\s*var\(--panel\);/s);
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s);
+  expect(css).toMatch(
+    /\.selector-panel \.selector-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s,
+  );
+  expect(css).toMatch(
+    /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
+  );
+  expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
@@ -3072,7 +3723,7 @@ test("onboarding statuses report structured alert flags for ok, incomplete, erro
   await login();
   const snapshot = await (await send("/data")).json();
   const source = uiText("panel.js");
-  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtStart = source.indexOf("const policyDeliveryStates = {");
   const fmtEnd = source.indexOf("const active = [");
   const infoStart = source.indexOf("function onboardingInfo(entry)");
   const infoEnd = source.indexOf("function workerForm(");
@@ -4936,8 +5587,8 @@ test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /d
     (id: string) => (id === "modal" ? modalEl : id === "detail" ? detailEl : warningEl),
     (message: string, bad = false) => notices.push({ message, bad }),
     () => {},
-    (fb: any) => {
-      healthFeedback = fb;
+    ({ feedback }: { feedback: { message: string; bad: boolean } }) => {
+      healthFeedback = feedback;
     },
     (r: string) => {
       restoredRepo = r;

@@ -269,10 +269,21 @@
       }
     },
     {
+      "includes": ["src/ui/reasons.js"],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/panel.js"],
       "javascript": {
         "globals": [
           "batchMap",
+          "batchReasons",
           "batchSources",
           "canUnblock",
           "classifyVerdict",
@@ -280,8 +291,13 @@
           "createLoopPanel",
           "data",
           "discardedSource",
+          "formatBatchReason",
+          "formatReleaseReason",
+          "formatReleaseTechnicalDetail",
           "fixingCI",
           "hasCodex",
+          "legacyBatchMessages",
+          "legacyReleaseMessages",
           "mapReason",
           "matchesRevision",
           "prStateCode",
@@ -289,6 +305,8 @@
           "processingInfo",
           "processingOptions",
           "processingStates",
+          "releaseReasons",
+          "releaseStates",
           "renderTurns",
           "requestedProcessing",
           "resolutionAction",

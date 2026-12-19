@@ -1,6 +1,6 @@
 import { changesRequested, eligible } from "./candidate";
 import { actionsGate, runCursor } from "./ci";
-import { type API, GitHubError } from "./github";
+import { type API, GitHubError, type ReviewCheckOptions } from "./github";
 import { singleLabel } from "./onboard";
 import { oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
@@ -172,8 +172,14 @@ export async function requestCI(api: API, pr: number) {
   return labeled(await api(labelPath(pr), "POST", { labels: [singleLabel] }));
 }
 
-export async function checkOriginal(api: API, b: Batch, p: any, checkpoint: () => void) {
-  if (await changesRequested(api, p.number)) return "review";
+export async function checkOriginal(
+  api: API,
+  b: Batch,
+  p: any,
+  checkpoint: () => void,
+  reviewOptions?: ReviewCheckOptions,
+) {
+  if (await changesRequested(api, p.number, reviewOptions)) return "review";
   const direct = b.direct!;
   const tree = await mergeTree(api, p, b.base_sha);
   if (tree === "waiting") return "waiting";
