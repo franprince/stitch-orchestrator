@@ -335,6 +335,7 @@ test("ownRepo workspace ID is cached across reads and cleared on WrongProject", 
   };
   let workspaceListCalls = 0;
   let duplicate = false;
+  let missing = false;
   const client = new StitchLoops(
     "AQ.test",
     () => "",
@@ -348,7 +349,7 @@ test("ownRepo workspace ID is cached across reads and cleared on WrongProject", 
           workspaces: duplicate ? [workspace, workspace] : [workspace],
         });
       }
-      if (path === ws) return Response.json(workspace);
+      if (path === ws) return missing ? new Response(null, { status: 404 }) : Response.json(workspace);
       if (path === ws + "/goals") return Response.json({ goals: [] });
       if (path === ws + "/insights") return Response.json({ insights: [] });
       if (path === ws + "/tasks") return Response.json({ tasks: [] });
@@ -359,16 +360,22 @@ test("ownRepo workspace ID is cached across reads and cleared on WrongProject", 
   await client.read(ownRepo);
   expect(workspaceListCalls).toBe(1);
 
+  missing = true;
+  await expect(client.read(ownRepo)).rejects.toThrow("Stitch 404");
+  missing = false;
+  await client.read(ownRepo);
+  expect(workspaceListCalls).toBe(2);
+
   // Changing baseBranch rejects with WrongProject and clears the cache.
   workspace.repositories[0].config.baseBranch = "main";
   await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
-  expect(workspaceListCalls).toBe(1);
+  expect(workspaceListCalls).toBe(2);
 
   // Subsequent read re-discovers workspaces and catches duplicates even if baseBranch is restored.
   workspace.repositories[0].config.baseBranch = "develop";
   duplicate = true;
   await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
-  expect(workspaceListCalls).toBe(2);
+  expect(workspaceListCalls).toBe(3);
 });
 
 test("workspace verification runs concurrently with collection reads and WrongProject wins on failure", async () => {

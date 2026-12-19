@@ -188,7 +188,10 @@ export class StitchLoops implements LoopAPI {
   }
 
   private async verify(repo: string, base: string) {
-    const ws = await this.call(repo, base + "?fields=" + masks.workspaces);
+    const ws = await this.call(repo, base + "?fields=" + masks.workspaces).catch((error) => {
+      if (repo === ownRepo) this.ownWorkspace = "";
+      throw error;
+    });
     if (
       ws.name !== base ||
       !matches(repo, ws) ||
