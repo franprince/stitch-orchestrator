@@ -262,7 +262,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
   for (const b of batchFixtures) worker.save({ ...b }, b.state, b.message);
 
   // Mark one done batch as already having feedback sent.
-  q.db.exec(
+  q.db.run(
     "CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)",
   );
   q.db.run("INSERT INTO feedback VALUES(?,?)", ["old-nihongo", "sent"]);
@@ -1098,4 +1098,127 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
   runCase();
   runCase("nihongo-renshuu");
   runCase("*");
+});
+
+test("repo-filtered batch queries handle empty lists, deduplicate repos, and preserve index plans", () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const now = Date.now();
+
+  const fixtures: Batch[] = [
+    {
+      id: "nihongo-done",
+      repo: "nihongo-renshuu",
+      base_sha: "b1",
+      items: [{ pr: 1, head_sha: "s1", paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 4000,
+      state: "done",
+      pr: 11,
+    },
+    {
+      id: "nihongo-hold",
+      repo: "nihongo-renshuu",
+      base_sha: "b2",
+      items: [{ pr: 2, head_sha: "s2", paths: ["src/b.ts"] }],
+      attempt: 1,
+      started: now - 3000,
+      state: "hold",
+    },
+    {
+      id: "spoty-waiting",
+      repo: "spoty-stats",
+      base_sha: "b3",
+      items: [{ pr: 3, head_sha: "s3", paths: ["src/c.ts"] }],
+      attempt: 1,
+      started: now - 2000,
+      state: "waiting",
+    },
+    {
+      id: "spoty-done",
+      repo: "spoty-stats",
+      base_sha: "b4",
+      items: [{ pr: 4, head_sha: "s4", paths: ["src/d.ts"] }],
+      attempt: 1,
+      started: now - 1000,
+      state: "done",
+      pr: 14,
+    },
+    {
+      id: "other-waiting",
+      repo: "asaichi-coffee",
+      base_sha: "b5",
+      items: [{ pr: 5, head_sha: "s5", paths: ["src/e.ts"] }],
+      attempt: 1,
+      started: now - 500,
+      state: "waiting",
+    },
+  ];
+  for (const b of fixtures) worker.save({ ...b }, b.state);
+
+  // Empty repo arrays must short-circuit without querying or creating the feedback table.
+  expect(worker.listForRepos([])).toEqual([]);
+  expect(worker.findHeld([])).toEqual([]);
+  expect(worker.findWaiting([])).toEqual([]);
+  expect(worker.findPendingFeedback([])).toEqual([]);
+  const feedbackTableBefore = q.db
+    .query<{ name: string }, []>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'feedback'",
+    )
+    .get();
+  expect(feedbackTableBefore).toBeNull();
+
+  // Duplicate repo entries must deduplicate parameters and preserve exact results and ordering.
+  const executed: { sql: string; params: any[] }[] = [];
+  const origQuery = q.db.query.bind(q.db);
+  (q.db as any).query = (sql: string) => {
+    const stmt = origQuery(sql);
+    const origAll = stmt.all.bind(stmt);
+    stmt.all = (...args: any[]) => {
+      executed.push({ sql, params: args });
+      return origAll(...args);
+    };
+    return stmt;
+  };
+
+  const dupRepos = [
+    "nihongo-renshuu",
+    "spoty-stats",
+    "nihongo-renshuu",
+    "spoty-stats",
+  ];
+  expect(worker.listForRepos(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-done",
+    "spoty-waiting",
+    "nihongo-hold",
+    "nihongo-done",
+  ]);
+  expect(worker.findHeld(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-waiting",
+    "nihongo-hold",
+  ]);
+  expect(worker.findWaiting(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-waiting",
+  ]);
+  expect(worker.findPendingFeedback(dupRepos).map((b) => b.id)).toEqual([
+    "spoty-done",
+    "nihongo-done",
+  ]);
+
+  (q.db as any).query = origQuery;
+
+  // Each query bound only the 2 deduplicated repos and used SQLite expression indexes.
+  expect(executed).toHaveLength(4);
+  const expectedIndexes = [
+    "idx_batches_repo_started",
+    "idx_batches_repo_state",
+    "idx_batches_repo_state",
+    "idx_batches_repo_state",
+  ];
+  for (const [index, { sql, params }] of executed.entries()) {
+    expect(params).toEqual(["nihongo-renshuu", "spoty-stats"]);
+    expect((sql.match(/\?/g) || []).length).toBe(2);
+    const plan = explain(q.db, sql, ...params).join(" | ");
+    expect(plan).toContain(`USING INDEX ${expectedIndexes[index]}`);
+  }
 });

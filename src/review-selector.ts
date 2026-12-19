@@ -68,7 +68,7 @@ export class ReviewSelectors {
     private db: Database,
     private env: Env,
   ) {
-    db.exec(
+    db.run(
       "CREATE TABLE IF NOT EXISTS review_selectors(repo TEXT,mode TEXT,revision INTEGER NOT NULL,settings TEXT NOT NULL,PRIMARY KEY(repo,mode))",
     );
   }
