@@ -7,7 +7,12 @@ import {
   reviewTarget,
   type ReviewRequest,
 } from "./review-requests";
-import { maxBatchFiles, maxBatchLines, maxBatchSize } from "./batch-limits";
+import {
+  inspectConcurrency,
+  maxBatchFiles,
+  maxBatchLines,
+  maxBatchSize,
+} from "./batch-limits";
 import {
   checks,
   actionsGate,
@@ -94,7 +99,9 @@ import { matchesUIEdit, unchangedUIBase } from "./reviewed-ui";
 import {
   baseChangedDuringCI,
   canRefreshBase,
+  createLimiter,
   groupableRecovery,
+  mapWithConcurrency,
   staleApproval,
   approvedOriginalCI,
   held,
@@ -681,8 +688,49 @@ export class Worker {
     this.recordRecovery(b, rows, 0);
   }
 
+  private reconcileConcurrency() {
+    const raw = Number(this.env.RECONCILE_CONCURRENCY);
+    return Number.isInteger(raw) && raw > 0 ? raw : inspectConcurrency;
+  }
+
   private async reconcileHolds(enabled: Repo[]) {
-    const holds = this.findHeld(enabled);
+    const now = Date.now();
+    const due = this.findHeld(enabled).filter(
+      (b) =>
+        b.state !== "observing" &&
+        b.items.length > 0 &&
+        !this.controls.stopped(b.repo) &&
+        !(b.recoveryChecked && now - b.recoveryChecked < 5 * 60000),
+    );
+    if (!due.length) return;
+    const concurrency = this.reconcileConcurrency();
+    const limit = createLimiter(concurrency);
+    const limitedClients = new Map<Repo, API>();
+    const limitedClient = (repo: Repo): API => {
+      let api = limitedClients.get(repo);
+      if (!api) {
+        const raw = this.client(repo);
+        api = (path, method, data) => limit(() => raw(path, method, data));
+        limitedClients.set(repo, api);
+      }
+      return api;
+    };
+    const baseCache = new Map<Repo, Promise<string>>();
+    const baseFor = (repo: Repo) => {
+      let pending = baseCache.get(repo);
+      if (!pending) {
+        pending = (async () => {
+          try {
+            return (await limitedClient(repo)("branches/develop")).commit.sha;
+          } catch (error) {
+            baseCache.delete(repo);
+            throw error;
+          }
+        })();
+        baseCache.set(repo, pending);
+      }
+      return pending;
+    };
     const repoHistory = new Map<Repo, Batch[]>();
     const historyFor = (repo: Repo) => {
       let rows = repoHistory.get(repo);
@@ -692,15 +740,8 @@ export class Worker {
       }
       return rows;
     };
-    for (const b of holds) {
-      if (
-        b.state === "observing" ||
-        !b.items.length ||
-        this.controls.stopped(b.repo)
-      )
-        continue;
-      if (b.recoveryChecked && Date.now() - b.recoveryChecked < 5 * 60000)
-        continue;
+    await mapWithConcurrency(due, concurrency, async (b) => {
+      if (this.controls.stopped(b.repo)) return;
       try {
         const history = historyFor(b.repo);
         if (recheckExisting(b)) {
@@ -714,9 +755,14 @@ export class Worker {
                 x.items.some((i) => b.items.some((j) => i.pr === j.pr)),
             )
           ) {
-            const rows = await resolveBatch(this.client(b.repo), b, history);
+            const rows = await resolveBatch(
+              limitedClient(b.repo),
+              b,
+              history,
+              { concurrency, base: () => baseFor(b.repo) },
+            );
             if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
-            continue;
+            return;
           }
           // Wait on the original candidate, with a fresh check before any merge.
           // Do not manufacture another PR to get past a missing check or review.
@@ -732,9 +778,12 @@ export class Worker {
               })),
             );
           }
-          continue;
+          return;
         }
-        const rows = await resolveBatch(this.client(b.repo), b, history);
+        const rows = await resolveBatch(limitedClient(b.repo), b, history, {
+          concurrency,
+          base: () => baseFor(b.repo),
+        });
         if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
       } catch (error) {
         console.warn(
@@ -744,7 +793,7 @@ export class Worker {
           error instanceof Error ? error.message : "read error",
         );
       }
-    }
+    });
   }
 
   private async openPRs(r: Repo, api: API): Promise<OpenPRs> {
@@ -830,7 +879,7 @@ export class Worker {
           j,
         );
     const candidates = jobs.slice(start, end);
-    const chunkSize = 5;
+    const chunkSize = inspectConcurrency;
     let done = false;
     for (let i = 0; i < candidates.length && !done; i += chunkSize) {
       if (this.controls.stopped(r)) throw Error("Orquestador en pausa");
