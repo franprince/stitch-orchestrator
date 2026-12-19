@@ -214,6 +214,14 @@ export class ReviewRequests {
       .all(repo)
       .map(({ astraBatch, ...row }) => (astraBatch != null ? { ...row, astraBatch } : row));
   }
+  pendingKeys(): Set<string> {
+    const rows = this.db
+      .query<{ repo: Repo; num: number }, []>(
+        "SELECT DISTINCT repo, num FROM review_requests WHERE error IS NULL",
+      )
+      .all();
+    return new Set(rows.map((r) => `${r.repo}:${r.num}`));
+  }
   reject({ repo, num, sha, astraBatch }: ReviewRequest, reason: string) {
     return this.db.run(
       "UPDATE review_requests SET error=? WHERE repo=? AND num=? AND sha=? AND astraBatch IS ? AND error IS NULL",

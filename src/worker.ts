@@ -130,6 +130,35 @@ export type Batch = {
   recovery?: Resolution[];
   recoveryChecked?: number;
 };
+
+export type NewerBatchLookup = (b: Batch) => boolean;
+
+export type RetryCIContext = {
+  paused: boolean;
+  isStopped: (repo: Repo) => boolean;
+  hasNewerBatch: NewerBatchLookup;
+  hasPendingRequest: (repo: Repo, pr: number) => boolean;
+};
+
+export function newerBatchLookup(history: Batch[]): NewerBatchLookup {
+  const knownIds = new Set<string>();
+  const newestByPr = new Map<string, string>();
+  for (const b of history) {
+    knownIds.add(b.id);
+    for (const item of b.items) {
+      const key = `${b.repo}:${item.pr}`;
+      if (!newestByPr.has(key)) newestByPr.set(key, b.id);
+    }
+  }
+  return (b: Batch) => {
+    if (!b.items.length || !knownIds.has(b.id)) return false;
+    for (const item of b.items) {
+      const newest = newestByPr.get(`${b.repo}:${item.pr}`);
+      if (newest !== undefined && newest !== b.id) return true;
+    }
+    return false;
+  };
+}
 type Plan = Pick<
   Batch,
   | "repo"
@@ -348,16 +377,10 @@ export class Worker {
     return { status: note.status, reason: note.reason, until: note.until };
   }
 
-  budget(repos: Repo[]) {
+  budget(repos: Repo[], controls = this.controls.read()) {
     const now = Date.now();
     const stopped = this.controls.stops();
-    const budget = quota(
-      this.quotaInputs(now - 86_400_000, repos),
-      repos,
-      now,
-      this.controls.read(),
-      stopped,
-    );
+    const budget = quota(this.quotaInputs(now - 86_400_000, repos), repos, now, controls, stopped);
     const activeRepos = this.findActive()
       .map((b) => b.repo)
       .filter((repo) => !stopped.includes("*") && !stopped.includes(repo));
@@ -2378,9 +2401,17 @@ export class Worker {
     );
     return { ok: true, code: "requeued" };
   }
-  canRetryCI(b: Batch) {
+  canRetryCI(b: Batch, ctx?: RetryCIContext) {
+    if (!retryable(b)) return false;
+    if (ctx) {
+      return (
+        !ctx.isStopped(b.repo) &&
+        !ctx.paused &&
+        !ctx.hasNewerBatch(b) &&
+        !b.items.some((i) => ctx.hasPendingRequest(b.repo, i.pr))
+      );
+    }
     return (
-      retryable(b) &&
       !this.controls.stopped(b.repo) &&
       !this.controls.read().paused &&
       !this.hasNewerBatchForPRs(b) &&
@@ -2458,24 +2489,33 @@ export class Worker {
   // lagged develop. Resume the exact session and result through step(),
   // never launch a new review or change its original quota timestamp.
   private async resumeReviewed(enabled: Repo[]) {
+    const candidates = this.findHeld(enabled).filter((b) => {
+      const { items } = b;
+      return (
+        ["waiting", "hold"].includes(b.state) &&
+        b.message === "Inputs changed" &&
+        b.reviewVerdict === "ok" &&
+        !!b.session &&
+        !!b.head &&
+        !b.pr &&
+        !b.direct &&
+        !b.resumedReview &&
+        items.length === 1 &&
+        (!b.cloud || b.cloud.phase === "integration") &&
+        !b.recovery?.some((r) => r.status !== "waiting" || r.sha !== items[0].head_sha)
+      );
+    });
+    if (!candidates.length) return;
+    const hasNewerBatch = newerBatchLookup(
+      this.listForRepos([...new Set(candidates.map((b) => b.repo))]),
+    );
     const bases = new Map<Repo, string>();
-    for (const b of this.findHeld(enabled)) {
+    for (const b of candidates) {
       const { repo, items } = b;
       if (
-        !["waiting", "hold"].includes(b.state) ||
-        b.message !== "Inputs changed" ||
-        b.reviewVerdict !== "ok" ||
-        !b.session ||
-        !b.head ||
-        b.pr ||
-        b.direct ||
-        b.resumedReview ||
-        items.length !== 1 ||
-        (b.cloud && b.cloud.phase !== "integration") ||
-        b.recovery?.some((r) => r.status !== "waiting" || r.sha !== items[0].head_sha) ||
         this.controls.stopped(repo) ||
         this.controls.elapsed(repo, b.started) >= 7200000 ||
-        this.hasNewerBatchForPRs(b) ||
+        hasNewerBatch(b) ||
         !this.hasSlot(repo)
       )
         continue;
@@ -2526,12 +2566,18 @@ export class Worker {
     }
     await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
-    const waiting = this.findWaiting(enabled).filter(
+    const waitingCandidates = this.findWaiting(enabled).filter(
       (b) =>
         recheckExisting(b) &&
-        Date.now() - (b.recoveryChecked ?? 0) >= (b.message === pcWait ? 1 : 5) * 60000 &&
-        !this.hasNewerBatchForPRs(b),
+        Date.now() - (b.recoveryChecked ?? 0) >= (b.message === pcWait ? 1 : 5) * 60000,
     );
+    let waiting: Batch[] = [];
+    if (waitingCandidates.length) {
+      const hasNewerBatch = newerBatchLookup(
+        this.listForRepos([...new Set(waitingCandidates.map((b) => b.repo))]),
+      );
+      waiting = waitingCandidates.filter((b) => !hasNewerBatch(b));
+    }
     const checked = new Set<Repo>();
     waiting.sort((a, b) => (a.recoveryChecked ?? 0) - (b.recoveryChecked ?? 0));
     for (const b of waiting) {
@@ -2617,13 +2663,13 @@ export class Worker {
 
   // A PC check frees the global slot but protects this project's develop
   // tip for up to two hours. The dashboard uses the same pause-aware clock.
-  projectCIWait(r: Repo, history = this.findWaiting([r])) {
+  projectCIWait(r: Repo, history = this.findWaiting([r]), hasNewerBatch?: NewerBatchLookup) {
     const now = Date.now();
     for (const b of history) {
       if (b.repo !== r || b.state !== "waiting" || b.message !== pcWait || !b.pc || !b.direct?.ci)
         continue;
       const remaining = 7200000 - this.controls.elapsed(r, b.direct.ci.start, now);
-      if (remaining > 0 && !this.hasNewerBatchForPRs(b))
+      if (remaining > 0 && !(hasNewerBatch ? hasNewerBatch(b) : this.hasNewerBatchForPRs(b)))
         return {
           batchId: b.id,
           pr: b.pr ?? b.items[0]?.pr,
