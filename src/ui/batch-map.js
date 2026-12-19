@@ -148,8 +148,10 @@ function batchMap(b) {
             : item.classification
               ? selection(item.classification)
               : "Sin clasificar",
-          item.sha.slice(0, 7),
-        ].join(" · "),
+          item.sha ? item.sha.slice(0, 7) : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
       ),
     );
   }
