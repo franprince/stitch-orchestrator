@@ -1,3 +1,4 @@
+import { matchesRunPR } from "./ci";
 import { checks, workflows } from "./ci-config";
 import type { API } from "./github";
 import { fullName } from "./queue";
@@ -75,14 +76,20 @@ export async function unstarted(
   if (checkIds.length) return { run: run.id, attempt: run.run_attempt, checkIds };
 }
 
+export function approvedBatch(
+  b: Batch,
+): b is Batch & { session: string; pr: number; head: string } {
+  return b.reviewVerdict === "ok" && !!b.session && !!b.items.length && !!b.pr && !!b.head;
+}
+
+export function batchBranch(b: Batch): string {
+  return b.direct?.branch ?? "claude/stitch-" + b.id;
+}
+
 export function pcTarget(b: Batch, p: any, run: any) {
-  const branch = b.direct?.branch ?? "claude/stitch-" + b.id;
+  const branch = batchBranch(b);
   return (
-    b.reviewVerdict === "ok" &&
-    !!b.session &&
-    !!b.items.length &&
-    !!b.pr &&
-    !!b.head &&
+    approvedBatch(b) &&
     (!b.direct || (!!b.direct.ci && run?.id > b.direct.ci.after)) &&
     p.number === b.pr &&
     p.base?.repo?.private === true &&
@@ -91,12 +98,6 @@ export function pcTarget(b: Batch, p: any, run: any) {
     run?.head_branch === branch &&
     run.event === "pull_request" &&
     run.path === ".github/workflows/" + workflows[b.repo] &&
-    run.pull_requests?.some(
-      (x: any) =>
-        x.number === b.pr &&
-        x.base?.ref === "develop" &&
-        x.base.sha === b.base_sha &&
-        x.head?.sha === b.head,
-    )
+    matchesRunPR(run, b.pr, b.base_sha, b.head)
   );
 }
