@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import {
+  batchDetailData,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
@@ -10,6 +11,7 @@ import {
 import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { classify, summarize } from "./metrics";
+import { dashboardPage } from "./page";
 import { Queue } from "./queue";
 import { classifyOnboardingError } from "./reasons";
 import { Releases } from "./releases";
@@ -2278,6 +2280,7 @@ function createPanelHarness(
       resetFilters,
       mode,
       showStatus,
+      batchDetail,
       getData: () => data,
       getPage: () => page,
       setPage: (p) => { page = p; },
@@ -2300,6 +2303,11 @@ function createPanelHarness(
       return Response.json(
         queryBatches(allBatches, allRows, u.searchParams, initialData.stopped ?? []),
       );
+    }
+    if (u.pathname === "/dashboard/batch") {
+      const id = u.searchParams.get("id") ?? "";
+      const detail = batchDetailData(id, allBatches, allRows);
+      return detail ? Response.json(detail) : new Response("Not found", { status: 404 });
     }
     if (u.pathname === "/dashboard/prs") {
       return Response.json(queryPRs(allRows, allBatches, u.searchParams, enabledRepos));
@@ -4200,4 +4208,307 @@ test("large unblock selections are counted on list reads and loaded only on requ
   expect(queryPRs(rows, [], params)).toMatchObject({ unblockCount: 80, unblockTargets: [] });
   params.set("targets", "1");
   expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
+});
+
+function collectNodes(root: any, predicate: (node: any) => boolean): any[] {
+  const found: any[] = [];
+  const visit = (node: any) => {
+    if (!node || typeof node !== "object") return;
+    if (predicate(node)) found.push(node);
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(root);
+  return found;
+}
+
+function collectText(node: any): string {
+  if (typeof node === "string") return node;
+  if (!node || typeof node !== "object") return "";
+  return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
+}
+
+test("batchDetail opens modal for both batch object and batch ID with titled, untitled, missing-sha, and stale items", async () => {
+  const now = Date.now();
+  const rows = [
+    {
+      repo,
+      num: 101,
+      sha: "aaaa1112222",
+      title: "Add kanji practice filter",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 102,
+      sha: "bbbb2223333",
+      title: "",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 103,
+      sha: "newsha999",
+      title: "Updated PR title",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+  ];
+  const batches = [
+    {
+      id: "batch-modal",
+      repo,
+      state: "checking",
+      attempt: 1,
+      started: now - 3600000,
+      pr: 201,
+      verdict: "ok",
+      review: { model: "sonnet", reasons: [], lines: 90, files: 5 },
+      items: [
+        {
+          pr: 101,
+          sha: "aaaa1112222",
+          files: 2,
+          classification: { level: "standard", reasons: [], lines: 40 },
+        },
+        {
+          pr: 102,
+          sha: "bbbb2223333",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 103,
+          sha: "oldsha111",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 104,
+          sha: "abc",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+        {
+          pr: 105,
+          sha: "",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+      ],
+    },
+  ];
+  const snapshot = sampleSnapshot({ rows, batches });
+  const h = createPanelHarness(snapshot);
+
+  // Batch object entry point
+  await h.api.batchDetail(snapshot.batches[0]);
+  expect(h.elements.get("detail").open).toBeTrue();
+  const mapButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(mapButtons).toHaveLength(5);
+  expect(mapButtons[0].title).toBe("Add kanji practice filter");
+  expect(mapButtons[1].title).toBe("bbbb222");
+  expect(mapButtons[2].title).toBe("Versión anterior");
+  expect(mapButtons[2].className).toContain("stale");
+  expect(mapButtons[3].title).toBe("abc");
+  expect(mapButtons[4].title).toBe("#105");
+  // Clicking the missing-sha map item should not throw
+  mapButtons[4].click();
+
+  // Batch ID string entry point
+  h.elements.get("detail").close();
+  await h.api.batchDetail("batch-modal");
+  expect(h.elements.get("detail").open).toBeTrue();
+  const idButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(idButtons.map((b) => b.title)).toEqual([
+    "Add kanji practice filter",
+    "bbbb222",
+    "Versión anterior",
+    "abc",
+    "#105",
+  ]);
+});
+
+test("batchDetail falls back to local batch on fetch failure and isolates render errors", async () => {
+  const snapshot = sampleSnapshot();
+
+  // 1. Network/500 failure with batch object falls back to local batch summary
+  const fallbackHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => new Response("Internal Server Error", { status: 500 }),
+  });
+  await fallbackHarness.api.batchDetail(snapshot.batches[0]);
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  const fallbackButtons = collectNodes(
+    fallbackHarness.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(fallbackButtons).toHaveLength(1);
+  expect(fallbackButtons[0].title).toBe("Add kanji practice filter");
+
+  // 2. Network/500 failure with batch ID string shows load error
+  fallbackHarness.elements.get("detail").close();
+  await fallbackHarness.api.batchDetail("batch-1");
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(fallbackHarness.elements.get("detail-content"))).toContain(
+    "No se pudo cargar el detalle del lote.",
+  );
+
+  // 3. HTTP 200 with malformed payload isolates renderBatchDetail failure without re-invoking it
+  const renderErrHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => Response.json({ batch: { id: "batch-1", repo }, recoveryNext: {} }),
+  });
+  await renderErrHarness.api.batchDetail(snapshot.batches[0]);
+  expect(renderErrHarness.elements.get("detail").open).toBeTrue();
+  const renderErrText = collectText(renderErrHarness.elements.get("detail-content"));
+  expect(renderErrText).toContain("No se pudo mostrar el detalle del lote.");
+  expect(renderErrText).not.toContain("No se pudo cargar el detalle del lote.");
+
+  // 4. Aborted/superseded request stays silent
+  let resolveFirst!: (res: Response) => void;
+  let calls = 0;
+  const abortHarness = createPanelHarness(snapshot, {
+    fetchImpl: async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveFirst = resolve;
+          init?.signal?.addEventListener?.("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return Response.json(batchDetailData("batch-1", snapshot._allBatches, snapshot._allRows));
+    },
+  });
+  const first = abortHarness.api.batchDetail("missing-batch");
+  const second = abortHarness.api.batchDetail("batch-1");
+  await second;
+  resolveFirst(new Response("error", { status: 500 }));
+  await first;
+  expect(abortHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(abortHarness.elements.get("detail-content"))).toContain(
+    "Add kanji practice filter",
+  );
+});
+
+test("dashboardPage renders #batch-capacity closed by default and places #unblock in .toolbar", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('<details id="batch-capacity" hidden>');
+  expect(html).not.toContain('<details id="batch-capacity" open');
+  const toolbarStart = html.indexOf('<div class="toolbar flex">');
+  const processingStart = html.indexOf('<section id="processing"');
+  const unblockPos = html.indexOf('id="unblock"');
+  expect(toolbarStart).toBeGreaterThan(-1);
+  expect(processingStart).toBeGreaterThan(toolbarStart);
+  expect(unblockPos).toBeGreaterThan(toolbarStart);
+  expect(unblockPos).toBeLessThan(processingStart);
+});
+
+test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin lote / #prs show in-place #processing pills", async () => {
+  const now = Date.now();
+  const base = sampleSnapshot();
+  const repo = base._allRows[0].repo;
+  const snapshot = sampleSnapshot({
+    turns: [{ repo, status: "waiting", eligible: 1, reason: "#101 · Esperando turno." }],
+    rows: [
+      {
+        ...base._allRows[0],
+        num: 101,
+        batchId: undefined,
+        state: "OPEN",
+        integrated: false,
+        processing: { status: "eligible", reason: "Esperando turno." },
+        resolution: undefined,
+      },
+      {
+        ...base._allRows[0],
+        num: 102,
+        batchId: "batch-1",
+        state: "OPEN",
+        integrated: false,
+        processing: { status: "blocked", reason: "Revisión bloqueada." },
+        resolution: { status: "blocked", stopped: false, batch: "batch-1" },
+      },
+    ],
+    batches: [
+      {
+        id: "batch-1",
+        repo,
+        state: "hold",
+        attempt: 1,
+        started: now - 3600000,
+        items: [{ pr: 102, sha: base._allRows[0].sha, files: 1 }],
+      },
+    ],
+  });
+
+  const h = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
+  expect(h.elements.get("processing").hidden).toBeTrue();
+  expect(h.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
+
+  // Switch to Sin lote: #processing becomes visible, pills filter in place without changing hash.
+  await h.elements.get("loose").onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.elements.get("processing").hidden).toBeFalse();
+  expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  const loosePills = h.elements.get("processing-options").children;
+  const eligiblePill = loosePills.find((b: any) => b.dataset.status === "eligible");
+  expect(eligiblePill.getAttribute("aria-pressed")).toBe("false");
+  eligiblePill.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#resumen");
+  expect(eligiblePill.getAttribute("aria-pressed")).toBe("true");
+
+  // Switch to Pull requests (#prs): #processing visible with in-place toggle pills.
+  h.location.hash = "#prs";
+  await h.window.onhashchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.elements.get("processing").hidden).toBeFalse();
+  const blockedPill = h.elements
+    .get("processing-options")
+    .children.find((b: any) => b.dataset.status === "blocked");
+  expect(blockedPill.getAttribute("aria-pressed")).toBe("false");
+  blockedPill.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs");
+  expect(blockedPill.getAttribute("aria-pressed")).toBe("true");
 });

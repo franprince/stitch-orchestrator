@@ -1,5 +1,8 @@
 import type { Item } from "./candidate";
-import { checks, workflows } from "./ci-config";
+import { checks, matchesRunPR, workflows } from "./ci-config";
+
+export { matchesRunPR } from "./ci-config";
+
 import type { API } from "./github";
 import { unstarted } from "./pc-ci";
 import { fullName, type Repo } from "./queue";
@@ -24,6 +27,35 @@ export async function missingJobs(
   return missing;
 }
 
+export async function failingJobs(
+  api: API,
+  runId: number | null | undefined,
+  conclusions: readonly string[],
+): Promise<string[]> {
+  if (!runId) return [];
+  try {
+    const jobs = await api("actions/runs/" + runId + "/jobs?per_page=100");
+    return (Array.isArray(jobs?.jobs) ? jobs.jobs : [])
+      .filter((j: any) => conclusions.includes(j.conclusion))
+      .map((j: any) => j.name)
+      .filter((n: unknown): n is string => typeof n === "string" && n.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function isOpenDevelopPR(p: any, repo: string, pr: number | undefined): boolean {
+  return (
+    Boolean(p) &&
+    typeof pr === "number" &&
+    p.number === pr &&
+    p.state === "open" &&
+    !p.draft &&
+    p.merged === false &&
+    p.base?.ref === "develop" &&
+    p.head?.repo?.full_name === repo
+  );
+}
 export type GateResult = {
   state: "waiting" | "green" | "failed" | "blocked";
   detail?: string;
@@ -155,13 +187,7 @@ async function obsoletePC(api: API, repo: Repo, pr: number, run: any, previous?:
     run.head_branch !== previous.branch ||
     run.head_repository?.full_name !== fullName(repo) ||
     run.head_repository?.private !== true ||
-    !run.pull_requests?.some(
-      (p: any) =>
-        p.number === pr &&
-        p.base?.ref === "develop" &&
-        p.base.sha === previous.base &&
-        p.head?.sha === previous.head,
-    )
+    !matchesRunPR(run, pr, previous.base, previous.head)
   )
     return false;
   if (run.id === previous.run)
@@ -290,16 +316,7 @@ export async function actionsGate(
   if (x.original) {
     const { pr, base, after } = x.original;
     if (!Number.isSafeInteger(run.id) || run.id <= after) return { state: "waiting", runUrl };
-    if (
-      run.head_repository?.full_name !== fullName(x.repo) ||
-      !run.pull_requests?.some(
-        (p: any) =>
-          p.number === pr &&
-          p.base?.ref === "develop" &&
-          p.base.sha === base &&
-          p.head?.sha === x.sha,
-      )
-    )
+    if (run.head_repository?.full_name !== fullName(x.repo) || !matchesRunPR(run, pr, base, x.sha))
       return {
         state: "blocked",
         detail: `El workflow ${workflow} no corresponde al PR #${pr} sobre la base esperada.`,
@@ -307,18 +324,12 @@ export async function actionsGate(
       };
   }
   if (run.conclusion === "failure") {
-    let failing: string[] = [];
-    if (run.id) {
-      try {
-        const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
-        failing = (jobs?.jobs ?? [])
-          .filter((j: any) =>
-            ["failure", "timed_out", "action_required", "startup_failure"].includes(j.conclusion),
-          )
-          .map((j: any) => j.name)
-          .filter((n: any) => typeof n === "string" && n);
-      } catch {}
-    }
+    const failing = await failingJobs(api, run.id, [
+      "failure",
+      "timed_out",
+      "action_required",
+      "startup_failure",
+    ]);
     const detail = failing.length
       ? `Falló el workflow ${workflow} en ${failing.length === 1 ? "el job " + failing[0] : "los jobs " + failing.join(", ")}.`
       : `Falló el workflow ${workflow}.`;
