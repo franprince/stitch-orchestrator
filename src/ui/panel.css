@@ -1955,11 +1955,6 @@ dialog .settings-note {
   margin-top: 16px;
   gap: 8px;
 }
-.review-controls button[value="pause"] {
-  order: -1;
-  margin-right: auto;
-  color: var(--orange);
-}
 @media (max-width: 620px) {
   .settings-status .text-link {
     margin: 0;
