@@ -15,6 +15,8 @@ function conflictAction(r) {
     label,
   );
   control.setAttribute("aria-haspopup", "dialog");
+  control.dataset.focusKey = "conflict:" + r.repo + "#" + r.num;
+  control.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
   return control;
 }
 

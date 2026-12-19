@@ -84,7 +84,6 @@
           "selection",
           "sourceLabel",
           "span",
-          "stages",
           "verdictKey",
           "verdicts"
         ]
@@ -192,20 +191,16 @@
           "$",
           "batchDetail",
           "button",
-          "byBatch",
-          "data",
           "div",
           "el",
           "guardControls",
           "icon",
-          "key",
           "link",
           "modelLabel",
           "notice",
           "refresh",
           "showDetail",
           "span",
-          "updateCsrf",
           "verdictLabel",
           "postForm"
         ]
@@ -224,7 +219,6 @@
         "globals": [
           "$",
           "button",
-          "data",
           "displayList",
           "div",
           "el",
@@ -236,7 +230,6 @@
           "reviewModels",
           "showDetail",
           "span",
-          "updateCsrf",
           "postForm"
         ]
       },
@@ -257,20 +250,27 @@
           "canUnblock",
           "conflictModelSelect",
           "conflictPreview",
-          "data",
           "div",
           "el",
           "icon",
-          "key",
           "link",
           "refresh",
           "reviewModels",
           "showDetail",
           "span",
-          "updateCsrf",
           "postForm"
         ]
       },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["src/ui/reasons.js"],
       "linter": {
         "rules": {
           "correctness": {
@@ -284,6 +284,7 @@
       "javascript": {
         "globals": [
           "batchMap",
+          "batchReasons",
           "batchSources",
           "canUnblock",
           "classifyVerdict",
@@ -291,9 +292,13 @@
           "createLoopPanel",
           "data",
           "discardedSource",
+          "formatBatchReason",
+          "formatReleaseReason",
+          "formatReleaseTechnicalDetail",
           "fixingCI",
           "hasCodex",
-          "latestBatches",
+          "legacyBatchMessages",
+          "legacyReleaseMessages",
           "mapReason",
           "matchesRevision",
           "prStateCode",
@@ -301,6 +306,8 @@
           "processingInfo",
           "processingOptions",
           "processingStates",
+          "releaseReasons",
+          "releaseStates",
           "renderTurns",
           "requestedProcessing",
           "resolutionAction",
