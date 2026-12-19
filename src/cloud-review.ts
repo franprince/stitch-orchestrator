@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { reviewAstra } from "./astra-review";
+import { createLimiter, mapWithConcurrency } from "./auto-recovery";
 import { inspectConcurrency } from "./batch-limits";
 import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
@@ -38,12 +39,7 @@ type Context = {
   request: typeof fetch;
   env: Settings;
   save: () => void;
-  beforeSend: () => Promise<void>;
-  stopped?: () => boolean;
-  freshFeedback?: Set<string>;
-};
-export type ReviewsUnchangedOptions = {
-  freshFeedback?: ReadonlySet<string>;
+  beforeSend: (item: Batch["items"][number]) => Promise<void>;
   stopped?: () => boolean;
 };
 
@@ -125,8 +121,13 @@ async function result(api: API, b: CloudBatch, job: Job, task: Task) {
 
 // A restart after the outbound request but before persisting its receipt must
 // never duplicate a mention, validation or integration.
-async function send(ctx: Context, b: CloudBatch, fn: () => Promise<void>) {
-  await ctx.beforeSend();
+async function send(
+  ctx: Context,
+  b: CloudBatch,
+  item: Batch["items"][number],
+  fn: () => Promise<void>,
+) {
+  await ctx.beforeSend(item);
   b.cloud.phase = "sending";
   ctx.save();
   await fn();
@@ -147,13 +148,9 @@ async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefe
     if (job.task) {
       const reply = await result(ctx.api, b, job, job.task);
       if (!reply) return { reply };
-      const feedback = await githubFeedback(ctx.api, item);
-      return { reply, feedback };
+      return { reply };
     }
     return {};
-  }
-  if (job.reviewer !== "codex" && !job.validating) {
-    return { feedback: await githubFeedback(ctx.api, item) };
   }
   if (job.validating) {
     return { validatingReply: await result(ctx.api, b, job, job.validating) };
@@ -163,16 +160,22 @@ async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefe
 
 async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch) {
   const item = b.items.find((i) => i.pr === job.pr && i.head_sha === job.head_sha)!;
-  const key = feedbackKey(item);
   if (!job.primary) {
     if (job.reviewer === "codex") {
       job.feedback = pre?.feedback ?? (await githubFeedback(ctx.api, item));
-      ctx.freshFeedback?.add(key);
+      if (
+        pre?.feedback &&
+        !job.commentId &&
+        job.requestCodex &&
+        job.feedback.verdict === undefined &&
+        !job.feedback.requested
+      )
+        job.feedback = await githubFeedback(ctx.api, item);
       if (job.feedback.requested) throw Error("Cambios solicitados");
       if (job.feedback.verdict === "pending") return;
       if (job.feedback.verdict === undefined) {
         if (job.commentId || !job.requestCodex) return;
-        await send(ctx, b, async () => {
+        await send(ctx, b, item, async () => {
           job.commentId = await requestCodex(ctx.api, job);
         });
         return;
@@ -198,13 +201,13 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
           throw Error("Cambió la propuesta de Astra");
         job.primary = b.astra.proposal;
       } else {
-        await send(ctx, b, async () => {
+        await send(ctx, b, item, async () => {
           job.primary = await reviewAstra(ctx.request, keyValue, plan.evidence, item.paths);
         });
       }
     } else {
       if (!job.task) {
-        await send(ctx, b, async () => {
+        await send(ctx, b, item, async () => {
           job.task = await fire(ctx, b, job, false);
         });
         return;
@@ -222,8 +225,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
   // An existing Codex finding still counts for any primary reviewer.
   // Preserve the primary result while a concurrent GitHub review is running.
   if (job.reviewer !== "codex" && !job.validating) {
-    job.feedback = pre?.feedback ?? (await githubFeedback(ctx.api, item));
-    ctx.freshFeedback?.add(key);
+    job.feedback = await githubFeedback(ctx.api, item);
     if (job.feedback.verdict === "pending") return;
   }
   if (job.feedback.requested || (job.feedback.path && !item.paths.includes(job.feedback.path)))
@@ -244,7 +246,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
   let validation: PrimaryReview["validation"];
   if (primary.verdict === "block" || feedback.verdict === "block" || validateComment) {
     if (!job.validating) {
-      await send(ctx, b, async () => {
+      await send(ctx, b, item, async () => {
         job.validating = await fire(ctx, b, job, true);
       });
       return;
@@ -284,6 +286,9 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
 
 export async function advanceCloud(b: CloudBatch, ctx: Context) {
   if (b.cloud.phase !== "review") throw Error("Envío sin confirmar");
+  const limit = createLimiter(inspectConcurrency);
+  const api = ctx.api;
+  ctx = { ...ctx, api: (path, method, data) => limit(() => api(path, method, data)) };
   const initialized = !b.cloud.jobs.length;
   const prefetched = new Map<string, Prefetch>();
   if (initialized) {
@@ -310,7 +315,6 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
         jobs.push(job);
         const key = feedbackKey(item);
         prefetched.set(key, { source, feedback });
-        ctx.freshFeedback?.add(key);
       }
     }
     // Preflight every route before notifying even the first PR.
@@ -347,9 +351,13 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   return b.items.length === b.primaryReviews.length;
 }
 
-export async function reviewsUnchanged(b: Batch, api: API, options?: ReviewsUnchangedOptions) {
+export async function reviewsUnchanged(
+  b: Batch,
+  api: API,
+  options?: { concurrency?: number; stopped?: () => boolean },
+) {
   if (!b.cloud) return true;
-  const checks: { item: Batch["items"][number]; job: Job; skipCurrent: boolean }[] = [];
+  const checks: { item: Batch["items"][number]; job: Job }[] = [];
   for (const item of b.items) {
     const job = b.cloud.jobs.find((j) => j.pr === item.pr && j.head_sha === item.head_sha);
     if (
@@ -359,38 +367,31 @@ export async function reviewsUnchanged(b: Batch, api: API, options?: ReviewsUnch
       )
     )
       return false;
-    const skipCurrent = Boolean(
-      options?.freshFeedback?.has(feedbackKey(item)) && !job.feedback.requested,
-    );
-    if (skipCurrent && !(b.direct && b.head && b.head !== item.head_sha)) continue;
-    checks.push({ item, job, skipCurrent });
+    checks.push({ item, job });
   }
-  for (let i = 0; i < checks.length; i += inspectConcurrency) {
-    if (options?.stopped?.()) throw Error("Revisión interrumpida");
-    const chunk = checks.slice(i, i + inspectConcurrency);
-    const settled = await Promise.allSettled(
-      chunk.map(async ({ item, job, skipCurrent }) => {
-        if (!skipCurrent) {
-          const current = await githubFeedback(api, item);
-          if (current.requested || current.digest !== job.feedback.digest) return false;
-        }
-        // Keep the primary vote pinned to its input and also check new feedback
-        // on the correction now visible on the same PR.
-        if (b.direct && b.head && b.head !== item.head_sha) {
-          const final = await githubFeedback(api, {
-            pr: item.pr,
-            head_sha: b.head,
-          });
-          if (final.requested || (final.verdict && final.verdict !== "ok")) return false;
-        }
-        return true;
-      }),
-    );
-    if (options?.stopped?.()) throw Error("Revisión interrumpida");
-    for (const entry of settled) {
-      if (entry.status === "rejected") throw entry.reason;
-      if (!entry.value) return false;
+  const concurrency = options?.concurrency ?? inspectConcurrency;
+  const limit = createLimiter(concurrency);
+  const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+  let ok = true;
+  await mapWithConcurrency(checks, concurrency, async ({ item, job }) => {
+    if (!ok) return;
+    if (options?.stopped?.()) throw Error("Orquestador en pausa");
+    const current = await githubFeedback(limitedApi, item);
+    if (current.requested || current.digest !== job.feedback.digest) {
+      ok = false;
+      return;
     }
-  }
-  return true;
+    // Keep the primary vote pinned to its input and also check new feedback
+    // on the correction now visible on the same PR.
+    if (b.direct && b.head && b.head !== item.head_sha) {
+      if (!ok) return;
+      if (options?.stopped?.()) throw Error("Orquestador en pausa");
+      const final = await githubFeedback(limitedApi, {
+        pr: item.pr,
+        head_sha: b.head,
+      });
+      if (final.requested || (final.verdict && final.verdict !== "ok")) ok = false;
+    }
+  });
+  return ok;
 }

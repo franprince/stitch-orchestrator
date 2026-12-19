@@ -892,6 +892,25 @@ test("explicit Sonnet review uses its own routine and existing Codex findings st
   expect(s.posts).toHaveLength(0);
 });
 
+test("a changes request during the Astra call prevents integration", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  const request = s.worker.request;
+  s.worker.request = Object.assign(
+    async (...args: Parameters<typeof fetch>) => {
+      const response = await request(...args);
+      if (String(args[0]).includes("api.openai.com")) s.submit("CHANGES_REQUESTED");
+      return response;
+    },
+    { preconnect: fetch.preconnect },
+  );
+  await s.start();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.calls).toHaveLength(0);
+  expect(s.current().state).toBe("hold");
+});
+
 test("a clean Astra response enters ordinary integration without a second review", async () => {
   const s = sandbox();
   s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
@@ -1041,15 +1060,15 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
     },
   );
 
-  // Launch tick: 6N + 1 = 91 calls (down from 586), single Worker.inputs pass, serialized POSTs.
+  // Launch tick: recheck each target before the serialized POST, keeping the call count linear.
   stage = "launch";
   reset();
   await worker.launch({ repo, base_sha, items });
-  expect(inputsReads).toBe(1);
-  expect(calls).toBe(6 * N + 1);
+  expect(inputsReads).toBe(N + 1);
+  expect(calls).toBe(11 * N + 1);
   expect(posts).toHaveLength(N);
   expect(maxPostInFlight).toBe(1);
-  expect(waves).toBeLessThanOrEqual(30);
+  expect(waves).toBeLessThanOrEqual(6 * N + 30);
   expect(worker.all()[0].state).toBe("awaiting");
 
   // Poll tick: 61 calls in bounded parallel waves (>= 75% wave reduction vs 61).
@@ -1058,27 +1077,27 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
   await worker.step(worker.all()[0]);
   expect(inputsReads).toBe(1);
   expect(calls).toBe(4 * N + 1);
-  expect(waves).toBeLessThanOrEqual(15);
+  expect(waves).toBeLessThanOrEqual(22);
   expect(worker.all()[0].state).toBe("awaiting");
 
-  // Completion tick: reuses in-tick feedback & inputs (<= 61 calls vs 122, >= 75% wave reduction).
+  // Completion must validate the full batch again after collecting remote results.
   stage = "complete";
   reset();
   await worker.step(worker.all()[0]);
-  expect(inputsReads).toBe(1);
-  expect(calls).toBe(4 * N + 1);
-  expect(waves).toBeLessThanOrEqual(15);
+  expect(inputsReads).toBe(2);
+  expect(calls).toBe(8 * N + 2);
+  expect(waves).toBeLessThanOrEqual(45);
   expect(worker.all()[0].primaryReviews).toHaveLength(N);
   expect(routineCalls.map((c) => c.mode)).toEqual(["batch"]);
 });
 
-test("beforeSend aborts remaining outbound sends immediately on mid-tick pause or mode change", async () => {
+test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, mode or base change", async () => {
   const batchItems = [
     { pr: 11, paths: ["src/a.ts"], head_sha: "1".repeat(40), lines: 2 },
     { pr: 12, paths: ["src/b.ts"], head_sha: "2".repeat(40), lines: 2 },
     { pr: 13, paths: ["src/c.ts"], head_sha: "3".repeat(40), lines: 2 },
   ];
-  for (const trigger of ["pause", "mode"] as const) {
+  for (const trigger of ["pause", "mode", "stale"] as const) {
     const s = sandbox(batchItems);
     let inputsReads = 0;
     const baseApi = s.api;
@@ -1090,6 +1109,8 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause o
         if (m === "POST" && p === "issues/11/comments") {
           if (trigger === "pause") {
             s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+          } else if (trigger === "stale") {
+            s.signals.stale = true;
           } else {
             s.env.NIHONGO_RENSHUU_REVIEW_MODE = "cli";
           }
@@ -1097,7 +1118,7 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause o
         return res;
       };
     await s.start();
-    expect(inputsReads).toBe(1);
+    expect(inputsReads).toBe(trigger === "stale" ? 3 : 2);
     expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments"]);
     expect(s.current().state).toBe("hold");
     if (trigger === "pause") {

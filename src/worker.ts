@@ -1313,28 +1313,27 @@ export class Worker {
     };
     const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
     try {
-      let cloudInputs: { failures: SourceFailure[]; sources: Map<number, Proposal> } | undefined;
-      const freshFeedback = new Set<string>();
       if (b.cloud) {
         if (stopped()) return false;
         if (this.controls.elapsed(b.repo, b.started) > 3600000) {
           checkpoint("hold", remoteReviewTimeout);
           return false;
         }
-        const beforeSend = async () => {
+        const beforeSend = async (item?: Item) => {
           if (reviewMode(b.repo, this.env) !== "github" || stopped())
             throw Error("Revisión interrumpida");
+          // Revalidate the target at each dispatch, then the full batch before integration.
+          const target = item ? { ...b, items: [item] } : b;
+          const inputs = await this.inputs(target, api, true, stopped);
+          if (reviewMode(b.repo, this.env) !== "github" || inputs === "stale" || stopped())
+            throw Error("Revisión interrumpida");
+          if (inputs === "waiting") throw superseded;
+          if (this.needsFix(target, inputs.failures)) {
+            this.queueSourceFix(b, checkpoint);
+            throw superseded;
+          }
         };
         await beforeSend();
-        const checked = await this.inputs(b, api, true, stopped);
-        if (reviewMode(b.repo, this.env) !== "github" || checked === "stale" || stopped())
-          throw Error("Revisión interrumpida");
-        if (checked === "waiting") throw superseded;
-        if (this.needsFix(b, checked.failures)) {
-          this.queueSourceFix(b, checkpoint);
-          throw superseded;
-        }
-        cloudInputs = checked;
         if (
           !(await advanceCloud(b as CloudBatch, {
             api,
@@ -1342,7 +1341,6 @@ export class Worker {
             env: this.env,
             beforeSend,
             stopped,
-            freshFeedback,
             save: () => checkpoint("awaiting"),
           }))
         )
@@ -1383,9 +1381,8 @@ export class Worker {
         checkpoint("hold", "Revisión pendiente de comprobación manual.");
         return false;
       }
-      if (!(await reviewsUnchanged(b, api, { freshFeedback, stopped })))
-        throw Error("Cambió la revisión");
-      const inputs = cloudInputs ?? (await this.inputs(b, api, true, stopped));
+      if (!(await reviewsUnchanged(b, api, { stopped }))) throw Error("Cambió la revisión");
+      const inputs = await this.inputs(b, api, true, stopped);
       if (inputs === "stale") {
         checkpoint("hold", "Inputs changed", { code: "inputs_changed" });
         return false;
