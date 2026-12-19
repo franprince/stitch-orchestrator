@@ -415,6 +415,34 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
       preliminary: preliminaryWith(row.preliminary, baselineLimits.get(row.repo)),
     };
   });
+  const baselineStamps = panel.metrics
+    .stamps()
+    .filter((r) => prRepos.includes(r.repo));
+  const baselineRecordedSync = new Map(
+    panel.metrics
+      .syncStatuses()
+      .filter((r) => prRepos.includes(r.repo))
+      .map((r) => [r.repo, r]),
+  );
+  const baselineSync = prRepos.map((repo) => {
+    const rec = baselineRecordedSync.get(repo);
+    const fetchedStamp = baselineStamps.find((s) => s.repo === repo)?.stamp ?? null;
+    if (worker.controls.stopped(repo)) {
+      return {
+        repo,
+        state: "paused" as const,
+        stamp: fetchedStamp,
+        error: null,
+      };
+    }
+    if (rec && rec.state !== "paused") return rec;
+    return {
+      repo,
+      state: "ok" as const,
+      stamp: fetchedStamp,
+      error: null,
+    };
+  });
   const baselineSnapshot = {
     prRepos,
     rows: baselineRows,
@@ -427,8 +455,12 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     loopRepos: panel.loops?.repos ?? [],
     loopCapacity: panel.loops?.capacity(),
     onboarding: panel.onboarding,
-    stamps: panel.metrics.stamps().filter((r) => prRepos.includes(r.repo)),
-    worker: publicStatus(panel.lastTick),
+    stamps: baselineStamps,
+    sync: baselineSync,
+    worker: publicStatus(panel.lastTick, {
+      configured: panel.configured,
+      paused: worker.controls.stopped("*"),
+    }),
     repos: enabledRepos,
     publish: ["nihongo-renshuu"],
     releases: baselineReleases,

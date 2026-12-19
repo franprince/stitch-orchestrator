@@ -829,6 +829,80 @@ test("OAuth login state is stateless across >1000 requests and rejects tampered 
   expect((await send("/data")).status).toBe(200);
 });
 
+test("metrics sync records ok, paused, and sanitized error outcomes in dashboard snapshots", async () => {
+  const { panel, send, login } = setup();
+  await login();
+  const okFetch = (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [],
+          },
+        },
+      },
+    })) as unknown as typeof fetch;
+
+  await panel.metrics.sync(repo, okFetch);
+  await panel.metrics.sync("spoty-stats", okFetch, () => true);
+
+  let data = await (await send("/data")).json();
+  expect(data.stamps.map((s: any) => s.repo)).toEqual([repo]);
+  expect(data.sync).toEqual([
+    expect.objectContaining({ repo, state: "ok", error: null }),
+    expect.objectContaining({ repo: "spoty-stats", state: "ok", stamp: null }),
+  ]);
+
+  const failHttp = (async () =>
+    new Response("secret ghp_1234567890", { status: 502 })) as unknown as typeof fetch;
+  await expect(panel.metrics.sync(repo, failHttp)).rejects.toThrow("GitHub metrics 502");
+
+  const failGraphql = (async () =>
+    Response.json({
+      errors: [{ message: "Bearer ghp_secret query PRs stack trace" }],
+    })) as unknown as typeof fetch;
+  await expect(panel.metrics.sync("spoty-stats", failGraphql)).rejects.toThrow(
+    "GraphQL metrics unavailable",
+  );
+
+  data = await (await send("/data")).json();
+  expect(data.sync).toEqual([
+    expect.objectContaining({ repo, state: "error", error: "HTTP 502" }),
+    expect.objectContaining({
+      repo: "spoty-stats",
+      state: "error",
+      error: "Error de GraphQL",
+    }),
+  ]);
+  expect(JSON.stringify(data.sync)).not.toContain("ghp_");
+  expect(JSON.stringify(data.sync)).not.toContain("query PRs");
+
+  // Pausing spoty-stats immediately reports paused in snapshot without touching nihongo-renshuu
+  const { csrf, quota } = data;
+  await send("/worker", {
+    csrf,
+    scope: "spoty-stats",
+    action: "stop",
+    revision: String(quota.revision),
+  });
+  data = await (await send("/data")).json();
+  expect(data.sync).toEqual([
+    expect.objectContaining({ repo, state: "error", error: "HTTP 502" }),
+    expect.objectContaining({ repo: "spoty-stats", state: "paused", error: null }),
+  ]);
+
+  // Global pause sets worker.state = "paused" and healthy = true even without a recent tick
+  await send("/worker", {
+    csrf: data.csrf,
+    scope: "*",
+    action: "stop",
+    revision: String(data.quota.revision),
+  });
+  data = await (await send("/data")).json();
+  expect(data.worker).toMatchObject({ healthy: true, state: "paused" });
+});
+
 test("snapshot serializes structured batch, release, and onboarding reasons", () => {
   const { panel } = setup();
   panel.worker.save(

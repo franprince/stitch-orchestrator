@@ -62,6 +62,14 @@ h1 { font-size: 31px; letter-spacing: -.047em }
 #refresh .icon { width: 15px; height: 15px }
 #refresh:hover, #refresh[aria-busy] { color: white }
 #refresh.stale-sync { color: var(--orange) }
+#refresh.sync-error {
+  color: var(--orange);
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--orange) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--orange) 28%, transparent);
+}
+#refresh.sync-error:hover { background: color-mix(in srgb, var(--orange) 16%, transparent); color: var(--orange) }
 #refresh[aria-busy] .icon { animation: spin .55s linear }
 .hero .actions { gap: 12px }
 .picker { max-width: min(38vw, 300px); position: relative; background: #222236ea; border-color: #47475f; gap: 9px; font-weight: 500 }
@@ -285,7 +293,9 @@ dialog .review-action { margin-top: 16px }
 #projects { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px }
 #projects .release-row:only-child { grid-column: 1 / -1 }
 .release-row { padding: 13px; min-width: 0; width: 100%; background: var(--inset); border: 1px solid var(--line); border-radius: 10px; justify-content: space-between; text-align: left; gap: 6px }
+.release-badges { margin-left: auto; gap: 6px; flex-wrap: wrap; justify-content: flex-end }
 .release-row .badge { margin-left: auto }
+.release-row .release-badges .badge { margin-left: 0 }
 .release-row > .icon { color: var(--muted); width: 15px }
 .release-row .project-info span { font-size: 11px }
 button.release-row:hover { background: #1c1e2d; border-color: #41405a }
@@ -446,6 +456,20 @@ code { color: #c9b7ff; font-size: .98em }
 .fields dt, .guide dd { color: var(--muted) }
 .fields dd { text-align: right }
 .fields dd a { justify-content: flex-end }
+.sync-list { display: grid; gap: 8px; margin-top: 12px }
+.sync-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--inset);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  gap: 8px;
+}
+.sync-item .dot { color: var(--accent) }
+.sync-item strong { color: var(--text); font-weight: 560 }
+.sync-item .sync-detail { margin-left: auto; color: var(--soft); text-align: right }
+.sync-item.pink { border-color: color-mix(in srgb, var(--pink) 35%, var(--border)) }
+.sync-item.pink .sync-detail { color: var(--pink) }
 .related { display: flex; margin-top: 16px }
 .input-pr { padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--inset); margin-top: 8px; font-size: 13px }
 .input-pr span { display: block; margin-top: 6px; font-size: 12px }
