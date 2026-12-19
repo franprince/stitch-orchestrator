@@ -259,7 +259,7 @@ test("Asaichi needs a successful main smoke run on the merge SHA", async () => {
     ["success", "done"],
     ["skipped", "monitoring"],
     ["failure", "failed"],
-  ]) {
+  ] as const) {
     const res = await monitor({ ...x, repo: "asaichi-coffee" }, async () => ({
       workflow_runs: [
         { ...run, path: ".github/workflows/checks.yml" },
