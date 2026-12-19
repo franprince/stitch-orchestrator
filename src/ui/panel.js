@@ -142,12 +142,6 @@ const reviewModels = {
   terra: "Terra",
   fable: "Fable",
 };
-function fixingCI(batch) {
-  return (
-    batch?.state === "awaiting" &&
-    (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"))
-  );
-}
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
@@ -238,7 +232,6 @@ function classification(item) {
   }
   return chip;
 }
-const hasCodex = (item) => item?.codexReview || item?.reviewAction?.status === "sent";
 function modelName(batch, item) {
   if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
@@ -287,23 +280,7 @@ function modelLabel(batch, item) {
   return label;
 }
 function verdictKey(batch, item) {
-  if (batch?.astra === "manual") return "manual";
-  if (!batch && item?.codexReview === "RUNNING") return "pending";
-  if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview))
-    return "ok";
-  if (fixingCI(batch)) return "fixing";
-  if (
-    batch?.state === "retryQueued" ||
-    batch?.reason?.code === "ci_failed_twice" ||
-    batch?.message === "CI failed twice" ||
-    batch?.message?.startsWith("CI failed twice · ")
-  )
-    return "failed";
-  const key =
-    (batch?.cli || batch?.cloud) && item
-      ? item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown")
-      : batch?.verdict;
-  return Object.hasOwn(verdicts, key) ? key : "unknown";
+  return classifyVerdict(batch, item, data.repos, verdicts);
 }
 function verdictLabel(batch, item) {
   if (!batch && item && outsideWorker(item.repo)) {
@@ -349,7 +326,6 @@ function githubReview(r) {
   if (r.codexReview && !r.githubReviewed) return "Sin review formal";
   return r.githubReviewed ? "Revisado sin decisión registrada" : "Sin revisión registrada";
 }
-const matchesRevision = (i, sha) => i.sha === sha || (i.finalSha && i.finalSha === sha);
 const itemFor = (b, r) =>
   b ? b.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r;
 const releaseStates = {
@@ -763,8 +739,9 @@ function join(count) {
   return edge;
 }
 function sourceLabel(item) {
-  const changed = Boolean(item.currentSha && !matchesRevision(item, item.currentSha));
-  return { changed, label: changed ? "Versión anterior" : item.title || item.sha.slice(0, 7) };
+  const changed = Boolean(item?.currentSha && !matchesRevision(item, item.currentSha));
+  const fallback = item?.sha ? item.sha.slice(0, 7) : item?.pr != null ? "#" + item.pr : "";
+  return { changed, label: changed ? "Versión anterior" : item?.title || fallback };
 }
 function source(batch, item) {
   const { changed, label } = sourceLabel(item);
@@ -780,7 +757,8 @@ function source(batch, item) {
   a.classList.add("source");
   if (changed) a.classList.add("stale");
   if (conflict) a.classList.add("conflict");
-  a.title = (conflict ? "Con conflictos · " : "") + label + " · " + item.sha.slice(0, 7) + " ↗";
+  const sha = item.sha ? " · " + item.sha.slice(0, 7) : "";
+  a.title = (conflict ? "Con conflictos · " : "") + label + sha + " ↗";
   return a;
 }
 function nodeStatus(status) {
@@ -866,11 +844,15 @@ function batchRow(b) {
   );
   return bindRowClick(row, more);
 }
+const prStates = {
+  merged: ["Integrado", "green", "merged"],
+  closed: ["Cerrado", "muted", "closed"],
+  conflict: ["Con conflictos", "orange", "conflict"],
+  draft: ["Borrador", "muted", "draft"],
+  open: ["Abierto", "purple", "open"],
+};
 function prState(r) {
-  if (r.integrated) return ["Integrado", "green", "merged"];
-  if (r.state !== "OPEN") return ["Cerrado", "muted", "closed"];
-  if (r.conflict) return ["Con conflictos", "orange", "conflict"];
-  return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
+  return prStates[prStateCode(r)];
 }
 const exclusionLabels = {
   "restricted-paths": "Ruta restringida",
@@ -1564,13 +1546,14 @@ function renderBatchDetail(detail) {
   for (const item of b.items) {
     const current = Boolean(item.currentSha && matchesRevision(item, item.currentSha));
     const sourceName = "#" + item.pr + (current && item.title ? " · " + item.title : "");
+    const sha = item.sha ? item.sha.slice(0, 7) : "";
     const info = div(
       "input-pr",
       link(b.repo, item.pr, sourceName, icon("external")),
       classification(item),
       span(
         "muted",
-        item.sha.slice(0, 7) + " · " + item.files + " " + plural(item.files, "archivo", "archivos"),
+        (sha ? sha + " · " : "") + item.files + " " + plural(item.files, "archivo", "archivos"),
       ),
     );
     if (item.primary) info.append(span("input-reasons", cliDescription(item.primary)));
@@ -1734,70 +1717,92 @@ async function fetchDetail(url, onSuccess, onError) {
   const controller = new AbortController();
   detailAbort = controller;
   const seq = ++detailSeq;
+  let detail = null;
   try {
     const res = await fetchDashboard(url, { signal: controller.signal });
     if (!res) return;
     if (!res.ok) throw Error();
-    const detail = await res.json();
-    if (seq !== detailSeq) return;
-    onSuccess(detail);
+    detail = await res.json();
   } catch (err) {
     if (err?.name === "AbortError" || seq !== detailSeq) return;
     onError(err);
+    return;
   } finally {
     if (detailAbort === controller) detailAbort = null;
   }
+  if (seq === detailSeq) onSuccess(detail);
 }
 async function batchDetail(batchOrId) {
   const id = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
-  await fetchDetail("/dashboard/batch?" + new URLSearchParams({ id }), renderBatchDetail, () => {
-    if (typeof batchOrId === "object" && batchOrId?.items) {
-      renderBatchDetail({ batch: batchOrId, recoveryNext: {} });
-    } else {
-      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
+  const render = (detail) => {
+    try {
+      renderBatchDetail(detail);
+    } catch {
+      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo mostrar el detalle del lote."));
     }
+  };
+  await fetchDetail("/dashboard/batch?" + new URLSearchParams({ id }), render, () => {
+    if (typeof batchOrId === "object" && batchOrId?.items)
+      render({ batch: batchOrId, recoveryNext: {} });
+    else
+      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
   });
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
+  const labelNode = span("", label);
+  const feedback = el("p", "orange");
+  feedback.setAttribute("role", "alert");
   const send = button(
     "text-link",
     label,
     async () => {
-      send.disabled = true;
-      send.textContent = "Comprobando el lote…";
+      const guard = guardControls([send]);
+      let restore = true;
+      feedback.textContent = "";
+      labelNode.textContent = "Comprobando el lote…";
       try {
         const res = await postForm(
           "/dashboard/retry-ci",
           { batch: b.id, head: b.retryHead },
           { timeoutMs: 45000, staleStatuses: [409] },
         );
-        if (res.reloaded) return;
+        if (res.reloaded) {
+          restore = false;
+          return;
+        }
         if (res.stale) {
-          send.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
+          feedback.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
           return;
         }
         const { result } = res.data;
         if (result === "refused") {
-          send.textContent =
+          feedback.textContent =
             "GitHub rechazó el pedido. Revisá los permisos y el cupo antes de reintentar.";
           return;
         }
+        restore = false;
         delete b.retryHead;
         if (send.isConnected) $("detail").close();
         if (result === "sent") notice("Reintento solicitado en GitHub para el PR #" + b.pr + ".");
         else notice("Envío sin confirmar. Revisá Actions antes de volver a intentar.", true);
         void refresh();
       } catch {
-        send.textContent = "Sin confirmación. Revisá Actions y actualizá el panel.";
+        feedback.textContent = "Sin confirmación. Revisá Actions y actualizá el panel.";
+      } finally {
+        if (restore) {
+          labelNode.textContent = label;
+          guard.release();
+        }
       }
     },
     icon("play"),
-    label,
+    labelNode,
   );
   return div(
     "input-pr",
     send,
+    feedback,
     el(
       "p",
       "muted",
@@ -1828,25 +1833,90 @@ async function postForm(url, fields, options = {}) {
   const {
     timeoutMs = 15000,
     reloadOn403 = true,
+    reloadOn401 = reloadOn403,
     staleStatuses = [],
     autoRotateCsrf = true,
+    returnOnSessionExpired = false,
   } = options;
-  const body = new URLSearchParams(fields);
-  body.set("csrf", data.csrf);
-  const res = await fetch(url, {
-    method: "POST",
-    body,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (reloadOn403 && res.status === 403) {
-    location.reload();
-    return { reloaded: true };
+  const result = await sendMutation(url, fields, { timeoutMs, staleStatuses });
+  if (result.outcome === "session_expired") {
+    if (returnOnSessionExpired) {
+      return { sessionExpired: true, status: result.status, data: result.data };
+    }
+    if (reloadOn401) {
+      if (typeof location.replace === "function") location.replace("/dashboard");
+      else location.reload();
+      return { reloaded: true };
+    }
+    throw Error("session_expired");
   }
-  if (staleStatuses.includes(res.status)) return { status: res.status, stale: true };
-  if (!res.ok) throw Error();
-  const payload = await res.json();
-  if (autoRotateCsrf && payload?.csrf) updateCsrf(payload.csrf);
-  return { ok: true, data: payload };
+  if (result.outcome === "csrf_mismatch" || result.status === 403) {
+    if (reloadOn403) {
+      location.reload();
+      return { reloaded: true };
+    }
+    throw Error(result.outcome);
+  }
+  if (result.outcome === "stale") return { status: result.status, stale: true };
+  if (result.outcome !== "ok") throw Error();
+  if (autoRotateCsrf && result.data?.csrf) updateCsrf(result.data.csrf);
+  return { ok: true, data: result.data };
+}
+async function sendMutation(url, fields, options = {}) {
+  const { timeoutMs = 15000, staleStatuses = [], includeCsrf = true } = options;
+  const body = new URLSearchParams(fields);
+  if (includeCsrf) body.set("csrf", data.csrf);
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const isJson = res.headers?.get?.("content-type")?.includes("application/json");
+    let payload = null;
+    if (isJson || res.ok) {
+      try {
+        payload = await res.json();
+      } catch {
+        if (res.ok) return { outcome: "network_error", status: res.status, data: null };
+      }
+    }
+    if (res.status === 401 || payload?.code === "session_expired") {
+      return { outcome: "session_expired", status: res.status, data: payload };
+    }
+    if (res.status === 403 && payload?.code === "csrf_mismatch") {
+      return { outcome: "csrf_mismatch", status: res.status, data: payload };
+    }
+    if (staleStatuses.includes(res.status)) {
+      return { outcome: "stale", status: res.status, data: payload };
+    }
+    if (res.ok) {
+      return { outcome: "ok", status: res.status, data: payload };
+    }
+    return { outcome: "network_error", status: res.status, data: payload };
+  } catch {
+    return { outcome: "network_error", status: 0, data: null };
+  }
+}
+function guardControls(controls) {
+  const list = [...controls];
+  const previous = list.map((control) => control.disabled);
+  for (const control of list) control.disabled = true;
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      list.forEach((control, index) => {
+        control.disabled = previous[index];
+      });
+    },
+  };
 }
 function mergeAction(r) {
   const action = button(
@@ -3090,32 +3160,62 @@ async function submitMutation(form, submitter, kind) {
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
+  const sentCsrf = body.get("csrf") ?? data.csrf;
   const controls = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
-  const previous = controls.map((control) => control.disabled);
   const revision = ++mutationRevision;
   const dialog = releaseDialog;
   const currentRelease = () => $("modal").open && releaseDialog === dialog;
   let refreshedModal = false;
   form.dataset.busy = "1";
-  for (const control of controls) control.disabled = true;
+  const guard = guardControls(controls);
   try {
-    const res = await fetchDashboard(form.getAttribute("action"), {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body,
-      signal: AbortSignal.timeout(15000),
+    const result = await sendMutation(form.getAttribute("action"), body, {
+      timeoutMs: 15000,
+      staleStatuses: [400, 409],
+      includeCsrf: false,
     });
-    if (!res) return;
-    const payload = res.headers.get("content-type")?.includes("application/json")
-      ? await res.json()
-      : null;
-    if (revision !== mutationRevision || data.csrf !== body.get("csrf")) {
+    if (result.outcome === "session_expired") {
+      location.replace("/dashboard");
+      return;
+    }
+    if (revision !== mutationRevision || data.csrf !== sentCsrf) {
       pendingRefresh = true;
       return;
     }
+    if (result.outcome === "csrf_mismatch") {
+      const snapRes = await fetch("/dashboard/data", {
+        cache: "no-store",
+        signal: AbortSignal.timeout(15000),
+      });
+      if (snapRes.status === 401) {
+        location.replace("/dashboard");
+        return;
+      }
+      if (!snapRes.ok) throw Error();
+      const fresh = await snapRes.json();
+      if (revision !== mutationRevision) {
+        pendingRefresh = true;
+        return;
+      }
+      if (kind === "worker") loopPanel.invalidate();
+      data = fresh;
+      lastPayload = JSON.stringify(data);
+      updateCsrf(data.csrf);
+      display();
+      const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
+      notice(message, true);
+      if (kind === "worker" && form.isConnected && $("detail").open) {
+        healthDetail({ message, bad: true });
+      }
+      if (kind === "release" && currentRelease()) {
+        restoreReleaseTarget(body.get("repo"));
+        refreshedModal = true;
+        $("warning").textContent = message;
+      }
+      return;
+    }
+    if (result.outcome === "network_error" && result.status === 0) throw Error();
+    const payload = result.data;
     if (payload?.snapshot) {
       if (kind === "worker") loopPanel.invalidate();
       data = payload.snapshot;
@@ -3126,7 +3226,8 @@ async function submitMutation(form, submitter, kind) {
     if (kind === "worker") {
       const feedback = workerFeedback(
         payload?.result,
-        payload?.error || (res.ok ? "" : "No se pudieron guardar los cambios. Intentá de nuevo."),
+        payload?.error ||
+          (result.outcome === "ok" ? "" : "No se pudieron guardar los cambios. Intentá de nuevo."),
       );
       if (feedback) notice(feedback.message, feedback.bad);
       if (form.isConnected && $("detail").open) healthDetail(feedback);
@@ -3157,9 +3258,7 @@ async function submitMutation(form, submitter, kind) {
   } finally {
     delete form.dataset.busy;
     if (form.isConnected && !refreshedModal && (kind === "worker" || currentRelease())) {
-      controls.forEach((control, index) => {
-        control.disabled = previous[index];
-      });
+      guard.release();
     }
   }
 }

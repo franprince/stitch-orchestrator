@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import {
+  batchDetailData,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
@@ -379,7 +380,9 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
 });
 
 test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(uiText("batch-map.js") + "\nreturn latestBatches;")();
+  const latestBatches = new Function(
+    uiText("classification.js") + "\n" + uiText("batch-map.js") + "\nreturn latestBatches;",
+  )();
   const one = { pr: 226, sha: "one" };
   const two = { pr: 227, sha: "two" };
   const history = [
@@ -2090,6 +2093,7 @@ test("panel formatters localize all structured reasons, legacy English rows, and
   expect(legacyHttp.text).not.toContain("HTTP 404");
 });
 
+const classificationSource = uiText("classification.js");
 const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
 const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
@@ -2284,7 +2288,8 @@ function createPanelHarness(
     "setTimeout",
     "clearTimeout",
     "setInterval",
-    `${batchMapSource}
+    `${classificationSource}
+    ${batchMapSource}
     ${loopsSource}
     ${processingSource}
     ${resolutionSource}
@@ -2330,6 +2335,11 @@ function createPanelHarness(
       return Response.json(
         queryBatches(allBatches, allRows, u.searchParams, initialData.stopped ?? []),
       );
+    }
+    if (u.pathname === "/dashboard/batch") {
+      const id = u.searchParams.get("id") ?? "";
+      const detail = batchDetailData(id, allBatches, allRows);
+      return detail ? Response.json(detail) : new Response("Not found", { status: 404 });
     }
     if (u.pathname === "/dashboard/prs") {
       return Response.json(queryPRs(allRows, allBatches, u.searchParams, enabledRepos));
@@ -3721,6 +3731,207 @@ test("the orchestrator can resolve conflicts while remaining outside automated b
   expect(panel.publish).not.toContain(ownRepo);
 });
 
+test("fetchDashboard enforces no-store, redirects on 401, and returns raw responses otherwise", async () => {
+  const calls: Array<{ url: string; init: any }> = [];
+  let status = 200;
+  const initial = sampleSnapshot({ loopRepos: [repo] });
+  const h = createPanelHarness(initial, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ ok: status === 200, error: "bad" }), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const okRes = await h.api.fetchDashboard("/dashboard/data", { method: "GET" });
+  expect(okRes).not.toBeNull();
+  expect(okRes.status).toBe(200);
+  expect(calls.at(-1)).toEqual({
+    url: "/dashboard/data",
+    init: { cache: "no-store", method: "GET" },
+  });
+  expect(h.replaces).toEqual([]);
+
+  status = 409;
+  const errRes = await h.api.fetchDashboard("/dashboard/release", { method: "POST" });
+  expect(errRes).not.toBeNull();
+  expect(errRes.status).toBe(409);
+  expect(await errRes.json()).toEqual({ ok: false, error: "bad" });
+  expect(h.replaces).toEqual([]);
+
+  status = 401;
+  const unauth = await h.api.fetchDashboard("/dashboard/data");
+  expect(unauth).toBeNull();
+  expect(h.replaces).toEqual(["/dashboard"]);
+
+  // createLoopPanel().load delegates to fetchDashboard and redirects on 401.
+  await h.api.loopPanel.load();
+  expect(calls.at(-1)?.url).toBe("/dashboard/loops");
+  expect(calls.at(-1)?.init?.cache).toBe("no-store");
+  expect(h.replaces).toEqual(["/dashboard", "/dashboard"]);
+});
+
+test("fetchDetail aborts prior requests, ignores AbortError, guards stale sequences, and cleans up", async () => {
+  const signals: AbortSignal[] = [];
+  const resolvers: Array<(res: Response) => void> = [];
+  const rejecters: Array<(err: unknown) => void> = [];
+  const h = createPanelHarness(sampleSnapshot(), {
+    fetchImpl: (_url, init) => {
+      signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        resolvers.push(resolve);
+        rejecters.push(reject);
+      });
+    },
+  });
+
+  const successes: any[] = [];
+  const errors: any[] = [];
+  const first = h.api.fetchDetail(
+    "/dashboard/batch?id=1",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  expect(signals).toHaveLength(1);
+  expect(signals[0]!.aborted).toBeFalse();
+  expect(h.api.getDetailAbort()).not.toBeNull();
+
+  // Starting a second request aborts the first and supersedes its sequence.
+  const second = h.api.fetchDetail(
+    "/dashboard/batch?id=2",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  expect(signals).toHaveLength(2);
+  expect(signals[0]!.aborted).toBeTrue();
+  expect(signals[1]!.aborted).toBeFalse();
+
+  // AbortError on the first request is ignored and must not clear the second controller.
+  const abortErr = new Error("aborted");
+  abortErr.name = "AbortError";
+  rejecters[0]!(abortErr);
+  await first;
+  expect(errors).toEqual([]);
+  expect(h.api.getDetailAbort()).not.toBeNull();
+
+  // Resolving the second request invokes onSuccess and clears detailAbort in finally.
+  resolvers[1]!(Response.json({ id: "2" }));
+  await second;
+  expect(successes).toEqual([{ id: "2" }]);
+  expect(h.api.getDetailAbort()).toBeNull();
+
+  // Closing #detail increments detailSeq and aborts the active request so a late response is ignored.
+  const third = h.api.fetchDetail(
+    "/dashboard/batch?id=3",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  h.elements.get("detail").onclose();
+  expect(signals[2]!.aborted).toBeTrue();
+  expect(h.api.getDetailAbort()).toBeNull();
+  resolvers[2]!(Response.json({ id: "3" }));
+  await third;
+  expect(successes).toEqual([{ id: "2" }]);
+  expect(errors).toEqual([]);
+
+  // Non-ok response invokes onError; 401 redirects without invoking onError.
+  const fourth = h.api.fetchDetail(
+    "/dashboard/batch?id=4",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  resolvers[3]!(new Response("fail", { status: 500 }));
+  await fourth;
+  expect(errors).toHaveLength(1);
+  expect(h.api.getDetailAbort()).toBeNull();
+
+  const fifth = h.api.fetchDetail(
+    "/dashboard/batch?id=5",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  resolvers[4]!(new Response("unauthorized", { status: 401 }));
+  await fifth;
+  expect(h.replaces).toEqual(["/dashboard"]);
+  expect(errors).toHaveLength(1);
+  expect(h.api.getDetailAbort()).toBeNull();
+});
+
+test("modalRetryForm builds modal-footer form with csrf, fields, close action, submit disable, and hint", () => {
+  const h = createPanelHarness(sampleSnapshot({ csrf: "tok-123" }));
+  const detail = h.elements.get("detail");
+  detail.open = true;
+
+  const enabledForm = h.api.modalRetryForm({
+    action: "/dashboard/batch-recover",
+    fields: [["id", "batch-42"]],
+    label: "Reintentar lote",
+    disabled: false,
+    title: "",
+    hint: "Hint normal",
+  });
+  expect(enabledForm.tagName).toBe("FORM");
+  expect(enabledForm.className).toBe("modal-footer");
+  expect(enabledForm.method).toBe("post");
+  expect(enabledForm.action).toBe("/dashboard/batch-recover");
+  const inputs = enabledForm.children.filter((c: any) => c.tagName === "INPUT");
+  expect(inputs.map((i: any) => [i.type, i.name, i.value])).toEqual([
+    ["hidden", "csrf", "tok-123"],
+    ["hidden", "id", "batch-42"],
+  ]);
+  const actions = enabledForm.children.find((c: any) => c.className === "dialog-actions flex");
+  const [closeBtn, retryBtn] = actions.children;
+  expect(closeBtn.children).toEqual(["Cerrar"]);
+  expect(closeBtn.type).toBe("button");
+  closeBtn.onclick();
+  expect(detail.open).toBeFalse();
+  expect(retryBtn.children).toEqual(["Reintentar lote"]);
+  expect(retryBtn.type).toBe("submit");
+  expect(retryBtn.disabled).toBeFalse();
+  expect(retryBtn.title).toBe("");
+  enabledForm.onsubmit();
+  expect(retryBtn.disabled).toBeTrue();
+  const hint = enabledForm.children.find((c: any) => c.tagName === "P");
+  expect(hint.className).toBe("footer-hint");
+  expect(hint.children).toEqual(["Hint normal"]);
+
+  const disabledForm = h.api.modalRetryForm({
+    action: "/dashboard/release",
+    fields: [
+      ["repo", repo],
+      ["confirm", repo],
+    ],
+    label: "Reintentar release",
+    disabled: true,
+    title: "Proyecto en pausa",
+    hint: "En pausa",
+  });
+  const disabledActions = disabledForm.children.find(
+    (c: any) => c.className === "dialog-actions flex",
+  );
+  const disabledRetry = disabledActions.children[1];
+  expect(disabledRetry.disabled).toBeTrue();
+  expect(disabledRetry.title).toBe("Proyecto en pausa");
+  const disabledHint = disabledForm.children.find((c: any) => c.tagName === "P");
+  expect(disabledHint.className).toBe("footer-hint orange");
+  expect(disabledHint.children).toEqual(["En pausa"]);
+});
+
+test("releaseNotes keeps inline login link on 401 without redirecting via location.replace", async () => {
+  const h = createPanelHarness(sampleSnapshot(), {
+    fetchImpl: async () => new Response("unauthorized", { status: 401 }),
+  });
+  const target = h.document.createElement("div");
+  await h.api.releaseNotes({ repo, version: "1.2.3", main: "main", sha: "deadbeef" }, target);
+  expect(h.replaces).toEqual([]);
+  const link = target.children.find((c: any) => c.tagName === "A");
+  expect(link).toBeDefined();
+  expect(link.href).toBe("/dashboard/login");
+  expect(link.children).toEqual(["Iniciar sesión"]);
+});
+
 test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuses, and CSRF rotation", async () => {
   const source = uiText("panel.js");
   const start = source.indexOf("function updateCsrf(");
@@ -4233,6 +4444,223 @@ test("large unblock selections are counted on list reads and loaded only on requ
   expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
 });
 
+function collectNodes(root: any, predicate: (node: any) => boolean): any[] {
+  const found: any[] = [];
+  const visit = (node: any) => {
+    if (!node || typeof node !== "object") return;
+    if (predicate(node)) found.push(node);
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(root);
+  return found;
+}
+
+function collectText(node: any): string {
+  if (typeof node === "string") return node;
+  if (!node || typeof node !== "object") return "";
+  return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
+}
+
+test("batchDetail opens modal for both batch object and batch ID with titled, untitled, missing-sha, and stale items", async () => {
+  const now = Date.now();
+  const rows = [
+    {
+      repo,
+      num: 101,
+      sha: "aaaa1112222",
+      title: "Add kanji practice filter",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 102,
+      sha: "bbbb2223333",
+      title: "",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 103,
+      sha: "newsha999",
+      title: "Updated PR title",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+  ];
+  const batches = [
+    {
+      id: "batch-modal",
+      repo,
+      state: "checking",
+      attempt: 1,
+      started: now - 3600000,
+      pr: 201,
+      verdict: "ok",
+      review: { model: "sonnet", reasons: [], lines: 90, files: 5 },
+      items: [
+        {
+          pr: 101,
+          sha: "aaaa1112222",
+          files: 2,
+          classification: { level: "standard", reasons: [], lines: 40 },
+        },
+        {
+          pr: 102,
+          sha: "bbbb2223333",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 103,
+          sha: "oldsha111",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 104,
+          sha: "abc",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+        {
+          pr: 105,
+          sha: "",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+      ],
+    },
+  ];
+  const snapshot = sampleSnapshot({ rows, batches });
+  const h = createPanelHarness(snapshot);
+
+  // Batch object entry point
+  await h.api.batchDetail(snapshot.batches[0]);
+  expect(h.elements.get("detail").open).toBeTrue();
+  const mapButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(mapButtons).toHaveLength(5);
+  expect(mapButtons[0].title).toBe("Add kanji practice filter");
+  expect(mapButtons[1].title).toBe("bbbb222");
+  expect(mapButtons[2].title).toBe("Versión anterior");
+  expect(mapButtons[2].className).toContain("stale");
+  expect(mapButtons[3].title).toBe("abc");
+  expect(mapButtons[4].title).toBe("#105");
+  // Clicking the missing-sha map item should not throw
+  mapButtons[4].click();
+
+  // Batch ID string entry point
+  h.elements.get("detail").close();
+  await h.api.batchDetail("batch-modal");
+  expect(h.elements.get("detail").open).toBeTrue();
+  const idButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(idButtons.map((b) => b.title)).toEqual([
+    "Add kanji practice filter",
+    "bbbb222",
+    "Versión anterior",
+    "abc",
+    "#105",
+  ]);
+});
+
+test("batchDetail falls back to local batch on fetch failure and isolates render errors", async () => {
+  const snapshot = sampleSnapshot();
+
+  // 1. Network/500 failure with batch object falls back to local batch summary
+  const fallbackHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => new Response("Internal Server Error", { status: 500 }),
+  });
+  await fallbackHarness.api.batchDetail(snapshot.batches[0]);
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  const fallbackButtons = collectNodes(
+    fallbackHarness.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(fallbackButtons).toHaveLength(1);
+  expect(fallbackButtons[0].title).toBe("Add kanji practice filter");
+
+  // 2. Network/500 failure with batch ID string shows load error
+  fallbackHarness.elements.get("detail").close();
+  await fallbackHarness.api.batchDetail("batch-1");
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(fallbackHarness.elements.get("detail-content"))).toContain(
+    "No se pudo cargar el detalle del lote.",
+  );
+
+  // 3. HTTP 200 with malformed payload isolates renderBatchDetail failure without re-invoking it
+  const renderErrHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => Response.json({ batch: { id: "batch-1", repo }, recoveryNext: {} }),
+  });
+  await renderErrHarness.api.batchDetail(snapshot.batches[0]);
+  expect(renderErrHarness.elements.get("detail").open).toBeTrue();
+  const renderErrText = collectText(renderErrHarness.elements.get("detail-content"));
+  expect(renderErrText).toContain("No se pudo mostrar el detalle del lote.");
+  expect(renderErrText).not.toContain("No se pudo cargar el detalle del lote.");
+
+  // 4. Aborted/superseded request stays silent
+  let resolveFirst!: (res: Response) => void;
+  let calls = 0;
+  const abortHarness = createPanelHarness(snapshot, {
+    fetchImpl: async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveFirst = resolve;
+          init?.signal?.addEventListener?.("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return Response.json(batchDetailData("batch-1", snapshot._allBatches, snapshot._allRows));
+    },
+  });
+  const first = abortHarness.api.batchDetail("missing-batch");
+  const second = abortHarness.api.batchDetail("batch-1");
+  await second;
+  resolveFirst(new Response("error", { status: 500 }));
+  await first;
+  expect(abortHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(abortHarness.elements.get("detail-content"))).toContain(
+    "Add kanji practice filter",
+  );
+});
+
 test("dashboardPage renders #batch-capacity closed by default and places #unblock in .toolbar", () => {
   const { panel } = setup();
   const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
@@ -4319,203 +4747,481 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   expect(blockedPill.getAttribute("aria-pressed")).toBe("true");
 });
 
-test("fetchDashboard enforces no-store, redirects on 401, and returns raw responses otherwise", async () => {
-  const calls: Array<{ url: string; init: any }> = [];
-  let status = 200;
-  const initial = sampleSnapshot({ loopRepos: [repo] });
-  const h = createPanelHarness(initial, {
-    fetchImpl: async (url, init) => {
-      calls.push({ url, init });
-      return new Response(JSON.stringify({ ok: status === 200, error: "bad" }), {
-        status,
-        headers: { "content-type": "application/json" },
-      });
-    },
+test("JSON 401 and 403 responses include structured error codes while preserving HTML fallbacks", async () => {
+  const { send, login } = setup();
+  const acceptJson = { accept: "application/json" };
+
+  // Invalid origin returns 403 JSON with code: invalid_origin
+  const badOrigin = await send(
+    "/worker",
+    { action: "pause", revision: "0" },
+    "https://evil.example",
+    acceptJson,
+  );
+  expect(badOrigin.status).toBe(403);
+  expect(await badOrigin.json()).toMatchObject({ code: "invalid_origin" });
+
+  // Missing/expired session returns 401 JSON with code: session_expired
+  const expired = await send("/worker", { action: "pause", revision: "0" }, origin, acceptJson);
+  expect(expired.status).toBe(401);
+  expect(await expired.json()).toEqual({
+    error: "Sesión vencida.",
+    code: "session_expired",
   });
 
-  const okRes = await h.api.fetchDashboard("/dashboard/data", { method: "GET" });
-  expect(okRes).not.toBeNull();
-  expect(okRes.status).toBe(200);
-  expect(calls.at(-1)).toEqual({
-    url: "/dashboard/data",
-    init: { cache: "no-store", method: "GET" },
-  });
-  expect(h.replaces).toEqual([]);
+  // Non-JSON missing session still returns 403 HTML errorPage fallback
+  const htmlExpired = await send("/worker", { action: "pause", revision: "0" }, origin);
+  expect(htmlExpired.status).toBe(403);
+  expect(htmlExpired.headers.get("content-type")).toContain("text/html");
+  expect(await htmlExpired.text()).toContain("Tu sesión venció");
 
-  status = 409;
-  const errRes = await h.api.fetchDashboard("/dashboard/release", { method: "POST" });
-  expect(errRes).not.toBeNull();
-  expect(errRes.status).toBe(409);
-  expect(await errRes.json()).toEqual({ ok: false, error: "bad" });
-  expect(h.replaces).toEqual([]);
-
-  status = 401;
-  const unauth = await h.api.fetchDashboard("/dashboard/data");
-  expect(unauth).toBeNull();
-  expect(h.replaces).toEqual(["/dashboard"]);
-
-  // createLoopPanel().load delegates to fetchDashboard and redirects on 401.
-  await h.api.loopPanel.load();
-  expect(calls.at(-1)?.url).toBe("/dashboard/loops");
-  expect(calls.at(-1)?.init?.cache).toBe("no-store");
-  expect(h.replaces).toEqual(["/dashboard", "/dashboard"]);
+  // Wrong CSRF returns 403 JSON with code: csrf_mismatch
+  await login();
+  const badCsrf = await send(
+    "/worker",
+    { action: "pause", revision: "0", csrf: "stale-token" },
+    origin,
+    acceptJson,
+  );
+  expect(badCsrf.status).toBe(403);
+  expect(await badCsrf.json()).toMatchObject({ code: "csrf_mismatch" });
 });
 
-test("fetchDetail aborts prior requests, ignores AbortError, guards stale sequences, and cleans up", async () => {
-  const signals: AbortSignal[] = [];
-  const resolvers: Array<(res: Response) => void> = [];
-  const rejecters: Array<(err: unknown) => void> = [];
-  const h = createPanelHarness(sampleSnapshot(), {
-    fetchImpl: (_url, init) => {
-      signals.push(init.signal);
-      return new Promise<Response>((resolve, reject) => {
-        resolvers.push(resolve);
-        rejecters.push(reject);
-      });
+test("sendMutation always sends Accept: application/json and classifies outcomes", async () => {
+  const source = uiText("panel.js");
+  const slice = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const data = { csrf: "tok-0" };
+  const headersSeen: Record<string, string>[] = [];
+  let nextResponse: () => Response | Promise<Response> = () =>
+    Response.json({ result: "ok", csrf: "tok-1" });
+
+  const { sendMutation } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    `${slice}
+    return { sendMutation };`,
+  )(
+    data,
+    { querySelectorAll: () => [] },
+    { reload: () => {}, replace: () => {} },
+    async (_url: string, init: { headers?: Record<string, string> }) => {
+      headersSeen.push(init.headers ?? {});
+      return nextResponse();
     },
+  );
+
+  expect(await sendMutation("/dashboard/resolve", { action: "observe" })).toMatchObject({
+    outcome: "ok",
+    status: 200,
+    data: { result: "ok", csrf: "tok-1" },
+  });
+  expect(headersSeen[0].Accept).toBe("application/json");
+
+  nextResponse = () => new Response("", { status: 409 });
+  expect(
+    await sendMutation("/dashboard/resolve", { action: "observe" }, { staleStatuses: [409] }),
+  ).toMatchObject({ outcome: "stale", status: 409 });
+
+  nextResponse = () =>
+    Response.json({ error: "stale csrf", code: "csrf_mismatch" }, { status: 403 });
+  expect(await sendMutation("/dashboard/worker", { action: "pause" })).toMatchObject({
+    outcome: "csrf_mismatch",
+    status: 403,
   });
 
-  const successes: any[] = [];
-  const errors: any[] = [];
-  const first = h.api.fetchDetail(
-    "/dashboard/batch?id=1",
-    (d: any) => successes.push(d),
-    (e: any) => errors.push(e),
-  );
-  expect(signals).toHaveLength(1);
-  expect(signals[0]!.aborted).toBeFalse();
-  expect(h.api.getDetailAbort()).not.toBeNull();
+  nextResponse = () =>
+    Response.json({ error: "Sesión vencida.", code: "session_expired" }, { status: 401 });
+  expect(await sendMutation("/dashboard/worker", { action: "pause" })).toMatchObject({
+    outcome: "session_expired",
+    status: 401,
+  });
 
-  // Starting a second request aborts the first and supersedes its sequence.
-  const second = h.api.fetchDetail(
-    "/dashboard/batch?id=2",
-    (d: any) => successes.push(d),
-    (e: any) => errors.push(e),
-  );
-  expect(signals).toHaveLength(2);
-  expect(signals[0]!.aborted).toBeTrue();
-  expect(signals[1]!.aborted).toBeFalse();
-
-  // AbortError on the first request is ignored and must not clear the second controller.
-  const abortErr = new Error("aborted");
-  abortErr.name = "AbortError";
-  rejecters[0]!(abortErr);
-  await first;
-  expect(errors).toEqual([]);
-  expect(h.api.getDetailAbort()).not.toBeNull();
-
-  // Resolving the second request invokes onSuccess and clears detailAbort in finally.
-  resolvers[1]!(Response.json({ id: "2" }));
-  await second;
-  expect(successes).toEqual([{ id: "2" }]);
-  expect(h.api.getDetailAbort()).toBeNull();
-
-  // Closing #detail increments detailSeq and aborts the active request so a late response is ignored.
-  const third = h.api.fetchDetail(
-    "/dashboard/batch?id=3",
-    (d: any) => successes.push(d),
-    (e: any) => errors.push(e),
-  );
-  h.elements.get("detail").onclose();
-  expect(signals[2]!.aborted).toBeTrue();
-  expect(h.api.getDetailAbort()).toBeNull();
-  resolvers[2]!(Response.json({ id: "3" }));
-  await third;
-  expect(successes).toEqual([{ id: "2" }]);
-  expect(errors).toEqual([]);
-
-  // Non-ok response invokes onError; 401 redirects without invoking onError.
-  const fourth = h.api.fetchDetail(
-    "/dashboard/batch?id=4",
-    (d: any) => successes.push(d),
-    (e: any) => errors.push(e),
-  );
-  resolvers[3]!(new Response("fail", { status: 500 }));
-  await fourth;
-  expect(errors).toHaveLength(1);
-  expect(h.api.getDetailAbort()).toBeNull();
-
-  const fifth = h.api.fetchDetail(
-    "/dashboard/batch?id=5",
-    (d: any) => successes.push(d),
-    (e: any) => errors.push(e),
-  );
-  resolvers[4]!(new Response("unauthorized", { status: 401 }));
-  await fifth;
-  expect(h.replaces).toEqual(["/dashboard"]);
-  expect(errors).toHaveLength(1);
-  expect(h.api.getDetailAbort()).toBeNull();
+  nextResponse = () => Promise.reject(new Error("offline"));
+  expect(await sendMutation("/dashboard/worker", { action: "pause" })).toMatchObject({
+    outcome: "network_error",
+    status: 0,
+  });
 });
 
-test("modalRetryForm builds modal-footer form with csrf, fields, close action, submit disable, and hint", () => {
-  const h = createPanelHarness(sampleSnapshot({ csrf: "tok-123" }));
-  const detail = h.elements.get("detail");
-  detail.open = true;
+test("resolutionDialog restores Cancelar and eligible controls after stale and network errors while preserving consent gating", async () => {
+  const source = uiText("panel.js");
+  const helpers = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const makeNode = (tag: string, className = "", text = "") => {
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: text,
+      disabled: false,
+      checked: false,
+      isConnected: true,
+      children: [] as any[],
+      attrs: new Map<string, string>(),
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      },
+      append(...items: any[]) {
+        for (const item of items) {
+          if (typeof item === "string") this.textContent += item;
+          else if (item) this.children.push(item);
+        }
+      },
+      querySelectorAll(sel: string) {
+        const tags = sel.split(",").map((s) => s.trim().toUpperCase());
+        const out: any[] = [];
+        const walk = (n: any) => {
+          for (const c of n.children || []) {
+            if (tags.includes(c.tagName)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  };
+  let shownPanel: any = null;
+  let nextResponse: () => Promise<Response> = async () => new Response("", { status: 409 });
 
-  const enabledForm = h.api.modalRetryForm({
-    action: "/dashboard/batch-recover",
-    fields: [["id", "batch-42"]],
-    label: "Reintentar lote",
-    disabled: false,
-    title: "",
-    hint: "Hint normal",
-  });
-  expect(enabledForm.tagName).toBe("FORM");
-  expect(enabledForm.className).toBe("modal-footer");
-  expect(enabledForm.method).toBe("post");
-  expect(enabledForm.action).toBe("/dashboard/batch-recover");
-  const inputs = enabledForm.children.filter((c: any) => c.tagName === "INPUT");
-  expect(inputs.map((i: any) => [i.type, i.name, i.value])).toEqual([
-    ["hidden", "csrf", "tok-123"],
-    ["hidden", "id", "batch-42"],
-  ]);
-  const actions = enabledForm.children.find((c: any) => c.className === "dialog-actions flex");
-  const [closeBtn, retryBtn] = actions.children;
-  expect(closeBtn.children).toEqual(["Cerrar"]);
-  expect(closeBtn.type).toBe("button");
-  closeBtn.onclick();
-  expect(detail.open).toBeFalse();
-  expect(retryBtn.children).toEqual(["Reintentar lote"]);
-  expect(retryBtn.type).toBe("submit");
-  expect(retryBtn.disabled).toBeFalse();
-  expect(retryBtn.title).toBe("");
-  enabledForm.onsubmit();
-  expect(retryBtn.disabled).toBeTrue();
-  const hint = enabledForm.children.find((c: any) => c.tagName === "P");
-  expect(hint.className).toBe("footer-hint");
-  expect(hint.children).toEqual(["Hint normal"]);
+  const { resolutionDialog } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "link",
+    "icon",
+    "notice",
+    "refresh",
+    "showDetail",
+    `${helpers}
+    ${uiText("resolution.js")}
+    return { resolutionDialog };`,
+  )(
+    { csrf: "tok-0" },
+    { querySelectorAll: () => [] },
+    { reload: () => {}, replace: () => {} },
+    () => nextResponse(),
+    () => ({ open: true, close: () => {} }),
+    (tag: string, cls = "", ...kids: any[]) => {
+      const n = makeNode(tag, cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("div", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("span", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls: string, label: string, onclick: () => any, ...kids: any[]) => {
+      const n = makeNode("button", cls);
+      n.ariaLabel = label;
+      n.onclick = onclick;
+      n.append(...kids);
+      return n;
+    },
+    () => makeNode("a"),
+    () => makeNode("svg"),
+    () => {},
+    async () => {},
+    (_title: string, panel: any) => {
+      shownPanel = panel;
+    },
+  );
 
-  const disabledForm = h.api.modalRetryForm({
-    action: "/dashboard/release",
-    fields: [
+  const pr = {
+    repo,
+    num: 42,
+    sha: "a".repeat(40),
+    title: "Fix",
+    resolution: { status: "blocked", batch: "b1", astra: "", stopped: false },
+  };
+
+  // Consent-gated Astra dialog: unchecked submit stays disabled, Cancelar re-enables after stale
+  resolutionDialog(pr, "astra");
+  const controls = shownPanel.querySelectorAll("button,input");
+  const consent = controls.find((c: any) => c.tagName === "INPUT");
+  const cancel = controls.find((c: any) => c.ariaLabel === "Cancelar");
+  const submit = controls.find((c: any) => c.ariaLabel === "Encolar con Astra");
+  expect(submit.disabled).toBeTrue();
+  expect(cancel.disabled).toBeFalse();
+
+  // Trigger stale (409) while consent is unchecked -> submit stays disabled, Cancelar re-enables
+  await submit.onclick();
+  expect(cancel.disabled).toBeFalse();
+  expect(consent.disabled).toBeFalse();
+  expect(submit.disabled).toBeTrue();
+
+  // Check consent -> submit enables; trigger network error -> all 3 restore to enabled
+  consent.checked = true;
+  consent.onchange();
+  expect(submit.disabled).toBeFalse();
+  nextResponse = () => Promise.reject(new Error("network"));
+  await submit.onclick();
+  expect(cancel.disabled).toBeFalse();
+  expect(consent.disabled).toBeFalse();
+  expect(submit.disabled).toBeFalse();
+});
+
+test("ciRetryButton restores label and enabled state and renders errors in a separate alert element", async () => {
+  const source = uiText("panel.js");
+  const ciSlice = source.slice(
+    source.indexOf("function ciRetryButton("),
+    source.indexOf("function batchLink("),
+  );
+  const helpers = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const makeNode = (tag: string, className = "") => {
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: "",
+      disabled: false,
+      isConnected: true,
+      children: [] as any[],
+      attrs: new Map<string, string>(),
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      },
+      append(...items: any[]) {
+        for (const item of items) {
+          if (typeof item === "string") this.textContent += item;
+          else if (item) this.children.push(item);
+        }
+      },
+    };
+    return node;
+  };
+  let nextResponse: () => Promise<Response> = async () => new Response("", { status: 409 });
+
+  const { ciRetryButton } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "icon",
+    "notice",
+    "refresh",
+    `${helpers}
+    ${ciSlice}
+    return { ciRetryButton };`,
+  )(
+    { csrf: "tok-0" },
+    { querySelectorAll: () => [] },
+    { reload: () => {}, replace: () => {} },
+    () => nextResponse(),
+    () => ({ open: true, close: () => {} }),
+    (tag: string, cls = "", ...kids: any[]) => {
+      const n = makeNode(tag, cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("div", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("span", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls: string, label: string, onclick: () => any, ...kids: any[]) => {
+      const n = makeNode("button", cls);
+      n.ariaLabel = label;
+      n.onclick = onclick;
+      n.append(...kids);
+      return n;
+    },
+    () => makeNode("svg"),
+    () => {},
+    async () => {},
+  );
+
+  const container = ciRetryButton({ id: "b1", pr: 7, retryHead: "a".repeat(40) });
+  const sendBtn = container.children[0];
+  const labelNode = sendBtn.children[1];
+  const alertEl = container.children[1];
+  expect(alertEl.attrs.get("role")).toBe("alert");
+  expect(labelNode.textContent).toBe("Reintentar CI");
+
+  // 1. Stale (409)
+  await sendBtn.onclick();
+  expect(sendBtn.disabled).toBeFalse();
+  expect(labelNode.textContent).toBe("Reintentar CI");
+  expect(alertEl.textContent).toContain("El lote cambió");
+
+  // 2. Refused
+  nextResponse = async () => Response.json({ result: "refused", csrf: "tok-1" });
+  await sendBtn.onclick();
+  expect(sendBtn.disabled).toBeFalse();
+  expect(labelNode.textContent).toBe("Reintentar CI");
+  expect(alertEl.textContent).toContain("GitHub rechazó el pedido");
+
+  // 3. Network error (catch)
+  nextResponse = () => Promise.reject(new Error("timeout"));
+  await sendBtn.onclick();
+  expect(sendBtn.disabled).toBeFalse();
+  expect(labelNode.textContent).toBe("Reintentar CI");
+  expect(alertEl.textContent).toContain("Sin confirmación");
+});
+
+test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /dashboard/release via /dashboard/data", async () => {
+  const source = uiText("panel.js");
+  const helpers = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const submitSlice = source.slice(
+    source.indexOf("function workerFeedback("),
+    source.indexOf("let lastPayload ="),
+  );
+  const csrfInputs = [{ value: "stale-csrf" }];
+  const notices: { message: string; bad: boolean }[] = [];
+  const warningEl = { textContent: "" };
+  const modalEl = { open: true, close: () => (modalEl.open = false) };
+  const detailEl = { open: true };
+  let healthFeedback: any = null;
+  let restoredRepo = "";
+  let freshCsrf = "fresh-csrf-1";
+  const postedCsrfs: string[] = [];
+
+  const env = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    "FormData",
+    "$",
+    "notice",
+    "display",
+    "healthDetail",
+    "restoreReleaseTarget",
+    "loopPanel",
+    `
+    let lastPayload = JSON.stringify(data);
+    let pendingRefresh = false;
+    ${helpers}
+    ${submitSlice}
+    return { submitMutation, getData: () => data };
+    `,
+  )(
+    { csrf: "stale-csrf", quota: { revision: 0, paused: false } },
+    { querySelectorAll: () => csrfInputs },
+    { replace: () => {}, reload: () => {} },
+    async (url: string, init?: { method?: string; body?: URLSearchParams }) => {
+      if (url === "/dashboard/data") {
+        return Response.json({ csrf: freshCsrf, quota: { revision: 0, paused: false } });
+      }
+      const sent = init?.body?.get("csrf") ?? "";
+      postedCsrfs.push(sent);
+      if (sent !== freshCsrf) {
+        return Response.json(
+          { error: "La sesión cambió.", code: "csrf_mismatch" },
+          { status: 403 },
+        );
+      }
+      if (url === "/dashboard/worker") {
+        return Response.json({
+          result: "save",
+          snapshot: { csrf: freshCsrf, quota: { revision: 1, paused: false } },
+        });
+      }
+      return Response.json({
+        result: "queued",
+        snapshot: { csrf: freshCsrf, quota: { revision: 1, paused: false } },
+      });
+    },
+    class FakeFormData {
+      private entries: [string, string][];
+      constructor(form: { fields: () => [string, string][] }) {
+        this.entries = form.fields();
+      }
+      [Symbol.iterator]() {
+        return this.entries[Symbol.iterator]();
+      }
+    },
+    (id: string) => (id === "modal" ? modalEl : id === "detail" ? detailEl : warningEl),
+    (message: string, bad = false) => notices.push({ message, bad }),
+    () => {},
+    (fb: any) => {
+      healthFeedback = fb;
+    },
+    (r: string) => {
+      restoredRepo = r;
+    },
+    { invalidate: () => {} },
+  );
+
+  // 1. /dashboard/worker hits 403 csrf_mismatch -> fetches /dashboard/data -> updates data.csrf -> next submit succeeds
+  const workerBtn = { disabled: false };
+  const workerForm = {
+    dataset: {} as Record<string, string>,
+    isConnected: true,
+    getAttribute: () => "/dashboard/worker",
+    querySelectorAll: () => [workerBtn],
+    fields: (): [string, string][] => [
+      ["action", "save"],
+      ["revision", "0"],
+      ["csrf", csrfInputs[0].value],
+    ],
+  };
+  await env.submitMutation(workerForm, workerBtn, "worker");
+  expect(env.getData().csrf).toBe("fresh-csrf-1");
+  expect(csrfInputs[0].value).toBe("fresh-csrf-1");
+  expect(workerBtn.disabled).toBeFalse();
+  expect(healthFeedback?.bad).toBeTrue();
+
+  await env.submitMutation(workerForm, workerBtn, "worker");
+  expect(postedCsrfs).toEqual(["stale-csrf", "fresh-csrf-1"]);
+  expect(env.getData().quota.revision).toBe(1);
+
+  // 2. /dashboard/release hits 403 csrf_mismatch -> fetches /dashboard/data -> updates data.csrf -> next submit succeeds
+  freshCsrf = "fresh-csrf-2";
+  const releaseBtn = { disabled: false };
+  const releaseForm = {
+    dataset: {} as Record<string, string>,
+    isConnected: true,
+    getAttribute: () => "/dashboard/release",
+    querySelectorAll: () => [releaseBtn],
+    fields: (): [string, string][] => [
       ["repo", repo],
       ["confirm", repo],
+      ["csrf", csrfInputs[0].value],
     ],
-    label: "Reintentar release",
-    disabled: true,
-    title: "Proyecto en pausa",
-    hint: "En pausa",
-  });
-  const disabledActions = disabledForm.children.find(
-    (c: any) => c.className === "dialog-actions flex",
-  );
-  const disabledRetry = disabledActions.children[1];
-  expect(disabledRetry.disabled).toBeTrue();
-  expect(disabledRetry.title).toBe("Proyecto en pausa");
-  const disabledHint = disabledForm.children.find((c: any) => c.tagName === "P");
-  expect(disabledHint.className).toBe("footer-hint orange");
-  expect(disabledHint.children).toEqual(["En pausa"]);
-});
+  };
+  await env.submitMutation(releaseForm, releaseBtn, "release");
+  expect(env.getData().csrf).toBe("fresh-csrf-2");
+  expect(csrfInputs[0].value).toBe("fresh-csrf-2");
+  expect(restoredRepo).toBe(repo);
+  expect(warningEl.textContent).toContain("La sesión se actualizó");
 
-test("releaseNotes keeps inline login link on 401 without redirecting via location.replace", async () => {
-  const h = createPanelHarness(sampleSnapshot(), {
-    fetchImpl: async () => new Response("unauthorized", { status: 401 }),
-  });
-  const target = h.document.createElement("div");
-  await h.api.releaseNotes({ repo, version: "1.2.3", main: "main", sha: "deadbeef" }, target);
-  expect(h.replaces).toEqual([]);
-  const link = target.children.find((c: any) => c.tagName === "A");
-  expect(link).toBeDefined();
-  expect(link.href).toBe("/dashboard/login");
-  expect(link.children).toEqual(["Iniciar sesión"]);
+  await env.submitMutation(releaseForm, releaseBtn, "release");
+  expect(postedCsrfs).toEqual(["stale-csrf", "fresh-csrf-1", "fresh-csrf-1", "fresh-csrf-2"]);
+  expect(modalEl.open).toBeFalse();
+  expect(notices.at(-1)?.bad).toBeFalse();
 });
