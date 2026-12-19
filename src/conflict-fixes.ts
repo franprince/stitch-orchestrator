@@ -24,10 +24,15 @@ const key = ({ repo, num, sha }: Target) => repo + "/" + num + "/" + sha;
 // ref update on restart. Status polling is read-only.
 export class ConflictFixes {
   private jobs = new Map<string, Job>();
+  private _revision = 0;
   client = conflictAPI;
   prepare = prepareConflict;
   apply = applyConflict;
   constructor(private worker: Worker) {}
+
+  get revision() {
+    return this._revision;
+  }
 
   status(target: Target) {
     const job = this.jobs.get(key(target));
@@ -59,18 +64,24 @@ export class ConflictFixes {
         result: "preparing",
       };
       this.jobs.set(k, job);
+      this._revision++;
       const id = job.id;
       setTimeout(() => {
-        if (this.jobs.get(k)?.id === id) this.jobs.delete(k);
+        if (this.jobs.get(k)?.id === id) {
+          this.jobs.delete(k);
+          this._revision++;
+        }
       }, 15 * 60_000).unref();
     } else if (action === "apply" || action === "discard") {
       if (job?.result !== "proposed" || form.get("id") !== job.id) return { result: "stale" };
       if (action === "discard") {
         this.jobs.delete(k);
+        this._revision++;
         return { result: "ready" };
       }
       if (form.get("confirm") !== "branch") return { result: "invalid" };
       job.result = "applying";
+      this._revision++;
     } else return { result: "invalid" };
     void this.run(target, job, () => this.jobs.get(k) === job && authorized());
     return this.status(target);
@@ -93,11 +104,13 @@ export class ConflictFixes {
           authorized,
         );
         job.result = "proposed";
+        this._revision++;
       } else {
         const proposal = job.proposal!;
         delete job.proposal;
         job.commit = await this.apply(api, target, proposal);
         job.result = job.commit ? "applied" : "unknown";
+        this._revision++;
       }
     } catch (error) {
       job.result = "error";
@@ -105,6 +118,7 @@ export class ConflictFixes {
         error instanceof ConflictError
           ? error.message
           : "No se pudo verificar la operación con GitHub. Actualizá el panel antes de volver a intentarlo.";
+      this._revision++;
     }
   }
 }
