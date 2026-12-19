@@ -53,21 +53,33 @@ function createLoopPanel() {
     $("loop-search").value = "";
   }
 
+  let generation = 0;
+  function invalidate() {
+    generation++;
+    board = loading = undefined;
+    error = "";
+    clearTimeout(timer);
+  }
+
   async function load() {
     if (loading) return loading;
     if (saving || !data.loopRepos.length) return;
     clearTimeout(timer);
+    const request = generation;
     loading = (async () => {
       try {
         const res = await fetch("/dashboard/loops", { cache: "no-store", signal: AbortSignal.timeout(15000) });
         if (res.status === 401) return location.replace("/dashboard");
         if (!res.ok) throw Error();
-        board = await res.json();
+        const fresh = await res.json();
+        if (request !== generation) return;
+        board = fresh;
         error = "";
       } catch {
+        if (request !== generation) return;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
       } finally {
-        loading = undefined;
+        if (request === generation) loading = undefined;
       }
     })();
     return loading;
@@ -88,21 +100,20 @@ function createLoopPanel() {
       saving = send.disabled = true;
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
-      body.set("csrf", data.csrf);
       body.set("revision", rev);
       body.set("confirm", confirm);
       try {
-        const r = await fetch("/dashboard/loops", { method: "POST", body, signal: AbortSignal.timeout(15000) });
-        if (r.status === 403) return location.reload();
-        if (r.status === 409 || r.status === 400) {
+        const r = await postForm("/dashboard/loops", body, {
+          timeoutMs: 15000,
+          staleStatuses: [400, 409],
+        });
+        if (r.reloaded) return;
+        if (r.stale) {
           feedback.textContent =
             "Cambió la selección o la configuración. Cerrá esta ventana y actualizá el panel.";
           return;
         }
-        if (!r.ok) throw Error();
-        const result = await r.json();
-        data.csrf = result.csrf;
-        for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = data.csrf;
+        const result = r.data;
         board = result.board;
         picks.clear();
         if (form.isConnected) $("detail").close();
@@ -536,5 +547,5 @@ function createLoopPanel() {
     page++;
     display();
   };
-  return { display, load, reset };
+  return { display, load, reset, invalidate };
 }

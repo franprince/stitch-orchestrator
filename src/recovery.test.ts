@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Worker, type Batch, resultError } from "./worker";
 import { Queue } from "./queue";
 import { verifyTest } from "./recovery";
+import { blockedReview, reviewVerdict } from "./review-report";
 const repo = "nihongo-renshuu";
 const proof = {
   path: "src/theme.test.tsx",
@@ -39,6 +40,8 @@ function setup() {
   const api = async (path: string) => {
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("commits/")) return original;
+    if (path.startsWith("git/trees/"))
+      return { tree: [{ path: proof.path, sha: proof.source, type: "blob", mode: "100644", size: 12 }] };
     if (path.startsWith("contents/"))
       return {
         type: "file",
@@ -117,9 +120,89 @@ test("no waiver for missing production code, wrong session or explicit block", a
     "abc ok",
     "abc blocked",
   );
-  await w.recover(b, proof);
+  const blocked = await w.recover(b, proof);
+  expect(blocked.ok).toBeFalse();
+  expect(blocked.code).toBe("invalid-result");
+  expect(blocked.reason).toContain("bloqueó");
   expect(b.state).toBe("hold");
   expect(resultError(b, original)).toContain("bloqueó");
   b.session = "cse_wrong";
   expect(resultError(b, original)).toContain("sesión");
+});
+test("recover returns explicit Spanish reasons for precondition failures and ok on valid proof", async () => {
+  const { w, b } = setup();
+  const ok = await w.recover(b, proof);
+  expect(ok).toEqual({ ok: true, code: "requeued" });
+  const notHold = await w.recover(b, proof);
+  expect(notHold.ok).toBeFalse();
+  expect(notHold.code).toBe("not-hold");
+  expect(notHold.reason).toContain("en pausa");
+  b.state = "hold";
+  b.pr = 99;
+  const hasPr = await w.recover(b, proof);
+  expect(hasPr).toMatchObject({ ok: false, code: "has-pr" });
+  expect(hasPr.reason).toContain("PR de integración");
+});
+
+test("recovery and reviewVerdict use structured reason codes while keeping legacy fallback", async () => {
+  const { w, b } = setup();
+  // Structured reason code works even without matching legacy message text
+  w.save(b, "hold", "", {
+    code: "missing_files",
+    params: { paths: [proof.path] },
+  });
+  await w.recover(b, proof);
+  expect(b.state).toBe("requeued");
+  expect(b.reason).toEqual({
+    code: "requeued_equivalent_test",
+    params: { path: proof.path },
+  });
+
+  // Non-recoverable structured reason is rejected even if message looks legacy
+  const { w: w2, b: b2 } = setup();
+  w2.save(b2, "hold", "Blocked or unexpected result", {
+    code: "review_blocked",
+  });
+  await w2.recover(b2, proof);
+  expect(b2.state).toBe("hold");
+
+  // reviewVerdict checks structured reason code first and falls back to legacy message
+  expect(
+    reviewVerdict({
+      ...b2,
+      reviewVerdict: undefined,
+      message: "",
+      reason: { code: "review_blocked" },
+    }),
+  ).toBe("blocked");
+  expect(
+    reviewVerdict({
+      ...b2,
+      reviewVerdict: undefined,
+      reason: undefined,
+      message: blockedReview,
+    }),
+  ).toBe("blocked");
+});
+
+test("dashboard recovery uses the verified identical blob without an operator proof", async () => {
+  const { w, b, state } = setup();
+  state.base = proof.source;
+  expect(await w.recover(b)).toEqual({ ok: true, code: "requeued" });
+  expect(w.findById(b.id)?.reason).toEqual({
+    code: "requeued_equivalent_test", params: { path: proof.path },
+  });
+});
+
+test("recovery cannot overwrite a superseding decision, expired session or pause during verification", async () => {
+  for (const change of ["replace", "logout", "pause"]) {
+    const { w, b } = setup();
+    let signedIn = true;
+    const pending = w.recover(b, proof, () => signedIn);
+    if (change === "replace") w.save({ ...b }, "superseded");
+    if (change === "logout") signedIn = false;
+    if (change === "pause") w.controls.change(new URLSearchParams({ action: "stop", scope: repo, revision: "0" }), [repo], [repo]);
+    expect((await pending).ok).toBeFalse();
+    expect(w.findById(b.id)?.state).toBe(change === "replace" ? "superseded" : "hold");
+  }
 });

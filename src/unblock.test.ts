@@ -10,6 +10,11 @@ import { Worker } from "./worker";
 const repo = "spoty-stats";
 const origin = "https://stitch.franprince.dev";
 const sha = (n: number) => n.toString(16).padStart(40, "0");
+const panelSource = uiText("panel.js");
+const postFormSource = panelSource.slice(
+  panelSource.indexOf("async function postForm("),
+  panelSource.indexOf("function mergeAction("),
+);
 
 function fixture(manual: number[] = []) {
   const writes: number[] = [];
@@ -79,6 +84,7 @@ function fixture(manual: number[] = []) {
     const openPR = (r) => r.state === "OPEN" && !r.integrated;
     const reviewModels = { astra: "Astra" };
     const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
     ${uiText("unblock.js")}
     ${uiText("batch-map.js")}
     return { canUnblock, unblockTask, runUnblock, latestBatches };
@@ -163,7 +169,7 @@ test("bulk status returns the scope failure for that PR without sending its code
   expect(calls).toContain("status/11");
   expect(calls.slice(1).every((call) => call === "status/11")).toBeTrue();
   expect(reads).toEqual([
-    "GET pulls/11/reviews?per_page=100", "GET pulls/11", "GET branches/develop",
+    "GET pulls/11/reviews?per_page=100&page=1", "GET pulls/11", "GET branches/develop",
     `GET compare/${sha(1)}...${sha(11)}?per_page=1`,
   ]);
 });
@@ -172,7 +178,9 @@ test("closing two review blockers removes only confirmed sources from the map, r
   const { panel, writes, client, run, task } = fixture();
   await run([task(12, "discard"), task(14, "discard")]);
   expect(writes).toEqual([12, 14]);
-  const { rows, batches } = panel.snapshot("");
+  const { rows: visible, batches } = panel.snapshot("");
+  expect(visible.map(r => r.num).sort()).toEqual([11, 13]);
+  const rows = panel.listPRs(new URLSearchParams()).items;
   expect(rows.filter((r) => r.state === "CLOSED").map((r) => r.num).sort()).toEqual([12, 14]);
   expect(rows.filter(client.canUnblock).map((r) => r.num).sort()).toEqual([11, 13]);
   const older = { ...batches[0], id: "old", recovery: undefined };
@@ -251,7 +259,12 @@ test("a confirmed individual blocker can fix a conflict unless its recovery is a
 test("a lost write receipt stops further sends and never retries a close", async () => {
   const { task } = fixture();
   const calls: string[] = [];
-  const run = new Function("data", "fetch", uiText("unblock.js") + "\nreturn runUnblock;")(
+  const run = new Function("data", "fetch", `
+    const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
+    ${uiText("unblock.js")}
+    return runUnblock;
+  `)(
     { csrf: "initial" },
     async (_: string, { body }: { body: URLSearchParams }) => {
       calls.push(body.get("action")!);

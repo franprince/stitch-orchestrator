@@ -5,10 +5,13 @@ export type API = (
   method?: string,
   body?: object,
 ) => Promise<any>;
+const repoPath = (repo: Repo, path: string) =>
+  "repos/" + fullName(repo) + (path ? "/" + path : "");
+
 export function github(repo: Repo): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo))
     throw Error("Unknown repo");
-  return repository(repo, fetch);
+  return repository(repo);
 }
 
 export const codexCommand = "@codex review";
@@ -44,6 +47,10 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
       method === "GET" &&
       (path === "branches/develop" ||
         path === pull + "/reviews?per_page=100" ||
+        (path.startsWith(pull + "/reviews?per_page=100&page=") &&
+          /^[1-9]\d*$/.test(
+            path.slice((pull + "/reviews?per_page=100&page=").length),
+          )) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
         /^git\/(commits|blobs)\/[a-f0-9]{40}$/.test(path) ||
         /^git\/trees\/[a-f0-9]{40}\?recursive=1$/.test(path))
@@ -66,7 +73,7 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
 
 // Never register the worker's own repository as a general-purpose target.
 // This client can read one PR and post only the fixed review command.
-export function orchestratorReviewAPI(pr: number, request = fetch): API {
+export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   if (!Number.isSafeInteger(pr) || pr < 1) throw Error("Invalid PR");
   const api = repository(ownRepo, request);
   const comments = "issues/" + pr + "/comments";
@@ -114,14 +121,12 @@ export class GitHubError extends Error {
   }
 }
 
-function repository(repo: Repo, request: typeof fetch): API {
+function repository(repo: Repo, request?: typeof fetch): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
-    const res = await request(
-      "https://api.github.com/repos/" +
-        fullName(repo) +
-        (path ? "/" + path : ""),
+    const res = await (request ?? fetch)(
+      "https://api.github.com/" + repoPath(repo, path),
       {
         method,
         headers: {
@@ -137,3 +142,154 @@ function repository(repo: Repo, request: typeof fetch): API {
     return res.status === 204 ? null : res.json();
   };
 }
+
+export function githubCli(repo: Repo): API {
+  if (repo === ownRepo || !Object.hasOwn(targets, repo))
+    throw Error("Unknown repo");
+  return async (path, method = "GET", body) => {
+    const args = ["gh", "api", "--method", method, repoPath(repo, path)];
+    if (body) args.push("--input", "-");
+    const proc = Bun.spawn(args, {
+      stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const output = await new Response(proc.stdout).text();
+    if (await proc.exited)
+      throw Error(method + " " + path.split("?")[0] + " gh api failed");
+    return output.trim() ? JSON.parse(output) : null;
+  };
+}
+
+const AUTHORIZED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const DECISIVE_STATES = new Set(["CHANGES_REQUESTED", "APPROVED", "DISMISSED"]);
+const REVIEW_ASSOCIATIONS = new Set([
+  ...AUTHORIZED_ASSOCIATIONS, "NONE", "CONTRIBUTOR", "FIRST_TIMER",
+  "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN",
+]);
+const DEFAULT_MAX_REVIEW_PAGES = 10;
+
+export type ReviewCheckOptions = {
+  ownerId?: string | number;
+  maxPages?: number;
+};
+
+type DecisiveReview = {
+  reviewerId: number;
+  state: string;
+  id?: number;
+  submittedAt?: number;
+  index: number;
+};
+
+function normalizeOwnerId(ownerId?: string | number): string | null {
+  if (ownerId === undefined || ownerId === null) return null;
+  const trimmed = String(ownerId).trim();
+  return /^\d+$/.test(trimmed) ? trimmed : null;
+}
+
+export async function changesRequested(
+  api: API,
+  pr: number,
+  options: ReviewCheckOptions = {},
+): Promise<boolean> {
+  const maxPages = options.maxPages ?? DEFAULT_MAX_REVIEW_PAGES;
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1) return true;
+  const ownerId = normalizeOwnerId(
+    options.ownerId !== undefined
+      ? options.ownerId
+      : process.env.DASHBOARD_OWNER_ID,
+  );
+
+  const decisive: DecisiveReview[] = [];
+  let index = 0;
+
+  for (let page = 1; page <= maxPages; page++) {
+    const rows = await api(`pulls/${pr}/reviews?per_page=100&page=${page}`);
+    if (!Array.isArray(rows)) return true;
+
+    for (const review of rows) {
+      if (
+        !review ||
+        typeof review !== "object" ||
+        typeof review.state !== "string" ||
+        typeof review.author_association !== "string"
+      )
+        return true;
+
+      if (
+        review.user !== null &&
+        review.user !== undefined &&
+        typeof review.user !== "object"
+      )
+        return true;
+
+      const userId =
+        typeof review.user?.id === "number" &&
+        Number.isSafeInteger(review.user.id)
+          ? review.user.id
+          : null;
+
+      if (!REVIEW_ASSOCIATIONS.has(review.author_association)) return true;
+      if (!DECISIVE_STATES.has(review.state)) {
+        if (review.state === "COMMENTED" || review.state === "PENDING") continue;
+        return true;
+      }
+      if (userId === null || userId < 1) return true;
+      const authorized =
+        AUTHORIZED_ASSOCIATIONS.has(review.author_association) ||
+        (ownerId !== null && userId !== null && String(userId) === ownerId);
+
+      if (authorized) {
+        const parsedSubmitted =
+          typeof review.submitted_at === "string"
+            ? Date.parse(review.submitted_at)
+            : Number.NaN;
+        if (review.submitted_at != null && !Number.isFinite(parsedSubmitted)) return true;
+        decisive.push({
+          reviewerId: userId,
+          state: review.state,
+          id:
+            typeof review.id === "number" && Number.isFinite(review.id)
+              ? review.id
+              : undefined,
+          submittedAt: Number.isFinite(parsedSubmitted)
+            ? parsedSubmitted
+            : undefined,
+          index,
+        });
+      }
+      index++;
+    }
+
+    if (rows.length < 100) {
+      const allHaveSubmittedAt = decisive.every(
+        (r) => r.submittedAt !== undefined,
+      );
+      const allHaveId = decisive.every((r) => r.id !== undefined);
+      if (allHaveSubmittedAt) {
+        decisive.sort(
+          (a, b) =>
+            a.submittedAt! - b.submittedAt! ||
+            (allHaveId ? a.id! - b.id! : 0) ||
+            a.index - b.index,
+        );
+      } else if (allHaveId) {
+        decisive.sort((a, b) => a.id! - b.id! || a.index - b.index);
+      }
+
+      const latestByReviewer = new Map<number, string>();
+      for (const r of decisive) {
+        latestByReviewer.set(r.reviewerId, r.state);
+      }
+      for (const state of latestByReviewer.values()) {
+        if (state === "CHANGES_REQUESTED") return true;
+      }
+      return false;
+    }
+  }
+
+  // Exceeded maxPages without reaching the last page — fail closed.
+  return true;
+}
+

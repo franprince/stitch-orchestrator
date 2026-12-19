@@ -1,8 +1,7 @@
 // The map can contain previous attempts. Only act on the current displayed revision.
-function batchSources(batches, filters) {
+function batchSources(batches) {
   return batches.flatMap((b) => b.items
-    .filter((item) => filters === undefined || batchMatches({ ...b, items: [item] }, filters))
-    .map((item) => byPR.get(key(b.repo, item.pr)))
+    .map((item) => item.prRow)
     .filter((r) => r?.batchId === b.id));
 }
 
@@ -45,7 +44,7 @@ function unblockTask(r, choice) {
 // the individual endpoints so every PR has its own checks and receipt.
 async function unblockRequest({ r, action, model, id }) {
   const review = action === "astra" || action === "reevaluate" || action === "discard";
-  const body = new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, action });
+  const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, action });
   if (review) {
     body.set("batch", r.resolution.batch);
     body.set("cause", "review");
@@ -57,15 +56,14 @@ async function unblockRequest({ r, action, model, id }) {
     body.set("id", id);
     body.set("confirm", "branch");
   }
-  const response = await fetch(review ? "/dashboard/resolve" : "/dashboard/conflicts", {
-    method: "POST", body, signal: AbortSignal.timeout(action === "discard" ? 95000 : 15000),
+  const response = await postForm(review ? "/dashboard/resolve" : "/dashboard/conflicts", body, {
+    timeoutMs: action === "discard" ? 95000 : 15000,
+    reloadOn403: false,
+    staleStatuses: [400, 409],
   });
-  if (response.status === 400 || response.status === 409)
+  if (response.stale)
     return { result: "error", error: "Cambió el PR, la cola o la configuración. Actualizá el panel." };
-  if (!response.ok) throw Error();
-  const state = await response.json();
-  updateCsrf(state.csrf);
-  return state;
+  return response.data;
 }
 
 async function runUnblock(tasks, current, report) {

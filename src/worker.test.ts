@@ -1,13 +1,8 @@
+import { evaluateEligibility } from "./eligibility";
 import { expect, test } from "bun:test";
 import { Queue, targets } from "./queue";
-import {
-  Worker,
-  eligible,
-  status,
-  resultError,
-  allowed,
-  type Batch,
-} from "./worker";
+import { allowed, eligible } from "./candidate";
+import { Worker, status, resultError, type Batch } from "./worker";
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
   repo,
@@ -197,6 +192,795 @@ test("native helper paths are scoped to Brave", () => {
     allowed("extension/manifest.json", "brave-video-downloader"),
   ).toBeFalse();
   expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeFalse();
+});
+test("external fork workflow runs cannot bypass failing batch CI or block passing batch merges", async () => {
+  const spoty = "spoty-stats";
+  const now = Date.now();
+  const spotyPull = (sha: string, ref = "stitch/feature") => ({
+    state: "open",
+    draft: false,
+    base: { ref: "develop" },
+    head: { sha, ref, repo: { full_name: "franprince/" + spoty } },
+  });
+  const spotyBatch = (): Batch => ({
+    repo: spoty,
+    id: "abc",
+    base_sha: "base",
+    state: "checking",
+    started: now,
+    head: "head",
+    pr: 7,
+    attempt: 1,
+    items: [{ pr: 1, head_sha: "one", paths: ["src/a.ts"] }],
+  });
+  const workflowPath = ".github/workflows/deployment-persistence.yml";
+
+  // 1. Failing same-repo batch run (id: 200) + newer passing fork run (id: 201)
+  //    -> Worker.step must NOT call PUT pulls/7/merge.
+  const bypassWrites: string[] = [];
+  const bypassWorker = new Worker(new Queue(), () => async (path, method) => {
+    if (method) bypassWrites.push(method + " " + path);
+    if (path === "pulls/7")
+      return {
+        ...spotyPull("head", "claude/stitch-abc"),
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+    if (path === "pulls/1") return spotyPull("one");
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [
+          {
+            id: 200,
+            created_at: new Date(now).toISOString(),
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            head_repository: { full_name: "franprince/" + spoty },
+            pull_requests: [
+              {
+                number: 7,
+                base: { ref: "develop" },
+                head: { ref: "claude/stitch-abc" },
+              },
+            ],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "failure",
+            path: workflowPath,
+          },
+          {
+            id: 201,
+            created_at: new Date(now).toISOString(),
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            head_repository: { full_name: "external-fork/" + spoty },
+            pull_requests: [],
+            event: "pull_request",
+            status: "completed",
+            conclusion: "success",
+            path: workflowPath,
+          },
+        ],
+      };
+    if (path.includes("/jobs?"))
+      return {
+        jobs: [{ name: "verify", head_sha: "head", conclusion: "success" }],
+      };
+    if (path.includes("reviews")) return [];
+    throw Error("unexpected path: " + path);
+  });
+  const failing = spotyBatch();
+  await bypassWorker.step(failing);
+  expect(bypassWrites).toEqual([]);
+  expect(failing.state).toBe("hold");
+
+  // 2. Passing same-repo batch run (id: 202) + newer cancelled fork run (id: 203)
+  //    -> Worker.step must ignore run 203 and merge PR #7.
+  const mergeWrites: any[] = [];
+  const mergeWorker = new Worker(
+    new Queue(),
+    () => async (path, method, data) => {
+      if (method) {
+        mergeWrites.push([method, path, data]);
+        return { merged: true };
+      }
+      if (path === "pulls/7")
+        return {
+          ...spotyPull("head", "claude/stitch-abc"),
+          mergeable: true,
+          mergeable_state: "clean",
+        };
+      if (path === "pulls/1") return spotyPull("one");
+      if (path === "branches/develop") return { commit: { sha: "base" } };
+      if (path.startsWith("actions/runs?"))
+        return {
+          total_count: 2,
+          workflow_runs: [
+            {
+              id: 202,
+              created_at: new Date(now).toISOString(),
+              head_sha: "head",
+              head_branch: "claude/stitch-abc",
+              head_repository: { full_name: "franprince/" + spoty },
+              pull_requests: [
+                {
+                  number: 7,
+                  base: { ref: "develop" },
+                  head: { ref: "claude/stitch-abc" },
+                },
+              ],
+              event: "pull_request",
+              status: "completed",
+              conclusion: "success",
+              path: workflowPath,
+            },
+            {
+              id: 203,
+              created_at: new Date(now).toISOString(),
+              head_sha: "head",
+              head_branch: "claude/stitch-abc",
+              head_repository: { full_name: "external-fork/" + spoty },
+              pull_requests: [],
+              event: "pull_request",
+              status: "completed",
+              conclusion: "cancelled",
+              path: workflowPath,
+            },
+          ],
+        };
+      if (path === "actions/runs/202/jobs?per_page=100")
+        return {
+          jobs: [{ name: "verify", head_sha: "head", conclusion: "success" }],
+        };
+      if (path.includes("reviews")) return [];
+      throw Error("unexpected path: " + path);
+    },
+  );
+  const passing = spotyBatch();
+  await mergeWorker.step(passing);
+  expect(mergeWrites).toEqual([
+    ["PUT", "pulls/7/merge", { sha: "head", merge_method: "squash" }],
+  ]);
+  expect(passing.state).toBe("closing");
+});
+
+
+function workerWithReviews(
+  reviewsForPage: (page: number) => any,
+  env: Record<string, string | undefined> = {},
+) {
+  let merged = false;
+  const reviewPaths: string[] = [];
+  const w = new Worker(
+    new Queue(),
+    () => async (path, method) => {
+      if (method === "PUT") {
+        merged = true;
+        return { merged: true };
+      }
+      if (method) return {};
+      if (path === "pulls/3")
+        return {
+          ...pull("head", "claude/stitch-abc"),
+          merged,
+          mergeable: true,
+          mergeable_state: "clean",
+        };
+      if (path === "pulls/1") return pull("one");
+      if (path === "pulls/2") return pull("two");
+      if (path.startsWith("branches")) return { commit: { sha: "base" } };
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+      if (path.includes("check-runs"))
+        return { check_runs: [check], total_count: 1 };
+      if (path.startsWith("pulls/3/reviews?")) {
+        reviewPaths.push(path);
+        const page = Number(new URLSearchParams(path.split("?")[1]).get("page"));
+        return reviewsForPage(page);
+      }
+      throw Error(path);
+    },
+    fetch,
+    env,
+  );
+  return { w, reviewPaths, isMerged: () => merged };
+}
+
+test("ignore untrusted NONE change-request reviews in Worker.step", async () => {
+  const { w, isMerged } = workerWithReviews(() => [
+    {
+      id: 1001,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 999999, login: "external-user" },
+    },
+  ]);
+  const b = batch();
+  await w.step(b);
+  expect(b.state).toBe("closing");
+  expect(isMerged()).toBeTrue();
+});
+
+test("halt Worker.step on active CHANGES_REQUESTED from authorized maintainers or configured owner", async () => {
+  for (const association of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+    const { w, isMerged } = workerWithReviews(() => [
+      {
+        id: 2001,
+        state: "CHANGES_REQUESTED",
+        author_association: association,
+        user: { id: 42, login: "maintainer" },
+      },
+    ]);
+    const b = batch();
+    await w.step(b);
+    expect(b.state).toBe("hold");
+    expect(b.message).toBe("Review required");
+    expect(isMerged()).toBeFalse();
+  }
+
+  const { w, isMerged } = workerWithReviews(
+    () => [
+      {
+        id: 2002,
+        state: "CHANGES_REQUESTED",
+        author_association: "NONE",
+        user: { id: 777, login: "configured-owner" },
+      },
+    ],
+    { DASHBOARD_OWNER_ID: "777" },
+  );
+  const b = batch();
+  await w.step(b);
+  expect(b.state).toBe("hold");
+  expect(b.message).toBe("Review required");
+  expect(isMerged()).toBeFalse();
+});
+
+test("subsequent approval or dismissal supersedes earlier CHANGES_REQUESTED, while comments do not", async () => {
+  const approved = workerWithReviews(() => [
+    {
+      id: 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T01:00:00Z",
+      user: { id: 10, login: "owner" },
+    },
+    {
+      id: 2,
+      state: "APPROVED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T02:00:00Z",
+      user: { id: 10, login: "owner" },
+    },
+  ]);
+  const b1 = batch();
+  await approved.w.step(b1);
+  expect(b1.state).toBe("closing");
+  expect(approved.isMerged()).toBeTrue();
+
+  const dismissed = workerWithReviews(() => [
+    {
+      id: 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "COLLABORATOR",
+      user: { id: 11, login: "collab" },
+    },
+    {
+      id: 2,
+      state: "DISMISSED",
+      author_association: "COLLABORATOR",
+      user: { id: 11, login: "collab" },
+    },
+  ]);
+  const b2 = batch();
+  await dismissed.w.step(b2);
+  expect(b2.state).toBe("closing");
+  expect(dismissed.isMerged()).toBeTrue();
+
+  const commentedOnly = workerWithReviews(() => [
+    {
+      id: 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "OWNER",
+      user: { id: 10, login: "owner" },
+    },
+    {
+      id: 2,
+      state: "COMMENTED",
+      author_association: "OWNER",
+      user: { id: 10, login: "owner" },
+    },
+  ]);
+  const b3 = batch();
+  await commentedOnly.w.step(b3);
+  expect(b3.state).toBe("hold");
+  expect(commentedOnly.isMerged()).toBeFalse();
+});
+
+test("paginate reviews past 100 external entries and fail closed on cap overflow or malformed payloads", async () => {
+  const pageOfUntrusted = (offset: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: offset + i + 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 5000 + offset + i, login: "ext" },
+    }));
+
+  // 125 external reviews across 2 pages should merge cleanly.
+  const paginatedPass = workerWithReviews((page) =>
+    page === 1 ? pageOfUntrusted(0, 100) : pageOfUntrusted(100, 25),
+  );
+  const b1 = batch();
+  await paginatedPass.w.step(b1);
+  expect(b1.state).toBe("closing");
+  expect(paginatedPass.isMerged()).toBeTrue();
+  expect(paginatedPass.reviewPaths).toEqual([
+    "pulls/3/reviews?per_page=100&page=1",
+    "pulls/3/reviews?per_page=100&page=2",
+  ]);
+
+  // Authorized CHANGES_REQUESTED on page 2 must still block.
+  const paginatedBlock = workerWithReviews((page) =>
+    page === 1
+      ? pageOfUntrusted(0, 100)
+      : [
+          ...pageOfUntrusted(100, 5),
+          {
+            id: 999,
+            state: "CHANGES_REQUESTED",
+            author_association: "COLLABORATOR",
+            user: { id: 55, login: "collab" },
+          },
+        ],
+  );
+  const b2 = batch();
+  await paginatedBlock.w.step(b2);
+  expect(b2.state).toBe("hold");
+  expect(paginatedBlock.isMerged()).toBeFalse();
+
+  // Exceeding the 10-page pagination bound fails closed.
+  const overflow = workerWithReviews((page) =>
+    pageOfUntrusted((page - 1) * 100, 100),
+  );
+  const b3 = batch();
+  await overflow.w.step(b3);
+  expect(b3.state).toBe("hold");
+  expect(overflow.isMerged()).toBeFalse();
+  expect(overflow.reviewPaths).toHaveLength(10);
+
+  // Malformed review payload fails closed.
+  const malformed = workerWithReviews(() => [{ state: "APPROVED" }]);
+  const b4 = batch();
+  await malformed.w.step(b4);
+  expect(b4.state).toBe("hold");
+  expect(malformed.isMerged()).toBeFalse();
+
+  // GitHub API error aborts without merging (fail closed).
+  const apiErr = workerWithReviews(() => {
+    throw Error("GET pulls/3/reviews HTTP 500");
+  });
+  const b5 = batch();
+  await expect(apiErr.w.step(b5)).rejects.toThrow("HTTP 500");
+  expect(apiErr.isMerged()).toBeFalse();
+});
+
+test("shared eligibility evaluator covers every exclusion reason and valid threshold", () => {
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 120,
+      files: [{ path: "src/a.ts" }, { path: "package.json" }],
+      complete: true,
+      source: "preliminary",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    files: 2,
+    lines: 120,
+    restricted: 1,
+    source: "preliminary",
+  });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 300,
+      lines: 300,
+      files: [{ path: "src/a.ts" }],
+      complete: false,
+      source: "preliminary",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["too-many-files"],
+    files: 300,
+    lines: 300,
+    source: "preliminary",
+  });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 4,
+      lines: 2501,
+      files: [{ path: "src/server/api.ts" }],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["too-many-lines"],
+    files: 4,
+    lines: 2501,
+    source: "worker",
+  });
+
+  // Large non-backend PRs up to 2500 lines are eligible for isolated Opus review
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 1251,
+      files: [{ path: "src/ui.ts" }, { path: "src/view.ts" }],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({ status: "eligible", source: "worker" });
+
+  // Backend PRs are allowed up to 2500 lines
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 1400,
+      files: [{ path: "src/server/api.ts" }, { path: "src/view.ts" }],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({ status: "eligible", source: "worker" });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 80,
+      files: [
+        { path: "src/new.ts", renamed: true },
+        { path: ".github/workflows/ci.yml" },
+      ],
+      complete: true,
+      source: "worker",
+    }),
+  ).toEqual({
+    status: "excluded",
+    reasons: ["restricted-paths", "renamed-files"],
+    files: 2,
+    lines: 80,
+    restricted: 1,
+    renamed: 1,
+    source: "worker",
+  });
+
+  expect(
+    evaluateEligibility({
+      repo,
+      fileCount: 2,
+      lines: 50,
+      files: [{ path: "src/a.ts" }],
+      complete: false,
+      source: "preliminary",
+    }),
+  ).toEqual({
+    status: "waiting",
+    reason: "incomplete-files",
+    source: "preliminary",
+  });
+});
+
+test("Worker.plan persists exclusions and temporary wait states per SHA", async () => {
+  const sha = (ch: string) => ch.repeat(40);
+  const recent = new Date(Date.now() - 10 * 60000).toISOString();
+  const old = new Date(Date.now() - 2 * 3600000).toISOString();
+  const openPull = (number: number, s: string, created_at: string) => ({
+    number,
+    title: "PR " + number,
+    draft: false,
+    created_at,
+    base: { ref: "develop" },
+    head: {
+      sha: s,
+      ref: "stitch/pr-" + number,
+      repo: { full_name: "franprince/" + repo },
+    },
+  });
+
+  // 1. Exclusions (restricted-paths, too-many-files, too-many-lines, renamed-files) + solo-wait
+  const q1 = new Queue();
+  const w1 = new Worker(q1, () => async (path) => {
+    if (path.startsWith("pulls?state=open")) {
+      return [
+        openPull(10, sha("a"), old),
+        openPull(11, sha("b"), old),
+        openPull(12, sha("c"), old),
+        openPull(14, sha("e"), old),
+        openPull(15, sha("f"), recent),
+      ];
+    }
+    if (path === "pulls/10")
+      return {
+        ...openPull(10, sha("a"), old),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 2,
+      };
+    if (path.startsWith("pulls/10/files"))
+      return [{ filename: "package.json", patch: "+" }];
+    if (path === "pulls/11")
+      return {
+        ...openPull(11, sha("b"), old),
+        state: "open",
+        changed_files: 305,
+        additions: 100,
+        deletions: 20,
+      };
+    if (path === "pulls/12")
+      return {
+        ...openPull(12, sha("c"), old),
+        state: "open",
+        changed_files: 2,
+        additions: 2000,
+        deletions: 600,
+      };
+    if (path === "pulls/14")
+      return {
+        ...openPull(14, sha("e"), old),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 10,
+      };
+    if (path.startsWith("pulls/14/files"))
+      return [
+        { filename: "src/renamed.ts", previous_filename: "src/old.ts", patch: "+" },
+      ];
+    if (path === "pulls/15")
+      return {
+        ...openPull(15, sha("f"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 5,
+      };
+    if (path.startsWith("pulls/15/files"))
+      return [{ filename: "src/clean.ts", patch: "+" }];
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    throw Error(path);
+  });
+
+  expect(await w1.plan(repo)).toBeUndefined();
+  const map1 = w1.eligibility();
+  expect(map1.get(`${repo}:10:${sha("a")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:11:${sha("b")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-files"],
+    files: 305,
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:12:${sha("c")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["too-many-lines"],
+    lines: 2600,
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:14:${sha("e")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["renamed-files"],
+    source: "worker",
+  });
+  expect(map1.get(`${repo}:15:${sha("f")}`)).toMatchObject({
+    status: "waiting",
+    reason: "solo-wait",
+    source: "worker",
+  });
+
+  // 2. Active integration PR records integrating wait without overwriting prior exclusion
+  const w2 = new Worker(q1, () => async (path) => {
+    if (path.startsWith("pulls?state=open")) {
+      return [
+        openPull(10, sha("a"), old),
+        openPull(15, sha("f"), recent),
+        {
+          number: 99,
+          title: "Integration",
+          draft: false,
+          created_at: recent,
+          base: { ref: "develop" },
+          head: {
+            sha: sha("9"),
+            ref: "claude/stitch-abc",
+            repo: { full_name: "franprince/" + repo },
+          },
+        },
+      ];
+    }
+    throw Error(path);
+  });
+  expect(await w2.plan(repo)).toBeUndefined();
+  const map2 = w2.eligibility();
+  expect(map2.get(`${repo}:10:${sha("a")}`)).toMatchObject({
+    status: "excluded",
+    reasons: ["restricted-paths"],
+  });
+  expect(map2.get(`${repo}:15:${sha("f")}`)).toMatchObject({
+    status: "waiting",
+    reason: "integrating",
+    source: "worker",
+  });
+
+  // 3. File overlap and batch capacity wait states
+  const q3 = new Queue();
+  const w3 = new Worker(q3, () => async (path) => {
+    if (path.startsWith("pulls?state=open")) {
+      return [
+        openPull(20, sha("1"), recent),
+        openPull(21, sha("2"), recent),
+        openPull(22, sha("3"), recent),
+      ];
+    }
+    if (path === "pulls/20")
+      return {
+        ...openPull(20, sha("1"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 1200,
+        deletions: 0,
+      };
+    if (path.startsWith("pulls/20/files"))
+      return [{ filename: "src/shared.ts", patch: "+" }];
+    if (path === "pulls/21")
+      return {
+        ...openPull(21, sha("2"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 10,
+        deletions: 0,
+      };
+    if (path.startsWith("pulls/21/files"))
+      return [{ filename: "src/shared.ts", patch: "+" }];
+    if (path === "pulls/22")
+      return {
+        ...openPull(22, sha("3"), recent),
+        state: "open",
+        changed_files: 1,
+        additions: 1400,
+        deletions: 0,
+      };
+    if (path.startsWith("pulls/22/files"))
+      return [{ filename: "src/server/other.ts", patch: "+" }];
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    throw Error(path);
+  });
+  expect(await w3.plan(repo)).toBeUndefined();
+  const map3 = w3.eligibility();
+  expect(map3.get(`${repo}:21:${sha("2")}`)).toMatchObject({
+    status: "waiting",
+    reason: "file-overlap",
+    source: "worker",
+  });
+  expect(map3.get(`${repo}:22:${sha("3")}`)).toMatchObject({
+    status: "waiting",
+    reason: "batch-capacity",
+    source: "worker",
+  });
+});
+
+
+test("blocked and validation-error holds persist b.head for inspected commit link", async () => {
+  const sha = "f".repeat(40);
+  for (const outcome of ["blocked", "malformed"]) {
+    const w = new Worker(new Queue(), () => async (path) => {
+      if (path.startsWith("git/matching-refs/"))
+        return [{ ref: "refs/heads/claude/stitch-abc", object: { sha } }];
+      if (path === "commits/" + sha)
+        return {
+          sha,
+          parents: [{ sha: "base" }],
+          commit: {
+            message:
+              "Stitch-Result: abc " +
+              outcome +
+              "\nClaude-Session: https://claude.ai/code/session_1",
+          },
+          files: [{ filename: "src/a.ts", patch: "+" }],
+          stats: { total: 5 },
+        };
+      throw Error(path);
+    });
+    const b: Batch = {
+      ...batch(),
+      state: "awaiting",
+      pr: undefined,
+      head: undefined,
+      session: "cse_1",
+    };
+    await w.step(b);
+    expect(b.state).toBe("hold");
+    expect(b.head).toBe(sha);
+    expect(b.reviewVerdict).toBe(outcome === "blocked" ? "blocked" : "unknown");
+  }
+});
+test("non-nihongo CI failures store specific job detail and Actions run URL", async () => {
+  const start = Date.now();
+  const w = new Worker(new Queue(), () => async (path) => {
+    if (path === "pulls/3")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "develop" },
+        head: {
+          sha: "head",
+          ref: "claude/stitch-abc",
+          repo: { full_name: "franprince/asaichi-coffee" },
+        },
+      };
+    if (path === "branches/develop") return { commit: { sha: "base" } };
+    if (path === "pulls/1")
+      return {
+        state: "open",
+        draft: false,
+        base: { ref: "develop" },
+        head: {
+          sha: "one",
+          ref: "stitch/feature",
+          repo: { full_name: "franprince/asaichi-coffee" },
+        },
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        workflow_runs: [
+          {
+            id: 555,
+            head_repository: { full_name: "franprince/asaichi-coffee" },
+            pull_requests: [{ number: 3, base: { ref: "develop" }, head: { ref: "claude/stitch-abc" } }],
+            event: "pull_request",
+            head_sha: "head",
+            head_branch: "claude/stitch-abc",
+            path: ".github/workflows/checks.yml",
+            created_at: new Date(start).toISOString(),
+            status: "completed",
+            conclusion: "failure",
+          },
+        ],
+      };
+    if (path === "actions/runs/555/jobs?per_page=100")
+      return {
+        jobs: [{ name: "Integration tests", conclusion: "failure" }],
+      };
+    throw Error(path);
+  });
+  const b: Batch = {
+    ...batch(),
+    repo: "asaichi-coffee",
+    started: start,
+    attempt: 2,
+    items: [{ pr: 1, head_sha: "one", paths: ["src/a.ts"] }],
+  };
+  await w.step(b);
+  expect(b.state).toBe("hold");
+  expect(b.ciUrl).toBe(
+    "https://github.com/franprince/asaichi-coffee/actions/runs/555",
+  );
+  expect(b.message).toContain("CI failed twice");
+  expect(b.message).toContain("checks.yml");
+  expect(b.message).toContain("Integration tests");
 });
 test("plan caps concurrent API calls at 5, preserves deterministic order and file conflict exclusions", async () => {
   let inFlight = 0,

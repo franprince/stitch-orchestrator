@@ -2,7 +2,7 @@
 function reviewNode(batch) {
   const content = [modelLabel(batch), verdictLabel(batch)];
   const rows = batch.items
-    .map((i) => byPR.get(key(batch.repo, i.pr)))
+    .map((i) => i.prRow)
     .filter((r) => r?.resolution?.batch === batch.id);
   const single = batch.items.length === 1;
   const target = rows.find((r) => ["blocked", "observing", "manual"].includes(r.resolution.status));
@@ -12,7 +12,7 @@ function reviewNode(batch) {
     const action = button(
       "node claude retry-node",
       label + " · " + batch.repo + (single ? " #" + target.num : " · lote " + batch.id.slice(0, 7)),
-      () => (single ? resolutionDialog(target) : batchDetail(byBatch.get(batch.id))),
+      () => (single ? resolutionDialog(target) : batchDetail(batch.id)),
       ...content,
       span("flex retry-label", icon(resume ? "play" : "stitch"), label),
     );
@@ -54,25 +54,22 @@ function resolutionDialog(r, confirm) {
   const panel = div("resolution-panel", id, meta);
   const send = async (action) => {
     for (const control of panel.querySelectorAll("button,input")) control.disabled = true;
-    const body = new URLSearchParams({ csrf: data.csrf, repo: r.repo, pr: r.num, sha: r.sha, batch, action });
+    const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, batch, action });
     if (action === "astra" || action === "reevaluate") body.set("metered", "yes");
     if (action === "discard") body.set("confirm", "close");
     try {
-      const response = await fetch("/dashboard/resolve", {
-        method: "POST",
-        body,
-        signal: AbortSignal.timeout(95000),
+      const response = await postForm("/dashboard/resolve", body, {
+        timeoutMs: 95000,
+        staleStatuses: [400, 409],
       });
-      if (response.status === 403) return location.reload();
-      if (response.status === 400 || response.status === 409) {
+      if (response.reloaded) return;
+      if (response.stale) {
         feedback.textContent =
           "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
         if (!panel.isConnected) notice(pr + " · " + feedback.textContent, true);
         return;
       }
-      if (!response.ok) throw Error();
-      const { csrf, result } = await response.json();
-      updateCsrf(csrf);
+      const { result } = response.data;
       const messages = {
         queued: manual ? "Reevaluación con Astra en cola." : "Resolución con Astra en cola.",
         observing: "En observación hasta que lo retomes.",

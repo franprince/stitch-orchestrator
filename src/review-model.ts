@@ -1,8 +1,9 @@
 import type { Repo } from "./queue";
 import { groupedSourceFiles, maxAutoMergeLines } from "./batch-limits";
+import { isTriggerId } from "./routine";
 
 export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";
-export type IntegrationModel = "sonnet" | "opus";
+type IntegrationModel = "sonnet" | "opus";
 export type Selector = {
   lines: number;
   files: number;
@@ -136,7 +137,7 @@ export function reviewCredentials(
     "_ROUTINE_";
   const id = env[prefix + "ID"],
     token = env[prefix + "TOKEN"];
-  if (!id?.match(/^trig_[\w-]+$/) || !token)
+  if (!isTriggerId(id) || !token)
     throw Error("Missing " + model + " routine for " + repo);
   return { id, token };
 }

@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test";
 import { quota } from "./quota";
-import { Worker, allowed, type Batch } from "./worker";
+import { allowed } from "./candidate";
+import { Worker, type Batch } from "./worker";
 import { Queue, fullName } from "./queue";
 import { classifyReview, inspectionOnly } from "./review-model";
 

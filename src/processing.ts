@@ -10,6 +10,23 @@ import type { Batch, Worker } from "./worker";
 export type Processing = {
   status: "eligible" | "active" | "blocked" | "manual" | "closed";
   reason: string;
+  until?: number;
+};
+
+type Turn = {
+  repo: string;
+  eligible: number;
+  status:
+    | "active"
+    | "pc"
+    | "blocked"
+    | "full"
+    | "waiting"
+    | "planning"
+    | "pending"
+    | "idle";
+  batchId?: string;
+  reason?: string;
 };
 
 type Pull = Row & {
@@ -154,6 +171,25 @@ const localTime = new Intl.DateTimeFormat("es-AR", {
   hour12: false,
 });
 
+function reviewLimit(repo: string, quota: Context["quota"]) {
+  if (quota.paused) return "Las revisiones nuevas están en pausa.";
+  if (quota.caps[repo] === 0)
+    return "El proyecto tiene el cupo de revisiones en cero.";
+  if (quota.remaining === 0)
+    return (
+      "Se agotó el cupo global de las últimas 24 h." +
+      (quota.nextAt
+        ? " Próximo turno a las " + localTime.format(quota.nextAt) + " ART."
+        : "")
+    );
+  if (quota.counts[repo] >= quota.caps[repo])
+    return "El proyecto agotó su cupo de revisiones de las últimas 24 h.";
+  if (!quota.order.includes(repo))
+    return "El cupo restante está reservado para otros proyectos.";
+}
+
+const full = "Todos los turnos están ocupados. Espera el próximo lugar libre.";
+
 // Classify a snapshot without making GitHub calls or changing dispatch decisions.
 export function processingFor({
   history,
@@ -164,13 +200,41 @@ export function processingFor({
   worker,
 }: Context) {
   const byId = new Map(history.map((b) => [b.id, b]));
-  const running = new Map(
-    history.filter((b) => activeReasons[b.state]).map((b) => [b.repo, b]),
+  const byRepo = Map.groupBy(history, (batch) => batch.repo);
+  const projects = new Map(
+    batchRepos.map((repo) => {
+      const stop = stopped.includes("*")
+        ? "El orquestador está en pausa global."
+        : stopped.includes(repo)
+          ? "El proyecto está en pausa."
+          : publishing.includes(repo)
+            ? "El proyecto está preparando una release."
+            : "";
+      const batches = byRepo.get(repo) ?? [];
+      const active = batches.find((b) => activeReasons[b.state]);
+      const retry = batches.find(
+        (b) => b.state === "retryQueued" || b.state === "requeued",
+      );
+      const pc =
+        !stop && !active ? worker.projectCIWait(repo, batches) : undefined;
+      const pcReason =
+        pc &&
+        `Espera el CI en la PC del PR #${pc.pr} hasta las ${localTime.format(pc.until)} ART como máximo.`;
+      return [
+        repo,
+        {
+          stop,
+          active,
+          retry,
+          pc,
+          pcReason,
+          limit: reviewLimit(repo, quota),
+          held: reservations(batches, repo),
+        },
+      ];
+    }),
   );
-  const held = new Map(
-    batchRepos.map((repo) => [repo, reservations(history, repo)]),
-  );
-  return (row: Pull): Processing | undefined => {
+  function processing(row: Pull): Processing | undefined {
     if (row.integrated) return;
     if (row.state === "CLOSED")
       return {
@@ -207,26 +271,18 @@ export function processingFor({
         row,
         quota.paused || stopped.includes("*") || stopped.includes(repo),
       );
-    if (!batchRepos.includes(repo))
+    const project = projects.get(repo);
+    if (!project)
       return manual("Este proyecto tiene los lotes automáticos desactivados.");
     if (row.resolution?.status === "closing")
       return manual("Verificando el cierre en GitHub.");
     if (row.resolution?.status === "observing")
       return manual(
-        held
-          .get(repo)
-          ?.get(row.num)
-          ?.recovery?.find((i) => i.pr === row.num)?.reason ??
-          "En observación.",
+        project.held.get(row.num)?.recovery?.find((i) => i.pr === row.num)
+          ?.reason ?? "En observación.",
       );
     const batch = row.batchId ? byId.get(row.batchId) : undefined;
-    const stop = stopped.includes("*")
-      ? "El orquestador está en pausa global."
-      : stopped.includes(repo)
-        ? "El proyecto está en pausa."
-        : publishing.includes(repo)
-          ? "El proyecto está preparando una release."
-          : "";
+    const { stop, limit, active, pcReason } = project;
     if (batch && waitingOnPC(batch)) {
       if (stop) return blocked(stop);
       return {
@@ -257,7 +313,7 @@ export function processingFor({
       );
     if (scope?.status === "sensitive") return manual(scope.reason);
     if (scope?.status === "waiting") return blocked(scope.reason);
-    const previous = held.get(repo)?.get(row.num);
+    const previous = project.held.get(row.num);
     const queued =
       row.resolution?.status === "queued" ||
       row.reviewAction?.status === "queued" ||
@@ -270,39 +326,24 @@ export function processingFor({
     if (!queued && row.reviewAction?.error)
       return blocked(row.reviewAction.error);
     if (stop) return blocked(stop);
-    if (quota.paused) return blocked("Las revisiones nuevas están en pausa.");
-    if (quota.caps[repo] === 0)
-      return blocked("El proyecto tiene el cupo de revisiones en cero.");
-    if (quota.remaining === 0)
-      return blocked(
-        "Se agotó el cupo global de las últimas 24 h." +
-          (quota.nextAt
-            ? " Próximo turno a las " + localTime.format(quota.nextAt) + " ART."
-            : ""),
-      );
-    if (quota.counts[repo] >= quota.caps[repo])
-      return blocked(
-        "El proyecto agotó su cupo de revisiones de las últimas 24 h.",
-      );
-    if (!quota.order.includes(repo))
-      return blocked("El cupo restante está reservado para otros proyectos.");
+    if (limit) return blocked(limit);
     const note = worker.planningNote(row);
     if (note?.status === "blocked") return note;
-    if (!queued && note?.until)
-      return eligible(
-        note.reason + " las " + localTime.format(note.until) + " ART.",
-      );
-    const other = running.get(repo);
-    if (other)
+    if (pcReason) return eligible(pcReason);
+    if (active)
       return eligible(
         "Espera a que termine el lote " +
-          other.id.slice(0, 7) +
+          active.id.slice(0, 7) +
           " del proyecto.",
       );
+    if (!queued && note?.until)
+      return {
+        status: "eligible",
+        until: note.until,
+        reason: note.reason + " las " + localTime.format(note.until) + " ART.",
+      };
     if (quota.activeRepos.length >= quota.parallelBatches)
-      return eligible(
-        "Todos los turnos están ocupados. Espera el próximo lugar libre.",
-      );
+      return eligible(full);
     if (queued) {
       if (row.resolution?.status === "queued")
         return eligible(
@@ -329,15 +370,79 @@ export function processingFor({
       return eligible("Falló el CI. La corrección está en cola.");
     if (batch?.state === "requeued")
       return eligible("El lote está en cola para otra revisión.");
-    if (note) return eligible(note.reason);
     if (!scope)
       return blocked(
         "Faltan datos de archivos. Esperando la sincronización de GitHub.",
       );
+    if (note) return eligible(note.reason);
     return eligible(
       row.conflict
         ? "Admite revisión con conflictos. El merge requiere resolverlos."
         : "Puede entrar en el próximo lote compatible.",
     );
-  };
+  }
+
+  // Count the same revisions as the PR chips, even if a batch is on
+  // another page or its source PRs have not yet synced from GitHub.
+  function turns(
+    rows: (Pick<Row, "repo" | "num"> & { processing?: Processing })[],
+  ): Turn[] {
+    const candidatesByRepo = Map.groupBy(
+      rows.filter((r) => r.processing?.status === "eligible"),
+      (r) => r.repo,
+    );
+    return Array.from(
+      projects,
+      ([repo, { active, retry, stop, limit, pc, pcReason }]): Turn => {
+        const candidates = candidatesByRepo.get(repo) ?? [];
+        const base = { repo, eligible: candidates.length };
+        if (active && quota.activeRepos.includes(repo))
+          return {
+            ...base,
+            status: "active",
+            batchId: active.id,
+            reason: stop || undefined,
+          };
+        if (stop || limit)
+          return {
+            ...base,
+            status: "blocked",
+            reason: stop || limit,
+            batchId: active?.id,
+          };
+        if (pc)
+          return {
+            ...base,
+            status: "pc",
+            batchId: pc.batchId,
+            reason: pcReason,
+          };
+        if (worker.isPlanning(repo)) return { ...base, status: "planning" };
+        const note = worker.planningNote(repo);
+        if (note?.status === "blocked")
+          return { ...base, status: "blocked", reason: note.reason };
+        if (retry)
+          return {
+            ...base,
+            status: "waiting",
+            batchId: retry.id,
+            reason:
+              "El worker comprueba este reintento antes de armar otro lote.",
+          };
+        if (!candidates.length) return { ...base, status: "idle" };
+        if (quota.activeRepos.length >= quota.parallelBatches)
+          return { ...base, status: "full", reason: full };
+        const timed = candidates.find((r) => r.processing?.until);
+        if (timed)
+          return {
+            ...base,
+            status: "waiting",
+            reason: `#${timed.num} · ${timed.processing!.reason}`,
+          };
+        if (note) return { ...base, status: "waiting", reason: note.reason };
+        return { ...base, status: "pending" };
+      },
+    );
+  }
+  return { processing, turns };
 }

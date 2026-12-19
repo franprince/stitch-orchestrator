@@ -167,6 +167,7 @@ function setup() {
     config,
     env,
     data: () => panel.snapshot(session.csrf),
+    allPRs: () => panel.listPRs(new URLSearchParams()).items,
   };
 }
 
@@ -410,7 +411,8 @@ test("discard requires owner origin, CSRF, confirmation, current attempt and exa
   ]);
   expect([first.status, duplicate.status].sort()).toEqual([200, 409]);
   expect(s.writes).toEqual([{ path: "pulls/286", method: "PATCH", body: { state: "closed" } }]);
-  expect(s.data().rows[0]).toMatchObject({ state: "CLOSED", integrated: false });
+  expect(s.data().rows).toHaveLength(0);
+  expect(s.allPRs()[0]).toMatchObject({ state: "CLOSED", integrated: false });
   expect(s.data().batches[0].recovery?.map((x) => x.status)).toEqual(["sent", "discarded"]);
   expect(s.calls).toEqual([]);
 });
@@ -433,7 +435,7 @@ test("an unconfirmed discard leaves the PR paused without automatic writes", asy
 
 test("previously queued manual reviews survive the Astra migration without changing provider", () => {
   const q = new Queue();
-  q.db.exec(
+  q.db.run(
     "CREATE TABLE review_requests(repo TEXT, num INTEGER, sha TEXT, error TEXT, PRIMARY KEY(repo,num,sha))",
   );
   q.db.run("INSERT INTO review_requests VALUES(?,?,?,NULL)", [repo, pr, sha]);

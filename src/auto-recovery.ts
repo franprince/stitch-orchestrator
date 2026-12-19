@@ -1,5 +1,6 @@
 import { pcWait } from "./pc-ci";
 import { retryWait } from "./ci-retry";
+import { inspectConcurrency } from "./batch-limits";
 import { changesRequested, includesRevision, inspectSource } from "./candidate";
 import type { API } from "./github";
 import { fullName } from "./queue";
@@ -69,9 +70,13 @@ export function approvedOriginalCI(b: Batch, sha: string) {
 // never reuse the old approval or replace a separate integration PR.
 export function staleApproval(b: Batch, sha: string) {
   if (b.message === baseChangedDuringCI) return approvedOriginalCI(b, sha);
+  const stale = b.reason
+    ? b.reason.code === "inputs_changed" ||
+      b.reason.code === "candidate_or_inputs_stale"
+    : b.message === "Inputs changed" ||
+      b.message === "Candidate or inputs stale";
   return (
-    (b.message === "Inputs changed" ||
-      b.message === "Candidate or inputs stale") &&
+    stale &&
     b.reviewVerdict === "ok" &&
     !!b.session &&
     b.items.length === 1 &&
@@ -112,11 +117,32 @@ export function recoveryState(rows: Resolution[]) {
 // An infrastructure error or requested changes must be resolved on the same
 // integration PR. A fresh PR would sidestep the original checks or reviewers.
 export function recheckExisting(b: Batch) {
-  if (b.message === sourceCIWaiting || b.message === "Review required")
+  if (
+    b.message === sourceCIWaiting ||
+    b.reason?.code === "review_required" ||
+    (!b.reason && b.message === "Review required")
+  )
     return !!(b.pr || b.session);
-  if (!b.pr && b.session && b.message === "No result after 1h") return true;
+  if (
+    !b.pr &&
+    b.session &&
+    (b.reason?.code === "result_timeout" ||
+      (!b.reason && b.message === "No result after 1h"))
+  )
+    return true;
+  if (!b.pr) return false;
+  if (b.reason)
+    return [
+      "ci_timeout",
+      "too_many_checks",
+      "external_ci_failure",
+      "required_ci_unavailable",
+      "missing_opus_routine",
+      "merge_declined",
+      "ci_state_changed",
+    ].includes(b.reason.code);
+  const m = b.message ?? "";
   return (
-    !!b.pr &&
     [
       pcWait,
       retryWait,
@@ -127,18 +153,25 @@ export function recheckExisting(b: Batch) {
       "Missing Opus routine",
       "Merge declined",
       "Cambió el estado del CI durante la espera. Revisar el PR.",
-    ].includes(b.message ?? "")
+    ].includes(m) || m.startsWith("Required CI unavailable · ")
   );
 }
 function canReplace(b: Batch) {
+  if (!b.pr) return true;
+  if (b.reason)
+    return [
+      "ci_failed_twice",
+      "candidate_or_inputs_stale",
+      "inputs_changed",
+    ].includes(b.reason.code);
+  const m = b.message ?? "";
   return (
-    !b.pr ||
     [
       "CI failed twice",
       "Candidate or inputs stale",
       "Inputs changed",
       baseChangedDuringCI,
-    ].includes(b.message ?? "")
+    ].includes(m) || m.startsWith("CI failed twice · ")
   );
 }
 export async function integrationReady(api: API, b: Batch, prior?: Batch) {
@@ -200,14 +233,33 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
 // Retry known validation failures using only current source PRs. Never replay
 // a timeout with an unknown dispatch outcome or accept a mismatched result.
 export function recoverable(b: Batch) {
+  if (b.reason) {
+    if (b.reason.code === "session_mismatch")
+      return !!b.session && !b.head && !b.pr && !b.reviewVerdict;
+    return [
+      "review_blocked",
+      "ci_failed_twice",
+      "candidate_or_inputs_stale",
+      "inputs_changed",
+      "unexpected_file",
+      "empty_result",
+      "unexpected_base",
+      "diff_too_large",
+      "verified_test_changed",
+      "recovery_inputs_changed",
+      "missing_files",
+      "missing_files_unverified",
+      "incomplete_patch",
+    ].includes(b.reason.code);
+  }
   const m = b.message ?? "";
   // A returned commit with a wrong trailer is unusable. A new isolated
   // session has a new batch ID, branch and result, and can run only once.
   if (m === mismatchedSession)
     return (
       !!b.session &&
-      !b.head &&
       !b.pr &&
+      !b.head &&
       !b.reviewVerdict &&
       (!b.previous_pr ||
         (b.attempt === 2 &&
@@ -229,6 +281,7 @@ export function recoverable(b: Batch) {
       "Cambió el test cuya equivalencia se había verificado.",
       "Cambió un PR o el test revisado. Se requiere otra inspección.",
     ].includes(m) ||
+    m.startsWith("CI failed twice · ") ||
     m.startsWith("Faltan archivos del lote") ||
     m.startsWith("Parche incompleto en ")
   );
@@ -260,20 +313,86 @@ export function recoveryUsed(
   });
 }
 
+export type ResolveBatchOptions = {
+  concurrency?: number;
+  base?: () => Promise<string>;
+};
+
+export function createLimiter(concurrency: number) {
+  const limit = Math.max(1, Math.floor(concurrency));
+  let active = 0;
+  const queue: (() => void)[] = [];
+  const acquire = () => {
+    if (active < limit) {
+      active++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => queue.push(resolve));
+  };
+  const release = () => {
+    const next = queue.shift();
+    if (next) next();
+    else active--;
+  };
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    await acquire();
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!items.length) return [];
+  const limit = Math.max(1, Math.floor(concurrency));
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  let firstError: unknown;
+  const worker = async () => {
+    while (!failed) {
+      const i = next++;
+      if (i >= items.length) return;
+      try {
+        results[i] = await fn(items[i], i);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  const count = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: count }, () => worker()));
+  if (failed) throw firstError;
+  return results;
+}
+
 // Isolation and escalation add nothing if Opus already blocked this PR
 // alone against the same base. A manual request can still retry it.
 export async function unchangedOpusBlock(
   api: API,
   b: Batch,
   sha: string,
-  base?: string,
+  base?: string | (() => Promise<string>),
 ): Promise<Resolution | undefined> {
   if (
     b.message === blockedReview &&
     b.review?.model === "opus" &&
     b.items.length === 1 &&
     b.items[0].head_sha === sha &&
-    b.base_sha === (base ?? (await api("branches/develop")).commit.sha)
+    b.base_sha ===
+      (typeof base === "function"
+        ? await base()
+        : (base ?? (await api("branches/develop")).commit.sha))
   )
     return {
       pr: b.items[0].pr,
@@ -289,6 +408,7 @@ async function assess(
   b: Batch,
   history: Batch[],
   pr: number,
+  getBase: () => Promise<string>,
 ): Promise<Resolution> {
   const original = b.items.find((i) => i.pr === pr)!;
   const source = await inspectSource(api, b.repo, pr);
@@ -302,8 +422,11 @@ async function assess(
     (same &&
       ((inspectionOnly(original) && original.lines !== undefined) ||
         (b.items.length === 1 &&
-          (b.message?.includes("Requiere inspección") ||
-            b.message === "Se requiere inspección del backend."))))
+          (b.reason?.code === "inspection_required" ||
+            b.reason?.code === "backend_inspection_required" ||
+            (!b.reason &&
+              (b.message?.includes("Requiere inspección") ||
+                b.message === "Se requiere inspección del backend."))))))
   )
     return {
       pr,
@@ -329,9 +452,7 @@ async function assess(
     b.primaryReviews.some(
       (r) => r.pr === pr && r.head_sha === sha && r.verdict === "ok",
     );
-  const base = staleApproval(b, sha)
-    ? (await api("branches/develop")).commit.sha
-    : undefined;
+  const base = staleApproval(b, sha) ? await getBase() : undefined;
   const refresh = base && canRefreshBase(b, sha, base);
   if (
     (base && !refresh) ||
@@ -353,7 +474,7 @@ async function assess(
       status: "waiting",
       reason: "GitHub registra cambios solicitados.",
     };
-  const blocked = await unchangedOpusBlock(api, b, sha);
+  const blocked = await unchangedOpusBlock(api, b, sha, base ?? getBase);
   if (blocked) return blocked;
   return {
     pr,
@@ -369,8 +490,29 @@ async function assess(
   };
 }
 
-export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
-  const rows: Resolution[] = [];
+export async function resolveBatch(
+  api: API,
+  b: Batch,
+  history: Batch[],
+  options: ResolveBatchOptions = {},
+) {
+  const concurrency = options.concurrency ?? inspectConcurrency;
+  let cachedBase: Promise<string> | undefined;
+  const getBase =
+    options.base ??
+    (() => {
+      if (!cachedBase) {
+        cachedBase = (async () => {
+          try {
+            return (await api("branches/develop")).commit.sha;
+          } catch (error) {
+            cachedBase = undefined;
+            throw error;
+          }
+        })();
+      }
+      return cachedBase;
+    });
   // Newest batch wins per source, even when only one sibling has advanced.
   const newer = history.slice(
     0,
@@ -383,36 +525,29 @@ export async function resolveBatch(api: API, b: Batch, history: Batch[]) {
       ? history.find((x) => x.repo === b.repo && x.pr === b.previous_pr)
       : undefined,
   );
-  for (const { pr } of b.items) {
+  return mapWithConcurrency(b.items, concurrency, async ({ pr }) => {
     const previous = b.recovery?.find((x) => x.pr === pr);
     if (
       previous &&
       ["sent", "skipped", "observing", "discarded"].includes(previous.status)
-    ) {
-      rows.push(previous);
-      continue;
-    }
+    )
+      return previous;
     const next = newer.find(
       (x) => x.repo === b.repo && x.items.some((i) => i.pr === pr),
     );
-    if (next) {
-      rows.push({
+    if (next)
+      return {
         pr,
-        status: "skipped",
+        status: "skipped" as const,
         reason: "Ya existe un intento posterior.",
         next: next.id,
-      });
-      continue;
-    }
-    if (!ready) {
-      rows.push({
+      };
+    if (!ready)
+      return {
         pr,
-        status: "waiting",
+        status: "waiting" as const,
         reason: "La integración original no se puede reemplazar.",
-      });
-      continue;
-    }
-    rows.push(await assess(api, b, history, pr));
-  }
-  return rows;
+      };
+    return assess(api, b, history, pr, getBase);
+  });
 }

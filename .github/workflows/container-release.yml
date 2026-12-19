@@ -117,7 +117,7 @@ jobs:
             cat "$TMP_OUT/health.headers" >&2
             exit 1
           fi
-          if ! jq -e '. == {"healthy": false, "updated": null}' "$TMP_OUT/health.body" >/dev/null; then
+          if ! jq -e '. == {"healthy": false, "state": "unconfigured", "updated": null}' "$TMP_OUT/health.body" >/dev/null; then
             echo "Unexpected /health JSON payload:" >&2
             cat "$TMP_OUT/health.body" >&2
             exit 1
