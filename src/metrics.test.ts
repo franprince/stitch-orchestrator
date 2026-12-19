@@ -15,13 +15,18 @@ function makePR(
     headRefName: string;
     headRefOid: string;
     baseRefName: string;
+    baseRefOid: string;
     reviewDecision: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
     isDraft: boolean;
     isCrossRepository: boolean;
     additions: number;
     deletions: number;
     mergeable: string;
-    files: { totalCount: number; nodes: { path: string; changeType: string }[] };
+    files: {
+      totalCount: number;
+      pageInfo?: { hasNextPage: boolean; endCursor: string | null };
+      nodes: { path: string; changeType: string }[];
+    };
     commits: { totalCount: number };
     reviews: { totalCount: number };
     labels: { nodes: { name: string }[] };
@@ -409,4 +414,337 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
   expect(rowsByNum.get(41)?.conflict).toBeTrue();
   expect(rowsByNum.get(41)?.preliminary?.reasons).toContain("conflict");
   expect(rowsByNum.get(42)?.conflict).toBeFalse();
+});
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+test("Metrics.poll runs repo syncs with bounded concurrency of 4 and reschedules after all workers settle", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const repos: Repo[] = ["repo-1", "repo-2", "repo-3", "repo-4", "repo-5", "repo-6"];
+  const gates = new Map(repos.map((r) => [r, deferred()]));
+  const started: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const origSetTimeout = globalThis.setTimeout;
+  const scheduledDelays: number[] = [];
+  globalThis.setTimeout = ((_fn: (...args: any[]) => void, delay?: number) => {
+    scheduledDelays.push(Number(delay));
+    return 0 as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+
+  try {
+    const request = (async (_url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      const r: string = body.variables.repo;
+      started.push(r);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await gates.get(r)!.promise;
+      inFlight--;
+      return pageResponse([makePR(1, { headRefOid: `sha-${r}` })], false, null);
+    }) as unknown as typeof fetch;
+
+    const pollPromise = metrics.poll(repos, () => false, request);
+    await Bun.sleep(15);
+
+    expect(started).toHaveLength(4);
+    expect(inFlight).toBe(4);
+    expect(maxInFlight).toBe(4);
+    expect(scheduledDelays).toEqual([]);
+
+    gates.get("repo-1")!.resolve();
+    gates.get("repo-2")!.resolve();
+    await Bun.sleep(15);
+
+    expect(started).toHaveLength(6);
+    expect(inFlight).toBe(4);
+    expect(maxInFlight).toBe(4);
+    expect(scheduledDelays).toEqual([]);
+
+    for (const r of ["repo-3", "repo-4", "repo-5", "repo-6"]) gates.get(r)!.resolve();
+    await pollPromise;
+
+    expect(inFlight).toBe(0);
+    expect(maxInFlight).toBe(4);
+    expect(scheduledDelays).toEqual([300000]);
+    expect(metrics.syncStatuses().map((s) => [s.repo, s.state])).toEqual(
+      expect.arrayContaining(repos.map((r) => [r, "ok"])),
+    );
+    expect(metrics.rows()).toHaveLength(6);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+  }
+});
+
+test("Metrics.poll isolates per-repo errors and timeouts without aborting other repos or rescheduling", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const repos: Repo[] = ["ok-1", "http-fail", "timeout-fail", "ok-2", "ok-3"];
+
+  const origSetTimeout = globalThis.setTimeout;
+  const origConsoleError = console.error;
+  const scheduledDelays: number[] = [];
+  const loggedErrors: unknown[][] = [];
+  globalThis.setTimeout = ((_fn: (...args: any[]) => void, delay?: number) => {
+    scheduledDelays.push(Number(delay));
+    return 0 as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  console.error = (...args: unknown[]) => {
+    loggedErrors.push(args);
+  };
+
+  try {
+    const request = (async (_url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      const r: string = body.variables.repo;
+      if (r === "http-fail") return new Response("bad gateway", { status: 502 });
+      if (r === "timeout-fail") {
+        const err = new Error("timed out");
+        err.name = "TimeoutError";
+        throw err;
+      }
+      return pageResponse([makePR(10, { headRefOid: `sha-${r}` })], false, null);
+    }) as unknown as typeof fetch;
+
+    await metrics.poll(repos, () => false, request);
+
+    const statusByRepo = new Map(metrics.syncStatuses().map((s) => [s.repo, s]));
+    expect(statusByRepo.get("ok-1")?.state).toBe("ok");
+    expect(statusByRepo.get("ok-2")?.state).toBe("ok");
+    expect(statusByRepo.get("ok-3")?.state).toBe("ok");
+    expect(statusByRepo.get("http-fail")).toMatchObject({ state: "error", error: "HTTP 502" });
+    expect(statusByRepo.get("timeout-fail")).toMatchObject({
+      state: "error",
+      error: "Tiempo de espera agotado",
+    });
+    expect(
+      metrics
+        .rows()
+        .map((r) => r.repo)
+        .sort(),
+    ).toEqual(["ok-1", "ok-2", "ok-3"]);
+    expect(loggedErrors).toHaveLength(2);
+    expect(scheduledDelays).toEqual([300000]);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    console.error = origConsoleError;
+  }
+});
+
+test("Metrics.sync paginates moreFiles with bounded concurrency of 4, preserves cursor order, and enforces revision checks", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+
+  const paginatedNums = [1, 2, 3, 4, 5, 6];
+  const prs = [
+    ...paginatedNums.map((num) =>
+      makePR(num, {
+        headRefOid: `head-${num}`,
+        baseRefOid: `base-${num}`,
+        files: {
+          totalCount: 5,
+          pageInfo: { hasNextPage: true, endCursor: `c1-${num}` },
+          nodes: [{ path: `src/pr${num}-a.ts`, changeType: "MODIFIED" }],
+        },
+      }),
+    ),
+    // Exceeds maxSourceFiles (299) and must never trigger moreFiles
+    makePR(7, {
+      headRefOid: "head-7",
+      baseRefOid: "base-7",
+      files: {
+        totalCount: 300,
+        pageInfo: { hasNextPage: true, endCursor: "c1-7" },
+        nodes: [{ path: "src/pr7-a.ts", changeType: "MODIFIED" }],
+      },
+    }),
+  ];
+
+  const page2Gates = new Map(paginatedNums.map((num) => [num, deferred()]));
+  const cursorsByPR = new Map<number, string[]>();
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const request = (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (!body.query.includes("query Files")) return pageResponse(prs, false, null);
+
+    const num: number = body.variables.num;
+    const cursor: string = body.variables.cursor;
+    const seen = cursorsByPR.get(num) ?? [];
+    seen.push(cursor);
+    cursorsByPR.set(num, seen);
+
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    if (cursor.startsWith("c1-")) await page2Gates.get(num)!.promise;
+    inFlight--;
+
+    if (cursor === `c1-${num}`) {
+      // Simulate a force-push revision change on PR #6 so pagination must stop
+      const headRefOid = num === 6 ? "head-6-changed" : `head-${num}`;
+      return Response.json({
+        data: {
+          repository: {
+            pullRequest: {
+              headRefOid,
+              baseRefOid: `base-${num}`,
+              files: {
+                totalCount: 5,
+                pageInfo: { hasNextPage: true, endCursor: `c2-${num}` },
+                nodes: [
+                  { path: `src/pr${num}-b.ts`, changeType: "MODIFIED" },
+                  { path: `src/pr${num}-c.ts`, changeType: "MODIFIED" },
+                ],
+              },
+            },
+          },
+        },
+      });
+    }
+
+    return Response.json({
+      data: {
+        repository: {
+          pullRequest: {
+            headRefOid: `head-${num}`,
+            baseRefOid: `base-${num}`,
+            files: {
+              totalCount: 5,
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                { path: `src/pr${num}-d.ts`, changeType: "MODIFIED" },
+                { path: `src/pr${num}-e.ts`, changeType: "MODIFIED" },
+              ],
+            },
+          },
+        },
+      },
+    });
+  }) as unknown as typeof fetch;
+
+  const syncPromise = metrics.sync(repo, request);
+  await Bun.sleep(15);
+
+  expect(inFlight).toBe(4);
+  expect(maxInFlight).toBe(4);
+
+  for (const num of paginatedNums) page2Gates.get(num)!.resolve();
+  await syncPromise;
+
+  expect(inFlight).toBe(0);
+  expect(maxInFlight).toBe(4);
+  for (const num of [1, 2, 3, 4, 5]) {
+    expect(cursorsByPR.get(num)).toEqual([`c1-${num}`, `c2-${num}`]);
+  }
+  expect(cursorsByPR.get(6)).toEqual(["c1-6"]);
+  expect(cursorsByPR.has(7)).toBeFalse();
+
+  const rowsByNum = new Map(metrics.rows().map((r) => [r.num, r]));
+  for (const num of [1, 2, 3, 4, 5]) {
+    expect(rowsByNum.get(num)?.preliminary).toBeDefined();
+  }
+  expect(rowsByNum.get(6)?.preliminary).toBeUndefined();
+});
+
+test("Metrics.sync stops issuing moreFiles requests and skips SQLite writes when stopped(repo) becomes true", async () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const nums = [1, 2, 3, 4, 5, 6];
+  const prs = nums.map((num) =>
+    makePR(num, {
+      headRefOid: `head-${num}`,
+      baseRefOid: `base-${num}`,
+      files: {
+        totalCount: 5,
+        pageInfo: { hasNextPage: true, endCursor: `c1-${num}` },
+        nodes: [{ path: `src/pr${num}-a.ts`, changeType: "MODIFIED" }],
+      },
+    }),
+  );
+
+  let paused = false;
+  let moreFilesCalls = 0;
+  const gates = new Map(nums.map((num) => [num, deferred()]));
+
+  const request = (async (_url: any, init: any) => {
+    const body = JSON.parse(init.body);
+    if (!body.query.includes("query Files")) return pageResponse(prs, false, null);
+
+    moreFilesCalls++;
+    const num: number = body.variables.num;
+    await gates.get(num)!.promise;
+    return Response.json({
+      data: {
+        repository: {
+          pullRequest: {
+            headRefOid: `head-${num}`,
+            baseRefOid: `base-${num}`,
+            files: {
+              totalCount: 5,
+              pageInfo: { hasNextPage: true, endCursor: `c2-${num}` },
+              nodes: [{ path: `src/pr${num}-b.ts`, changeType: "MODIFIED" }],
+            },
+          },
+        },
+      },
+    });
+  }) as unknown as typeof fetch;
+
+  const syncPromise = metrics.sync(repo, request, () => paused);
+  await Bun.sleep(15);
+  expect(moreFilesCalls).toBe(4);
+
+  paused = true;
+  for (const num of nums) gates.get(num)!.resolve();
+  await syncPromise;
+
+  expect(moreFilesCalls).toBe(4);
+  expect(metrics.rows()).toHaveLength(0);
+  expect(metrics.stamps()).toHaveLength(0);
+  expect(metrics.syncStatuses()).toHaveLength(0);
+});
+
+test("open-PR lookup uses idx_metrics_repo_open partial index and stays in sync with markClosed", () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const rows = [
+    { repo, num: 1, sha: "sha-1", state: "OPEN", updated: "2026-12-17T12:00:00.000Z" },
+    { repo, num: 2, sha: "sha-2", state: "MERGED", updated: "2026-12-17T11:00:00.000Z" },
+    { repo, num: 3, sha: "sha-3", state: "CLOSED", updated: "2026-12-17T10:00:00.000Z" },
+    { repo, num: 4, sha: "sha-4", state: "OPEN", updated: "2026-12-17T09:00:00.000Z" },
+  ];
+  for (const r of rows) {
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [r.repo, r.num, JSON.stringify(r)]);
+  }
+
+  const plan = db
+    .query<{ detail: string }, [Repo]>(
+      "EXPLAIN QUERY PLAN SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
+    )
+    .all(repo)
+    .map((r) => r.detail);
+  expect(plan.join(" ")).toContain("SEARCH metrics USING INDEX idx_metrics_repo_open (repo=?)");
+
+  const openNums = () =>
+    db
+      .query<{ num: number }, [Repo]>(
+        "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN' ORDER BY num",
+      )
+      .all(repo)
+      .map((r) => r.num);
+
+  expect(openNums()).toEqual([1, 4]);
+  metrics.markClosed({ repo, num: 1, sha: "sha-1" } as any, "CLOSED");
+  expect(openNums()).toEqual([4]);
+  metrics.markMerged({ repo, num: 4, sha: "sha-4" } as any);
+  expect(openNums()).toEqual([]);
 });
