@@ -21,8 +21,56 @@ import { validLoopLimit, type Loops } from "./loops";
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
 const cookie = "__Host-stitch";
+
+type Session = { expires: number; csrf: string };
+
+function parsePrTarget(form: URLSearchParams) {
+  const repo = form.get("repo") ?? "";
+  const pr = form.get("pr") ?? "";
+  const sha = form.get("sha") ?? "";
+  const num = Number(pr);
+  if (!/^[1-9]\d*$/.test(pr) || !Number.isSafeInteger(num) || !oid.test(sha))
+    return;
+  return { repo, num, sha };
+}
+
+function jsonWithCsrf(
+  session: Session,
+  headers: Headers,
+  body: Record<string, unknown>,
+  rotate: boolean,
+) {
+  if (rotate) session.csrf = random();
+  headers.set("Content-Type", "application/json; charset=utf-8");
+  return Response.json({ ...body, csrf: session.csrf }, { headers });
+}
+
+function actionResponse(
+  session: Session,
+  headers: Headers,
+  result: string,
+  options: {
+    rotate: boolean;
+    body?: () => Record<string, unknown>;
+    onSuccess?: () => void;
+    unavailableAsError?: boolean;
+  },
+) {
+  if (result === "invalid") return new Response("", { headers, status: 400 });
+  if (result === "stale") return new Response("", { headers, status: 409 });
+  if (options.unavailableAsError && result === "unavailable")
+    return new Response("", { headers, status: 502 });
+  options.onSuccess?.();
+  return jsonWithCsrf(
+    session,
+    headers,
+    options.body ? options.body() : { result },
+    options.rotate,
+  );
+}
+
 export class Dashboard {
-  sessions = new Map<string, { expires: number; csrf: string }>();
+  sessions = new Map<string, Session>();
   lastTick = 0;
   wake = () => {};
   onboarding: Record<string, OnboardingStatus> = {};
@@ -129,44 +177,34 @@ export class Dashboard {
     });
   }
   fixConflict(form: URLSearchParams, authorized: () => boolean) {
-    const repo = form.get("repo") ?? "";
-    const num = form.get("pr") ?? "";
-    const sha = form.get("sha") ?? "";
+    const target = parsePrTarget(form);
     if (
-      !this.scopes.includes(repo) ||
-      (repo !== ownRepo && !this.batchRepos.includes(repo)) ||
-      !/^[1-9]\d*$/.test(num) ||
-      !Number.isSafeInteger(Number(num)) ||
-      !oid.test(sha)
+      !target ||
+      !this.scopes.includes(target.repo) ||
+      (target.repo !== ownRepo && !this.batchRepos.includes(target.repo))
     )
       return { result: "invalid" };
-    const target = { repo, num: Number(num), sha };
+    const { repo, num, sha } = target;
     const ready = () => {
       if (!authorized() || !this.scopes.includes(repo)) return false;
       const history = this.worker.listForRepos([repo]);
       return this.reviewRows(
         history,
-        this.metrics.pullRows(repo, target.num),
-      ).some(
-        (row) => row.num === target.num && row.sha === sha && row.conflictFix,
-      );
+        this.metrics.pullRows(repo, num),
+      ).some((row) => row.num === num && row.sha === sha && row.conflictFix);
     };
     return this.conflicts.change(target, form, ready);
   }
   private reviewInput(form: URLSearchParams) {
-    const repo = form.get("repo") ?? "";
-    const num = form.get("pr") ?? "";
-    const sha = form.get("sha") ?? "";
+    const target = parsePrTarget(form);
     if (
-      repo === ownRepo ||
-      !this.repos.includes(repo) ||
-      !this.batchRepos.includes(repo) ||
-      !/^[1-9]\d*$/.test(num) ||
-      !Number.isSafeInteger(Number(num)) ||
-      !/^[a-f0-9]{40}$/.test(sha)
+      !target ||
+      target.repo === ownRepo ||
+      !this.repos.includes(target.repo) ||
+      !this.batchRepos.includes(target.repo)
     )
       return;
-    return { repo, num: Number(num), sha };
+    return target;
   }
   requestReview(form: URLSearchParams) {
     const input = this.reviewInput(form);
@@ -202,22 +240,19 @@ export class Dashboard {
     form: URLSearchParams,
     authorized: () => boolean,
   ) {
-    const num = form.get("pr") ?? "";
-    const sha = form.get("sha") ?? "";
+    const target = parsePrTarget(form);
     if (
-      form.get("repo") !== ownRepo ||
+      !target ||
+      target.repo !== ownRepo ||
       !this.scopes.includes(ownRepo) ||
       (action === "merge" && form.get("confirm") !== "develop") ||
-      form.get("batch") ||
-      !/^[1-9]\d*$/.test(num) ||
-      !Number.isSafeInteger(Number(num)) ||
-      !/^[a-f0-9]{40}$/.test(sha)
+      form.get("batch")
     )
       return { result: "invalid" };
-    const row = this.reviewRows(
-      [],
-      this.metrics.pullRows(ownRepo, Number(num)),
-    ).find((r) => r.num === Number(num) && r.sha === sha);
+    const { num, sha } = target;
+    const row = this.reviewRows([], this.metrics.pullRows(ownRepo, num)).find(
+      (r) => r.num === num && r.sha === sha,
+    );
     if (action === "merge") {
       if (!row?.canMerge) return { result: "stale" };
       const response = await this.codex.merge(row.num, sha, authorized);
@@ -431,12 +466,11 @@ export class Dashboard {
         this.batchRepos.filter((r) => this.repos.includes(r)),
         authorized,
       );
-      if (result === "stale") return respond("", 409);
-      if (result === "unavailable") return respond("", 502);
-      session.csrf = random();
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      this.wake();
-      return Response.json({ result, csrf: session.csrf }, { headers });
+      return actionResponse(session, headers, result, {
+        rotate: true,
+        unavailableAsError: true,
+        onSuccess: () => this.wake(),
+      });
     }
     if (path === "/dashboard/conflicts") {
       const response = this.fixConflict(
@@ -444,11 +478,10 @@ export class Dashboard {
         () =>
           this.sessions.get(sid) === session && session.expires > Date.now(),
       );
-      if (response.result === "invalid") return respond("", 400);
-      if (response.result === "stale") return respond("", 409);
-      if (form.get("action") !== "status") session.csrf = random();
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json({ ...response, csrf: session.csrf }, { headers });
+      return actionResponse(session, headers, response.result, {
+        rotate: form.get("action") !== "status",
+        body: () => response,
+      });
     }
     if (
       path === "/dashboard/codex-review" ||
@@ -459,33 +492,31 @@ export class Dashboard {
         form,
         authorized,
       );
-      if (response.result === "invalid") return respond("", 400);
-      if (response.result === "stale") return respond("", 409);
-      if (["sent", "merged", "unknown"].includes(response.result))
-        session.csrf = random();
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json({ ...response, csrf: session.csrf }, { headers });
+      return actionResponse(session, headers, response.result, {
+        rotate: ["sent", "merged", "unknown"].includes(response.result),
+        body: () => response,
+      });
     }
     if (path === "/dashboard/review" || path === "/dashboard/resolve") {
       const result =
         path === "/dashboard/review"
           ? this.requestReview(form)
           : await this.resolveBlock(form, authorized);
-      if (result === "invalid") return respond("", 400);
-      if (result === "stale") return respond("", 409);
-      session.csrf = random();
-      if (result === "queued" || result === "resumed") this.wake();
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json({ result, csrf: session.csrf }, { headers });
+      return actionResponse(session, headers, result, {
+        rotate: true,
+        onSuccess: () => {
+          if (result === "queued" || result === "resumed") this.wake();
+        },
+      });
     }
     if (path === "/dashboard/loops") {
       if (!this.loops) return respond("", 503);
-      const result = this.loops.change(form);
-      if (result === "invalid") return respond("", 400);
-      if (result === "stale") return respond("", 409);
-      session.csrf = random();
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json({ result, csrf: session.csrf, board: this.loops.view() }, { headers });
+      const loops = this.loops;
+      const result = loops.change(form);
+      return actionResponse(session, headers, result, {
+        rotate: true,
+        body: () => ({ result, board: loops.view() }),
+      });
     }
     if (path === "/dashboard/logout") {
       this.sessions.delete(sid);
@@ -501,11 +532,10 @@ export class Dashboard {
         this.batchRepos,
         form.get("action") === "preview" ? this.worker.all() : [],
       );
-      if (change.result === "invalid") return respond("", 400);
-      if (change.result === "stale") return respond("", 409);
-      if (change.result === "saved") session.csrf = random();
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json({ ...change, csrf: session.csrf }, { headers });
+      return actionResponse(session, headers, change.result, {
+        rotate: change.result === "saved",
+        body: () => change,
+      });
     }
     if (path === "/dashboard/worker") {
       const result = this.changeWorker(form);
