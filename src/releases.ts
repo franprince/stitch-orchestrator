@@ -3,7 +3,7 @@ import { actionsGate, actionsRunUrl, type GateResult, missingJobs, workflows } f
 import { type API, changesRequested, github } from "./github";
 import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
-import type { ReleaseReason } from "./reasons";
+import { formatReleaseReason, type ReleaseReason } from "./reasons";
 import { buildNotes, comparison, type Notes, renderNotes } from "./release-notes";
 
 const zone = "America/Argentina/Buenos_Aires";
@@ -40,6 +40,8 @@ type Release = {
 export type MonitorResult = {
   state: "monitoring" | "done" | "failed" | "blocked";
   detail?: string;
+  technicalDetail?: string;
+  reason?: ReleaseReason;
   runUrl?: string;
 };
 export const publishing = (release: Release) =>
@@ -106,10 +108,16 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
           .filter((n: any) => typeof n === "string" && n);
       } catch {}
     }
-    const detail = failing.length
-      ? `Falló ${wf} en ${failing.join(", ")} (${failedRun.conclusion}).`
-      : `Falló el workflow ${wf} (${failedRun.conclusion}).`;
-    return { state: "failed", detail, runUrl };
+    const reason: ReleaseReason = {
+      code: "production_workflow_failed",
+      params: {
+        workflow: wf,
+        ...(failing.length ? { jobs: failing } : {}),
+        conclusion: failedRun.conclusion,
+      },
+    };
+    const detail = formatReleaseReason({ state: "failed", reason });
+    return { state: "failed", detail, reason, runUrl };
   }
   if (x.repo === "asaichi-coffee") {
     const smoke = runs.find(
@@ -130,13 +138,19 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
         ? ["Koma tests", "Publish Koma"]
         : ["verify", "Production health"];
     const missing = await missingJobs(api, run.id, merged, expected);
-    return missing.length
-      ? {
-          state: "blocked",
-          detail: `Faltan jobs requeridos en ${file}: ${missing.join(", ")}.`,
-          runUrl,
-        }
-      : { state: "done", runUrl };
+    if (missing.length) {
+      const reason: ReleaseReason = {
+        code: "production_missing_jobs",
+        params: { workflow: file, jobs: missing },
+      };
+      return {
+        state: "blocked",
+        detail: formatReleaseReason({ state: "blocked", reason }),
+        reason,
+        runUrl,
+      };
+    }
+    return { state: "done", runUrl };
   }
   if (x.repo !== "nihongo-renshuu") return { state: "monitoring" };
   const tip = await api("commits/main");
@@ -147,18 +161,39 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
       tip.parents[0].sha === merged &&
       tip.commit.message.startsWith("chore(release):")
     )
-  )
+  ) {
+    const reason: ReleaseReason = {
+      code: "production_unexpected_commit",
+      params: { sha: String(tip.sha).slice(0, 7) },
+    };
     return {
       state: "blocked",
-      detail: `Commit inesperado en main (${String(tip.sha).slice(0, 7)}).`,
+      detail: formatReleaseReason({ state: "blocked", reason }),
+      reason,
     };
+  }
   const statuses = await api("commits/" + tip.sha + "/status");
   const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
-  if (["failure", "error"].includes(vercel?.state))
+  if (["failure", "error"].includes(vercel?.state)) {
+    const technicalDetail =
+      typeof vercel.description === "string" && vercel.description.trim()
+        ? vercel.description.trim()
+        : undefined;
+    const reason: ReleaseReason = {
+      code: "production_vercel_failed",
+      params: {
+        target: "status",
+        vercelState: vercel.state,
+        ...(technicalDetail ? { technicalDetail } : {}),
+      },
+    };
     return {
       state: "failed",
-      detail: `Falló el deploy de Vercel (${vercel.state}${vercel.description ? ": " + vercel.description : ""}).`,
+      detail: formatReleaseReason({ state: "failed", reason }),
+      ...(technicalDetail ? { technicalDetail } : {}),
+      reason,
     };
+  }
   const releaseRun = runs.find(
     (r: any) => r.path === ".github/workflows/release.yml" && r.conclusion === "success",
   );
@@ -169,12 +204,26 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const prod = deployments.find((d: any) => d.sha === tip.sha && d.environment === "Production");
   if (!prod) return { state: "monitoring", runUrl };
   const [latest] = await api("deployments/" + prod.id + "/statuses");
-  if (["error", "failure"].includes(latest?.state))
+  if (["error", "failure"].includes(latest?.state)) {
+    const technicalDetail =
+      typeof latest.description === "string" && latest.description.trim()
+        ? latest.description.trim()
+        : undefined;
+    const reason: ReleaseReason = {
+      code: "production_vercel_failed",
+      params: {
+        target: "production",
+        vercelState: latest.state,
+        ...(technicalDetail ? { technicalDetail } : {}),
+      },
+    };
     return {
       state: "failed",
-      detail: `Falló el deploy de Vercel en Production (${latest.state}${latest.description ? ": " + latest.description : ""}).`,
-      runUrl,
+      detail: formatReleaseReason({ state: "failed", reason }),
+      ...(technicalDetail ? { technicalDetail } : {}),
+      reason,
     };
+  }
   return latest?.state === "success" && latest.creator?.login === "vercel[bot]"
     ? { state: "done", runUrl }
     : { state: "monitoring", runUrl };
@@ -455,14 +504,22 @@ export class Releases {
     if (x.state === "monitoring") {
       const res = await monitor(x, api);
       if (res.runUrl) x.ciUrl = res.runUrl;
-      if (res.state !== "monitoring")
-        this.save(x, res.state, res.detail || "Production deployment " + res.state, {
+      if (res.state !== "monitoring") {
+        const reason: ReleaseReason = res.reason ?? {
           code: "production_deployment",
           params: {
             state: res.state,
             ...(res.detail ? { detail: res.detail } : {}),
+            ...(res.technicalDetail ? { technicalDetail: res.technicalDetail } : {}),
           },
-        });
+        };
+        this.save(
+          x,
+          res.state,
+          res.detail || formatReleaseReason({ state: res.state, reason }),
+          reason,
+        );
+      }
       return;
     }
     if (!x.pr)

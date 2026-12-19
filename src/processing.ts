@@ -3,6 +3,7 @@ import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
+import { type BatchReasonCode, formatBatchReason, formatKnownBatchReason } from "./reasons";
 import { exceedsGroupSize, largeChange } from "./review-model";
 import { blockedReview, mismatchedSession } from "./review-report";
 import type { Batch, Worker } from "./worker";
@@ -73,29 +74,20 @@ function manualReview(row: Pull, paused: boolean) {
   return manual("El orquestador requiere revisión de Codex y merge manual.");
 }
 
-const holdReasons: Record<string, string> = {
-  "No result after 1h":
-    "Claude no devolvió un resultado en una hora. Se espera la sesión original.",
-  "Review required": "GitHub requiere revisión antes del merge.",
-  "CI timeout": "Venció la espera del CI. Se volverá a consultar GitHub.",
-  "CI failed twice": "El CI falló en ambos intentos.",
-  "Required CI unavailable": "GitHub no confirmó los controles de CI requeridos.",
-  "Too many checks": "No se pudieron verificar todos los controles de CI.",
-  "Missing Opus routine": "Falta configurar la rutina de Opus.",
-  "External or infrastructure failure": "Falló la infraestructura del CI.",
-  "Merge declined": "GitHub no permitió el merge.",
-  "Inputs changed": "El PR o la rama base cambiaron durante la revisión.",
-  "Candidate or inputs stale": "Cambió el candidato de integración o uno de sus PRs.",
-  "Blocked or unexpected result": "El resultado quedó bloqueado o fuera del alcance del lote.",
-};
+const manualReasonCodes = new Set<BatchReasonCode>([
+  "inspection_required",
+  "backend_inspection_required",
+  "recovery_inputs_changed",
+]);
 
 function previousAttempt(batch: Batch, row: Pull): Processing {
   const recovery = batch.recovery?.find((r) => r.pr === row.num);
   if (recovery?.sha ? recovery.sha !== row.sha : !includesRevision(batch, row.num, row.sha))
     return blocked("El worker está comprobando el intento de la versión anterior.");
   if (recovery?.status === "sensitive") return manual(recovery.reason);
+  const code = batch.reason?.code;
   const message = batch.message ?? "";
-  if (message === blockedReview) {
+  if (code === "review_blocked" || (!code && message === blockedReview)) {
     if (recovery?.reason.includes("Opus")) return blocked(recovery.reason);
     const model =
       batch.review?.model === "opus"
@@ -105,7 +97,8 @@ function previousAttempt(batch: Batch, row: Pull): Processing {
           : "Claude";
     return blocked(model + " bloqueó la revisión. Se espera un cambio o una nueva revisión.");
   }
-  if (message === mismatchedSession)
+  if (code === "session_mismatch") return blocked(formatBatchReason(batch));
+  if (!code && message === mismatchedSession)
     return blocked(message + " Se descartó el resultado para este commit.");
   if (
     batch.primaryReviews?.some(
@@ -113,9 +106,17 @@ function previousAttempt(batch: Batch, row: Pull): Processing {
     )
   )
     return manual("La revisión de este commit quedó sin una decisión concluyente.");
+  if (code) {
+    const reason = formatBatchReason(batch);
+    if (manualReasonCodes.has(code)) return manual(recovery?.reason || reason);
+    return blocked(reason || recovery?.reason || "El lote anterior sigue en espera.");
+  }
   if (/manual|inspección/i.test(message)) return manual(recovery?.reason ?? message);
   return blocked(
-    holdReasons[message] || recovery?.reason || message || "El lote anterior sigue en espera.",
+    formatKnownBatchReason({ message }) ||
+      recovery?.reason ||
+      message ||
+      "El lote anterior sigue en espera.",
   );
 }
 
