@@ -2313,3 +2313,79 @@ test("the orchestrator can resolve conflicts while remaining outside automated b
   expect(panel.batchRepos).not.toContain(ownRepo);
   expect(panel.publish).not.toContain(ownRepo);
 });
+
+test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuses, and CSRF rotation", async () => {
+  const source = uiText("panel.js");
+  const start = source.indexOf("function updateCsrf(");
+  const end = source.indexOf("function mergeAction(");
+  const slice = source.slice(start, end);
+  const inputs = [{ value: "tok-0" }, { value: "tok-0" }];
+  const data = { csrf: "tok-0" };
+  let reloads = 0;
+  const requests: { url: string; method: string; body: URLSearchParams; hasSignal: boolean }[] = [];
+  let nextResponse: () => Response = () => Response.json({ ok: true, csrf: "tok-1" });
+
+  const { postForm } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    `${slice}
+    return { postForm };`,
+  )(
+    data,
+    { querySelectorAll: () => inputs },
+    { reload: () => { reloads++; } },
+    async (url: string, init: { method: string; body: URLSearchParams; signal?: AbortSignal }) => {
+      requests.push({ url, method: init.method, body: init.body, hasSignal: Boolean(init.signal) });
+      return nextResponse();
+    },
+  );
+
+  // Plain object + default CSRF rotation
+  const ok1 = await postForm("/dashboard/retry-ci", { batch: "b1", head: "h1" }, { timeoutMs: 45000 });
+  expect(ok1).toEqual({ ok: true, data: { ok: true, csrf: "tok-1" } });
+  expect(requests[0].url).toBe("/dashboard/retry-ci");
+  expect(requests[0].method).toBe("POST");
+  expect(requests[0].body.get("csrf")).toBe("tok-0");
+  expect(requests[0].body.get("batch")).toBe("b1");
+  expect(requests[0].hasSignal).toBeTrue();
+  expect(data.csrf).toBe("tok-1");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
+
+  // URLSearchParams + response without csrf (e.g. selector preview) must not overwrite data.csrf
+  const params = new URLSearchParams([["pick", "a"], ["pick", "b"]]);
+  nextResponse = () => Response.json({ result: "preview", counts: { opus: 1, sonnet: 0, changed: 0, forced: 0 } });
+  const preview = await postForm("/dashboard/selector", params, { timeoutMs: 15000 });
+  expect(preview.ok).toBeTrue();
+  expect(requests[1].body.getAll("pick")).toEqual(["a", "b"]);
+  expect(requests[1].body.get("csrf")).toBe("tok-1");
+  expect(data.csrf).toBe("tok-1");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
+
+  // autoRotateCsrf: false leaves data.csrf untouched even when payload.csrf is present
+  nextResponse = () => Response.json({ result: "refused", csrf: "tok-ignored" });
+  const refused = await postForm("/dashboard/review", { repo: "r" }, { autoRotateCsrf: false });
+  expect(refused).toEqual({ ok: true, data: { result: "refused", csrf: "tok-ignored" } });
+  expect(data.csrf).toBe("tok-1");
+
+  // 403 reloads by default
+  nextResponse = () => new Response("forbidden", { status: 403 });
+  const reloaded = await postForm("/dashboard/loops", { action: "save" });
+  expect(reloaded).toEqual({ reloaded: true });
+  expect(reloads).toBe(1);
+
+  // reloadOn403: false throws instead of reloading
+  await expect(postForm("/dashboard/resolve", { action: "astra" }, { reloadOn403: false })).rejects.toThrow();
+  expect(reloads).toBe(1);
+
+  // staleStatuses returns { status, stale: true } without throwing
+  nextResponse = () => new Response("conflict", { status: 409 });
+  const stale = await postForm("/dashboard/selector", { action: "save" }, { staleStatuses: [400, 409] });
+  expect(stale).toEqual({ status: 409, stale: true });
+
+  // Non-OK status not in staleStatuses throws
+  nextResponse = () => new Response("server error", { status: 500 });
+  await expect(postForm("/dashboard/conflicts", { action: "status" }, { staleStatuses: [400, 409] })).rejects.toThrow();
+});
+
