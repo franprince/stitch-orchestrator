@@ -1,5 +1,8 @@
 import type { Item } from "./candidate";
-import { checks, workflows } from "./ci-config";
+import { checks, matchesRunPR, workflows } from "./ci-config";
+
+export { matchesRunPR } from "./ci-config";
+
 import type { API } from "./github";
 import { unstarted } from "./pc-ci";
 import { fullName, type Repo } from "./queue";
@@ -48,23 +51,6 @@ export async function failingJobs(
   } catch {
     return [];
   }
-}
-
-export function matchesRunPR(
-  run: any,
-  pr: number | undefined,
-  base: string | undefined,
-  head: string | undefined,
-): boolean {
-  return Boolean(
-    run?.pull_requests?.some(
-      (p: any) =>
-        p?.number === pr &&
-        p.base?.ref === "develop" &&
-        p.base.sha === base &&
-        p.head?.sha === head,
-    ),
-  );
 }
 
 export function isOpenDevelopPR(p: any, repo: string, pr: number | undefined): boolean {

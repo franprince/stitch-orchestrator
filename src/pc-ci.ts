@@ -1,5 +1,4 @@
-import { matchesRunPR } from "./ci";
-import { checks, workflows } from "./ci-config";
+import { checks, matchesRunPR, workflows } from "./ci-config";
 import type { API } from "./github";
 import { fullName } from "./queue";
 import type { Batch } from "./worker";

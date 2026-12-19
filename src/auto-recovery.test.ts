@@ -1665,8 +1665,8 @@ test("integrationReady enforces isOpenDevelopPR and branch-specific guards in bo
     state: "open",
     draft: false,
     merged: false,
-    auto_merge: null as any,
-    labels: [] as any[],
+    auto_merge: null,
+    labels: [],
     base: { ref: "develop" },
     head: { ref, sha: headSha, repo: { full_name: fullName(repo) } },
   });
@@ -1712,7 +1712,7 @@ test("integrationReady enforces isOpenDevelopPR and branch-specific guards in bo
     items: [{ pr: 23, head_sha: hash("c"), paths: ["src/app.ts"], lines: 5 }],
   };
   const makeApi =
-    (prObj: any, requestedChanges = false) =>
+    (prObj: object, requestedChanges = false) =>
     async (path: string) => {
       if (path.includes("/reviews?"))
         return requestedChanges ? [{ state: "CHANGES_REQUESTED" }] : [];
