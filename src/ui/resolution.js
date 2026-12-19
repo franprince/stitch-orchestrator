@@ -19,6 +19,8 @@ function reviewNode(batch) {
       span("flex retry-label", icon(resume ? "play" : "stitch"), label),
     );
     action.setAttribute("aria-haspopup", "dialog");
+    action.dataset.focusKey = "batch-review:" + batch.id;
+    action.dataset.focusFallback = "batch:" + batch.id;
     return action;
   }
   if (single && rows.length)
@@ -53,6 +55,8 @@ function resolutionAction(r) {
     label,
   );
   control.setAttribute("aria-haspopup", "dialog");
+  control.dataset.focusKey = "resolution:" + r.repo + "#" + r.num;
+  control.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
   return control;
 }
 

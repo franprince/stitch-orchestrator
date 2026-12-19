@@ -20,7 +20,7 @@ function icon(name) {
 }
 function button(c, label, click, ...content) {
   const b = el("button", c, ...content);
-  b.setAttribute("aria-label", label);
+  if (label) b.setAttribute("aria-label", label);
   b.onclick = click;
   return b;
 }
@@ -56,7 +56,10 @@ function plural(count, singular, pluralForm = singular) {
 }
 function bindRowClick(row, target) {
   row.onclick = (event) => {
-    if (!event.target.closest("a,button")) target.click();
+    if (!event.target.closest("a,button")) {
+      target.focus({ preventScroll: true });
+      target.click();
+    }
   };
   return row;
 }
@@ -849,6 +852,7 @@ function batchRow(b) {
   );
   more.title = "Ampliar mapa y ver detalle";
   more.setAttribute("aria-haspopup", "dialog");
+  more.dataset.focusKey = "batch:" + b.id;
   const outcome = div("outcome", badge(state));
   const holdSummary = b.state === "hold" ? formatBatchReason(b) : "";
   if (holdSummary) {
@@ -1037,6 +1041,8 @@ function prRow(r) {
       ),
     );
     association.setAttribute("aria-haspopup", "dialog");
+    association.dataset.focusKey = "pr-batch:" + r.repo + "#" + r.num + ":" + b.id;
+    association.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
   }
   const group = div("pr-assignment");
   if (b || r.canMerge || !r.reviewAction) group.append(association);
@@ -1055,6 +1061,7 @@ function prRow(r) {
     icon("next"),
   );
   more.setAttribute("aria-haspopup", "dialog");
+  more.dataset.focusKey = "pr:" + r.repo + "#" + r.num;
   const row = div(
     "pr-row",
     div("flex", span("project-icon " + r.repo, icon(r.repo)), info),
@@ -1109,7 +1116,7 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount) {
     const help = button(
       "text-link",
       "Cómo funciona",
-      () => $("help").showModal(),
+      () => openHelp(),
       "Cómo funciona",
       icon("help"),
     );
@@ -1473,10 +1480,7 @@ async function displayList(prefetched) {
     const result = await fetchListPage(listUrl, controller.signal);
     if (!result || seq !== listSeq) return;
     renderListPage(groups, result, filtered, unassigned);
-    if ($("notice").dataset.sync) {
-      $("notice").hidden = true;
-      delete $("notice").dataset.sync;
-    }
+    if ($("notice").dataset.sync) clearNotice();
   } catch (err) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     notice("No se pudo actualizar la lista. Se muestran los últimos datos disponibles.", true);
@@ -1487,12 +1491,56 @@ async function displayList(prefetched) {
 }
 
 let releaseNotesController = null;
+let detailReturnFocus = null;
+let pendingDetailFocus = null;
 function abortReleaseNotes() {
   releaseNotesController?.abort();
   releaseNotesController = null;
 }
+function captureFocusTarget(element) {
+  if (!element || element === document.body || element === document.documentElement) return null;
+  return {
+    element,
+    focusKey: element.dataset?.focusKey || "",
+    fallbackKey: element.dataset?.focusFallback || "",
+    id: element.id || "",
+    ariaLabel: element.getAttribute?.("aria-label") || "",
+  };
+}
+function restoreDetailFocus() {
+  const target = detailReturnFocus;
+  detailReturnFocus = null;
+  if (!target) return;
+  if (target.element?.isConnected) {
+    target.element.focus({ preventScroll: true });
+    return;
+  }
+  const candidate =
+    (target.focusKey &&
+      document.querySelector(`[data-focus-key="${CSS.escape(target.focusKey)}"]`)) ||
+    (target.fallbackKey &&
+      document.querySelector(`[data-focus-key="${CSS.escape(target.fallbackKey)}"]`)) ||
+    (target.id && $(target.id)) ||
+    (target.ariaLabel &&
+      document.querySelector(`[aria-label="${CSS.escape(target.ariaLabel)}"]`));
+  if (candidate?.isConnected) candidate.focus({ preventScroll: true });
+}
+function openHelp() {
+  const help = $("help");
+  if (!help.open) help.showModal();
+  help.scrollTop = 0;
+  const guide = $("guide");
+  guide.tabIndex = -1;
+  guide.focus({ preventScroll: true });
+}
 function showDetail(title, ...content) {
   abortReleaseNotes();
+  if (!$("detail").open) {
+    const activeTarget = captureFocusTarget(document.activeElement);
+    detailReturnFocus =
+      activeTarget || (pendingDetailFocus?.seq === detailSeq ? pendingDetailFocus.target : null);
+  }
+  pendingDetailFocus = null;
   const heading = el("h2", "", title);
   heading.id = "detail-title";
   heading.tabIndex = -1;
@@ -1725,6 +1773,9 @@ async function batchDetail(batchOrId) {
   const controller = new AbortController();
   detailAbort = controller;
   const seq = ++detailSeq;
+  if (!$("detail").open) {
+    pendingDetailFocus = { seq, target: captureFocusTarget(document.activeElement) };
+  }
   try {
     const res = await fetch("/dashboard/batch?" + new URLSearchParams({ id }), {
       cache: "no-store",
@@ -1751,12 +1802,15 @@ async function batchDetail(batchOrId) {
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
+  const feedback = el("p", "muted");
+  feedback.setAttribute("role", "status");
   const send = button(
     "text-link",
     label,
     async () => {
       send.disabled = true;
-      send.textContent = "Comprobando el lote…";
+      feedback.className = "muted";
+      feedback.textContent = "Comprobando el lote…";
       try {
         const res = await postForm(
           "/dashboard/retry-ci",
@@ -1765,12 +1819,14 @@ function ciRetryButton(b) {
         );
         if (res.reloaded) return;
         if (res.stale) {
-          send.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
+          feedback.className = "orange";
+          feedback.textContent = "El lote cambió o el CI no está disponible. Actualizá el panel.";
           return;
         }
         const { result } = res.data;
         if (result === "refused") {
-          send.textContent =
+          feedback.className = "orange";
+          feedback.textContent =
             "GitHub rechazó el pedido. Revisá los permisos y el cupo antes de reintentar.";
           return;
         }
@@ -1780,7 +1836,8 @@ function ciRetryButton(b) {
         else notice("Envío sin confirmar. Revisá Actions antes de volver a intentar.", true);
         void refresh();
       } catch {
-        send.textContent = "Sin confirmación. Revisá Actions y actualizá el panel.";
+        feedback.className = "orange";
+        feedback.textContent = "Sin confirmación. Revisá Actions y actualizá el panel.";
       }
     },
     icon("play"),
@@ -1789,6 +1846,7 @@ function ciRetryButton(b) {
   return div(
     "input-pr",
     send,
+    feedback,
     el(
       "p",
       "muted",
@@ -1848,6 +1906,8 @@ function mergeAction(r) {
     "Mergear",
   );
   action.setAttribute("aria-haspopup", "dialog");
+  action.dataset.focusKey = "merge:" + r.repo + "#" + r.num;
+  action.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
   return action;
 }
 function confirmMerge(r) {
@@ -1950,6 +2010,8 @@ function reviewAction(r) {
     label,
   );
   action.setAttribute("aria-haspopup", "dialog");
+  action.dataset.focusKey = "review:" + r.repo + "#" + r.num;
+  action.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
   if (error) action.title = error;
   return action;
 }
@@ -3055,6 +3117,17 @@ function display(prefetchedList) {
   }
   if (!$("publication").hidden) showReleases(visible);
 }
+function clearNotice() {
+  const box = $("notice");
+  box.hidden = true;
+  if (box.firstElementChild) box.firstElementChild.textContent = "";
+  box.querySelector(".notice-action")?.remove?.();
+  delete box.dataset.sync;
+  const statusRegion = $("notice-status");
+  const alertRegion = $("notice-alert");
+  if (statusRegion) statusRegion.textContent = "";
+  if (alertRegion) alertRegion.textContent = "";
+}
 function notice(message, bad = false, action = null) {
   const box = $("notice");
   box.hidden = false;
@@ -3065,6 +3138,22 @@ function notice(message, bad = false, action = null) {
   if (action) {
     const retry = button("text-link notice-action", action.label, action.onClick, action.label);
     box.insertBefore(retry, box.querySelector(".dismiss"));
+  }
+  const statusRegion = $("notice-status");
+  const alertRegion = $("notice-alert");
+  const activeRegion = bad ? alertRegion : statusRegion;
+  const otherRegion = bad ? statusRegion : alertRegion;
+  if (otherRegion) otherRegion.textContent = "";
+  if (activeRegion) {
+    if (activeRegion.textContent === message) {
+      activeRegion.textContent = "";
+      setTimeout(() => {
+        if (!box.hidden && box.firstElementChild.textContent === message)
+          activeRegion.textContent = message;
+      }, 0);
+    } else {
+      activeRegion.textContent = message;
+    }
   }
 }
 function workerFeedback(result, fallback = "") {
@@ -3233,10 +3322,7 @@ async function refresh() {
         loopPanel.display();
       }
       showStatus();
-      if ($("notice").dataset.sync) {
-        $("notice").hidden = true;
-        delete $("notice").dataset.sync;
-      }
+      if ($("notice").dataset.sync) clearNotice();
       return;
     }
     const fresh = JSON.parse(raw);
@@ -3254,16 +3340,15 @@ async function refresh() {
     display(prefetchedList);
     // A live update should not drop keyboard focus from a row or chart.
     if (focused && !focused.isConnected) {
+      const focusKey = focused.dataset?.focusKey;
       const attr = focused.hasAttribute("href") ? "href" : "aria-label";
       const value = focused.getAttribute(attr);
-      if (value)
-        document.querySelector(`[${attr}="${CSS.escape(value)}"]`)?.focus({ preventScroll: true });
+      const next =
+        (focusKey && document.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)) ||
+        (value && document.querySelector(`[${attr}="${CSS.escape(value)}"]`));
+      next?.focus({ preventScroll: true });
     }
-    if ($("notice").dataset.sync) {
-      $("notice").hidden = true;
-      $("notice").querySelector(".notice-action")?.remove();
-      delete $("notice").dataset.sync;
-    }
+    if ($("notice").dataset.sync) clearNotice();
   } catch {
     notice("No se pudo actualizar el panel. Se muestran los últimos datos disponibles.", true, {
       label: "Reintentar",
@@ -3289,6 +3374,7 @@ $("new").onclick = () => {
   if ($("repo").value) $("target").value = $("repo").value;
   confirmRepo();
   $("modal").showModal();
+  $("target").focus({ preventScroll: true });
 };
 $("cancel").onclick = () => $("modal").close();
 $("modal").querySelector("form").onsubmit = (event) => {
@@ -3297,7 +3383,10 @@ $("modal").querySelector("form").onsubmit = (event) => {
 };
 for (const dialog of document.querySelectorAll("dialog")) {
   dialog.addEventListener("close", () => {
-    if (dialog.id === "detail") abortReleaseNotes();
+    if (dialog.id === "detail") {
+      abortReleaseNotes();
+      restoreDetailFocus();
+    }
     if (pendingRefresh && !document.hidden && !document.querySelector("dialog[open]")) {
       pendingRefresh = false;
       void refresh();
@@ -3313,12 +3402,8 @@ $("detail").onclose = () => {
 };
 for (const b of document.querySelectorAll("dialog .dismiss"))
   b.onclick = () => b.closest("dialog").close();
-for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => $("help").showModal();
-$("notice").querySelector(".dismiss").onclick = () => {
-  $("notice").hidden = true;
-  $("notice").querySelector(".notice-action")?.remove();
-  delete $("notice").dataset.sync;
-};
+for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => openHelp();
+$("notice").querySelector(".dismiss").onclick = clearNotice;
 function mode(unassigned) {
   clearSearchTimer();
   if (loose === unassigned) return;
