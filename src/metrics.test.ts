@@ -410,3 +410,43 @@ test("incremental sync refreshes older open PRs when conflict status changes wit
   expect(rowsByNum.get(41)?.preliminary?.reasons).toContain("conflict");
   expect(rowsByNum.get(42)?.conflict).toBeFalse();
 });
+
+test("closedKeys checks only requested (repo, num) pairs with zero JSON.parse calls", () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const insert = (r: string, num: number, state: string) =>
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      r,
+      num,
+      JSON.stringify({ repo: r, num, state, updated: new Date(baseTime).toISOString() }),
+    ]);
+  insert(repo, 1, "MERGED");
+  insert(repo, 2, "CLOSED");
+  insert(repo, 3, "OPEN");
+  insert("spoty-stats", 1, "OPEN");
+  insert("spoty-stats", 2, "MERGED");
+
+  expect(metrics.closedKeys([]).size).toBe(0);
+
+  let parses = 0;
+  const origParse = JSON.parse;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parses++;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+  try {
+    const done = metrics.closedKeys([
+      { repo, num: 1 },
+      { repo, num: 1 }, // duplicate target
+      { repo, num: 2 },
+      { repo, num: 3 },
+      { repo, num: 999 }, // missing PR
+      { repo: "spoty-stats", num: 1 },
+      { repo: "spoty-stats", num: 2 },
+    ]);
+    expect([...done].sort()).toEqual([`${repo}/1`, `${repo}/2`, "spoty-stats/2"]);
+    expect(parses).toBe(0);
+  } finally {
+    JSON.parse = origParse;
+  }
+});

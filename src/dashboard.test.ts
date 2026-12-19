@@ -10,6 +10,7 @@ import {
 import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { classify, summarize } from "./metrics";
+import { dashboardPage } from "./page";
 import { Queue } from "./queue";
 import { classifyOnboardingError } from "./reasons";
 import { Releases } from "./releases";
@@ -4230,6 +4231,92 @@ test("large unblock selections are counted on list reads and loaded only on requ
   expect(queryPRs(rows, [], params)).toMatchObject({ unblockCount: 80, unblockTargets: [] });
   params.set("targets", "1");
   expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
+});
+
+test("dashboardPage renders #batch-capacity closed by default and places #unblock in .toolbar", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('<details id="batch-capacity" hidden>');
+  expect(html).not.toContain('<details id="batch-capacity" open');
+  const toolbarStart = html.indexOf('<div class="toolbar flex">');
+  const processingStart = html.indexOf('<section id="processing"');
+  const unblockPos = html.indexOf('id="unblock"');
+  expect(toolbarStart).toBeGreaterThan(-1);
+  expect(processingStart).toBeGreaterThan(toolbarStart);
+  expect(unblockPos).toBeGreaterThan(toolbarStart);
+  expect(unblockPos).toBeLessThan(processingStart);
+});
+
+test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin lote / #prs show in-place #processing pills", async () => {
+  const now = Date.now();
+  const base = sampleSnapshot();
+  const repo = base._allRows[0].repo;
+  const snapshot = sampleSnapshot({
+    turns: [{ repo, status: "waiting", eligible: 1, reason: "#101 · Esperando turno." }],
+    rows: [
+      {
+        ...base._allRows[0],
+        num: 101,
+        batchId: undefined,
+        state: "OPEN",
+        integrated: false,
+        processing: { status: "eligible", reason: "Esperando turno." },
+        resolution: undefined,
+      },
+      {
+        ...base._allRows[0],
+        num: 102,
+        batchId: "batch-1",
+        state: "OPEN",
+        integrated: false,
+        processing: { status: "blocked", reason: "Revisión bloqueada." },
+        resolution: { status: "blocked", stopped: false, batch: "batch-1" },
+      },
+    ],
+    batches: [
+      {
+        id: "batch-1",
+        repo,
+        state: "hold",
+        attempt: 1,
+        started: now - 3600000,
+        items: [{ pr: 102, sha: base._allRows[0].sha, files: 1 }],
+      },
+    ],
+  });
+
+  const h = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
+  expect(h.elements.get("processing").hidden).toBeTrue();
+  expect(h.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
+
+  // Switch to Sin lote: #processing becomes visible, pills filter in place without changing hash.
+  await h.elements.get("loose").onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.elements.get("processing").hidden).toBeFalse();
+  expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  const loosePills = h.elements.get("processing-options").children;
+  const eligiblePill = loosePills.find((b: any) => b.dataset.status === "eligible");
+  expect(eligiblePill.getAttribute("aria-pressed")).toBe("false");
+  eligiblePill.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#resumen");
+  expect(eligiblePill.getAttribute("aria-pressed")).toBe("true");
+
+  // Switch to Pull requests (#prs): #processing visible with in-place toggle pills.
+  h.location.hash = "#prs";
+  await h.window.onhashchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.elements.get("processing").hidden).toBeFalse();
+  const blockedPill = h.elements
+    .get("processing-options")
+    .children.find((b: any) => b.dataset.status === "blocked");
+  expect(blockedPill.getAttribute("aria-pressed")).toBe("false");
+  blockedPill.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs");
+  expect(blockedPill.getAttribute("aria-pressed")).toBe("true");
 });
 
 test("fetchDashboard enforces no-store, redirects on 401, and returns raw responses otherwise", async () => {
