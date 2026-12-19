@@ -2495,27 +2495,40 @@ function workerForm(className, action = "/dashboard/worker") {
 function pauseControls() {
   const form = workerForm("pause-controls");
   const action = Object.assign(el("input"), { type: "hidden", name: "action" });
+  const limitInput = data.quota
+    ? Object.assign(el("input"), {
+        type: "hidden",
+        name: "limit",
+        value: data.quota.limit,
+        disabled: true,
+      })
+    : null;
   form.append(action);
+  if (limitInput) form.append(limitInput);
   const closeConfirmations = () => {
     for (const box of form.querySelectorAll(".pause-confirm")) box.hidden = true;
     for (const btn of form.querySelectorAll(".pause-trigger")) btn.hidden = false;
   };
-  for (const repo of ["*", ...data.prRepos]) {
-    const paused = data.stopped.includes(repo);
-    const loopOnly = repo !== "*" && outsideWorker(repo);
-    const title = repo === "*" ? "Orquestador completo" : repo + (loopOnly ? " · Loops y PRs" : "");
-    const disabled = repo !== "*" && stopped("*");
-    const row = div(repo === "*" ? "pause-item pause-global" : "pause-item");
+  const appendRow = ({
+    title,
+    paused,
+    disabled,
+    global = false,
+    summary,
+    submitProps,
+    resumeTitle,
+  }) => {
+    const row = div(global ? "pause-item pause-global" : "pause-item");
     const labelWrap = div("pause-scope flex", span("pause-title", title));
     if (paused) labelWrap.append(span("pause-badge", "En pausa"));
     const header = div("pause-row flex", labelWrap);
     if (paused) {
       const resume = Object.assign(el("button", "btn resume", "Reanudar"), {
         type: "submit",
-        name: "scope",
-        value: repo,
         disabled,
       });
+      submitProps(resume, "resume");
+      if (disabled && resumeTitle) resume.title = resumeTitle;
       resume.setAttribute("aria-label", "Reanudar " + title);
       header.append(resume);
       row.append(header);
@@ -2525,22 +2538,11 @@ function pauseControls() {
         disabled,
       });
       trigger.setAttribute("aria-label", "Pausar " + title);
-      const summary =
-        repo === "*"
-          ? "¿Pausar todo el orquestador? Se detendrán sincronización, revisiones, merges, releases y avisos a Stitch."
-          : loopOnly
-            ? "¿Pausar " +
-              title +
-              "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
-            : "¿Pausar " +
-              repo +
-              "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
       const cancel = Object.assign(el("button", "btn", "Cancelar"), { type: "button" });
       const confirm = Object.assign(el("button", "btn warn", "Confirmar pausa"), {
         type: "submit",
-        name: "scope",
-        value: repo,
       });
+      submitProps(confirm, "pause");
       confirm.setAttribute("aria-label", "Confirmar pausa de " + title);
       const confirmBox = div(
         "pause-confirm",
@@ -2563,12 +2565,60 @@ function pauseControls() {
       row.append(header, confirmBox);
     }
     form.append(row);
+  };
+  const appendRepoRow = (repo) => {
+    const paused = data.stopped.includes(repo);
+    const loopOnly = repo !== "*" && outsideWorker(repo);
+    const title = repo === "*" ? "Orquestador completo" : repo + (loopOnly ? " · Loops y PRs" : "");
+    const summary =
+      repo === "*"
+        ? "¿Pausar todo el orquestador? Se detendrán sincronización, revisiones, merges, releases y avisos a Stitch."
+        : loopOnly
+          ? "¿Pausar " +
+            title +
+            "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
+          : "¿Pausar " +
+            repo +
+            "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
+    appendRow({
+      title,
+      paused,
+      disabled: repo !== "*" && stopped("*"),
+      global: repo === "*",
+      summary,
+      submitProps: (btn) => {
+        btn.name = "scope";
+        btn.value = repo;
+      },
+    });
+  };
+  appendRepoRow("*");
+  if (data.quota) {
+    appendRow({
+      title: "Revisiones de PRs",
+      paused: Boolean(data.quota.paused),
+      disabled: stopped("*"),
+      summary:
+        "¿Pausar las revisiones de PRs? Los lotes en curso, la sincronización y las releases continúan.",
+      resumeTitle: "Primero reanudá el orquestador",
+      submitProps: (btn, mode) => {
+        btn.dataset.action = mode;
+      },
+    });
   }
+  for (const repo of data.prRepos) appendRepoRow(repo);
   form.onsubmit = (event) => {
     event.preventDefault();
-    if (!event.submitter?.value) return;
-    action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
-    void submitMutation(form, event.submitter, "worker");
+    const submitter = event.submitter;
+    if (!submitter) return;
+    if (submitter.dataset.action === "pause" || submitter.dataset.action === "resume") {
+      action.value = submitter.dataset.action;
+      if (limitInput) limitInput.disabled = action.value !== "resume";
+    } else if (submitter.value) {
+      action.value = data.stopped.includes(submitter.value) ? "start" : "stop";
+      if (limitInput) limitInput.disabled = true;
+    } else return;
+    void submitMutation(form, submitter, "worker");
   };
   return form;
 }
@@ -2581,7 +2631,7 @@ function settingsGroup(label, summary, ...content) {
   );
 }
 function reviewControls() {
-  const { limit, caps, counts, used, paused, ranges, activeRepos, nextAt } = data.quota;
+  const { limit, caps, counts, used, ranges, activeRepos, nextAt } = data.quota;
   const loops = data.loopCapacity;
   const form = workerForm("review-controls", "/dashboard/worker" + location.hash);
   const setting = (name, title, unit, detail) => {
@@ -2708,22 +2758,14 @@ function reviewControls() {
     ),
   );
   if (nextAt) quota.append(el("p", "orange", "Próximo cupo · " + date(nextAt)));
-  const submit = (value, label, primary = false) =>
-    Object.assign(el("button", primary ? "btn primary" : "btn", label), {
+  const actions = div(
+    "dialog-actions flex",
+    Object.assign(el("button", "btn primary", "Guardar cambios"), {
       type: "submit",
       name: "action",
-      value,
-      formNoValidate: value === "pause",
-    });
-  const actions = div("dialog-actions flex", submit("save", "Guardar cambios", !paused));
-  if (paused) {
-    const resume = submit("resume", "Guardar y reanudar", true);
-    if (stopped("*")) {
-      resume.disabled = true;
-      resume.title = "Primero reanudá el orquestador";
-    }
-    actions.append(resume);
-  } else actions.append(submit("pause", "Pausar revisiones"));
+      value: "save",
+    }),
+  );
   form.append(quota, actions);
   form.onsubmit = (event) => {
     event.preventDefault();
@@ -2785,13 +2827,15 @@ function syncStatusList() {
     }),
   );
 }
-function healthDetail(feedback = null) {
+function healthDetail(options = {}) {
+  const { feedback = null, tab = null } = options && typeof options === "object" ? options : {};
   const activeTab = $("detail").open
     ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
     : null;
-  const status = feedback
-    ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
-    : [];
+  const status =
+    feedback && typeof feedback.message === "string" && feedback.message.trim()
+      ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
+      : [];
   const onboarding = onboardingEntries();
   const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
   const alert = onboarding.some(([, info]) => info.error);
@@ -2865,15 +2909,17 @@ function healthDetail(feedback = null) {
     { id: "pause", label: "Pausa", alert: false, content: pausePanel },
   ];
   const initial =
-    activeTab && tabs.some((tab) => tab.id === activeTab)
-      ? activeTab
-      : !data.worker.healthy || hasSyncError
-        ? "status"
-        : data.stopped?.length
-          ? "pause"
-          : data.quota?.paused || data.quota?.remaining === 0
-            ? "limits"
-            : "status";
+    typeof tab === "string" && tabs.some((entry) => entry.id === tab)
+      ? tab
+      : activeTab && tabs.some((entry) => entry.id === activeTab)
+        ? activeTab
+        : !data.worker.healthy || hasSyncError
+          ? "status"
+          : data.stopped?.length || data.quota?.paused
+            ? "pause"
+            : data.quota?.remaining === 0
+              ? "limits"
+              : "status";
   const tablist = div("service-tabs");
   tablist.setAttribute("role", "tablist");
   tablist.setAttribute("aria-label", "Secciones del estado del servicio");
@@ -2893,26 +2939,26 @@ function healthDetail(feedback = null) {
       for (const btn of pauseRoot.querySelectorAll(".pause-trigger")) btn.hidden = false;
     }
   };
-  for (const tab of tabs) {
-    const btn = el("button", "service-tab", span("", tab.label));
+  for (const entry of tabs) {
+    const btn = el("button", "service-tab", span("", entry.label));
     btn.type = "button";
-    btn.id = "service-tab-" + tab.id;
-    btn.dataset.tab = tab.id;
+    btn.id = "service-tab-" + entry.id;
+    btn.dataset.tab = entry.id;
     btn.setAttribute("role", "tab");
-    btn.setAttribute("aria-controls", "service-panel-" + tab.id);
-    if (tab.alert) {
+    btn.setAttribute("aria-controls", "service-panel-" + entry.id);
+    if (entry.alert) {
       const dot = span("tab-dot");
       dot.setAttribute("aria-label", "Alerta de alta");
       btn.append(dot);
     }
-    btn.onclick = () => selectTab(tab.id);
+    btn.onclick = () => selectTab(entry.id);
     buttons.push(btn);
     tablist.append(btn);
-    const panel = div("service-panel", ...tab.content);
-    panel.id = "service-panel-" + tab.id;
+    const panel = div("service-panel", ...entry.content);
+    panel.id = "service-panel-" + entry.id;
     panel.setAttribute("role", "tabpanel");
     panel.setAttribute("aria-labelledby", btn.id);
-    panels.set(tab.id, panel);
+    panels.set(entry.id, panel);
   }
   tablist.onkeydown = (event) => {
     const index = buttons.indexOf(event.target.closest('[role="tab"]'));
@@ -3149,7 +3195,7 @@ async function submitMutation(form, submitter, kind) {
         payload?.error || (res.ok ? "" : "No se pudieron guardar los cambios. Intentá de nuevo."),
       );
       if (feedback) notice(feedback.message, feedback.bad);
-      if (form.isConnected && $("detail").open) healthDetail(feedback);
+      if (form.isConnected && $("detail").open) healthDetail({ feedback });
       return;
     }
     if (payload?.result === "queued" || payload?.result === "busy") {
@@ -3172,7 +3218,7 @@ async function submitMutation(form, submitter, kind) {
     const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
     notice(message, true);
     if (kind === "worker" && form.isConnected && $("detail").open)
-      healthDetail({ message, bad: true });
+      healthDetail({ feedback: { message, bad: true } });
     if (kind === "release" && currentRelease()) $("warning").textContent = message;
   } finally {
     delete form.dataset.busy;
