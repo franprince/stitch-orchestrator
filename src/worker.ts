@@ -1313,6 +1313,8 @@ export class Worker {
     };
     const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
     try {
+      let cloudInputs: { failures: SourceFailure[]; sources: Map<number, Proposal> } | undefined;
+      const freshFeedback = new Set<string>();
       if (b.cloud) {
         if (stopped()) return false;
         if (this.controls.elapsed(b.repo, b.started) > 3600000) {
@@ -1320,22 +1322,27 @@ export class Worker {
           return false;
         }
         const beforeSend = async () => {
-          const inputs = await this.inputs(b, api);
-          if (reviewMode(b.repo, this.env) !== "github" || inputs === "stale" || stopped())
+          if (reviewMode(b.repo, this.env) !== "github" || stopped())
             throw Error("Revisión interrumpida");
-          if (inputs === "waiting") throw superseded;
-          if (this.needsFix(b, inputs.failures)) {
-            this.queueSourceFix(b, checkpoint);
-            throw superseded;
-          }
         };
         await beforeSend();
+        const checked = await this.inputs(b, api, true, stopped);
+        if (reviewMode(b.repo, this.env) !== "github" || checked === "stale" || stopped())
+          throw Error("Revisión interrumpida");
+        if (checked === "waiting") throw superseded;
+        if (this.needsFix(b, checked.failures)) {
+          this.queueSourceFix(b, checkpoint);
+          throw superseded;
+        }
+        cloudInputs = checked;
         if (
           !(await advanceCloud(b as CloudBatch, {
             api,
             request: this.request,
             env: this.env,
             beforeSend,
+            stopped,
+            freshFeedback,
             save: () => checkpoint("awaiting"),
           }))
         )
@@ -1376,8 +1383,9 @@ export class Worker {
         checkpoint("hold", "Revisión pendiente de comprobación manual.");
         return false;
       }
-      if (!(await reviewsUnchanged(b, api))) throw Error("Cambió la revisión");
-      const inputs = await this.inputs(b, api);
+      if (!(await reviewsUnchanged(b, api, { freshFeedback, stopped })))
+        throw Error("Cambió la revisión");
+      const inputs = cloudInputs ?? (await this.inputs(b, api, true, stopped));
       if (inputs === "stale") {
         checkpoint("hold", "Inputs changed", { code: "inputs_changed" });
         return false;
@@ -1655,6 +1663,7 @@ export class Worker {
     b: Batch,
     api: API,
     checkCI = true,
+    stopped?: () => boolean,
   ): Promise<"stale" | "waiting" | { failures: SourceFailure[]; sources: Map<number, Proposal> }> {
     if ((await api("branches/develop")).commit.sha !== b.base_sha) return "stale";
     for (const i of b.items) {
@@ -1667,40 +1676,64 @@ export class Worker {
     const failures: SourceFailure[] = [];
     const sources = new Map<number, Proposal>();
     const queued = b.manual || b.isolatedFrom || b.items.some((i) => i.queuedReview);
-    for (const i of b.items) {
-      if (!(await unchangedUIBase(api, b.repo, i, b.base_sha))) return "stale";
-      const source = await api("pulls/" + i.pr);
-      if (b.direct) {
-        // The reviewed input stays immutable even if we put the validated
-        // correction on its branch. That new head has its own CI gate.
-        if (!originalOpen(b, source, b.head!)) return "stale";
-        continue;
-      }
-      if (!eligible(source, b.repo, i.head_sha)) return "stale";
-      if (b.astra?.reassess && (source.mergeable === false || source.mergeable_state === "dirty"))
-        return "stale";
-      sources.set(i.pr, { title: source.title, body: source.body });
-      if ((b.cloud || queued) && source.labels?.some(rejectionLabel)) return "stale";
-      if (
-        queued &&
-        (source.auto_merge ||
-          (await changesRequested(api, i.pr, {
-            ownerId: this.env.DASHBOARD_OWNER_ID,
-          })))
-      )
-        return "stale";
-      if (!checkCI) continue;
-      const ci = await sourceCI(
-        api,
-        b.repo,
-        i,
-        source.head.ref,
-        i.queuedReview?.previousPC ?? b.previousPC,
+    type ItemInput =
+      | { status: "stale" }
+      | { status: "waiting" }
+      | { status: "ok"; pr: number; proposal?: Proposal; failure?: SourceFailure };
+    for (let idx = 0; idx < b.items.length; idx += inspectConcurrency) {
+      if (stopped?.()) throw Error("Revisión interrumpida");
+      const chunk = b.items.slice(idx, idx + inspectConcurrency);
+      const settled = await Promise.allSettled(
+        chunk.map(async (i): Promise<ItemInput> => {
+          if (!(await unchangedUIBase(api, b.repo, i, b.base_sha))) return { status: "stale" };
+          const source = await api("pulls/" + i.pr);
+          if (b.direct) {
+            // The reviewed input stays immutable even if we put the validated
+            // correction on its branch. That new head has its own CI gate.
+            if (!originalOpen(b, source, b.head!)) return { status: "stale" };
+            return { status: "ok", pr: i.pr };
+          }
+          if (!eligible(source, b.repo, i.head_sha)) return { status: "stale" };
+          if (
+            b.astra?.reassess &&
+            (source.mergeable === false || source.mergeable_state === "dirty")
+          )
+            return { status: "stale" };
+          const proposal: Proposal = { title: source.title, body: source.body };
+          if ((b.cloud || queued) && source.labels?.some(rejectionLabel))
+            return { status: "stale" };
+          if (
+            queued &&
+            (source.auto_merge ||
+              (await changesRequested(api, i.pr, {
+                ownerId: this.env.DASHBOARD_OWNER_ID,
+              })))
+          )
+            return { status: "stale" };
+          if (!checkCI) return { status: "ok", pr: i.pr, proposal };
+          const ci = await sourceCI(
+            api,
+            b.repo,
+            i,
+            source.head.ref,
+            i.queuedReview?.previousPC ?? b.previousPC,
+          );
+          if (ci === "waiting") return { status: "waiting" };
+          return { status: "ok", pr: i.pr, proposal, failure: ci || undefined };
+        }),
       );
-      if (ci === "waiting") return "waiting";
-      if (ci) failures.push(ci);
+      if (stopped?.()) throw Error("Revisión interrumpida");
+      for (const entry of settled) {
+        if (entry.status === "rejected") throw entry.reason;
+        const result = entry.value;
+        if (result.status === "stale") return "stale";
+        if (result.status === "waiting") return "waiting";
+        if (result.proposal) sources.set(result.pr, result.proposal);
+        if (result.failure) failures.push(result.failure);
+      }
     }
-    if (b.cloud?.phase === "integration" && !(await reviewsUnchanged(b, api))) return "stale";
+    if (b.cloud?.phase === "integration" && !(await reviewsUnchanged(b, api, { stopped })))
+      return "stale";
     return { failures, sources };
   }
   // A repair is tested on the candidate. The source branch still points to

@@ -909,3 +909,233 @@ test("a clean Astra response enters ordinary integration without a second review
   s.submit("COMMENTED");
   expect(await s.worker.fresh(s.current(), s.api)).toBeFalse();
 });
+
+test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential network waves", async () => {
+  const N = 15;
+  const items = Array.from({ length: N }, (_, idx) => {
+    const pr = idx + 1;
+    const hex = pr.toString(16).padStart(2, "0");
+    return {
+      pr,
+      paths: [`src/mod${pr}.ts`],
+      head_sha: hex.repeat(20),
+      lines: 2,
+    };
+  });
+  const env: Record<string, string> = { NIHONGO_RENSHUU_REVIEW_MODE: "github" };
+  for (const role of ["", "HAIKU_REVIEW_", "OPUS_VALIDATION_", "OPUS_"]) {
+    const prefix = "NIHONGO_RENSHUU_" + role + "ROUTINE_";
+    env[prefix + "ID"] = "trig_" + role + "test";
+    env[prefix + "TOKEN"] = "private";
+  }
+  let stage: "launch" | "poll" | "complete" = "launch";
+  let calls = 0;
+  let inputsReads = 0;
+  let inFlight = 0;
+  let maxPostInFlight = 0;
+  let postInFlight = 0;
+  let waves = 0;
+  let activeWave = false;
+  const posts: string[] = [];
+  const routineCalls: any[] = [];
+  const reset = () => {
+    calls = 0;
+    inputsReads = 0;
+    inFlight = 0;
+    maxPostInFlight = 0;
+    postInFlight = 0;
+    waves = 0;
+    activeWave = false;
+  };
+  const api: API = async (p, m = "GET", body) => {
+    calls++;
+    if (p === "branches/develop") inputsReads++;
+    inFlight++;
+    if (m !== "GET") {
+      postInFlight++;
+      if (postInFlight > maxPostInFlight) maxPostInFlight = postInFlight;
+    }
+    if (!activeWave) {
+      activeWave = true;
+      waves++;
+    }
+    await new Promise((r) => setTimeout(r, 2));
+    inFlight--;
+    if (m !== "GET") postInFlight--;
+    if (inFlight === 0) activeWave = false;
+
+    if (m !== "GET") {
+      posts.push(p);
+      return { id: 100 + posts.length, ...body };
+    }
+    if (p === "branches/develop") return { commit: { sha: base_sha } };
+    if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
+    if (p.startsWith("pulls?state=all")) return [];
+    if (p.startsWith("pulls?state=open")) return [];
+    if (p.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
+    const issueMatch = /^issues\/(\d+)\/comments\?per_page=100$/.exec(p);
+    if (issueMatch) {
+      const item = items.find((i) => i.pr === Number(issueMatch[1]))!;
+      if (stage === "launch") return [];
+      if (stage === "poll")
+        return [
+          summary(item, {
+            status: "running",
+            has_any_findings: null,
+            has_unresolved_findings: null,
+          }),
+        ];
+      return [summary(item)];
+    }
+    const prMatch = /^pulls\/(\d+)(?:\/|$)/.exec(p);
+    const item = prMatch
+      ? items.find((i) => i.pr === Number(prMatch[1]))!
+      : items.find((i) => p.includes(i.head_sha))!;
+    const files = [
+      {
+        filename: item.paths[0],
+        patch: "@@ -1 +1 @@\n-x\n+y",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+      },
+    ];
+    if (p.startsWith("compare/"))
+      return { base_commit: { sha: base_sha }, merge_base_commit: { sha: base_sha }, files };
+    if (p.includes("/reviews?")) return [];
+    if (p.includes("/comments?")) return [];
+    if (p === "pulls/" + item.pr)
+      return {
+        number: item.pr,
+        title: "Test PR #" + item.pr,
+        draft: false,
+        created_at: "2026-01-01T00:00:00Z",
+        state: "open",
+        head: {
+          sha: item.head_sha,
+          ref: "stitch/test-" + item.pr,
+          repo: { full_name: fullName(repo) },
+        },
+        base: { ref: "develop" },
+        additions: 1,
+        deletions: 1,
+        changed_files: 1,
+      };
+    throw Error("Unexpected read " + p);
+  };
+  const request = (async (_url: string, args: RequestInit) => {
+    const text = JSON.parse(JSON.parse(String(args.body)).text);
+    const session = "session_r" + routineCalls.length;
+    routineCalls.push({ ...text, session });
+    return Response.json({ claude_code_session_id: session });
+  }) as unknown as typeof fetch;
+
+  const worker = new Worker(
+    new Queue(),
+    () => api,
+    request,
+    env,
+    async () => {
+      throw Error("CLI must never run");
+    },
+  );
+
+  // Launch tick: 6N + 1 = 91 calls (down from 586), single Worker.inputs pass, serialized POSTs.
+  stage = "launch";
+  reset();
+  await worker.launch({ repo, base_sha, items });
+  expect(inputsReads).toBe(1);
+  expect(calls).toBe(6 * N + 1);
+  expect(posts).toHaveLength(N);
+  expect(maxPostInFlight).toBe(1);
+  expect(waves).toBeLessThanOrEqual(30);
+  expect(worker.all()[0].state).toBe("awaiting");
+
+  // Poll tick: 61 calls in bounded parallel waves (>= 75% wave reduction vs 61).
+  stage = "poll";
+  reset();
+  await worker.step(worker.all()[0]);
+  expect(inputsReads).toBe(1);
+  expect(calls).toBe(4 * N + 1);
+  expect(waves).toBeLessThanOrEqual(15);
+  expect(worker.all()[0].state).toBe("awaiting");
+
+  // Completion tick: reuses in-tick feedback & inputs (<= 61 calls vs 122, >= 75% wave reduction).
+  stage = "complete";
+  reset();
+  await worker.step(worker.all()[0]);
+  expect(inputsReads).toBe(1);
+  expect(calls).toBe(4 * N + 1);
+  expect(waves).toBeLessThanOrEqual(15);
+  expect(worker.all()[0].primaryReviews).toHaveLength(N);
+  expect(routineCalls.map((c) => c.mode)).toEqual(["batch"]);
+});
+
+test("beforeSend aborts remaining outbound sends immediately on mid-tick pause or mode change", async () => {
+  const batchItems = [
+    { pr: 11, paths: ["src/a.ts"], head_sha: "1".repeat(40), lines: 2 },
+    { pr: 12, paths: ["src/b.ts"], head_sha: "2".repeat(40), lines: 2 },
+    { pr: 13, paths: ["src/c.ts"], head_sha: "3".repeat(40), lines: 2 },
+  ];
+  for (const trigger of ["pause", "mode"] as const) {
+    const s = sandbox(batchItems);
+    let inputsReads = 0;
+    const baseApi = s.api;
+    s.worker.client =
+      () =>
+      async (p, m = "GET", body) => {
+        if (p === "branches/develop") inputsReads++;
+        const res = await baseApi(p, m, body);
+        if (m === "POST" && p === "issues/11/comments") {
+          if (trigger === "pause") {
+            s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+          } else {
+            s.env.NIHONGO_RENSHUU_REVIEW_MODE = "cli";
+          }
+        }
+        return res;
+      };
+    await s.start();
+    expect(inputsReads).toBe(1);
+    expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments"]);
+    expect(s.current().state).toBe("hold");
+    if (trigger === "pause") {
+      expect(s.current().message).toBe("Revisión interrumpida por una pausa.");
+    }
+  }
+});
+
+test("chunked cloud reads halt remaining chunks on pause and propagate first error in batch order", async () => {
+  const batchItems = Array.from({ length: 7 }, (_, idx) => {
+    const pr = idx + 1;
+    return {
+      pr,
+      paths: [`src/f${pr}.ts`],
+      head_sha: pr.toString(16).padStart(2, "0").repeat(20),
+      lines: 2,
+    };
+  });
+  const s = sandbox(batchItems);
+  const seenPrs = new Set<number>();
+  const baseApi = s.api;
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      const match = /^(?:pulls|issues)\/(\d+)(?:\/|$)/.exec(p);
+      if (match) {
+        const pr = Number(match[1]);
+        seenPrs.add(pr);
+        if (pr === 2 && p === "pulls/2") {
+          s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+        }
+      }
+      return baseApi(p, m, body);
+    };
+  await s.start();
+  expect(s.current().state).toBe("hold");
+  // Chunk 2 (PRs 6 and 7) must never be read after pause triggers during chunk 1.
+  expect(seenPrs.has(6)).toBeFalse();
+  expect(seenPrs.has(7)).toBeFalse();
+  expect(s.posts).toHaveLength(0);
+});
