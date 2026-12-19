@@ -131,10 +131,10 @@ function fixture(manual: number[] = []) {
     "fetch",
     "setTimeout",
     `
-    const openPR = (r) => r.state === "OPEN" && !r.integrated;
     const reviewModels = { astra: "Astra" };
     const updateCsrf = (token) => { data.csrf = token; };
     ${postFormSource}
+    ${uiText("classification.js")}
     ${uiText("unblock.js")}
     ${uiText("batch-map.js")}
     return { canUnblock, unblockTask, runUnblock, latestBatches };
@@ -376,6 +376,7 @@ test("a lost write receipt stops further sends and never retries a close", async
     `
     const updateCsrf = (token) => { data.csrf = token; };
     ${postFormSource}
+    ${uiText("classification.js")}
     ${uiText("unblock.js")}
     return runUnblock;
   `,

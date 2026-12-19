@@ -380,7 +380,9 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
 });
 
 test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(uiText("batch-map.js") + "\nreturn latestBatches;")();
+  const latestBatches = new Function(
+    uiText("classification.js") + "\n" + uiText("batch-map.js") + "\nreturn latestBatches;",
+  )();
   const one = { pr: 226, sha: "one" };
   const two = { pr: 227, sha: "two" };
   const history = [
@@ -2091,6 +2093,7 @@ test("panel formatters localize all structured reasons, legacy English rows, and
   expect(legacyHttp.text).not.toContain("HTTP 404");
 });
 
+const classificationSource = uiText("classification.js");
 const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
 const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
@@ -2282,7 +2285,8 @@ function createPanelHarness(
     "setTimeout",
     "clearTimeout",
     "setInterval",
-    `${batchMapSource}
+    `${classificationSource}
+    ${batchMapSource}
     ${loopsSource}
     ${processingSource}
     ${resolutionSource}

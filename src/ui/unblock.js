@@ -5,15 +5,6 @@ function batchSources(batches) {
   );
 }
 
-function canUnblock(r) {
-  if (r.state !== "OPEN" || r.integrated) return false;
-  // A conflict needs a new head before a review can address the right diff.
-  if (r.conflict)
-    return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result);
-  if (r.resolution?.status === "manual") return !r.resolution.stopped && !r.resolution.astra;
-  return r.resolution?.status === "blocked" && !r.resolution.stopped;
-}
-
 function unblockTask(r, choice) {
   if (!r.conflict) {
     if (r.resolution.status === "manual")
