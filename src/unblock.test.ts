@@ -178,7 +178,9 @@ test("closing two review blockers removes only confirmed sources from the map, r
   const { panel, writes, client, run, task } = fixture();
   await run([task(12, "discard"), task(14, "discard")]);
   expect(writes).toEqual([12, 14]);
-  const { rows, batches } = panel.snapshot("");
+  const { rows: visible, batches } = panel.snapshot("");
+  expect(visible.map(r => r.num).sort()).toEqual([11, 13]);
+  const rows = panel.listPRs(new URLSearchParams()).items;
   expect(rows.filter((r) => r.state === "CLOSED").map((r) => r.num).sort()).toEqual([12, 14]);
   expect(rows.filter(client.canUnblock).map((r) => r.num).sort()).toEqual([11, 13]);
   const older = { ...batches[0], id: "old", recovery: undefined };

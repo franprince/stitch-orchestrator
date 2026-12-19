@@ -2,7 +2,7 @@
 function reviewNode(batch) {
   const content = [modelLabel(batch), verdictLabel(batch)];
   const rows = batch.items
-    .map((i) => byPR.get(key(batch.repo, i.pr)))
+    .map((i) => i.prRow)
     .filter((r) => r?.resolution?.batch === batch.id);
   const single = batch.items.length === 1;
   const target = rows.find((r) => ["blocked", "observing", "manual"].includes(r.resolution.status));
@@ -12,7 +12,7 @@ function reviewNode(batch) {
     const action = button(
       "node claude retry-node",
       label + " · " + batch.repo + (single ? " #" + target.num : " · lote " + batch.id.slice(0, 7)),
-      () => (single ? resolutionDialog(target) : batchDetail(byBatch.get(batch.id))),
+      () => (single ? resolutionDialog(target) : batchDetail(batch.id)),
       ...content,
       span("flex retry-label", icon(resume ? "play" : "stitch"), label),
     );

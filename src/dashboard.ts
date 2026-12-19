@@ -3,6 +3,15 @@ import { assetPolicy } from "./ui/frame";
 import { randomBytes } from "node:crypto";
 import { GitHubLogin } from "./oauth";
 import { Metrics, classify, batchSummaries, type Row } from "./metrics";
+import {
+  batchDetailData,
+  computeCharts,
+  computeProcessingCounts,
+  computeSummary,
+  prDetailData,
+  queryBatches,
+  queryPRs,
+} from "./dashboard-query";
 import { processingFor } from "./processing";
 import { preliminaryWith } from "./review-report";
 import {
@@ -303,35 +312,43 @@ export class Dashboard {
   changeWorker(form: URLSearchParams) {
     const { worker, loops } = this;
     const action = form.get("action");
-    const raw = action === "save" || action === "resume" ? form.get("loopLimit") : null;
+    const raw =
+      action === "save" || action === "resume" ? form.get("loopLimit") : null;
     let loopChanged = false;
-    const result = worker.q.db.transaction(() => {
-      const settings = loops?.settings();
-      if (raw !== null) {
-        if (!settings || !validLoopLimit(raw)) return "invalid";
-        if (form.get("loopRevision") !== String(settings.revision)) return "stale";
-      }
-      const result = worker.controls.change(form, this.batchRepos, this.scopes);
-      if (result === "invalid" || result === "stale") return result;
-      if (loops && settings && raw !== null && Number(raw) !== settings.limit) {
-        loops.saveLimit(Number(raw), settings.revision);
-        loopChanged = true;
-      }
-      return result;
-    }).immediate();
-    if (result === "resume" || result === "start" ||
-        (result === "save" && form.has("busySeconds"))) this.wake();
+    const result = worker.q.db
+      .transaction(() => {
+        const settings = loops?.settings();
+        if (raw !== null) {
+          if (!settings || !validLoopLimit(raw)) return "invalid";
+          if (form.get("loopRevision") !== String(settings.revision))
+            return "stale";
+        }
+        const result = worker.controls.change(
+          form,
+          this.batchRepos,
+          this.scopes,
+        );
+        if (result === "invalid" || result === "stale") return result;
+        if (loops && settings && raw !== null && Number(raw) !== settings.limit) {
+          loops.saveLimit(Number(raw), settings.revision);
+          loopChanged = true;
+        }
+        return result;
+      })
+      .immediate();
+    if (
+      result === "resume" ||
+      result === "start" ||
+      (result === "save" && form.has("busySeconds"))
+    )
+      this.wake();
     if (result === "start" || loopChanged) loops?.wake();
     return result;
   }
-  snapshot(csrf: string) {
+  private loadState() {
     // GitHub also syncs Loop projects outside the worker's allowlist.
     const prRepos = this.scopes;
     const enabled = new Set<string>(this.repos);
-    // A busy project should not hide another project's most recent release.
-    const releases = this.releases
-      .listRecentPerRepo(this.repos, 12)
-      .sort((a, b) => b.start - a.start);
     const history = this.worker.all().filter((b) => enabled.has(b.repo));
     const stamps = this.metrics
       .stamps()
@@ -385,26 +402,89 @@ export class Dashboard {
       this.metrics.rowsForRepos(prRepos),
       stopped,
     ).map((row) => {
-        const { scope, ...view } = row;
-        return {
-          ...view,
-          processing: processing(row),
-          preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-        };
-      },
-    );
+      const { scope, ...view } = row;
+      return {
+        ...view,
+        processing: processing(row),
+        preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+      };
+    });
+    const batches = batchSummaries(history).map((batch, i) => ({
+      ...batch,
+      retryHead:
+        this.batchRepos.includes(batch.repo) &&
+        this.worker.canRetryCI(history[i])
+          ? history[i].head
+          : undefined,
+    }));
+    const turnList = turns(rows);
     return {
       prRepos,
+      enabled,
+      quota,
+      stopped,
+      selectors,
       rows,
-      turns: turns(rows),
-      batches: batchSummaries(history).map((batch, i) => ({
-        ...batch,
-        retryHead:
-          this.batchRepos.includes(batch.repo) &&
-          this.worker.canRetryCI(history[i])
-            ? history[i].head
-            : undefined,
-      })),
+      stamps, sync,
+      turns: turnList,
+      batches,
+    };
+  }
+  snapshot(csrf: string) {
+    const { prRepos, enabled, quota, stopped, selectors, rows, turns, batches, stamps, sync } =
+      this.loadState();
+    // A busy project should not hide another project's most recent release.
+    const releases = this.releases
+      .listRecentPerRepo(this.repos, 12)
+      .sort((a, b) => b.start - a.start);
+    const initialBatches = queryBatches(
+      batches,
+      rows,
+      new URLSearchParams(),
+      stopped,
+    );
+    const currentBatches = queryBatches(
+      batches,
+      rows,
+      new URLSearchParams({ latest: "1" }),
+      stopped,
+    );
+    const initialPRs = queryPRs(
+      rows,
+      batches,
+      new URLSearchParams({ integrated: "0", hideDiscarded: "1" }),
+      enabled,
+    );
+    const includedBatchIds = new Set([
+      ...initialBatches.items.map((b) => b.id),
+      ...currentBatches.items.map((b) => b.id),
+    ]);
+    const batchById = new Map(batches.map((b) => [b.id, b]));
+    const turnBatches: Record<string, (typeof batches)[number]> = {};
+    for (const turn of turns) {
+      if (turn.batchId && !includedBatchIds.has(turn.batchId)) {
+        const b = batchById.get(turn.batchId);
+        if (b) turnBatches[turn.batchId] = b;
+      }
+    }
+    return {
+      prRepos,
+      rows: initialPRs.items,
+      rowsTotal: initialPRs.total,
+      unmergedTotal: initialPRs.unmergedTotal,
+      integratedTotal: initialPRs.integratedTotal,
+      prBatches: initialPRs.batches,
+      turns,
+      turnBatches,
+      batches: initialBatches.items,
+      batchesTotal: initialBatches.total,
+      currentBatches: currentBatches.items,
+      currentBatchesTotal: currentBatches.total,
+      unblockTargets: currentBatches.unblockTargets,
+      unblockCount: currentBatches.unblockCount,
+      summary: computeSummary(prRepos, rows, batches),
+      processingCounts: computeProcessingCounts(prRepos, rows),
+      charts: computeCharts(prRepos, rows),
       batchRepos: this.batchRepos,
       selectors,
       quota,
@@ -423,6 +503,23 @@ export class Dashboard {
       releases,
       csrf,
     };
+  }
+  listBatches(params: URLSearchParams) {
+    const { rows, batches, stopped } = this.loadState();
+    return queryBatches(batches, rows, params, stopped);
+  }
+  listPRs(params: URLSearchParams) {
+    const { enabled, rows, batches } = this.loadState();
+    return queryPRs(rows, batches, params, enabled, this.batchRepos);
+  }
+  batchDetail(id: string) {
+    const { rows, batches } = this.loadState();
+    return batchDetailData(id, batches, rows);
+  }
+  prDetail(repo: string, num: number) {
+    if (!this.scopes.includes(repo)) return null;
+    const { rows, batches } = this.loadState();
+    return prDetailData(repo, num, rows, batches);
   }
   async handle(req: Request) {
     const u = new URL(req.url),
@@ -473,8 +570,32 @@ export class Dashboard {
       if (!this.repos.includes(repo)) return respond("", 404);
       const notes = this.releases.notes(repo, version);
       if (!notes) return respond("", 404);
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json(notes, { headers });
+      return json(notes);
+    }
+    if (req.method === "GET" && path === "/dashboard/batches") {
+      if (!session) return respond("", 401);
+      return json(this.listBatches(u.searchParams));
+    }
+    if (req.method === "GET" && path === "/dashboard/prs") {
+      if (!session) return respond("", 401);
+      return json(this.listPRs(u.searchParams));
+    }
+    if (req.method === "GET" && path === "/dashboard/batch") {
+      if (!session) return respond("", 401);
+      const id = u.searchParams.get("id") ?? "";
+      const detail = id ? this.batchDetail(id) : null;
+      if (!detail) return respond("", 404);
+      return json(detail);
+    }
+    if (req.method === "GET" && path === "/dashboard/pr") {
+      if (!session) return respond("", 401);
+      const repo = u.searchParams.get("repo") ?? "";
+      const rawNum = u.searchParams.get("num") ?? "";
+      if (!this.scopes.includes(repo) || !/^[1-9]\d*$/.test(rawNum))
+        return respond("", 404);
+      const detail = this.prDetail(repo, Number(rawNum));
+      if (!detail) return respond("", 404);
+      return json(detail);
     }
     if (
       req.method === "GET" &&
@@ -484,10 +605,7 @@ export class Dashboard {
       if (!session)
         return refresh ? respond("", 401) : respond(loginPage(false));
       const data = this.snapshot(session.csrf);
-      if (refresh) {
-        headers.set("Content-Type", "application/json; charset=utf-8");
-        return Response.json(data, { headers });
-      }
+      if (refresh) return json(data);
       // A no-referrer policy on a form navigation can turn its Origin into
       // "null". Keep same-origin form provenance and suppress external referrers.
       headers.set("Referrer-Policy", "same-origin");

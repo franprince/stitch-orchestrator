@@ -50,7 +50,11 @@ function turnExplanation(turns) {
 }
 
 function projectTurn({ repo, status, eligible, reason, batchId }) {
-  const batch = byBatch.get(batchId);
+  const batch =
+    data.turnBatches?.[batchId] ||
+    (data.currentBatches || []).find((b) => b.id === batchId) ||
+    (data.batches || []).find((b) => b.id === batchId) ||
+    byBatch.get(batchId);
   const heading = div("turn-project flex", span(repo, icon(repo)), el("strong", "", repo));
   if (eligible) {
     const label = eligible + plural(eligible, " elegible", " elegibles");
@@ -99,7 +103,7 @@ function renderTurns() {
   $("turns").replaceChildren(...data.turns.map(projectTurn));
 }
 
-function processingOptions(rows, groups, visible = rows.length) {
+function processingOptions(source, groups, visible) {
   const options = $("processing-options");
   const { activeRepos = [], parallelBatches = 0 } = data.quota ?? {};
   $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
@@ -107,9 +111,18 @@ function processingOptions(rows, groups, visible = rows.length) {
   $("processing-capacity").textContent = "Global · " + activeRepos.length + "/" + parallelBatches +
     " lotes activos · 1 por proyecto";
   const counts = new Map();
-  for (const r of rows) {
-    const status = r.processing?.status;
-    counts.set(status, (counts.get(status) || 0) + 1);
+  let total = 0;
+  if (Array.isArray(source)) {
+    total = source.length;
+    for (const r of source) {
+      const status = r.processing?.status;
+      counts.set(status, (counts.get(status) || 0) + 1);
+    }
+  } else if (source) {
+    total = source[""] || 0;
+    for (const status of Object.keys(processingStates)) {
+      counts.set(status, source[status] || 0);
+    }
   }
   if (!options.children.length) {
     for (const status of ["", ...Object.keys(processingStates)]) {
@@ -123,7 +136,7 @@ function processingOptions(rows, groups, visible = rows.length) {
   }
   for (const option of options.children) {
     const status = option.dataset.status;
-    const count = status ? counts.get(status) || 0 : visible;
+    const count = status ? counts.get(status) || 0 : (visible ?? total);
     option.hidden = loose && (status === "active" || status === "closed");
     option.lastElementChild.textContent = count;
     option.title = groups ? "Ver en Pull requests" : "Filtrar por procesamiento";
