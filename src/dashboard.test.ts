@@ -2323,15 +2323,16 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   const data = { csrf: "tok-0" };
   let reloads = 0;
   const requests: { url: string; method: string; body: URLSearchParams; hasSignal: boolean }[] = [];
-  let nextResponse: () => Response = () => Response.json({ ok: true, csrf: "tok-1" });
+  let nextResponse: () => Response | Promise<Response> = () => Response.json({ ok: true, csrf: "tok-1" });
 
-  const { postForm } = new Function(
+  const { postForm, postSelector } = new Function(
     "data",
     "document",
     "location",
     "fetch",
     `${slice}
-    return { postForm };`,
+    ${uiText("selector.js")}
+    return { postForm, postSelector };`,
   )(
     data,
     { querySelectorAll: () => inputs },
@@ -2353,7 +2354,7 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   expect(data.csrf).toBe("tok-1");
   expect(inputs.map((i) => i.value)).toEqual(["tok-1", "tok-1"]);
 
-  // URLSearchParams + response without csrf (e.g. selector preview) must not overwrite data.csrf
+  // Preserve repeated fields and leave the token alone if the response omits it.
   const params = new URLSearchParams([["pick", "a"], ["pick", "b"]]);
   nextResponse = () => Response.json({ result: "preview", counts: { opus: 1, sonnet: 0, changed: 0, forced: 0 } });
   const preview = await postForm("/dashboard/selector", params, { timeoutMs: 15000 });
@@ -2368,6 +2369,18 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   const refused = await postForm("/dashboard/review", { repo: "r" }, { autoRotateCsrf: false });
   expect(refused).toEqual({ ok: true, data: { result: "refused", csrf: "tok-ignored" } });
   expect(data.csrf).toBe("tok-1");
+
+  // A closed dialog's preview may arrive after a save in a reopened dialog.
+  let finishPreview!: (response: Response) => void;
+  const delayed = new Promise<Response>((resolve) => { finishPreview = resolve; });
+  nextResponse = () => delayed;
+  const pending = postSelector(new URLSearchParams({ action: "preview" }));
+  nextResponse = () => Response.json({ result: "saved", csrf: "tok-2" });
+  await postSelector(new URLSearchParams({ action: "save" }));
+  finishPreview(Response.json({ result: "preview", csrf: "tok-1" }));
+  await pending;
+  expect(data.csrf).toBe("tok-2");
+  expect(inputs.map((i) => i.value)).toEqual(["tok-2", "tok-2"]);
 
   // 403 reloads by default
   nextResponse = () => new Response("forbidden", { status: 403 });
@@ -2388,4 +2401,3 @@ test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuse
   nextResponse = () => new Response("server error", { status: 500 });
   await expect(postForm("/dashboard/conflicts", { action: "status" }, { staleStatuses: [400, 409] })).rejects.toThrow();
 });
-

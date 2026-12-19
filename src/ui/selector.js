@@ -1,4 +1,13 @@
 // Keep edits local to this dialog. A preview never changes the worker.
+function postSelector(body) {
+  return postForm("/dashboard/selector", body, {
+    timeoutMs: 15000,
+    staleStatuses: [400, 409],
+    // A delayed preview can echo a token from before a more recent save.
+    autoRotateCsrf: body.get("action") === "save",
+  });
+}
+
 function selectorDetail() {
   const projects = data.selectors;
   const projectSelect = el("select");
@@ -134,10 +143,7 @@ function selectorDetail() {
       let message,
         error = false;
       try {
-        const response = await postForm("/dashboard/selector", body, {
-          timeoutMs: 15000,
-          staleStatuses: [400, 409],
-        });
+        const response = await postSelector(body);
         if (response.reloaded) return;
         if (response.stale) {
           error = true;
