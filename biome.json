@@ -48,6 +48,19 @@
   },
   "overrides": [
     {
+      "includes": ["src/ui/classification.js"],
+      "javascript": {
+        "globals": ["module"]
+      },
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noUndeclaredVariables": "error"
+          }
+        }
+      }
+    },
+    {
       "includes": ["src/ui/batch-map.js"],
       "javascript": {
         "globals": [
@@ -55,6 +68,7 @@
           "batchStage",
           "button",
           "cliDescription",
+          "discardedSource",
           "div",
           "el",
           "icon",
@@ -238,6 +252,7 @@
         "globals": [
           "$",
           "button",
+          "canUnblock",
           "conflictModelSelect",
           "conflictPreview",
           "data",
@@ -269,12 +284,17 @@
           "batchMap",
           "batchSources",
           "canUnblock",
+          "classifyVerdict",
           "conflictAction",
           "createLoopPanel",
           "data",
           "discardedSource",
+          "fixingCI",
+          "hasCodex",
           "latestBatches",
           "mapReason",
+          "matchesRevision",
+          "prStateCode",
           "processingFilter",
           "processingInfo",
           "processingOptions",

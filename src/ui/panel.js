@@ -142,12 +142,6 @@ const reviewModels = {
   terra: "Terra",
   fable: "Fable",
 };
-function fixingCI(batch) {
-  return (
-    batch?.state === "awaiting" &&
-    (batch.previous_pr || batch.review?.reasons.includes("source-ci-failure"))
-  );
-}
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
@@ -238,7 +232,6 @@ function classification(item) {
   }
   return chip;
 }
-const hasCodex = (item) => item?.codexReview || item?.reviewAction?.status === "sent";
 function modelName(batch, item) {
   if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
@@ -287,23 +280,7 @@ function modelLabel(batch, item) {
   return label;
 }
 function verdictKey(batch, item) {
-  if (batch?.astra === "manual") return "manual";
-  if (!batch && item?.codexReview === "RUNNING") return "pending";
-  if (!batch && outsideWorker(item?.repo) && ["CLEAN", "APPROVED"].includes(item.codexReview))
-    return "ok";
-  if (fixingCI(batch)) return "fixing";
-  if (
-    batch?.state === "retryQueued" ||
-    batch?.reason?.code === "ci_failed_twice" ||
-    batch?.message === "CI failed twice" ||
-    batch?.message?.startsWith("CI failed twice · ")
-  )
-    return "failed";
-  const key =
-    (batch?.cli || batch?.cloud) && item
-      ? item.primary?.verdict || (batch.state === "awaiting" ? "pending" : "unknown")
-      : batch?.verdict;
-  return Object.hasOwn(verdicts, key) ? key : "unknown";
+  return classifyVerdict(batch, item, data.repos, verdicts);
 }
 function verdictLabel(batch, item) {
   if (!batch && item && outsideWorker(item.repo)) {
@@ -349,7 +326,6 @@ function githubReview(r) {
   if (r.codexReview && !r.githubReviewed) return "Sin review formal";
   return r.githubReviewed ? "Revisado sin decisión registrada" : "Sin revisión registrada";
 }
-const matchesRevision = (i, sha) => i.sha === sha || (i.finalSha && i.finalSha === sha);
 const itemFor = (b, r) =>
   b ? b.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r;
 const releaseStates = {
@@ -866,11 +842,15 @@ function batchRow(b) {
   );
   return bindRowClick(row, more);
 }
+const prStates = {
+  merged: ["Integrado", "green", "merged"],
+  closed: ["Cerrado", "muted", "closed"],
+  conflict: ["Con conflictos", "orange", "conflict"],
+  draft: ["Borrador", "muted", "draft"],
+  open: ["Abierto", "purple", "open"],
+};
 function prState(r) {
-  if (r.integrated) return ["Integrado", "green", "merged"];
-  if (r.state !== "OPEN") return ["Cerrado", "muted", "closed"];
-  if (r.conflict) return ["Con conflictos", "orange", "conflict"];
-  return r.draft ? ["Borrador", "muted", "draft"] : ["Abierto", "purple", "open"];
+  return prStates[prStateCode(r)];
 }
 const exclusionLabels = {
   "restricted-paths": "Ruta restringida",

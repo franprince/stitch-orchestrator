@@ -6,6 +6,7 @@ import { icon, symbols } from "./ui/icons";
 const css =
   uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
 const client =
+  uiText("classification.js") +
   uiText("batch-map.js") +
   uiText("loops.js") +
   uiText("selector.js") +
