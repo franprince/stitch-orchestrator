@@ -89,6 +89,8 @@ gh api -X DELETE repos/franprince/stitch-orchestrator/git/refs/heads/codex/stitc
 
 ### Paso 3: Crear o actualizar el Repository Ruleset activo sobre `~DEFAULT_BRANCH` (`develop`)
 
+Si el ruleset existente incluye condiciones, permisos de excepción o parámetros diferentes, la herramienta interrumpe la aplicación antes de modificar GitHub. Revisá las diferencias y conservá las protecciones adicionales. La actualización automática solo agrega reglas faltantes cuando coinciden las existentes.
+
 Configurar un ruleset activo dirigido a `~DEFAULT_BRANCH` (`develop`) que:
 
 1. Exija pull request antes de integrar cambios (`pull_request`).

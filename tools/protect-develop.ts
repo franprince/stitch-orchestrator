@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 export const DEFAULT_REPO = "franprince/stitch-orchestrator";
 export const TARGET_BRANCH = "develop";
@@ -89,6 +90,7 @@ export type RulesetPayload = {
 };
 
 export type LiveRuleset = {
+  bypass_actors?: unknown[];
   id: number;
   name: string;
   target: string;
@@ -701,12 +703,26 @@ export async function runProtectDevelop(
     gaps.push(...rulesetGaps);
     if (rulesetGaps.length > 0) {
       if (existingRuleset) {
-        plannedCalls.push({
-          method: "PUT",
-          path: `rulesets/${existingRuleset.id}`,
-          description: `Update ruleset '${RULESET_NAME}' (id=${existingRuleset.id})`,
-          body: desiredRuleset as unknown as Record<string, unknown>,
-        });
+        // PUT replaces the whole ruleset. Only add missing rules automatically.
+        if (
+          existingRuleset.target !== desiredRuleset.target ||
+          !isDeepStrictEqual(existingRuleset.conditions, desiredRuleset.conditions) ||
+          existingRuleset.bypass_actors?.length ||
+          !existingRuleset.rules ||
+          existingRuleset.rules.some(
+            (live) => !desiredRuleset.rules.some((rule) => isDeepStrictEqual(rule, live)),
+          )
+        ) {
+          blockers.push(
+            "Updating this ruleset could replace existing protections. Reconcile the live ruleset manually before applying changes.",
+          );
+        } else
+          plannedCalls.push({
+            method: "PUT",
+            path: `rulesets/${existingRuleset.id}`,
+            description: `Update ruleset '${RULESET_NAME}' (id=${existingRuleset.id})`,
+            body: desiredRuleset as unknown as Record<string, unknown>,
+          });
       } else {
         plannedCalls.push({
           method: "POST",

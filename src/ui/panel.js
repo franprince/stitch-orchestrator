@@ -1286,13 +1286,10 @@ function renderListPage(groups, result, filtered, unassigned) {
     $("unmerged").setAttribute("aria-pressed", String(!integrated));
     $("integrated").setAttribute("aria-pressed", String(integrated));
   }
-  $("processing").hidden = integrated;
+  $("processing").hidden = integrated || groups;
   $("batch-capacity").hidden = !groups || !data.turns?.length;
   if (!integrated) {
-    processingOptions(
-      groups ? data.processingCounts?.[$("repo").value] : result.processingCounts,
-      groups,
-    );
+    if (!groups) processingOptions(result.processingCounts, false);
     const targets = result.unblockTargets || [];
     const count = result.unblockCount ?? targets.length;
     const button = $("unblock");
@@ -3482,8 +3479,6 @@ if (recoverResult) {
 }
 if (workerResult || releaseResult || recoverResult)
   history.replaceState(null, "", "/dashboard" + location.hash);
-// Keep the global explanation visible without pushing the entire map off a phone screen.
-if (window.matchMedia?.("(max-width: 700px)").matches) $("batch-capacity").open = false;
 display();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {

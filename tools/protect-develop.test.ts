@@ -341,6 +341,47 @@ describe("dry-run audit mode and idempotent --apply", () => {
     expect(mutations[1]?.body).toEqual(buildRulesetPayload() as unknown as Record<string, unknown>);
   });
 
+  test("refuses to replace existing approvals, additional rules, or custom checks", async () => {
+    for (const extra of [
+      null,
+      { type: "required_signatures" },
+      {
+        type: "required_status_checks",
+        parameters: {
+          strict_required_status_checks_policy: true,
+          required_status_checks: [{ context: "Custom CI", integration_id: 85 }],
+        },
+      },
+    ]) {
+      const live = buildRulesetPayload(EXPECTED_PR_CHECKS, extra ? 0 : 2);
+      live.rules = live.rules.filter((r) => r.type !== "required_status_checks");
+      if (extra) live.rules.push(extra);
+      const mock = createMockGhApi({
+        defaultBranch: LEGACY_BRANCH,
+        rulesets: [{ id: 123, ...live }],
+        legacyBranch: { exists: false },
+      });
+      const report = await runProtectDevelop(
+        {
+          repo: DEFAULT_REPO,
+          apply: true,
+          deleteLegacyBranch: false,
+          requiredApprovals: 0,
+          help: false,
+        },
+        {
+          repoRoot: REPO_ROOT,
+          ghApi: mock.ghApi,
+          findLocalReferences: async () => [],
+          log: () => {},
+        },
+      );
+      expect(report.exitCode).toBe(1);
+      expect(report.blockers.some((reason) => reason.includes("existing protections"))).toBeTrue();
+      expect(mock.calls.every((call) => call.method === "GET")).toBeTrue();
+    }
+  });
+
   test("--apply idempotently updates an existing drifted ruleset via PUT and skips when converged", async () => {
     const staleRuleset: LiveRuleset = {
       id: 123,
