@@ -6,6 +6,7 @@ import { icon, symbols } from "./ui/icons";
 const css =
   uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
 const client =
+  uiText("classification.js") +
   uiText("batch-map.js") +
   uiText("loops.js") +
   uiText("selector.js") +
@@ -13,6 +14,7 @@ const client =
   uiText("resolution.js") +
   uiText("conflicts.js") +
   uiText("unblock.js") +
+  uiText("reasons.js") +
   uiText("panel.js");
 
 export function loginPage(error: boolean) {

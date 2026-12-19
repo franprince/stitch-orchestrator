@@ -1,4 +1,6 @@
-type BatchReasonCode =
+import { uiText } from "./ui/frame";
+
+export type BatchReasonCode =
   | "result_timeout"
   | "missing_session_id"
   | "review_blocked"
@@ -34,6 +36,43 @@ type BatchReasonCode =
   | "superseded_equivalent_test"
   | "recovery_inputs_changed";
 
+export const BATCH_REASON_CODES: readonly BatchReasonCode[] = [
+  "result_timeout",
+  "missing_session_id",
+  "review_blocked",
+  "backend_requires_opus",
+  "session_mismatch",
+  "unexpected_base",
+  "invalid_result_header",
+  "empty_result",
+  "unexpected_file",
+  "incomplete_patch",
+  "missing_files",
+  "missing_files_unverified",
+  "diff_too_large",
+  "verified_test_changed",
+  "requeued_develop_advanced",
+  "inputs_changed",
+  "inspection_required",
+  "backend_inspection_required",
+  "candidate_changed",
+  "externally_merged",
+  "candidate_or_inputs_stale",
+  "ci_timeout",
+  "too_many_checks",
+  "external_ci_failure",
+  "required_ci_unavailable",
+  "ci_failed_twice",
+  "missing_opus_routine",
+  "ci_retry_queued",
+  "ci_state_changed",
+  "review_required",
+  "merge_declined",
+  "requeued_equivalent_test",
+  "superseded_equivalent_test",
+  "recovery_inputs_changed",
+] as const;
+
 type BatchReasonParams = {
   path?: string;
   paths?: string[];
@@ -47,7 +86,7 @@ export type BatchReason = {
   params?: BatchReasonParams;
 };
 
-type ReleaseReasonCode =
+export type ReleaseReasonCode =
   | "timeout"
   | "no_changes"
   | "open_release"
@@ -59,6 +98,10 @@ type ReleaseReasonCode =
   | "branches_moved_preparing_notes"
   | "creation_interrupted"
   | "production_deployment"
+  | "production_workflow_failed"
+  | "production_missing_jobs"
+  | "production_unexpected_commit"
+  | "production_vercel_failed"
   | "candidate_changed"
   | "base_or_pr_changed"
   | "release_ci"
@@ -66,15 +109,89 @@ type ReleaseReasonCode =
   | "branches_moved"
   | "merge_rejected";
 
+export const RELEASE_REASON_CODES: readonly ReleaseReasonCode[] = [
+  "timeout",
+  "no_changes",
+  "open_release",
+  "ci_disabled",
+  "existing_branch",
+  "unexpected_branch",
+  "branches_moved_during_pause",
+  "cannot_reconcile_main",
+  "branches_moved_preparing_notes",
+  "creation_interrupted",
+  "production_deployment",
+  "production_workflow_failed",
+  "production_missing_jobs",
+  "production_unexpected_commit",
+  "production_vercel_failed",
+  "candidate_changed",
+  "base_or_pr_changed",
+  "release_ci",
+  "review_requested",
+  "branches_moved",
+  "merge_rejected",
+] as const;
+
 type ReleaseReasonParams = {
   state?: string;
   detail?: string;
+  workflow?: string;
+  jobs?: string[];
+  conclusion?: string;
+  sha?: string;
+  target?: "status" | "production";
+  vercelState?: string;
+  technicalDetail?: string;
 };
 
 export type ReleaseReason = {
   code: ReleaseReasonCode;
   params?: ReleaseReasonParams;
 };
+
+type SharedReasonsModule = {
+  formatKnownBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
+  formatBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
+  formatActionsConclusion: (conclusion: string) => string;
+  formatVercelState: (state: string) => string;
+  formatReleaseReason: (x: { state?: string; reason?: ReleaseReason; message?: string }) => string;
+  formatReleaseTechnicalDetail: (x: { reason?: ReleaseReason }) => string;
+};
+
+const sharedReasons = (() => {
+  const scope: Record<string, unknown> = {};
+  new Function("globalThis", uiText("reasons.js"))(scope);
+  return scope as unknown as SharedReasonsModule;
+})();
+
+export function formatKnownBatchReason(b: { reason?: BatchReason; message?: string }): string {
+  return sharedReasons.formatKnownBatchReason(b);
+}
+
+export function formatBatchReason(b: { reason?: BatchReason; message?: string }): string {
+  return sharedReasons.formatBatchReason(b);
+}
+
+export function formatActionsConclusion(conclusion: string): string {
+  return sharedReasons.formatActionsConclusion(conclusion);
+}
+
+export function formatVercelState(state: string): string {
+  return sharedReasons.formatVercelState(state);
+}
+
+export function formatReleaseReason(x: {
+  state?: string;
+  reason?: ReleaseReason;
+  message?: string;
+}): string {
+  return sharedReasons.formatReleaseReason(x);
+}
+
+export function formatReleaseTechnicalDetail(x: { reason?: ReleaseReason }): string {
+  return sharedReasons.formatReleaseTechnicalDetail(x);
+}
 
 export type PolicyDeliveryState = "sent" | "pending" | "sending" | "retry" | "unknown";
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { jobsSucceeded } from "./ci";
+import { failingJobs, jobsSucceeded } from "./ci";
 import { Queue } from "./queue";
 import { gate, monitor, nightly, Releases } from "./releases";
 
@@ -226,8 +226,70 @@ test("production follows semantic release and verifies Vercel, not preview", asy
       : api(p),
   );
   expect(vercelFailed.state).toBe("failed");
-  expect(vercelFailed.detail).toContain("Vercel");
-  expect(vercelFailed.detail).toContain("Build failed");
+  expect(vercelFailed.detail).toBe("Falló el despliegue de Vercel.");
+  expect(vercelFailed.detail).not.toMatch(/\b(failure|error|Build failed)\b/);
+  expect(vercelFailed.technicalDetail).toBe("Build failed");
+  expect(vercelFailed.reason).toEqual({
+    code: "production_vercel_failed",
+    params: {
+      target: "status",
+      vercelState: "failure",
+      technicalDetail: "Build failed",
+    },
+  });
+  const vercelProdError = await monitor(x, async (p) =>
+    p === "deployments/5/statuses"
+      ? [
+          {
+            state: "error",
+            description: "Deployment failed on edge",
+            creator: { login: "vercel[bot]" },
+          },
+        ]
+      : api(p),
+  );
+  expect(vercelProdError.state).toBe("failed");
+  expect(vercelProdError.detail).toBe("Error en el despliegue de Vercel en producción.");
+  expect(vercelProdError.detail).not.toMatch(/\b(error|failure|Deployment failed)\b/);
+  expect(vercelProdError.technicalDetail).toBe("Deployment failed on edge");
+  expect(vercelProdError.reason).toEqual({
+    code: "production_vercel_failed",
+    params: {
+      target: "production",
+      vercelState: "error",
+      technicalDetail: "Deployment failed on edge",
+    },
+  });
+  for (const [conclusion, expectedText] of [
+    ["failure", "Falló el workflow ci.yml."],
+    ["cancelled", "Se canceló el workflow ci.yml."],
+    ["timed_out", "Se agotó el tiempo del workflow ci.yml."],
+  ] as const) {
+    const wfRes = await monitor(x, async (p) => {
+      if (p.startsWith("actions/runs?"))
+        return {
+          workflow_runs: [
+            {
+              id: 88,
+              event: "push",
+              head_branch: "main",
+              head_sha: "merged",
+              path: ".github/workflows/ci.yml",
+              conclusion,
+            },
+          ],
+        };
+      if (p.includes("/jobs")) return { jobs: [] };
+      return api(p);
+    });
+    expect(wfRes.state).toBe("failed");
+    expect(wfRes.detail).toBe(expectedText);
+    expect(wfRes.detail).not.toMatch(/\b(failure|error|cancelled|timed_out)\b/);
+    expect(wfRes.reason).toEqual({
+      code: "production_workflow_failed",
+      params: { workflow: "ci.yml", conclusion },
+    });
+  }
   const unexpectedCommit = await monitor(x, async (p) =>
     p === "commits/main"
       ? { sha: "deadbeef0000", parents: [{ sha: "other" }], commit: { message: "feat: hotfix" } }
@@ -452,12 +514,12 @@ test("releases persist structured reason codes and parameters for timeouts, CI, 
   await r.step(prod, date.getTime());
   expect(r.list()[0]).toMatchObject({
     state: "failed",
-    message: "Falló el workflow ci.yml (failure).",
+    message: "Falló el workflow ci.yml.",
     reason: {
-      code: "production_deployment",
+      code: "production_workflow_failed",
       params: {
-        state: "failed",
-        detail: "Falló el workflow ci.yml (failure).",
+        workflow: "ci.yml",
+        conclusion: "failure",
       },
     },
   });
@@ -1146,5 +1208,107 @@ test("external fork release/ PRs and 100+ fork PRs do not block release creation
   expect(blocked.list()[0]).toMatchObject({
     state: "blocked",
     message: "Open release",
+  });
+});
+
+test("failingJobs and monitor honor custom conclusions, missing run ids and API errors", async () => {
+  let called = 0;
+  expect(
+    await failingJobs(
+      async () => {
+        called++;
+        return { jobs: [{ name: "Verify", conclusion: "failure" }] };
+      },
+      undefined,
+      ["failure"],
+    ),
+  ).toEqual([]);
+  expect(called).toBe(0);
+
+  expect(
+    await failingJobs(
+      async () => {
+        throw Error("GitHub 502");
+      },
+      99,
+      ["failure"],
+    ),
+  ).toEqual([]);
+
+  const mixedJobs = {
+    jobs: [
+      { name: "Build", conclusion: "failure" },
+      { name: "Deploy", conclusion: "cancelled" },
+      { name: "Smoke", conclusion: "timed_out" },
+      { name: "Gate", conclusion: "action_required" },
+      { name: "Boot", conclusion: "startup_failure" },
+      { name: "", conclusion: "failure" },
+      { name: null, conclusion: "failure" },
+      { name: "Lint", conclusion: "success" },
+    ],
+  };
+  expect(
+    await failingJobs(async () => mixedJobs, 12, ["failure", "cancelled", "timed_out"]),
+  ).toEqual(["Build", "Deploy", "Smoke"]);
+  expect(
+    await failingJobs(async () => mixedJobs, 12, [
+      "failure",
+      "timed_out",
+      "action_required",
+      "startup_failure",
+    ]),
+  ).toEqual(["Build", "Smoke", "Gate", "Boot"]);
+
+  const failedRun = {
+    id: 88,
+    event: "push",
+    head_branch: "main",
+    head_sha: "merged",
+    path: ".github/workflows/release.yml",
+    conclusion: "cancelled",
+  };
+  const withJobs = await monitor(x, async (path) =>
+    path.includes("/jobs?") ? mixedJobs : { workflow_runs: [failedRun] },
+  );
+  expect(withJobs).toEqual({
+    state: "failed",
+    detail: "Se canceló release.yml en Build, Deploy, Smoke.",
+    reason: {
+      code: "production_workflow_failed",
+      params: {
+        workflow: "release.yml",
+        jobs: ["Build", "Deploy", "Smoke"],
+        conclusion: "cancelled",
+      },
+    },
+    runUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/88",
+  });
+
+  const onError = await monitor(x, async (path) => {
+    if (path.includes("/jobs?")) throw Error("timeout");
+    return { workflow_runs: [failedRun] };
+  });
+  expect(onError).toEqual({
+    state: "failed",
+    detail: "Se canceló el workflow release.yml.",
+    reason: {
+      code: "production_workflow_failed",
+      params: { workflow: "release.yml", conclusion: "cancelled" },
+    },
+    runUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/88",
+  });
+
+  const withoutId = await monitor(x, async (path) => {
+    if (path.includes("/jobs?")) throw Error("should not fetch jobs without run id");
+    return { workflow_runs: [{ ...failedRun, id: undefined }] };
+  });
+  expect(withoutId).toEqual({
+    state: "failed",
+    detail: "Se canceló el workflow release.yml.",
+    reason: {
+      code: "production_workflow_failed",
+      params: { workflow: "release.yml", conclusion: "cancelled" },
+    },
+    runUrl: undefined,
   });
 });

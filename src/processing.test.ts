@@ -4,6 +4,7 @@ import { ownRepo } from "./loop-api";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
 import { fullName, Queue } from "./queue";
+import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
 import { type Batch, Worker } from "./worker";
@@ -479,4 +480,96 @@ test("the dashboard explains the planner's actual skips without another GitHub r
   integration = false;
   await worker.plan(repo);
   expect(status(1)?.reason).not.toContain("#90");
+});
+
+test("previousAttempt resolves every BatchReasonCode in es-AR and preserves legacy English fallbacks", async () => {
+  const { pr, sync, worker, status } = fixture();
+  const prNodes = [...BATCH_REASON_CODES.map((_, idx) => pr(500 + idx)), pr(700), pr(701), pr(702)];
+  await sync(prNodes);
+
+  for (let i = 0; i < BATCH_REASON_CODES.length; i++) {
+    const code = BATCH_REASON_CODES[i];
+    const num = 500 + i;
+    worker.save(
+      {
+        id: "batch-code-" + num,
+        repo,
+        started: Date.now(),
+        attempt: 1,
+        state: "hold",
+        base_sha: "base",
+        items: [{ pr: num, head_sha: sha(num), paths: ["src/demo.ts"] }],
+      },
+      "hold",
+      "Raw English fallback message",
+      {
+        code,
+        params: {
+          path: "src/demo.ts",
+          paths: ["src/demo.ts"],
+          limit: 2500,
+          next: "abc1234",
+          detail: "lint falló",
+        },
+      },
+    );
+    const proc = status(num);
+    expect(proc).toBeDefined();
+    expect(["blocked", "manual"]).toContain(proc!.status);
+    expect(proc!.reason).not.toBe("Raw English fallback message");
+    expect(proc!.reason).not.toMatch(/\b(Candidate changed|Externally merged)\b/);
+    expect(proc!.reason.length).toBeGreaterThan(15);
+  }
+
+  // Explicit checks for candidate_changed and externally_merged
+  const candidateIdx = BATCH_REASON_CODES.indexOf("candidate_changed");
+  const mergedIdx = BATCH_REASON_CODES.indexOf("externally_merged");
+  expect(status(500 + candidateIdx)?.reason).toContain("fuera del orquestador");
+  expect(status(500 + mergedIdx)?.reason).toContain("fusionó manualmente");
+
+  // Historical records without structured reason still translate legacy English messages
+  worker.save(
+    {
+      id: "batch-legacy-700",
+      repo,
+      started: Date.now(),
+      attempt: 1,
+      state: "hold",
+      base_sha: "base",
+      items: [{ pr: 700, head_sha: sha(700), paths: ["src/demo.ts"] }],
+    },
+    "hold",
+    "Candidate changed",
+  );
+  worker.save(
+    {
+      id: "batch-legacy-701",
+      repo,
+      started: Date.now(),
+      attempt: 1,
+      state: "hold",
+      base_sha: "base",
+      items: [{ pr: 701, head_sha: sha(701), paths: ["src/demo.ts"] }],
+    },
+    "hold",
+    "Externally merged",
+  );
+  worker.save(
+    {
+      id: "batch-legacy-702",
+      repo,
+      started: Date.now(),
+      attempt: 1,
+      state: "hold",
+      base_sha: "base",
+      items: [{ pr: 702, head_sha: sha(702), paths: ["src/demo.ts"] }],
+    },
+    "hold",
+    "CI failed twice · test-job",
+  );
+  expect(status(700)?.reason).toContain("fuera del orquestador");
+  expect(status(700)?.reason).not.toContain("Candidate changed");
+  expect(status(701)?.reason).toContain("fusionó manualmente");
+  expect(status(701)?.reason).not.toContain("Externally merged");
+  expect(status(702)?.reason).toContain("dos intentos consecutivos: test-job");
 });

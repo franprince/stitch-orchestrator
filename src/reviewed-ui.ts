@@ -1,3 +1,5 @@
+import { createLimiter, mapWithConcurrency } from "./auto-recovery";
+import { inspectConcurrency } from "./batch-limits";
 import type { API } from "./github";
 
 // A sync may replace the head commit without touching the sensitive file.
@@ -64,14 +66,18 @@ export async function unchangedUIBase(
   repo: string,
   item: { pr: number; paths: string[] },
   base: string,
+  concurrency = inspectConcurrency,
 ) {
   const protectedFiles = reviewedEdits(repo, item.pr);
   if (!protectedFiles.some((e) => item.paths.includes(e.path))) return true;
   if (!/^[a-f0-9]{40}$/.test(base)) return false;
-  for (const edit of protectedFiles) {
-    if (!item.paths.includes(edit.path)) return false;
-    const entry = await api("contents/" + edit.path + "?ref=" + base);
-    if (entry?.type !== "file" || entry.sha !== edit.baseBlob) return false;
-  }
-  return true;
+  if (protectedFiles.some((edit) => !item.paths.includes(edit.path))) return false;
+  const limit = createLimiter(concurrency);
+  let ok = true;
+  await mapWithConcurrency(protectedFiles, concurrency, async (edit) => {
+    if (!ok) return;
+    const entry = await limit(() => api("contents/" + edit.path + "?ref=" + base));
+    if (entry?.type !== "file" || entry.sha !== edit.baseBlob) ok = false;
+  });
+  return ok;
 }

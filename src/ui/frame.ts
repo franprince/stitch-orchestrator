@@ -6,6 +6,7 @@ export const uiText = (
     | "common.css"
     | "panel.css"
     | "panel.js"
+    | "classification.js"
     | "batch-map.css"
     | "batch-map.js"
     | "loops.css"
@@ -15,7 +16,8 @@ export const uiText = (
     | "processing.css"
     | "resolution.js"
     | "conflicts.js"
-    | "unblock.js",
+    | "unblock.js"
+    | "reasons.js",
 ) => readFileSync(import.meta.dir + "/" + file, "utf8");
 const common = uiText("common.css");
 
