@@ -401,6 +401,7 @@ let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
+let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
 let listSeq = 0;
@@ -927,6 +928,135 @@ const filterNames = {
   model: "Modelo",
   verdict: "Veredicto",
 };
+function visibleFilterControl(id, groups, integrated) {
+  if (id === "stage") return groups;
+  if (id === "state" || id === "eligibility") return !groups && !integrated;
+  if (id === "review" || id === "base") return !groups;
+  if (id === "model" || id === "verdict") return !loose;
+  return true;
+}
+function isMobileFilterSheet() {
+  return !!window.matchMedia?.("(max-width: 760px)")?.matches;
+}
+function sheetFocusables() {
+  const sheet = $("filters-sheet");
+  if (!sheet?.querySelectorAll) return [];
+  return Array.from(
+    sheet.querySelectorAll('button, select, input, a[href], [tabindex]:not([tabindex="-1"])'),
+  ).filter((node) => {
+    if (node.disabled || node.hidden || node.closest?.("[hidden]")) return false;
+    if (typeof getComputedStyle === "function" && node.nodeType === 1) {
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    }
+    return true;
+  });
+}
+function updateFiltersLayout() {
+  const filters = $("filters");
+  const sheet = $("filters-sheet");
+  const open = !!filters.open;
+  const mobile = isMobileFilterSheet();
+  document.body?.classList?.toggle("sheet-open", open && mobile);
+  if (!sheet) return;
+  if (open && mobile) {
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-labelledby", "filters-title");
+    if (sheet.style) sheet.style.maxHeight = "";
+    return;
+  }
+  sheet.removeAttribute("role");
+  sheet.removeAttribute("aria-modal");
+  sheet.removeAttribute("aria-labelledby");
+  if (!sheet.style) return;
+  if (open && !mobile && typeof window.innerHeight === "number") {
+    const summary = filters.querySelector?.("summary");
+    const bottom = summary?.getBoundingClientRect?.().bottom;
+    if (typeof bottom === "number") {
+      const available = Math.max(180, Math.floor(window.innerHeight - bottom - 24));
+      sheet.style.maxHeight = Math.min(630, available) + "px";
+      return;
+    }
+  }
+  sheet.style.maxHeight = "";
+}
+function closeFilters(returnFocus = true) {
+  const filters = $("filters");
+  if (!filters.open) return;
+  filters.open = false;
+  updateFiltersLayout();
+  if (returnFocus) filters.querySelector?.("summary")?.focus?.();
+}
+function buildViewUrl(activeFilters) {
+  const next = new URLSearchParams();
+  const set = (k, v) => {
+    if (v) next.set(k, v);
+  };
+  set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
+  const hash = location.hash || "";
+  const inWorkspace = hash !== "#releases" && hash !== "#loops";
+  if (inWorkspace) {
+    const groups = overview() && !loose;
+    const integrated = hash === integratedHash;
+    if (overview() && loose) next.set("loose", "1");
+    if (!overview()) set("category", category);
+    if (!integrated && (!overview() || loose)) set("processing", processingFilter);
+    set("q", activeFilters ? activeFilters.q : $("search").value.trim());
+    set("order", activeFilters ? activeFilters.order : $("order").value);
+    if (page > 0) next.set("page", String(page));
+    if (activeFilters) {
+      for (const [id, val] of activeFilters.filters) set(id, val);
+    } else {
+      for (const id of filterKeys) {
+        if (!visibleFilterControl(id, groups, integrated)) continue;
+        set(id, $(id).value);
+      }
+    }
+  }
+  const qs = next.toString();
+  return "/dashboard" + (qs ? "?" + qs : "") + hash;
+}
+function syncUrl(activeFilters) {
+  if (typeof history === "undefined") return;
+  const target = buildViewUrl(activeFilters);
+  const current = "/dashboard" + (location.search || "") + (location.hash || "");
+  if (target !== current) history.replaceState(null, "", target);
+}
+function setSelectValue(id, value) {
+  if (!value) return;
+  const select = $(id);
+  const options = select.options ? Array.from(select.options) : [];
+  if (!options.length || options.some((opt) => opt.value === value)) select.value = value;
+}
+function hydrateFromUrl(urlParams) {
+  const repoParam = urlParams.get("repo");
+  if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
+  const hash = location.hash || "";
+  if (hash === "#releases" || hash === "#loops") return;
+  const integrated = hash === integratedHash;
+  loose = overview() && urlParams.get("loose") === "1";
+  const groups = overview() && !loose;
+  const q = urlParams.get("q");
+  if (q) $("search").value = q;
+  setSelectValue("order", urlParams.get("order"));
+  const pageParam = Number.parseInt(urlParams.get("page") || "", 10);
+  if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
+  if (!overview()) {
+    const cat = urlParams.get("category");
+    if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
+      category = cat;
+  }
+  if (!integrated && (!overview() || loose)) {
+    const proc = urlParams.get("processing");
+    if (proc && Object.hasOwn(processingStates, proc)) processingFilter = proc;
+  }
+  for (const id of filterKeys) {
+    if (!visibleFilterControl(id, groups, integrated)) continue;
+    setSelectValue(id, urlParams.get(id));
+  }
+  reconcileCategory();
+}
 function resetFilters() {
   clearSearchTimer();
   category = "";
@@ -1062,7 +1192,11 @@ function renderListPage(groups, result, filtered, unassigned) {
   const total = result.total;
   const pages = Math.max(1, result.pages || Math.ceil(total / size));
   listPages = pages;
-  page = Math.max(0, Math.min(result.page ?? page, pages - 1));
+  const nextPage = Math.max(0, Math.min(result.page ?? page, pages - 1));
+  if (nextPage !== page) {
+    page = nextPage;
+    syncUrl();
+  }
   const unblockBtn = $("unblock");
   if (!integrated) {
     if (!groups) processingOptions(result.processingCounts, false);
@@ -1191,12 +1325,15 @@ function syncListToolbar(groups, integrated, unassigned) {
   $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
+  const repo = $("repo").value;
   modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
-  stateEl.parentElement.hidden = integrated;
+  stateEl.parentElement.hidden = $("eligibility").parentElement.hidden = integrated;
   stateEl.querySelector('[value="closed"]').hidden = loose;
   $("order-label").textContent = order.selectedOptions[0].text;
   $("search-clear").hidden = !search.value;
   const chips = [];
+  const activeUrlFilters = [];
+  let popoverFilterCount = 0;
   if (category) {
     const label = "Categoría: " + categories.find(([k]) => k === category)[1];
     chips.push(
@@ -1214,6 +1351,10 @@ function syncListToolbar(groups, integrated, unassigned) {
     const control = known[id] || $(id);
     filters[id] = control.value;
     if (!control.value) continue;
+    if (visibleFilterControl(id, groups, integrated)) {
+      popoverFilterCount++;
+      activeUrlFilters.push([id, control.value]);
+    }
     const label = filterNames[id] + ": " + control.selectedOptions[0].text;
     chips.push(
       filterChip(label, () => {
@@ -1235,8 +1376,11 @@ function syncListToolbar(groups, integrated, unassigned) {
   }
   $("filter-chips").replaceChildren(...chips);
   $("filter-bar").hidden = !chips.length;
-  $("filters").classList.toggle("filtered", !!chips.length);
-  $("filters-label").textContent = chips.length ? "Filtros (" + chips.length + ")" : "Filtros";
+  $("filters").classList.toggle("filtered", popoverFilterCount > 0);
+  $("filters-label").textContent = popoverFilterCount
+    ? "Filtros (" + popoverFilterCount + ")"
+    : "Filtros";
+  syncUrl({ repo, q: search.value.trim(), order: order.value, filters: activeUrlFilters });
   return {
     filtered: chips.length > 0,
     state: {
@@ -1246,7 +1390,7 @@ function syncListToolbar(groups, integrated, unassigned) {
       loose,
       category,
       processingFilter,
-      repo: $("repo").value,
+      repo,
       search: search.value,
       order: order.value,
       filters,
@@ -3075,7 +3219,8 @@ function display(prefetchedList, keepList = false) {
   const loops = location.hash === "#loops";
   // The project filter follows the full GitHub sync scope across tabs.
   const choices = data.prRepos;
-  const previous = $("repo").value;
+  const previous = pendingRepo || $("repo").value;
+  pendingRepo = "";
   $("repo").replaceChildren(
     new Option("Todos los proyectos", ""),
     ...choices.map((r) => new Option(r, r)),
@@ -3111,11 +3256,14 @@ function display(prefetchedList, keepList = false) {
     : "Crear release manual";
   showStatus(visible);
   if (loops) {
+    syncUrl();
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
     if (overview() && data.turns?.length) renderTurns();
     if (!keepList) void displayList(prefetchedList);
+  } else {
+    syncUrl();
   }
   if (!$("publication").hidden) showReleases(visible);
 }
@@ -3471,8 +3619,20 @@ $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
   resetFilters();
   displayList();
-  $("filters").open = false;
+  closeFilters(false);
 };
+$("filters-backdrop").onclick = () => closeFilters(true);
+$("filters-close").onclick = () => closeFilters(true);
+$("filters-apply").onclick = () => closeFilters(true);
+$("filters").addEventListener?.("toggle", () => {
+  updateFiltersLayout();
+  if ($("filters").open && isMobileFilterSheet()) {
+    const focusables = sheetFocusables();
+    (focusables[0] || $("filters-close"))?.focus?.({ preventScroll: true });
+  }
+});
+window.addEventListener?.("resize", updateFiltersLayout);
+window.addEventListener?.("scroll", updateFiltersLayout, { passive: true });
 $("search").oninput = () => {
   clearSearchTimer();
   if (listAbort) {
@@ -3520,6 +3680,7 @@ window.onhashchange = ({ oldURL } = {}) => {
     page = 0;
     processingFilter = "";
     $("state").value = "";
+    $("eligibility").value = "";
     if (location.hash === integratedHash && category === "open") category = "";
     updatePressed();
     displayList();
@@ -3543,22 +3704,46 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (document.querySelector("dialog[open]")) return;
+  if (event.key === "Tab" && $("filters").open && isMobileFilterSheet()) {
+    const focusables = sheetFocusables();
+    if (focusables.length) {
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const inside = $("filters-sheet")?.contains?.(document.activeElement);
+      if (event.shiftKey) {
+        if (!inside || document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    return;
+  }
   if (event.key === "Escape") {
     for (const menu of document.querySelectorAll(".menu[open]")) {
       menu.open = false;
       menu.querySelector("summary").focus();
     }
+    updateFiltersLayout();
   }
   if (
     event.key === "/" &&
+    !($("filters").open && isMobileFilterSheet()) &&
     !event.ctrlKey &&
     !event.metaKey &&
     !event.altKey &&
-    !$("workspace").hidden &&
-    !event.target.closest("input,select")
+    !event.target.closest("input,select,textarea")
   ) {
-    event.preventDefault();
-    $("search").focus();
+    if (!$("workspace").hidden) {
+      event.preventDefault();
+      $("search").focus();
+    } else if (!$("loop-panel").hidden) {
+      event.preventDefault();
+      $("loop-search").focus();
+    }
   }
 });
 const params = new URLSearchParams(location.search);
@@ -3596,9 +3781,9 @@ if (recoverResult) {
   if (Object.hasOwn(messages, recoverResult))
     notice(messages[recoverResult], recoverResult !== "requeued");
 }
-if (workerResult || releaseResult || recoverResult)
-  history.replaceState(null, "", "/dashboard" + location.hash);
+hydrateFromUrl(params);
 display();
+syncUrl();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();

@@ -2132,6 +2132,7 @@ function createPanelHarness(
   initialData: Record<string, any>,
   opts: {
     hash?: string;
+    search?: string;
     fetchImpl?: (url: string, init?: any) => Promise<Response>;
     manualTimers?: boolean;
   } = {},
@@ -2270,7 +2271,9 @@ function createPanelHarness(
         return { top: 0 };
       },
       scrollIntoView() {},
-      focus() {},
+      focus() {
+        document.activeElement = this;
+      },
       click() {
         this.onclick?.({ target: { closest: () => null } });
       },
@@ -2284,6 +2287,7 @@ function createPanelHarness(
     return el;
   }
 
+  const docListeners = new Map<string, ((e: any) => void)[]>();
   const document: any = {
     hidden: false,
     activeElement: null,
@@ -2305,7 +2309,11 @@ function createPanelHarness(
     querySelectorAll() {
       return [];
     },
-    addEventListener() {},
+    addEventListener(type: string, handler: (e: any) => void) {
+      const list = docListeners.get(type) ?? [];
+      list.push(handler);
+      docListeners.set(type, list);
+    },
   };
 
   const windowObj: any = {
@@ -2314,15 +2322,19 @@ function createPanelHarness(
   };
   const locationObj: any = {
     hash: opts.hash ?? "#resumen",
-    search: "",
+    search: opts.search ?? "",
     replace() {},
     reload() {
       reloads++;
     },
   };
+  const historyCalls: string[] = [];
   const historyObj = {
-    replaceState(_state: unknown, _unused: string, path: string) {
-      locationObj.hash = new URL(path, origin).hash;
+    replaceState(_state: unknown, _title: string, url: string) {
+      historyCalls.push(url);
+      const parsed = new URL(url, origin);
+      locationObj.search = parsed.search;
+      locationObj.hash = parsed.hash;
     },
   };
 
@@ -2432,6 +2444,8 @@ function createPanelHarness(
     location: locationObj,
     elements,
     timers,
+    historyCalls,
+    docListeners,
     get idReads() {
       return idReads;
     },
@@ -3590,6 +3604,137 @@ test("server-side batch unblockTargets isolates only matching unblockable PRs wi
   await h.api.displayList();
   expect(h.elements.get("unblock").hidden).toBe(false);
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
+});
+
+test("mobile filter bottom sheet markup, styles, and Loop search parity controls are rendered", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).toContain('id="filters-backdrop"');
+  expect(html).toContain('id="filters-sheet"');
+  expect(html).toContain('id="filters-title"');
+  expect(html).toContain('id="filters-close"');
+  expect(html).toContain('id="filters-apply"');
+  expect(html).toContain(">Aplicar<");
+  expect(html).toContain('id="loop-search-clear"');
+  expect(html).toContain(
+    'id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/"',
+  );
+  const css = uiText("panel.css");
+  expect(css).toContain("@media (max-width: 760px)");
+  expect(css).toContain("#filters[open] .filter-backdrop");
+  expect(css).toContain("#filters[open] .popover");
+});
+
+test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
+  const initial = sampleSnapshot();
+  const h = createPanelHarness(initial, { hash: "#prs" });
+  await h.api.displayList();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeFalse();
+
+  // Activating external category card adds a chip in #filter-bar without incrementing #filters-label
+  h.api.setCategory("open");
+  await h.api.displayList();
+  expect(h.elements.get("filter-bar").hidden).toBeFalse();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeFalse();
+
+  // Activating a control inside #filters increments #filters-label accurately
+  h.elements.get("state").value = "conflict";
+  await h.api.displayList();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros (1)");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeTrue();
+});
+
+test("switching from #prs to #prs-integrados hides and clears #eligibility and renders integrated PRs", async () => {
+  const initial = sampleSnapshot();
+  initial._allRows.push({
+    ...initial._allRows[0],
+    num: 205,
+    state: "MERGED",
+    integrated: true,
+    batchId: "batch-merged",
+  });
+  const h = createPanelHarness(initial, { hash: "#prs" });
+  h.elements.get("eligibility").value = "excluded";
+  await h.api.displayList();
+  expect(h.elements.get("eligibility").parentElement.hidden).toBeFalse();
+  expect(h.elements.get("eligibility").value).toBe("excluded");
+
+  h.location.hash = "#prs-integrados";
+  h.window.onhashchange({ oldURL: origin + "/dashboard#prs" });
+  await Promise.resolve();
+  expect(h.elements.get("eligibility").value).toBe("");
+  expect(h.elements.get("eligibility").parentElement.hidden).toBeTrue();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+});
+
+test("/ shortcut focuses #loop-search on #loops, typing reveals #loop-search-clear, and empty search renders Limpiar búsqueda", async () => {
+  const { h, get, nodes, text } = await loopPanel();
+  expect(get("loop-search-clear").hidden).toBeTrue();
+
+  let prevented = false;
+  for (const handler of h.docListeners.get("keydown") ?? []) {
+    handler({
+      key: "/",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      target: { closest: () => null },
+      preventDefault() {
+        prevented = true;
+      },
+    });
+  }
+  expect(prevented).toBeTrue();
+  expect(h.document.activeElement).toBe(get("loop-search"));
+
+  get("loop-search").value = "sin-coincidencias-xyz";
+  get("loop-search").oninput();
+  expect(get("loop-search-clear").hidden).toBeFalse();
+  expect(get("loop-count").textContent).toBe("0 sugerencias");
+  const clearBtn = nodes(get("loop-list")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Limpiar búsqueda"),
+  );
+  expect(clearBtn).toBeTruthy();
+  clearBtn.click();
+  expect(get("loop-search").value).toBe("");
+  expect(get("loop-search-clear").hidden).toBeTrue();
+  expect(get("loop-count").textContent).toBe("2 sugerencias");
+});
+
+test("URL sync persists dashboard filters and hydrates state while stripping transient feedback params", async () => {
+  const initial = sampleSnapshot();
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    search: "?state=conflict&level=complex&order=old&q=kanji&worker=pause",
+  });
+  await Promise.resolve();
+  expect(h.elements.get("state").value).toBe("conflict");
+  expect(h.elements.get("level").value).toBe("complex");
+  expect(h.elements.get("order").value).toBe("old");
+  expect(h.elements.get("search").value).toBe("kanji");
+  expect(h.elements.get("notice").hidden).toBeFalse();
+
+  const lastUrl = h.historyCalls.at(-1) ?? "";
+  const parsed = new URL(lastUrl, origin);
+  expect(parsed.hash).toBe("#prs");
+  expect(parsed.searchParams.get("state")).toBe("conflict");
+  expect(parsed.searchParams.get("level")).toBe("complex");
+  expect(parsed.searchParams.get("order")).toBe("old");
+  expect(parsed.searchParams.get("q")).toBe("kanji");
+  expect(parsed.searchParams.has("worker")).toBeFalse();
+  expect(parsed.searchParams.has("release")).toBeFalse();
+  expect(parsed.searchParams.has("recover")).toBeFalse();
+
+  // Clearing filters updates URL to strip filter params
+  h.elements.get("clear").click();
+  await Promise.resolve();
+  const afterClear = new URL(h.historyCalls.at(-1) ?? "", origin);
+  expect(afterClear.searchParams.has("state")).toBeFalse();
+  expect(afterClear.searchParams.has("level")).toBeFalse();
+  expect(afterClear.searchParams.get("q")).toBe("kanji");
 });
 
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", async () => {
