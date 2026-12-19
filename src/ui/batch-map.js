@@ -148,13 +148,15 @@ function batchMap(b) {
             : item.classification
               ? selection(item.classification)
               : "Sin clasificar",
-          item.sha.slice(0, 7),
-        ].join(" · "),
+          item.sha ? item.sha.slice(0, 7) : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
       ),
     );
   }
   b.items.forEach((item, i) => {
-    const { changed, label } = sourceLabel(b, item);
+    const { changed, label } = sourceLabel(item);
     const levelKey = item.classification?.level;
     const level = (Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown)[0];
     const size = item.classification

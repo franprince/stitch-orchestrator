@@ -13,13 +13,14 @@ import { ownRepo } from "./loop-api";
 import { batchSummaries, classify } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { OrchestratorReviews } from "./orchestrator-reviews";
+import { pcWait } from "./pc-ci";
 import { processingFor } from "./processing";
 import { Queue } from "./queue";
 import { quota } from "./quota";
 import { publishing, Releases } from "./releases";
 import { preliminaryWith } from "./review-report";
 import { indexHistory, reviewTarget } from "./review-requests";
-import { type Batch, Worker } from "./worker";
+import { type Batch, newerBatchLookup, type RetryCIContext, Worker } from "./worker";
 
 const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
 
@@ -177,6 +178,20 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
   expect(eligibilityPlan.join(" ")).toContain(
     "SEARCH pr_eligibility USING INDEX idx_pr_eligibility_updated",
   );
+
+  const closedKeyPlan = explain(
+    q.db,
+    `SELECT 1 AS ok FROM metrics
+     WHERE repo = ? AND num = ?
+       AND json_extract(data, '$.state') IN ('MERGED', 'CLOSED')`,
+    "nihongo-renshuu",
+    1,
+  );
+  expect(closedKeyPlan.join(" ")).toMatch(
+    /SEARCH metrics USING (PRIMARY KEY|INDEX sqlite_autoindex_metrics_1) \(repo=\? AND num=\?\)/,
+  );
+  expect(closedKeyPlan.join(" ")).not.toContain("SCAN metrics");
+  expect(closedKeyPlan.join(" ")).not.toContain("TEMP B-TREE");
 });
 
 test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match baseline byte-for-byte", () => {
@@ -1256,4 +1271,505 @@ test("reviewRows() pre-indexed and batched output matches unindexed baseline acr
   runCase();
   runCase("nihongo-renshuu");
   runCase("*");
+});
+
+test("newerBatchLookup and canRetryCI(b, ctx) match live SQLite queries across edge cases", () => {
+  const shaA = "a".repeat(40);
+  const shaB = "b".repeat(40);
+  const now = Date.now();
+
+  const makeRetryable = (id: string, repo: string, prs: number[]): Batch => ({
+    id,
+    repo,
+    base_sha: shaA,
+    head: shaB,
+    pr: 500 + prs[0],
+    session: `sess-${id}`,
+    reviewVerdict: "ok",
+    items: prs.map((pr) => ({ pr, head_sha: shaB, paths: ["src/a.ts"] })),
+    attempt: 1,
+    started: now - 600_000,
+    state: "hold",
+    message: "CI timeout",
+  });
+
+  const runScenario = (opts: { paused?: boolean; stopScope?: string }) => {
+    const q = new Queue();
+    const worker = new Worker(q);
+    const batches: Batch[] = [
+      // Empty items batch (oldest)
+      {
+        id: "empty-items",
+        repo: "nihongo-renshuu",
+        base_sha: shaA,
+        head: shaB,
+        items: [],
+        attempt: 1,
+        started: now - 900_000,
+        state: "hold",
+        message: "CI timeout",
+      },
+      // Duplicate PRs inside one batch, later superseded
+      makeRetryable("dup-superseded", "nihongo-renshuu", [10, 10]),
+      // Multi-item batch where only one PR (12) is superseded
+      makeRetryable("partial-superseded", "nihongo-renshuu", [11, 12]),
+      // Same PR number (10) in another repo - must NOT be superseded by nihongo-renshuu
+      makeRetryable("other-repo-same-pr", "spoty-stats", [10]),
+      // Batch blocked by pending review request
+      makeRetryable("pending-req", "nihongo-renshuu", [20]),
+      // Batch with rejected review request (error IS NOT NULL) - still retryable
+      makeRetryable("rejected-req", "nihongo-renshuu", [21]),
+      // Eligible batch with duplicate PRs that is newest
+      makeRetryable("dup-newest", "nihongo-renshuu", [30, 30]),
+      // Newer batch that supersedes PR 10 and PR 12 on nihongo-renshuu
+      {
+        id: "newer-nihongo",
+        repo: "nihongo-renshuu",
+        base_sha: shaA,
+        head: shaB,
+        pr: 999,
+        items: [
+          { pr: 10, head_sha: shaB, paths: ["src/a.ts"] },
+          { pr: 12, head_sha: shaB, paths: ["src/b.ts"] },
+        ],
+        attempt: 1,
+        started: now - 100_000,
+        state: "done",
+      },
+    ];
+    for (const b of batches) worker.save({ ...b }, b.state, b.message);
+
+    worker.requests.enqueue({ repo: "nihongo-renshuu", num: 20, sha: shaB });
+    worker.requests.enqueue({ repo: "nihongo-renshuu", num: 21, sha: shaB });
+    worker.requests.reject({ repo: "nihongo-renshuu", num: 21, sha: shaB }, "stale");
+
+    if (opts.paused) {
+      const cur = worker.controls.read();
+      worker.controls.change(
+        new URLSearchParams({ action: "pause", revision: String(cur.revision) }),
+        repos,
+      );
+    }
+    if (opts.stopScope) {
+      const cur = worker.controls.read();
+      worker.controls.change(
+        new URLSearchParams({
+          action: "stop",
+          scope: opts.stopScope,
+          revision: String(cur.revision),
+        }),
+        repos,
+      );
+    }
+
+    const history = worker.all();
+    const hasNewerBatch = newerBatchLookup(history);
+    const controlState = worker.controls.read();
+    const stopSet = new Set(worker.controls.stops());
+    const pendingKeys = worker.requests.pendingKeys();
+    const ctx: RetryCIContext = {
+      paused: controlState.paused,
+      isStopped: (repo) => stopSet.has("*") || stopSet.has(repo),
+      hasNewerBatch,
+      hasPendingRequest: (repo, pr) => pendingKeys.has(`${repo}:${pr}`),
+    };
+
+    for (const b of history) {
+      expect(hasNewerBatch(b)).toBe(worker["hasNewerBatchForPRs"](b));
+      expect(worker.canRetryCI(b, ctx)).toBe(worker.canRetryCI(b));
+    }
+
+    // Batch not present in history must return false, matching SQLite rowid > NULL.
+    const unknownBatch = makeRetryable("not-in-db", "nihongo-renshuu", [10]);
+    expect(hasNewerBatch(unknownBatch)).toBe(worker["hasNewerBatchForPRs"](unknownBatch));
+    expect(hasNewerBatch(unknownBatch)).toBe(false);
+
+    if (!opts.paused && !opts.stopScope) {
+      const byId = new Map(history.map((b) => [b.id, b]));
+      expect(worker.canRetryCI(byId.get("empty-items")!, ctx)).toBe(false);
+      expect(worker.canRetryCI(byId.get("dup-superseded")!, ctx)).toBe(false);
+      expect(worker.canRetryCI(byId.get("partial-superseded")!, ctx)).toBe(false);
+      expect(worker.canRetryCI(byId.get("other-repo-same-pr")!, ctx)).toBe(true);
+      expect(worker.canRetryCI(byId.get("pending-req")!, ctx)).toBe(false);
+      expect(worker.canRetryCI(byId.get("rejected-req")!, ctx)).toBe(true);
+      expect(worker.canRetryCI(byId.get("dup-newest")!, ctx)).toBe(true);
+    }
+    q.db.close();
+  };
+
+  runScenario({});
+  runScenario({ paused: true });
+  runScenario({ stopScope: "nihongo-renshuu" });
+  runScenario({ stopScope: "*" });
+});
+
+test("Dashboard.loadState() keeps SQLite query count and JSON.parse count constant as retryable batches grow", () => {
+  const shaA = "a".repeat(40);
+  const shaB = "b".repeat(40);
+  const enabledRepos = ["nihongo-renshuu", "spoty-stats"];
+  const H = 200;
+
+  const measure = (K: number) => {
+    const q = new Queue();
+    const worker = new Worker(q);
+    const releases = new Releases(q.db);
+    const panel = new Dashboard(
+      worker,
+      releases,
+      enabledRepos,
+      enabledRepos,
+      new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+      enabledRepos,
+    );
+    const now = Date.now();
+    q.db.transaction(() => {
+      q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+        enabledRepos[0],
+        1,
+        JSON.stringify({
+          repo: enabledRepos[0],
+          num: 1,
+          title: "Open PR",
+          sha: shaB,
+          base: "develop",
+          updated: "2026-12-18T10:00:00Z",
+          state: "OPEN",
+          draft: false,
+          conflict: false,
+          scope: { status: "ok" },
+          reviewed: false,
+          modified: false,
+          rejected: false,
+        }),
+      ]);
+      for (let i = 0; i < H; i++) {
+        const repo = enabledRepos[i % enabledRepos.length];
+        const b: Batch =
+          i < K
+            ? {
+                id: `b-${i}`,
+                repo,
+                base_sha: shaA,
+                head: shaB,
+                pr: 1000 + i,
+                session: `sess-${i}`,
+                reviewVerdict: "ok",
+                items: [{ pr: 1000 + i, head_sha: shaB, paths: ["src/a.ts"] }],
+                attempt: 1,
+                started: now - (H - i) * 1000,
+                state: "hold",
+                message: "CI timeout",
+              }
+            : {
+                id: `b-${i}`,
+                repo,
+                base_sha: shaA,
+                head: shaB,
+                pr: 1000 + i,
+                items: [{ pr: 1000 + i, head_sha: shaB, paths: ["src/a.ts"] }],
+                attempt: 1,
+                started: now - (H - i) * 1000,
+                state: "done",
+              };
+        q.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+      }
+    })();
+
+    const origQuery = q.db.query.bind(q.db);
+    const origPrepare = q.db.prepare.bind(q.db);
+    const origParse = JSON.parse;
+    let queries = 0;
+    let parses = 0;
+    q.db.query = new Proxy(origQuery, {
+      apply(target, ctx, args) {
+        queries++;
+        return Reflect.apply(target, ctx, args);
+      },
+    });
+    q.db.prepare = new Proxy(origPrepare, {
+      apply(target, ctx, args) {
+        queries++;
+        return Reflect.apply(target, ctx, args);
+      },
+    });
+    JSON.parse = (...args) => {
+      parses++;
+      return origParse(...args);
+    };
+
+    try {
+      panel.listBatches(new URLSearchParams());
+    } finally {
+      q.db.query = origQuery;
+      q.db.prepare = origPrepare;
+      JSON.parse = origParse;
+    }
+
+    // Verify retryHead on every batch in loadState() matches uncached Worker.canRetryCI().
+    const state = panel["loadState"]();
+    const byId = new Map(worker.all().map((b) => [b.id, b]));
+    let retryableCount = 0;
+    for (const item of state.batches) {
+      const raw = byId.get(item.id)!;
+      const expected = worker.canRetryCI(raw) ? raw.head : undefined;
+      expect(item.retryHead).toBe(expected);
+      if (item.retryHead) retryableCount++;
+    }
+    expect(state.batches.length).toBe(H);
+    expect(retryableCount).toBe(K);
+    q.db.close();
+    return { queries, parses };
+  };
+
+  const r0 = measure(0);
+  const r10 = measure(10);
+  const r50 = measure(50);
+  const r100 = measure(100);
+
+  expect(r10.queries).toBe(r0.queries);
+  expect(r50.queries).toBe(r0.queries);
+  expect(r100.queries).toBe(r0.queries);
+
+  expect(r10.parses).toBe(r0.parses);
+  expect(r50.parses).toBe(r0.parses);
+  expect(r100.parses).toBe(r0.parses);
+});
+
+test("projectCIWait, resumeReviewed, and schedule precompute newer-batch checks without N+1 queries", async () => {
+  const shaA = "a".repeat(40);
+  const shaB = "b".repeat(40);
+  const now = Date.now();
+  const enabledRepos = ["nihongo-renshuu", "spoty-stats"];
+
+  // 1. projectCIWait with preloaded hasNewerBatch matches live query and avoids hasNewerBatchForPRs.
+  {
+    const q = new Queue();
+    const worker = new Worker(q);
+    const pcSuperseded: Batch = {
+      id: "pc-old",
+      repo: "nihongo-renshuu",
+      base_sha: shaA,
+      head: shaB,
+      pr: 101,
+      items: [{ pr: 101, head_sha: shaB, paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 300_000,
+      state: "waiting",
+      message: pcWait,
+      pc: { run: 1, attempt: 1, checkIds: [1] },
+      direct: {
+        branch: "stitch/pr-101",
+        result: shaB,
+        tree: shaA,
+        ci: { after: 1, start: now - 300_000, pending: false },
+      },
+    };
+    const pcActive: Batch = {
+      id: "pc-active",
+      repo: "spoty-stats",
+      base_sha: shaA,
+      head: shaB,
+      pr: 202,
+      items: [{ pr: 202, head_sha: shaB, paths: ["src/b.ts"] }],
+      attempt: 1,
+      started: now - 200_000,
+      state: "waiting",
+      message: pcWait,
+      pc: { run: 2, attempt: 1, checkIds: [2] },
+      direct: {
+        branch: "stitch/pr-202",
+        result: shaB,
+        tree: shaA,
+        ci: { after: 1, start: now - 200_000, pending: false },
+      },
+    };
+    const newerNihongo: Batch = {
+      id: "newer-101",
+      repo: "nihongo-renshuu",
+      base_sha: shaA,
+      head: shaB,
+      pr: 101,
+      items: [{ pr: 101, head_sha: shaB, paths: ["src/a.ts"] }],
+      attempt: 2,
+      started: now - 100_000,
+      state: "done",
+    };
+    for (const b of [pcSuperseded, pcActive, newerNihongo])
+      worker.save({ ...b }, b.state, b.message);
+
+    const history = worker.all();
+    const hasNewerBatch = newerBatchLookup(history);
+    const origHasNewer = worker["hasNewerBatchForPRs"].bind(worker);
+    let liveCalls = 0;
+    worker["hasNewerBatchForPRs"] = (...args) => {
+      liveCalls++;
+      return origHasNewer(...args);
+    };
+
+    const preloadedNihongo = worker.projectCIWait(
+      "nihongo-renshuu",
+      history.filter((b) => b.repo === "nihongo-renshuu"),
+      hasNewerBatch,
+    );
+    const preloadedSpoty = worker.projectCIWait(
+      "spoty-stats",
+      history.filter((b) => b.repo === "spoty-stats"),
+      hasNewerBatch,
+    );
+    expect(liveCalls).toBe(0);
+    expect(preloadedNihongo).toBeUndefined();
+    expect(preloadedSpoty?.batchId).toBe("pc-active");
+    expect(preloadedSpoty?.pr).toBe(202);
+
+    // Zero-arg default still calls live hasNewerBatchForPRs and matches.
+    const liveNihongo = worker.projectCIWait("nihongo-renshuu");
+    const liveSpoty = worker.projectCIWait("spoty-stats");
+    expect(liveCalls).toBe(2);
+    expect(liveNihongo).toBeUndefined();
+    expect(liveSpoty?.batchId).toBe("pc-active");
+    q.db.close();
+  }
+
+  // 2. resumeReviewed skips listForRepos when no held batches pass cheaper in-memory filters,
+  //    and loads history at most once when multiple held candidates exist.
+  {
+    const q = new Queue();
+    const worker = new Worker(q);
+    worker.save(
+      {
+        id: "hold-other-msg",
+        repo: "nihongo-renshuu",
+        base_sha: shaA,
+        head: shaB,
+        items: [{ pr: 1, head_sha: shaB, paths: ["src/a.ts"] }],
+        attempt: 1,
+        started: now - 60_000,
+        state: "hold",
+      },
+      "hold",
+      "CI timeout",
+    );
+
+    const origListForRepos = worker.listForRepos.bind(worker);
+    const origHasNewer = worker["hasNewerBatchForPRs"].bind(worker);
+    let listCalls = 0;
+    let liveHasNewerCalls = 0;
+    worker.listForRepos = (...args) => {
+      listCalls++;
+      return origListForRepos(...args);
+    };
+    worker["hasNewerBatchForPRs"] = (...args) => {
+      liveHasNewerCalls++;
+      return origHasNewer(...args);
+    };
+
+    await worker["resumeReviewed"](enabledRepos);
+    expect(listCalls).toBe(0);
+    expect(liveHasNewerCalls).toBe(0);
+
+    // Now seed 20 matching held candidates that are all expired (so no GitHub calls occur)
+    // and verify listForRepos is called once and hasNewerBatchForPRs is never called.
+    for (let i = 0; i < 20; i++) {
+      worker.save(
+        {
+          id: `resume-cand-${i}`,
+          repo: enabledRepos[i % enabledRepos.length],
+          base_sha: shaA,
+          head: shaB,
+          session: `sess-${i}`,
+          reviewVerdict: "ok",
+          items: [{ pr: 500 + i, head_sha: shaB, paths: ["src/a.ts"] }],
+          attempt: 1,
+          started: now - 8_000_000,
+          state: "hold",
+        },
+        "hold",
+        "Inputs changed",
+      );
+    }
+
+    await worker["resumeReviewed"](enabledRepos);
+    expect(listCalls).toBe(1);
+    expect(liveHasNewerCalls).toBe(0);
+    q.db.close();
+  }
+
+  // 3. schedule() skips listForRepos when no waiting batches pass cheaper in-memory filters,
+  //    and loads history at most once when multiple waiting candidates pass.
+  {
+    const q = new Queue();
+    const worker = new Worker(q);
+    // Pause and stop repos so reconcileHolds, waiting step(), and dispatch() make no GitHub calls,
+    // while schedule()'s waiting-batch precomputation still runs in full.
+    let cur = worker.controls.read();
+    worker.controls.change(
+      new URLSearchParams({ action: "stop", scope: "*", revision: String(cur.revision) }),
+      enabledRepos,
+    );
+    cur = worker.controls.read();
+    worker.controls.change(
+      new URLSearchParams({ action: "pause", revision: String(cur.revision) }),
+      enabledRepos,
+    );
+
+    // Waiting batch whose recoveryChecked is too recent to pass the cheaper time filter.
+    worker.save(
+      {
+        id: "wait-recent",
+        repo: "nihongo-renshuu",
+        base_sha: shaA,
+        head: shaB,
+        pr: 700,
+        items: [{ pr: 700, head_sha: shaB, paths: ["src/a.ts"] }],
+        attempt: 1,
+        started: now - 60_000,
+        state: "waiting",
+        recoveryChecked: now,
+      },
+      "waiting",
+      pcWait,
+    );
+
+    const origListForRepos = worker.listForRepos.bind(worker);
+    const origHasNewer = worker["hasNewerBatchForPRs"].bind(worker);
+    let listCalls = 0;
+    let liveHasNewerCalls = 0;
+    worker.listForRepos = (...args) => {
+      listCalls++;
+      return origListForRepos(...args);
+    };
+    worker["hasNewerBatchForPRs"] = (...args) => {
+      liveHasNewerCalls++;
+      return origHasNewer(...args);
+    };
+
+    await worker["schedule"](enabledRepos, enabledRepos);
+    expect(listCalls).toBe(0);
+    expect(liveHasNewerCalls).toBe(0);
+
+    // Now seed 20 due waiting batches across both repos.
+    for (let i = 0; i < 20; i++) {
+      worker.save(
+        {
+          id: `wait-due-${i}`,
+          repo: enabledRepos[i % enabledRepos.length],
+          base_sha: shaA,
+          head: shaB,
+          pr: 800 + i,
+          items: [{ pr: 800 + i, head_sha: shaB, paths: ["src/a.ts"] }],
+          attempt: 1,
+          started: now - 600_000,
+          state: "waiting",
+          recoveryChecked: now - 600_000,
+        },
+        "waiting",
+        pcWait,
+      );
+    }
+
+    await worker["schedule"](enabledRepos, enabledRepos);
+    expect(listCalls).toBe(1);
+    expect(liveHasNewerCalls).toBe(0);
+    q.db.close();
+  }
 });

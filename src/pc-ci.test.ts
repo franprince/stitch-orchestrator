@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import { checks } from "./ci";
-import { retryWait } from "./ci-retry";
+import { retryRun, retryWait } from "./ci-retry";
 import { Dashboard } from "./dashboard";
 import { GitHubError } from "./github";
 import { GitHubLogin } from "./oauth";
 import { inspectWorkflow } from "./onboard";
-import { pcWait, unstarted } from "./pc-ci";
+import { approvedBatch, batchBranch, pcTarget, pcWait, unstarted } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
@@ -388,4 +388,85 @@ jobs:
     "github.event.pull_request.head.repo.full_name",
   ])
     expect(() => inspectWorkflow(workflow.replace(term, "true"), ["Verify"])).toThrow();
+});
+
+test("approvedBatch, batchBranch and pcTarget enforce batch approval and run PR matching", () => {
+  const s = make();
+  expect(approvedBatch(s.b)).toBeTrue();
+  expect(batchBranch(s.b)).toBe("claude/stitch-batch");
+  expect(
+    batchBranch({
+      ...s.b,
+      direct: { branch: "stitch/direct-1", result: head, tree: "c".repeat(40) },
+    }),
+  ).toBe("stitch/direct-1");
+  for (const invalid of [
+    { reviewVerdict: "blocked" as const },
+    { session: undefined },
+    { items: [] },
+    { pr: undefined },
+    { head: undefined },
+  ]) {
+    expect(approvedBatch({ ...s.b, ...invalid })).toBeFalse();
+    expect(pcTarget({ ...s.b, ...invalid }, s.candidate, s.run)).toBeFalse();
+  }
+  expect(pcTarget(s.b, s.candidate, s.run)).toBeTrue();
+  for (const badRun of [
+    { pull_requests: [] },
+    { pull_requests: undefined },
+    { pull_requests: [{ ...s.candidate, number: 999 }] },
+    { pull_requests: [{ ...s.candidate, base: { ...s.candidate.base, ref: "main" } }] },
+    { pull_requests: [{ ...s.candidate, base: { ...s.candidate.base, sha: "9".repeat(40) } }] },
+    { pull_requests: [{ ...s.candidate, head: { ...s.candidate.head, sha: "9".repeat(40) } }] },
+  ]) {
+    expect(pcTarget(s.b, s.candidate, { ...s.run, ...badRun })).toBeFalse();
+  }
+});
+
+test("retryRun enforces run PR matching and site-specific PR guards", async () => {
+  const cases: Array<() => ReturnType<typeof make>> = [
+    () => {
+      const s = make(true);
+      s.run.pull_requests = [
+        { ...s.candidate, base: { ...s.candidate.base, sha: "9".repeat(40) } },
+      ];
+      return s;
+    },
+    () => {
+      const s = make(true);
+      s.candidate.mergeable = false;
+      return s;
+    },
+    () => {
+      const s = make(true);
+      Object.assign(s.candidate, { auto_merge: { enabled_by: { login: "owner" } } });
+      return s;
+    },
+    () => {
+      const s = make(true);
+      Object.assign(s.candidate, { labels: [{ name: "rejected" }] });
+      return s;
+    },
+    () => {
+      const s = make(true);
+      s.candidate.base.repo = { full_name: "other/asaichi-coffee", private: true };
+      return s;
+    },
+    () => {
+      const s = make(true);
+      s.candidate.base.sha = "9".repeat(40);
+      return s;
+    },
+  ];
+  for (const setup of cases) {
+    const s = setup();
+    const res = await retryRun(
+      s.b,
+      s.worker.client(repo),
+      () => true,
+      () => () => {},
+    );
+    expect(res).toBe("stale");
+    expect(s.writes).toEqual([]);
+  }
 });
