@@ -237,6 +237,8 @@ El asesor usa reglas locales sobre los datos del proyecto. Compara títulos comp
 
 El panel consulta `GET /dashboard/loops` con sesión y cambia la cola, el límite y el archivo por `POST` con origen y CSRF. SQLite conserva `loop_orders`, `loop_settings` y `loop_archive`. El proceso consulta Google al arrancar y cada cinco minutos, o cada minuto con trabajo pendiente. Enviar un pedido adelanta la consulta. Antes del envío valida el repositorio, la rama `develop`, la versión de la solución y las tareas de la sugerencia. Registra la reserva antes del POST. Ante un resultado incierto consulta las tareas en ciclos posteriores sin repetir el POST.
 
+En v2alpha, el filtro `insight_ids` funciona en `tasks` y devuelve HTTP 400 en `assessments`. Cuando hay sugerencias activas, el panel recorre las páginas de soluciones y comprueba sus asociaciones localmente. Al iniciar o recuperar la sincronización, el registro `Stitch Loop sync` indica los totales de objetivos, soluciones y tareas del proyecto.
+
 La API v2alpha acepta `POST /workspaces/{workspace}/tasks` con `{"assessment":"ID_CORTO"}`. La ruta completa del assessment devolvió HTTP 400 en la prueba. Los campos de asociación de la tarea pueden venir como IDs o como nombres de recurso. Se comprueban solución, sugerencia y loop. Para probar sin servicios externos usá `bun --no-env-file test src/loops.test.ts src/dashboard.test.ts` y `bun run preview`.
 
 ## Panel privado

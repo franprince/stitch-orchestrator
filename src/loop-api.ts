@@ -175,19 +175,6 @@ export class StitchLoops implements LoopAPI {
     throw Error("Incomplete Stitch results");
   }
 
-  private async listAssessments(repo: string, base: string, insightIds: string[]) {
-    if (!insightIds.length) return [];
-    const chunks: string[][] = [];
-    for (let i = 0; i < insightIds.length; i += 20) chunks.push(insightIds.slice(i, i + 20));
-    const pages = await Promise.all(
-      chunks.map((chunk) => {
-        const filter = chunk.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
-        return this.list(repo, base + "/", "assessments", filter);
-      }),
-    );
-    return pages.flat();
-  }
-
   private async verify(repo: string, base: string) {
     const ws = await this.call(repo, base + "?fields=" + masks.workspaces).catch((error) => {
       if (repo === ownRepo) this.ownWorkspace = "";
@@ -226,10 +213,11 @@ export class StitchLoops implements LoopAPI {
       (async () => {
         const insights = await this.list(repo, base + "/", "insights", 'state="ACTIVE"');
         const issues = new Map(insights.map((i) => [id(i.name, base + "/insights"), i]));
-        const activeIds = [...issues.entries()]
-          .filter(([, i]) => i.state === "ACTIVE")
-          .map(([k]) => k);
-        const options = await this.listAssessments(repo, base, activeIds);
+        // v2alpha accepts insight_ids on tasks but rejects it on assessments.
+        // Page through the collection and let solution() check every linked insight.
+        const options = insights.some((i) => i.state === "ACTIVE")
+          ? await this.list(repo, base + "/", "assessments")
+          : [];
         return { issues, options };
       })(),
       this.list(repo, base + "/", "tasks"),

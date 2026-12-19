@@ -326,6 +326,7 @@ export class Loops {
 
   private async sync(repo: string) {
     if (this.stopped(repo)) return;
+    const previous = this.boards.get(repo);
     try {
       const board = await this.api.read(repo);
       if (this.stopped(repo)) return;
@@ -340,9 +341,18 @@ export class Loops {
           this.move(order, "SKIPPED");
       }
       this.boards.set(repo, { board, at: Date.now() });
+      if (!previous || previous.error)
+        console.log(
+          "Stitch Loop sync",
+          repo,
+          `goals=${board.goals.length} solutions=${board.solutions.length} tasks=${board.tasks.length}`,
+        );
     } catch (err) {
       if (this.stopped(repo)) return;
-      const previous = this.boards.get(repo);
+      if (!previous?.error) {
+        const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
+        console.warn("Stitch Loop sync failed", repo, status ? status[1] : "unknown");
+      }
       this.boards.set(repo, {
         board: previous?.board ?? { workspace: "", goals: [], solutions: [], tasks: [] },
         at: previous?.at ?? 0,
