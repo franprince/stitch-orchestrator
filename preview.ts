@@ -1,12 +1,14 @@
 // Loopback-only UI fixture. No worker loop, OAuth, GitHub or persistent storage.
 import { blockedReview, classifyPR } from "./src/review-report";
+import { sourceScope } from "./src/candidate";
 import { classifyReview } from "./src/review-model";
-import { targets, Queue, type Repo } from "./src/queue";
+import { fullName, targets, Queue, type Repo } from "./src/queue";
 import { Worker, type Batch } from "./src/worker";
+import { pcWait } from "./src/pc-ci";
 import { Dashboard } from "./src/dashboard";
 import { Releases } from "./src/releases";
 import { GitHubLogin } from "./src/oauth";
-import { dashboardPage, loginPage } from "./src/page";
+import { dashboardPage, errorPage, loginPage } from "./src/page";
 import { statusResponse } from "./src/health";
 import { assetPolicy } from "./src/ui/frame";
 import { Loops } from "./src/loops";
@@ -15,8 +17,21 @@ import { ownRepo, type Board } from "./src/loop-api";
 const repos = Object.keys(targets) as Repo[];
 const loopRepos = [...repos, ownRepo];
 const queue = new Queue();
+const previewEnv: Record<string, string> = {
+  NIHONGO_RENSHUU_REVIEW_MODE: "github",
+  OPENAI_API_KEY: "fixture",
+  ANTHROPIC_API_KEY: "fixture",
+};
+for (const repo of repos) {
+  for (const routine of ["", "OPUS_", "HAIKU_REVIEW_", "OPUS_VALIDATION_"]) {
+    const key =
+      repo.toUpperCase().replaceAll("-", "_") + "_" + routine + "ROUTINE_";
+    previewEnv[key + "ID"] = "trig_preview_" + routine;
+    previewEnv[key + "TOKEN"] = "fixture";
+  }
+}
 const panel = new Dashboard(
-  new Worker(queue),
+  new Worker(queue, undefined, undefined, previewEnv),
   new Releases(queue.db),
   repos,
   repos,
@@ -25,8 +40,21 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+panel.worker.controls.change(
+  new URLSearchParams("action=save&revision=0&limit=10"),
+  repos,
+);
 const sha = (id: string) =>
   new Bun.CryptoHasher("sha1").update(id).digest("hex");
+panel.worker.client = (repo) => async (path, method) => {
+  if (path.includes("/reviews?")) return [];
+  const number = Number(path.split("/")[1]);
+  return {
+    number, state: method === "PATCH" ? "closed" : "open", merged: false,
+    base: { ref: "develop" },
+    head: { ref: "stitch/demo", sha: sha(repo + number), repo: { full_name: fullName(repo) } },
+  };
+};
 const titles = [
   [
     "Mejorar repaso de kanji",
@@ -68,10 +96,20 @@ function addPR(
   modified = false,
   rejected = false,
   base = "develop",
+  eligibility?: unknown,
 ) {
   const repo = loopRepos[index],
     revision = sha(repo + num),
-    conflict = num === 216 || num === 264;
+    conflict = num === 216 || num === 264 || num === 270 || num === 207;
+  const filename =
+    num === 270
+      ? "src/components/game/session-summary-card.tsx"
+      : num === 271
+        ? "scripts/check.ts"
+        : num === 287
+          ? "src/server/database.ts"
+          : "src/ui.ts";
+  const lines = num === 273 ? 1350 : num % 3 ? 81 : 408;
   queue.db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
     num,
@@ -84,12 +122,15 @@ function addPR(
       state,
       base,
       reviewed,
+      codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
+      scope: sourceScope(repo, 1, lines, [{ filename }]),
       preliminary: classifyPR({
-        paths: ["src/ui.ts"],
-        lines: num % 3 ? 81 : 408,
+        paths: [filename],
+        lines,
         conflict,
       }),
+      eligibility,
       reviewDecision: rejected
         ? "CHANGES_REQUESTED"
         : reviewed && num % 2
@@ -105,7 +146,7 @@ function addPR(
     head_sha: revision,
     conflict,
     paths: [num === 260 ? "src/server/chart.ts" : "src/demo-" + num + ".ts"],
-    lines: index === 1 ? 231 : num === 216 ? 429 : 85,
+    lines: index === 1 ? 231 : num === 216 || num === 286 ? 429 : 85,
   };
 }
 function batch(
@@ -122,9 +163,9 @@ function batch(
       index,
       first + i,
       started - i * minute,
-      state === "done" ? "CLOSED" : "OPEN",
+      state === "done" ? (count === 1 ? "MERGED" : "CLOSED") : "OPEN",
       false,
-      i === 1,
+      i === 1 || (count === 1 && state === "done"),
     ),
   );
   const b: Batch = {
@@ -139,13 +180,56 @@ function batch(
     head: sha(repo + first + "head"),
     review: age < 1440 ? classifyReview(items, 1) : undefined,
     message: state === "hold" ? "Review required" : "",
+    reason: state === "hold" ? { code: "review_required" } : undefined,
   };
-  if (first === 216) {
+  if (count === 1 && state === "done") {
+    b.pr = first;
+    b.direct = { branch: "stitch/demo-" + first, tree: sha(repo + "tree"), result: b.head! };
+    b.head = items[0].head_sha;
+    items[0].head_sha = sha(repo + first + "original");
+  }
+  if (state === "awaiting") {
     delete b.pr;
     delete b.head;
+  }
+  if (state === "waiting") {
+    b.pr = first;
+    b.head = items[0].head_sha;
+    b.reviewVerdict = "ok";
+    b.session = "fixture";
+    b.pc = { run: 1, attempt: 1, checkIds: [1] };
+    b.direct = { branch: "stitch/demo", tree: sha(repo + "tree"), result: b.head, ci: { start: started, after: 0 } };
+    b.message = pcWait;
+  }
+  if (first === 216 || state === "recovering") {
+    delete b.pr;
     b.reviewVerdict = "blocked";
     b.message = blockedReview;
+    b.reason = { code: "review_blocked" };
   }
+  if (first === 260) {
+    b.attempt = 2;
+    b.ciUrl = "https://github.com/franprince/" + repo + "/actions/runs/987654321";
+    b.message = "CI failed twice · Falló el workflow deployment-persistence.yml en el job verify.";
+  }
+  if (first === 272) {
+    delete b.pr;
+    delete b.head;
+    b.message = "Revisión pendiente de comprobación manual.";
+    b.primaryReviews = [{
+      pr: first, head_sha: items[0].head_sha, reviewer: "haiku",
+      reasons: ["style"], sha256: "demo", verdict: "manual",
+      primary: { model: "haiku", durationMs: 100, verdict: "uncertain", path: "", reason: "Demo" },
+      validation: undefined,
+    }];
+  }
+  if (state === "recovering")
+    b.recovery = items.map((item) => ({
+      pr: item.pr,
+      sha: item.head_sha,
+      status: "queued",
+      reason: "Revisión individual sobre develop actualizado.",
+    }));
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
 }
 for (const repo of loopRepos) {
@@ -157,18 +241,41 @@ for (const repo of loopRepos) {
 for (let i = 0; i < repos.length; i++) {
   const version =
     "nightly-" + new Date(now - 3 * 3600000 - day).toISOString().slice(0, 10);
+  const releaseState = i === 1 ? "blocked" : i === 2 ? "skipped" : i === 3 ? "failed" : "done";
+  const failedDetail = "Falló post-deploy-smoke.yml en Smoke check (failure).";
+  const releaseReason =
+    i === 1
+      ? { code: "timeout", params: { state: "checking" } }
+      : i === 2
+        ? { code: "no_changes" }
+        : i === 3
+          ? {
+              code: "production_deployment",
+              params: { state: "failed", detail: failedDetail },
+            }
+          : { code: "production_deployment", params: { state: "done" } };
   queue.db.run("INSERT INTO releases VALUES(?,?,?)", [
     repos[i],
     version,
     JSON.stringify({
       repo: repos[i],
       version,
-      state: i === 2 ? "skipped" : "done",
+      state: releaseState,
       start: Date.parse(version.slice(8) + "T23:00:00-03:00"),
       pr: i === 2 ? undefined : 210 + i,
       main: sha("base" + i),
       dev: sha("head" + i),
       sha: sha("head" + i),
+      reason: releaseReason,
+      ...(i === 3
+        ? {
+            message: failedDetail,
+            ciUrl:
+              "https://github.com/franprince/" +
+              repos[i] +
+              "/actions/runs/123456789",
+          }
+        : {}),
     }),
   ]);
   if (i !== 2) {
@@ -217,28 +324,142 @@ for (let d = 0; d < 14; d++) {
       i < modified,
       i >= open && i < open + rejected,
       n % 5 ? "develop" : "main",
+      i < open && n % 5
+        ? { status: "eligible", source: "preliminary" }
+        : undefined,
     );
 }
+addPR(0, 401, now - 18 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["restricted-paths"],
+  files: 3,
+  lines: 42,
+  restricted: 1,
+  source: "preliminary",
+});
+addPR(1, 402, now - 42 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["too-many-files"],
+  files: 310,
+  lines: 920,
+  source: "worker",
+});
+addPR(2, 403, now - 65 * minute, "OPEN", true, false, false, "develop", {
+  status: "excluded",
+  reasons: ["renamed-files", "too-many-non-backend-lines"],
+  files: 12,
+  lines: 1480,
+  renamed: 2,
+  source: "worker",
+});
+addPR(3, 404, now - 36 * minute, "OPEN", true, false, false, "develop", {
+  status: "waiting",
+  reason: "solo-wait",
+  until: now + 24 * minute,
+  source: "worker",
+});
 batch(2, 240, 5640, "done");
 batch(0, 244, 4130, "done");
 batch(1, 308, 2400, "done");
 batch(3, 216, 1140, "hold");
 batch(2, 260, 325, "hold", 1);
 batch(1, 316, 96, "done");
+batch(3, 223, 45, "done", 1);
+batch(3, 230, 23, "awaiting", 1);
 batch(0, 252, 12, "checking", 5);
+batch(1, 332, 12, "waiting", 1);
+batch(2, 286, 7, "recovering", 1);
+batch(0, 272, 61, "hold", 1);
+addPR(2, 287, now - 3 * minute, "OPEN", false);
 addPR(2, 264, now - 5 * minute, "OPEN", false);
+addPR(0, 270, now - 3 * minute, "OPEN", false);
+addPR(0, 271, now - 4 * minute, "OPEN", false);
+addPR(0, 273, now - 6 * minute, "OPEN", false);
+panel.onboarding["sample-project"] = {
+  status: "ok",
+  routinesReady: true,
+  redirectedPRs: 2,
+  policyDelivery: "retry",
+};
+panel.onboarding["pending-project"] = {
+  status: "error",
+  errorCode: "invalid_workspace_id",
+};
 
 addPR(loopRepos.indexOf(ownRepo), 204, now - 8 * minute, "OPEN", false);
 addPR(loopRepos.indexOf(ownRepo), 205, now - day, "MERGED", true);
+addPR(loopRepos.indexOf(ownRepo), 206, now - 2 * minute, "OPEN", false, true);
+addPR(loopRepos.indexOf(ownRepo), 207, now - minute, "OPEN", false);
+panel.conflicts.client = () => async () => {
+  throw Error("Preview only");
+};
+panel.conflicts.prepare = async (_, target, family) => ({
+  branch: "stitch/demo-" + target.num,
+  base: sha("preview-develop"),
+  baseTree: sha("preview-tree"),
+  model: {
+    haiku: "claude-haiku-5-5",
+    opus: "claude-opus-5-5",
+    sonnet: "claude-sonnet-5-5",
+    astra: "gpt-6.3-astra",
+    luna: "gpt-6-luna",
+    terra: "gpt-6.1-terra",
+    fable: "claude-fable-5-2",
+  }[family],
+  changes: [],
+  blocks: [
+    {
+      id: 1,
+      path: "src/ui.ts",
+      before: "export function render() {\n",
+      pr: "  return panel({ contrast: 'high' });\n",
+      ancestor: "  return panel({});\n",
+      develop: "  return panel({ size: 'compact' });\n",
+      text: "  return panel({ contrast: 'high', size: 'compact' });\n",
+      after: "}",
+    },
+  ],
+});
+panel.conflicts.apply = async (_, target) => {
+  const commit = sha(target.sha + "resolved");
+  queue.db.run(
+    `UPDATE metrics SET data=json_set(data,'$.sha',?,'$.modified',json('true'),'$.conflict',json('false'))
+      WHERE repo=? AND num=?`,
+    [commit, target.repo, target.num],
+  );
+  return commit;
+};
+panel.codex.mergePull = async () => ({ merged: true, sha: sha("demo-merge") });
 panel.codex.client =
   (num) =>
   async (path, method = "GET") => {
     if (method === "POST") return { id: 1, body: "@codex review" };
+    if (num === 206 && path === "issues/206/comments?per_page=100") {
+      const code_review = {
+        status: "completed",
+        commit_sha: sha(ownRepo + num),
+        has_any_findings: false,
+        has_unresolved_findings: false,
+      };
+      return [
+        {
+          id: 2,
+          user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+          body:
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 " +
+            JSON.stringify({ code_review }) +
+            " -->",
+        },
+      ];
+    }
     if (path !== "pulls/" + num) return [];
     return {
       number: num,
       state: "open",
       draft: false,
+      merged: false,
+      mergeable: true,
+      mergeable_state: "clean",
       labels: [],
       base: { ref: "develop" },
       head: {
@@ -358,52 +579,160 @@ const server = Bun.serve({
     const { pathname, origin } = new URL(req.url);
     panel.lastTick = Date.now() - minute;
     if (!pathname.startsWith("/dashboard"))
-      return statusResponse(req, panel.lastTick);
+      return statusResponse(req, panel.lastTick, {
+        configured: true,
+        paused: panel.worker.controls.stopped("*"),
+      });
     if (req.method === "POST") {
+      const wantsJson =
+        req.headers.get("accept")?.includes("application/json") ?? false;
+      const htmlError = (
+        title: string,
+        heading: string,
+        message: string,
+        status: number,
+      ) =>
+        new Response(errorPage(title, heading, message), {
+          status,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
       if (req.headers.get("origin") !== origin)
-        return new Response(null, { status: 403 });
-      const form = await req.formData();
-      if (form.get("csrf") !== csrf) return new Response(null, { status: 403 });
+        return wantsJson
+          ? Response.json({ error: "Solicitud no autorizada." }, { status: 403 })
+          : htmlError(
+              "Solicitud rechazada",
+              "No se pudo validar la solicitud",
+              "El pedido no provino del panel. Volvé al panel e intentá de nuevo.",
+              403,
+            );
+      const form = new URLSearchParams(await req.text());
+      if (form.get("csrf") !== csrf)
+        return wantsJson
+          ? Response.json(
+              { error: "La sesión cambió. Recargá el panel e intentá de nuevo." },
+              { status: 403 },
+            )
+          : htmlError(
+              "Solicitud rechazada",
+              "No se pudo validar la solicitud",
+              "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
+              403,
+            );
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
-      if (
-        [
-          "/dashboard/loops",
-          "/dashboard/worker",
-          "/dashboard/review",
-          "/dashboard/codex-review",
-        ].includes(pathname)
-      ) {
-        const fields = new URLSearchParams();
-        for (const [key, value] of form) fields.append(key, String(value));
-        if (pathname === "/dashboard/codex-review") {
-          const result = await panel.requestCodexReview(fields, () => true);
-          return Response.json(
-            { ...result, csrf },
-            { status: result.result === "sent" ? 200 : 409 },
-          );
-        }
-        if (pathname === "/dashboard/review") {
-          const result = panel.requestReview(fields);
-          return Response.json(
-            { result, csrf },
-            { status: result === "queued" ? 200 : 409 },
-          );
-        }
-        if (pathname === "/dashboard/loops") {
-          const result = loops.change(fields);
-          if (result === "invalid" || result === "stale")
-            return new Response(null, { status: 409 });
-          await loops.tick();
-          return Response.json({ result, csrf, board: loops.view() });
-        }
-        const result = panel.worker.controls.change(
-          fields,
+      if (pathname === "/dashboard/selector") {
+        const change = panel.worker.selectors.change(
+          form,
           repos,
-          panel.scopes,
+          panel.worker.all(),
         );
-        if (result === "start") await loops.tick();
-        return Response.redirect(origin + "/dashboard?worker=" + result, 303);
+        return Response.json(
+          { ...change, csrf },
+          {
+            status:
+              change.result === "invalid"
+                ? 400
+                : change.result === "stale"
+                  ? 409
+                  : 200,
+          },
+        );
+      }
+      if (pathname === "/dashboard/conflicts") {
+        const result = panel.fixConflict(form, () => true);
+        return Response.json(
+          { ...result, csrf },
+          {
+            status:
+              result.result === "invalid"
+                ? 400
+                : result.result === "stale"
+                  ? 409
+                  : 200,
+          },
+        );
+      }
+      if (
+        pathname === "/dashboard/codex-review" ||
+        pathname === "/dashboard/orchestrator-merge"
+      ) {
+        const result = await panel.orchestratorAction(
+          pathname === "/dashboard/orchestrator-merge" ? "merge" : "review",
+          form,
+          () => true,
+        );
+        return Response.json(
+          { ...result, csrf },
+          { status: ["sent", "merged"].includes(result.result) ? 200 : 409 },
+        );
+      }
+      if (pathname === "/dashboard/review" || pathname === "/dashboard/resolve") {
+        const result =
+          pathname === "/dashboard/review"
+            ? panel.requestReview(form)
+            : await panel.resolveBlock(form, () => true);
+        return Response.json(
+          { result, csrf },
+          { status: result === "invalid" ? 400 : result === "stale" ? 409 : 200 },
+        );
+      }
+      if (pathname === "/dashboard/loops") {
+        const result = loops.change(form);
+        if (result === "invalid" || result === "stale")
+          return new Response(null, { status: 409 });
+        await loops.tick();
+        return Response.json({ result, csrf, board: loops.view() });
+      }
+      if (pathname === "/dashboard/worker") {
+        const result = panel.changeWorker(form);
+        if (result === "invalid")
+          return wantsJson
+            ? Response.json(
+                {
+                  result,
+                  error: "Límites inválidos",
+                  snapshot: panel.snapshot(csrf),
+                },
+                { status: 400 },
+              )
+            : htmlError(
+                "Límites inválidos",
+                "Límites inválidos",
+                "Revisá los valores ingresados y volvé a intentar desde el panel.",
+                400,
+              );
+        if (result === "stale")
+          return wantsJson
+            ? Response.json(
+                { result, snapshot: panel.snapshot(csrf) },
+                { status: 409 },
+              )
+            : Response.redirect(origin + "/dashboard?worker=stale", 303);
+        if (result === "start" || result === "save" || result === "resume")
+          await loops.tick();
+        return wantsJson
+          ? Response.json({ result, snapshot: panel.snapshot(csrf) })
+          : Response.redirect(origin + "/dashboard?worker=" + result, 303);
+      }
+      if (pathname === "/dashboard/batch-recover") {
+        const id = String(form.get("id") || "");
+        const b = panel.worker.all().find((x) => x.id === id);
+        if (!b) return new Response("Lote no encontrado", { status: 404 });
+        const code = panel.worker.controls.stopped(b.repo)
+          ? "paused"
+          : b.pr
+            ? "has-pr"
+            : "requeued";
+        if (code === "requeued")
+          panel.worker.save(
+            b,
+            "requeued",
+            "Lote reencolado en vista previa.",
+          );
+        return Response.redirect(origin + "/dashboard?recover=" + code, 303);
       }
       const repo = form.get("repo") as Repo;
       if (
@@ -411,12 +740,38 @@ const server = Bun.serve({
         !repos.includes(repo) ||
         form.get("confirm") !== repo
       )
-        return new Response(null, { status: 400 });
+        return wantsJson
+          ? Response.json(
+              {
+                result: "invalid",
+                error: "Proyecto no habilitado",
+                snapshot: panel.snapshot(csrf),
+              },
+              { status: 400 },
+            )
+          : htmlError(
+              "Proyecto no habilitado",
+              "Proyecto no habilitado",
+              "Este proyecto no está habilitado para releases manuales o la confirmación no coincide.",
+              400,
+            );
+      if (panel.worker.controls.stopped(repo))
+        return wantsJson
+          ? Response.json(
+              {
+                result: "blocked",
+                error:
+                  "El proyecto está en pausa. Reanudalo para crear una release.",
+                snapshot: panel.snapshot(csrf),
+              },
+              { status: 409 },
+            )
+          : Response.redirect(origin + "/dashboard?worker=blocked", 303);
       const ok = panel.releases.enqueue(repo, "demo-" + Date.now());
-      return Response.redirect(
-        origin + "/dashboard?release=" + (ok ? "queued" : "busy"),
-        303,
-      );
+      const result = ok ? "queued" : "busy";
+      return wantsJson
+        ? Response.json({ result, snapshot: panel.snapshot(csrf) })
+        : Response.redirect(origin + "/dashboard?release=" + result, 303);
     }
     if (pathname === "/dashboard/loops") return Response.json(loops.view());
     if (pathname === "/dashboard/release-notes") {
@@ -426,6 +781,27 @@ const server = Bun.serve({
         q.get("version") ?? "",
       );
       return Response.json(notes, { status: notes ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/batches") {
+      return Response.json(panel.listBatches(new URL(req.url).searchParams));
+    }
+    if (pathname === "/dashboard/prs") {
+      return Response.json(panel.listPRs(new URL(req.url).searchParams));
+    }
+    if (pathname === "/dashboard/batch") {
+      const id = new URL(req.url).searchParams.get("id") ?? "";
+      const detail = id ? panel.batchDetail(id) : null;
+      return Response.json(detail, { status: detail ? 200 : 404 });
+    }
+    if (pathname === "/dashboard/pr") {
+      const q = new URL(req.url).searchParams;
+      const repo = q.get("repo") ?? "";
+      const rawNum = q.get("num") ?? "";
+      const detail =
+        repos.includes(repo as Repo) && /^[1-9]\d*$/.test(rawNum)
+          ? panel.prDetail(repo, Number(rawNum))
+          : null;
+      return Response.json(detail, { status: detail ? 200 : 404 });
     }
     const data = panel.snapshot(csrf);
     if (pathname === "/dashboard/data") return Response.json(data);

@@ -1,9 +1,12 @@
 import { expect, test } from "bun:test";
-import { Worker, allowed, type Batch } from "./worker";
+import { resolveBatch } from "./auto-recovery";
+import { allowed } from "./candidate";
+import { Worker, type Batch } from "./worker";
 import { Queue, fullName } from "./queue";
 import { batchSummaries } from "./metrics";
 import { blockedReview } from "./review-report";
 import { reviewTarget } from "./review-requests";
+import { classifyReview } from "./review-model";
 const repo = "nihongo-renshuu";
 const hash = (letter: string) => letter.repeat(40);
 function sandbox(r = repo) {
@@ -69,6 +72,8 @@ function sandbox(r = repo) {
     if (path.startsWith("pulls?"))
       return [...prs.values()].filter((p) => p.state === "open");
     if (path === "branches/develop") return { commit: base };
+    if (path.startsWith("contents/.github/workflows/"))
+      return { encoding: "base64", content: btoa("on: pull_request") };
     if (path.startsWith("actions/runs?"))
       return { total_count: runs.length, workflow_runs: runs };
     if (path.startsWith("git/matching-refs/")) return [];
@@ -112,6 +117,226 @@ function sandbox(r = repo) {
     base,
   };
 }
+
+test("compatible stale approvals share a fresh review after develop moves", async () => {
+  const s = sandbox();
+  for (const [pr, letter] of [
+    [329, "a"],
+    [335, "b"],
+  ] as const) {
+    s.source(pr, letter, ["src/" + pr + ".tsx"]);
+    const parent = s.original([pr], "old-" + pr);
+    parent.reviewVerdict = "ok";
+    s.worker.save(parent, "hold", "Inputs changed");
+  }
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].items.map((i: any) => i.pr).sort()).toEqual([329, 335]);
+  expect(s.calls[0].base_sha).toBe(s.base.sha);
+  expect(s.calls[0].recovery).toBeUndefined();
+  const [group, ...parents] = s.worker.all();
+  expect(group.review?.model).toBe("opus");
+  const summary = batchSummaries([group])[0];
+  for (const parent of parents) {
+    expect(
+      summary.items.find((i) => i.pr === parent.items[0].pr)?.parentBatch,
+    ).toBe(parent.id);
+    expect(parent.state).toBe("superseded");
+    expect(parent.recovery?.[0]).toMatchObject({
+      status: "sent",
+      next: group.id,
+    });
+  }
+  const restarted = s.boot();
+  await restarted.tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(restarted.budget([repo]).used).toBe(3);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeTrue();
+  s.changes.add(335);
+  expect(await restarted.fresh(group, restarted.client(repo))).toBeFalse();
+});
+
+test("manual requests, a base refresh and new work fill one compatible batch", async () => {
+  const s = sandbox();
+  for (const [pr, letter, path] of [
+    [1, "a", "app"],
+    [2, "b", "app"],
+    [3, "c", "other"],
+    [4, "d", "retry"],
+    [5, "e", "fresh"],
+    [6, "f", "later"],
+  ] as const) {
+    const p = s.source(pr, letter, ["src/server/" + path + ".ts"]);
+    if (pr <= 3) s.worker.requests.enqueue({ repo, num: pr, sha: p.head.sha });
+  }
+  const parent = s.original([4]);
+  parent.reviewVerdict = "ok";
+  s.worker.save(parent, "hold", "Inputs changed");
+  s.worker.controls.change(
+    new URLSearchParams("action=save&limit=10&revision=0&batchSize=4"),
+    [repo],
+  );
+  const w = s.boot();
+  await w.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 3, 4, 5]);
+  expect(s.calls[0].recovery).toBeUndefined();
+  expect(w.requests.pending(repo).map((r) => r.num)).toEqual([2]);
+  expect(w.findById(parent.id)?.recovery?.[0].next).toBe(w.all()[0].id);
+  expect(s.q.list().find((j) => j.num === 6)?.state).toBe("queued");
+  expect(s.writes).toEqual([]);
+});
+
+test("a queued review skips oversized, conflicting and failed siblings without claiming them", async () => {
+  const s = sandbox();
+  for (const num of [1, 2, 3, 254, 5]) {
+    const p = s.source(num, num === 254 ? "a" : String(num), [
+      "src/server/" + num + ".ts",
+    ]);
+    if (num === 2) p.additions = 1300;
+    if (num === 3) Object.assign(p, { mergeable: false });
+    s.worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  s.runs.push(failedRun);
+  await s.worker.tick([repo]);
+  expect(s.calls[0].items.map((i: any) => i.pr)).toEqual([1, 5]);
+  expect(s.worker.requests.pending(repo).map((r) => r.num)).toEqual([
+    2, 3, 254,
+  ]);
+  expect(s.calls[0].ci_fix).toBeUndefined();
+  expect(s.worker.budget([repo]).used).toBe(1);
+});
+
+test("claiming queued reviews is atomic if a later request changes during planning", async () => {
+  const { worker, calls, source } = sandbox();
+  for (const num of [1, 2]) {
+    const p = source(num, String(num), ["src/server/" + num + ".ts"]);
+    worker.requests.enqueue({ repo, num, sha: p.head.sha });
+  }
+  const [first, second] = worker.requests.pending(repo);
+  const launch = worker.launch.bind(worker);
+  worker.launch = async (plan) => {
+    worker.requests.reject(second, "changed");
+    await launch(plan);
+  };
+  await worker.tick([repo]);
+  expect(calls).toEqual([]);
+  expect(worker.requests.pending(repo)).toEqual([first]);
+  expect(worker.budget([repo]).used).toBe(0);
+});
+
+test("a previously isolated approval stranded before CI gets one review per new base", async () => {
+  for (const guard of [
+    "new",
+    "same",
+    "blocked",
+    "session",
+    "rejected",
+    "changes",
+    "pending",
+    "already tried",
+  ]) {
+    const s = sandbox();
+    const p = s.source(23, "a");
+    const b = s.original([23]);
+    b.isolatedFrom = "prior";
+    b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
+    if (guard === "session") delete b.session;
+    if (guard === "same") s.base.sha = b.base_sha;
+    if (guard === "rejected")
+      Object.assign(p, { labels: [{ name: "rejected" }] });
+    if (guard === "changes") s.changes.add(23);
+    if (guard === "pending") {
+      b.pr = 23;
+      b.head = p.head.sha;
+      b.direct = {
+        branch: p.head.ref,
+        result: hash("f"),
+        tree: hash("d"),
+        ci: { after: 5, start: Date.now(), pending: true },
+      };
+    }
+    if (guard === "already tried") {
+      s.worker.save({ ...b, base_sha: s.base.sha }, "superseded");
+      b.id = "newer";
+    }
+    s.worker.save(b, "hold", "Inputs changed");
+    await s.boot().tick([repo]);
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "new" ? 1 : 0);
+    if (guard === "new")
+      expect(s.calls[0]).toMatchObject({
+        base_sha: s.base.sha,
+        items: [{ pr: 23, head_sha: p.head.sha }],
+      });
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a mismatched session is discarded and replaced at most once with an independent review", async () => {
+  const s = sandbox();
+  s.source(23, "a");
+  const reason = "La sesión de Claude no coincide.";
+  s.original([23], "wrong", reason);
+  await s.boot().tick([repo]);
+  const next = s.worker.all()[0];
+  expect(next.id).not.toBe("wrong");
+  expect(next.session).toBe("cse_new");
+  expect(next.head).toBeUndefined();
+  expect(next.reviewVerdict).toBeUndefined();
+  s.worker.save(next, "hold", reason);
+  await s.boot().tick([repo]);
+  expect(s.calls).toHaveLength(1);
+  expect(s.writes).toEqual([]);
+});
+
+test("isolating a failed batch does not consume the one retry for a missing session", async () => {
+  for (const guard of [
+    "fresh",
+    "already retried",
+    "no session",
+    "late",
+    "rejected",
+    "pending CI",
+  ]) {
+    const s = sandbox();
+    s.source(267, "a");
+    const reason = "La sesión de Claude no coincide.";
+    const first = s.original([267], "group");
+    s.worker.save(
+      first,
+      "superseded",
+      guard === "already retried"
+        ? reason
+        : "Archivo inesperado o renombrado en el resultado.",
+    );
+    const b = s.original([267], "individual");
+    b.isolatedFrom = first.id;
+    if (guard === "no session") delete b.session;
+    if (guard === "rejected") s.changes.add(267);
+    if (guard === "pending CI") b.previous_pr = 300;
+    s.worker.save(
+      b,
+      "hold",
+      guard === "late"
+        ? "La sesión del resultado tardío no coincide. Revisar manualmente."
+        : reason,
+    );
+    await s.boot().tick([repo]);
+    expect(s.calls.length).toBe(guard === "fresh" ? 1 : 0);
+    if (guard === "fresh") {
+      const next = s.worker.all()[0];
+      expect(next.isolatedFrom).toBe(b.id);
+      expect(next.session).toBe("cse_new");
+      expect(next.reviewVerdict).toBeUndefined();
+      expect(next.head).toBeUndefined();
+      s.worker.save(next, "hold", reason);
+      s.base.sha = hash("d");
+      await s.boot().tick([repo]);
+      expect(s.calls).toHaveLength(1);
+    }
+    expect(s.writes).toEqual([]);
+  }
+});
 
 const failedRun = {
   id: 50182275271,
@@ -189,6 +414,7 @@ function returnedCommit(
   failed = hash("a"),
 ) {
   const api = worker.client(repo);
+  const descriptions: string[] = [];
   worker.client = () => async (path, method, data) => {
     if (path.startsWith("git/matching-refs/"))
       return [
@@ -204,20 +430,29 @@ function returnedCommit(
             " ok\nClaude-Session: https://claude.ai/code/session_new",
         },
         parents: [{ sha: b.base_sha }],
-        files: [{ filename: "src/app.ts", patch }],
+        files: [{ filename: "src/app.ts", patch, additions: 1, deletions: 1 }],
         stats: { total: 15 },
       };
     if (path.startsWith("compare/" + b.base_sha + "..." + failed))
       return {
         base_commit: { sha: b.base_sha },
         files: [
-          { filename: "src/app.ts", patch: "@@ -1 +1 @@\n-old\n+broken" },
+          {
+            filename: "src/app.ts",
+            patch: "@@ -1 +1 @@\n-old\n+broken",
+            additions: 1,
+            deletions: 1,
+          },
         ],
       };
     if (path.startsWith("pulls?state=all")) return [];
-    if (path === "pulls" && method === "POST") return { number: 277 };
+    if (path === "pulls" && method === "POST") {
+      descriptions.push((data as { body: string }).body);
+      return { number: 277 };
+    }
     return api(path, method, data);
   };
+  return descriptions;
 }
 
 function checkingBatch(conclusion: "failure" | "success") {
@@ -265,6 +500,53 @@ function checkingBatch(conclusion: "failure" | "success") {
   return fixture;
 }
 
+test("an unrelated active batch permits a manual review, recovery or CI retry but never a duplicate", async () => {
+  const other = "spoty-stats";
+  for (const mode of ["manual", "recovery", "retry"]) {
+    const { worker, calls, source, original, writes } =
+      mode === "retry" ? checkingBatch("failure") : sandbox();
+    if (mode === "retry") await worker.tick([repo]);
+    else {
+      source(254, "a", ["src/server/stats.ts"]);
+      if (mode === "manual")
+        worker.requests.enqueue({ repo, num: 254, sha: hash("a") });
+      else original([254]);
+    }
+    worker.save(
+      {
+        id: "other",
+        repo: other,
+        state: "awaiting",
+        items: [],
+        attempt: 1,
+        started: Date.now(),
+        base_sha: hash("d"),
+      },
+      "awaiting",
+    );
+    const projects = [repo, other];
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=0&limit=12&parallelBatches=1"),
+      projects,
+    );
+    await worker.tick(projects);
+    expect(calls).toHaveLength(0);
+    worker.controls.change(
+      new URLSearchParams("action=save&revision=1&limit=12&parallelBatches=2"),
+      projects,
+    );
+    await worker.tick(projects);
+    await worker.tick(projects);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].items[0].pr).toBe(254);
+    expect(calls[0].attempt).toBe(mode === "retry" ? 2 : 1);
+    expect(worker.budget(projects).activeRepos.sort()).toEqual(
+      [...projects].sort(),
+    );
+    expect(writes).toEqual([]);
+  }
+});
+
 test("a failed integration requests one correction and rejects a resubmitted patch", async () => {
   const { worker, calls, writes } = checkingBatch("failure");
   await worker.tick([repo]);
@@ -282,6 +564,65 @@ test("a failed integration requests one correction and rejects a resubmitted pat
   expect(repair.message).toContain("parche");
   expect(repair.pr).toBeUndefined();
   expect(writes).toEqual([]);
+});
+
+test("replacing a missing session preserves the verified failed integration and its repair gate", async () => {
+  for (const guard of [
+    "retry",
+    "edited",
+    "requested",
+    "closed",
+    "rejected",
+    "new head",
+    "unrelated",
+    "second mismatch",
+  ]) {
+    const { worker, boot, prs, calls, writes, base, changes, source } =
+      checkingBatch("failure");
+    await worker.tick([repo]);
+    await worker.tick([repo]);
+    const [repair, prior] = worker.all();
+    const reason = "La sesión de Claude no coincide.";
+    worker.save(repair, "hold", reason);
+    base.sha = hash("b");
+    const p = prs.get(277);
+    if (guard === "edited") p.head.sha = hash("9");
+    if (guard === "closed") p.state = "closed";
+    if (guard === "requested") changes.add(277);
+    if (guard === "rejected") p.labels = [{ name: "rejected" }];
+    if (guard === "unrelated") {
+      prior.items[0].pr = 212;
+      worker.save(prior, "superseded");
+    }
+    if (guard === "new head") source(254, "b");
+    await boot().tick([repo]);
+    if (guard === "retry" || guard === "second mismatch") {
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toMatchObject({
+        attempt: 2,
+        previous_pr: 277,
+        ci_fix: { source_failures: [] },
+        base_sha: base.sha,
+      });
+      const [next, old] = worker.all();
+      expect(next.isolatedFrom).toBe(repair.id);
+      expect(old.recovery?.[0].status).toBe("sent");
+      if (guard === "retry") {
+        returnedCommit(worker, next, "@@ -1 +1 @@\n-old\n+broken", hash("f"));
+        await worker.step(next);
+        expect(next.message).toContain("parche");
+        expect(next.pr).toBeUndefined();
+      } else {
+        worker.save(next, "hold", reason);
+        await boot().tick([repo]);
+        expect(calls).toHaveLength(2);
+      }
+    } else if (guard === "new head") {
+      expect(calls[1].previous_pr).toBeUndefined();
+      expect(calls[1].items[0].head_sha).toBe(hash("b"));
+    } else expect(calls).toHaveLength(1);
+    expect(writes).toEqual([]);
+  }
 });
 
 test("a late source failure stops a positive result before it opens an integration PR, even after restart", async () => {
@@ -309,15 +650,20 @@ test("an unchanged repair cannot open a PR and a corrected one must still pass C
     runs.push(failedRun);
     await worker.tick([repo]);
     const [b] = worker.all();
-    returnedCommit(
+    const descriptions = returnedCommit(
       worker,
       b,
       "@@ -2 +2 @@\n-old\n+" + (changed ? "fixed" : "broken"),
     );
     await worker.step(b);
     expect(calls).toHaveLength(1);
+    expect(calls[0].integration_notes).toContain("Stitch-Note:");
     expect(b.state).toBe(changed ? "checking" : "hold");
     expect(b.pr).toBe(changed ? 277 : undefined);
+    if (changed) {
+      expect(descriptions[0]).toContain("/actions/runs/50182275271/attempts/1");
+      expect(descriptions[0]).toContain("Se ajustó el parche original");
+    } else expect(descriptions).toEqual([]);
     if (!changed) expect(b.reviewVerdict).not.toBe("ok");
   }
 });
@@ -459,6 +805,104 @@ test("retry a superseded CI attempt with a new practice UI revision but never re
   expect(calls).toHaveLength(1);
   expect(calls[0].items).toEqual([{ pr: 250, head_sha: hash("b") }]);
   expect(calls[0].previous_pr).toBeUndefined();
+});
+test("Nihongo #270 can enter a batch without exposing other session files", async () => {
+  const path = "src/components/game/session-summary-card.tsx";
+  const { worker, source } = sandbox();
+  const pr = source(270, "a", [path, "src/hooks/use-game-focus-handoff.ts"]);
+  pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  Object.assign(pr, { mergeable: false, mergeable_state: "dirty" });
+  expect((await worker.plan(repo))?.items).toMatchObject([
+    { pr: 270, conflict: true },
+  ]);
+  for (const other of [
+    "spoty-stats",
+    "asaichi-coffee",
+    "brave-video-downloader",
+    undefined,
+  ])
+    expect(allowed(path, other)).toBeFalse();
+  for (const file of [
+    "src/server/session-summary-card.tsx",
+    "src/components/game/session-summary-card.ts",
+    "src/components/game/session-secret.tsx",
+    "src/components/game/sessions/token.ts",
+  ])
+    expect(allowed(file, repo)).toBeFalse();
+});
+test("Spoty listening history and Asaichi UI tests can be planned without permitting auth, admin or checkout logic", async () => {
+  for (const [project, number, files, protectedFiles] of [
+    [
+      "spoty-stats",
+      297,
+      [
+        "src/components/explore/Sessions.tsx",
+        "src/components/explore/sessions.css",
+      ],
+      [
+        "src/server/session.ts",
+        "src/components/explore/SessionStore.tsx",
+        "src/server/auth/request.ts",
+      ],
+    ],
+    [
+      "spoty-stats",
+      299,
+      [
+        "src/server/explore/sessions.ts",
+        "tests/server/explore-sessions.test.ts",
+      ],
+      [
+        "src/server/auth/sessions.ts",
+        "src/server/explore/sessions-store.ts",
+        "src/server/sessions.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      348,
+      [
+        "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
+        "apps/frontend/src/features/subscription/formatPrice.ts",
+      ],
+      [
+        "apps/frontend/src/CheckoutPerformance.tsx",
+        "apps/backend/src/__tests__/CheckoutPerformance.test.tsx",
+        "src/checkout/payment.ts",
+      ],
+    ],
+    [
+      "asaichi-coffee",
+      325,
+      [
+        "apps/frontend/src/features/operations/AdminPage.test.tsx",
+        "apps/frontend/src/features/operations/ProductsPanel.tsx",
+      ],
+      [
+        "apps/frontend/src/features/operations/AdminPage.tsx",
+        "apps/backend/src/AdminPage.test.tsx",
+        "src/admin/users.ts",
+      ],
+    ],
+  ] as const) {
+    const { worker, source } = sandbox(project);
+    for (const [i, path] of protectedFiles.entries())
+      source(number + i + 1, "a", [files[0], path]);
+    const pr = source(number, "b", [...files]);
+    pr.created_at = new Date(Date.now() - 7200000).toISOString();
+    const plan = await worker.plan(project);
+    expect(plan?.items.map((i) => i.pr)).toEqual([number]);
+    if (number === 299)
+      expect(classifyReview(plan!.items, 1)).toMatchObject({
+        model: "opus",
+        reasons: ["backend"],
+      });
+    expect(allowed(files[0], project)).toBeTrue();
+    expect(allowed(files[0], repo)).toBeFalse();
+    expect(allowed(files[0])).toBeFalse();
+    for (const path of protectedFiles)
+      expect(allowed(path, project)).toBeFalse();
+  }
 });
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";
@@ -879,4 +1323,419 @@ test("new human feedback or an advanced source invalidates an isolated candidate
   changes.clear();
   source(9, "b");
   expect(await worker.fresh(child, worker.client(repo))).toBeFalse();
+});
+
+test("reconcileHolds bounds concurrency across 10x3 held batches and cuts latency by at least 60%", async () => {
+  const runSweep = async (concurrencyEnv?: string) => {
+    const q = new Queue();
+    const prs = new Map<number, any>();
+    const files = new Map<number, string[]>();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let totalCalls = 0;
+    for (let b = 0; b < 10; b++) {
+      for (let j = 0; j < 3; j++) {
+        const pr = b * 10 + j + 1;
+        const sha = pr.toString(16).padStart(40, "0");
+        const path = `src/mod-${pr}.ts`;
+        files.set(pr, [path]);
+        prs.set(pr, {
+          state: "open",
+          merged: false,
+          number: pr,
+          title: "PR " + pr,
+          created_at: new Date().toISOString(),
+          draft: false,
+          head: {
+            ref: "stitch/pr-" + pr,
+            repo: { full_name: fullName(repo) },
+            sha,
+          },
+          base: { ref: "develop" },
+          changed_files: 1,
+          additions: 10,
+          deletions: 5,
+        });
+      }
+    }
+    const api = async (path: string) => {
+      inFlight++;
+      totalCalls++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await Bun.sleep(5);
+      inFlight--;
+      if (path === "branches/develop") return { commit: { sha: hash("c") } };
+      if (path.startsWith("pulls/")) {
+        const n = Number(path.split("/")[1]);
+        if (path.includes("/files?"))
+          return files.get(n)!.map((filename) => ({ filename, patch: "+" }));
+        if (path.includes("/reviews?")) return [];
+        return prs.get(n);
+      }
+      throw Error(path);
+    };
+    const env = concurrencyEnv
+      ? { RECONCILE_CONCURRENCY: concurrencyEnv }
+      : {};
+    const worker = new Worker(q, () => api, fetch, env);
+    for (let b = 0; b < 10; b++) {
+      const nums = [b * 10 + 1, b * 10 + 2, b * 10 + 3];
+      worker.save(
+        {
+          id: `batch-${b}`,
+          repo,
+          base_sha: hash("e"),
+          state: "hold",
+          started: Date.now() - 30000,
+          attempt: 1,
+          session: "cse_previous",
+          items: nums.map((pr) => ({
+            pr,
+            head_sha: prs.get(pr).head.sha,
+            paths: files.get(pr)!,
+            lines: 15,
+          })),
+        },
+        "hold",
+        "Blocked or unexpected result",
+      );
+    }
+    const start = performance.now();
+    await (worker as any).reconcileHolds([repo]);
+    const elapsedMs = performance.now() - start;
+    const states = worker.all().map((b) => ({
+      id: b.id,
+      state: b.state,
+      prs: b.recovery?.map((r) => [r.pr, r.status]),
+    }));
+    return { elapsedMs, maxInFlight, totalCalls, states };
+  };
+
+  const serial = await runSweep("1");
+  const parallel = await runSweep();
+  const capped = await runSweep("3");
+
+  expect(serial.maxInFlight).toBe(1);
+  expect(parallel.maxInFlight).toBeGreaterThan(1);
+  expect(parallel.maxInFlight).toBeLessThanOrEqual(5);
+  expect(capped.maxInFlight).toBeGreaterThan(1);
+  expect(capped.maxInFlight).toBeLessThanOrEqual(3);
+  expect(parallel.totalCalls).toBe(serial.totalCalls);
+  expect(parallel.elapsedMs).toBeLessThanOrEqual(serial.elapsedMs * 0.4);
+  expect(parallel.states).toEqual(serial.states);
+  expect(capped.states).toEqual(serial.states);
+});
+
+test("reconcileHolds caches branches/develop once per repo per sweep for staleApproval and unchangedOpusBlock", async () => {
+  for (const kind of ["staleApproval", "unchangedOpusBlock"] as const) {
+    const q = new Queue();
+    const prs = new Map<number, any>();
+    const files = new Map<number, string[]>();
+    let baseCalls = 0;
+    const currentBase = { sha: kind === "staleApproval" ? hash("f") : hash("e") };
+    for (let i = 1; i <= 10; i++) {
+      const sha = i.toString(16).padStart(40, "0");
+      files.set(i, [`src/item-${i}.ts`]);
+      prs.set(i, {
+        state: "open",
+        merged: false,
+        number: i,
+        title: "PR " + i,
+        created_at: new Date().toISOString(),
+        draft: false,
+        head: {
+          ref: "stitch/pr-" + i,
+          repo: { full_name: fullName(repo) },
+          sha,
+        },
+        base: { ref: "develop" },
+        changed_files: 1,
+        additions: 10,
+        deletions: 5,
+      });
+    }
+    const api = async (path: string) => {
+      if (path === "branches/develop") {
+        baseCalls++;
+        await Bun.sleep(5);
+        return { commit: { sha: currentBase.sha } };
+      }
+      if (path.startsWith("pulls/")) {
+        const n = Number(path.split("/")[1]);
+        if (path.includes("/files?"))
+          return files.get(n)!.map((filename) => ({ filename, patch: "+" }));
+        if (path.includes("/reviews?")) return [];
+        return prs.get(n);
+      }
+      throw Error(path);
+    };
+    const worker = new Worker(q, () => api);
+    for (let i = 1; i <= 10; i++) {
+      const batch: Batch = {
+        id: `${kind}-${i}`,
+        repo,
+        base_sha: hash("e"),
+        state: "hold",
+        started: Date.now() - 30000,
+        attempt: 1,
+        session: "cse_previous",
+        items: [
+          {
+            pr: i,
+            head_sha: prs.get(i).head.sha,
+            paths: files.get(i)!,
+            lines: 15,
+          },
+        ],
+      };
+      if (kind === "staleApproval") {
+        batch.reviewVerdict = "ok";
+        worker.save(batch, "hold", "Inputs changed");
+      } else {
+        batch.review = classifyReview(batch.items, 1);
+        batch.review.model = "opus";
+        worker.save(batch, "hold", blockedReview);
+      }
+    }
+
+    await (worker as any).reconcileHolds([repo]);
+    expect(baseCalls).toBe(1);
+    const expectedState = kind === "staleApproval" ? "recovering" : "waiting";
+    for (let i = 1; i <= 10; i++) {
+      expect(worker.findById(`${kind}-${i}`)?.state).toBe(expectedState);
+    }
+
+    // A later sweep must not reuse the previous sweep's branches/develop cache.
+    currentBase.sha = hash("d");
+    for (const b of worker.all()) {
+      worker.save({ ...b, recoveryChecked: 0 }, b.state, b.message, b.reason);
+    }
+    await (worker as any).reconcileHolds([repo]);
+    expect(baseCalls).toBe(2);
+    if (kind === "unchangedOpusBlock") {
+      for (let i = 1; i <= 10; i++) {
+        expect(worker.findById(`${kind}-${i}`)?.state).toBe("recovering");
+      }
+    }
+  }
+});
+
+test("resolveBatch preserves exact b.items ordering under out-of-order GitHub responses", async () => {
+  const prs = new Map<number, any>();
+  const itemPrs = [11, 22, 33, 44, 55, 66];
+  for (const pr of itemPrs) {
+    prs.set(pr, {
+      state: "open",
+      merged: false,
+      number: pr,
+      title: "PR " + pr,
+      created_at: new Date().toISOString(),
+      draft: false,
+      head: {
+        ref: "stitch/pr-" + pr,
+        repo: { full_name: fullName(repo) },
+        sha: pr.toString(16).padStart(40, "0"),
+      },
+      base: { ref: "develop" },
+      changed_files: 1,
+      additions: 10,
+      deletions: 5,
+    });
+  }
+  const b: Batch = {
+    id: "ordered-batch",
+    repo,
+    base_sha: hash("e"),
+    state: "hold",
+    message: "Blocked or unexpected result",
+    started: Date.now() - 30000,
+    attempt: 1,
+    session: "cse_previous",
+    items: itemPrs.map((pr) => ({
+      pr,
+      head_sha: prs.get(pr).head.sha,
+      paths: [`src/f-${pr}.ts`],
+      lines: 15,
+    })),
+  };
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const api = async (path: string) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    const n = Number(path.split("/")[1]) || 0;
+    // Reverse delay so higher-numbered PRs resolve first.
+    await Bun.sleep(Math.max(1, 35 - Math.floor(n / 2)));
+    inFlight--;
+    if (path.includes("/files?"))
+      return [{ filename: `src/f-${n}.ts`, patch: "+" }];
+    if (path.includes("/reviews?")) return [];
+    return prs.get(n);
+  };
+
+  const rows = await resolveBatch(api, b, [b], { concurrency: 4 });
+  expect(maxInFlight).toBeGreaterThan(1);
+  expect(maxInFlight).toBeLessThanOrEqual(4);
+  expect(rows.map((r) => r.pr)).toEqual(itemPrs);
+  expect(rows.every((r) => r.status === "queued")).toBeTrue();
+});
+
+test("reconcileHolds isolates per-batch failures and honors pause and optimistic CAS guards", async () => {
+  const q = new Queue();
+  const prs = new Map<number, any>();
+  for (let i = 1; i <= 5; i++) {
+    prs.set(i, {
+      state: "open",
+      merged: false,
+      number: i,
+      title: "PR " + i,
+      created_at: new Date().toISOString(),
+      draft: false,
+      head: {
+        ref: "stitch/pr-" + i,
+        repo: { full_name: fullName(repo) },
+        sha: i.toString(16).padStart(40, "0"),
+      },
+      base: { ref: "develop" },
+      changed_files: 1,
+      additions: 10,
+      deletions: 5,
+    });
+  }
+  let casBatch: Batch | undefined;
+  let workerRef: Worker | undefined;
+  const api = async (path: string) => {
+    const n = Number(path.split("/")[1]);
+    await Bun.sleep(5);
+    if (n === 3) throw Error("GitHub 502 on #3");
+    // Simulate an operator overriding batch #4 mid-sweep before recordRecovery.
+    if (n === 4 && path.includes("/reviews?") && casBatch && workerRef) {
+      const target = casBatch;
+      casBatch = undefined;
+      workerRef.setResolution(target, {
+        pr: 4,
+        sha: prs.get(4).head.sha,
+        status: "discarded",
+        reason: "Manual override",
+      });
+    }
+    if (path.includes("/files?"))
+      return [{ filename: `src/f-${n}.ts`, patch: "+" }];
+    if (path.includes("/reviews?")) return [];
+    return prs.get(n);
+  };
+  const worker = new Worker(q, () => api);
+  workerRef = worker;
+  for (let i = 1; i <= 5; i++) {
+    const b: Batch = {
+      id: `iso-${i}`,
+      repo,
+      base_sha: hash("e"),
+      state: "hold",
+      started: Date.now() - 30000,
+      attempt: 1,
+      session: "cse_previous",
+      items: [
+        {
+          pr: i,
+          head_sha: prs.get(i).head.sha,
+          paths: [`src/f-${i}.ts`],
+          lines: 15,
+        },
+      ],
+    };
+    worker.save(b, "hold", "Blocked or unexpected result");
+    if (i === 4) casBatch = worker.findById("iso-4");
+  }
+
+  const warnings: unknown[][] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => warnings.push(args);
+  try {
+    await (worker as any).reconcileHolds([repo]);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  expect(worker.findById("iso-1")?.state).toBe("recovering");
+  expect(worker.findById("iso-2")?.state).toBe("recovering");
+  expect(worker.findById("iso-3")?.state).toBe("hold");
+  expect(worker.findById("iso-4")?.state).toBe("discarded");
+  expect(worker.findById("iso-5")?.state).toBe("recovering");
+  expect(
+    warnings.some(
+      (w) =>
+        w[0] === "Recovery pending" &&
+        w[1] === repo &&
+        w[2] === "iso-3" &&
+        String(w[3]).includes("GitHub 502"),
+    ),
+  ).toBeTrue();
+  expect(
+    warnings.some(
+      (w) =>
+        w[0] === "Recovery pending" &&
+        w[1] === repo &&
+        w[2] === "iso-4" &&
+        String(w[3]).includes("Recovery already claimed"),
+    ),
+  ).toBeTrue();
+
+  // Mid-sweep pause prevents writing recoveries for the paused repo.
+  const q2 = new Queue();
+  let paused = false;
+  let w2!: Worker;
+  const api2 = async (path: string) => {
+    const n = Number(path.split("/")[1]);
+    await Bun.sleep(5);
+    if (!paused && path.includes("/reviews?")) {
+      paused = true;
+      w2.controls.change(
+        new URLSearchParams({
+          action: "stop",
+          scope: repo,
+          revision: String(w2.controls.read().revision),
+        }),
+        [repo],
+      );
+    }
+    if (path.includes("/files?"))
+      return [{ filename: `src/f-${n}.ts`, patch: "+" }];
+    if (path.includes("/reviews?")) return [];
+    return prs.get(n);
+  };
+  w2 = new Worker(q2, () => api2);
+  for (let i = 1; i <= 3; i++) {
+    w2.save(
+      {
+        id: `pause-${i}`,
+        repo,
+        base_sha: hash("e"),
+        state: "hold",
+        started: Date.now() - 30000,
+        attempt: 1,
+        session: "cse_previous",
+        items: [
+          {
+            pr: i,
+            head_sha: prs.get(i).head.sha,
+            paths: [`src/f-${i}.ts`],
+            lines: 15,
+          },
+        ],
+      },
+      "hold",
+      "Blocked or unexpected result",
+    );
+  }
+  const origWarn2 = console.warn;
+  console.warn = () => {};
+  try {
+    await (w2 as any).reconcileHolds([repo]);
+  } finally {
+    console.warn = origWarn2;
+  }
+  for (let i = 1; i <= 3; i++) {
+    expect(w2.findById(`pause-${i}`)?.state).toBe("hold");
+  }
 });

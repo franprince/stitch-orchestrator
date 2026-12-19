@@ -3,8 +3,8 @@ import { brand, frame, gatePage, uiText } from "./ui/frame";
 import { antenna, avatar, rocket } from "./ui/art";
 import { icon, symbols } from "./ui/icons";
 
-const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css");
-const client = uiText("batch-map.js") + uiText("loops.js") + uiText("panel.js");
+const css = uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
+const client = uiText("batch-map.js") + uiText("loops.js") + uiText("selector.js") + uiText("processing.js") + uiText("resolution.js") + uiText("conflicts.js") + uiText("unblock.js") + uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -13,6 +13,16 @@ export function loginPage(error: boolean) {
     <p>Usá tu cuenta autorizada para ver los lotes de Stitch y gestionar releases.</p>
     ${error ? '<p role="alert">No se pudo verificar el acceso. Volvé a iniciar sesión con la cuenta autorizada.</p>' : ""}
     <a class="btn primary" href="/dashboard/login">Ingresar con GitHub →</a>`,
+    '<a href="/">← Estado del servicio</a>',
+  );
+}
+
+export function errorPage(title: string, heading: string, message: string) {
+  return gatePage(
+    title,
+    `<h1>${heading}</h1>
+    <p role="alert">${message}</p>
+    <a class="btn primary" href="/dashboard">Volver al panel →</a>`,
     '<a href="/">← Estado del servicio</a>',
   );
 }
@@ -59,7 +69,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
     <div class="flex">
       <h2 id="heading">Mapa de lotes</h2>
-      <button class="quiet" data-help aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
+      <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
     </div>
     <div class="switch flex" id="modes">
       <button id="groups">Lotes</button>
@@ -70,18 +80,32 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
     <div class="flex tools">
-      <label class="search flex">${icon("search")}
-        <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote o proyecto" aria-keyshortcuts="/" autocomplete="off">
+      <div class="search flex">
+        <label class="search-field flex" for="search">${icon("search")}
+          <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote, proyecto o motivo" aria-keyshortcuts="/" autocomplete="off">
+        </label>
         <kbd>/</kbd>
+        <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
+      </div>
+      <label class="sort-picker btn" title="Ordenar">
+        <span class="sort-prefix">Orden:</span>
+        <span id="order-label">Más recientes</span>
+        ${icon("down")}
+        <select id="order" aria-label="Ordenar">
+          <option value="">Más recientes</option>
+          <option value="old">Más antiguos</option>
+        </select>
       </label>
       <details id="filters" class="menu">
-        <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span>Filtros</span></summary>
+        <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span id="filters-label">Filtros</span></summary>
         <div class="popover">
           <label id="batch-filter">Estado del lote
             <select id="stage">
-              <option value="">Todos</option><option value="active">En curso</option>
+              <option value="">Todos</option><option value="active">Con turno activo</option>
               <option value="hold">Inspección manual</option><option value="done">Integrado</option>
               <option value="recovering">Recuperación en cola</option>
+              <option value="observing">En observación</option>
+              <option value="discarded">Descartado</option>
               <option value="waiting">En espera automática</option>
               <option value="requeued">En cola</option>
               <option value="retryQueued">Corrección en cola</option>
@@ -94,6 +118,12 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
                 <option value="">Todos</option><option value="open">Abierto</option>
                 <option value="conflict">Con conflictos</option>
                 <option value="draft">Borrador</option><option value="closed">Cerrado</option>
+              </select>
+            </label>
+            <label>Elegibilidad
+              <select id="eligibility">
+                <option value="">Todas</option><option value="excluded">Revisión manual</option>
+                <option value="waiting">Esperando lote</option>
               </select>
             </label>
             <label>Revisión
@@ -109,7 +139,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
           <div id="review-filters">
             <label>Clasificación del PR
               <select id="level">
-                <option value="">Todas</option><option value="standard">Estándar</option>
+                <option value="">Todas</option><option value="simple">Simple</option><option value="standard">Estándar</option>
                 <option value="complex">Complejo</option><option value="backend">Backend</option>
                 <option value="unknown">Sin clasificar</option>
               </select>
@@ -117,7 +147,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             <label>Revisor principal
               <select id="model">
                 <option value="">Todos</option><option value="sonnet">Sonnet</option>
-                <option value="codex">Codex</option><option value="haiku">Haiku</option>
+                <option value="codex">Codex</option><option value="astra">Astra</option><option value="haiku">Haiku</option>
                 <option value="opus">Opus</option><option value="unknown">Modelo sin registrar</option>
               </select>
             </label>
@@ -131,15 +161,32 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               </select>
             </label>
           </div>
-          <label>Orden
-            <select id="order"><option value="">Más recientes</option><option value="old">Más antiguos</option></select>
-          </label>
-          <button class="text-link" id="reset">Limpiar filtros</button>
+          <button class="text-link" id="reset" type="button">Limpiar filtros</button>
         </div>
       </details>
     </div>
   </div>
-  <div class="flex" id="filter-bar" hidden><span id="filter-label"></span><button class="text-link" id="clear">Ver todos ${icon("close")}</button></div>
+  <section id="processing" aria-labelledby="processing-title" hidden>
+    <div class="processing-overview">
+      <strong id="processing-title">PRs sin integrar</strong>
+      <span id="processing-capacity"></span>
+    </div>
+    <button class="btn" id="unblock" aria-haspopup="dialog" title="Conflictos, bloqueos y revisiones manuales que podés gestionar en todas las páginas" hidden>${icon("layers")}Desbloquear en lote <span></span></button>
+    <div id="processing-options" role="group" aria-label="Filtrar PRs por procesamiento"></div>
+  </section>
+  <details id="batch-capacity" open hidden>
+    <summary>
+      <span class="capacity-total flex">
+        <span id="turn-meter" aria-hidden="true"></span>
+        <strong id="turn-count"></strong>
+        <span id="turn-free"></span>
+      </span>
+      <span id="turn-explanation"></span>
+      <span class="capacity-toggle flex">Por proyecto ${icon("down")}</span>
+    </summary>
+    <div id="turns"></div>
+  </details>
+  <div class="flex" id="filter-bar" hidden><div class="filter-chips flex" id="filter-chips"></div><button class="text-link" id="clear" type="button">Limpiar filtros</button></div>
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
@@ -185,22 +232,37 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
     </li>
     <li>${icon("workflow")}<strong>Revisión e integración</strong>
-      <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. Stitch valida el resultado y comprueba los commits de origen antes de abrir el PR de integración.</p>
+      <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. En un lote de un solo PR con CI habilitado para <code>stitch-ci</code>, el worker usa el PR original y agrega un commit solo si hay ajustes. Los demás lotes usan un PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde, sin cambios solicitados y con los mismos commits de origen, se hace squash en <code>develop</code> y se cierran los originales. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
+      <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Cada día a las 23:00 de Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
     </li>
   </ol>
+  <h3>Procesamiento de los PRs</h3>
+  <p>En <strong>Lotes → Por proyecto</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. Abrí el lote para ver su progreso o tocá el número de elegibles para ver qué espera cada PR.</p>
+  <p>El CI de respaldo en la PC libera el turno. Para un PR original, el proyecto espera el resultado hasta dos horas desde el pedido de CI, sin contar las pausas. La hora indicada marca el límite de esa espera. Antes de iniciar el siguiente lote, el worker vuelve a comprobar la cola y el cupo.</p>
+  <p>En <strong>Resumen</strong>, elegí un contador de PRs sin integrar para ver los motivos. En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores filtran la lista. Cada PR aparece en un solo grupo según su versión actual.</p>
+  <dl class="guide">
+    <dt>Elegible</dt><dd>Puede entrar en un lote. Puede esperar un turno, otro PR compatible o el plazo individual.</dd>
+    <dt>En curso</dt><dd>El lote está en revisión, CI, merge o cierre. El CI de respaldo en la PC puede continuar mientras otros proyectos usan los turnos disponibles.</dd>
+    <dt>Bloqueado</dt><dd>Hay una condición pendiente. El motivo indica qué debe cambiar o qué volverá a comprobar el worker.</dd>
+    <dt>Manual</dt><dd>Requiere intervención para integrar. Incluye los cambios de archivos protegidos, los que necesitan inspección y los PRs del propio orquestador.</dd>
+    <dt>Cerrado</dt><dd>Se cerró sin integrar y ya no participa en la cola.</dd>
+  </dl>
+  <p>El panel usa la última sincronización de GitHub y las decisiones del worker. Antes de enviar una revisión se vuelven a comprobar los archivos y el CI. Buscá por motivo o usá <code>#270</code> para buscar un número de PR exacto.</p>
   <h3>Clasificación y veredicto</h3>
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
-  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. La revisión individual asigna cambios simples a Haiku y el resto a Codex. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
+  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En Estado del servicio → Selector de modelos podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
-  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. Podés filtrar esos PRs por estado.</p>
-  <p><strong>Nueva revisión</strong> encola el commit seleccionado para revisarlo por separado. El envío respeta las pausas, el cupo y los controles de integración.</p>
-  <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. El resultado aparece en GitHub y en el panel tras la sincronización. El merge es siempre manual.</p>
+  <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
+  <p><strong>Nueva revisión</strong> da prioridad al commit seleccionado. Puede compartir lote con PRs compatibles y respeta las pausas, el cupo y los controles de integración.</p>
+  <p><strong>Resolver</strong> permite pedir a Astra una propuesta para un PR bloqueado, pasarlo a observación hasta que lo retomes o descartarlo cerrándolo en GitHub sin integrarlo.</p>
+  <p>En <strong>Manuales</strong>, elegí <strong>Reevaluar con Astra</strong> o <strong>Desbloquear en lote</strong> si la revisión quedó sin una decisión. Opus verifica cada PR por separado. Si el cambio exige inspección de datos o backend, tendrás que revisar el candidato antes del merge. Las rutas protegidas quedan excluidas.</p>
+  <p><strong>Desbloquear en lote</strong> reúne los PRs de todas las páginas que coinciden con los filtros. Si hay conflictos, revisá las propuestas antes de aplicarlas. Para los bloqueos de revisión, podés pedir una corrección a Astra y Opus o confirmar el cierre en GitHub. Consultá los descartados en <strong>Cerrados</strong>.</p>
+  <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>
   <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
   <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>
@@ -228,8 +290,8 @@ export function dashboardPage(
     ${navigation}
     <div class="account flex">
       ${preview ? '<span class="demo" title="Datos de ejemplo">Demo</span>' : ""}
-      <button class="flex" id="worker">${antenna}<span id="worker-label"></span></button>
-      <button class="quiet" data-help title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
+      <button class="flex" id="worker" aria-haspopup="dialog">${antenna}<span id="worker-label"></span></button>
+      <button class="quiet" data-help aria-haspopup="dialog" title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
@@ -249,7 +311,6 @@ export function dashboardPage(
       <div id="summary" aria-label="Actividad del proyecto" role="group" hidden>
         <div>
           <button id="open-pr"></button>
-          <button id="unassigned"></button>
           <button id="integrated-pr" title="Ver PRs integrados"></button>
         </div>
         <div>
@@ -263,8 +324,8 @@ export function dashboardPage(
       <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
         <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
       </label>
-      <button class="btn primary" id="new">${icon("plus")}Crear release</button>
-      <button class="btn" id="loop-settings" hidden>${icon("filters")}Configuración</button>
+      <button class="btn primary" id="new" aria-haspopup="dialog">${icon("plus")}Crear release</button>
+      <button class="btn" id="loop-settings" aria-haspopup="dialog" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>
@@ -273,7 +334,7 @@ export function dashboardPage(
   ${releases}
   <footer class="bottom flex">
     <span>Stitch Orchestrator</span>
-    <button class="text-link" data-help>Cómo funciona ${icon("help")}</button>
+    <button class="text-link" data-help aria-haspopup="dialog">Cómo funciona ${icon("help")}</button>
   </footer>
 </main>
 ${help}

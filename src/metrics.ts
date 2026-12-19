@@ -1,15 +1,25 @@
+import { thresholds, primaryTier } from "./review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
+import { evaluateEligibility, type EligibilityStatus } from "./eligibility";
 import { codexBot, codexSummary } from "./github-review";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
+import { reviewedModification, sourceScope, type SourceScope } from "./candidate";
+import { filePageSize, maxSourceFiles } from "./batch-limits";
+import { waitingOnPC } from "./pc-ci";
 
-const query = (openOnly: boolean) => `query PRs($repo:String!,$after:String){
+const filePage =
+  "totalCount pageInfo{hasNextPage endCursor} nodes{path changeType}";
+const moreFiles = `query Files($repo:String!,$num:Int!,$cursor:String!){
  repository(owner:"franprince",name:$repo){
- pullRequests(first:50,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
+ pullRequest(number:$num){headRefOid baseRefOid files(first:${filePageSize},after:$cursor){${filePage}}}}}`;
+const query = (openOnly: boolean) => `query PRs($repo:String!,$first:Int!,$after:String){
+ repository(owner:"franprince",name:$repo){
+ pullRequests(first:$first,after:$after,${openOnly ? "states:[OPEN]," : ""}orderBy:{field:UPDATED_AT,direction:DESC}){
  pageInfo{hasNextPage endCursor}
- nodes{number title state updatedAt headRefName headRefOid baseRefName reviewDecision isDraft isCrossRepository
- additions deletions mergeable files(first:30){totalCount nodes{path changeType}}
+ nodes{number title state updatedAt headRefName headRefOid baseRefName baseRefOid reviewDecision isDraft isCrossRepository
+ additions deletions mergeable files(first:${filePageSize}){${filePage}}
  commits{totalCount} reviews(last:30,states:[APPROVED,CHANGES_REQUESTED,COMMENTED]){totalCount nodes{author{__typename login} commit{oid} state}}
  comments(last:10){nodes{author{__typename login} body}}
  labels(first:30){nodes{name}}}
@@ -23,6 +33,7 @@ export type Row = {
   updated: string;
   state: string;
   draft: boolean;
+  scope?: SourceScope;
   conflict?: boolean;
   reviewed: boolean;
   codexReview?:
@@ -31,6 +42,7 @@ export type Row = {
     | "CHANGES_REQUESTED"
     | ReturnType<typeof codexSummary>;
   preliminary?: ReturnType<typeof classifyPR>;
+  eligibility?: EligibilityStatus;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   modified: boolean;
   rejected: boolean;
@@ -50,6 +62,35 @@ function preliminary(p: any) {
     paths: files.map((f) => f.path),
     conflict: p.mergeable === "CONFLICTING",
     incomplete: files.some((f) => f.changeType === "DELETED"),
+  });
+}
+
+function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefined {
+  const fileCount = p.files?.totalCount;
+  const lines =
+    typeof p.additions === "number" && typeof p.deletions === "number"
+      ? p.additions + p.deletions
+      : NaN;
+  if (!Number.isSafeInteger(fileCount) || !Number.isSafeInteger(lines)) return;
+  const rawNodes: any[] | undefined = Array.isArray(p.files?.nodes)
+    ? p.files.nodes
+    : undefined;
+  const validNodes = rawNodes?.filter((f) => typeof f?.path === "string");
+  const complete =
+    !!validNodes &&
+    validNodes.length === fileCount &&
+    validNodes.length === rawNodes?.length;
+  return evaluateEligibility({
+    repo,
+    fileCount,
+    lines,
+    files: validNodes?.map((f) => ({
+      path: f.path,
+      renamed: f.changeType === "RENAMED",
+      reviewedEdit: reviewedModification(repo, p.number, f.path, f.changeType?.toLowerCase()),
+    })),
+    complete,
+    source: "preliminary",
   });
 }
 
@@ -78,8 +119,23 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     updated: p.updatedAt,
     state: p.state,
     draft: p.isDraft,
+    scope:
+      p.state === "OPEN"
+        ? sourceScope(
+            repo,
+            p.files?.totalCount,
+            p.additions + p.deletions,
+            p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
+              filename: f?.path,
+              status: f?.changeType?.toLowerCase(),
+              previous_filename: f?.changeType === "RENAMED",
+            })) ?? [],
+            { pr: p.number, head_sha: p.headRefOid, metadataOnly: true },
+          )
+        : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
+    eligibility: preliminaryEligibility(p, repo),
     reviewDecision: p.reviewDecision,
     codexReview,
     reviewed:
@@ -92,27 +148,55 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     rejected,
   };
 }
-export function classify(rows: Row[], history: Batch[]) {
+export function classify(
+  rows: Row[],
+  history: Batch[],
+  planning?: Map<string, EligibilityStatus>,
+) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
-      const key = b.repo + ":" + i.pr + ":" + i.head_sha;
-      if (!batches.has(key)) batches.set(key, b);
+      const revisions =
+        b.direct && b.head ? [i.head_sha, b.head] : [i.head_sha];
+      for (const sha of revisions) {
+        const key = b.repo + ":" + i.pr + ":" + sha;
+        if (!batches.has(key)) batches.set(key, b);
+      }
     }
   return rows.map((r) => {
-    const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
+    const key = r.repo + ":" + r.num + ":" + r.sha;
+    const b = batches.get(key);
     // Deferred CLI reviews are pinned to the repair commit. Report the
     // validated batch result, never an individual vote for a different SHA.
     const verdict =
-      b?.primaryReviews && !b.reviewFix
+      b?.primaryReviews && !b.reviewFix && !(b.direct && b.head === r.sha)
         ? b.primaryReviews.find((v) => v.pr === r.num && v.head_sha === r.sha)
             ?.verdict
         : b && reviewVerdict(b);
     const integrated = b?.state === "done" || r.state === "MERGED";
+    let eligibility: EligibilityStatus | undefined;
+    if (!b && r.state === "OPEN" && !r.draft && r.base === "develop") {
+      const workerStatus = planning?.get(key);
+      // An open integration PR short-circuits Worker.plan() before per-PR
+      // inspection; never mask a permanent GraphQL exclusion behind it.
+      if (
+        workerStatus &&
+        !(
+          workerStatus.status === "waiting" &&
+          workerStatus.reason === "integrating" &&
+          r.eligibility?.status === "excluded"
+        )
+      ) {
+        eligibility = workerStatus;
+      } else {
+        eligibility = r.eligibility;
+      }
+    }
     return {
       ...r,
       conflict: !integrated && r.state === "OPEN" && r.conflict === true,
       preliminary: b ? undefined : r.preliminary,
+      eligibility,
       githubReviewed: r.reviewed,
       reviewed:
         r.reviewed ||
@@ -123,7 +207,6 @@ export function classify(rows: Row[], history: Batch[]) {
       integrated,
       batchId: b?.id,
       batch: b?.pr,
-      batchState: b?.state,
     };
   });
 }
@@ -135,8 +218,10 @@ export function batchSummaries(history: Batch[]) {
     repo: batch.repo,
     started: batch.started,
     state: batch.state,
+    waitingOnPC: waitingOnPC(batch) || undefined,
     attempt: batch.attempt,
     pr: batch.pr,
+    originalBranch: batch.direct?.branch,
     inspected:
       batch.state === "hold" &&
       !batch.pr &&
@@ -146,32 +231,77 @@ export function batchSummaries(history: Batch[]) {
         : undefined,
     previous_pr: batch.previous_pr,
     manual: batch.manual,
+    reassess: batch.astra?.reassess,
+    astra:
+      batch.astra &&
+      (batch.astra.interrupted
+        ? "manual"
+        : (batch.astra.proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
     recovery: batch.recovery,
     message: batch.message,
-    review: batch.review,
+    ciUrl: batch.ciUrl,
+    reason: batch.reason,
+    review: batch.review && {
+      ...batch.review,
+      thresholds: thresholds(batch.selector),
+    },
     verdict: reviewVerdict(batch),
     cli: batch.primaryReviews !== undefined && !batch.cloud,
     cloud: !!batch.cloud,
     integrationSent: !!batch.session,
-    items: batch.items.map((item) => ({
-      pr: item.pr,
-      sha: item.head_sha,
-      files: item.paths.length,
-      classification: item.classification ?? classifyPR(item),
-      failedRun: batch.sourceFailures?.find(
-        (f) => f.pr === item.pr && f.head_sha === item.head_sha,
-      )?.run_id,
-      primary: primarySummary(batch, item.pr),
-    })),
+    items: batch.items.map((item) => {
+      const primary = primarySummary(batch, item.pr);
+      const metadata = item.classification ?? classifyPR(item, batch.selector);
+      const classification =
+        metadata && primary && metadata.level !== "backend"
+          ? { ...metadata, level: primary.tier, reasons: primary.reasons }
+          : metadata;
+      return {
+        pr: item.pr,
+        parentBatch: item.queuedReview?.parent,
+        sha: item.head_sha,
+        finalSha:
+          batch.direct && batch.head !== item.head_sha ? batch.head : undefined,
+        files: item.paths.length,
+        classification,
+        failedRun: batch.sourceFailures?.find(
+          (f) => f.pr === item.pr && f.head_sha === item.head_sha,
+        )?.run_id,
+        primary,
+      };
+    }),
   }));
 }
+export type SyncState = "ok" | "paused" | "error";
+export type SyncStatus = {
+  repo: string;
+  state: SyncState;
+  stamp: string;
+  error: string | null;
+};
+
+export function sanitizeSyncError(error: unknown): string {
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError")
+      return "Tiempo de espera agotado";
+    const http = error.message.match(/^GitHub metrics (\d{3})$/);
+    if (http) return "HTTP " + http[1];
+    if (error.message === "GraphQL metrics unavailable")
+      return "Error de GraphQL";
+    if (error.name === "TypeError") return "Error de red";
+  }
+  return "Error de sincronización";
+}
+
 function primarySummary(batch: Batch, pr: number) {
   const result = batch.primaryReviews?.find((v) => v.pr === pr);
   const job = batch.cloud?.jobs.find((j) => j.pr === pr);
   if (!result && job)
     return {
       model: job.reviewer,
+      tier: primaryTier(job.reasons),
+      thresholds: thresholds(batch.selector),
       reasons: job.reasons,
       verdict:
         batch.state === "awaiting" ? ("pending" as const) : ("manual" as const),
@@ -181,6 +311,8 @@ function primarySummary(batch: Batch, pr: number) {
   // Never expose paths, free-form model output or prompts in the dashboard.
   return {
     model: result.reviewer,
+    tier: primaryTier(result.reasons),
+    thresholds: thresholds(batch.selector),
     reasons: result.reasons,
     verdict: result.verdict,
     validation: result.validation?.verdict,
@@ -188,13 +320,35 @@ function primarySummary(batch: Batch, pr: number) {
 }
 export class Metrics {
   constructor(public db: Database) {
-    db.exec(
-      "CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT)",
-    );
+    db.run(`
+      CREATE TABLE IF NOT EXISTS metrics(repo TEXT,num INTEGER,data TEXT,PRIMARY KEY(repo,num));
+      CREATE INDEX IF NOT EXISTS idx_metrics_repo_updated
+        ON metrics(repo, json_extract(data, '$.updated') DESC);
+      CREATE INDEX IF NOT EXISTS idx_metrics_updated
+        ON metrics(json_extract(data, '$.updated') DESC);
+      CREATE TABLE IF NOT EXISTS fetched(repo TEXT PRIMARY KEY,stamp TEXT);
+      CREATE TABLE IF NOT EXISTS sync_status(repo TEXT PRIMARY KEY,state TEXT NOT NULL,stamp TEXT NOT NULL,error TEXT);
+    `);
   }
   stamps() {
     return this.db
       .query<{ repo: string; stamp: string }, []>("SELECT * FROM fetched")
+      .all();
+  }
+  recordSync(
+    repo: Repo,
+    state: SyncState,
+    stamp = new Date().toISOString(),
+    error: string | null = null,
+  ) {
+    this.db.run(
+      "INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)",
+      [repo, state, stamp, error],
+    );
+  }
+  syncStatuses() {
+    return this.db
+      .query<SyncStatus, []>("SELECT repo,state,stamp,error FROM sync_status")
       .all();
   }
   rows() {
@@ -202,7 +356,48 @@ export class Metrics {
       .query<{ data: string }, []>("SELECT data FROM metrics")
       .all()
       .map((x) => JSON.parse(x.data) as Row)
-      .sort((a, b) => b.updated.localeCompare(a.updated));
+      .sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
+  }
+  pullRows(repo: Repo, num: number) {
+    return this.db
+      .query<{ data: string }, [Repo, number]>(
+        "SELECT data FROM metrics WHERE repo=? AND num=?",
+      )
+      .all(repo, num)
+      .map((x) => JSON.parse(x.data) as Row);
+  }
+  rowsForRepos(repos: Repo[]) {
+    const unique = [...new Set(repos)];
+    if (!unique.length) return [];
+    if (unique.length === 1) {
+      return this.db
+        .query<{ data: string }, [string]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_updated
+           WHERE repo = ?
+           ORDER BY json_extract(data, '$.updated') DESC`,
+        )
+        .all(unique[0])
+        .map((x) => JSON.parse(x.data) as Row);
+    }
+    const qs = unique.map(() => "?").join(",");
+    return this.db
+      .query<{ data: string }, string[]>(
+        `SELECT data FROM metrics INDEXED BY idx_metrics_updated
+         WHERE repo IN (${qs})
+         ORDER BY json_extract(data, '$.updated') DESC`,
+      )
+      .all(...unique)
+      .map((x) => JSON.parse(x.data) as Row);
+  }
+  markMerged(row: Row) {
+    this.markClosed(row, "MERGED");
+  }
+  markClosed(row: Row, state: "CLOSED" | "MERGED" = "CLOSED") {
+    this.db.run(
+      `UPDATE metrics SET data=json_set(data,'$.state',?,'$.updated',?)
+       WHERE repo=? AND num=? AND json_extract(data,'$.sha')=?`,
+      [state, new Date().toISOString(), row.repo, row.num, row.sha],
+    );
   }
   async sync(
     repo: Repo,
@@ -210,12 +405,19 @@ export class Metrics {
     stopped: (r: Repo) => boolean = () => false,
   ) {
     const prev = this.stamps().find((x) => x.repo === repo)?.stamp;
+    const cutoff = prev ? Date.parse(prev) - 300000 : null;
+    const first = prev ? 10 : 50;
     const start = new Date().toISOString();
     let after: string | null = null;
     const pending = new Map<number, any>();
     let openOnly = false;
-    for (;;) {
-      if (stopped(repo)) return;
+    const pauseIfStopped = () => {
+      if (!stopped(repo)) return false;
+      // Pausing is an overlay. Keep the last real attempt and its outcome.
+      console.log("Dashboard sync paused", repo);
+      return true;
+    };
+    const graphql = async (document: string, variables: object) => {
       const res: Response = await request("https://api.github.com/graphql", {
         method: "POST",
         headers: {
@@ -223,68 +425,142 @@ export class Metrics {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          query: query(openOnly),
-          variables: { repo: slug(repo), after },
+          query: document,
+          variables: { repo: slug(repo), ...variables },
         }),
         redirect: "error",
         signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw Error("GitHub metrics " + res.status);
       const json = await res.json();
-      if (json.errors?.length) throw Error("GraphQL metrics unavailable");
-      const { nodes, pageInfo } = json.data.repository.pullRequests;
-      for (const p of nodes)
-        if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
-          pending.set(p.number, p);
-      after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
-      if (
-        !openOnly &&
-        after &&
-        prev &&
-        nodes.length &&
-        Date.parse(nodes.at(-1).updatedAt) < Date.parse(prev) - 300000
-      ) {
-        // A change to the base can introduce or resolve a conflict without
-        // touching the source PR's updatedAt. Refresh older open PRs too.
-        const open = this.db
-          .query<{ num: number }, [Repo]>(
-            "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
-          )
-          .all(repo);
-        if (open.every((r) => pending.has(r.num))) break;
-        openOnly = true;
-        after = null;
-        continue;
+      if (json.errors?.length || !json.data?.repository)
+        throw Error("GraphQL metrics unavailable");
+      return json.data.repository;
+    };
+    try {
+      for (;;) {
+        if (pauseIfStopped()) return;
+        const {
+          nodes,
+          pageInfo,
+        }: {
+          nodes: any[];
+          pageInfo: { hasNextPage: boolean; endCursor: string | null };
+        } = (
+          await graphql(query(openOnly), {
+            first: openOnly ? 50 : first,
+            after,
+          })
+        ).pullRequests;
+        let stale = false;
+        for (const p of nodes) {
+          if (!openOnly && cutoff !== null) {
+            const updated = Date.parse(p.updatedAt);
+            if (Number.isFinite(updated) && updated < cutoff) {
+              stale = true;
+              break;
+            }
+          }
+          if (!p.isCrossRepository && p.headRefName.startsWith("stitch/"))
+            pending.set(p.number, p);
+        }
+        after = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+        if (!openOnly && stale) {
+          // A change to the base can introduce or resolve a conflict without
+          // touching the source PR's updatedAt. Refresh older open PRs too.
+          const open = this.db
+            .query<{ num: number }, [Repo]>(
+              "SELECT num FROM metrics WHERE repo=? AND json_extract(data,'$.state')='OPEN'",
+            )
+            .all(repo);
+          if (open.every((r) => pending.has(r.num))) break;
+          openOnly = true;
+          after = null;
+          continue;
+        }
+        if (!after) break;
       }
-      if (!after) break;
-    }
-    const old = this.db.prepare(
-      "SELECT data FROM metrics WHERE repo=? AND num=?",
-    );
-    this.db.transaction(() => {
+      // Fetch the tail only for open, in-scope PRs. Never combine metadata
+      // from different revisions, or treat a truncated list as reviewable.
       for (const p of pending.values()) {
-        const existing = old.get(repo, p.number) as { data: string } | null;
-        const row = summarize(
-          p,
-          repo,
-          existing ? JSON.parse(existing.data) : undefined,
-        );
-        this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
-          repo,
-          p.number,
-          JSON.stringify(row),
-        ]);
+        const files = p.files;
+        if (p.state !== "OPEN" || !files || files.totalCount > maxSourceFiles)
+          continue;
+        let page = files.pageInfo;
+        while (
+          page?.hasNextPage &&
+          page.endCursor &&
+          files.nodes.length < files.totalCount
+        ) {
+          if (pauseIfStopped()) return;
+          const { pullRequest: next } = await graphql(moreFiles, {
+            num: p.number,
+            cursor: page.endCursor,
+          });
+          if (
+            !next ||
+            next.headRefOid !== p.headRefOid ||
+            next.baseRefOid !== p.baseRefOid ||
+            next.files?.totalCount !== files.totalCount ||
+            !next.files.nodes?.length
+          )
+            break;
+          files.nodes.push(...next.files.nodes);
+          page = next.files.pageInfo;
+        }
       }
-      this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
-    })();
-    console.log("Dashboard sync", repo, pending.size);
+      if (pauseIfStopped()) return;
+      const old = this.db.prepare(
+        "SELECT data FROM metrics WHERE repo=? AND num=?",
+      );
+      let written = 0;
+      this.db.transaction(() => {
+        for (const p of pending.values()) {
+          const existing = old.get(repo, p.number) as { data: string } | null;
+          const previous: Row | undefined = existing
+            ? JSON.parse(existing.data)
+            : undefined;
+          // MERGED is terminal. An older sync can finish after the owner's PUT.
+          if (previous?.state === "MERGED" && p.state !== "MERGED") continue;
+          // A confirmed close can also race an older page of open PRs. A
+          // later sync or a newer GitHub event can still report a real reopen.
+          if (
+            previous?.state === "CLOSED" &&
+            p.state === "OPEN" &&
+            Date.parse(previous.updated) >= Date.parse(start) &&
+            Date.parse(p.updatedAt) <= Date.parse(previous.updated)
+          )
+            continue;
+          const row = summarize(p, repo, previous);
+          const next = JSON.stringify(row);
+          if (existing?.data === next) continue;
+          this.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+            repo,
+            p.number,
+            next,
+          ]);
+          written++;
+        }
+        this.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, start]);
+        this.recordSync(repo, "ok", start);
+      })();
+      console.log("Dashboard sync", repo, written);
+    } catch (error) {
+      this.recordSync(
+        repo,
+        "error",
+        new Date().toISOString(),
+        sanitizeSyncError(error),
+      );
+      throw error;
+    }
   }
   async poll(repos: Repo[], stopped: (r: Repo) => boolean = () => false) {
     for (const r of repos)
       try {
         await this.sync(r, fetch, stopped);
-      } catch {
-        console.error("Dashboard sync failed", r);
+      } catch (error) {
+        console.error("Dashboard sync failed", r, sanitizeSyncError(error));
       }
     setTimeout(() => void this.poll(repos, stopped), 300000);
   }

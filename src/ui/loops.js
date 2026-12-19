@@ -53,21 +53,33 @@ function createLoopPanel() {
     $("loop-search").value = "";
   }
 
+  let generation = 0;
+  function invalidate() {
+    generation++;
+    board = loading = undefined;
+    error = "";
+    clearTimeout(timer);
+  }
+
   async function load() {
     if (loading) return loading;
     if (saving || !data.loopRepos.length) return;
     clearTimeout(timer);
+    const request = generation;
     loading = (async () => {
       try {
         const res = await fetch("/dashboard/loops", { cache: "no-store", signal: AbortSignal.timeout(15000) });
         if (res.status === 401) return location.replace("/dashboard");
         if (!res.ok) throw Error();
-        board = await res.json();
+        const fresh = await res.json();
+        if (request !== generation) return;
+        board = fresh;
         error = "";
       } catch {
+        if (request !== generation) return;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
       } finally {
-        loading = undefined;
+        if (request === generation) loading = undefined;
       }
     })();
     return loading;
@@ -88,21 +100,20 @@ function createLoopPanel() {
       saving = send.disabled = true;
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
-      body.set("csrf", data.csrf);
       body.set("revision", rev);
       body.set("confirm", confirm);
       try {
-        const r = await fetch("/dashboard/loops", { method: "POST", body, signal: AbortSignal.timeout(15000) });
-        if (r.status === 403) return location.reload();
-        if (r.status === 409 || r.status === 400) {
+        const r = await postForm("/dashboard/loops", body, {
+          timeoutMs: 15000,
+          staleStatuses: [400, 409],
+        });
+        if (r.reloaded) return;
+        if (r.stale) {
           feedback.textContent =
             "Cambió la selección o la configuración. Cerrá esta ventana y actualizá el panel.";
           return;
         }
-        if (!r.ok) throw Error();
-        const result = await r.json();
-        data.csrf = result.csrf;
-        for (const input of document.querySelectorAll('input[name="csrf"]')) input.value = data.csrf;
+        const result = r.data;
         board = result.board;
         picks.clear();
         if (form.isConnected) $("detail").close();
@@ -129,31 +140,6 @@ function createLoopPanel() {
       }
     };
     return form;
-  }
-
-  function settings() {
-    const limit = Object.assign(el("input"), {
-      type: "number",
-      name: "limit",
-      min: 1,
-      max: 20,
-      required: true,
-      value: board.limit,
-    });
-    const fields = [
-      el("label", "loop-limit flex", "Tareas simultáneas en total", limit),
-      el(
-        "p",
-        "",
-        "El límite se comparte entre los proyectos. Incluye las tareas activas, bloqueadas, en cola de Stitch y sin confirmar. Si lo bajás, las tareas iniciadas continúan.",
-      ),
-      el(
-        "p",
-        "",
-        "Solo se inician las soluciones que confirmes en el panel. La programación propia de Google se mantiene.",
-      ),
-    ];
-    showDetail("Configuración de Loops", submitForm("settings", "settings", fields, "Guardar cambios"));
   }
 
   function confirm(rows) {
@@ -394,9 +380,13 @@ function createLoopPanel() {
     }
     const projects = board.projects.filter(selectedRepo);
     const at = Math.min(...projects.map((p) => p.at));
-    $("stamp").textContent = at && projects.length ? "Stitch actualizado " + ago(at) : "Esperando sincronización";
+    $("stamp").textContent = !projects.length
+      ? "Loops desactivados"
+      : at ? "Stitch actualizado " + ago(at) : "Esperando sincronización";
     $("refresh").classList.toggle("stale-sync", !!error || projects.some((p) => p.error));
-    $("loop-capacity").textContent = "En curso " + board.active + " · Límite global " + board.limit;
+    const queued = board.projects.reduce((n, p) => n + p.tasks.filter(t => t.state === "PENDING").length, 0);
+    data.loopCapacity = { limit: board.limit, revision: board.revision, active: board.active, pending: queued };
+    $("loop-capacity").textContent = board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
     catalog(projects);
     const alerts = projects
       .filter((p) => p.paused || p.error)
@@ -526,6 +516,7 @@ function createLoopPanel() {
     $("loop-page").textContent = page + 1 + " de " + pages;
     $("loop-prev").disabled = page === 0;
     $("loop-next").disabled = page + 1 >= pages;
+    if (!projects.length) return status("Este proyecto no tiene un espacio de trabajo de Stitch configurado.");
     if (!items.length)
       return status(
         pending
@@ -547,7 +538,7 @@ function createLoopPanel() {
     page = 0;
     display();
   };
-  $("loop-settings").onclick = settings;
+  $("loop-settings").onclick = healthDetail;
   $("loop-prev").onclick = () => {
     page--;
     display();
@@ -556,5 +547,5 @@ function createLoopPanel() {
     page++;
     display();
   };
-  return { display, load, reset };
+  return { display, load, reset, invalidate };
 }

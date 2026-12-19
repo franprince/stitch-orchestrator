@@ -19,7 +19,8 @@ type Order = {
   state: "PENDING" | "UNKNOWN" | "ACCEPTED" | "REFUSED" | "SKIPPED" | "SEEN" | "CANCELLED";
 };
 type Settings = { limit: number; revision: number };
-const initial: Settings = { limit: 1, revision: 0 };
+const initial: Settings = { limit: 5, revision: 0 };
+export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
 const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
@@ -45,8 +46,9 @@ export class Loops {
     private api: LoopAPI,
     private stopped: (repo: string) => boolean,
     private metrics?: Metrics,
+    private syncConcurrency = 4,
   ) {
-    db.exec(`
+    db.run(`
       CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_archive (key TEXT PRIMARY KEY, archived INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_orders (
@@ -58,11 +60,26 @@ export class Loops {
     db.run("INSERT OR IGNORE INTO loop_settings VALUES(1,?)", [JSON.stringify(initial)]);
   }
 
-  private settings(): Settings {
+  settings(): Settings {
     const row = this.db
       .query<{ data: string }, []>("SELECT data FROM loop_settings WHERE id=1")
       .get()!;
     return JSON.parse(row.data);
+  }
+
+  capacity() {
+    const { projects, active, ...settings } = this.view(false);
+    const pending = projects.reduce(
+      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length, 0,
+    );
+    return { ...settings, active, pending };
+  }
+
+  // Caller holds the settings transaction and wakes the poller after commit.
+  saveLimit(limit: number, revision: number) {
+    this.db.run("UPDATE loop_settings SET data=? WHERE id=1", [
+      JSON.stringify({ limit, revision: revision + 1 }),
+    ]);
   }
 
   private orders(repo: string, workspace: string): Order[] {
@@ -129,16 +146,38 @@ export class Loops {
     };
   }
 
-  view(withArchive = true) {
+  private allOrders(): Map<string, Order[]> {
+    const grouped = new Map<string, Order[]>();
+    const rows = this.db
+      .query<Omit<Order, "item"> & { item: string }, []>(
+        "SELECT * FROM loop_orders ORDER BY created,rowid",
+      )
+      .all();
+    for (const row of rows) {
+      const key = row.repo + "\0" + row.workspace;
+      const list = grouped.get(key);
+      const order: Order = { ...row, item: JSON.parse(row.item) };
+      if (list) list.push(order);
+      else grouped.set(key, [order]);
+    }
+    return grouped;
+  }
+
+  private snapshot(withArchive = true) {
     const keys = withArchive ? this.archiveKeys() : undefined;
     const settings = this.settings();
+    const grouped = this.allOrders();
+    const pending: Order[] = [];
     const projects = this.repos.map((repo) => {
       const snapshot = this.boards.get(repo);
       const board = snapshot?.board;
       const paused = this.stopped(repo);
       const error = snapshot?.error;
       const ready = !!board && !paused && !error;
-      const orders = board ? this.orders(repo, board.workspace) : [];
+      const orders = board ? (grouped.get(repo + "\0" + board.workspace) ?? []) : [];
+      if (ready) {
+        for (const o of orders) if (o.state === "PENDING") pending.push(o);
+      }
       const all = [
         ...(board?.tasks ?? []),
         ...orders
@@ -176,8 +215,14 @@ export class Loops {
         tasks,
       };
     });
+    pending.sort((a, b) => a.created - b.created);
     const active = projects.reduce((n, p) => n + p.tasks.filter(busy).length, 0);
-    return { projects, active, ...settings };
+    return { projects, active, pending, ...settings };
+  }
+
+  view(withArchive = true) {
+    const { pending: _, ...rest } = this.snapshot(withArchive);
+    return rest;
   }
 
   change(form: URLSearchParams) {
@@ -213,11 +258,9 @@ export class Loops {
         }
         if (action === "settings") {
           const raw = form.get("limit") ?? "";
-          if (!/^([1-9]|1[0-9]|20)$/.test(raw) || form.get("confirm") !== "settings")
+          if (!validLoopLimit(raw) || form.get("confirm") !== "settings")
             return "invalid";
-          this.db.run("UPDATE loop_settings SET data=? WHERE id=1", [
-            JSON.stringify({ limit: Number(raw), revision: revision + 1 }),
-          ]);
+          this.saveLimit(Number(raw), revision);
           return "saved";
         }
         if (action === "cancel") {
@@ -291,18 +334,26 @@ export class Loops {
 
   private async run() {
     // Isolate this poll from the worker's CI and release timers.
-    for (const repo of this.repos) await this.sync(repo);
-    const view = this.view(false);
-    const projects = view.projects.filter((p) => p.ready);
-    const queue = projects
-      .flatMap((p) => this.orders(p.repo, this.boards.get(p.repo)!.board.workspace))
-      .filter((o) => o.state === "PENDING")
-      .sort((a, b) => a.created - b.created);
-    for (const order of queue) {
+    const cap = Math.max(1, Math.min(4, Math.floor(this.syncConcurrency)));
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(cap, this.repos.length) }, async () => {
+        while (next < this.repos.length) {
+          const repo = this.repos[next++];
+          await this.sync(repo);
+        }
+      }),
+    );
+    const snap = this.snapshot(false);
+    let active = snap.active;
+    let first = true;
+    for (const order of snap.pending) {
       const { repo, item } = order;
       const board = this.boards.get(repo)!.board;
       if (this.stopped(repo) || this.boards.get(repo)!.error) continue;
-      if (this.view(false).active >= this.settings().limit) break;
+      const limitBefore = first ? snap.limit : this.settings().limit;
+      first = false;
+      if (active >= limitBefore) break;
       let valid: boolean;
       try {
         valid = await this.api.check(repo, board, item);
@@ -317,8 +368,7 @@ export class Loops {
         board.solutions = board.solutions.filter((s) => !overlaps(s, item));
         continue;
       }
-      const now = this.view(false);
-      if (now.active >= now.limit) break;
+      if (active >= this.settings().limit) break;
       // Commit before the network call. A crash or an ambiguous response must
       // never result in a second POST, even after the process restarts.
       const claimed = this.db.run(
@@ -329,7 +379,9 @@ export class Loops {
       try {
         const task = await this.api.start(repo, board, item);
         board.tasks.unshift(task);
-        this.move(order, busy(task) ? "ACCEPTED" : "SEEN");
+        const taskBusy = busy(task);
+        this.move(order, taskBusy ? "ACCEPTED" : "SEEN");
+        if (taskBusy) active++;
       } catch (err) {
         if (err instanceof Refused) this.move(order, "REFUSED");
         this.boards.get(repo)!.error =

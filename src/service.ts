@@ -1,10 +1,11 @@
 import { GitHubLogin } from "./oauth";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
-import { feedback, workspaceKey } from "./stitch";
+import { initFeedbackTable, sweepFeedback, workspaceKey } from "./stitch";
 import { StitchLoops, ownRepo } from "./loop-api";
 import { Loops } from "./loops";
 import { notifyPolicy } from "./policy";
+import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import {
   prepareRepository,
   projectName,
@@ -15,7 +16,7 @@ import {
 import { mkdirSync } from "node:fs";
 import { Queue, targets, builtins, type Repo } from "./queue";
 import { Worker } from "./worker";
-import { Releases } from "./releases";
+import { Releases, publishing } from "./releases";
 const [cmd, repo, version] = Bun.argv.slice(2);
 const dir = process.env.DATA_DIR || "./data";
 mkdirSync(dir, { recursive: true });
@@ -73,17 +74,23 @@ if (cmd === "release") {
     }),
     batches,
   );
+  const configured = Boolean(process.env.GITHUB_TOKEN && enabled.length);
+  panel.configured = configured;
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
   if (token && panel.login.ready && enabled.length) {
     const projects = [...new Set([...enabled.filter(workspace), ownRepo])];
     panel.loops = new Loops(
-      worker.q.db, projects, new StitchLoops(token, workspace, stopped), stopped, panel.metrics,
+      worker.q.db,
+      projects,
+      new StitchLoops(token, workspace, stopped),
+      stopped,
+      panel.metrics,
     );
     panel.loops.poll();
   }
-  // Background work is independent from the two-minute release/CI cycle.
+  // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
     for (const r of additions) {
@@ -104,17 +111,19 @@ if (cmd === "release") {
           workspace(r),
           token,
         );
-        panel.onboarding[r] = [
-          ready ? "Lotes activos" : "Faltan rutinas de Sonnet u Opus",
-          prepared.get(r) + " PRs redirigidos",
-          delivery === "sent"
-            ? "Stitch informado"
-            : "Revisar conexión de Stitch · " + delivery,
-        ].join(" · ");
+        panel.onboarding[r] = {
+          status: "ok",
+          routinesReady: ready,
+          redirectedPRs: prepared.get(r) ?? 0,
+          policyDelivery: delivery as PolicyDeliveryState,
+        };
       } catch (e) {
-        panel.onboarding[r] =
-          e instanceof Error ? e.message : "Error en el alta";
-        console.warn("Onboarding", r, panel.onboarding[r]);
+        const raw = e instanceof Error ? e.message : "unknown";
+        panel.onboarding[r] = {
+          status: "error",
+          errorCode: classifyOnboardingError(e),
+        };
+        console.warn("Onboarding", r, raw);
       }
     }
     setTimeout(onboard, 600000);
@@ -136,25 +145,16 @@ if (cmd === "release") {
     }
     setTimeout(reconcileBases, 300000);
   }
+  initFeedbackTable(worker.q.db);
   async function sendFeedback() {
-    for (const b of worker
-      .all()
-      .filter((b) => b.state === "done" && enabled.includes(b.repo))) {
-      try {
-        if (stopped(b.repo)) continue;
-        await feedback(worker.q.db, b, workspace(b.repo), token, fetch, () =>
-          stopped(b.repo),
-        );
-      } catch (e) {
-        console.warn(
-          "Stitch feedback",
-          b.repo,
-          b.pr,
-          e instanceof Error ? e.message : "unknown",
-        );
-      }
+    try {
+      await sweepFeedback(worker.q.db, enabled, workspace, token, {
+        request: fetch,
+        stopped,
+      });
+    } finally {
+      setTimeout(sendFeedback, 300000);
     }
-    setTimeout(sendFeedback, 300000);
   }
   if (process.env.GITHUB_TOKEN && additions.length) void onboard();
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
@@ -171,7 +171,10 @@ if (cmd === "release") {
     fetch: (req) =>
       new URL(req.url).pathname.startsWith("/dashboard")
         ? panel.handle(req)
-        : statusResponse(req, panel.lastTick),
+        : statusResponse(req, panel.lastTick, {
+            configured,
+            paused: worker.controls.stopped("*"),
+          }),
   });
   console.log(
     "Batches",
@@ -192,34 +195,47 @@ if (cmd === "release") {
   };
   async function run() {
     running = true;
+    let delay = 120_000;
     try {
-      if (!process.env.GITHUB_TOKEN || !enabled.length) {
+      if (!configured) {
         console.log("Paused: credentials or enabled repositories missing");
+      } else if (worker.controls.stopped("*")) {
+        console.log("Worker tick skipped: global pause active");
       } else {
         await releases.tick(releaseRepos);
-        const publishing = new Set(
-          releases
-            .list()
-            .filter((x) =>
-              ["creating", "checking", "merging"].includes(x.state),
-            )
-            .map((x) => x.repo),
+        const current = releases.listActive();
+        const releasePending = current.some(
+          (x) =>
+            [
+              "queued",
+              "creating",
+              "checking",
+              "merging",
+              "monitoring",
+            ].includes(x.state) &&
+            releaseRepos.includes(x.repo) &&
+            !stopped(x.repo),
+        );
+        const publishingRepos = new Set(
+          current.filter(publishing).map((x) => x.repo),
         );
         await worker.tick(
-          batches.filter((r) => !publishing.has(r)),
+          batches.filter((r) => !publishingRepos.has(r)),
           batches,
         );
-        panel.lastTick = Date.now();
+        if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
+        const budget = worker.budget(batches);
+        delay = worker.delayMs(batches, releasePending, budget);
         console.log(
           "Worker tick complete",
-          JSON.stringify(worker.budget(batches)),
+          JSON.stringify({ ...budget, nextDelayMs: requestedWake ? 0 : delay }),
         );
       }
     } catch (e) {
       console.error(e instanceof Error ? e.message : "worker error");
     } finally {
       running = false;
-      timer = setTimeout(run, requestedWake ? 0 : 120000);
+      timer = setTimeout(run, requestedWake ? 0 : delay);
       requestedWake = false;
     }
   }

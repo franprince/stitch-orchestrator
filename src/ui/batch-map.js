@@ -8,7 +8,8 @@ function latestBatches(history) {
       const key = batch.repo + "/" + pr;
       if (seen.has(key)) return false;
       seen.add(key);
-      return true;
+      // A discarded source must not expose its previous attempt again.
+      return !discardedSource(batch, pr);
     });
     if (items.length)
       rows.push(items.length === batch.items.length ? batch : { ...batch, items });
@@ -16,17 +17,25 @@ function latestBatches(history) {
   return rows;
 }
 
+function discardedSource(batch, pr) {
+  return batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded");
+}
+
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
+  if (b.astra === "manual") return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
+  if (b.reassess === "inspection") return "Reevaluación con Astra y Opus. El candidato requiere inspección antes del merge.";
+  if (b.reassess === "manual") return "Reevaluación con Astra · integración con Opus.";
+  if (b.astra) return "Resolución con Astra · integración con Opus.";
   if (b.cli || b.cloud) return (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
     (b.integrationSent || b.pr || b.inspected ? "Integración con " + reviewModels[b.review.model] + "." : "Elegí un PR para ver su revisión.");
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
   if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
-    const thresholds = { "large-diff": "400 líneas", "many-files": "8 archivos" };
+    const thresholds = { "large-diff": (b.review.thresholds?.lines ?? 400) + " líneas", "many-files": (b.review.thresholds?.files ?? 8) + " archivos" };
     if (reasons.length && reasons.every((r) => Object.hasOwn(thresholds, r)))
-      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + " para pasar a Opus.";
+      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + ". Modelo elegido · " + reviewModels[model];
   }
   if (!reasons.length && model === "sonnet")
     return "Stitch eligió Sonnet porque el lote cumple los criterios de revisión estándar.";
@@ -45,7 +54,7 @@ function mapNode(kind, phase, name, symbol, caption) {
 function batchMap(b) {
   const { ci, merge } = progress(b);
   const ciStatus = {
-    current: "Validando CI",
+    current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
     waiting: "Sin abrir",
     stopped: b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
@@ -56,16 +65,18 @@ function batchMap(b) {
       ? "Integrado"
       : merge === "current"
         ? "Integrando"
+        : b.state === "observing" ? "En observación"
         : b.state === "hold"
           ? "En pausa"
           : b.state === "waiting" ? "En espera"
           : b.state === "recovering" ? "En cola"
-          : b.state === "superseded"
+          : b.state === "superseded" || b.state === "discarded"
             ? "Sin integrar"
             : "Pendiente";
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
   const sources = div("map-sources");
   const wires = join(b.items.length);
+  const verdict = verdictKey(b);
   const diagram = div(
     "map-track",
     sources,
@@ -75,10 +86,10 @@ function batchMap(b) {
       "map-nodes",
       mapNode(
         "review",
-        verdictKey(b),
+        verdict,
         modelName(b) || "Sin registro",
         icon("stitch"),
-        verdicts[verdictKey(b)][0],
+        (verdicts[verdict] || verdicts.unknown)[0],
       ),
       mapNode("checks", ci, pr, nodeStatus(ci), ciStatus[ci]),
       mapNode("destination", merge, "develop", icon("branch"), destination),
@@ -101,7 +112,7 @@ function batchMap(b) {
       control.setAttribute("aria-pressed", String(i === selected));
     const item = b.items[index];
     if (!item) {
-      const count = b.review ? b.review.lines + (b.review.lines === 1 ? " línea" : " líneas") : "Modelo";
+      const count = b.review ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas") : "Modelo";
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }
@@ -120,10 +131,11 @@ function batchMap(b) {
   }
   b.items.forEach((item, i) => {
     const { changed, label } = sourceLabel(b, item);
-    const level = levels[item.classification?.level || "unknown"][0];
+    const levelKey = item.classification?.level;
+    const level = (Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown)[0];
     const size = item.classification
-      ? item.classification.lines + (item.classification.lines === 1 ? " línea" : " líneas")
-      : item.files + (item.files === 1 ? " archivo" : " archivos");
+      ? item.classification.lines + " " + plural(item.classification.lines, "línea", "líneas")
+      : item.files + " " + plural(item.files, "archivo", "archivos");
     const control = button(
       "map-pr" + (changed ? " stale" : ""),
       "Seguir PR #" + item.pr + " · " + label + " · " + level + " · " + size,

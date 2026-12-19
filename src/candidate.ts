@@ -1,14 +1,39 @@
 import type { API } from "./github";
-import { maxBatchLines } from "./batch-limits";
+import type { PreviousPC } from "./ci";
+import {
+  filePageSize,
+  maxAutoMergeLines,
+  maxBatchLines,
+  maxSourceFiles,
+} from "./batch-limits";
+import {
+  allowed,
+  evaluateEligibility,
+  reviewable,
+  type EligibilityStatus,
+} from "./eligibility";
 import { fullName as name, type Repo } from "./queue";
 import { backendPath, inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
+import type { Batch } from "./worker";
+import { matchesUIEdit, reviewedEdits, unchangedUIBase } from "./reviewed-ui";
+
+export { allowed, reviewable };
 
 export type Item = ReviewInput & {
   pr: number;
   head_sha: string;
+  branch?: string;
+  // In a mixed batch, each queued PR has its own claim and CI history.
+  queuedReview?: { manual: boolean; parent?: string; previousPC?: PreviousPC };
   classification?: ReturnType<typeof classifyPR>;
 };
+export function includesRevision(b: Batch, pr: number, sha: string) {
+  return (
+    (b.direct !== undefined && b.pr === pr && b.head === sha) ||
+    b.items.some((i) => i.pr === pr && i.head_sha === sha)
+  );
+}
 export function eligible(p: any, r: Repo, sha: string) {
   return (
     p.state === "open" &&
@@ -19,43 +44,124 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.sha === sha
   );
 }
-export function reviewable(path: string, repo?: Repo) {
-  // This component renders a practice progress bar, not a login session.
+
+type Exclusion = { status: "sensitive" | "waiting"; reason: string };
+export type SourceScope =
+  | Exclusion
+  | { status: "ok"; reason?: never }
+  | { status: "inspection"; reason: string };
+
+function sizeLimit(count: number, lines: number): Exclusion | undefined {
   if (
-    repo === "nihongo-renshuu" &&
-    path === "src/components/game/session-progress.tsx"
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    !Number.isSafeInteger(lines) ||
+    lines < 0
   )
-    return true;
-  if (backendPath(path) && !repo) return false;
-  if (
-    /database|backup|restore/i.test(path) &&
-    !/^src\/server\/(database|importer\/backup)\.ts$/.test(path)
-  )
-    return false;
-  if (
-    (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
-    repo !== "brave-video-downloader"
-  )
-    return false;
-  return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
-      path,
-    ) &&
-    !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
-      path,
-    )
-  );
+    return { status: "waiting", reason: "Faltan datos del cambio en GitHub." };
+  if (count > maxSourceFiles)
+    return {
+      status: "waiting",
+      reason: `Cambia ${count} archivos. El máximo por PR es ${maxSourceFiles}.`,
+    };
+  if (lines > maxBatchLines)
+    return {
+      status: "waiting",
+      reason: `Cambia ${lines} líneas. El máximo por lote es ${maxBatchLines}.`,
+    };
 }
-export function allowed(path: string, repo?: Repo) {
-  return reviewable(path, repo) && !/database|backup|restore/i.test(path);
+
+// Describe the restriction without putting repository paths in metrics.
+function protectedReason(path: string) {
+  if (/^(scripts|\.github)\//.test(path))
+    return "Modifica scripts o flujos de trabajo protegidos.";
+  if (/(^|\/)(auth|oauth|login|sessions?)/i.test(path))
+    return "Modifica archivos protegidos de autenticación o sesión.";
+  if (/(^|\/)admin/i.test(path))
+    return "Modifica un archivo protegido de administración. Requiere inspección.";
+  if (/^specs\//.test(path))
+    return "Modifica una especificación fuera del alcance automático. Requiere inspección.";
+  if (/manifest\.json$/i.test(path))
+    return "Modifica un manifiesto protegido. Requiere inspección.";
+  if (/database|backup|restore/i.test(path))
+    return "Modifica archivos protegidos de datos o copias de seguridad.";
+  if (/package\.json|config\.|\.config\b/i.test(path))
+    return "Modifica la configuración protegida del proyecto.";
+  return "Incluye una ruta o un tipo de archivo fuera del alcance permitido.";
+}
+
+type ChangedFile = {
+  filename: string;
+  previous_filename?: string | boolean;
+  status?: string;
+  sha?: string;
+  patch?: string;
+};
+
+export function reviewedModification(repo: Repo, pr: number, path: string, status?: string) {
+  return status === "modified" && reviewedEdits(repo, pr).some((edit) => edit.path === path);
+}
+
+// Both the REST planner and GraphQL dashboard evaluate this same file list.
+export function sourceScope(
+  repo: Repo,
+  count: number,
+  lines: number,
+  files: ChangedFile[],
+  revision?: Pick<Item, "pr" | "head_sha"> & { metadataOnly?: boolean },
+): SourceScope {
+  const limit = sizeLimit(count, lines);
+  if (limit) return limit;
+  if (
+    !Array.isArray(files) ||
+    files.length !== count ||
+    new Set(files.map((f) => f?.filename)).size !== count
+  )
+    return {
+      status: "waiting",
+      reason: "El listado de archivos de GitHub está incompleto.",
+    };
+  for (const file of files) {
+    if (typeof file?.filename !== "string" || !file.filename)
+      return {
+        status: "sensitive",
+        reason: "GitHub no informó el nombre de un archivo.",
+      };
+    if (file.previous_filename)
+      return {
+        status: "sensitive",
+        reason: "Incluye un archivo renombrado. Separá el cambio de nombre.",
+      };
+    if (reviewable(file.filename, repo)) continue;
+    // GraphQL reports the head and change type. REST must also prove the blob.
+    if (
+      revision &&
+      (revision.metadataOnly
+        ? reviewedModification(repo, revision.pr, file.filename, file.status)
+        : matchesUIEdit(repo, revision, file))
+    )
+      continue;
+    return { status: "sensitive", reason: protectedReason(file.filename) };
+  }
+  const paths = files.map((f) => f.filename);
+  if (inspectionOnly({ paths, lines }))
+    return {
+      status: "inspection",
+      reason:
+        lines > maxAutoMergeLines
+          ? `Cambia ${lines} líneas con backend. Supera el límite de ${maxAutoMergeLines}. Revisión individual e inspección antes del merge.`
+          : "Cambio de datos. Revisión individual e inspección antes del merge.",
+    };
+  return { status: "ok" };
 }
 
 type Inspection =
-  | { item: Item & { lines: number } }
+  | { item: Item & { lines: number }; eligibility?: never }
   | {
       item?: never;
       status: "sensitive" | "waiting" | "skipped";
       reason: string;
+      eligibility?: EligibilityStatus;
     };
 // New work and recovered work must pass the same scope and size checks.
 // Recovery reads the latest revision instead of trusting the old job record.
@@ -77,46 +183,105 @@ export async function inspectSource(
       reason: "El PR no está listo para develop.",
     };
   const lines = p.additions + p.deletions;
-  if (
-    !Number.isSafeInteger(p.changed_files) ||
-    p.changed_files < 1 ||
-    p.changed_files > 30 ||
-    !Number.isSafeInteger(lines) ||
-    lines < 0 ||
-    lines > maxBatchLines
-  )
+  const limit = sizeLimit(p.changed_files, lines);
+  if (limit)
     return {
-      status: "waiting",
-      reason: "El cambio excede los límites de revisión.",
+      ...limit,
+      eligibility: evaluateEligibility({
+        repo: r,
+        fileCount: p.changed_files,
+        lines,
+        complete: false,
+        source: "worker",
+      }),
     };
-  const files = await api("pulls/" + pr + "/files?per_page=100");
-  if (!Array.isArray(files) || files.length !== p.changed_files)
-    return {
-      status: "waiting",
-      reason: "El listado de archivos está incompleto.",
-    };
-  if (
-    files.some(
-      (f) =>
-        typeof f.filename !== "string" ||
-        !reviewable(f.filename, r) ||
-        f.previous_filename,
+  const path = "pulls/" + pr + "/files?per_page=" + filePageSize;
+  const files: ChangedFile[] = [];
+  for (let start = 0; start < p.changed_files; start += filePageSize) {
+    const page = await api(
+      start ? path + "&page=" + (start / filePageSize + 1) : path,
+    );
+    if (
+      !Array.isArray(page) ||
+      page.length !== Math.min(filePageSize, p.changed_files - start)
     )
-  )
+      return {
+        status: "waiting",
+        reason: "El listado de archivos de GitHub está incompleto.",
+        eligibility: {
+          status: "waiting",
+          reason: "incomplete-files",
+          source: "worker",
+        },
+      };
+    files.push(...page);
+  }
+  if (p.changed_files > filePageSize) {
+    const current = await api("pulls/" + pr);
+    if (
+      !eligible(current, r, sha) ||
+      current.base.sha !== p.base.sha ||
+      current.head.ref !== p.head.ref ||
+      current.changed_files !== p.changed_files
+    )
+      return {
+        status: "waiting",
+        reason: "El PR cambió mientras se consultaban los archivos.",
+      };
+  }
+  const revision = { pr, head_sha: sha };
+  const scope = sourceScope(r, p.changed_files, lines, files, revision);
+  if (scope.status === "waiting" || scope.status === "sensitive") {
+    const validFiles =
+      Array.isArray(files) &&
+      files.length === p.changed_files &&
+      new Set(files.map((f) => f?.filename)).size === p.changed_files &&
+      files.every((f) => typeof f?.filename === "string" && f.filename);
+    return {
+      ...scope,
+      eligibility: validFiles
+        ? evaluateEligibility({
+            repo: r,
+            fileCount: p.changed_files,
+            lines,
+            files: files.map((f) => ({
+              path: f.filename,
+              renamed: Boolean(f.previous_filename),
+              reviewedEdit: matchesUIEdit(r, revision, f),
+            })),
+            complete: true,
+            source: "worker",
+          })
+        : {
+            status: "waiting",
+            reason: "incomplete-files",
+            source: "worker",
+          },
+    };
+  }
+  const paths: string[] = files.map((f) => f.filename);
+  if (!(await unchangedUIBase(api, r, { pr, paths }, p.base.sha)))
     return {
       status: "sensitive",
-      reason: "Hay rutas protegidas o renombradas.",
-    };
-  const paths: string[] = files.map((f) => f.filename);
-  if (lines > 1250 && !paths.some(backendPath))
-    return {
-      status: "waiting",
-      reason: "El cambio excede el límite de líneas.",
+      reason:
+        "Cambió el archivo revisado en develop. Requiere otra inspección.",
+      eligibility: evaluateEligibility({
+        repo: r,
+        fileCount: p.changed_files,
+        lines,
+        files: files.map((f) => ({
+          path: f.filename,
+          renamed: Boolean(f.previous_filename),
+        })),
+        complete: true,
+        source: "worker",
+      }),
     };
   return {
     item: {
       pr,
       head_sha: sha,
+      branch: p.head.ref,
       paths,
       lines,
       conflict: p.mergeable === false || p.mergeable_state === "dirty",
@@ -127,11 +292,4 @@ export async function inspectSource(
   };
 }
 
-export async function changesRequested(api: API, pr: number) {
-  const reviews = await api("pulls/" + pr + "/reviews?per_page=100");
-  return (
-    !Array.isArray(reviews) ||
-    reviews.length >= 100 ||
-    reviews.some((x) => x.state === "CHANGES_REQUESTED")
-  );
-}
+export { changesRequested } from "./github";
