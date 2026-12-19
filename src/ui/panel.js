@@ -1302,14 +1302,9 @@ async function fetchListPage(url, signal, options) {
     options?.conditional && url === lastListUrl && lastListData
       ? listEtags.get(lastListData)
       : null;
-  const fetchOpts = etag
-    ? { cache: "no-store", signal, headers: { "If-None-Match": etag } }
-    : { cache: "no-store", signal };
-  const res = await fetch(url, fetchOpts);
-  if (res.status === 401) {
-    location.replace("/dashboard");
-    return null;
-  }
+  const fetchOpts = etag ? { signal, headers: { "If-None-Match": etag } } : { signal };
+  const res = await fetchDashboard(url, fetchOpts);
+  if (!res) return null;
   if (res.status === 304) return NOT_MODIFIED;
   if (!res.ok) throw Error();
   const nextEtag = res.headers?.get?.("etag");
@@ -1424,6 +1419,14 @@ function syncListToolbar(groups, integrated, unassigned) {
     },
   };
 }
+async function fetchDashboard(url, init) {
+  const res = await fetch(url, { ...init, cache: "no-store" });
+  if (res.status === 401) {
+    location.replace("/dashboard");
+    return null;
+  }
+  return res;
+}
 async function displayList(prefetched) {
   const groups = overview() && !loose;
   const integrated = location.hash === integratedHash;
@@ -1522,7 +1525,6 @@ async function displayList(prefetched) {
 let releaseNotesController = null;
 let detailDialog = 0;
 let detailReturnFocus = null;
-let pendingDetailFocus = null;
 function abortReleaseNotes() {
   releaseNotesController?.abort();
   releaseNotesController = null;
@@ -1566,11 +1568,8 @@ function showDetail(title, ...content) {
   detailDialog++;
   abortReleaseNotes();
   if (!$("detail").open) {
-    const activeTarget = captureFocusTarget(document.activeElement);
-    detailReturnFocus =
-      activeTarget || (pendingDetailFocus?.seq === detailSeq ? pendingDetailFocus.target : null);
+    detailReturnFocus = captureFocusTarget(document.activeElement);
   }
-  pendingDetailFocus = null;
   $("detail-content").removeAttribute("aria-busy");
   const heading = el("h2", "", title);
   heading.id = "detail-title";
@@ -1771,35 +1770,18 @@ function renderBatchDetail(detail) {
     const paused = stopped(b.repo);
     const eligibility = b.recoveryEligibility;
     const eligible = !paused && eligibility?.eligible === true;
-    const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
-    closeBtn.onclick = () => $("detail").close();
     if (eligible) {
-      const form = el("form", "modal-footer");
-      form.method = "post";
-      form.action = "/dashboard/batch-recover";
-      for (const [name, value] of [
-        ["csrf", data.csrf],
-        ["id", b.id],
-      ]) {
-        form.append(Object.assign(el("input"), { type: "hidden", name, value }));
-      }
-      const retryBtn = Object.assign(el("button", "btn primary", "Reintentar lote"), {
-        type: "submit",
-      });
-      form.onsubmit = (event) => {
-        event.preventDefault();
-        void submitMutation(form, event.submitter || retryBtn, "recover");
-      };
-      form.append(
-        div("dialog-actions flex", closeBtn, retryBtn),
-        el(
-          "p",
-          "footer-hint",
-          "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
-        ),
+      content.push(
+        modalRetryForm({
+          kind: "recover",
+          fields: [["id", b.id]],
+          label: "Reintentar lote",
+          hint: "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
+        }),
       );
-      content.push(form);
     } else {
+      const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
+      closeBtn.onclick = () => $("detail").close();
       const hintText = paused
         ? "El proyecto está en pausa. Reanudalo para reintentar el lote."
         : eligibility?.reason ||
@@ -1815,54 +1797,75 @@ function renderBatchDetail(detail) {
   }
   showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
 }
+function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
+  const form = el("form", "modal-footer");
+  form.method = "post";
+  form.action = kind === "recover" ? "/dashboard/batch-recover" : "/dashboard/release";
+  for (const [name, value] of [["csrf", data.csrf], ...fields]) {
+    form.append(Object.assign(el("input"), { type: "hidden", name, value }));
+  }
+  const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
+  closeBtn.onclick = () => $("detail").close();
+  const retryBtn = Object.assign(el("button", "btn primary", label), {
+    type: "submit",
+    disabled: !!disabled,
+  });
+  if (title) retryBtn.title = title;
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    void submitMutation(form, event.submitter || retryBtn, kind);
+  };
+  form.append(
+    div("dialog-actions flex", closeBtn, retryBtn),
+    el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
+  );
+  return form;
+}
+async function fetchDetail(url, onSuccess, onError) {
+  if (detailAbort) detailAbort.abort();
+  const controller = new AbortController();
+  detailAbort = controller;
+  const seq = ++detailSeq;
+  let detail = null;
+  try {
+    const res = await fetchDashboard(url, { signal: controller.signal });
+    if (!res) return;
+    if (!res.ok) throw Error();
+    detail = await res.json();
+  } catch (err) {
+    if (err?.name === "AbortError" || seq !== detailSeq) return;
+    onError(err);
+    return;
+  } finally {
+    if (detailAbort === controller) detailAbort = null;
+    if (!detailAbort) $("detail-content").removeAttribute("aria-busy");
+  }
+  if (seq === detailSeq) onSuccess(detail);
+}
 async function batchDetail(batchOrId) {
   const id = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
   const title =
     typeof batchOrId === "object" && batchOrId?.started
       ? "Lote " + id.slice(0, 7) + " · " + ago(batchOrId.started)
       : "Lote " + id.slice(0, 7);
-  if (detailAbort) detailAbort.abort();
-  const controller = new AbortController();
-  detailAbort = controller;
-  const seq = ++detailSeq;
-  if (!$("detail").open) {
-    pendingDetailFocus = { seq, target: captureFocusTarget(document.activeElement) };
-  }
   showDetail(
     title,
     div("detail-loading flex", span("spinner"), span("", "Cargando detalle del lote…")),
   );
   $("detail-content").setAttribute("aria-busy", "true");
-  let detail = null;
-  try {
-    const res = await fetch("/dashboard/batch?" + new URLSearchParams({ id }), {
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    if (res.status === 401) {
-      location.replace("/dashboard");
-      return;
+  const render = (detail) => {
+    try {
+      renderBatchDetail(detail);
+    } catch {
+      showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo mostrar el detalle del lote."));
     }
-    if (!res.ok) throw Error();
-    detail = await res.json();
-  } catch (err) {
-    if (err?.name === "AbortError" || seq !== detailSeq) return;
-    if (typeof batchOrId === "object" && batchOrId?.items) {
-      detail = { batch: batchOrId, recoveryNext: {} };
-    } else {
+  };
+  await fetchDetail("/dashboard/batch?" + new URLSearchParams({ id }), render, () => {
+    if (typeof batchOrId === "object" && batchOrId?.items)
+      render({ batch: batchOrId, recoveryNext: {} });
+    else
       showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo cargar el detalle del lote."));
-      return;
-    }
-  } finally {
-    if (detailAbort === controller) detailAbort = null;
-    if (!detailAbort) $("detail-content").removeAttribute("aria-busy");
-  }
-  if (seq !== detailSeq || !detail) return;
-  try {
-    renderBatchDetail(detail);
-  } catch {
-    showDetail("Lote " + id.slice(0, 7), el("p", "", "No se pudo mostrar el detalle del lote."));
-  }
+  });
 }
 function ciRetryButton(b) {
   const label = "Reintentar CI";
@@ -2384,35 +2387,18 @@ function renderPRDetail(detail) {
   showDetail(r.repo + " #" + r.num, ...content);
 }
 async function prDetail(r) {
-  if (detailAbort) detailAbort.abort();
-  const controller = new AbortController();
-  detailAbort = controller;
-  const seq = ++detailSeq;
   showDetail(
     r.repo + " #" + r.num,
     div("detail-loading flex", span("spinner"), span("", "Cargando detalle del PR…")),
   );
   $("detail-content").setAttribute("aria-busy", "true");
-  try {
-    const res = await fetch(
-      "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
-      { cache: "no-store", signal: controller.signal },
-    );
-    if (res.status === 401) {
-      location.replace("/dashboard");
-      return;
-    }
-    if (!res.ok) throw Error();
-    const detail = await res.json();
-    if (seq !== detailSeq) return;
-    renderPRDetail(detail);
-  } catch (err) {
-    if (err?.name === "AbortError" || seq !== detailSeq) return;
-    renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
-  } finally {
-    if (detailAbort === controller) detailAbort = null;
-    if (!detailAbort) $("detail-content").removeAttribute("aria-busy");
-  }
+  await fetchDetail(
+    "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
+    renderPRDetail,
+    () => {
+      renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+    },
+  );
 }
 async function releaseNotes(x, target) {
   abortReleaseNotes();
@@ -2554,41 +2540,31 @@ function releaseDetail(x) {
     const latest = data.releases.find((r) => r.repo === x.repo);
     const busy =
       latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
-    const form = el("form", "modal-footer");
-    form.method = "post";
-    form.action = "/dashboard/release";
-    for (const [name, value] of [
-      ["csrf", data.csrf],
-      ["repo", x.repo],
-      ["confirm", x.repo],
-    ]) {
-      form.append(Object.assign(el("input"), { type: "hidden", name, value }));
-    }
-    const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
-    closeBtn.onclick = () => $("detail").close();
-    const retryBtn = Object.assign(el("button", "btn primary", "Reintentar release"), {
-      type: "submit",
-      disabled: !publishEnabled || paused || !!busy,
-    });
-    if (!publishEnabled) retryBtn.title = "Releases no habilitadas";
-    else if (paused) retryBtn.title = "Proyecto en pausa";
-    else if (busy) retryBtn.title = "Ya hay una release en curso";
-    form.onsubmit = (event) => {
-      event.preventDefault();
-      void submitMutation(form, event.submitter || retryBtn, "release");
-    };
-    const hintText = !publishEnabled
-      ? "Las releases no están habilitadas para este proyecto."
-      : paused
-        ? "El proyecto está en pausa. Reanudalo para reintentar la release."
-        : busy
-          ? "Ya hay una release en curso para " + x.repo + "."
-          : "Encola una nueva release manual desde develop hacia main.";
-    form.append(
-      div("dialog-actions flex", closeBtn, retryBtn),
-      el("p", "footer-hint" + (!publishEnabled || paused || busy ? " orange" : ""), hintText),
+    content.push(
+      modalRetryForm({
+        kind: "release",
+        fields: [
+          ["repo", x.repo],
+          ["confirm", x.repo],
+        ],
+        label: "Reintentar release",
+        disabled: !publishEnabled || paused || !!busy,
+        title: !publishEnabled
+          ? "Releases no habilitadas"
+          : paused
+            ? "Proyecto en pausa"
+            : busy
+              ? "Ya hay una release en curso"
+              : "",
+        hint: !publishEnabled
+          ? "Las releases no están habilitadas para este proyecto."
+          : paused
+            ? "El proyecto está en pausa. Reanudalo para reintentar la release."
+            : busy
+              ? "Ya hay una release en curso para " + x.repo + "."
+              : "Encola una nueva release manual desde develop hacia main.",
+      }),
     );
-    content.push(form);
   }
   let notes = null;
   if (x.pr && x.main && x.sha) {
@@ -3569,16 +3545,15 @@ async function refresh() {
     const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
     const dataFetchOpts = dataEtag
-      ? { cache: "no-store", signal, headers: { "If-None-Match": dataEtag } }
-      : { cache: "no-store", signal };
+      ? { signal, headers: { "If-None-Match": dataEtag } }
+      : { signal };
     const [res, prefetchedData] = await Promise.all([
-      fetch("/dashboard/data", dataFetchOpts),
+      fetchDashboard("/dashboard/data", dataFetchOpts),
       needList
         ? fetchListPage(listUrl, signal, { conditional: canCondList })
         : Promise.resolve(undefined),
     ]);
-    if (res.status === 401 || (needList && prefetchedData === null)) {
-      location.replace("/dashboard");
+    if (!res || (needList && prefetchedData === null)) {
       return;
     }
     const dataNotModified = res.status === 304;

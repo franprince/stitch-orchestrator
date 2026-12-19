@@ -94,11 +94,10 @@ function createLoopPanel() {
     const request = generation;
     loading = (async () => {
       try {
-        const res = await fetch("/dashboard/loops", {
-          cache: "no-store",
+        const res = await fetchDashboard("/dashboard/loops", {
           signal: AbortSignal.timeout(15000),
         });
-        if (res.status === 401) return location.replace("/dashboard");
+        if (!res) return;
         if (!res.ok) throw Error();
         const fresh = await res.json();
         if (request !== generation) return;
