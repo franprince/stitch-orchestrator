@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { maxBatchLines } from "./batch-limits";
-import { applyConflict, prepareConflict } from "./conflict-merge";
+import { readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { inspectConcurrency, maxBatchLines } from "./batch-limits";
+import { applyConflict, ConflictError, prepareConflict } from "./conflict-merge";
 import { type Conflict, ConflictModels } from "./conflict-model";
 import { blobLimit } from "./equivalence";
 import { type API, conflictAPI } from "./github";
@@ -415,5 +417,234 @@ test("the manual client cannot merge, force-push, or target anything except the 
   } finally {
     if (previous === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = previous;
+  }
+});
+
+function setupMultiFile(
+  count: number,
+  options?: {
+    payloadBytes?: number;
+    blobDelay?: (fileIndex: number, sha: string) => number;
+    alterFile?: (
+      fileIndex: number,
+      contents: { ancestor: string; pr: string; develop: string },
+    ) => { ancestor: string; pr: string; develop: string };
+  },
+) {
+  const blobs = new Map<string, object>();
+  const shaToFile = new Map<string, number>();
+  const line = "x".repeat(79) + "\n";
+  const pad = options?.payloadBytes
+    ? line.repeat(Math.max(1, Math.floor(options.payloadBytes / 80)))
+    : "";
+  function blob(content: string, fileIndex?: number) {
+    const size = Buffer.byteLength(content);
+    const h = createHash("sha1")
+      .update("blob " + size + "\0" + content)
+      .digest("hex");
+    blobs.set(h, {
+      sha: h,
+      size,
+      encoding: "base64",
+      content: Buffer.from(content).toString("base64"),
+    });
+    if (fileIndex !== undefined) shaToFile.set(h, fileIndex);
+    return { sha: h, size };
+  }
+  const cleanOriginal = entry("src/clean.ts", blob("clean-base\n").sha);
+  const cleanHead = entry("src/clean.ts", blob("clean-pr\n").sha);
+  const identicalBase = entry("src/identical.ts", blob("same-base\n").sha);
+  const identicalBoth = entry("src/identical.ts", blob("same-both\n").sha);
+
+  const forkEntries: (ReturnType<typeof entry> & { size?: number })[] = [
+    cleanOriginal,
+    identicalBase,
+  ];
+  const headEntries: (ReturnType<typeof entry> & { size?: number })[] = [cleanHead, identicalBoth];
+  const baseEntries: (ReturnType<typeof entry> & { size?: number })[] = [
+    cleanOriginal,
+    identicalBoth,
+  ];
+  const files: { filename: string; additions: number; deletions: number }[] = [
+    { filename: "src/clean.ts", additions: 1, deletions: 1 },
+    { filename: "src/identical.ts", additions: 1, deletions: 1 },
+  ];
+  const conflictPaths: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const p = `src/file-${String(i).padStart(2, "0")}.ts`;
+    conflictPaths.push(p);
+    const raw = {
+      ancestor: `head-${i}\n${pad}base-${i}\nend\n`,
+      pr: `head-${i}\n${pad}pr-${i}\nend\n`,
+      develop: `head-${i}\n${pad}dev-${i}\nend\n`,
+    };
+    const contents = options?.alterFile ? options.alterFile(i, raw) : raw;
+    const a = blob(contents.ancestor, i);
+    const b = blob(contents.pr, i);
+    const c = blob(contents.develop, i);
+    forkEntries.push({ ...entry(p, a.sha), size: a.size });
+    headEntries.push({ ...entry(p, b.sha), size: b.size });
+    baseEntries.push({ ...entry(p, c.sha), size: c.size });
+    files.push({ filename: p, additions: 1, deletions: 1 });
+  }
+  const trees: Record<string, (ReturnType<typeof entry> & { size?: number })[]> = {
+    [fork]: forkEntries,
+    [sha]: headEntries,
+    [base]: baseEntries,
+  };
+  const pull = {
+    number: 18,
+    state: "open",
+    draft: false,
+    merged: false,
+    auto_merge: null,
+    mergeable: false,
+    mergeable_state: "dirty",
+    labels: [],
+    head: { sha, ref: branch, repo: { full_name: fullName(ownRepo) } },
+    base: { ref: "develop", sha: base },
+    additions: files.length,
+    deletions: files.length,
+    changed_files: files.length,
+  };
+  const activeByFile = new Map<number, number>();
+  const metrics = {
+    blobCalls: 0,
+    maxActiveFiles: 0,
+    activeBlobs: 0,
+    maxActiveBlobs: 0,
+    fetchedFiles: new Set<number>(),
+    blocks: [] as Conflict[],
+  };
+  const api: API = async (route) => {
+    if (route === "pulls/18") return pull;
+    if (route === "branches/develop") return { name: "develop", commit: { sha: base } };
+    if (route.startsWith("pulls/18/reviews?")) return [];
+    if (route === `compare/${base}...${sha}?per_page=1`)
+      return { base_commit: { sha: base }, merge_base_commit: { sha: fork }, files };
+    if (route.startsWith("git/commits/")) {
+      const id = route.split("/")[2];
+      return { sha: id, tree: { sha: id } };
+    }
+    if (route.startsWith("git/trees/")) {
+      const id = route.split("/")[2].split("?")[0];
+      return { sha: id, tree: trees[id], truncated: false };
+    }
+    if (route.startsWith("git/blobs/")) {
+      metrics.blobCalls++;
+      metrics.maxActiveBlobs = Math.max(metrics.maxActiveBlobs, ++metrics.activeBlobs);
+      const blobSha = route.split("/")[2];
+      const fileIndex = shaToFile.get(blobSha);
+      if (fileIndex !== undefined) {
+        metrics.fetchedFiles.add(fileIndex);
+        activeByFile.set(fileIndex, (activeByFile.get(fileIndex) ?? 0) + 1);
+        if (activeByFile.size > metrics.maxActiveFiles) metrics.maxActiveFiles = activeByFile.size;
+      }
+      try {
+        const delay =
+          fileIndex !== undefined && options?.blobDelay ? options.blobDelay(fileIndex, blobSha) : 0;
+        if (delay > 0) await Bun.sleep(delay);
+        return blobs.get(blobSha);
+      } finally {
+        metrics.activeBlobs--;
+        if (fileIndex !== undefined) {
+          const remaining = (activeByFile.get(fileIndex) ?? 1) - 1;
+          if (remaining <= 0) activeByFile.delete(fileIndex);
+          else activeByFile.set(fileIndex, remaining);
+        }
+      }
+    }
+    throw Error("Unexpected " + route);
+  };
+  const models = new ConflictModels({}, fetch);
+  models.resolve = async (_repo, _family, blocks) => {
+    metrics.blocks = blocks;
+    return {
+      model: "gpt-6-luna",
+      texts: blocks.map((b) => `resolved-${b.id}-${b.path}\n`),
+    };
+  };
+  const prepare = () => prepareConflict(api, target, "luna", models, () => true);
+  return { prepare, metrics, trees, conflictPaths, headEntries, baseEntries };
+}
+
+test("prepareConflict bounds concurrency and preserves deterministic blocks and changes order when readBlob resolves out of order", async () => {
+  const fileCount = inspectConcurrency + 3;
+  // Reverse-staggered delays so later files finish fetching before earlier ones.
+  const { prepare, metrics, conflictPaths } = setupMultiFile(fileCount, {
+    blobDelay: (i) => (fileCount - i) * 6,
+  });
+  const proposal = await prepare();
+  expect(metrics.maxActiveFiles).toBeGreaterThan(1);
+  expect(metrics.maxActiveFiles).toBeLessThanOrEqual(inspectConcurrency);
+  expect(metrics.maxActiveBlobs).toBe(inspectConcurrency);
+  expect(metrics.activeBlobs).toBe(0);
+  expect(metrics.blocks.map((b) => b.id)).toEqual(
+    Array.from({ length: fileCount }, (_, i) => i + 1),
+  );
+  expect(metrics.blocks.map((b) => b.path)).toEqual(conflictPaths);
+  expect(proposal.blocks.map((b) => b.id)).toEqual(
+    Array.from({ length: fileCount }, (_, i) => i + 1),
+  );
+  expect(proposal.blocks.map((b) => b.path)).toEqual(conflictPaths);
+  expect(proposal.changes.map((c) => c.path)).toEqual(["src/clean.ts", ...conflictPaths]);
+});
+
+test("prepareConflict validates modes, delete/modify and blobLimit before fetching any blobs", async () => {
+  const oversized = setupMultiFile(3);
+  oversized.headEntries[oversized.headEntries.length - 1].size = blobLimit + 1;
+  await expect(oversized.prepare()).rejects.toThrow(
+    `src/file-02.ts supera el límite de ${blobLimit / 1024} KiB`,
+  );
+  expect(oversized.metrics.blobCalls).toBe(0);
+
+  const deleted = setupMultiFile(3);
+  deleted.baseEntries.pop();
+  await expect(deleted.prepare()).rejects.toThrow("src/file-02.ts se eliminó en develop");
+  expect(deleted.metrics.blobCalls).toBe(0);
+
+  const badMode = setupMultiFile(3);
+  badMode.headEntries[badMode.headEntries.length - 1].mode = "100755";
+  await expect(badMode.prepare()).rejects.toThrow(
+    "No se pudo verificar src/file-02.ts como archivo regular sin permisos de ejecución.",
+  );
+  expect(badMode.metrics.blobCalls).toBe(0);
+});
+
+test("concurrent ConflictError rejections clean up temporary directories and stop scheduling remaining files", async () => {
+  const before = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("stitch-merge-")));
+  const { prepare, metrics } = setupMultiFile(inspectConcurrency + 3, {
+    blobDelay: (i) => (i === 1 ? 2 : 25),
+    alterFile: (i, contents) =>
+      i === 1 ? { ...contents, pr: "<<<<<<< pr\ninjected\n" } : contents,
+  });
+  let caught: unknown;
+  try {
+    await prepare();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ConflictError);
+  expect((caught as Error).message).toContain(
+    "src/file-01.ts ya contiene marcadores de conflicto.",
+  );
+  // Files beyond the initial concurrency wave must not be started after the failure.
+  expect(metrics.fetchedFiles.has(inspectConcurrency + 2)).toBe(false);
+  const after = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("stitch-merge-")));
+  expect([...after].filter((n) => !before.has(n))).toEqual([]);
+});
+
+test("async filesystem merge keeps the event loop responsive during multi-file preparation", async () => {
+  const { prepare } = setupMultiFile(8, { payloadBytes: 64 * 1024 });
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks++;
+  }, 5);
+  try {
+    const proposal = await prepare();
+    expect(proposal.blocks).toHaveLength(8);
+    expect(ticks).toBeGreaterThan(0);
+  } finally {
+    clearInterval(timer);
   }
 });

@@ -6,6 +6,7 @@ export const uiText = (
     | "common.css"
     | "panel.css"
     | "panel.js"
+    | "classification.js"
     | "batch-map.css"
     | "batch-map.js"
     | "loops.css"

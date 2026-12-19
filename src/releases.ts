@@ -1,5 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { actionsGate, actionsRunUrl, type GateResult, missingJobs, workflows } from "./ci";
+import {
+  actionsGate,
+  actionsRunUrl,
+  failingJobs,
+  type GateResult,
+  missingJobs,
+  workflows,
+} from "./ci";
 import { type API, changesRequested, github } from "./github";
 import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
@@ -98,16 +105,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   if (failedRun) {
     const wf = failedRun.path?.replace(/^\.github\/workflows\//, "") || "Actions";
     const runUrl = actionsRunUrl(x.repo, failedRun);
-    let failing: string[] = [];
-    if (failedRun.id) {
-      try {
-        const jobs = await api("actions/runs/" + failedRun.id + "/jobs?per_page=100");
-        failing = (jobs?.jobs ?? [])
-          .filter((j: any) => ["failure", "cancelled", "timed_out"].includes(j.conclusion))
-          .map((j: any) => j.name)
-          .filter((n: any) => typeof n === "string" && n);
-      } catch {}
-    }
+    const failing = await failingJobs(api, failedRun.id, ["failure", "cancelled", "timed_out"]);
     const reason: ReleaseReason = {
       code: "production_workflow_failed",
       params: {
@@ -219,6 +217,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
     };
     return {
       state: "failed",
+      runUrl,
       detail: formatReleaseReason({ state: "failed", reason }),
       ...(technicalDetail ? { technicalDetail } : {}),
       reason,
