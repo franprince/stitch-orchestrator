@@ -1,10 +1,11 @@
 import { thresholds, primaryTier } from "./review-model";
 import { classifyPR, rejectionLabel, reviewVerdict } from "./review-report";
+import { evaluateEligibility, type EligibilityStatus } from "./eligibility";
 import { codexBot, codexSummary } from "./github-review";
 import type { Database } from "bun:sqlite";
 import { slug, type Repo } from "./queue";
 import type { Batch } from "./worker";
-import { sourceScope, type SourceScope } from "./candidate";
+import { reviewedModification, sourceScope, type SourceScope } from "./candidate";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { waitingOnPC } from "./pc-ci";
 
@@ -41,6 +42,7 @@ export type Row = {
     | "CHANGES_REQUESTED"
     | ReturnType<typeof codexSummary>;
   preliminary?: ReturnType<typeof classifyPR>;
+  eligibility?: EligibilityStatus;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
   modified: boolean;
   rejected: boolean;
@@ -60,6 +62,35 @@ function preliminary(p: any) {
     paths: files.map((f) => f.path),
     conflict: p.mergeable === "CONFLICTING",
     incomplete: files.some((f) => f.changeType === "DELETED"),
+  });
+}
+
+function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefined {
+  const fileCount = p.files?.totalCount;
+  const lines =
+    typeof p.additions === "number" && typeof p.deletions === "number"
+      ? p.additions + p.deletions
+      : NaN;
+  if (!Number.isSafeInteger(fileCount) || !Number.isSafeInteger(lines)) return;
+  const rawNodes: any[] | undefined = Array.isArray(p.files?.nodes)
+    ? p.files.nodes
+    : undefined;
+  const validNodes = rawNodes?.filter((f) => typeof f?.path === "string");
+  const complete =
+    !!validNodes &&
+    validNodes.length === fileCount &&
+    validNodes.length === rawNodes?.length;
+  return evaluateEligibility({
+    repo,
+    fileCount,
+    lines,
+    files: validNodes?.map((f) => ({
+      path: f.path,
+      renamed: f.changeType === "RENAMED",
+      reviewedEdit: reviewedModification(repo, p.number, f.path, f.changeType?.toLowerCase()),
+    })),
+    complete,
+    source: "preliminary",
   });
 }
 
@@ -104,6 +135,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
+    eligibility: preliminaryEligibility(p, repo),
     reviewDecision: p.reviewDecision,
     codexReview,
     reviewed:
@@ -116,7 +148,11 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     rejected,
   };
 }
-export function classify(rows: Row[], history: Batch[]) {
+export function classify(
+  rows: Row[],
+  history: Batch[],
+  planning?: Map<string, EligibilityStatus>,
+) {
   const batches = new Map<string, Batch>();
   for (const b of history)
     for (const i of b.items) {
@@ -128,7 +164,8 @@ export function classify(rows: Row[], history: Batch[]) {
       }
     }
   return rows.map((r) => {
-    const b = batches.get(r.repo + ":" + r.num + ":" + r.sha);
+    const key = r.repo + ":" + r.num + ":" + r.sha;
+    const b = batches.get(key);
     // Deferred CLI reviews are pinned to the repair commit. Report the
     // validated batch result, never an individual vote for a different SHA.
     const verdict =
@@ -137,10 +174,29 @@ export function classify(rows: Row[], history: Batch[]) {
             ?.verdict
         : b && reviewVerdict(b);
     const integrated = b?.state === "done" || r.state === "MERGED";
+    let eligibility: EligibilityStatus | undefined;
+    if (!b && r.state === "OPEN" && !r.draft && r.base === "develop") {
+      const workerStatus = planning?.get(key);
+      // An open integration PR short-circuits Worker.plan() before per-PR
+      // inspection; never mask a permanent GraphQL exclusion behind it.
+      if (
+        workerStatus &&
+        !(
+          workerStatus.status === "waiting" &&
+          workerStatus.reason === "integrating" &&
+          r.eligibility?.status === "excluded"
+        )
+      ) {
+        eligibility = workerStatus;
+      } else {
+        eligibility = r.eligibility;
+      }
+    }
     return {
       ...r,
       conflict: !integrated && r.state === "OPEN" && r.conflict === true,
       preliminary: b ? undefined : r.preliminary,
+      eligibility,
       githubReviewed: r.reviewed,
       reviewed:
         r.reviewed ||

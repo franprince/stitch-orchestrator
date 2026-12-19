@@ -110,6 +110,12 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
                 <option value="draft">Borrador</option><option value="closed">Cerrado</option>
               </select>
             </label>
+            <label>Elegibilidad
+              <select id="eligibility">
+                <option value="">Todas</option><option value="excluded">Revisión manual</option>
+                <option value="waiting">Esperando lote</option>
+              </select>
+            </label>
             <label>Revisión
               <select id="review">
                 <option value="">Todas</option><option value="reviewed">Revisado</option>

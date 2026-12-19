@@ -88,13 +88,16 @@ export class Dashboard {
     this.conflicts = new ConflictFixes(worker);
   }
   private reviewRows(history: Batch[], rows: Row[], activeStops?: string[]) {
+    const planning = rows.length
+      ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
+      : undefined;
     const controls = this.worker.controls;
     const controlState = controls.read();
     const { paused, caps } = controlState;
     const stopSet = new Set(activeStops ?? controls.stops());
     const isStopped = (repo: string) => stopSet.has("*") || stopSet.has(repo);
     const batchRepoSet = new Set(this.batchRepos);
-    const classified = classify(rows, history);
+    const classified = classify(rows, history, planning);
     const hasOpenBatchRow = classified.some(
       (row) =>
         row.state === "OPEN" &&
