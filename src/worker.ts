@@ -377,16 +377,10 @@ export class Worker {
     return { status: note.status, reason: note.reason, until: note.until };
   }
 
-  budget(repos: Repo[]) {
+  budget(repos: Repo[], controls = this.controls.read()) {
     const now = Date.now();
     const stopped = this.controls.stops();
-    const budget = quota(
-      this.quotaInputs(now - 86_400_000, repos),
-      repos,
-      now,
-      this.controls.read(),
-      stopped,
-    );
+    const budget = quota(this.quotaInputs(now - 86_400_000, repos), repos, now, controls, stopped);
     const activeRepos = this.findActive()
       .map((b) => b.repo)
       .filter((repo) => !stopped.includes("*") && !stopped.includes(repo));

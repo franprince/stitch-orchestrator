@@ -361,8 +361,8 @@ export class Dashboard {
       .filter((repo) => this.worker.selectors.configured(repo))
       .map((repo) => this.worker.selectors.view(repo));
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
-    const quota = this.worker.budget(this.batchRepos);
     const controlState = this.worker.controls.read();
+    const quota = this.worker.budget(this.batchRepos, controlState);
     const stopSet = new Set(stopped);
     const isStopped = (repo: Repo) => stopSet.has("*") || stopSet.has(repo);
     const hasNewerBatch = newerBatchLookup(history);
