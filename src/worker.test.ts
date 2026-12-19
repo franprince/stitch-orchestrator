@@ -344,6 +344,226 @@ test("external fork workflow runs cannot bypass failing batch CI or block passin
   ]);
   expect(passing.state).toBe("closing");
 });
+
+
+function workerWithReviews(
+  reviewsForPage: (page: number) => any,
+  env: Record<string, string | undefined> = {},
+) {
+  let merged = false;
+  const reviewPaths: string[] = [];
+  const w = new Worker(
+    new Queue(),
+    () => async (path, method) => {
+      if (method === "PUT") {
+        merged = true;
+        return { merged: true };
+      }
+      if (method) return {};
+      if (path === "pulls/3")
+        return {
+          ...pull("head", "claude/stitch-abc"),
+          merged,
+          mergeable: true,
+          mergeable_state: "clean",
+        };
+      if (path === "pulls/1") return pull("one");
+      if (path === "pulls/2") return pull("two");
+      if (path.startsWith("branches")) return { commit: { sha: "base" } };
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+      if (path.includes("check-runs"))
+        return { check_runs: [check], total_count: 1 };
+      if (path.startsWith("pulls/3/reviews?")) {
+        reviewPaths.push(path);
+        const page = Number(new URLSearchParams(path.split("?")[1]).get("page"));
+        return reviewsForPage(page);
+      }
+      throw Error(path);
+    },
+    fetch,
+    env,
+  );
+  return { w, reviewPaths, isMerged: () => merged };
+}
+
+test("ignore untrusted NONE change-request reviews in Worker.step", async () => {
+  const { w, isMerged } = workerWithReviews(() => [
+    {
+      id: 1001,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 999999, login: "external-user" },
+    },
+  ]);
+  const b = batch();
+  await w.step(b);
+  expect(b.state).toBe("closing");
+  expect(isMerged()).toBeTrue();
+});
+
+test("halt Worker.step on active CHANGES_REQUESTED from authorized maintainers or configured owner", async () => {
+  for (const association of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+    const { w, isMerged } = workerWithReviews(() => [
+      {
+        id: 2001,
+        state: "CHANGES_REQUESTED",
+        author_association: association,
+        user: { id: 42, login: "maintainer" },
+      },
+    ]);
+    const b = batch();
+    await w.step(b);
+    expect(b.state).toBe("hold");
+    expect(b.message).toBe("Review required");
+    expect(isMerged()).toBeFalse();
+  }
+
+  const { w, isMerged } = workerWithReviews(
+    () => [
+      {
+        id: 2002,
+        state: "CHANGES_REQUESTED",
+        author_association: "NONE",
+        user: { id: 777, login: "configured-owner" },
+      },
+    ],
+    { DASHBOARD_OWNER_ID: "777" },
+  );
+  const b = batch();
+  await w.step(b);
+  expect(b.state).toBe("hold");
+  expect(b.message).toBe("Review required");
+  expect(isMerged()).toBeFalse();
+});
+
+test("subsequent approval or dismissal supersedes earlier CHANGES_REQUESTED, while comments do not", async () => {
+  const approved = workerWithReviews(() => [
+    {
+      id: 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T01:00:00Z",
+      user: { id: 10, login: "owner" },
+    },
+    {
+      id: 2,
+      state: "APPROVED",
+      author_association: "OWNER",
+      submitted_at: "2026-12-17T02:00:00Z",
+      user: { id: 10, login: "owner" },
+    },
+  ]);
+  const b1 = batch();
+  await approved.w.step(b1);
+  expect(b1.state).toBe("closing");
+  expect(approved.isMerged()).toBeTrue();
+
+  const dismissed = workerWithReviews(() => [
+    {
+      id: 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "COLLABORATOR",
+      user: { id: 11, login: "collab" },
+    },
+    {
+      id: 2,
+      state: "DISMISSED",
+      author_association: "COLLABORATOR",
+      user: { id: 11, login: "collab" },
+    },
+  ]);
+  const b2 = batch();
+  await dismissed.w.step(b2);
+  expect(b2.state).toBe("closing");
+  expect(dismissed.isMerged()).toBeTrue();
+
+  const commentedOnly = workerWithReviews(() => [
+    {
+      id: 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "OWNER",
+      user: { id: 10, login: "owner" },
+    },
+    {
+      id: 2,
+      state: "COMMENTED",
+      author_association: "OWNER",
+      user: { id: 10, login: "owner" },
+    },
+  ]);
+  const b3 = batch();
+  await commentedOnly.w.step(b3);
+  expect(b3.state).toBe("hold");
+  expect(commentedOnly.isMerged()).toBeFalse();
+});
+
+test("paginate reviews past 100 external entries and fail closed on cap overflow or malformed payloads", async () => {
+  const pageOfUntrusted = (offset: number, count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      id: offset + i + 1,
+      state: "CHANGES_REQUESTED",
+      author_association: "NONE",
+      user: { id: 5000 + offset + i, login: "ext" },
+    }));
+
+  // 125 external reviews across 2 pages should merge cleanly.
+  const paginatedPass = workerWithReviews((page) =>
+    page === 1 ? pageOfUntrusted(0, 100) : pageOfUntrusted(100, 25),
+  );
+  const b1 = batch();
+  await paginatedPass.w.step(b1);
+  expect(b1.state).toBe("closing");
+  expect(paginatedPass.isMerged()).toBeTrue();
+  expect(paginatedPass.reviewPaths).toEqual([
+    "pulls/3/reviews?per_page=100&page=1",
+    "pulls/3/reviews?per_page=100&page=2",
+  ]);
+
+  // Authorized CHANGES_REQUESTED on page 2 must still block.
+  const paginatedBlock = workerWithReviews((page) =>
+    page === 1
+      ? pageOfUntrusted(0, 100)
+      : [
+          ...pageOfUntrusted(100, 5),
+          {
+            id: 999,
+            state: "CHANGES_REQUESTED",
+            author_association: "COLLABORATOR",
+            user: { id: 55, login: "collab" },
+          },
+        ],
+  );
+  const b2 = batch();
+  await paginatedBlock.w.step(b2);
+  expect(b2.state).toBe("hold");
+  expect(paginatedBlock.isMerged()).toBeFalse();
+
+  // Exceeding the 10-page pagination bound fails closed.
+  const overflow = workerWithReviews((page) =>
+    pageOfUntrusted((page - 1) * 100, 100),
+  );
+  const b3 = batch();
+  await overflow.w.step(b3);
+  expect(b3.state).toBe("hold");
+  expect(overflow.isMerged()).toBeFalse();
+  expect(overflow.reviewPaths).toHaveLength(10);
+
+  // Malformed review payload fails closed.
+  const malformed = workerWithReviews(() => [{ state: "APPROVED" }]);
+  const b4 = batch();
+  await malformed.w.step(b4);
+  expect(b4.state).toBe("hold");
+  expect(malformed.isMerged()).toBeFalse();
+
+  // GitHub API error aborts without merging (fail closed).
+  const apiErr = workerWithReviews(() => {
+    throw Error("GET pulls/3/reviews HTTP 500");
+  });
+  const b5 = batch();
+  await expect(apiErr.w.step(b5)).rejects.toThrow("HTTP 500");
+  expect(apiErr.isMerged()).toBeFalse();
+});
+
 test("plan caps concurrent API calls at 5, preserves deterministic order and file conflict exclusions", async () => {
   let inFlight = 0,
     maxInFlight = 0;

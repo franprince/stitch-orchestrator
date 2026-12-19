@@ -123,8 +123,17 @@ function sandbox(adjust = false) {
     if (path === "pulls?state=open&base=develop&per_page=100&page=1")
       return [pr];
     if (path === "pulls/23/files?per_page=100") return [file(config.applied)];
-    if (path === "pulls/23/reviews?per_page=100")
-      return config.changes ? [{ state: "CHANGES_REQUESTED" }] : [];
+    if (path.startsWith("pulls/23/reviews?"))
+      return config.changes
+        ? [
+            {
+              id: 1,
+              state: "CHANGES_REQUESTED",
+              author_association: "OWNER",
+              user: { id: 42, login: "owner" },
+            },
+          ]
+        : [];
     if (path.startsWith("pulls?state=all&head=")) return [];
     if (path.startsWith("git/matching-refs/heads/claude/stitch-"))
       return [
