@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
+import { allowed } from "./candidate";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { classifyReview, inspectionOnly } from "./review-model";
-import { allowed, type Batch, Worker } from "./worker";
+import { type Batch, Worker } from "./worker";
 
 const repos = ["nihongo-renshuu", "spoty-stats", "asaichi-coffee", "brave-video-downloader"];
 const now = Date.now(),

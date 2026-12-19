@@ -40,6 +40,10 @@ function setup() {
   const api = async (path: string) => {
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("commits/")) return original;
+    if (path.startsWith("git/trees/"))
+      return {
+        tree: [{ path: proof.path, sha: proof.source, type: "blob", mode: "100644", size: 12 }],
+      };
     if (path.startsWith("contents/"))
       return {
         type: "file",
@@ -112,11 +116,28 @@ test("no waiver for missing production code, wrong session or explicit block", a
   const { w, b, original, api } = setup();
   expect(await verifyTest(b, { ...proof, path: "src/main.ts" }, api)).toBeFalse();
   original.commit.message = original.commit.message.replace("abc ok", "abc blocked");
-  await w.recover(b, proof);
+  const blocked = await w.recover(b, proof);
+  expect(blocked.ok).toBeFalse();
+  expect(blocked.code).toBe("invalid-result");
+  expect(blocked.reason).toContain("bloqueó");
   expect(b.state).toBe("hold");
   expect(resultError(b, original)).toContain("bloqueó");
   b.session = "cse_wrong";
   expect(resultError(b, original)).toContain("sesión");
+});
+test("recover returns explicit Spanish reasons for precondition failures and ok on valid proof", async () => {
+  const { w, b } = setup();
+  const ok = await w.recover(b, proof);
+  expect(ok).toEqual({ ok: true, code: "requeued" });
+  const notHold = await w.recover(b, proof);
+  expect(notHold.ok).toBeFalse();
+  expect(notHold.code).toBe("not-hold");
+  expect(notHold.reason).toContain("en pausa");
+  b.state = "hold";
+  b.pr = 99;
+  const hasPr = await w.recover(b, proof);
+  expect(hasPr).toMatchObject({ ok: false, code: "has-pr" });
+  expect(hasPr.reason).toContain("PR de integración");
 });
 
 test("recovery and reviewVerdict use structured reason codes while keeping legacy fallback", async () => {
@@ -158,4 +179,32 @@ test("recovery and reviewVerdict use structured reason codes while keeping legac
       message: blockedReview,
     }),
   ).toBe("blocked");
+});
+
+test("dashboard recovery uses the verified identical blob without an operator proof", async () => {
+  const { w, b, state } = setup();
+  state.base = proof.source;
+  expect(await w.recover(b)).toEqual({ ok: true, code: "requeued" });
+  expect(w.findById(b.id)?.reason).toEqual({
+    code: "requeued_equivalent_test",
+    params: { path: proof.path },
+  });
+});
+
+test("recovery cannot overwrite a superseding decision, expired session or pause during verification", async () => {
+  for (const change of ["replace", "logout", "pause"]) {
+    const { w, b } = setup();
+    let signedIn = true;
+    const pending = w.recover(b, proof, () => signedIn);
+    if (change === "replace") w.save({ ...b }, "superseded");
+    if (change === "logout") signedIn = false;
+    if (change === "pause")
+      w.controls.change(
+        new URLSearchParams({ action: "stop", scope: repo, revision: "0" }),
+        [repo],
+        [repo],
+      );
+    expect((await pending).ok).toBeFalse();
+    expect(w.findById(b.id)?.state).toBe(change === "replace" ? "superseded" : "hold");
+  }
 });

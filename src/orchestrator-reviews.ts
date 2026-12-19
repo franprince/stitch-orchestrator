@@ -8,6 +8,22 @@ import type { ReviewControls } from "./quota";
 import { oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
 
+export type OrchestratorReviewReceipt = {
+  sha: string;
+  comment_id: number | null;
+  requested: number;
+};
+
+export type OrchestratorReviewReceipts = {
+  exact: Map<string, OrchestratorReviewReceipt>;
+  latest: Map<number, OrchestratorReviewReceipt>;
+};
+
+export type OrchestratorActionContext = {
+  receipts?: OrchestratorReviewReceipts;
+  paused?: boolean;
+};
+
 // Explicit Codex mentions have no batch, integration candidate or recovery path.
 // Reserve the exact revision before the POST. A missing receipt after a crash
 // is ambiguous, so never dispatch it again on restart.
@@ -29,16 +45,45 @@ export class OrchestratorReviews {
     return this.controls.stopped(ownRepo) || this.controls.read().paused;
   }
 
-  action(row: Row) {
+  allReceipts(): OrchestratorReviewReceipts {
+    const exact = new Map<string, OrchestratorReviewReceipt>();
+    const latest = new Map<number, OrchestratorReviewReceipt>();
+    const rows = this.db
+      .query<
+        {
+          num: number;
+          sha: string;
+          comment_id: number | null;
+          requested: number;
+        },
+        []
+      >("SELECT num,sha,comment_id,requested FROM orchestrator_reviews ORDER BY requested DESC")
+      .all();
+    for (const r of rows) {
+      const receipt: OrchestratorReviewReceipt = {
+        sha: r.sha,
+        comment_id: r.comment_id,
+        requested: r.requested,
+      };
+      exact.set(`${r.num}:${r.sha}`, receipt);
+      if (!latest.has(r.num)) latest.set(r.num, receipt);
+    }
+    return { exact, latest };
+  }
+
+  action(row: Row, context?: OrchestratorActionContext) {
     if (row.codexReview) return;
     // A bot can update the PR as soon as the comment lands. Keep the link
     // for context without treating an earlier request as a review of this head.
-    const receipt = this.db
-      .query<{ sha: string; comment_id: number | null; requested: number }, [number, string]>(
-        `SELECT sha,comment_id,requested FROM orchestrator_reviews
-         WHERE num=? ORDER BY (sha=?) DESC, requested DESC LIMIT 1`,
-      )
-      .get(row.num, row.sha);
+    const receipt = context?.receipts
+      ? (context.receipts.exact.get(`${row.num}:${row.sha}`) ??
+        context.receipts.latest.get(row.num))
+      : this.db
+          .query<{ sha: string; comment_id: number | null; requested: number }, [number, string]>(
+            `SELECT sha,comment_id,requested FROM orchestrator_reviews
+             WHERE num=? ORDER BY (sha=?) DESC, requested DESC LIMIT 1`,
+          )
+          .get(row.num, row.sha);
     const kind = "codex" as const;
     if (receipt && receipt.sha === row.sha)
       return {
@@ -47,9 +92,10 @@ export class OrchestratorReviews {
         commentId: receipt.comment_id ?? undefined,
         requested: receipt.requested,
       };
+    const isPaused = context?.paused ?? this.paused();
     return {
       kind,
-      status: this.paused() ? "paused" : "ready",
+      status: isPaused ? "paused" : "ready",
       previous: receipt?.comment_id
         ? {
             sha: receipt.sha,

@@ -25,6 +25,7 @@
     sans-serif;
   letter-spacing: -0.012em;
   -webkit-font-smoothing: antialiased;
+  scrollbar-gutter: stable;
   color: var(--text);
   background: var(--canvas);
 }
@@ -179,7 +180,8 @@ h3 {
     0 0 0 4px #56e4a816,
     0 0 12px #56e4a822;
 }
-.offline .beacon {
+.offline .beacon,
+.paused .beacon {
   color: var(--orange);
   box-shadow: 0 0 0 4px #ffae7917;
 }

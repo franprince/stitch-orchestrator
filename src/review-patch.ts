@@ -139,8 +139,9 @@ function translationChange(before: string[], after: string[]) {
         return;
       }
       const keys = Object.keys(entry);
-      if (keys.length !== 1 || typeof entry[keys[0]] !== "string" || result.has(keys[0])) return;
-      result.set(keys[0], JSON.stringify(entry[keys[0]].match(/\{[^}]*\}|%\w/g)));
+      const value = entry[keys[0]];
+      if (keys.length !== 1 || typeof value !== "string" || result.has(keys[0])) return;
+      result.set(keys[0], JSON.stringify(value.match(/\{[^}]*\}|%\w/g)));
     }
     return result;
   }

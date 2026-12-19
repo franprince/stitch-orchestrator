@@ -249,7 +249,7 @@ test("bulk status returns the scope failure for that PR without sending its code
   expect(calls).toContain("status/11");
   expect(calls.slice(1).every((call) => call === "status/11")).toBeTrue();
   expect(reads).toEqual([
-    "GET pulls/11/reviews?per_page=100",
+    "GET pulls/11/reviews?per_page=100&page=1",
     "GET pulls/11",
     "GET branches/develop",
     `GET compare/${sha(1)}...${sha(11)}?per_page=1`,
@@ -260,7 +260,9 @@ test("closing two review blockers removes only confirmed sources from the map, r
   const { panel, writes, client, run, task } = fixture();
   await run([task(12, "discard"), task(14, "discard")]);
   expect(writes).toEqual([12, 14]);
-  const { rows, batches } = panel.snapshot("");
+  const { rows: visible, batches } = panel.snapshot("");
+  expect(visible.map((r) => r.num).sort()).toEqual([11, 13]);
+  const rows = panel.listPRs(new URLSearchParams()).items;
   expect(
     rows
       .filter((r) => r.state === "CLOSED")

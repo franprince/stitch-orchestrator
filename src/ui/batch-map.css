@@ -52,7 +52,7 @@
 .map-sources {
   display: grid;
   align-items: center;
-  grid-auto-rows: 86px;
+  grid-auto-rows: minmax(86px, 1fr);
   min-width: 0;
 }
 .map-pr {
@@ -106,6 +106,8 @@
 .map-track .join {
   color: var(--thread);
   stroke-width: 2;
+  height: 100%;
+  align-self: stretch;
 }
 .map-track .join path {
   transition: opacity 0.15s;

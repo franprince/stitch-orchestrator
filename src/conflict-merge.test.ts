@@ -97,7 +97,7 @@ function setup() {
     }
     if (route === "pulls/18") return pull;
     if (route === "branches/develop") return { name: "develop", commit: { sha: state.develop } };
-    if (route === "pulls/18/reviews?per_page=100") return state.reviews;
+    if (route.startsWith("pulls/18/reviews?")) return state.reviews;
     if (route === `compare/${pull.base.sha}...${base}?per_page=1`)
       return {
         status: state.history,
@@ -225,7 +225,13 @@ test("unsupported scope, incomplete evidence, unsafe refs and missing conflicts 
   }
   for (const alter of [
     (s: ReturnType<typeof setup>) => (s.pull.head.repo.full_name = "someone/else"),
-    (s: ReturnType<typeof setup>) => s.state.reviews.push({ state: "CHANGES_REQUESTED" }),
+    (s: ReturnType<typeof setup>) =>
+      s.state.reviews.push({
+        id: 1,
+        state: "CHANGES_REQUESTED",
+        author_association: "OWNER",
+        user: { id: 42, login: "owner" },
+      }),
     (s: ReturnType<typeof setup>) => (s.state.missing = true),
     (s: ReturnType<typeof setup>) => (s.state.truncated = true),
     (s: ReturnType<typeof setup>) => (s.added.path = ".github/workflows/test.yml"),

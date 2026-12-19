@@ -68,7 +68,7 @@ function fixture() {
     );
   }
   function row(num: number, project = repo) {
-    return panel.snapshot("csrf").rows.find((r) => r.num === num && r.repo === project)!;
+    return panel.prDetail(project, num)!.pr;
   }
   const status = (num: number, project = repo) => row(num, project).processing;
   return { panel, worker, pr, sync, save, row, status };

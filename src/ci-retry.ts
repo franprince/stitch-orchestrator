@@ -14,16 +14,19 @@ export const retryWait = "Reintento solicitado. Esperando una nueva ejecución d
 // The dashboard can request another run on an approved candidate. It never
 // selects a workflow, runner, Git ref or arbitrary pull request.
 export function retryable(b: Batch) {
+  const m = b.message ?? "";
   return (
     ["hold", "waiting"].includes(b.state) &&
-    [
+    ([
       pcWait,
       "CI timeout",
       "Required CI unavailable",
       "External or infrastructure failure",
       "Missing Opus routine",
       "CI failed twice",
-    ].includes(b.message ?? "") &&
+    ].includes(m) ||
+      m.startsWith("Required CI unavailable") ||
+      m.startsWith("CI failed twice")) &&
     b.reviewVerdict === "ok" &&
     !!b.session &&
     !!b.items.length &&

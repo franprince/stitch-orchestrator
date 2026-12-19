@@ -1,15 +1,12 @@
 // The map can contain previous attempts. Only act on the current displayed revision.
-function batchSources(batches, filters) {
+function batchSources(batches) {
   return batches.flatMap((b) =>
-    b.items
-      .filter((item) => filters === undefined || batchMatches({ ...b, items: [item] }, filters))
-      .map((item) => byPR.get(key(b.repo, item.pr)))
-      .filter((r) => r?.batchId === b.id),
+    b.items.map((item) => item.prRow).filter((r) => r?.batchId === b.id),
   );
 }
 
 function canUnblock(r) {
-  if (!openPR(r)) return false;
+  if (r.state !== "OPEN" || r.integrated) return false;
   // A conflict needs a new head before a review can address the right diff.
   if (r.conflict)
     return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result);

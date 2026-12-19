@@ -55,10 +55,19 @@ function createLoopPanel() {
     $("loop-search").value = "";
   }
 
+  let generation = 0;
+  function invalidate() {
+    generation++;
+    board = loading = undefined;
+    error = "";
+    clearTimeout(timer);
+  }
+
   async function load() {
     if (loading) return loading;
     if (saving || !data.loopRepos.length) return;
     clearTimeout(timer);
+    const request = generation;
     loading = (async () => {
       try {
         const res = await fetch("/dashboard/loops", {
@@ -67,12 +76,15 @@ function createLoopPanel() {
         });
         if (res.status === 401) return location.replace("/dashboard");
         if (!res.ok) throw Error();
-        board = await res.json();
+        const fresh = await res.json();
+        if (request !== generation) return;
+        board = fresh;
         error = "";
       } catch {
+        if (request !== generation) return;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
       } finally {
-        loading = undefined;
+        if (request === generation) loading = undefined;
       }
     })();
     return loading;
@@ -584,7 +596,7 @@ function createLoopPanel() {
     page++;
     display();
   };
-  return { display, load, reset };
+  return { display, load, reset, invalidate };
 }
 
 globalThis.createLoopPanel = createLoopPanel;

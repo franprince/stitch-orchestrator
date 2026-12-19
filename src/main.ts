@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
-import { collect, Queue, type Repo, slug, targets } from "./queue";
+import { github, githubCli } from "./github";
+import { collect, Queue, type Repo, targets } from "./queue";
 import { reviewCredentials } from "./review-model";
 import { dispatch } from "./routine";
 
@@ -12,31 +13,10 @@ const repo = name as Repo;
 const num = Number(number);
 
 async function sync(r: Repo) {
-  const rows = await collect(r, async (page) => {
-    const path =
-      "repos/franprince/" +
-      slug(r) +
-      "/pulls?state=open&base=" +
-      targets[r] +
-      "&per_page=100&page=" +
-      page;
-    if (!process.env.GITHUB_TOKEN) {
-      const proc = Bun.spawn(["gh", "api", path], {
-        stdout: "pipe",
-        stderr: "inherit",
-      });
-      const raw = await new Response(proc.stdout).text();
-      if (await proc.exited) throw Error("gh api failed");
-      return JSON.parse(raw);
-    }
-    const res = await fetch("https://api.github.com/" + path, {
-      headers: { Authorization: "Bearer " + process.env.GITHUB_TOKEN },
-      redirect: "error",
-      signal: AbortSignal.timeout(30000),
-    });
-    if (!res.ok) throw Error("GitHub HTTP " + res.status);
-    return res.json();
-  });
+  const api = process.env.GITHUB_TOKEN ? github(r) : githubCli(r);
+  const rows = await collect(r, (page) =>
+    api("pulls?state=open&base=" + targets[r] + "&per_page=100&page=" + page),
+  );
   q.replace(r, rows);
   console.log(r, rows.length);
 }

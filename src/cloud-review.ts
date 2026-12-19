@@ -6,6 +6,7 @@ import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { fullName } from "./queue";
 import { fromGitHub, oid } from "./review-patch";
 import { astraKey, independentRoutine } from "./review-selector";
+import { fireRoutine } from "./routine";
 import type { Batch } from "./worker";
 
 type Settings = Record<string, string | undefined>;
@@ -74,25 +75,8 @@ async function fire(ctx: Context, b: CloudBatch, job: Job, validation: boolean):
       : {}),
   });
   const started = Date.now();
-  const res = await ctx.request(
-    "https://api.anthropic.com/v1/claude_code/routines/" + config.id + "/fire",
-    {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(30000),
-      headers: {
-        Authorization: "Bearer " + config.token,
-        "Content-Type": "application/json",
-        "anthropic-version": "2023-06-01",
-        "anthropic-beta": "experimental-cc-routine-2026-04-01",
-      },
-      body: JSON.stringify({ text }),
-    },
-  );
-  if (!res.ok) throw Error("No se confirmó la rutina");
-  const session = (await res.json()).claude_code_session_id;
-  if (typeof session !== "string" || !/^(?:session|cse)_[\w-]+$/.test(session))
-    throw Error("Sesión de revisión inválida");
+  const session = await fireRoutine(config.id, config.token, text, ctx.request);
+  if (!session) throw Error("Sesión de revisión inválida");
   return { id, session, started };
 }
 

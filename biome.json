@@ -101,12 +101,12 @@
           "icon",
           "link",
           "notice",
-          "postForm",
           "refresh",
           "selectedRepo",
           "showDetail",
           "span",
-          "time"
+          "time",
+          "postForm"
         ]
       },
       "linter": {
@@ -127,9 +127,9 @@
           "div",
           "el",
           "healthDetail",
-          "postForm",
           "reviewModels",
-          "showDetail"
+          "showDetail",
+          "postForm"
         ]
       },
       "linter": {
@@ -178,7 +178,6 @@
           "batchDetail",
           "button",
           "byBatch",
-          "byPR",
           "data",
           "div",
           "el",
@@ -187,12 +186,12 @@
           "link",
           "modelLabel",
           "notice",
-          "postForm",
           "refresh",
           "showDetail",
           "span",
           "updateCsrf",
-          "verdictLabel"
+          "verdictLabel",
+          "postForm"
         ]
       },
       "linter": {
@@ -217,12 +216,12 @@
           "githubRepo",
           "icon",
           "link",
-          "postForm",
           "refresh",
           "reviewModels",
           "showDetail",
           "span",
-          "updateCsrf"
+          "updateCsrf",
+          "postForm"
         ]
       },
       "linter": {
@@ -238,9 +237,7 @@
       "javascript": {
         "globals": [
           "$",
-          "batchMatches",
           "button",
-          "byPR",
           "conflictModelSelect",
           "conflictPreview",
           "data",
@@ -249,13 +246,12 @@
           "icon",
           "key",
           "link",
-          "openPR",
-          "postForm",
           "refresh",
           "reviewModels",
           "showDetail",
           "span",
-          "updateCsrf"
+          "updateCsrf",
+          "postForm"
         ]
       },
       "linter": {

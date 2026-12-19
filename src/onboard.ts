@@ -107,14 +107,19 @@ export function inspectWorkflow(text: string, required?: string[]) {
       .trim()
       .replace(/^\$\{\{\s*(.*?)\s*\}\}$/, "$1");
     if (/^github\.event_name\s*==\s*'push'(?:\s*&&[^|]+)?$/.test(cond)) continue;
+    // Some projects skip unrelated label events before evaluating the Stitch gate.
+    const guard = cond.replace(
+      "(github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/')) ||",
+      "!startsWith(github.head_ref, 'stitch/') ||",
+    );
     if (
       labeled
-        ? cond !== singleGuard && cond !== pcGuard
+        ? guard !== singleGuard && guard !== pcGuard
         : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond)
     )
       throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
     names.push(
-      labeled && job.name === (cond === pcGuard ? pcVerifyName : verifyName)
+      labeled && job.name === (guard === pcGuard ? pcVerifyName : verifyName)
         ? "Verify"
         : (job.name ?? id),
     );

@@ -118,8 +118,17 @@ function sandbox(adjust = false) {
     if (path === "pulls/23") return structuredClone(pr);
     if (path === "pulls?state=open&base=develop&per_page=100&page=1") return [pr];
     if (path === "pulls/23/files?per_page=100") return [file(config.applied)];
-    if (path === "pulls/23/reviews?per_page=100")
-      return config.changes ? [{ state: "CHANGES_REQUESTED" }] : [];
+    if (path.startsWith("pulls/23/reviews?"))
+      return config.changes
+        ? [
+            {
+              id: 1,
+              state: "CHANGES_REQUESTED",
+              author_association: "OWNER",
+              user: { id: 42, login: "owner" },
+            },
+          ]
+        : [];
     if (path.startsWith("pulls?state=all&head=")) return [];
     if (path.startsWith("git/matching-refs/heads/claude/stitch-"))
       return [
@@ -521,6 +530,14 @@ test("a new failed attempt still needs a repair, other queues still block a stal
 
 test("onboarding only accepts the scoped label event alongside ordinary PR events", () => {
   expect(inspectWorkflow(workflow, ["Verify"])).toBeTrue();
+  const guarded = workflow.replace(
+    "!startsWith(github.head_ref, 'stitch/')",
+    "(github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/'))",
+  );
+  expect(inspectWorkflow(guarded, ["Verify"])).toBeTrue();
+  expect(() =>
+    inspectWorkflow(guarded.replace("!= 'labeled'", "== 'labeled'"), ["Verify"]),
+  ).toThrow();
   for (const invalid of [
     workflow.replace("reopened, ", ""),
     workflow.replace("labeled]", "labeled, edited]"),
@@ -860,10 +877,10 @@ test("the original PR gate requires all four Asaichi jobs from the right workflo
       },
       api,
     );
-  expect(await gate()).toBe("green");
+  expect((await gate()).state).toBe("green");
   jobs[2].head_sha = sha("9");
-  expect(await gate()).toBe("blocked");
+  expect((await gate()).state).toBe("blocked");
   jobs[2].head_sha = source;
   run.pull_requests[0].base.sha = sha("9");
-  expect(await gate()).toBe("blocked");
+  expect((await gate()).state).toBe("blocked");
 });
