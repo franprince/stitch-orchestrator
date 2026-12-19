@@ -11,7 +11,7 @@ import type { Batch, Worker } from "./worker";
 
 type Pull = Row & { integrated: boolean; batchId?: string };
 
-export type BlockResolutionContext = {
+type BlockResolutionContext = {
   historyIndex?: HistoryIndex;
   requests?: ReviewRequestMap;
   controls?: { paused: boolean; caps: Record<string, number> };
