@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { failingJobs, jobsSucceeded } from "./ci";
+import { failingJobs } from "./ci";
 import { Queue } from "./queue";
 import { gate, monitor, nightly, Releases } from "./releases";
 
@@ -226,8 +226,70 @@ test("production follows semantic release and verifies Vercel, not preview", asy
       : api(p),
   );
   expect(vercelFailed.state).toBe("failed");
-  expect(vercelFailed.detail).toContain("Vercel");
-  expect(vercelFailed.detail).toContain("Build failed");
+  expect(vercelFailed.detail).toBe("Falló el despliegue de Vercel.");
+  expect(vercelFailed.detail).not.toMatch(/\b(failure|error|Build failed)\b/);
+  expect(vercelFailed.technicalDetail).toBe("Build failed");
+  expect(vercelFailed.reason).toEqual({
+    code: "production_vercel_failed",
+    params: {
+      target: "status",
+      vercelState: "failure",
+      technicalDetail: "Build failed",
+    },
+  });
+  const vercelProdError = await monitor(x, async (p) =>
+    p === "deployments/5/statuses"
+      ? [
+          {
+            state: "error",
+            description: "Deployment failed on edge",
+            creator: { login: "vercel[bot]" },
+          },
+        ]
+      : api(p),
+  );
+  expect(vercelProdError.state).toBe("failed");
+  expect(vercelProdError.detail).toBe("Error en el despliegue de Vercel en producción.");
+  expect(vercelProdError.detail).not.toMatch(/\b(error|failure|Deployment failed)\b/);
+  expect(vercelProdError.technicalDetail).toBe("Deployment failed on edge");
+  expect(vercelProdError.reason).toEqual({
+    code: "production_vercel_failed",
+    params: {
+      target: "production",
+      vercelState: "error",
+      technicalDetail: "Deployment failed on edge",
+    },
+  });
+  for (const [conclusion, expectedText] of [
+    ["failure", "Falló el workflow ci.yml."],
+    ["cancelled", "Se canceló el workflow ci.yml."],
+    ["timed_out", "Se agotó el tiempo del workflow ci.yml."],
+  ] as const) {
+    const wfRes = await monitor(x, async (p) => {
+      if (p.startsWith("actions/runs?"))
+        return {
+          workflow_runs: [
+            {
+              id: 88,
+              event: "push",
+              head_branch: "main",
+              head_sha: "merged",
+              path: ".github/workflows/ci.yml",
+              conclusion,
+            },
+          ],
+        };
+      if (p.includes("/jobs")) return { jobs: [] };
+      return api(p);
+    });
+    expect(wfRes.state).toBe("failed");
+    expect(wfRes.detail).toBe(expectedText);
+    expect(wfRes.detail).not.toMatch(/\b(failure|error|cancelled|timed_out)\b/);
+    expect(wfRes.reason).toEqual({
+      code: "production_workflow_failed",
+      params: { workflow: "ci.yml", conclusion },
+    });
+  }
   const unexpectedCommit = await monitor(x, async (p) =>
     p === "commits/main"
       ? { sha: "deadbeef0000", parents: [{ sha: "other" }], commit: { message: "feat: hotfix" } }
@@ -452,34 +514,15 @@ test("releases persist structured reason codes and parameters for timeouts, CI, 
   await r.step(prod, date.getTime());
   expect(r.list()[0]).toMatchObject({
     state: "failed",
-    message: "Falló el workflow ci.yml (failure).",
+    message: "Falló el workflow ci.yml.",
     reason: {
-      code: "production_deployment",
+      code: "production_workflow_failed",
       params: {
-        state: "failed",
-        detail: "Falló el workflow ci.yml (failure).",
+        workflow: "ci.yml",
+        conclusion: "failure",
       },
     },
   });
-});
-
-test("jobsSucceeded returns false for empty expectations and verifies name, sha and conclusion", async () => {
-  const calls: string[] = [];
-  const api = async (path: string) => {
-    calls.push(path);
-    return {
-      jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
-    };
-  };
-  expect(await jobsSucceeded(api, 12, dev, [])).toBeFalse();
-  expect(await jobsSucceeded(api, 12, dev, ["Verify"])).toBeTrue();
-  expect(await jobsSucceeded(api, 12, "other", ["Verify"])).toBeFalse();
-  expect(await jobsSucceeded(api, 12, dev, ["Verify", "Missing"])).toBeFalse();
-  expect(calls).toEqual([
-    "actions/runs/12/jobs?per_page=100",
-    "actions/runs/12/jobs?per_page=100",
-    "actions/runs/12/jobs?per_page=100",
-  ]);
 });
 
 test("resume and pre-PR transitions check branches sequentially in exact order and short-circuit", async () => {
@@ -1210,7 +1253,15 @@ test("failingJobs and monitor honor custom conclusions, missing run ids and API 
   );
   expect(withJobs).toEqual({
     state: "failed",
-    detail: "Falló release.yml en Build, Deploy, Smoke (cancelled).",
+    detail: "Se canceló release.yml en Build, Deploy, Smoke.",
+    reason: {
+      code: "production_workflow_failed",
+      params: {
+        workflow: "release.yml",
+        jobs: ["Build", "Deploy", "Smoke"],
+        conclusion: "cancelled",
+      },
+    },
     runUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/88",
   });
 
@@ -1220,7 +1271,11 @@ test("failingJobs and monitor honor custom conclusions, missing run ids and API 
   });
   expect(onError).toEqual({
     state: "failed",
-    detail: "Falló el workflow release.yml (cancelled).",
+    detail: "Se canceló el workflow release.yml.",
+    reason: {
+      code: "production_workflow_failed",
+      params: { workflow: "release.yml", conclusion: "cancelled" },
+    },
     runUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/88",
   });
 
@@ -1230,7 +1285,11 @@ test("failingJobs and monitor honor custom conclusions, missing run ids and API 
   });
   expect(withoutId).toEqual({
     state: "failed",
-    detail: "Falló el workflow release.yml (cancelled).",
+    detail: "Se canceló el workflow release.yml.",
+    reason: {
+      code: "production_workflow_failed",
+      params: { workflow: "release.yml", conclusion: "cancelled" },
+    },
     runUrl: undefined,
   });
 });

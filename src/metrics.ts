@@ -242,15 +242,15 @@ export function batchSummaries(history: Batch[]) {
     }),
   }));
 }
-export type SyncState = "ok" | "paused" | "error";
-export type SyncStatus = {
+type SyncState = "ok" | "paused" | "error";
+type SyncStatus = {
   repo: string;
   state: SyncState;
   stamp: string;
   error: string | null;
 };
 
-export function sanitizeSyncError(error: unknown): string {
+function sanitizeSyncError(error: unknown): string {
   if (error instanceof Error) {
     if (error.name === "TimeoutError" || error.name === "AbortError")
       return "Tiempo de espera agotado";

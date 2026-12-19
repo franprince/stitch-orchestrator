@@ -13,7 +13,7 @@ import { Loops } from "./loops";
 import { classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
 import { Queue } from "./queue";
-import { classifyOnboardingError } from "./reasons";
+import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
@@ -377,24 +377,6 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(String(get("projects"))).toContain(ownRepo);
   expect(String(get("projects"))).toContain("Releases desactivadas");
   expect(get("new").disabled).toBeTrue();
-});
-
-test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(
-    uiText("classification.js") + "\n" + uiText("batch-map.js") + "\nreturn latestBatches;",
-  )();
-  const one = { pr: 226, sha: "one" };
-  const two = { pr: 227, sha: "two" };
-  const history = [
-    { repo, id: "manual", items: [one] },
-    { repo, id: "recovery", items: [one] },
-    { repo, id: "group", items: [one, two] },
-    { repo: "spoty-stats", id: "other", items: [one] },
-    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
-  ];
-  expect(latestBatches(history)).toEqual([history[0], { ...history[2], items: [two] }, history[3]]);
-  expect(history[2].items).toEqual([one, two]);
-  expect(history).toHaveLength(5);
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
@@ -1977,13 +1959,15 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
 });
 
 test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
+  const reasonsCode = uiText("reasons.js");
   const source = uiText("panel.js");
-  const start = source.indexOf("const releaseStates = {");
+  const start = source.indexOf("const policyDeliveryStates = {");
   const end = source.indexOf("const active = [");
   const slice = source.slice(start, end);
   const helpers = new Function(
     "span",
-    `${slice}
+    `${reasonsCode}
+    ${slice}
     return {
       batchReasons,
       legacyBatchMessages,
@@ -1991,11 +1975,21 @@ test("panel formatters localize all structured reasons, legacy English rows, and
       releaseReasons,
       legacyReleaseMessages,
       formatReleaseReason,
+      formatReleaseTechnicalDetail,
       policyDeliveryStates,
       onboardingErrors,
       formatOnboarding,
     };`,
   )((cls: string, text: string) => ({ cls, text }));
+
+  // Every BatchReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of BATCH_REASON_CODES) {
+    expect(Object.hasOwn(helpers.batchReasons, code)).toBeTrue();
+    const text = helpers.formatBatchReason({
+      reason: { code, params: { path: "a.ts", paths: ["a.ts"], limit: 2500, next: "1234567" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
 
   // Every structured batch reason produces localized Spanish copy
   for (const code of Object.keys(helpers.batchReasons)) {
@@ -2026,6 +2020,37 @@ test("panel formatters localize all structured reasons, legacy English rows, and
     expect(text).not.toBe(legacy);
     expect(text.length).toBeGreaterThan(15);
   }
+
+  // Every ReleaseReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of RELEASE_REASON_CODES) {
+    expect(Object.hasOwn(helpers.releaseReasons, code)).toBeTrue();
+    const text = helpers.formatReleaseReason({
+      state: "failed",
+      reason: {
+        code,
+        params: {
+          state: "checking",
+          workflow: "ci.yml",
+          jobs: ["build"],
+          conclusion: "failure",
+          sha: "deadbee",
+          target: "production",
+          vercelState: "error",
+          technicalDetail: "Build failed on edge",
+        },
+      },
+    });
+    expect(text.length).toBeGreaterThan(10);
+    expect(text).not.toMatch(/\b(failure|error|cancelled|timed_out|Build failed on edge)\b/);
+  }
+  expect(
+    helpers.formatReleaseTechnicalDetail({
+      reason: {
+        code: "production_vercel_failed",
+        params: { target: "production", vercelState: "error", technicalDetail: "Build failed" },
+      },
+    }),
+  ).toBe("Build failed");
 
   // Every structured release reason produces localized Spanish copy
   for (const code of Object.keys(helpers.releaseReasons)) {
@@ -2098,6 +2123,7 @@ const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.u
 const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
 const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
+const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
 const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
 const loopsSource = uiText("loops.js");
 const selectorSource = uiText("selector.js");
@@ -2349,6 +2375,7 @@ function createPanelHarness(
     ${processingSource}
     ${resolutionSource}
     ${unblockSource}
+    ${reasonsSource}
     ${panelSource}
     return {
       refresh,
@@ -2525,7 +2552,7 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     unblockTargets: currentBatches.unblockTargets,
     unblockCount: currentBatches.unblockCount,
     summary: computeSummary(prRepos, baseRows, baseBatches),
-    processingCounts: computeProcessingCounts(prRepos, baseRows),
+    processingCounts: computeProcessingCounts(prRepos, baseRows, baseBatches),
     charts: computeCharts(prRepos, baseRows, now),
     batchRepos: [repo, "spoty-stats"],
     quota: {
@@ -2976,6 +3003,133 @@ test("refresh() skips display() on unchanged payloads, updates status, and clear
   nextResponse = new Response(JSON.stringify(updated));
   await h.api.refresh();
   expect(h.listRebuilds).toBe(0);
+});
+
+test("discarded PRs stay out of normal totals and remain accessible in the explicit closed filters", async () => {
+  const { panel } = setup();
+  const { worker } = panel;
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+  await panel.metrics.sync(repo, (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                number: 101,
+                title: "Open eligible PR",
+                state: "OPEN",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/101",
+                headRefOid: sha(101),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/a.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 102,
+                title: "Regular closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/102",
+                headRefOid: sha(102),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/b.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 103,
+                title: "Discarded closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/103",
+                headRefOid: sha(103),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/c.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+            ],
+          },
+        },
+      },
+    })) as unknown as typeof fetch);
+
+  worker.save(
+    {
+      id: "batch-discarded-103",
+      repo,
+      started: Date.now(),
+      attempt: 1,
+      state: "hold",
+      base_sha: "base",
+      items: [{ pr: 103, head_sha: sha(103), paths: ["src/c.ts"] }],
+      recovery: [{ pr: 103, sha: sha(103), status: "discarded", reason: "Descartado." }],
+    },
+    "hold",
+  );
+
+  const snap = panel.snapshot("csrf-token");
+  expect(snap.unmergedTotal).toBe(2);
+  expect(snap.rowsTotal).toBe(2);
+  expect(snap.rows.map((r) => r.num)).toEqual([101, 102]);
+  expect(snap.processingCounts[""]).toEqual({
+    "": 2,
+    eligible: 1,
+    active: 0,
+    blocked: 0,
+    manual: 0,
+    closed: 1,
+  });
+  expect(snap.processingCounts[repo]).toEqual(snap.processingCounts[""]);
+
+  const listAll = panel.listPRs(new URLSearchParams({ integrated: "0", hideDiscarded: "1" }));
+  expect(listAll.unmergedTotal).toBe(2);
+  expect(listAll.total).toBe(2);
+  expect(listAll.processingCounts).toEqual(snap.processingCounts[""]);
+
+  for (const filter of ["processing", "state"]) {
+    const closed = panel.listPRs(
+      new URLSearchParams({ integrated: "0", hideDiscarded: "1", [filter]: "closed" }),
+    );
+    expect(closed.total).toBe(2);
+    expect(closed.items.map((r) => r.num).sort()).toEqual([102, 103]);
+  }
+
+  // Initial panel load via snapshotListPage renders matching Sin integrar and Todos counts
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") return Response.json(panel.listPRs(u.searchParams));
+      return Response.json(snap);
+    },
+  });
+  await h.api.displayList();
+  expect(Number(h.elements.get("unmerged-count").textContent)).toBe(2);
+  const chips = Object.fromEntries(
+    h.elements
+      .get("processing-options")
+      .children.map((btn: any) => [btn.dataset.status, btn.lastElementChild.textContent]),
+  );
+  expect(chips[""]).toBe(2);
+  expect(chips.eligible).toBe(1);
+  expect(chips.closed).toBe(1);
 });
 
 test("metrics() renders server-precomputed Buenos Aires sparklines without client-side Intl.DateTimeFormat calls", () => {
@@ -3714,7 +3868,7 @@ test("onboarding statuses report structured alert flags for ok, incomplete, erro
   await login();
   const snapshot = await (await send("/data")).json();
   const source = uiText("panel.js");
-  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtStart = source.indexOf("const policyDeliveryStates = {");
   const fmtEnd = source.indexOf("const active = [");
   const infoStart = source.indexOf("function onboardingInfo(entry)");
   const infoEnd = source.indexOf("function workerForm(");
@@ -4073,6 +4227,269 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
     ).status,
   ).toBe(303);
   expect(panel.loops.view().projects[0].paused).toBeTrue();
+});
+
+test("dashboard markup configures ARIA groups, Loops live region, persistent notice live regions, and #guide tabindex", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  // Requirement 1: #loop-tabs and #modes have role="group" and non-empty aria-label
+  expect(page).toContain(
+    '<div class="switch flex" id="loop-tabs" role="group" aria-label="Estado de las tareas"></div>',
+  );
+  expect(page).toContain(
+    '<div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">',
+  );
+
+  // Requirement 3: #loop-list omits aria-live while #loop-count has aria-live="polite"
+  expect(page).toContain('<div id="loop-list"></div>');
+  expect(page).not.toContain('id="loop-list" aria-live');
+  expect(page).toContain('<span id="loop-count" aria-live="polite"></span>');
+
+  // Requirement 4: persistent #notice-status and #notice-alert mounted without hidden
+  expect(page).toContain(
+    '<div id="notice-status" role="status" aria-live="polite" aria-atomic="true"></div>',
+  );
+  expect(page).toContain(
+    '<div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>',
+  );
+  expect(page).toContain('<div id="notice" class="flex" hidden><span></span>');
+  expect(page).not.toContain('id="notice" role="status"');
+
+  // Requirement 6: #guide is programmatically focusable
+  expect(page).toContain('<h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>');
+});
+
+test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {
+  const { get, nodes } = await loopPanel();
+  const sidebarButtons = nodes(get("loop-groups")).filter((n) => n.tagName === "BUTTON");
+  expect(sidebarButtons.length).toBeGreaterThanOrEqual(2);
+  for (const btn of sidebarButtons) {
+    expect(btn.getAttribute("aria-label")).toBeNull();
+  }
+  const tabButtons = nodes(get("loop-tabs")).filter((n) => n.tagName === "BUTTON");
+  expect(tabButtons).toHaveLength(3);
+  for (const btn of tabButtons) {
+    expect(btn.getAttribute("aria-label")).toBeNull();
+  }
+});
+
+test("notice() routes polite and assertive live regions and ciRetryButton uses an inline role=status element", async () => {
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const makeNode = (tag = "div") => {
+    const attrs = new Map<string, string>();
+    const classes = new Set<string>();
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      classList: {
+        toggle(name: string, force?: boolean) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains(name: string) {
+          return classes.has(name);
+        },
+      },
+      append(...items: any[]) {
+        for (const item of items) this.children.push(item);
+      },
+      insertBefore(item: any) {
+        this.children.push(item);
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      querySelector() {
+        return null;
+      },
+      get firstElementChild() {
+        return this.children[0] ?? null;
+      },
+    };
+    return node;
+  };
+
+  const noticeBox = makeNode("div");
+  noticeBox.hidden = true;
+  noticeBox.append(makeNode("span"));
+  const noticeStatus = makeNode("div");
+  const noticeAlert = makeNode("div");
+  const detailDialog = makeNode("dialog");
+  detailDialog.close = () => {
+    detailDialog.open = false;
+  };
+  const byId: Record<string, any> = {
+    notice: noticeBox,
+    "notice-status": noticeStatus,
+    "notice-alert": noticeAlert,
+    detail: detailDialog,
+  };
+  let nextFetchStatus = 409;
+  let nextFetchPayload: any = { result: "refused" };
+  let throwFetch = false;
+
+  const harness = new Function(
+    "document",
+    "data",
+    "fetch",
+    "location",
+    "setTimeout",
+    `const $ = (id) => document.getElementById(id);
+    function el(name, className = "", ...children) {
+      const node = document.createElement(name);
+      node.className = className;
+      node.append(...children);
+      return node;
+    }
+    const div = (c, ...children) => el("div", c, ...children);
+    const span = (c, text) => Object.assign(el("span", c), {textContent: text});
+    const icon = () => el("svg");
+    const refresh = () => {};
+    const updateCsrf = () => {};
+    ${panelSource.slice(panelSource.indexOf("function button("), panelSource.indexOf("const githubRepo ="))}
+    ${panelSource.slice(panelSource.indexOf("function ciRetryButton("), panelSource.indexOf("function batchLink("))}
+    ${panelSource.slice(panelSource.indexOf("async function postForm("), panelSource.indexOf("function mergeAction("))}
+    ${panelSource.slice(panelSource.indexOf("function clearNotice("), panelSource.indexOf("function workerFeedback("))}
+    return { button, notice, clearNotice, ciRetryButton };`,
+  )(
+    {
+      getElementById: (id: string) => byId[id] ?? null,
+      createElement: (tag: string) => makeNode(tag),
+      querySelectorAll: () => [],
+    },
+    { csrf: "tok" },
+    async () => {
+      if (throwFetch) throw new Error("network");
+      return new Response(JSON.stringify(nextFetchPayload), { status: nextFetchStatus });
+    },
+    { reload() {} },
+    (fn: () => void) => fn(),
+  );
+
+  // button() omits aria-label when empty and sets it when provided
+  expect(harness.button("", "", () => {}, "Texto").getAttribute("aria-label")).toBeNull();
+  expect(harness.button("", "Cerrar", () => {}, "×").getAttribute("aria-label")).toBe("Cerrar");
+
+  // notice() routes polite vs assertive live regions
+  harness.notice("Guardado", false);
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeStatus.textContent).toBe("Guardado");
+  expect(noticeAlert.textContent).toBe("");
+
+  harness.notice("Fallo de red", true);
+  expect(noticeStatus.textContent).toBe("");
+  expect(noticeAlert.textContent).toBe("Fallo de red");
+
+  harness.clearNotice();
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeStatus.textContent).toBe("");
+  expect(noticeAlert.textContent).toBe("");
+
+  // ciRetryButton keeps button label intact and updates inline role="status"
+  const container = harness.ciRetryButton({ id: "b1", retryHead: "abc", pr: 12 });
+  const [sendBtn, statusEl] = container.children;
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.getAttribute("role")).toBe("status");
+  expect(statusEl.textContent).toBe("");
+
+  // 409 stale
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(sendBtn.textContent).toBe("");
+  expect(statusEl.textContent).toContain("El lote cambió");
+
+  // refused
+  nextFetchStatus = 200;
+  nextFetchPayload = { result: "refused" };
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.textContent).toContain("GitHub rechazó");
+
+  // network error
+  throwFetch = true;
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.textContent).toContain("Sin confirmación");
+});
+
+test("dialogs focus #guide and #target on open, bindRowClick focuses target, and #detail restores focus after re-render", async () => {
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  expect(panelSource).toContain("target.focus({ preventScroll: true });");
+  expect(panelSource).toContain('$("target").focus({ preventScroll: true });');
+  expect(panelSource).toContain("guide.tabIndex = -1;");
+  expect(panelSource).toContain("guide.focus({ preventScroll: true });");
+  expect(panelSource).toContain("restoreDetailFocus();");
+
+  // Verify focus restoration when original opener is detached by displayList()
+  const focused: any[] = [];
+  const makeFocusable = (focusKey: string, connected = true) => ({
+    isConnected: connected,
+    dataset: { focusKey, focusFallback: "" },
+    id: "",
+    getAttribute: () => "",
+    focus() {
+      focused.push(this);
+    },
+  });
+  const detachedOpener = makeFocusable("conflict:repo#42", false);
+  const rerenderedOpener = makeFocusable("conflict:repo#42", true);
+  const detail = {
+    open: false,
+    scrollTop: 0,
+    showModal() {
+      this.open = true;
+    },
+  };
+  const detailContent = { replaceChildren() {}, removeAttribute() {} };
+  const doc = {
+    body: {},
+    documentElement: {},
+    activeElement: detachedOpener,
+    getElementById(id: string) {
+      if (id === "detail") return detail;
+      if (id === "detail-content") return detailContent;
+      return null;
+    },
+    createElement() {
+      return { id: "", className: "", tabIndex: 0, append() {}, focus() {} };
+    },
+    querySelector(sel: string) {
+      return sel === '[data-focus-key="conflict:repo#42"]' ? rerenderedOpener : null;
+    },
+  };
+  const api = new Function(
+    "document",
+    "CSS",
+    `const $ = (id) => document.getElementById(id);
+    function el(name, className = "", ...children) {
+      const node = document.createElement(name);
+      node.className = className;
+      node.append(...children);
+      return node;
+    }
+    let detailSeq = 0;
+    ${panelSource.slice(panelSource.indexOf("let releaseNotesController = null;"), panelSource.indexOf("function fields("))}
+    return { showDetail, restoreDetailFocus };`,
+  )(doc, { escape: (s: string) => s });
+
+  api.showDetail("Resolver conflictos");
+  detail.open = false;
+  api.restoreDetailFocus();
+  expect(focused).toEqual([rerenderedOpener]);
 });
 
 test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars, and mobile layout rules", async () => {
@@ -5390,7 +5807,7 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
   expect(submit.disabled).toBeFalse();
 });
 
-test("ciRetryButton restores label and enabled state and renders errors in a separate alert element", async () => {
+test("ciRetryButton restores label and enabled state and renders errors in a separate live region", async () => {
   const source = uiText("panel.js");
   const ciSlice = source.slice(
     source.indexOf("function ciRetryButton("),
@@ -5476,7 +5893,7 @@ test("ciRetryButton restores label and enabled state and renders errors in a sep
   const sendBtn = container.children[0];
   const labelNode = sendBtn.children[1];
   const alertEl = container.children[1];
-  expect(alertEl.attrs.get("role")).toBe("alert");
+  expect(alertEl.attrs.get("role")).toBe("status");
   expect(labelNode.textContent).toBe("Reintentar CI");
 
   // 1. Stale (409)

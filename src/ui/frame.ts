@@ -16,7 +16,8 @@ export const uiText = (
     | "processing.css"
     | "resolution.js"
     | "conflicts.js"
-    | "unblock.js",
+    | "unblock.js"
+    | "reasons.js",
 ) => readFileSync(import.meta.dir + "/" + file, "utf8");
 const common = uiText("common.css");
 
