@@ -1454,7 +1454,9 @@ export class Worker {
     const ordered: (PrimaryReview | undefined)[] = b.items.map((item) =>
       b.primaryReviews?.find((r) => r.pr === item.pr),
     );
-    const job = (async () => {
+    let job: Promise<void> | undefined;
+    job = (async () => {
+      await Promise.resolve();
       try {
         await mapWithConcurrency(pending, localReviewConcurrency, async (index) => {
           if (stopped()) throw Error("paused");

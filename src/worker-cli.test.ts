@@ -281,9 +281,7 @@ function batchSetup(count: number, cliImpl: ReviewCall, q = new Queue()) {
         deletions: 1,
         changed_files: 1,
       }));
-    const item = batchItems.find(
-      (x) => p.includes(x.head_sha) || p.startsWith("pulls/" + x.pr),
-    );
+    const item = batchItems.find((x) => p.includes(x.head_sha) || p.startsWith("pulls/" + x.pr));
     if (!item) throw Error("Unexpected API request: " + p);
     if (p.includes("/reviews?")) return [];
     const files = [
@@ -432,9 +430,13 @@ test("pausing mid-batch stops subsequent CLI calls and transitions batch to hold
 test("restarting Worker against SQLite with a partially reviewed awaiting batch resumes only remaining PRs", async () => {
   const q = new Queue();
   const reviewedPRs: number[] = [];
-  const { worker: first, batchItems } = batchSetup(4, async () => {
-    throw Error("should not run on first worker");
-  }, q);
+  const { worker: first, batchItems } = batchSetup(
+    4,
+    async () => {
+      throw Error("should not run on first worker");
+    },
+    q,
+  );
 
   // Seed SQLite with an awaiting batch that already completed PRs 0 and 1 before restart.
   const preReviewed: PrimaryReview[] = batchItems.slice(0, 2).map((item) => ({
