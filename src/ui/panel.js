@@ -1791,6 +1791,11 @@ function showReleases(repos) {
       : [div("empty", "No hay releases registradas.")]),
   );
 }
+function restoreReleaseTarget(requested) {
+  // Setting a missing option clears the selection. A new target always needs explicit confirmation.
+  $("target").value = requested;
+  confirmRepo();
+}
 function confirmRepo() {
   const repo = $("target").value;
   const latest = data.releases.find((x) => x.repo === repo);
@@ -1893,8 +1898,10 @@ function pauseControls() {
     form.append(row);
   }
   form.onsubmit = (event) => {
-    if (!event.submitter || !event.submitter.value) return event.preventDefault();
+    event.preventDefault();
+    if (!event.submitter || !event.submitter.value) return;
     action.value = data.stopped.includes(event.submitter.value) ? "start" : "stop";
+    void submitMutation(form, event.submitter, "worker");
   };
   return form;
 }
@@ -1993,6 +2000,12 @@ function reviewControls() {
     actions.append(resume);
   } else actions.append(submit("pause", "Pausar revisiones"));
   form.append(quota, actions);
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    const submitter = event.submitter || form.querySelector('button[type="submit"]:not(:disabled)');
+    if (!submitter) return;
+    void submitMutation(form, submitter, "worker");
+  };
   return form;
 }
 function syncDetail(repo) {
@@ -2038,7 +2051,13 @@ function syncStatusList() {
     }),
   );
 }
-function healthDetail() {
+function healthDetail(feedback = null) {
+  const activeTab = $("detail").open
+    ? $("detail-content").querySelector('.service-tab[aria-selected="true"]')?.dataset.tab
+    : null;
+  const status = feedback
+    ? [Object.assign(el("p", feedback.bad ? "orange" : "", feedback.message), { role: "status" })]
+    : [];
   const onboarding = onboardingEntries();
   const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
   const alert = onboarding.some(([, info]) => info.error);
@@ -2080,13 +2099,15 @@ function healthDetail() {
     { id: "limits", label: "Límites", alert: false, content: limitsPanel },
     { id: "pause", label: "Pausa", alert: false, content: pausePanel },
   ];
-  const initial = !data.worker.healthy || hasSyncError
-    ? "status"
-    : data.stopped?.length
-      ? "pause"
-      : data.quota?.paused || data.quota?.remaining === 0
-        ? "limits"
-        : "status";
+  const initial = activeTab && tabs.some((tab) => tab.id === activeTab)
+    ? activeTab
+    : !data.worker.healthy || hasSyncError
+      ? "status"
+      : data.stopped?.length
+        ? "pause"
+        : data.quota?.paused || data.quota?.remaining === 0
+          ? "limits"
+          : "status";
   const tablist = div("service-tabs");
   tablist.setAttribute("role", "tablist");
   tablist.setAttribute("aria-label", "Secciones del estado del servicio");
@@ -2146,7 +2167,7 @@ function healthDetail() {
     }
   };
   selectTab(initial);
-  showDetail("Estado del servicio", div("service-status", tablist, ...panels.values()));
+  showDetail("Estado del servicio", ...status, div("service-status", tablist, ...panels.values()));
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
 function showStatus(repos = visibleRepos()) {
@@ -2251,7 +2272,8 @@ function display() {
   const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
   const target = $("target").value;
   $("target").replaceChildren(...canPublish.map((r) => new Option(r, r)));
-  if (canPublish.includes(target)) $("target").value = target;
+  if ($("modal").open) restoreReleaseTarget(target);
+  else if (canPublish.includes(target)) $("target").value = target;
   $("new").disabled = repo ? !canPublish.includes(repo) : !canPublish.length;
   $("new").title = $("new").disabled
     ? publishEnabled
@@ -2280,6 +2302,112 @@ function notice(message, bad = false, action = null) {
     box.insertBefore(retry, box.querySelector(".dismiss"));
   }
 }
+function workerFeedback(result, fallback = "") {
+  const messages = {
+    save: "Configuración guardada. " + (data.quota?.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
+    resume: "Revisiones reanudadas. " + (data.quota?.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
+    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
+    start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
+    stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
+    blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
+    stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
+  };
+  if (Object.hasOwn(messages, result)) {
+    return { message: messages[result], bad: result === "stale" || result === "blocked" };
+  }
+  return fallback ? { message: fallback, bad: true } : null;
+}
+function releaseFeedback(result) {
+  return {
+    message:
+      result === "queued"
+        ? "Release en cola. El worker la procesará en el próximo ciclo."
+        : "Ya hay una release pendiente para ese proyecto.",
+    bad: result !== "queued",
+  };
+}
+let mutationRevision = 0;
+let releaseDialog = 0;
+async function submitMutation(form, submitter, kind) {
+  if (form.dataset.busy === "1") return;
+  const body = new URLSearchParams();
+  for (const [name, value] of new FormData(form, submitter || undefined)) body.append(name, String(value));
+  const controls = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
+  const previous = controls.map((control) => control.disabled);
+  const revision = ++mutationRevision;
+  const dialog = releaseDialog;
+  const currentRelease = () => $("modal").open && releaseDialog === dialog;
+  let refreshedModal = false;
+  form.dataset.busy = "1";
+  for (const control of controls) control.disabled = true;
+  try {
+    const res = await fetch(form.getAttribute("action"), {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body,
+      cache: "no-store",
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status === 401) {
+      location.replace("/dashboard");
+      return;
+    }
+    const payload = res.headers.get("content-type")?.includes("application/json")
+      ? await res.json()
+      : null;
+    if (revision !== mutationRevision || data.csrf !== body.get("csrf")) {
+      pendingRefresh = true;
+      return;
+    }
+    if (payload?.snapshot) {
+      if (kind === "worker") loopPanel.invalidate();
+      data = payload.snapshot;
+      lastPayload = JSON.stringify(data);
+      updateCsrf(data.csrf);
+      display();
+    }
+    if (kind === "worker") {
+      const feedback = workerFeedback(
+        payload?.result,
+        payload?.error || (res.ok ? "" : "No se pudieron guardar los cambios. Intentá de nuevo."),
+      );
+      if (feedback) notice(feedback.message, feedback.bad);
+      if (form.isConnected && $("detail").open) healthDetail(feedback);
+      return;
+    }
+    if (payload?.result === "queued" || payload?.result === "busy") {
+      if (currentRelease()) $("modal").close();
+      const feedback = releaseFeedback(payload.result);
+      notice(feedback.message, feedback.bad);
+      return;
+    }
+    const message =
+      workerFeedback(payload?.result)?.message ||
+      payload?.error ||
+      "No se pudo crear la release. Intentá de nuevo.";
+    if (currentRelease() && payload?.snapshot) {
+      restoreReleaseTarget(body.get("repo"));
+      refreshedModal = true;
+    }
+    if (currentRelease()) $("warning").textContent = message;
+    notice(message, true);
+  } catch {
+    const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
+    notice(message, true);
+    if (kind === "worker" && form.isConnected && $("detail").open) healthDetail({ message, bad: true });
+    if (kind === "release" && currentRelease()) $("warning").textContent = message;
+  } finally {
+    delete form.dataset.busy;
+    if (form.isConnected && !refreshedModal && (kind === "worker" || currentRelease())) {
+      controls.forEach((control, index) => {
+        control.disabled = previous[index];
+      });
+    }
+  }
+}
 let lastPayload = JSON.stringify(data);
 let refreshing = false;
 let pendingRefresh = false;
@@ -2290,6 +2418,8 @@ async function refresh() {
     return;
   }
   pendingRefresh = false;
+  const revision = mutationRevision;
+  const csrf = data.csrf;
   refreshing = true;
   $("refresh").setAttribute("aria-busy", "true");
   try {
@@ -2300,6 +2430,10 @@ async function refresh() {
     }
     if (!res.ok) throw Error();
     const raw = await res.text();
+    if (revision !== mutationRevision || data.csrf !== csrf || document.querySelector("dialog[open]")) {
+      pendingRefresh = true;
+      return;
+    }
     if (raw === lastPayload) {
       if (location.hash === "#loops") {
         await loopPanel.load();
@@ -2313,13 +2447,11 @@ async function refresh() {
       return;
     }
     const fresh = JSON.parse(raw);
-    if (fresh.csrf !== data.csrf) {
-      location.reload();
-      return;
-    }
+    const csrfChanged = fresh.csrf !== data.csrf;
     const focused = document.activeElement;
     lastPayload = raw;
     data = fresh;
+    if (csrfChanged) updateCsrf(data.csrf);
     if (location.hash === "#loops") await loopPanel.load();
     display();
     // A live update should not drop keyboard focus from a row or chart.
@@ -2346,7 +2478,7 @@ async function refresh() {
   }
 }
 const loopPanel = createLoopPanel();
-$("worker").onclick = healthDetail;
+$("worker").onclick = () => healthDetail();
 $("refresh").onclick = () => refresh();
 $("repo").onchange = () => {
   page = 0;
@@ -2355,13 +2487,15 @@ $("repo").onchange = () => {
 };
 $("target").onchange = confirmRepo;
 $("new").onclick = () => {
+  releaseDialog++;
   if ($("repo").value) $("target").value = $("repo").value;
   confirmRepo();
   $("modal").showModal();
 };
 $("cancel").onclick = () => $("modal").close();
-$("modal").querySelector("form").onsubmit = () => {
-  $("submit").disabled = true;
+$("modal").querySelector("form").onsubmit = (event) => {
+  event.preventDefault();
+  void submitMutation(event.currentTarget, event.submitter || $("submit"), "release");
 };
 for (const dialog of document.querySelectorAll("dialog")) {
   dialog.addEventListener("close", () => {
@@ -2500,25 +2634,13 @@ document.addEventListener("keydown", (event) => {
 const params = new URLSearchParams(location.search);
 const workerResult = params.get("worker");
 if (workerResult) {
-  const messages = {
-    save: "Configuración guardada. " + (data.quota?.paused ? "Las revisiones siguen en pausa." : "Se aplican desde el próximo ciclo."),
-    resume: "Revisiones reanudadas. " + (data.quota?.remaining ? "El worker ya está comprobando la cola." : "La cola espera el próximo cupo."),
-    pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",
-    start: "Se reanudó el procesamiento. Se respetan las demás pausas y límites.",
-    stop: "Pausa completa aplicada. Las operaciones ya enviadas pueden terminar.",
-    blocked: "El proyecto está en pausa. Reanudalo para crear una release.",
-    stale: "La configuración cambió en otra pestaña. Revisá los valores actuales.",
-  };
-  if (Object.hasOwn(messages, workerResult)) notice(messages[workerResult], workerResult === "stale" || workerResult === "blocked");
+  const feedback = workerFeedback(workerResult);
+  if (feedback) notice(feedback.message, feedback.bad);
 }
 const releaseResult = params.get("release");
 if (releaseResult) {
-  notice(
-    releaseResult === "queued"
-      ? "Release en cola. El worker la procesará en el próximo ciclo."
-      : "Ya hay una release pendiente para ese proyecto.",
-    releaseResult !== "queued",
-  );
+  const feedback = releaseFeedback(releaseResult);
+  notice(feedback.message, feedback.bad);
 }
 if (workerResult || releaseResult) history.replaceState(null, "", "/dashboard" + location.hash);
 // Keep the global explanation visible without pushing the entire map off a phone screen.

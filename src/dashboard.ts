@@ -15,7 +15,7 @@ import { ConflictFixes } from "./conflict-fixes";
 import { oid } from "./review-patch";
 import { ownRepo } from "./loop-api";
 import { OrchestratorReviews } from "./orchestrator-reviews";
-import { dashboardPage, loginPage } from "./page";
+import { dashboardPage, errorPage, loginPage } from "./page";
 import { publishing, type Releases } from "./releases";
 import type { Batch, Worker } from "./worker";
 import type { Repo } from "./queue";
@@ -441,10 +441,16 @@ export class Dashboard {
     );
     const respond = (body: string, status = 200) =>
       new Response(body, { headers, status });
+    const json = (body: unknown, status = 200) => {
+      headers.set("Content-Type", "application/json; charset=utf-8");
+      return Response.json(body, { headers, status });
+    };
     const redirect = (where: string) => {
       headers.set("Location", where);
       return respond("", 303);
     };
+    const wantsJson =
+      req.headers.get("accept")?.includes("application/json") ?? false;
     if (!this.login.ready) return respond("No disponible", 503);
     const now = Date.now();
     for (const [k, v] of this.sessions)
@@ -512,14 +518,36 @@ export class Dashboard {
       return redirect("/dashboard");
     }
     if (req.method !== "POST") return respond("", 405);
+    const forbidden = (message: string) =>
+      wantsJson
+        ? json({ error: message }, 403)
+        : respond(
+            errorPage(
+              "Solicitud rechazada",
+              "No se pudo validar la solicitud",
+              message,
+            ),
+            403,
+          );
     if (
       req.headers.get("origin") !== origin ||
       req.headers.get("content-type")?.split(";")[0] !==
         "application/x-www-form-urlencoded"
     )
-      return respond("", 403);
+      return forbidden(
+        "El pedido no provino del panel. Volvé al panel e intentá de nuevo.",
+      );
     const form = new URLSearchParams(await req.text());
-    if (!session || form.get("csrf") !== session.csrf) return respond("", 403);
+    if (!session) {
+      if (wantsJson) return json({ error: "Sesión vencida." }, 401);
+      return forbidden(
+        "Tu sesión venció. Volvé al panel para iniciar sesión de nuevo.",
+      );
+    }
+    if (form.get("csrf") !== session.csrf)
+      return forbidden(
+        "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
+      );
     const authorized = () =>
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
@@ -607,21 +635,76 @@ export class Dashboard {
     }
     if (path === "/dashboard/worker") {
       const result = this.changeWorker(form);
-      if (result === "invalid") return respond("Límites inválidos", 400);
-      if (result === "stale") return redirect("/dashboard?worker=stale");
-      session.csrf = random();
+      if (result === "invalid") {
+        if (wantsJson)
+          return json(
+            {
+              result,
+              error: "Límites inválidos",
+              snapshot: this.snapshot(session.csrf),
+            },
+            400,
+          );
+        return respond(
+          errorPage(
+            "Límites inválidos",
+            "Límites inválidos",
+            "Revisá los valores ingresados y volvé a intentar desde el panel.",
+          ),
+          400,
+        );
+      }
+      if (result === "stale") {
+        if (wantsJson)
+          return json(
+            { result, snapshot: this.snapshot(session.csrf) },
+            409,
+          );
+        return redirect("/dashboard?worker=stale");
+      }
+      if (wantsJson)
+        return json({ result, snapshot: this.snapshot(session.csrf) });
       return redirect("/dashboard?worker=" + result);
     }
     if (path !== "/dashboard/release") return respond("", 404);
     const repo = form.get("repo") as Repo;
-    if (!this.publish.includes(repo) || form.get("confirm") !== repo)
-      return respond("Proyecto no habilitado", 400);
-    if (this.worker.controls.stopped(repo))
+    if (!this.publish.includes(repo) || form.get("confirm") !== repo) {
+      if (wantsJson)
+        return json(
+          {
+            result: "invalid",
+            error: "Proyecto no habilitado",
+            snapshot: this.snapshot(session.csrf),
+          },
+          400,
+        );
+      return respond(
+        errorPage(
+          "Proyecto no habilitado",
+          "Proyecto no habilitado",
+          "Este proyecto no está habilitado para releases manuales o la confirmación no coincide.",
+        ),
+        400,
+      );
+    }
+    if (this.worker.controls.stopped(repo)) {
+      if (wantsJson)
+        return json(
+          {
+            result: "blocked",
+            error: "El proyecto está en pausa. Reanudalo para crear una release.",
+            snapshot: this.snapshot(session.csrf),
+          },
+          409,
+        );
       return redirect("/dashboard?worker=blocked");
+    }
     const version =
       "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
     const ok = this.releases.enqueue(repo, version);
-    session.csrf = random();
-    return redirect("/dashboard?release=" + (ok ? "queued" : "busy"));
+    const result = ok ? "queued" : "busy";
+    if (wantsJson)
+      return json({ result, snapshot: this.snapshot(session.csrf) });
+    return redirect("/dashboard?release=" + result);
   }
 }
