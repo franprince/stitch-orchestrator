@@ -80,6 +80,10 @@ const DAY_FORMAT = new Intl.DateTimeFormat("en-CA", {
   timeZone: "America/Argentina/Buenos_Aires",
 });
 
+export function dayKey(now = Date.now()): string {
+  return DAY_FORMAT.format(now);
+}
+
 const prKey = (repo: string, num: number) => repo + "/" + num;
 
 function parsePage(raw: string | null): number {
@@ -176,6 +180,18 @@ export function indexRows(rows: ClassifiedRow[]) {
   return byPR;
 }
 
+export function indexBatches(batches: BaseBatchSummary[]) {
+  const byBatch = new Map<string, BaseBatchSummary>();
+  for (const b of batches) byBatch.set(b.id, b);
+  return byBatch;
+}
+
+type QueryIndexes = {
+  byPR?: Map<string, ClassifiedRow>;
+  byBatch?: Map<string, BaseBatchSummary>;
+  latest?: Array<BaseBatchSummary & { totalItems?: number }>;
+};
+
 function enrichBatch(
   batch: BaseBatchSummary & { totalItems?: number },
   byPR: Map<string, ClassifiedRow>,
@@ -204,6 +220,7 @@ export function computeSummary(
   repos: Repo[],
   rows: ClassifiedRow[],
   batches: BaseBatchSummary[],
+  latest?: Array<BaseBatchSummary & { totalItems?: number }>,
 ): Record<string, SummaryCounts> {
   const empty = (): SummaryCounts => ({
     open: 0,
@@ -225,7 +242,7 @@ export function computeSummary(
       if (r.integrated) bucket.integrated++;
     }
   }
-  for (const b of latestBatches(batches)) {
+  for (const b of latest ?? latestBatches(batches)) {
     const targets = [result[""], result[b.repo]].filter(Boolean);
     for (const bucket of targets) {
       if (b.state === "hold") bucket.onHold++;
@@ -318,8 +335,9 @@ export function queryBatches(
   rows: ClassifiedRow[],
   params: URLSearchParams,
   stopped: readonly string[] = [],
+  indexes?: Pick<QueryIndexes, "byPR" | "latest">,
 ) {
-  const byPR = indexRows(rows);
+  const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
   const repo = params.get("repo") ?? "";
   const stage = params.get("stage") ?? "";
@@ -339,7 +357,7 @@ export function queryBatches(
     stage === "superseded" ||
     stage === "discarded" ||
     (query.length >= 7 && batches.some((b) => b.id.startsWith(query)));
-  const source = historyMode ? batches : latestBatches(batches);
+  const source = historyMode ? batches : (indexes?.latest ?? latestBatches(batches));
 
   const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
@@ -424,9 +442,9 @@ export function queryPRs(
   params: URLSearchParams,
   enabledRepos?: ReadonlySet<string>,
   batchRepos?: readonly string[],
+  indexes?: Pick<QueryIndexes, "byPR" | "byBatch">,
 ) {
-  const byBatch = new Map<string, BaseBatchSummary>();
-  for (const b of batches) byBatch.set(b.id, b);
+  const byBatch = indexes?.byBatch ?? indexBatches(batches);
 
   const repo = params.get("repo") ?? "";
   const category = params.get("category") ?? "";
@@ -542,7 +560,7 @@ export function queryPRs(
   const start = page * pageSize;
   const items = results.slice(start, start + pageSize);
 
-  const byPR = indexRows(rows);
+  const byPR = indexes?.byPR ?? indexRows(rows);
   const linkedBatches: Record<string, BatchSummary> = {};
   for (const r of items) {
     if (r.batchId && !linkedBatches[r.batchId]) {
@@ -570,15 +588,19 @@ function linkStub(b: BaseBatchSummary | undefined): BatchLinkStub | undefined {
   return b.pr !== undefined ? { id: b.id, pr: b.pr } : { id: b.id };
 }
 
-export function batchDetailData(id: string, batches: BaseBatchSummary[], rows: ClassifiedRow[]) {
-  const byBatch = new Map<string, BaseBatchSummary>();
-  for (const b of batches) byBatch.set(b.id, b);
+export function batchDetailData(
+  id: string,
+  batches: BaseBatchSummary[],
+  rows: ClassifiedRow[],
+  indexes?: Pick<QueryIndexes, "byPR" | "byBatch">,
+) {
+  const byBatch = indexes?.byBatch ?? indexBatches(batches);
 
   const target = byBatch.get(id);
   if (!target) return null;
 
   const index = batches.findIndex((a) => a.id === id);
-  const byPR = indexRows(rows);
+  const byPR = indexes?.byPR ?? indexRows(rows);
   const batch = enrichBatch(target, byPR, true);
   const parent = target.isolatedFrom ? linkStub(byBatch.get(target.isolatedFrom)) : undefined;
   const previous = target.previous_pr
@@ -624,12 +646,19 @@ export function prDetailData(
   num: number,
   rows: ClassifiedRow[],
   batches: BaseBatchSummary[],
+  indexes?: Pick<QueryIndexes, "byPR" | "byBatch">,
 ) {
-  const pr = rows.find((r) => r.repo === repo && r.num === num);
+  const pr = indexes?.byPR
+    ? indexes.byPR.get(prKey(repo, num))
+    : rows.find((r) => r.repo === repo && r.num === num);
   if (!pr) return null;
 
-  const byPR = indexRows(rows);
-  const currentBatch = pr.batchId ? batches.find((b) => b.id === pr.batchId) : undefined;
+  const byPR = indexes?.byPR ?? indexRows(rows);
+  const currentBatch = pr.batchId
+    ? indexes?.byBatch
+      ? indexes.byBatch.get(pr.batchId)
+      : batches.find((b) => b.id === pr.batchId)
+    : undefined;
   const history: Array<{
     id: string;
     pr?: number;

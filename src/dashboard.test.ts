@@ -436,12 +436,17 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
   }
   await login();
   const res = await send("/data");
-  expect(res.headers.get("cache-control")).toContain("no-store");
+  expect(res.headers.get("cache-control")).toBe("private, no-cache");
+  expect(res.headers.get("etag")).toMatch(/^W\/"/);
   expect(res.headers.get("content-type")).toContain("application/json");
   const snapshot = await res.json();
   expect(snapshot.worker.healthy).toBeTrue();
-  expect(snapshot.batches.map((b: any) => b.id)).toEqual(["second", "first"]);
-  expect(snapshot.batches[0]).toMatchObject({
+  expect(snapshot.batches).toBeUndefined();
+  expect(snapshot.batchesTotal).toBeUndefined();
+  const allBatches = (await (await send("/batches")).json()).items;
+  expect(allBatches.map((b: { id: string }) => b.id)).toEqual(["second", "first"]);
+  expect(snapshot.currentBatches.map((b: { id: string }) => b.id)).toEqual(["second"]);
+  expect(allBatches[0]).toMatchObject({
     previous_pr: 44,
     attempt: 2,
     state: "awaiting",
@@ -451,8 +456,8 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       { pr: 43, sha: "other", files: 1 },
     ],
   });
-  expect(snapshot.batches[0].pr).toBeUndefined();
-  expect(snapshot.batches[1].review).toBeUndefined();
+  expect(allBatches[0].pr).toBeUndefined();
+  expect(allBatches[1].review).toBeUndefined();
   expect(snapshot.rows.length).toBe(3);
   expect(snapshot.rows.filter((r: any) => r.batchId)).toEqual([
     expect.objectContaining({
@@ -515,7 +520,7 @@ test("a hold is not a PR rejection and releases are capped per project", async (
     integrated: false,
     rejected: false,
   });
-  expect(data.batches[0].message).toBe("No result after 1h");
+  expect(data.currentBatches[0].message).toBe("No result after 1h");
   expect(data.releases).toHaveLength(13);
   expect(data.releases.at(-1)?.repo).toBe("spoty-stats");
 });
@@ -1833,9 +1838,11 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
     };
 
     const parsedData = JSON.parse(dataText);
-    expect(parsedData.batches).toHaveLength(6);
+    expect(parsedData.batches).toBeUndefined();
+    expect(parsedData.batchesTotal).toBeUndefined();
+    expect(parsedData.currentBatches).toHaveLength(6);
     expect(parsedData.rows).toHaveLength(10);
-    expect(parsedData.batchesTotal).toBe(count);
+    expect(parsedData.currentBatchesTotal).toBe(count);
     expect(parsedData.unmergedTotal + parsedData.integratedTotal).toBe(count);
     expect(parsedData.rowsTotal).toBe(parsedData.unmergedTotal);
   }
@@ -1872,7 +1879,7 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   await login();
   const state = async () => await (await send("/data")).json();
   const first = await state();
-  expect(first.batches[0]).toMatchObject({
+  expect(first.currentBatches[0]).toMatchObject({
     id: "held1",
     inspected: sha,
     ciUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/99",
@@ -1936,7 +1943,7 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
     errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
   };
   const data = panel.snapshot("token");
-  expect(data.batches[0].reason).toEqual({ code: "result_timeout" });
+  expect(data.currentBatches[0].reason).toEqual({ code: "result_timeout" });
   expect(data.releases[0].reason).toEqual({
     code: "timeout",
     params: { state: "checking" },
@@ -2132,8 +2139,10 @@ function createPanelHarness(
   initialData: Record<string, any>,
   opts: {
     hash?: string;
+    search?: string;
     fetchImpl?: (url: string, init?: any) => Promise<Response>;
     manualTimers?: boolean;
+    hasDialog?: () => boolean;
   } = {},
 ) {
   const elements = new Map<string, any>();
@@ -2271,7 +2280,9 @@ function createPanelHarness(
         return { top: 0 };
       },
       scrollIntoView() {},
-      focus() {},
+      focus() {
+        document.activeElement = this;
+      },
       click() {
         this.onclick?.({ target: { closest: () => null } });
       },
@@ -2285,6 +2296,7 @@ function createPanelHarness(
     return el;
   }
 
+  const docListeners = new Map<string, ((e: any) => void)[]>();
   const document: any = {
     hidden: false,
     activeElement: null,
@@ -2300,13 +2312,18 @@ function createPanelHarness(
     createElementNS(_ns: string, tag: string) {
       return makeElement("", tag);
     },
-    querySelector() {
+    querySelector(selector: string) {
+      if (selector === "dialog[open]" && opts.hasDialog?.()) return makeElement("", "dialog");
       return null;
     },
     querySelectorAll() {
       return [];
     },
-    addEventListener() {},
+    addEventListener(type: string, handler: (e: any) => void) {
+      const list = docListeners.get(type) ?? [];
+      list.push(handler);
+      docListeners.set(type, list);
+    },
   };
 
   const windowObj: any = {
@@ -2315,7 +2332,7 @@ function createPanelHarness(
   };
   const locationObj: any = {
     hash: opts.hash ?? "#resumen",
-    search: "",
+    search: opts.search ?? "",
     replace(url: string) {
       replaces.push(url);
     },
@@ -2323,9 +2340,13 @@ function createPanelHarness(
       reloads++;
     },
   };
+  const historyCalls: string[] = [];
   const historyObj = {
-    replaceState(_state: unknown, _unused: string, path: string) {
-      locationObj.hash = new URL(path, origin).hash;
+    replaceState(_state: unknown, _title: string, url: string) {
+      historyCalls.push(url);
+      const parsed = new URL(url, origin);
+      locationObj.search = parsed.search;
+      locationObj.hash = parsed.hash;
     },
   };
 
@@ -2444,6 +2465,8 @@ function createPanelHarness(
     location: locationObj,
     elements,
     timers,
+    historyCalls,
+    docListeners,
     get idReads() {
       return idReads;
     },
@@ -3603,6 +3626,137 @@ test("server-side batch unblockTargets isolates only matching unblockable PRs wi
   await h.api.displayList();
   expect(h.elements.get("unblock").hidden).toBe(false);
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
+});
+
+test("mobile filter bottom sheet markup, styles, and Loop search parity controls are rendered", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).toContain('id="filters-backdrop"');
+  expect(html).toContain('id="filters-sheet"');
+  expect(html).toContain('id="filters-title"');
+  expect(html).toContain('id="filters-close"');
+  expect(html).toContain('id="filters-apply"');
+  expect(html).toContain(">Aplicar<");
+  expect(html).toContain('id="loop-search-clear"');
+  expect(html).toContain(
+    'id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/"',
+  );
+  const css = uiText("panel.css");
+  expect(css).toContain("@media (max-width: 760px)");
+  expect(css).toContain("#filters[open] .filter-backdrop");
+  expect(css).toContain("#filters[open] .popover");
+});
+
+test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
+  const initial = sampleSnapshot();
+  const h = createPanelHarness(initial, { hash: "#prs" });
+  await h.api.displayList();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeFalse();
+
+  // Activating external category card adds a chip in #filter-bar without incrementing #filters-label
+  h.api.setCategory("open");
+  await h.api.displayList();
+  expect(h.elements.get("filter-bar").hidden).toBeFalse();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeFalse();
+
+  // Activating a control inside #filters increments #filters-label accurately
+  h.elements.get("state").value = "conflict";
+  await h.api.displayList();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros (1)");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeTrue();
+});
+
+test("switching from #prs to #prs-integrados hides and clears #eligibility and renders integrated PRs", async () => {
+  const initial = sampleSnapshot();
+  initial._allRows.push({
+    ...initial._allRows[0],
+    num: 205,
+    state: "MERGED",
+    integrated: true,
+    batchId: "batch-merged",
+  });
+  const h = createPanelHarness(initial, { hash: "#prs" });
+  h.elements.get("eligibility").value = "excluded";
+  await h.api.displayList();
+  expect(h.elements.get("eligibility").parentElement.hidden).toBeFalse();
+  expect(h.elements.get("eligibility").value).toBe("excluded");
+
+  h.location.hash = "#prs-integrados";
+  h.window.onhashchange({ oldURL: origin + "/dashboard#prs" });
+  await Promise.resolve();
+  expect(h.elements.get("eligibility").value).toBe("");
+  expect(h.elements.get("eligibility").parentElement.hidden).toBeTrue();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+});
+
+test("/ shortcut focuses #loop-search on #loops, typing reveals #loop-search-clear, and empty search renders Limpiar búsqueda", async () => {
+  const { h, get, nodes, text } = await loopPanel();
+  expect(get("loop-search-clear").hidden).toBeTrue();
+
+  let prevented = false;
+  for (const handler of h.docListeners.get("keydown") ?? []) {
+    handler({
+      key: "/",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      target: { closest: () => null },
+      preventDefault() {
+        prevented = true;
+      },
+    });
+  }
+  expect(prevented).toBeTrue();
+  expect(h.document.activeElement).toBe(get("loop-search"));
+
+  get("loop-search").value = "sin-coincidencias-xyz";
+  get("loop-search").oninput();
+  expect(get("loop-search-clear").hidden).toBeFalse();
+  expect(get("loop-count").textContent).toBe("0 sugerencias");
+  const clearBtn = nodes(get("loop-list")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Limpiar búsqueda"),
+  );
+  expect(clearBtn).toBeTruthy();
+  clearBtn.click();
+  expect(get("loop-search").value).toBe("");
+  expect(get("loop-search-clear").hidden).toBeTrue();
+  expect(get("loop-count").textContent).toBe("2 sugerencias");
+});
+
+test("URL sync persists dashboard filters and hydrates state while stripping transient feedback params", async () => {
+  const initial = sampleSnapshot();
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    search: "?state=conflict&level=complex&order=old&q=kanji&worker=pause",
+  });
+  await Promise.resolve();
+  expect(h.elements.get("state").value).toBe("conflict");
+  expect(h.elements.get("level").value).toBe("complex");
+  expect(h.elements.get("order").value).toBe("old");
+  expect(h.elements.get("search").value).toBe("kanji");
+  expect(h.elements.get("notice").hidden).toBeFalse();
+
+  const lastUrl = h.historyCalls.at(-1) ?? "";
+  const parsed = new URL(lastUrl, origin);
+  expect(parsed.hash).toBe("#prs");
+  expect(parsed.searchParams.get("state")).toBe("conflict");
+  expect(parsed.searchParams.get("level")).toBe("complex");
+  expect(parsed.searchParams.get("order")).toBe("old");
+  expect(parsed.searchParams.get("q")).toBe("kanji");
+  expect(parsed.searchParams.has("worker")).toBeFalse();
+  expect(parsed.searchParams.has("release")).toBeFalse();
+  expect(parsed.searchParams.has("recover")).toBeFalse();
+
+  // Clearing filters updates URL to strip filter params
+  h.elements.get("clear").click();
+  await Promise.resolve();
+  const afterClear = new URL(h.historyCalls.at(-1) ?? "", origin);
+  expect(afterClear.searchParams.has("state")).toBeFalse();
+  expect(afterClear.searchParams.has("level")).toBeFalse();
+  expect(afterClear.searchParams.get("q")).toBe("kanji");
 });
 
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", async () => {
@@ -5247,6 +5401,462 @@ test("preliminary eligibility respects only reviewed modifications for this proj
   expect(summarize({ ...node, number: 295 }, "spoty-stats").eligibility?.status).toBe("excluded");
   node.files.nodes[0].changeType = "ADDED";
   expect(summarize(node, "spoty-stats").eligibility?.status).toBe("excluded");
+});
+
+test("Dashboard memoizes loadState() across snapshot, list, and detail calls and invalidates on every mutation", async () => {
+  const { panel } = setup("42", { ANTHROPIC_API_KEY: "test-key" });
+  const { db } = panel.worker.q;
+  const sha = "a".repeat(40);
+  panel.worker.save(
+    {
+      repo,
+      id: "batch-memo-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now() - 10_000,
+      state: "checking",
+      items: [{ pr: 1, head_sha: sha, paths: ["src/a.ts"] }],
+    },
+    "checking",
+  );
+  db.run("INSERT INTO metrics VALUES (?,?,?)", [
+    repo,
+    1,
+    JSON.stringify({
+      repo,
+      num: 1,
+      sha,
+      title: "Memoized PR",
+      updated: new Date().toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      conflict: true,
+      scope: { status: "ok" },
+    }),
+  ]);
+
+  let loads = 0;
+  const origAll = panel.worker.all.bind(panel.worker);
+  panel.worker.all = () => {
+    loads++;
+    return origAll();
+  };
+
+  // Back-to-back calls without mutations must execute loadState() exactly once.
+  const snap1 = panel.snapshot("csrf-1");
+  const snap2 = panel.snapshot("csrf-2");
+  expect(snap1.csrf).toBe("csrf-1");
+  expect(snap2.csrf).toBe("csrf-2");
+  expect(panel.listBatches(new URLSearchParams({ latest: "1" })).items).toHaveLength(1);
+  expect(panel.listPRs(new URLSearchParams({ integrated: "0" })).items).toHaveLength(1);
+  expect(panel.batchDetail("batch-memo-1")?.batch.id).toBe("batch-memo-1");
+  expect(panel.prDetail(repo, 1)?.pr.num).toBe(1);
+  expect(loads).toBe(1);
+
+  const expectInvalidated = (mutate: () => void) => {
+    const before = loads;
+    mutate();
+    panel.snapshot("csrf-1");
+    expect(loads).toBe(before + 1);
+  };
+
+  // SQLite writes across every table read by Dashboard invalidate the cache.
+  expectInvalidated(() => {
+    panel.worker.save(
+      {
+        repo,
+        id: "batch-memo-2",
+        attempt: 1,
+        base_sha: "base",
+        started: Date.now(),
+        state: "hold",
+        items: [{ pr: 2, head_sha: "b".repeat(40), paths: ["src/b.ts"] }],
+      },
+      "hold",
+    );
+  });
+  expectInvalidated(() => {
+    db.run("INSERT INTO metrics VALUES (?,?,?)", [
+      repo,
+      2,
+      JSON.stringify({
+        repo,
+        num: 2,
+        sha: "b".repeat(40),
+        title: "Second PR",
+        updated: new Date().toISOString(),
+        state: "OPEN",
+        base: "develop",
+        reviewed: false,
+      }),
+    ]);
+  });
+  expectInvalidated(() => {
+    panel.worker.recordEligibility(repo, 2, "b".repeat(40), {
+      status: "waiting",
+      reason: "batch-capacity",
+      source: "worker",
+    });
+  });
+  expectInvalidated(() => {
+    db.run("INSERT OR REPLACE INTO fetched VALUES (?,?)", [repo, Date.now()]);
+  });
+  expectInvalidated(() => {
+    db.run("INSERT OR REPLACE INTO sync_status VALUES (?,?,?,?)", [repo, "ok", Date.now(), null]);
+  });
+  expectInvalidated(() => {
+    panel.releases.enqueue(repo, "v1.0.0");
+  });
+  expectInvalidated(() => {
+    const rev = panel.worker.controls.read().revision;
+    panel.worker.controls.change(
+      new URLSearchParams({ action: "stop", scope: repo, revision: String(rev) }),
+      panel.batchRepos,
+      panel.scopes,
+    );
+  });
+  expectInvalidated(() => {
+    const rev = panel.worker.controls.read().revision;
+    panel.worker.controls.change(
+      new URLSearchParams({ action: "start", scope: repo, revision: String(rev) }),
+      panel.batchRepos,
+      panel.scopes,
+    );
+  });
+
+  // In-memory state mutations invalidate the cache.
+  expectInvalidated(() => {
+    panel.lastTick = Date.now();
+  });
+  expectInvalidated(() => {
+    panel.configured = false;
+  });
+  expectInvalidated(() => {
+    panel.configured = true;
+  });
+  expectInvalidated(() => {
+    panel.onboarding[repo] = {
+      status: "ok",
+      routinesReady: true,
+      redirectedPRs: 0,
+      policyDelivery: "retry",
+    };
+  });
+
+  // ConflictFixes transitions (preparing -> proposed -> applying -> applied / error / discard) invalidate the cache.
+  const target = { repo, num: 1, sha };
+  let resolvePrepare!: (proposal: Awaited<ReturnType<typeof panel.conflicts.prepare>>) => void;
+  panel.conflicts.prepare = () =>
+    new Promise((resolve) => {
+      resolvePrepare = resolve;
+    });
+  let resolveApply!: (commit: string) => void;
+  panel.conflicts.apply = () =>
+    new Promise((resolve) => {
+      resolveApply = resolve;
+    });
+  panel.conflicts.client = () => async () => ({});
+
+  const revBeforePropose = panel.conflicts.revision;
+  expectInvalidated(() => {
+    const res = panel.conflicts.change(
+      target,
+      new URLSearchParams({ action: "propose", model: "sonnet", metered: "yes" }),
+      () => true,
+    );
+    expect(res.result).toBe("preparing");
+  });
+  expect(panel.conflicts.revision).toBe(revBeforePropose + 1);
+
+  resolvePrepare({
+    model: "sonnet",
+    branch: "feat",
+    base: "develop",
+    baseTree: "d".repeat(40),
+    changes: [],
+    blocks: [],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const loadsBeforeProposed = loads;
+  panel.snapshot("csrf-1");
+  expect(loads).toBe(loadsBeforeProposed + 1);
+
+  const proposedStatus = panel.conflicts.change(
+    target,
+    new URLSearchParams({ action: "status" }),
+    () => true,
+  ) as { id: string; result: string };
+  expect(proposedStatus.result).toBe("proposed");
+
+  expectInvalidated(() => {
+    const res = panel.conflicts.change(
+      target,
+      new URLSearchParams({ action: "apply", id: proposedStatus.id, confirm: "branch" }),
+      () => true,
+    );
+    expect(res.result).toBe("applying");
+  });
+
+  resolveApply("c".repeat(40));
+  await new Promise((r) => setTimeout(r, 0));
+  const loadsBeforeApplied = loads;
+  panel.snapshot("csrf-1");
+  expect(loads).toBe(loadsBeforeApplied + 1);
+
+  // Invalidate at the exact planning and eligibility deadlines, even inside the same clock bucket.
+  const realNow = Date.now;
+  try {
+    const t0 = Math.floor(realNow() / 300000) * 300000 + 10000;
+    Date.now = () => t0;
+    panel.worker["note"](repo, { status: "blocked", reason: "test", until: t0 + 3000 });
+    db.run("INSERT OR REPLACE INTO pr_eligibility VALUES (?,?,?,?,?)", [
+      repo,
+      77,
+      sha,
+      '{"status":"excluded"}',
+      t0 - 299000,
+    ]);
+    panel.snapshot("csrf-1");
+    const loadsAtT0 = loads;
+    Date.now = () => t0 + 1001;
+    panel.snapshot("csrf-1");
+    expect(loads).toBe(loadsAtT0 + 1);
+    Date.now = () => t0 + 3000;
+    panel.snapshot("csrf-1");
+    expect(loads).toBe(loadsAtT0 + 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("GET /dashboard/data, /dashboard/batches, and /dashboard/prs support weak ETag and 304 Not Modified without running loadState()", async () => {
+  const { panel, send, login } = setup();
+  const { db } = panel.worker.q;
+  const sha = "a".repeat(40);
+  panel.worker.save(
+    {
+      repo,
+      id: "etag-batch-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now() - 5_000,
+      state: "checking",
+      items: [{ pr: 11, head_sha: sha, paths: ["src/a.ts"] }],
+    },
+    "checking",
+  );
+  db.run("INSERT INTO metrics VALUES (?,?,?)", [
+    repo,
+    11,
+    JSON.stringify({
+      repo,
+      num: 11,
+      sha,
+      title: "ETag PR",
+      updated: new Date().toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+    }),
+  ]);
+
+  // Unauthenticated conditional request must still return 401 with private, no-store.
+  const unauth = await panel.handle(
+    new Request(origin + "/dashboard/data", {
+      headers: { "If-None-Match": 'W/"anything"' },
+    }),
+  );
+  expect(unauth.status).toBe(401);
+  expect(unauth.headers.get("cache-control")).toBe("private, no-store");
+
+  await login();
+  const authedGet = (path: string, etag?: string) =>
+    send(path, undefined, origin, etag ? { "If-None-Match": etag } : {});
+
+  let loads = 0;
+  const origAll = panel.worker.all.bind(panel.worker);
+  panel.worker.all = () => {
+    loads++;
+    return origAll();
+  };
+
+  for (const path of ["/data", "/batches?latest=1&page=0&pageSize=6", "/prs?integrated=0"]) {
+    const res200 = await authedGet(path);
+    expect(res200.status).toBe(200);
+    expect(res200.headers.get("cache-control")).toBe("private, no-cache");
+    const etag = res200.headers.get("etag");
+    expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+    const body = await res200.json();
+    expect(body).toBeDefined();
+
+    // Matching If-None-Match returns 304 with empty body and ZERO loadState() calls.
+    const loadsBefore304 = loads;
+    const res304 = await authedGet(path, etag!);
+    expect(res304.status).toBe(304);
+    expect(res304.headers.get("cache-control")).toBe("private, no-cache");
+    expect(res304.headers.get("etag")).toBe(etag);
+    expect(res304.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await res304.text()).toBe("");
+    expect(loads).toBe(loadsBefore304);
+  }
+  // All three initial 200s shared the single memoized loadState().
+  expect(loads).toBe(1);
+
+  // Rotating session CSRF changes /dashboard/data ETag so stale If-None-Match gets 200 with new CSRF.
+  const firstData = await authedGet("/data");
+  const firstEtag = firstData.headers.get("etag")!;
+  const firstBody = await firstData.json();
+  const [session] = panel.sessions.values();
+  session.csrf = "rotated-csrf-token";
+  const afterRotate = await authedGet("/data", firstEtag);
+  expect(afterRotate.status).toBe(200);
+  expect(afterRotate.headers.get("etag")).not.toBe(firstEtag);
+  expect((await afterRotate.json()).csrf).toBe("rotated-csrf-token");
+
+  // Mutating DB invalidates ETag for /batches and /prs as well.
+  const batches200 = await authedGet("/batches?latest=1");
+  const batchesEtag = batches200.headers.get("etag")!;
+  panel.worker.save(
+    {
+      repo,
+      id: "etag-batch-2",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "hold",
+      items: [{ pr: 12, head_sha: "b".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "hold",
+  );
+  const batchesAfterWrite = await authedGet("/batches?latest=1", batchesEtag);
+  expect(batchesAfterWrite.status).toBe(200);
+  expect(batchesAfterWrite.headers.get("etag")).not.toBe(batchesEtag);
+  expect((await batchesAfterWrite.json()).total).toBe(2);
+  expect(firstBody.batches).toBeUndefined();
+  expect(firstBody.batchesTotal).toBeUndefined();
+});
+
+test("panel.js canUseSnapshotList(true) works without data.batches and refresh() sends If-None-Match and handles 304", async () => {
+  const initial = sampleSnapshot();
+  Reflect.deleteProperty(initial, "batches");
+  Reflect.deleteProperty(initial, "batchesTotal");
+
+  const seenHeaders: Array<{ url: string; ifNoneMatch: string | null }> = [];
+  let dataVersion = 'W/"data-v1"';
+  let listVersion = 'W/"list-v1"';
+  let dialog = false;
+  let interrupt = false;
+  let currentData = initial;
+
+  const h = createPanelHarness(initial, {
+    manualTimers: true,
+    hasDialog: () => dialog,
+    fetchImpl: async (url, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined);
+      const ifNoneMatch = headers.get("if-none-match");
+      seenHeaders.push({ url, ifNoneMatch });
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/data") {
+        if (ifNoneMatch === dataVersion) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: dataVersion, "Cache-Control": "private, no-cache" },
+          });
+        }
+        return new Response(JSON.stringify(currentData), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            ETag: dataVersion,
+            "Cache-Control": "private, no-cache",
+          },
+        });
+      }
+      if (u.pathname === "/dashboard/batches") {
+        if (interrupt) dialog = true;
+        if (ifNoneMatch === listVersion) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: listVersion, "Cache-Control": "private, no-cache" },
+          });
+        }
+        const body = queryBatches(
+          initial._allBatches,
+          initial._allRows,
+          u.searchParams,
+          initial.stopped,
+        );
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            ETag: listVersion,
+            "Cache-Control": "private, no-cache",
+          },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    },
+  });
+
+  // Initial load must use snapshot currentBatches without fetching /dashboard/batches.
+  expect(h.listRebuilds).toBe(1);
+  expect(seenHeaders).toHaveLength(0);
+  h.resetListRebuilds();
+
+  // First unfiltered refresh gets 200 + ETag (no If-None-Match yet).
+  await h.api.refresh();
+  expect(seenHeaders).toEqual([{ url: "/dashboard/data", ifNoneMatch: null }]);
+  expect(h.listRebuilds).toBe(0);
+
+  // Second unfiltered refresh sends If-None-Match and receives 304 with zero DOM rebuild.
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders).toEqual([{ url: "/dashboard/data", ifNoneMatch: 'W/"data-v1"' }]);
+  expect(h.listRebuilds).toBe(0);
+
+  // Activate a repo filter so panel polls both /dashboard/data and /dashboard/batches in parallel.
+  seenHeaders.length = 0;
+  h.elements.get("repo").value = repo;
+  await h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(seenHeaders).toHaveLength(1);
+  expect(seenHeaders[0].url).toContain("/dashboard/batches");
+  expect(seenHeaders[0].ifNoneMatch).toBeNull();
+  h.resetListRebuilds();
+
+  // Filtered refresh sends If-None-Match for BOTH endpoints and skips DOM rebuild on 304 + 304.
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders).toHaveLength(2);
+  expect(seenHeaders[0]).toEqual({ url: "/dashboard/data", ifNoneMatch: 'W/"data-v1"' });
+  expect(seenHeaders[1].url).toContain("/dashboard/batches");
+  expect(seenHeaders[1].ifNoneMatch).toBe('W/"list-v1"');
+  expect(h.listRebuilds).toBe(0);
+
+  // A response discarded while a dialog is open must not advance the list validator.
+  listVersion = 'W/"list-v2"';
+  interrupt = true;
+  await h.api.refresh();
+  expect(dialog).toBe(true);
+  dialog = interrupt = false;
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders[1].ifNoneMatch).toBe('W/"list-v1"');
+  expect(h.listRebuilds).toBe(0);
+
+  // When /dashboard/data changes (200 OK) while list returns 304, panel updates data and reuses cached list without an extra fetch.
+  dataVersion = 'W/"data-v2"';
+  currentData = {
+    ...initial,
+    worker: { ...initial.worker, updated: Date.now() + 5000 },
+  };
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders).toHaveLength(2);
+  expect(h.listRebuilds).toBe(1);
+  expect(h.api.getData().worker.updated).toBe(currentData.worker.updated);
 });
 
 test("dashboard expires old planning reasons even without another worker cycle", () => {

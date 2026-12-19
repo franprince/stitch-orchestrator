@@ -372,6 +372,19 @@ export class Worker {
   // them to decide whether to launch a review.
   private notes = new Map<Repo, Map<string, PlanNote & { at: number }>>();
   private planning = new Set<Repo>();
+  private _planningRevision = 0;
+  nextPlanningExpiry(now: number) {
+    let next = Infinity;
+    for (const entries of this.notes.values())
+      for (const note of entries.values()) {
+        const expiry = Math.min(note.at + 5 * 60000 + 1, note.until || Infinity);
+        if (expiry > now && expiry < next) next = expiry;
+      }
+    return Number.isFinite(next) ? next : null;
+  }
+  get planningRevision() {
+    return this._planningRevision;
+  }
   isPlanning(repo: Repo) {
     return this.planning.has(repo);
   }
@@ -385,6 +398,7 @@ export class Worker {
       ...note,
       at: Date.now(),
     });
+    this._planningRevision++;
   }
   planningNote(source: ReviewRequest | Repo): PlanNote | undefined {
     const project = typeof source === "string";
@@ -437,6 +451,8 @@ export class Worker {
     q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));
+      CREATE INDEX IF NOT EXISTS idx_pr_eligibility_updated
+        ON pr_eligibility(updated);
       CREATE INDEX IF NOT EXISTS idx_batches_repo_state
         ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
       CREATE INDEX IF NOT EXISTS idx_batches_started
@@ -864,7 +880,7 @@ export class Worker {
   async plan(r: Repo, fresh = true) {
     this.q.db.run("DELETE FROM pr_eligibility WHERE updated < ?", [Date.now() - 5 * 60_000]);
     if (fresh) {
-      this.notes.delete(r);
+      if (this.notes.delete(r)) this._planningRevision++;
       this.q.db.run(
         "DELETE FROM pr_eligibility WHERE repo=? AND json_extract(data, '$.status') != 'excluded'",
         [r],
@@ -2865,10 +2881,12 @@ export class Worker {
       const results = await Promise.allSettled(
         group.map(async (repo) => {
           this.planning.add(repo);
+          this._planningRevision++;
           try {
             await this.dispatch(repo, participants);
           } finally {
             this.planning.delete(repo);
+            this._planningRevision++;
           }
         }),
       );
@@ -2912,7 +2930,7 @@ export class Worker {
   }
 
   private async dispatch(r: Repo, participants: Repo[]) {
-    this.notes.delete(r);
+    if (this.notes.delete(r)) this._planningRevision++;
     if (this.projectCIWait(r)) return;
     const pending = this.findPending(r);
     if (pending?.state === "retryQueued" && pending.pr)
