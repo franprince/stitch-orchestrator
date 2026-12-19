@@ -449,11 +449,10 @@ function checkingBatch(conclusion: "failure" | "success") {
     },
     "checking",
   );
+  if (conclusion === "success") runs.push(failedRun);
   const api = worker.client(repo);
   worker.client = () => async (path, method, data) => {
     if (path.includes("/check-runs")) {
-      // Exercise the last source check between a green candidate and the PUT.
-      if (conclusion === "success") runs.push(failedRun);
       return {
         check_runs: [
           {

@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { reviewAstra } from "./astra-review";
+import { createLimiter, mapWithConcurrency } from "./auto-recovery";
+import { inspectConcurrency } from "./batch-limits";
 import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";
@@ -256,8 +258,13 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
   return b.items.length === b.primaryReviews.length;
 }
 
-export async function reviewsUnchanged(b: Batch, api: API) {
+export async function reviewsUnchanged(
+  b: Batch,
+  api: API,
+  options?: { concurrency?: number; stopped?: () => boolean },
+) {
   if (!b.cloud) return true;
+  const checks: { item: Batch["items"][number]; job: Job }[] = [];
   for (const item of b.items) {
     const job = b.cloud.jobs.find((j) => j.pr === item.pr && j.head_sha === item.head_sha);
     if (
@@ -267,17 +274,31 @@ export async function reviewsUnchanged(b: Batch, api: API) {
       )
     )
       return false;
-    const current = await githubFeedback(api, item);
-    if (current.requested || current.digest !== job.feedback.digest) return false;
+    checks.push({ item, job });
+  }
+  const concurrency = options?.concurrency ?? inspectConcurrency;
+  const limit = createLimiter(concurrency);
+  const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+  let ok = true;
+  await mapWithConcurrency(checks, concurrency, async ({ item, job }) => {
+    if (!ok) return;
+    if (options?.stopped?.()) throw Error("Orquestador en pausa");
+    const current = await githubFeedback(limitedApi, item);
+    if (current.requested || current.digest !== job.feedback.digest) {
+      ok = false;
+      return;
+    }
     // Keep the primary vote pinned to its input and also check new feedback
     // on the correction now visible on the same PR.
     if (b.direct && b.head && b.head !== item.head_sha) {
-      const final = await githubFeedback(api, {
+      if (!ok) return;
+      if (options?.stopped?.()) throw Error("Orquestador en pausa");
+      const final = await githubFeedback(limitedApi, {
         pr: item.pr,
         head_sha: b.head,
       });
-      if (final.requested || (final.verdict && final.verdict !== "ok")) return false;
+      if (final.requested || (final.verdict && final.verdict !== "ok")) ok = false;
     }
-  }
-  return true;
+  });
+  return ok;
 }

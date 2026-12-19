@@ -50,7 +50,6 @@ import { singlePRWorkflow } from "./onboard";
 import {
   checkOriginal,
   type OriginalPR,
-  originalGate,
   originalOpen,
   originalSource,
   prepareOriginal,
@@ -1655,53 +1654,151 @@ export class Worker {
     b: Batch,
     api: API,
     checkCI = true,
-  ): Promise<"stale" | "waiting" | { failures: SourceFailure[]; sources: Map<number, Proposal> }> {
-    if ((await api("branches/develop")).commit.sha !== b.base_sha) return "stale";
+    knownPR?: any,
+  ): Promise<
+    | "stale"
+    | "waiting"
+    | {
+        failures: SourceFailure[];
+        sources: Map<number, Proposal>;
+        pulls: Map<number, any>;
+        reviewChecked: Set<number>;
+      }
+  > {
+    const limit = createLimiter(inspectConcurrency);
+    const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+    if ((await limitedApi("branches/develop")).commit.sha !== b.base_sha) return "stale";
+    const parentIds = new Set<string>();
     for (const i of b.items) {
       const parentId = i.queuedReview?.parent ?? b.isolatedFrom;
-      if (!parentId) continue;
-      const parent = this.findById(parentId);
-      if (!parent || parent.repo !== b.repo || !(await this.priorReady(api, parent)))
-        return "stale";
+      if (parentId) parentIds.add(parentId);
     }
-    const failures: SourceFailure[] = [];
-    const sources = new Map<number, Proposal>();
+    if (parentIds.size) {
+      const parents: Batch[] = [];
+      for (const parentId of parentIds) {
+        const parent = this.findById(parentId);
+        if (!parent || parent.repo !== b.repo) return "stale";
+        parents.push(parent);
+      }
+      let parentStale = false;
+      await mapWithConcurrency(parents, inspectConcurrency, async (parent) => {
+        if (parentStale) return;
+        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        if (!(await this.priorReady(limitedApi, parent))) parentStale = true;
+      });
+      if (parentStale) return "stale";
+    }
     const queued = b.manual || b.isolatedFrom || b.items.some((i) => i.queuedReview);
-    for (const i of b.items) {
-      if (!(await unchangedUIBase(api, b.repo, i, b.base_sha))) return "stale";
-      const source = await api("pulls/" + i.pr);
+    const itemResults = new Array<
+      | {
+          pr: number;
+          pull: any;
+          proposal?: Proposal;
+          failure?: SourceFailure;
+          reviewChecked?: boolean;
+        }
+      | undefined
+    >(b.items.length);
+    let stale = false;
+    let waiting = false;
+    await mapWithConcurrency(b.items, inspectConcurrency, async (i, index) => {
+      if (stale || waiting) return;
+      if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+      if (!(await unchangedUIBase(limitedApi, b.repo, i, b.base_sha, inspectConcurrency))) {
+        stale = true;
+        return;
+      }
+      if (stale) return;
+      if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+      const source =
+        b.direct && knownPR?.number === i.pr ? knownPR : await limitedApi("pulls/" + i.pr);
       if (b.direct) {
         // The reviewed input stays immutable even if we put the validated
         // correction on its branch. That new head has its own CI gate.
-        if (!originalOpen(b, source, b.head!)) return "stale";
-        continue;
+        if (!originalOpen(b, source, b.head!)) {
+          stale = true;
+          return;
+        }
+        itemResults[index] = { pr: i.pr, pull: source };
+        return;
       }
-      if (!eligible(source, b.repo, i.head_sha)) return "stale";
-      if (b.astra?.reassess && (source.mergeable === false || source.mergeable_state === "dirty"))
-        return "stale";
-      sources.set(i.pr, { title: source.title, body: source.body });
-      if ((b.cloud || queued) && source.labels?.some(rejectionLabel)) return "stale";
-      if (
-        queued &&
-        (source.auto_merge ||
-          (await changesRequested(api, i.pr, {
+      if (!eligible(source, b.repo, i.head_sha)) {
+        stale = true;
+        return;
+      }
+      if (b.astra?.reassess && (source.mergeable === false || source.mergeable_state === "dirty")) {
+        stale = true;
+        return;
+      }
+      if ((b.cloud || queued) && source.labels?.some(rejectionLabel)) {
+        stale = true;
+        return;
+      }
+      let reviewChecked = false;
+      if (queued) {
+        if (source.auto_merge) {
+          stale = true;
+          return;
+        }
+        if (stale) return;
+        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        if (
+          await changesRequested(limitedApi, i.pr, {
             ownerId: this.env.DASHBOARD_OWNER_ID,
-          })))
-      )
-        return "stale";
-      if (!checkCI) continue;
-      const ci = await sourceCI(
-        api,
-        b.repo,
-        i,
-        source.head.ref,
-        i.queuedReview?.previousPC ?? b.previousPC,
-      );
-      if (ci === "waiting") return "waiting";
-      if (ci) failures.push(ci);
+          })
+        ) {
+          stale = true;
+          return;
+        }
+        reviewChecked = true;
+      }
+      let failure: SourceFailure | undefined;
+      if (checkCI) {
+        if (stale || waiting) return;
+        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        const ci = await sourceCI(
+          limitedApi,
+          b.repo,
+          i,
+          source.head.ref,
+          i.queuedReview?.previousPC ?? b.previousPC,
+        );
+        if (ci === "waiting") {
+          waiting = true;
+          return;
+        }
+        if (ci) failure = ci;
+      }
+      itemResults[index] = {
+        pr: i.pr,
+        pull: source,
+        proposal: { title: source.title, body: source.body },
+        failure,
+        reviewChecked,
+      };
+    });
+    if (stale) return "stale";
+    if (waiting) return "waiting";
+    if (
+      b.cloud?.phase === "integration" &&
+      !(await reviewsUnchanged(b, limitedApi, {
+        concurrency: inspectConcurrency,
+        stopped: () => this.controls.stopped(b.repo),
+      }))
+    )
+      return "stale";
+    const failures: SourceFailure[] = [];
+    const sources = new Map<number, Proposal>();
+    const pulls = new Map<number, any>();
+    const reviewChecked = new Set<number>();
+    for (const entry of itemResults) {
+      if (!entry) continue;
+      pulls.set(entry.pr, entry.pull);
+      if (entry.proposal) sources.set(entry.pr, entry.proposal);
+      if (entry.failure) failures.push(entry.failure);
+      if (entry.reviewChecked) reviewChecked.add(entry.pr);
     }
-    if (b.cloud?.phase === "integration" && !(await reviewsUnchanged(b, api))) return "stale";
-    return { failures, sources };
+    return { failures, sources, pulls, reviewChecked };
   }
   // A repair is tested on the candidate. The source branch still points to
   // the failing SHA. Only the particular run attempt sent to Opus is covered.
@@ -1725,19 +1822,37 @@ export class Worker {
     save("retryQueued", "Falló el CI de origen. Corrección con Opus en cola.");
   }
   private async verifyCorrections(b: Batch, api: API, files: Patch[]) {
-    const corrections: Corrections = { sources: new Map() };
-    const compare = (sha: string, paths: string[]) =>
-      compareEdits(api, b.base_sha, sha, paths, files);
+    const targets: Item[] = [];
     for (const failure of b.sourceFailures ?? []) {
       const item = b.items.find((i) => i.pr === failure.pr && i.head_sha === failure.head_sha);
       if (!item) return;
-      const diff = await compare(item.head_sha, item.paths);
-      if (!diff.differentLines) return;
-      corrections.sources.set(item.pr, diff);
+      targets.push(item);
     }
-    if (!b.previous_pr) return corrections;
-    const prior = this.findByPR(b.repo, b.previous_pr);
-    if (!prior?.head) return;
+    const prior = b.previous_pr ? this.findByPR(b.repo, b.previous_pr) : undefined;
+    if (b.previous_pr && !prior?.head) return;
+    const limit = createLimiter(inspectConcurrency);
+    const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+    const compare = (sha: string, paths: string[]) =>
+      compareEdits(limitedApi, b.base_sha, sha, paths, files);
+    const diffs = new Array<Awaited<ReturnType<typeof compareEdits>> | undefined>(targets.length);
+    let invalid = false;
+    await mapWithConcurrency(targets, inspectConcurrency, async (item, index) => {
+      if (invalid) return;
+      if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+      const diff = await compare(item.head_sha, item.paths);
+      if (!diff.differentLines) {
+        invalid = true;
+        return;
+      }
+      diffs[index] = diff;
+    });
+    if (invalid) return;
+    const corrections: Corrections = { sources: new Map() };
+    for (let index = 0; index < targets.length; index++) {
+      const diff = diffs[index];
+      if (diff) corrections.sources.set(targets[index].pr, diff);
+    }
+    if (!prior?.head) return corrections;
     const previous = await compare(
       prior.head,
       b.items.flatMap((i) => i.paths),
@@ -1764,22 +1879,19 @@ export class Worker {
           code: "inputs_changed",
         });
       if (this.needsFix(b, latest.failures)) return this.queueSourceFix(b);
-      const p = await api("pulls/" + item.pr);
-      if (!originalSource(b, p, item.head_sha) || p.head.ref !== prepared.direct.branch)
+      const p = latest.pulls.get(item.pr);
+      if (!p || !originalSource(b, p, item.head_sha) || p.head.ref !== prepared.direct.branch)
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
         });
       if (
-        await changesRequested(api, item.pr, {
+        !latest.reviewChecked.has(item.pr) &&
+        (await changesRequested(api, item.pr, {
           ownerId: this.env.DASHBOARD_OWNER_ID,
-        })
+        }))
       )
         return this.save(b, "hold", "Review required", {
           code: "review_required",
-        });
-      if ((await api("branches/develop")).commit.sha !== b.base_sha)
-        return this.save(b, "hold", "Inputs changed", {
-          code: "inputs_changed",
         });
       // The PR refreshed while the commit was being prepared. Recompute
       // against that snapshot before publishing anything to the branch.
@@ -2004,9 +2116,15 @@ export class Worker {
         });
       if (b.direct) return this.save(b, "done");
       this.save(b, "closing");
-      for (const i of b.items)
-        if (eligible(await api("pulls/" + i.pr), b.repo, i.head_sha))
-          await api("pulls/" + i.pr, "PATCH", { state: "closed" });
+      const limit = createLimiter(inspectConcurrency);
+      const limitedApi: API = (path, method, data) => limit(() => api(path, method, data));
+      await mapWithConcurrency(b.items, inspectConcurrency, async (i) => {
+        if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+        if (eligible(await limitedApi("pulls/" + i.pr), b.repo, i.head_sha)) {
+          if (this.controls.stopped(b.repo)) throw Error("Orquestador en pausa");
+          await limitedApi("pulls/" + i.pr, "PATCH", { state: "closed" });
+        }
+      });
       return this.save(b, "done");
     }
     if (b.direct && b.state === "closing") return;
@@ -2022,7 +2140,7 @@ export class Worker {
       this.controls.elapsed(b.repo, b.started) <= 7200000
     )
       return;
-    const inputs = await this.inputs(b, api);
+    const inputs = await this.inputs(b, api, true, b.direct ? p : undefined);
     if (inputs === "stale")
       return this.staleCandidate(b, api, p, "Candidate or inputs stale", {
         code: "candidate_or_inputs_stale",
@@ -2037,7 +2155,9 @@ export class Worker {
     let verdict: ReturnType<typeof status> | "blocked" | undefined;
     let ciDetail: string | undefined;
     if (b.direct) {
-      const res = await checkOriginal(api, b, p, () => this.save(b, "checking"));
+      const res = await checkOriginal(api, b, p, () => this.save(b, "checking"), {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      });
       if (typeof res === "string") {
         if (res === "review")
           return this.save(b, "hold", "Review required", {
@@ -2242,43 +2362,17 @@ export class Worker {
       return;
     }
     if (
-      await changesRequested(api, b.pr!, {
+      !b.direct &&
+      (await changesRequested(api, b.pr!, {
         ownerId: this.env.DASHBOARD_OWNER_ID,
-      })
+      }))
     )
       return this.save(b, "hold", "Review required", {
         code: "review_required",
       });
-    const latest = await this.inputs(b, api);
-    if (latest === "stale")
-      return this.staleCandidate(b, api, p, "Inputs changed", {
-        code: "inputs_changed",
-      });
-    if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
-    if (this.needsFix(b, latest.failures))
+    if (this.needsFix(b, inputs.failures))
       return this.save(b, "retryQueued", "Falló el CI de origen antes del merge.");
-    if (b.direct) {
-      if (!b.direct.ci || (await originalGate(api, b)).state !== "green") return;
-      const current = await api("pulls/" + b.pr);
-      if (!originalOpen(b, current, b.head!))
-        return this.staleCandidate(b, api, current, "Inputs changed", {
-          code: "inputs_changed",
-        });
-      if (
-        current.mergeable !== true ||
-        current.mergeable_state !== "clean" ||
-        current.merge_commit_sha !== p.merge_commit_sha
-      )
-        return;
-      if (
-        await changesRequested(api, b.pr!, {
-          ownerId: this.env.DASHBOARD_OWNER_ID,
-        })
-      )
-        return this.save(b, "hold", "Review required", {
-          code: "review_required",
-        });
-    }
+    if (b.direct && !b.direct.ci) return;
     this.save(b, "merging");
     const m = await api("pulls/" + b.pr + "/merge", "PUT", {
       sha: b.head,

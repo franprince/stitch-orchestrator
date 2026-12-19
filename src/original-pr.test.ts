@@ -787,16 +787,10 @@ test("stale heads, external failures, skipped jobs and new feedback prevent merg
         s.pr.head.sha = sha("9");
       };
     if (condition === "run") s.runs[0].pull_requests[0].number++;
-    if (condition === "review")
-      s.config.onJobs = () => {
-        s.config.changes = true;
-      };
+    if (condition === "review") s.config.changes = true;
     if (condition === "job") s.config.job = "skipped";
     if (condition === "tree") s.config.merge = sha("3");
-    if (condition === "rerun")
-      s.config.onJobs = () => {
-        s.runs[0].status = "queued";
-      };
+    if (condition === "rerun") s.runs[0].status = "queued";
     if (condition === "external") s.config.external = true;
     if (condition === "branch") s.pr.head.ref = "stitch/not-reviewed";
     await s.step();
