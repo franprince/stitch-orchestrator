@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { integrationReady } from "./auto-recovery";
-import { actionsGate, checks, workflows } from "./ci";
+import { actionsGate, checks, matchesRunPR, workflows } from "./ci";
 import { type API, GitHubError } from "./github";
 import { batchSummaries, classify, type Row } from "./metrics";
 import { inspectWorkflow } from "./onboard";
@@ -883,4 +883,66 @@ test("the original PR gate requires all four Asaichi jobs from the right workflo
   jobs[2].head_sha = source;
   run.pull_requests[0].base.sha = sha("9");
   expect((await gate()).state).toBe("blocked");
+});
+
+test("actionsGate extracts failing jobs with its conclusion list, handles API errors, and rejects run PR mismatches", async () => {
+  const baseRun = sandbox().run(40, "failure");
+  const gate = (run: any, jobsApi: () => Promise<any>) =>
+    actionsGate(
+      {
+        repo,
+        branch,
+        sha: source,
+        start: Date.now(),
+        original: { after: 39, base, pr: 23 },
+      },
+      async (path) => (path.includes("/jobs?") ? jobsApi() : { workflow_runs: [run] }),
+    );
+
+  const failed = await gate(baseRun, async () => ({
+    jobs: [
+      { name: "Cancelled", conclusion: "cancelled" },
+      { name: "TimedOut", conclusion: "timed_out" },
+      { name: "Startup", conclusion: "startup_failure" },
+      { name: "ActionReq", conclusion: "action_required" },
+    ],
+  }));
+  expect(failed).toMatchObject({
+    state: "failed",
+    detail: "Falló el workflow ci.yml en los jobs TimedOut, Startup, ActionReq.",
+  });
+
+  const apiError = await gate(baseRun, async () => {
+    throw Error("GitHub 500");
+  });
+  expect(apiError).toMatchObject({
+    state: "failed",
+    detail: "Falló el workflow ci.yml.",
+  });
+
+  expect(matchesRunPR(baseRun, 23, base, source)).toBeTrue();
+  for (const mismatch of [
+    {
+      ...baseRun,
+      pull_requests: [{ number: 99, base: { ref: "develop", sha: base }, head: { sha: source } }],
+    },
+    {
+      ...baseRun,
+      pull_requests: [{ number: 23, base: { ref: "main", sha: base }, head: { sha: source } }],
+    },
+    {
+      ...baseRun,
+      pull_requests: [
+        { number: 23, base: { ref: "develop", sha: sha("9") }, head: { sha: source } },
+      ],
+    },
+    {
+      ...baseRun,
+      pull_requests: [{ number: 23, base: { ref: "develop", sha: base }, head: { sha: sha("9") } }],
+    },
+    { ...baseRun, pull_requests: undefined },
+  ]) {
+    expect(matchesRunPR(mismatch, 23, base, source)).toBeFalse();
+    expect((await gate(mismatch, async () => ({ jobs: [] }))).state).toBe("blocked");
+  }
 });

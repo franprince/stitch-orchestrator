@@ -23,9 +23,14 @@ import type { OnboardingStatus } from "./reasons";
 import { publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
 import { preliminaryWith } from "./review-report";
-import { indexHistory, reviewRequestKey, reviewTarget } from "./review-requests";
+import {
+  indexHistory,
+  type ReviewRequestMap,
+  reviewRequestKey,
+  reviewTarget,
+} from "./review-requests";
 import { assetPolicy } from "./ui/frame";
-import type { Batch, Worker } from "./worker";
+import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "./worker";
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
@@ -91,12 +96,18 @@ export class Dashboard {
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
   }
-  private reviewRows(history: Batch[], rows: Row[], activeStops?: string[]) {
+  private reviewRows(
+    history: Batch[],
+    rows: Row[],
+    activeStops?: string[],
+    preloadedControls?: ReturnType<Worker["controls"]["read"]>,
+    onRequestMap?: (map: ReviewRequestMap) => void,
+  ) {
     const planning = rows.length
       ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
       : undefined;
     const controls = this.worker.controls;
-    const controlState = controls.read();
+    const controlState = preloadedControls ?? controls.read();
     const { paused, caps } = controlState;
     const stopSet = new Set(activeStops ?? controls.stops());
     const isStopped = (repo: string) => stopSet.has("*") || stopSet.has(repo);
@@ -121,6 +132,7 @@ export class Dashboard {
     );
     const historyIndex = hasOpenBatchRow ? indexHistory(history) : undefined;
     const requestMap = hasOpenBatchRow ? this.worker.requests.allByKey() : undefined;
+    if (requestMap) onRequestMap?.(requestMap);
     const codexReceipts = hasOpenCodexRow ? this.codex.allReceipts() : undefined;
     const codexPaused = paused || isStopped(ownRepo);
     const resolutionContext = hasOpenBatchRow
@@ -349,32 +361,59 @@ export class Dashboard {
       .filter((repo) => this.worker.selectors.configured(repo))
       .map((repo) => this.worker.selectors.view(repo));
     const limits = new Map(selectors.map((s) => [s.repo, s.settings]));
-    const quota = this.worker.budget(this.batchRepos);
+    const controlState = this.worker.controls.read();
+    const quota = this.worker.budget(this.batchRepos, controlState);
+    const stopSet = new Set(stopped);
+    const isStopped = (repo: Repo) => stopSet.has("*") || stopSet.has(repo);
+    const hasNewerBatch = newerBatchLookup(history);
+    let pendingRequests: Set<string> | undefined;
+    const retryContext: RetryCIContext = {
+      paused: controlState.paused,
+      isStopped,
+      hasNewerBatch,
+      hasPendingRequest: (repo, pr) => {
+        pendingRequests ??= this.worker.requests.pendingKeys();
+        return pendingRequests.has(`${repo}:${pr}`);
+      },
+    };
     const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
       quota,
       stopped,
       worker: this.worker,
+      hasNewerBatch,
       publishing: this.releases
         .listActive(this.repos)
         .filter(publishing)
         .map((r) => r.repo),
     });
-    const rows = this.reviewRows(history, this.metrics.rowsForRepos(prRepos), stopped).map(
-      (row) => {
-        const { scope, ...view } = row;
-        return {
-          ...view,
-          processing: processing(row),
-          preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
-        };
+    const rows = this.reviewRows(
+      history,
+      this.metrics.rowsForRepos(prRepos),
+      stopped,
+      controlState,
+      (map) => {
+        pendingRequests = new Set<string>();
+        for (const [key, entry] of map) {
+          if (entry.error === null) {
+            const sep = key.lastIndexOf(":");
+            if (sep > 0) pendingRequests.add(key.slice(0, sep));
+          }
+        }
       },
-    );
+    ).map((row) => {
+      const { scope, ...view } = row;
+      return {
+        ...view,
+        processing: processing(row),
+        preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
+      };
+    });
     const batches = batchSummaries(history).map((batch, i) => ({
       ...batch,
       retryHead:
-        this.batchRepos.includes(batch.repo) && this.worker.canRetryCI(history[i])
+        this.batchRepos.includes(batch.repo) && this.worker.canRetryCI(history[i], retryContext)
           ? history[i].head
           : undefined,
     }));
@@ -579,9 +618,12 @@ export class Dashboard {
       return redirect("/dashboard");
     }
     if (req.method !== "POST") return respond("", 405);
-    const forbidden = (message: string) =>
+    const forbidden = (
+      message: string,
+      code: "invalid_origin" | "csrf_mismatch" | "session_expired",
+    ) =>
       wantsJson
-        ? json({ error: message }, 403)
+        ? json({ error: message, code }, 403)
         : respond(
             errorPage("Solicitud rechazada", "No se pudo validar la solicitud", message),
             403,
@@ -590,15 +632,22 @@ export class Dashboard {
       req.headers.get("origin") !== origin ||
       req.headers.get("content-type")?.split(";")[0] !== "application/x-www-form-urlencoded"
     )
-      return forbidden("El pedido no provino del panel. Volvé al panel e intentá de nuevo.");
+      return forbidden(
+        "El pedido no provino del panel. Volvé al panel e intentá de nuevo.",
+        "invalid_origin",
+      );
     const form = new URLSearchParams(await req.text());
     if (!session) {
-      if (wantsJson) return json({ error: "Sesión vencida." }, 401);
-      return forbidden("Tu sesión venció. Volvé al panel para iniciar sesión de nuevo.");
+      if (wantsJson) return json({ error: "Sesión vencida.", code: "session_expired" }, 401);
+      return forbidden(
+        "Tu sesión venció. Volvé al panel para iniciar sesión de nuevo.",
+        "session_expired",
+      );
     }
     if (form.get("csrf") !== session.csrf)
       return forbidden(
         "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
+        "csrf_mismatch",
       );
     const authorized = () =>
       this.sessions.get(sid) === session &&
