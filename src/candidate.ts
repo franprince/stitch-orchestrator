@@ -98,6 +98,10 @@ type ChangedFile = {
   patch?: string;
 };
 
+export function reviewedModification(repo: Repo, pr: number, path: string, status?: string) {
+  return status === "modified" && reviewedEdits(repo, pr).some((edit) => edit.path === path);
+}
+
 // Both the REST planner and GraphQL dashboard evaluate this same file list.
 export function sourceScope(
   repo: Repo,
@@ -133,8 +137,7 @@ export function sourceScope(
     if (
       revision &&
       (revision.metadataOnly
-        ? file.status === "modified" &&
-          reviewedEdits(repo, revision.pr).some((e) => e.path === file.filename)
+        ? reviewedModification(repo, revision.pr, file.filename, file.status)
         : matchesUIEdit(repo, revision, file))
     )
       continue;
@@ -244,6 +247,7 @@ export async function inspectSource(
             files: files.map((f) => ({
               path: f.filename,
               renamed: Boolean(f.previous_filename),
+              reviewedEdit: matchesUIEdit(r, revision, f),
             })),
             complete: true,
             source: "worker",
@@ -288,11 +292,4 @@ export async function inspectSource(
   };
 }
 
-export async function changesRequested(api: API, pr: number) {
-  const reviews = await api("pulls/" + pr + "/reviews?per_page=100");
-  return (
-    !Array.isArray(reviews) ||
-    reviews.length >= 100 ||
-    reviews.some((x) => x.state === "CHANGES_REQUESTED")
-  );
-}
+export { changesRequested } from "./github";

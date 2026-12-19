@@ -50,6 +50,7 @@ export type EligibilityStatus =
 export type EligibilityFile = {
   path: string;
   renamed?: boolean;
+  reviewedEdit?: boolean;
 };
 
 export type EligibilityInput = {
@@ -145,7 +146,7 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
 
   if (files?.length) {
     for (const file of files) {
-      if (!reviewable(file.path, repo)) restricted++;
+      if (!file.reviewedEdit && !reviewable(file.path, repo)) restricted++;
       if (file.renamed) renamed++;
     }
     if (restricted > 0) reasons.push("restricted-paths");
@@ -165,7 +166,7 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
     return result;
   }
 
-  if (!validCount || !validLines || !complete || !files?.length) {
+  if (!validCount || !validLines || !complete || !files?.length || files.length !== fileCount || new Set(files.map(f => f.path)).size !== fileCount) {
     return { status: "waiting", reason: "incomplete-files", source };
   }
 

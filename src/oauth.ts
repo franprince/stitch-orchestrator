@@ -1,14 +1,24 @@
-import { createHash, randomBytes } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
 const callback = "https://stitch.franprince.dev/dashboard/callback";
 const flowCookie = "__Host-stitch-oauth";
+const flowKeyDomain = "stitch-oauth-flow-v1\0";
 const secret = () => randomBytes(32).toString("base64url");
 type Config = { client: string; key: string; owner: string };
+type Flow = { state: string; verifier: string; expires: number };
+
+function safeEqual(a: string, b: string) {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
 
 export class GitHubLogin {
-  private pending = new Map<
-    string,
-    { state: string; verifier: string; expires: number }
-  >();
   constructor(
     private config: Config,
     private request: typeof fetch = fetch,
@@ -20,20 +30,73 @@ export class GitHubLogin {
       /^\d+$/.test(this.config.owner)
     );
   }
+  private cookieKey() {
+    return createHash("sha256")
+      .update(flowKeyDomain)
+      .update(this.config.key)
+      .digest();
+  }
+  private seal(flow: Flow) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.cookieKey(), iv);
+    cipher.setAAD(Buffer.from(flowCookie));
+    const ciphertext = Buffer.concat([
+      cipher.update(JSON.stringify(flow), "utf8"),
+      cipher.final(),
+    ]);
+    const tag = cipher.getAuthTag();
+    return `${iv.toString("base64url")}.${ciphertext.toString("base64url")}.${tag.toString("base64url")}`;
+  }
+  private open(token: string): Flow | null {
+    if (
+      !this.config.key ||
+      !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)
+    )
+      return null;
+    const [ivB64, ctB64, tagB64] = token.split(".");
+    const iv = Buffer.from(ivB64, "base64url");
+    const ciphertext = Buffer.from(ctB64, "base64url");
+    const tag = Buffer.from(tagB64, "base64url");
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0)
+      return null;
+    try {
+      const decipher = createDecipheriv("aes-256-gcm", this.cookieKey(), iv, {
+        authTagLength: 16,
+      });
+      decipher.setAAD(Buffer.from(flowCookie));
+      decipher.setAuthTag(tag);
+      const raw = Buffer.concat([
+        decipher.update(ciphertext),
+        decipher.final(),
+      ]).toString("utf8");
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        typeof parsed.state !== "string" ||
+        typeof parsed.verifier !== "string" ||
+        typeof parsed.expires !== "number" ||
+        !Number.isFinite(parsed.expires)
+      )
+        return null;
+      return {
+        state: parsed.state,
+        verifier: parsed.verifier,
+        expires: parsed.expires,
+      };
+    } catch {
+      return null;
+    }
+  }
   begin(headers: Headers) {
-    const now = Date.now();
-    for (const [id, p] of this.pending)
-      if (p.expires <= now) this.pending.delete(id);
-    if (this.pending.size >= 1000) throw Error("Too many sign-in attempts");
-    const id = secret(),
-      state = secret(),
+    const state = secret(),
       verifier = secret();
-    this.pending.set(id, { state, verifier, expires: now + 600000 });
+    const token = this.seal({ state, verifier, expires: Date.now() + 600000 });
     headers.set(
       "Set-Cookie",
       flowCookie +
         "=" +
-        id +
+        token +
         "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
     );
     const params = new URLSearchParams({
@@ -47,21 +110,24 @@ export class GitHubLogin {
   }
   async finish(req: Request) {
     const u = new URL(req.url);
-    const id =
+    const cookieToken =
       req.headers
         .get("cookie")
-        ?.match(/(?:^|;\s*)__Host-stitch-oauth=([\w-]+)(?:;|$)/)?.[1] || "";
-    const flow = this.pending.get(id),
-      code = u.searchParams.get("code");
+        ?.match(
+          /(?:^|;\s*)__Host-stitch-oauth=([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?:;|$)/,
+        )?.[1] || "";
+    const flow = this.open(cookieToken),
+      code = u.searchParams.get("code"),
+      state = u.searchParams.get("state");
     if (
       !flow ||
       flow.expires <= Date.now() ||
-      flow.state !== u.searchParams.get("state") ||
+      !state ||
+      !safeEqual(flow.state, state) ||
       !code ||
       u.searchParams.has("error")
     )
       return false;
-    this.pending.delete(id);
     const result = await this.request(
       "https://github.com/login/oauth/access_token",
       {

@@ -59,7 +59,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
   <div class="toolbar flex">
     <div class="flex">
       <h2 id="heading">Mapa de lotes</h2>
-      <button class="quiet" data-help aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
+      <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
     </div>
     <div class="switch flex" id="modes">
       <button id="groups">Lotes</button>
@@ -70,12 +70,24 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <button id="integrated">Integrados <span id="integrated-count"></span></button>
     </div>
     <div class="flex tools">
-      <label class="search flex">${icon("search")}
-        <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote, proyecto o motivo" aria-keyshortcuts="/" autocomplete="off">
+      <div class="search flex">
+        <label class="search-field flex" for="search">${icon("search")}
+          <input type="search" id="search" placeholder="Buscar PR o lote" aria-label="Buscar PR, lote, proyecto o motivo" aria-keyshortcuts="/" autocomplete="off">
+        </label>
         <kbd>/</kbd>
+        <button class="search-clear" id="search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
+      </div>
+      <label class="sort-picker btn" title="Ordenar">
+        <span class="sort-prefix">Orden:</span>
+        <span id="order-label">Más recientes</span>
+        ${icon("down")}
+        <select id="order" aria-label="Ordenar">
+          <option value="">Más recientes</option>
+          <option value="old">Más antiguos</option>
+        </select>
       </label>
       <details id="filters" class="menu">
-        <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span>Filtros</span></summary>
+        <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span id="filters-label">Filtros</span></summary>
         <div class="popover">
           <label id="batch-filter">Estado del lote
             <select id="stage">
@@ -139,10 +151,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               </select>
             </label>
           </div>
-          <label>Orden
-            <select id="order"><option value="">Más recientes</option><option value="old">Más antiguos</option></select>
-          </label>
-          <button class="text-link" id="reset">Limpiar filtros</button>
+          <button class="text-link" id="reset" type="button">Limpiar filtros</button>
         </div>
       </details>
     </div>
@@ -167,7 +176,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
     </summary>
     <div id="turns"></div>
   </details>
-  <div class="flex" id="filter-bar" hidden><span id="filter-label"></span><button class="text-link" id="clear">Ver todos ${icon("close")}</button></div>
+  <div class="flex" id="filter-bar" hidden><div class="filter-chips flex" id="filter-chips"></div><button class="text-link" id="clear" type="button">Limpiar filtros</button></div>
   <div id="list"></div>
   <footer class="pagination flex">
     <span id="count" aria-live="polite"></span>
@@ -271,8 +280,8 @@ export function dashboardPage(
     ${navigation}
     <div class="account flex">
       ${preview ? '<span class="demo" title="Datos de ejemplo">Demo</span>' : ""}
-      <button class="flex" id="worker">${antenna}<span id="worker-label"></span></button>
-      <button class="quiet" data-help title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
+      <button class="flex" id="worker" aria-haspopup="dialog">${antenna}<span id="worker-label"></span></button>
+      <button class="quiet" data-help aria-haspopup="dialog" title="Cómo funciona Stitch" aria-label="Ayuda">${icon("help")}</button>
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
@@ -292,7 +301,6 @@ export function dashboardPage(
       <div id="summary" aria-label="Actividad del proyecto" role="group" hidden>
         <div>
           <button id="open-pr"></button>
-          <button id="unassigned"></button>
           <button id="integrated-pr" title="Ver PRs integrados"></button>
         </div>
         <div>
@@ -306,8 +314,8 @@ export function dashboardPage(
       <label class="picker btn">${icon("layers")}<span id="repo-label">Todos los proyectos</span>${icon("down")}
         <select id="repo" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
       </label>
-      <button class="btn primary" id="new">${icon("plus")}Crear release</button>
-      <button class="btn" id="loop-settings" hidden>${icon("filters")}Configuración</button>
+      <button class="btn primary" id="new" aria-haspopup="dialog">${icon("plus")}Crear release</button>
+      <button class="btn" id="loop-settings" aria-haspopup="dialog" hidden>${icon("filters")}Configuración</button>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>
@@ -316,7 +324,7 @@ export function dashboardPage(
   ${releases}
   <footer class="bottom flex">
     <span>Stitch Orchestrator</span>
-    <button class="text-link" data-help>Cómo funciona ${icon("help")}</button>
+    <button class="text-link" data-help aria-haspopup="dialog">Cómo funciona ${icon("help")}</button>
   </footer>
 </main>
 ${help}

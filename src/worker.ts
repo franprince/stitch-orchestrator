@@ -469,10 +469,10 @@ export class Worker {
   eligibility(enabled?: Set<string>) {
     const map = new Map<string, EligibilityStatus>();
     const rows = this.q.db
-      .query<{ repo: string; num: number; sha: string; data: string }, []>(
-        "SELECT repo, num, sha, data FROM pr_eligibility",
+      .query<{ repo: string; num: number; sha: string; data: string }, [number]>(
+        "SELECT repo, num, sha, data FROM pr_eligibility WHERE updated >= ?",
       )
-      .all();
+      .all(Date.now() - 5 * 60_000);
     for (const row of rows) {
       if (enabled && !enabled.has(row.repo)) continue;
       map.set(
@@ -902,7 +902,11 @@ export class Worker {
   }
   private offset = new Map<Repo, number>();
   async plan(r: Repo, fresh = true) {
-    if (fresh) this.notes.delete(r);
+    this.q.db.run("DELETE FROM pr_eligibility WHERE updated < ?", [Date.now() - 5 * 60_000]);
+    if (fresh) {
+      this.notes.delete(r);
+      this.q.db.run("DELETE FROM pr_eligibility WHERE repo=? AND json_extract(data, '$.status') != 'excluded'", [r]);
+    }
     const api = this.client(r);
     const { rows, integrating } = await this.openPRs(r, api);
     this.q.replace(r, rows);
@@ -1029,7 +1033,9 @@ export class Worker {
             !eligible(latest, r, item.head_sha) ||
             latest.auto_merge ||
             latest.labels?.some(rejectionLabel) ||
-            (await changesRequested(api, item.pr))
+            (await changesRequested(api, item.pr, {
+              ownerId: this.env.DASHBOARD_OWNER_ID,
+            }))
           )
             continue;
         }
@@ -1133,7 +1139,11 @@ export class Worker {
     const { item } = source;
     if (parent && inspectionOnly(item) && request.astraBatch === undefined)
       return reject("Este cambio requiere inspección manual.");
-    if (await changesRequested(api, num))
+    if (
+      await changesRequested(api, num, {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      })
+    )
       return reject("GitHub registra cambios solicitados.");
     const base_sha = base ?? (await api("branches/develop")).commit.sha;
     // The recovery may have been queued before a restart or a base change.
@@ -1817,7 +1827,13 @@ export class Worker {
       sources.set(i.pr, { title: source.title, body: source.body });
       if ((b.cloud || queued) && source.labels?.some(rejectionLabel))
         return "stale";
-      if (queued && (source.auto_merge || (await changesRequested(api, i.pr))))
+      if (
+        queued &&
+        (source.auto_merge ||
+          (await changesRequested(api, i.pr, {
+            ownerId: this.env.DASHBOARD_OWNER_ID,
+          })))
+      )
         return "stale";
       if (!checkCI) continue;
       const ci = await sourceCI(
@@ -1913,7 +1929,11 @@ export class Worker {
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
         });
-      if (await changesRequested(api, item.pr))
+      if (
+        await changesRequested(api, item.pr, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        })
+      )
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });
@@ -2128,6 +2148,9 @@ export class Worker {
       return this.save(b, "hold", "Se requiere inspección del backend.", {
         code: "backend_inspection_required",
       });
+    if (!b.pr) return this.save(b, "hold", "Required CI unavailable", {
+      code: "required_ci_unavailable",
+    });
     const p = await api("pulls/" + b.pr);
     if (
       p.base.ref !== "develop" ||
@@ -2197,15 +2220,22 @@ export class Worker {
       verdict = "failed";
     } else if (b.repo !== "nihongo-renshuu" || b.retryAfter) {
       verdict = await actionsGate(
-        {
-          repo: b.repo,
-          sha: b.head,
-          start: b.started,
-          branch: branch(b),
-          original: b.retryAfter
-            ? { pr: b.pr!, base: b.base_sha, after: b.retryAfter }
-            : undefined,
-        },
+        b.retryAfter
+          ? {
+              repo: b.repo,
+              sha: b.head,
+              start: b.started,
+              branch: branch(b),
+              original: { pr: b.pr, base: b.base_sha, after: b.retryAfter },
+            }
+          : {
+              repo: b.repo,
+              sha: b.head,
+              start: b.started,
+              branch: branch(b),
+              pr: b.pr,
+              base: "develop",
+            },
         api,
       );
     }
@@ -2235,7 +2265,11 @@ export class Worker {
         }
         const request = await unstarted(api, b.repo, b.head!, run);
         if (request) {
-          if (await changesRequested(api, b.pr!))
+          if (
+            await changesRequested(api, b.pr!, {
+              ownerId: this.env.DASHBOARD_OWNER_ID,
+            })
+          )
             return this.save(b, "hold", "Review required", {
               code: "review_required",
             });
@@ -2279,7 +2313,11 @@ export class Worker {
         return this.save(b, "hold", "CI failed twice", {
           code: "ci_failed_twice",
         });
-      if (await changesRequested(api, b.pr!))
+      if (
+        await changesRequested(api, b.pr!, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        })
+      )
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });
@@ -2352,7 +2390,11 @@ export class Worker {
         );
       return;
     }
-    if (await changesRequested(api, b.pr!))
+    if (
+      await changesRequested(api, b.pr!, {
+        ownerId: this.env.DASHBOARD_OWNER_ID,
+      })
+    )
       return this.save(b, "hold", "Review required", {
         code: "review_required",
       });
@@ -2381,7 +2423,11 @@ export class Worker {
         current.merge_commit_sha !== p.merge_commit_sha
       )
         return;
-      if (await changesRequested(api, b.pr!))
+      if (
+        await changesRequested(api, b.pr!, {
+          ownerId: this.env.DASHBOARD_OWNER_ID,
+        })
+      )
         return this.save(b, "hold", "Review required", {
           code: "review_required",
         });
