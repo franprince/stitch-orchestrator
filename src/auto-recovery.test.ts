@@ -1492,7 +1492,7 @@ test("reconcileHolds caches branches/develop once per repo per sweep for staleAp
         batch.reviewVerdict = "ok";
         worker.save(batch, "hold", "Inputs changed");
       } else {
-        batch.review = classifyReview(batch.items, 1, repo);
+        batch.review = classifyReview(batch.items, 1);
         batch.review.model = "opus";
         worker.save(batch, "hold", blockedReview);
       }
