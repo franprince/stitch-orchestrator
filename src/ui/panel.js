@@ -401,6 +401,7 @@ let page = 0;
 let listPages = 1;
 let category = "";
 let loose = false;
+let pendingRepo = "";
 let byBatch = new Map();
 let listAbort = null;
 let listSeq = 0;
@@ -927,6 +928,135 @@ const filterNames = {
   model: "Modelo",
   verdict: "Veredicto",
 };
+function visibleFilterControl(id, groups, integrated) {
+  if (id === "stage") return groups;
+  if (id === "state" || id === "eligibility") return !groups && !integrated;
+  if (id === "review" || id === "base") return !groups;
+  if (id === "model" || id === "verdict") return !loose;
+  return true;
+}
+function isMobileFilterSheet() {
+  return !!window.matchMedia?.("(max-width: 760px)")?.matches;
+}
+function sheetFocusables() {
+  const sheet = $("filters-sheet");
+  if (!sheet?.querySelectorAll) return [];
+  return Array.from(
+    sheet.querySelectorAll('button, select, input, a[href], [tabindex]:not([tabindex="-1"])'),
+  ).filter((node) => {
+    if (node.disabled || node.hidden || node.closest?.("[hidden]")) return false;
+    if (typeof getComputedStyle === "function" && node.nodeType === 1) {
+      const style = getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+    }
+    return true;
+  });
+}
+function updateFiltersLayout() {
+  const filters = $("filters");
+  const sheet = $("filters-sheet");
+  const open = !!filters.open;
+  const mobile = isMobileFilterSheet();
+  document.body?.classList?.toggle("sheet-open", open && mobile);
+  if (!sheet) return;
+  if (open && mobile) {
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-modal", "true");
+    sheet.setAttribute("aria-labelledby", "filters-title");
+    if (sheet.style) sheet.style.maxHeight = "";
+    return;
+  }
+  sheet.removeAttribute("role");
+  sheet.removeAttribute("aria-modal");
+  sheet.removeAttribute("aria-labelledby");
+  if (!sheet.style) return;
+  if (open && !mobile && typeof window.innerHeight === "number") {
+    const summary = filters.querySelector?.("summary");
+    const bottom = summary?.getBoundingClientRect?.().bottom;
+    if (typeof bottom === "number") {
+      const available = Math.max(180, Math.floor(window.innerHeight - bottom - 24));
+      sheet.style.maxHeight = Math.min(630, available) + "px";
+      return;
+    }
+  }
+  sheet.style.maxHeight = "";
+}
+function closeFilters(returnFocus = true) {
+  const filters = $("filters");
+  if (!filters.open) return;
+  filters.open = false;
+  updateFiltersLayout();
+  if (returnFocus) filters.querySelector?.("summary")?.focus?.();
+}
+function buildViewUrl(activeFilters) {
+  const next = new URLSearchParams();
+  const set = (k, v) => {
+    if (v) next.set(k, v);
+  };
+  set("repo", pendingRepo || (activeFilters ? activeFilters.repo : $("repo").value));
+  const hash = location.hash || "";
+  const inWorkspace = hash !== "#releases" && hash !== "#loops";
+  if (inWorkspace) {
+    const groups = overview() && !loose;
+    const integrated = hash === integratedHash;
+    if (overview() && loose) next.set("loose", "1");
+    if (!overview()) set("category", category);
+    if (!integrated && (!overview() || loose)) set("processing", processingFilter);
+    set("q", activeFilters ? activeFilters.q : $("search").value.trim());
+    set("order", activeFilters ? activeFilters.order : $("order").value);
+    if (page > 0) next.set("page", String(page));
+    if (activeFilters) {
+      for (const [id, val] of activeFilters.filters) set(id, val);
+    } else {
+      for (const id of filterKeys) {
+        if (!visibleFilterControl(id, groups, integrated)) continue;
+        set(id, $(id).value);
+      }
+    }
+  }
+  const qs = next.toString();
+  return "/dashboard" + (qs ? "?" + qs : "") + hash;
+}
+function syncUrl(activeFilters) {
+  if (typeof history === "undefined") return;
+  const target = buildViewUrl(activeFilters);
+  const current = "/dashboard" + (location.search || "") + (location.hash || "");
+  if (target !== current) history.replaceState(null, "", target);
+}
+function setSelectValue(id, value) {
+  if (!value) return;
+  const select = $(id);
+  const options = select.options ? Array.from(select.options) : [];
+  if (!options.length || options.some((opt) => opt.value === value)) select.value = value;
+}
+function hydrateFromUrl(urlParams) {
+  const repoParam = urlParams.get("repo");
+  if (repoParam && data.prRepos.includes(repoParam)) pendingRepo = repoParam;
+  const hash = location.hash || "";
+  if (hash === "#releases" || hash === "#loops") return;
+  const integrated = hash === integratedHash;
+  loose = overview() && urlParams.get("loose") === "1";
+  const groups = overview() && !loose;
+  const q = urlParams.get("q");
+  if (q) $("search").value = q;
+  setSelectValue("order", urlParams.get("order"));
+  const pageParam = Number.parseInt(urlParams.get("page") || "", 10);
+  if (Number.isFinite(pageParam) && pageParam > 0) page = pageParam;
+  if (!overview()) {
+    const cat = urlParams.get("category");
+    if (cat && categories.some(([k]) => k === cat) && !(integrated && cat === "open"))
+      category = cat;
+  }
+  if (!integrated && (!overview() || loose)) {
+    const proc = urlParams.get("processing");
+    if (proc && Object.hasOwn(processingStates, proc)) processingFilter = proc;
+  }
+  for (const id of filterKeys) {
+    if (!visibleFilterControl(id, groups, integrated)) continue;
+    setSelectValue(id, urlParams.get(id));
+  }
+  reconcileCategory();
+}
 function resetFilters() {
   clearSearchTimer();
   category = "";
@@ -979,7 +1109,7 @@ function canUseSnapshotList(groups) {
     !category &&
     !$("search").value.trim() &&
     filterKeys.every((id) => !$(id).value) &&
-    Array.isArray(groups ? data.batches : data.rows) &&
+    Array.isArray(groups ? (data.currentBatches ?? data.batches) : data.rows) &&
     (groups ||
       !data.rows.some(
         (r) => r.state === "CLOSED" && discardedSource(data.prBatches?.[r.batchId], r.num),
@@ -1062,7 +1192,11 @@ function renderListPage(groups, result, filtered, unassigned) {
   const total = result.total;
   const pages = Math.max(1, result.pages || Math.ceil(total / size));
   listPages = pages;
-  page = Math.max(0, Math.min(result.page ?? page, pages - 1));
+  const nextPage = Math.max(0, Math.min(result.page ?? page, pages - 1));
+  if (nextPage !== page) {
+    page = nextPage;
+    syncUrl();
+  }
   const unblockBtn = $("unblock");
   if (!integrated) {
     if (!groups) processingOptions(result.processingCounts, false);
@@ -1156,6 +1290,33 @@ function renderListPage(groups, result, filtered, unassigned) {
     };
   }
 }
+const NOT_MODIFIED = Symbol("not-modified");
+let dataEtag = null;
+// A discarded refresh must not advance the validator of the currently displayed list.
+const listEtags = new WeakMap();
+let lastListUrl = null;
+let lastListData = null;
+
+async function fetchListPage(url, signal, options) {
+  const etag =
+    options?.conditional && url === lastListUrl && lastListData
+      ? listEtags.get(lastListData)
+      : null;
+  const fetchOpts = etag
+    ? { cache: "no-store", signal, headers: { "If-None-Match": etag } }
+    : { cache: "no-store", signal };
+  const res = await fetch(url, fetchOpts);
+  if (res.status === 401) {
+    location.replace("/dashboard");
+    return null;
+  }
+  if (res.status === 304) return NOT_MODIFIED;
+  if (!res.ok) throw Error();
+  const nextEtag = res.headers?.get?.("etag");
+  const result = await res.json();
+  if (nextEtag && result && typeof result === "object") listEtags.set(result, nextEtag);
+  return result;
+}
 let pendingListState = null;
 function applyListState(state) {
   if (state.hash !== location.hash)
@@ -1191,12 +1352,15 @@ function syncListToolbar(groups, integrated, unassigned) {
   $("heading").textContent = overview() ? "Mapa de lotes" : "Actividad de Stitch";
   $("batch-filter").hidden = !groups;
   $("pr-filter").hidden = groups;
+  const repo = $("repo").value;
   modelEl.parentElement.hidden = verdictEl.parentElement.hidden = loose;
-  stateEl.parentElement.hidden = integrated;
+  stateEl.parentElement.hidden = $("eligibility").parentElement.hidden = integrated;
   stateEl.querySelector('[value="closed"]').hidden = loose;
   $("order-label").textContent = order.selectedOptions[0].text;
   $("search-clear").hidden = !search.value;
   const chips = [];
+  const activeUrlFilters = [];
+  let popoverFilterCount = 0;
   if (category) {
     const label = "Categoría: " + categories.find(([k]) => k === category)[1];
     chips.push(
@@ -1214,6 +1378,10 @@ function syncListToolbar(groups, integrated, unassigned) {
     const control = known[id] || $(id);
     filters[id] = control.value;
     if (!control.value) continue;
+    if (visibleFilterControl(id, groups, integrated)) {
+      popoverFilterCount++;
+      activeUrlFilters.push([id, control.value]);
+    }
     const label = filterNames[id] + ": " + control.selectedOptions[0].text;
     chips.push(
       filterChip(label, () => {
@@ -1235,8 +1403,11 @@ function syncListToolbar(groups, integrated, unassigned) {
   }
   $("filter-chips").replaceChildren(...chips);
   $("filter-bar").hidden = !chips.length;
-  $("filters").classList.toggle("filtered", !!chips.length);
-  $("filters-label").textContent = chips.length ? "Filtros (" + chips.length + ")" : "Filtros";
+  $("filters").classList.toggle("filtered", popoverFilterCount > 0);
+  $("filters-label").textContent = popoverFilterCount
+    ? "Filtros (" + popoverFilterCount + ")"
+    : "Filtros";
+  syncUrl({ repo, q: search.value.trim(), order: order.value, filters: activeUrlFilters });
   return {
     filtered: chips.length > 0,
     state: {
@@ -1246,21 +1417,12 @@ function syncListToolbar(groups, integrated, unassigned) {
       loose,
       category,
       processingFilter,
-      repo: $("repo").value,
+      repo,
       search: search.value,
       order: order.value,
       filters,
     },
   };
-}
-async function fetchListPage(url, signal) {
-  const res = await fetch(url, { cache: "no-store", signal });
-  if (res.status === 401) {
-    location.replace("/dashboard");
-    return null;
-  }
-  if (!res.ok) throw Error();
-  return res.json();
 }
 async function displayList(prefetched) {
   const groups = overview() && !loose;
@@ -1291,6 +1453,8 @@ async function displayList(prefetched) {
     return;
   }
   if (canUseSnapshotList(groups)) {
+    lastListUrl = null;
+    lastListData = null;
     listEl.removeAttribute("aria-busy");
     renderListPage(groups, snapshotListPage(groups), filtered, unassigned);
     return;
@@ -1306,7 +1470,16 @@ async function displayList(prefetched) {
   listEl.setAttribute("aria-busy", "true");
   try {
     const result = await fetchListPage(listUrl, controller.signal);
-    if (!result || seq !== listSeq || attemptedState.hash !== location.hash) return;
+    if (
+      !result ||
+      result === NOT_MODIFIED ||
+      seq !== listSeq ||
+      attemptedState.hash !== location.hash
+    )
+      return;
+    lastListUrl = listUrl;
+    lastListData = result;
+    lastListPayload = JSON.stringify(result);
     pendingListState = attemptedState;
     renderListPage(groups, result, filtered, unassigned);
     if ($("notice").dataset.sync) clearNotice();
@@ -3094,7 +3267,8 @@ function display(prefetchedList, keepList = false) {
   const loops = location.hash === "#loops";
   // The project filter follows the full GitHub sync scope across tabs.
   const choices = data.prRepos;
-  const previous = $("repo").value;
+  const previous = pendingRepo || $("repo").value;
+  pendingRepo = "";
   $("repo").replaceChildren(
     new Option("Todos los proyectos", ""),
     ...choices.map((r) => new Option(r, r)),
@@ -3130,11 +3304,14 @@ function display(prefetchedList, keepList = false) {
     : "Crear release manual";
   showStatus(visible);
   if (loops) {
+    syncUrl();
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
     if (overview() && data.turns?.length) renderTurns();
     if (!keepList) void displayList(prefetchedList);
+  } else {
+    syncUrl();
   }
   if (!$("publication").hidden) showReleases(visible);
 }
@@ -3304,6 +3481,7 @@ async function submitMutation(form, submitter, kind) {
       if (kind === "worker") loopPanel.invalidate();
       data = payload.snapshot;
       lastPayload = JSON.stringify(data);
+      dataEtag = null;
       updateCsrf(data.csrf);
       display();
     }
@@ -3387,18 +3565,26 @@ async function refresh() {
     const groups = overview() && !loose;
     const needList = !releases && !loops && !canUseSnapshotList(groups);
     const listUrl = needList ? buildListUrl(groups) : null;
+    const canCondList = Boolean(needList && listUrl === lastListUrl && lastListData);
     const listSeqAtStart = listSeq;
     const signal = AbortSignal.timeout(15000);
+    const dataFetchOpts = dataEtag
+      ? { cache: "no-store", signal, headers: { "If-None-Match": dataEtag } }
+      : { cache: "no-store", signal };
     const [res, prefetchedData] = await Promise.all([
-      fetch("/dashboard/data", { cache: "no-store", signal }),
-      needList ? fetchListPage(listUrl, signal) : Promise.resolve(undefined),
+      fetch("/dashboard/data", dataFetchOpts),
+      needList
+        ? fetchListPage(listUrl, signal, { conditional: canCondList })
+        : Promise.resolve(undefined),
     ]);
     if (res.status === 401 || (needList && prefetchedData === null)) {
       location.replace("/dashboard");
       return;
     }
-    if (!res.ok) throw Error();
-    const raw = await res.text();
+    const dataNotModified = res.status === 304;
+    if (!dataNotModified && !res.ok) throw Error();
+    const nextDataEtag = dataNotModified ? dataEtag : res.headers?.get?.("etag") || null;
+    const raw = dataNotModified ? null : await res.text();
     if (
       revision !== mutationRevision ||
       data.csrf !== csrf ||
@@ -3409,8 +3595,18 @@ async function refresh() {
     }
     if (listSeqAtStart !== listSeq || (needList && listUrl !== buildListUrl(overview() && !loose)))
       return;
-    const rawList = needList && prefetchedData ? JSON.stringify(prefetchedData) : null;
-    if (raw === lastPayload && (!needList || rawList === lastListPayload)) {
+    const listNotModified = needList && prefetchedData === NOT_MODIFIED;
+    const resolvedListData = listNotModified ? lastListData : prefetchedData;
+    const rawList =
+      needList && !listNotModified && resolvedListData ? JSON.stringify(resolvedListData) : null;
+    const dataUnchanged = dataNotModified || raw === lastPayload;
+    const listUnchanged = !needList || listNotModified || rawList === lastListPayload;
+    if (dataUnchanged && listUnchanged) {
+      dataEtag = nextDataEtag;
+      if (needList && !listNotModified && resolvedListData) {
+        lastListUrl = listUrl;
+        lastListData = resolvedListData;
+      }
       if (location.hash === "#loops") {
         await loopPanel.load();
         loopPanel.display();
@@ -3419,16 +3615,27 @@ async function refresh() {
       if ($("notice").dataset.sync) clearNotice();
       return;
     }
-    const fresh = JSON.parse(raw);
+    const fresh = dataNotModified ? data : JSON.parse(raw);
     const csrfChanged = fresh.csrf !== data.csrf;
     const prefetchedList =
-      needList && prefetchedData
-        ? { groups, url: listUrl, seq: listSeqAtStart, data: prefetchedData }
+      needList && resolvedListData
+        ? { groups, url: listUrl, seq: listSeqAtStart, data: resolvedListData }
         : undefined;
     const focused = document.activeElement;
-    lastPayload = raw;
-    lastListPayload = rawList;
-    data = fresh;
+    if (!dataNotModified) {
+      lastPayload = raw;
+      dataEtag = nextDataEtag;
+      data = fresh;
+    }
+    if (needList && !listNotModified && resolvedListData) {
+      lastListUrl = listUrl;
+      lastListData = resolvedListData;
+      lastListPayload = rawList;
+    } else if (!needList) {
+      lastListUrl = null;
+      lastListData = null;
+      lastListPayload = null;
+    }
     if (csrfChanged) updateCsrf(data.csrf);
     if (location.hash === "#loops") await loopPanel.load();
     display(prefetchedList);
@@ -3538,8 +3745,20 @@ $("loose").onclick = () => mode(true);
 $("clear").onclick = $("reset").onclick = () => {
   resetFilters();
   displayList();
-  $("filters").open = false;
+  closeFilters(false);
 };
+$("filters-backdrop").onclick = () => closeFilters(true);
+$("filters-close").onclick = () => closeFilters(true);
+$("filters-apply").onclick = () => closeFilters(true);
+$("filters").addEventListener?.("toggle", () => {
+  updateFiltersLayout();
+  if ($("filters").open && isMobileFilterSheet()) {
+    const focusables = sheetFocusables();
+    (focusables[0] || $("filters-close"))?.focus?.({ preventScroll: true });
+  }
+});
+window.addEventListener?.("resize", updateFiltersLayout);
+window.addEventListener?.("scroll", updateFiltersLayout, { passive: true });
 $("search").oninput = () => {
   clearSearchTimer();
   if (listAbort) {
@@ -3587,6 +3806,7 @@ window.onhashchange = ({ oldURL } = {}) => {
     page = 0;
     processingFilter = "";
     $("state").value = "";
+    $("eligibility").value = "";
     if (location.hash === integratedHash && category === "open") category = "";
     updatePressed();
     displayList();
@@ -3610,22 +3830,46 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (document.querySelector("dialog[open]")) return;
+  if (event.key === "Tab" && $("filters").open && isMobileFilterSheet()) {
+    const focusables = sheetFocusables();
+    if (focusables.length) {
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const inside = $("filters-sheet")?.contains?.(document.activeElement);
+      if (event.shiftKey) {
+        if (!inside || document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!inside || document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    return;
+  }
   if (event.key === "Escape") {
     for (const menu of document.querySelectorAll(".menu[open]")) {
       menu.open = false;
       menu.querySelector("summary").focus();
     }
+    updateFiltersLayout();
   }
   if (
     event.key === "/" &&
+    !($("filters").open && isMobileFilterSheet()) &&
     !event.ctrlKey &&
     !event.metaKey &&
     !event.altKey &&
-    !$("workspace").hidden &&
-    !event.target.closest("input,select")
+    !event.target.closest("input,select,textarea")
   ) {
-    event.preventDefault();
-    $("search").focus();
+    if (!$("workspace").hidden) {
+      event.preventDefault();
+      $("search").focus();
+    } else if (!$("loop-panel").hidden) {
+      event.preventDefault();
+      $("loop-search").focus();
+    }
   }
 });
 const params = new URLSearchParams(location.search);
@@ -3644,9 +3888,9 @@ if (recoverResult) {
   const feedback = recoverFeedback(recoverResult);
   if (feedback) notice(feedback.message, feedback.bad);
 }
-if (workerResult || releaseResult || recoverResult)
-  history.replaceState(null, "", "/dashboard" + location.hash);
+hydrateFromUrl(params);
 display();
+syncUrl();
 setInterval(() => refresh(), 60000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();

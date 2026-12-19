@@ -170,6 +170,15 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
   expect(multiMetricPlan.join(" ")).toContain("USING INDEX idx_metrics_updated");
   expect(multiMetricPlan.join(" ")).not.toContain("TEMP B-TREE");
 
+  const eligibilityPlan = explain(
+    q.db,
+    "SELECT repo, num, sha, data FROM pr_eligibility WHERE updated >= ?",
+    Date.now() - 5 * 60_000,
+  );
+  expect(eligibilityPlan.join(" ")).toContain(
+    "SEARCH pr_eligibility USING INDEX idx_pr_eligibility_updated",
+  );
+
   const closedKeyPlan = explain(
     q.db,
     `SELECT 1 AS ok FROM metrics
@@ -426,7 +435,6 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
         ? worker.recoveryEligibility(baselineHistory[i])
         : undefined,
   }));
-  const baselineInitialBatches = queryBatches(baselineBatches, baselineRows, new URLSearchParams());
   const baselineCurrentBatches = queryBatches(
     baselineBatches,
     baselineRows,
@@ -439,10 +447,7 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     new Set<string>(enabledRepos),
   );
   const baselineTurns = turns(baselineRows);
-  const baselineIncludedBatchIds = new Set([
-    ...baselineInitialBatches.items.map((b) => b.id),
-    ...baselineCurrentBatches.items.map((b) => b.id),
-  ]);
+  const baselineIncludedBatchIds = new Set(baselineCurrentBatches.items.map((b) => b.id));
   const baselineBatchById = new Map(baselineBatches.map((b) => [b.id, b]));
   const baselineTurnBatches: Record<string, (typeof baselineBatches)[number]> = {};
   for (const turn of baselineTurns) {
@@ -460,8 +465,6 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     prBatches: baselineInitialPRs.batches,
     turns: baselineTurns,
     turnBatches: baselineTurnBatches,
-    batches: baselineInitialBatches.items,
-    batchesTotal: baselineInitialBatches.total,
     currentBatches: baselineCurrentBatches.items,
     currentBatchesTotal: baselineCurrentBatches.total,
     unblockTargets: baselineCurrentBatches.unblockTargets,
