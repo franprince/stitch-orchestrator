@@ -499,6 +499,253 @@ test("resume and pre-PR transitions check branches sequentially in exact order a
   });
 });
 
+test("tick runs distinct repositories concurrently up to the configured bound", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  const makeDelayedClient = (
+    delays: Record<string, number>,
+    tracker: { active: number; peak: number; perRepo: Record<string, number> },
+  ) => {
+    return (r: string) => async (path: string) => {
+      tracker.active++;
+      tracker.peak = Math.max(tracker.peak, tracker.active);
+      tracker.perRepo[r] = (tracker.perRepo[r] ?? 0) + 1;
+      try {
+        await Bun.sleep(delays[r] ?? 15);
+        if (path.startsWith("branches/"))
+          return { commit: { sha: path === "branches/main" ? base : dev } };
+        if (path.startsWith("compare/")) return range;
+        if (path.startsWith("actions/workflows/")) return { state: "active" };
+        if (path === "git/refs") return { object: { sha: dev } };
+        if (path === "pulls") return { number: 77 };
+        return [];
+      } finally {
+        tracker.active--;
+      }
+    };
+  };
+
+  // Default concurrency (4): all 4 repos overlap and finish near slowest single repo
+  const parallelTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const delays = {
+    "nihongo-renshuu": 20,
+    "asaichi-coffee": 15,
+    "spoty-stats": 15,
+    "brave-video-downloader": 15,
+  };
+  const parallel = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, parallelTracker),
+  );
+  const startParallel = performance.now();
+  await parallel.tick(repos, date);
+  const parallelMs = performance.now() - startParallel;
+
+  // Serial baseline (concurrency = 1) for direct comparison
+  const serialTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const serial = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, serialTracker),
+    1,
+  );
+  const startSerial = performance.now();
+  await serial.tick(repos, date);
+  const serialMs = performance.now() - startSerial;
+
+  expect(parallelTracker.peak).toBe(4);
+  expect(serialTracker.peak).toBe(1);
+  // Parallel 4-repo run must be substantially faster than serial sum of all 4 repos
+  expect(parallelMs).toBeLessThan(serialMs * 0.6);
+  expect(parallel.list().map((item) => item.state)).toEqual([
+    "checking",
+    "checking",
+    "checking",
+    "checking",
+  ]);
+
+  // Explicit bound override (concurrency = 2): never exceeds 2 concurrent repos
+  const boundedTracker = { active: 0, peak: 0, perRepo: {} as Record<string, number> };
+  const bounded = new Releases(
+    new Queue().db,
+    makeDelayedClient(delays, boundedTracker),
+    2,
+  );
+  await bounded.tick(repos, date);
+  expect(boundedTracker.peak).toBe(2);
+  expect(bounded.list().map((item) => item.state)).toEqual([
+    "checking",
+    "checking",
+    "checking",
+    "checking",
+  ]);
+});
+test("a rejected GitHub call or active pause on one repository never blocks sibling repositories", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  const calls: Record<string, number> = {};
+  const db = new Queue().db;
+  const scheduler = new Releases(db, (r) => async (path: string) => {
+    calls[r] = (calls[r] ?? 0) + 1;
+    await Bun.sleep(10);
+    if (r === "asaichi-coffee") throw Error("GitHub 502 Bad Gateway");
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") return { object: { sha: dev } };
+    if (path === "pulls") return { number: 88 };
+    return [];
+  });
+  // Pre-queue all 4, then pause spoty-stats before tick
+  for (const r of repos) expect(scheduler.enqueue(r, "manual-batch", date)).toBeTrue();
+  scheduler.controls.change(
+    new URLSearchParams({ action: "stop", scope: "spoty-stats", revision: "0" }),
+    repos,
+    repos,
+    +date,
+  );
+
+  await scheduler.tick(repos, new Date(+date - 600000));
+
+  const byRepo = Object.fromEntries(scheduler.list().map((item) => [item.repo, item.state]));
+  expect(byRepo["nihongo-renshuu"]).toBe("checking");
+  expect(byRepo["brave-video-downloader"]).toBe("checking");
+  expect(byRepo["spoty-stats"]).toBe("queued");
+  expect(byRepo["asaichi-coffee"]).toBe("queued");
+  expect(calls["spoty-stats"]).toBeUndefined();
+});
+test("two active releases for the same repository never step concurrently in one tick", async () => {
+  const db = new Queue().db;
+  let active = 0;
+  let peak = 0;
+  const scheduler = new Releases(db, () => async (path: string) => {
+    active++;
+    peak = Math.max(peak, active);
+    try {
+      await Bun.sleep(15);
+      if (path.startsWith("branches/")) return { commit: { sha: base } };
+      if (path.startsWith("compare/")) return { ahead_by: 0 };
+      return [];
+    } finally {
+      active--;
+    }
+  });
+  db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    "v1",
+    JSON.stringify({ repo, version: "v1", state: "queued", start: +date }),
+  ]);
+  db.run("INSERT INTO releases VALUES(?,?,?)", [
+    repo,
+    "v2",
+    JSON.stringify({ repo, version: "v2", state: "queued", start: +date }),
+  ]);
+
+  await scheduler.tick([repo], new Date(+date - 600000));
+  expect(peak).toBe(1);
+  expect(scheduler.list().map((item) => item.state)).toEqual([
+    "skipped",
+    "skipped",
+  ]);
+});
+test("loadHistory warms multiple repositories concurrently while keeping per-repo order and honoring pauses", async () => {
+  const repos = [
+    "nihongo-renshuu",
+    "asaichi-coffee",
+    "spoty-stats",
+    "brave-video-downloader",
+  ];
+  let activeGlobal = 0;
+  let peakGlobal = 0;
+  const activePerRepo: Record<string, number> = {};
+  const peakPerRepo: Record<string, number> = {};
+  const orderPerRepo: Record<string, string[]> = {};
+  const calls: Record<string, number> = {};
+
+  const db = new Queue().db;
+  const scheduler = new Releases(db, (r) => async (path: string) => {
+    calls[r] = (calls[r] ?? 0) + 1;
+    activeGlobal++;
+    peakGlobal = Math.max(peakGlobal, activeGlobal);
+    activePerRepo[r] = (activePerRepo[r] ?? 0) + 1;
+    peakPerRepo[r] = Math.max(peakPerRepo[r] ?? 0, activePerRepo[r]);
+    try {
+      await Bun.sleep(20);
+      orderPerRepo[r] = [...(orderPerRepo[r] ?? []), path];
+      const headSha = path.includes("b".repeat(40)) ? "b".repeat(40) : dev;
+      return {
+        ...range,
+        commits: [
+          {
+            sha: headSha,
+            commit: { message: "feat: historical change" },
+            parents: [{ sha: base }],
+          },
+        ],
+      };
+    } finally {
+      activePerRepo[r]--;
+      activeGlobal--;
+    }
+  });
+
+  // Seed 2 historical releases per repo
+  for (const r of repos) {
+    for (const [idx, ver] of ["v1", "v2"].entries()) {
+      const headSha = (idx === 0 ? "b" : "d").repeat(40);
+      db.run("INSERT INTO releases VALUES(?,?,?)", [
+        r,
+        ver,
+        JSON.stringify({
+          repo: r,
+          version: ver,
+          state: "done",
+          start: +date + idx,
+          main: base,
+          dev: headSha,
+          sha: headSha,
+          pr: 10 + idx,
+        }),
+      ]);
+    }
+  }
+
+  // Pause spoty-stats before warming history
+  scheduler.controls.change(
+    new URLSearchParams({ action: "stop", scope: "spoty-stats", revision: "0" }),
+    repos,
+    repos,
+    +date,
+  );
+
+  await scheduler.loadHistory(repos);
+
+  // 3 unpaused repos should run concurrently
+  expect(peakGlobal).toBe(3);
+  // Each individual repo must fetch its releases sequentially (peak 1 per repo)
+  for (const r of ["nihongo-renshuu", "asaichi-coffee", "brave-video-downloader"]) {
+    expect(peakPerRepo[r]).toBe(1);
+    expect(scheduler.notes(r, "v1")?.commits).toHaveLength(1);
+    expect(scheduler.notes(r, "v2")?.commits).toHaveLength(1);
+    // list() orders by rowid DESC so v2 (d*40) is processed before v1 (b*40)
+    expect(orderPerRepo[r]).toEqual([
+      "compare/" + base + "..." + "d".repeat(40) + "?per_page=100&page=1",
+      "compare/" + base + "..." + "b".repeat(40) + "?per_page=100&page=1",
+    ]);
+  }
+  // Paused repo stops immediately with zero API calls
+  expect(calls["spoty-stats"]).toBeUndefined();
+  expect(scheduler.notes("spoty-stats", "v1")).toBeNull();
+  expect(scheduler.notes("spoty-stats", "v2")).toBeNull();
+});
 test("external fork release/ PRs and 100+ fork PRs do not block release creation, while same-repo release/ PRs still do", async () => {
   const forkPage1 = Array.from({ length: 100 }, (_, i) => ({
     number: 1000 + i,
