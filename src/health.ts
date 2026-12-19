@@ -1,7 +1,7 @@
 import { asset, assetPolicy, gatePage } from "./ui/frame";
 
-export type ServiceState = "active" | "paused" | "unconfigured" | "stale";
-export type ServiceStatusOptions = {
+type ServiceState = "active" | "paused" | "unconfigured" | "stale";
+type ServiceStatusOptions = {
   configured?: boolean;
   paused?: boolean;
   now?: number;

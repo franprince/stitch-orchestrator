@@ -1,5 +1,6 @@
 import { inspectConcurrency } from "./batch-limits";
 import { changesRequested, includesRevision, inspectSource } from "./candidate";
+import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
 import type { API } from "./github";
 import { pcWait } from "./pc-ci";
@@ -171,14 +172,9 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
       return false;
     const p = await api("pulls/" + b.previous_pr);
     return (
-      p.number === prior.pr &&
-      p.state === "open" &&
-      p.merged === false &&
-      !p.draft &&
+      isOpenDevelopPR(p, fullName(b.repo), prior.pr) &&
       !p.auto_merge &&
       !p.labels?.some(rejectionLabel) &&
-      p.base?.ref === "develop" &&
-      p.head?.repo?.full_name === fullName(b.repo) &&
       p.head.ref === "claude/stitch-" + prior.id &&
       p.head.sha === prior.head
     );
@@ -187,12 +183,7 @@ export async function integrationReady(api: API, b: Batch, prior?: Batch) {
   if (!canReplace(b) || !b.head) return false;
   const p = await api("pulls/" + b.pr);
   return (
-    p.number === b.pr &&
-    p.state === "open" &&
-    !p.draft &&
-    p.merged === false &&
-    p.base?.ref === "develop" &&
-    p.head?.repo?.full_name === fullName(b.repo) &&
+    isOpenDevelopPR(p, fullName(b.repo), b.pr) &&
     (b.direct
       ? p.head.ref === b.direct.branch && !p.auto_merge && !p.labels?.some(rejectionLabel)
       : p.head.ref === "claude/stitch-" + b.id && p.head.sha === b.head) &&
@@ -277,7 +268,7 @@ export function recoveryUsed(
   });
 }
 
-export type ResolveBatchOptions = {
+type ResolveBatchOptions = {
   concurrency?: number;
   base?: () => Promise<string>;
 };

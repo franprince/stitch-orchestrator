@@ -5,16 +5,6 @@ function batchSources(batches) {
   );
 }
 
-function canUnblock(r) {
-  if (r.state !== "OPEN" || r.integrated) return false;
-  // A conflict needs a new head before a review can address the right diff.
-  if (r.conflict)
-    return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result);
-  if (r.reviewAction?.kind === "codex") return r.reviewAction.status === "ready";
-  if (r.resolution?.status === "manual") return !r.resolution.stopped && !r.resolution.astra;
-  return r.resolution?.status === "blocked" && !r.resolution.stopped;
-}
-
 function unblockTask(r, choice) {
   if (!r.conflict) {
     if (r.reviewAction?.kind === "codex")
@@ -78,8 +68,14 @@ async function unblockRequest({ r, action, model, id }) {
   const response = await postForm(endpoint, body, {
     timeoutMs: action === "discard" ? 95000 : codex ? 45000 : 15000,
     reloadOn403: false,
+    returnOnSessionExpired: true,
     staleStatuses: [400, 409],
   });
+  if (response.sessionExpired)
+    return {
+      result: "session_expired",
+      error: "Tu sesión venció. Volvé a iniciar sesión en el panel para continuar.",
+    };
   if (response.stale)
     return {
       result: "error",
@@ -92,6 +88,7 @@ async function runUnblock(tasks, current, report) {
   // Limit concurrent GitHub/model jobs. Poll only status, never replay a write.
   const pending = [];
   const queue = tasks.slice();
+  let sessionExpired = false;
   while (current() && (queue.length || pending.length)) {
     const poll = pending.length && (!queue.length || pending.length >= 3);
     if (poll) {
@@ -102,6 +99,21 @@ async function runUnblock(tasks, current, report) {
     const task = poll ? pending.shift().task : queue.shift();
     try {
       const state = await unblockRequest(poll ? { r: task.r, action: "status" } : task);
+      if (state.result === "session_expired") {
+        sessionExpired = true;
+        report(task, state);
+        for (const other of queue)
+          report(other, {
+            result: "session_expired",
+            error: "Sin enviar. Tu sesión venció; iniciá sesión de nuevo.",
+          });
+        for (const other of pending)
+          report(other.task, {
+            result: "session_expired",
+            error: "Tu sesión venció. Consultá el estado desde el PR tras iniciar sesión.",
+          });
+        break;
+      }
       report(task, state);
       if (state.result === "preparing" || state.result === "applying")
         pending.push({ task, after: Date.now() + 1500 });
@@ -117,6 +129,7 @@ async function runUnblock(tasks, current, report) {
       break;
     }
   }
+  return { sessionExpired };
 }
 
 function unblockDialog(rows) {
@@ -395,7 +408,7 @@ function unblockDialog(rows) {
       unknown: "Actualización sin confirmar. Revisá GitHub.",
       unconfirmed: "Cierre sin confirmar. Quedó en observación. Revisá GitHub.",
     };
-    await runUnblock(tasks, current, (task, state) => {
+    const outcome = await runUnblock(tasks, current, (task, state) => {
       const status = states.get(task);
       const codexMessage =
         task.action === "codex" &&
@@ -417,6 +430,16 @@ function unblockDialog(rows) {
       if (state.result === "proposed") proposals.push({ r: task.r, state });
     });
     if (!current()) return refresh();
+    if (outcome?.sessionExpired) {
+      progress.className = "orange";
+      progress.setAttribute("role", "alert");
+      progress.textContent =
+        "Tu sesión venció. Los PRs ya procesados conservaron su resultado. Iniciá sesión de nuevo para continuar con los pendientes.";
+      const signIn = Object.assign(el("a", "btn primary", "Iniciar sesión"), {
+        href: "/dashboard",
+      });
+      return panel.append(actions(close, signIn));
+    }
     progress.textContent = "Consultá el resultado de cada PR antes de repetir una acción.";
     if (!proposals.length) return panel.append(actions(close));
     const apply = el("button", "btn primary");

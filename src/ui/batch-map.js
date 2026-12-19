@@ -1,25 +1,3 @@
-// History arrives newest first. A retry can move just one PR out of a group.
-// Project the compact rows without changing the full attempts used in detail.
-function latestBatches(history) {
-  const seen = new Set();
-  const rows = [];
-  for (const batch of history) {
-    const items = batch.items.filter(({ pr }) => {
-      const key = batch.repo + "/" + pr;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      // A discarded source must not expose its previous attempt again.
-      return !discardedSource(batch, pr);
-    });
-    if (items.length) rows.push(items.length === batch.items.length ? batch : { ...batch, items });
-  }
-  return rows;
-}
-
-function discardedSource(batch, pr) {
-  return batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded");
-}
-
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
@@ -148,13 +126,15 @@ function batchMap(b) {
             : item.classification
               ? selection(item.classification)
               : "Sin clasificar",
-          item.sha.slice(0, 7),
-        ].join(" · "),
+          item.sha ? item.sha.slice(0, 7) : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
       ),
     );
   }
   b.items.forEach((item, i) => {
-    const { changed, label } = sourceLabel(b, item);
+    const { changed, label } = sourceLabel(item);
     const levelKey = item.classification?.level;
     const level = (Object.hasOwn(levels, levelKey) ? levels[levelKey] : levels.unknown)[0];
     const size = item.classification
@@ -188,5 +168,4 @@ function batchMap(b) {
   );
 }
 
-globalThis.latestBatches = latestBatches;
 globalThis.batchMap = batchMap;

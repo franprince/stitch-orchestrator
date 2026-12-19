@@ -208,3 +208,102 @@ test("recovery cannot overwrite a superseding decision, expired session or pause
     expect(w.findById(b.id)?.state).toBe(change === "replace" ? "superseded" : "hold");
   }
 });
+
+test("recoveryEligibility mirrors synchronous recoverVerified guards without calling GitHub", () => {
+  let apiCalls = 0;
+  const { w, b } = setup();
+  w.client = () => async () => {
+    apiCalls++;
+    throw Error("should not call GitHub");
+  };
+
+  // Legacy recoverable hold batch
+  expect(w.recoveryEligibility(b)).toEqual({ eligible: true });
+
+  // Structured missing_files and missing_files_unverified reasons
+  b.message = "";
+  b.reason = { code: "missing_files", params: { paths: [proof.path] } };
+  expect(w.recoveryEligibility(b)).toEqual({ eligible: true });
+  b.reason = { code: "missing_files_unverified", params: { paths: [proof.path] } };
+  expect(w.recoveryEligibility(b)).toEqual({ eligible: true });
+
+  // Paused repo
+  w.controls.change(
+    new URLSearchParams({ action: "stop", scope: repo, revision: "0" }),
+    [repo],
+    [repo],
+  );
+  expect(w.recoveryEligibility(b)).toEqual({
+    eligible: false,
+    code: "paused",
+    reason: "El proyecto está en pausa. Reanudalo antes de reintentar.",
+  });
+  w.controls.change(
+    new URLSearchParams({ action: "start", scope: repo, revision: "1" }),
+    [repo],
+    [repo],
+  );
+
+  // Not hold
+  expect(w.recoveryEligibility({ ...b, state: "done" })).toEqual({
+    eligible: false,
+    code: "not-hold",
+    reason: "El lote ya no está en pausa.",
+  });
+
+  // Has integration PR
+  expect(w.recoveryEligibility({ ...b, pr: 42 })).toEqual({
+    eligible: false,
+    code: "has-pr",
+    reason: "El lote ya tiene un PR de integración abierto.",
+  });
+
+  // Missing Claude session
+  expect(w.recoveryEligibility({ ...b, session: undefined })).toEqual({
+    eligible: false,
+    code: "no-session",
+    reason: "El lote no tiene una sesión de Claude confirmada.",
+  });
+
+  // Attempt limit exhausted
+  expect(w.recoveryEligibility({ ...b, attempt: 2 })).toEqual({
+    eligible: false,
+    code: "attempt-limit",
+    reason: "El lote ya agotó el máximo de intentos.",
+  });
+
+  // Ineligible structured reason (even if legacy message matches)
+  expect(
+    w.recoveryEligibility({
+      ...b,
+      message: "Blocked or unexpected result",
+      reason: { code: "review_required" },
+    }),
+  ).toEqual({
+    eligible: false,
+    code: "ineligible-reason",
+    reason:
+      "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.",
+  });
+
+  // Superseded by a newer batch for one of its PRs
+  w.save(
+    {
+      repo,
+      id: "newer",
+      attempt: 1,
+      base_sha: "base",
+      started: 2,
+      state: "awaiting",
+      items: [{ pr: 1, head_sha: "src", paths: ["src/a.ts"] }],
+    },
+    "awaiting",
+  );
+  expect(w.recoveryEligibility(b)).toEqual({
+    eligible: false,
+    code: "superseded",
+    reason: "Ya existe un intento posterior para alguno de los PRs del lote.",
+  });
+
+  expect(apiCalls).toBe(0);
+});

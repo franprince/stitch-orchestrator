@@ -60,7 +60,8 @@ function createLoopPanel() {
     ["COMPLETED", "FAILED", "REFUSED", "SKIPPED", "CANCELLED", "CANCELED", "CLOSED"].includes(
       t.state,
     );
-  const status = (message) => $("loop-list").replaceChildren(div("empty", icon("loops"), message));
+  const status = (message, ...extra) =>
+    $("loop-list").replaceChildren(div("empty", icon("loops"), message, ...extra));
 
   function reset({ reload = false } = {}) {
     if (reload && !saving) {
@@ -75,6 +76,7 @@ function createLoopPanel() {
     archive = false;
     picks.clear();
     $("loop-search").value = "";
+    $("loop-search-clear").hidden = true;
   }
 
   let generation = 0;
@@ -92,11 +94,10 @@ function createLoopPanel() {
     const request = generation;
     loading = (async () => {
       try {
-        const res = await fetch("/dashboard/loops", {
-          cache: "no-store",
+        const res = await fetchDashboard("/dashboard/loops", {
           signal: AbortSignal.timeout(15000),
         });
-        if (res.status === 401) return location.replace("/dashboard");
+        if (!res) return;
         if (!res.ok) throw Error();
         const fresh = await res.json();
         if (request !== generation) return;
@@ -438,7 +439,7 @@ function createLoopPanel() {
     const nav = $("loop-groups");
     const all = "Todos los loops";
     const entry = (key, name, caption) => {
-      const b = button("loop-option flex", name, () => choose(key), span("", name), caption);
+      const b = button("loop-option flex", "", () => choose(key), span("", name), caption);
       b.setAttribute("aria-pressed", String(key === loop));
       return b;
     };
@@ -570,7 +571,7 @@ function createLoopPanel() {
       ...tabs.map((name, i) => {
         const b = button(
           "",
-          name,
+          "",
           () => {
             tab = i;
             page = 0;
@@ -586,7 +587,9 @@ function createLoopPanel() {
         return b;
       }),
     );
-    const query = $("loop-search").value.trim().toLowerCase();
+    const rawQuery = $("loop-search").value;
+    $("loop-search-clear").hidden = !rawQuery;
+    const query = rawQuery.trim().toLowerCase();
     const matches = (index === 2 && archive ? archived : lists[index]).filter(
       ({ p, t, options }) =>
         !query ||
@@ -663,20 +666,34 @@ function createLoopPanel() {
     $("loop-next").disabled = page + 1 >= pages;
     if (!projects.length)
       return status("Este proyecto no tiene un espacio de trabajo de Stitch configurado.");
-    if (!items.length)
+    if (!items.length) {
+      const actions = [];
+      if (!pending && query)
+        actions.push(
+          button(
+            "text-link",
+            "Limpiar búsqueda",
+            () => $("loop-search-clear").click(),
+            "Limpiar búsqueda",
+          ),
+        );
       return status(
         pending
           ? "Sincronizando los proyectos…"
-          : query || (index === 0 && verdict)
-            ? "No hay resultados para estos filtros."
-            : archive && index === 2
-              ? "No hay tareas archivadas."
-              : [
-                  "No hay sugerencias con soluciones pendientes.",
-                  "No hay tareas en curso.",
-                  "Todavía no hay tareas finalizadas.",
-                ][index],
+          : query && !(index === 0 && verdict)
+            ? "No hay resultados para esta búsqueda."
+            : query || (index === 0 && verdict)
+              ? "No hay resultados para estos filtros."
+              : archive && index === 2
+                ? "No hay tareas archivadas."
+                : [
+                    "No hay sugerencias con soluciones pendientes.",
+                    "No hay tareas en curso.",
+                    "Todavía no hay tareas finalizadas.",
+                  ][index],
+        ...(actions.length ? [div("empty-actions flex", ...actions)] : []),
       );
+    }
     $("loop-list").replaceChildren(...items.slice(page * size, page * size + size).map(row));
   }
   $("loop-select").onchange = (e) => choose(e.target.value);
@@ -684,7 +701,13 @@ function createLoopPanel() {
     page = 0;
     display();
   };
-  $("loop-settings").onclick = healthDetail;
+  $("loop-search-clear").onclick = () => {
+    $("loop-search").value = "";
+    page = 0;
+    display();
+    $("loop-search").focus();
+  };
+  $("loop-settings").onclick = () => healthDetail({ tab: "limits" });
   $("loop-prev").onclick = () => {
     page--;
     display();

@@ -6,6 +6,7 @@ import { icon, symbols } from "./ui/icons";
 const css =
   uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
 const client =
+  uiText("classification.js") +
   uiText("batch-map.js") +
   uiText("loops.js") +
   uiText("selector.js") +
@@ -13,6 +14,7 @@ const client =
   uiText("resolution.js") +
   uiText("conflicts.js") +
   uiText("unblock.js") +
+  uiText("reasons.js") +
   uiText("panel.js");
 
 export function loginPage(error: boolean) {
@@ -54,18 +56,22 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
   </aside>
   <section class="card loop-work">
     <div class="toolbar flex">
-      <div class="switch flex" id="loop-tabs" aria-label="Estado de las tareas"></div>
-      <label class="search flex">${icon("search")}
-        <input type="search" id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" autocomplete="off">
-      </label>
+      <div class="switch flex" id="loop-tabs" role="group" aria-label="Estado de las tareas"></div>
+      <div class="search flex">
+        <label class="search-field flex" for="loop-search">${icon("search")}
+          <input type="search" id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/" autocomplete="off">
+        </label>
+        <kbd>/</kbd>
+        <button class="search-clear" id="loop-search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>${icon("close")}</button>
+      </div>
     </div>
     <div id="loop-alerts" role="status"></div>
     <div id="loop-advisor" class="flex" hidden></div>
     <div id="loop-history" class="flex" hidden></div>
     <div id="loop-selection" class="flex" hidden></div>
-    <div id="loop-list" aria-live="polite"></div>
+    <div id="loop-list"></div>
     <footer class="pagination flex">
-      <span id="loop-count"></span>
+      <span id="loop-count" aria-live="polite"></span>
       <div class="flex">
         <button class="btn" id="loop-prev" aria-label="Página anterior de loops">${icon("prev")}</button>
         <span id="loop-page"></span>
@@ -81,7 +87,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       <h2 id="heading">Mapa de lotes</h2>
       <button class="quiet" data-help aria-haspopup="dialog" aria-label="Cómo funciona el orquestador" title="Cómo funciona el orquestador">${icon("info")}</button>
     </div>
-    <div class="switch flex" id="modes">
+    <div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">
       <button id="groups">Lotes</button>
       <button id="loose">Sin lote <span id="loose-count"></span></button>
     </div>
@@ -109,8 +115,15 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </label>
       <details id="filters" class="menu">
         <summary class="btn" aria-label="Filtros" title="Filtros">${icon("filters")}<span id="filters-label">Filtros</span></summary>
-        <div class="popover">
-          <label id="batch-filter">Estado del lote
+        <div class="filter-backdrop" id="filters-backdrop" aria-hidden="true"></div>
+        <div class="popover" id="filters-sheet">
+          <div class="filter-sheet-handle" aria-hidden="true"><span></span></div>
+          <div class="filter-sheet-header">
+            <h2 id="filters-title">Filtros</h2>
+            <button class="quiet" id="filters-close" type="button" aria-label="Cerrar filtros">${icon("close")}</button>
+          </div>
+          <div class="filter-sheet-body">
+            <label id="batch-filter">Estado del lote
             <select id="stage">
               <option value="">Todos</option><option value="active">Con turno activo</option>
               <option value="hold">Inspección manual</option><option value="done">Integrado</option>
@@ -172,7 +185,11 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
               </select>
             </label>
           </div>
-          <button class="text-link" id="reset" type="button">Limpiar filtros</button>
+          </div>
+          <div class="filter-sheet-footer">
+            <button class="text-link" id="reset" type="button">Limpiar filtros</button>
+            <button class="btn primary filter-sheet-apply" id="filters-apply" type="button">Aplicar</button>
+          </div>
         </div>
       </details>
     </div>
@@ -235,7 +252,7 @@ const releases = `<section id="publication" class="card">
 const close = `<button class="quiet dismiss" type="button" aria-label="Cerrar">${icon("close")}</button>`;
 const help = `<dialog id="help" aria-labelledby="guide">
   ${close}
-  <h2 id="guide">Cómo funciona Stitch</h2>
+  <h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>
   <p>El mapa muestra cada PR en su último lote. Abrí la fila para ver el lote completo. Para consultar intentos anteriores, buscá el código del lote o filtrá por <strong>Reemplazado</strong>. Los números de PR en la lista abren GitHub.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
@@ -314,7 +331,11 @@ export function dashboardPage(
   </div>
 </header>
 <main class="wrap">
-  <div id="notice" role="status" class="flex" hidden><span></span>${close}</div>
+  <div id="notice-live" class="sr-only">
+    <div id="notice-status" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>
+  </div>
+  <div id="notice" class="flex" hidden><span></span>${close}</div>
   <section class="hero" id="hero">
     <div class="intro">
       <h1 id="title">Mapa de lotes</h1>

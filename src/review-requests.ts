@@ -90,7 +90,7 @@ export type HistoryIndex = {
   byId: Map<string, Batch>;
 };
 
-export type ReviewRequestEntry = {
+type ReviewRequestEntry = {
   error: string | null;
   astraBatch: string | null;
 };
@@ -213,6 +213,14 @@ export class ReviewRequests {
       )
       .all(repo)
       .map(({ astraBatch, ...row }) => (astraBatch != null ? { ...row, astraBatch } : row));
+  }
+  pendingKeys(): Set<string> {
+    const rows = this.db
+      .query<{ repo: Repo; num: number }, []>(
+        "SELECT DISTINCT repo, num FROM review_requests WHERE error IS NULL",
+      )
+      .all();
+    return new Set(rows.map((r) => `${r.repo}:${r.num}`));
   }
   reject({ repo, num, sha, astraBatch }: ReviewRequest, reason: string) {
     return this.db.run(

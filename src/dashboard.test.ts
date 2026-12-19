@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import {
+  batchDetailData,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
@@ -12,7 +13,7 @@ import { Loops } from "./loops";
 import { classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
 import { Queue } from "./queue";
-import { classifyOnboardingError } from "./reasons";
+import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
 import { Worker } from "./worker";
@@ -378,22 +379,6 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(get("new").disabled).toBeTrue();
 });
 
-test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(uiText("batch-map.js") + "\nreturn latestBatches;")();
-  const one = { pr: 226, sha: "one" };
-  const two = { pr: 227, sha: "two" };
-  const history = [
-    { repo, id: "manual", items: [one] },
-    { repo, id: "recovery", items: [one] },
-    { repo, id: "group", items: [one, two] },
-    { repo: "spoty-stats", id: "other", items: [one] },
-    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
-  ];
-  expect(latestBatches(history)).toEqual([history[0], { ...history[2], items: [two] }, history[3]]);
-  expect(history[2].items).toEqual([one, two]);
-  expect(history).toHaveLength(5);
-});
-
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
   const { panel, send, login } = setup();
   const unauthenticated = await send("/data");
@@ -451,12 +436,17 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
   }
   await login();
   const res = await send("/data");
-  expect(res.headers.get("cache-control")).toContain("no-store");
+  expect(res.headers.get("cache-control")).toBe("private, no-cache");
+  expect(res.headers.get("etag")).toMatch(/^W\/"/);
   expect(res.headers.get("content-type")).toContain("application/json");
   const snapshot = await res.json();
   expect(snapshot.worker.healthy).toBeTrue();
-  expect(snapshot.batches.map((b: any) => b.id)).toEqual(["second", "first"]);
-  expect(snapshot.batches[0]).toMatchObject({
+  expect(snapshot.batches).toBeUndefined();
+  expect(snapshot.batchesTotal).toBeUndefined();
+  const allBatches = (await (await send("/batches")).json()).items;
+  expect(allBatches.map((b: { id: string }) => b.id)).toEqual(["second", "first"]);
+  expect(snapshot.currentBatches.map((b: { id: string }) => b.id)).toEqual(["second"]);
+  expect(allBatches[0]).toMatchObject({
     previous_pr: 44,
     attempt: 2,
     state: "awaiting",
@@ -466,8 +456,8 @@ test("the live flow is private, groups the exact input revisions, and keeps retr
       { pr: 43, sha: "other", files: 1 },
     ],
   });
-  expect(snapshot.batches[0].pr).toBeUndefined();
-  expect(snapshot.batches[1].review).toBeUndefined();
+  expect(allBatches[0].pr).toBeUndefined();
+  expect(allBatches[1].review).toBeUndefined();
   expect(snapshot.rows.length).toBe(3);
   expect(snapshot.rows.filter((r: any) => r.batchId)).toEqual([
     expect.objectContaining({
@@ -530,7 +520,7 @@ test("a hold is not a PR rejection and releases are capped per project", async (
     integrated: false,
     rejected: false,
   });
-  expect(data.batches[0].message).toBe("No result after 1h");
+  expect(data.currentBatches[0].message).toBe("No result after 1h");
   expect(data.releases).toHaveLength(13);
   expect(data.releases.at(-1)?.repo).toBe("spoty-stats");
 });
@@ -1848,9 +1838,11 @@ test("payload sizes for /dashboard/data, /dashboard/batches, and /dashboard/prs 
     };
 
     const parsedData = JSON.parse(dataText);
-    expect(parsedData.batches).toHaveLength(6);
+    expect(parsedData.batches).toBeUndefined();
+    expect(parsedData.batchesTotal).toBeUndefined();
+    expect(parsedData.currentBatches).toHaveLength(6);
     expect(parsedData.rows).toHaveLength(10);
-    expect(parsedData.batchesTotal).toBe(count);
+    expect(parsedData.currentBatchesTotal).toBe(count);
     expect(parsedData.unmergedTotal + parsedData.integratedTotal).toBe(count);
     expect(parsedData.rowsTotal).toBe(parsedData.unmergedTotal);
   }
@@ -1887,7 +1879,7 @@ test("batch recovery route enforces auth/origin/CSRF, respects pauses, and repor
   await login();
   const state = async () => await (await send("/data")).json();
   const first = await state();
-  expect(first.batches[0]).toMatchObject({
+  expect(first.currentBatches[0]).toMatchObject({
     id: "held1",
     inspected: sha,
     ciUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/99",
@@ -1951,7 +1943,7 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
     errorCode: classifyOnboardingError(Error("GET branches/main HTTP 404")),
   };
   const data = panel.snapshot("token");
-  expect(data.batches[0].reason).toEqual({ code: "result_timeout" });
+  expect(data.currentBatches[0].reason).toEqual({ code: "result_timeout" });
   expect(data.releases[0].reason).toEqual({
     code: "timeout",
     params: { state: "checking" },
@@ -1974,13 +1966,15 @@ test("snapshot serializes structured batch, release, and onboarding reasons", ()
 });
 
 test("panel formatters localize all structured reasons, legacy English rows, and onboarding states", () => {
+  const reasonsCode = uiText("reasons.js");
   const source = uiText("panel.js");
-  const start = source.indexOf("const releaseStates = {");
+  const start = source.indexOf("const policyDeliveryStates = {");
   const end = source.indexOf("const active = [");
   const slice = source.slice(start, end);
   const helpers = new Function(
     "span",
-    `${slice}
+    `${reasonsCode}
+    ${slice}
     return {
       batchReasons,
       legacyBatchMessages,
@@ -1988,11 +1982,21 @@ test("panel formatters localize all structured reasons, legacy English rows, and
       releaseReasons,
       legacyReleaseMessages,
       formatReleaseReason,
+      formatReleaseTechnicalDetail,
       policyDeliveryStates,
       onboardingErrors,
       formatOnboarding,
     };`,
   )((cls: string, text: string) => ({ cls, text }));
+
+  // Every BatchReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of BATCH_REASON_CODES) {
+    expect(Object.hasOwn(helpers.batchReasons, code)).toBeTrue();
+    const text = helpers.formatBatchReason({
+      reason: { code, params: { path: "a.ts", paths: ["a.ts"], limit: 2500, next: "1234567" } },
+    });
+    expect(text.length).toBeGreaterThan(10);
+  }
 
   // Every structured batch reason produces localized Spanish copy
   for (const code of Object.keys(helpers.batchReasons)) {
@@ -2023,6 +2027,37 @@ test("panel formatters localize all structured reasons, legacy English rows, and
     expect(text).not.toBe(legacy);
     expect(text.length).toBeGreaterThan(15);
   }
+
+  // Every ReleaseReasonCode in src/reasons.ts produces localized Spanish copy
+  for (const code of RELEASE_REASON_CODES) {
+    expect(Object.hasOwn(helpers.releaseReasons, code)).toBeTrue();
+    const text = helpers.formatReleaseReason({
+      state: "failed",
+      reason: {
+        code,
+        params: {
+          state: "checking",
+          workflow: "ci.yml",
+          jobs: ["build"],
+          conclusion: "failure",
+          sha: "deadbee",
+          target: "production",
+          vercelState: "error",
+          technicalDetail: "Build failed on edge",
+        },
+      },
+    });
+    expect(text.length).toBeGreaterThan(10);
+    expect(text).not.toMatch(/\b(failure|error|cancelled|timed_out|Build failed on edge)\b/);
+  }
+  expect(
+    helpers.formatReleaseTechnicalDetail({
+      reason: {
+        code: "production_vercel_failed",
+        params: { target: "production", vercelState: "error", technicalDetail: "Build failed" },
+      },
+    }),
+  ).toBe("Build failed");
 
   // Every structured release reason produces localized Spanish copy
   for (const code of Object.keys(helpers.releaseReasons)) {
@@ -2090,19 +2125,24 @@ test("panel formatters localize all structured reasons, legacy English rows, and
   expect(legacyHttp.text).not.toContain("HTTP 404");
 });
 
+const classificationSource = uiText("classification.js");
 const batchMapSource = await Bun.file(new URL("./ui/batch-map.js", import.meta.url)).text();
 const processingSource = await Bun.file(new URL("./ui/processing.js", import.meta.url)).text();
 const resolutionSource = await Bun.file(new URL("./ui/resolution.js", import.meta.url)).text();
 const unblockSource = await Bun.file(new URL("./ui/unblock.js", import.meta.url)).text();
+const reasonsSource = await Bun.file(new URL("./ui/reasons.js", import.meta.url)).text();
 const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
 const loopsSource = uiText("loops.js");
+const selectorSource = uiText("selector.js");
 
 function createPanelHarness(
   initialData: Record<string, any>,
   opts: {
     hash?: string;
+    search?: string;
     fetchImpl?: (url: string, init?: any) => Promise<Response>;
     manualTimers?: boolean;
+    hasDialog?: () => boolean;
   } = {},
 ) {
   const elements = new Map<string, any>();
@@ -2110,6 +2150,7 @@ function createPanelHarness(
   let listRebuilds = 0;
   let metricsRebuilds = 0;
   let reloads = 0;
+  const replaces: string[] = [];
 
   function makeClassList() {
     const set = new Set<string>();
@@ -2143,6 +2184,21 @@ function createPanelHarness(
       open: false,
       isConnected: true,
       value: "",
+      validity: { valid: true },
+      get valueAsNumber() {
+        return Number(this.value);
+      },
+      setCustomValidity(_msg: string) {},
+      get elements() {
+        const named: Record<string, any> = {};
+        const visit = (node: any) => {
+          if (!node || typeof node !== "object") return;
+          if (node.name) named[node.name] = node;
+          for (const child of node.children ?? []) visit(child);
+        };
+        visit(this);
+        return named;
+      },
       dataset: {} as Record<string, string>,
       children: [] as any[],
       classList: makeClassList(),
@@ -2167,13 +2223,31 @@ function createPanelHarness(
         return options.findIndex((o) => o.value === this.value);
       },
       add(opt: any) {
+        if (!options.length && !this.value) this.value = opt.value;
         options.push(opt);
       },
       append(...nodes: any[]) {
-        this.children.push(...nodes);
+        for (const n of nodes) {
+          if (n && typeof n === "object") n._parent = this;
+          this.children.push(n);
+        }
+      },
+      insertBefore(node: any, _ref: any) {
+        if (node && typeof node === "object") node._parent = this;
+        this.children.push(node);
+        return node;
+      },
+      remove() {
+        if (this._parent?.children) {
+          const idx = this._parent.children.indexOf(this);
+          if (idx >= 0) this._parent.children.splice(idx, 1);
+        }
       },
       replaceChildren(...nodes: any[]) {
         this.children = [...nodes];
+        for (const n of nodes) {
+          if (n && typeof n === "object") n._parent = this;
+        }
         if (id === "list") listRebuilds++;
         if (id === "metrics") metricsRebuilds++;
       },
@@ -2189,7 +2263,14 @@ function createPanelHarness(
       removeAttribute(k: string) {
         attrs.delete(k);
       },
-      querySelector() {
+      querySelector(sel?: string) {
+        if (sel === ".notice-action") {
+          return (
+            this.children.find(
+              (c: any) => typeof c?.className === "string" && c.className.includes("notice-action"),
+            ) ?? null
+          );
+        }
         return makeElement();
       },
       querySelectorAll() {
@@ -2199,7 +2280,9 @@ function createPanelHarness(
         return { top: 0 };
       },
       scrollIntoView() {},
-      focus() {},
+      focus() {
+        document.activeElement = this;
+      },
       click() {
         this.onclick?.({ target: { closest: () => null } });
       },
@@ -2213,6 +2296,7 @@ function createPanelHarness(
     return el;
   }
 
+  const docListeners = new Map<string, ((e: any) => void)[]>();
   const document: any = {
     hidden: false,
     activeElement: null,
@@ -2228,13 +2312,18 @@ function createPanelHarness(
     createElementNS(_ns: string, tag: string) {
       return makeElement("", tag);
     },
-    querySelector() {
+    querySelector(selector: string) {
+      if (selector === "dialog[open]" && opts.hasDialog?.()) return makeElement("", "dialog");
       return null;
     },
     querySelectorAll() {
       return [];
     },
-    addEventListener() {},
+    addEventListener(type: string, handler: (e: any) => void) {
+      const list = docListeners.get(type) ?? [];
+      list.push(handler);
+      docListeners.set(type, list);
+    },
   };
 
   const windowObj: any = {
@@ -2243,13 +2332,23 @@ function createPanelHarness(
   };
   const locationObj: any = {
     hash: opts.hash ?? "#resumen",
-    search: "",
-    replace() {},
+    search: opts.search ?? "",
+    replace(url: string) {
+      replaces.push(url);
+    },
     reload() {
       reloads++;
     },
   };
-  const historyObj = { replaceState() {} };
+  const historyCalls: string[] = [];
+  const historyObj = {
+    replaceState(_state: unknown, _title: string, url: string) {
+      historyCalls.push(url);
+      const parsed = new URL(url, origin);
+      locationObj.search = parsed.search;
+      locationObj.hash = parsed.hash;
+    },
+  };
 
   let nextTimerId = 1;
   const timers = new Map<number, { fn: () => void; ms: number }>();
@@ -2281,26 +2380,42 @@ function createPanelHarness(
     "setTimeout",
     "clearTimeout",
     "setInterval",
-    `${batchMapSource}
+    `${classificationSource}
+    ${batchMapSource}
     ${loopsSource}
+    ${selectorSource}
     ${processingSource}
     ${resolutionSource}
     ${unblockSource}
+    ${reasonsSource}
     ${panelSource}
     return {
       refresh,
       metrics,
       display,
       displayList,
+      paginate,
+      batchDetail,
+      prDetail,
       resetFilters,
       mode,
       showStatus,
+      fetchDashboard,
+      fetchDetail,
+      batchDetail,
+      prDetail,
+      modalRetryForm,
+      releaseNotes,
+      releaseDetail,
+      loopPanel,
       getData: () => data,
       getPage: () => page,
       setPage: (p) => { page = p; },
       setCategory: (c) => { category = c; },
       getLastPayload: () => lastPayload,
       getSearchTimer: () => searchTimer,
+      getDetailAbort: () => detailAbort,
+      getDetailSeq: () => detailSeq,
     };`,
   );
 
@@ -2317,6 +2432,11 @@ function createPanelHarness(
       return Response.json(
         queryBatches(allBatches, allRows, u.searchParams, initialData.stopped ?? []),
       );
+    }
+    if (u.pathname === "/dashboard/batch") {
+      const id = u.searchParams.get("id") ?? "";
+      const detail = batchDetailData(id, allBatches, allRows);
+      return detail ? Response.json(detail) : new Response("Not found", { status: 404 });
     }
     if (u.pathname === "/dashboard/prs") {
       return Response.json(queryPRs(allRows, allBatches, u.searchParams, enabledRepos));
@@ -2345,6 +2465,8 @@ function createPanelHarness(
     location: locationObj,
     elements,
     timers,
+    historyCalls,
+    docListeners,
     get idReads() {
       return idReads;
     },
@@ -2363,6 +2485,7 @@ function createPanelHarness(
     get reloads() {
       return reloads;
     },
+    replaces,
   };
 }
 
@@ -2451,7 +2574,7 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
     unblockTargets: currentBatches.unblockTargets,
     unblockCount: currentBatches.unblockCount,
     summary: computeSummary(prRepos, baseRows, baseBatches),
-    processingCounts: computeProcessingCounts(prRepos, baseRows),
+    processingCounts: computeProcessingCounts(prRepos, baseRows, baseBatches),
     charts: computeCharts(prRepos, baseRows, now),
     batchRepos: [repo, "spoty-stats"],
     quota: {
@@ -2626,6 +2749,196 @@ test("returning to Loops refreshes the advice before offering tasks", async () =
   expect(text(get("loop-list"))).toContain("Esperá la actualización de GitHub.");
 });
 
+test("healthDetail validates feedback, routes #loop-settings to Límites, unifies pause controls, and matches selector back link", async () => {
+  const walk = (node: any, visit: (el: any) => void) => {
+    if (!node || typeof node !== "object") return;
+    visit(node);
+    for (const child of node.children ?? []) walk(child, visit);
+  };
+  const findAll = (root: any, pred: (el: any) => boolean) => {
+    const out: any[] = [];
+    walk(root, (el) => {
+      if (pred(el)) out.push(el);
+    });
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  const snap = sampleSnapshot({
+    stopped: [],
+    quota: {
+      limit: 10,
+      used: 2,
+      remaining: 8,
+      paused: false,
+      revision: 3,
+      caps: {},
+      counts: { [repo]: 2 },
+      activeRepos: [],
+      nextAt: null,
+      busySeconds: 30,
+      idleSeconds: 120,
+      singleMinutes: 60,
+      batchSize: 5,
+      parallelBatches: 4,
+      ranges: {
+        busySeconds: [5, 300],
+        idleSeconds: [10, 600],
+        singleMinutes: [0, 1440],
+        batchSize: [1, 10],
+        parallelBatches: [1, 8],
+        loopLimit: [1, 20],
+      },
+    },
+    selectors: [
+      {
+        repo,
+        mode: "github",
+        revision: 0,
+        models: ["haiku", "codex"],
+        integrations: ["sonnet", "opus"],
+        bounds: { complexLines: [1, 5000], complexFiles: [1, 100] },
+        defaults: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+        settings: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+      },
+    ],
+  });
+  const h = createPanelHarness(snap);
+
+  // 1. Clicking #worker with a click event never renders <p role="status">undefined</p>.
+  h.elements.get("worker").onclick({ type: "click" });
+  const detailContent = h.elements.get("detail-content");
+  expect(textOf(findAll(detailContent, (el) => el.id === "detail-title")[0])).toBe(
+    "Estado del servicio",
+  );
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(0);
+
+  // 2. Selector de modelos back button matches modal title and returns to Estado without undefined banner.
+  const selectorLink = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el).includes("Selector de modelos"),
+  )[0];
+  expect(selectorLink).toBeDefined();
+  selectorLink.onclick({ type: "click" });
+  const backLink = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && el.className.includes("text-link"),
+  )[0];
+  expect(textOf(backLink)).toBe("← Estado del servicio");
+  expect(backLink.getAttribute("aria-label")).toBe("Volver a Estado del servicio");
+  backLink.onclick({ type: "click" });
+  expect(textOf(findAll(detailContent, (el) => el.id === "detail-title")[0])).toBe(
+    "Estado del servicio",
+  );
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(0);
+  const statusTab = findAll(detailContent, (el) => el.id === "service-tab-status")[0];
+  expect(statusTab.getAttribute("aria-selected")).toBe("true");
+
+  // 3. Clicking #loop-settings routes directly to Límites with no undefined banner and only Guardar cambios.
+  h.elements.get("detail").open = false;
+  h.elements.get("loop-settings").onclick({ type: "click" });
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(0);
+  const limitsTab = findAll(detailContent, (el) => el.id === "service-tab-limits")[0];
+  expect(limitsTab.getAttribute("aria-selected")).toBe("true");
+  const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
+  const limitSubmits = findAll(
+    limitsPanel,
+    (el) => el.tagName === "BUTTON" && el.type === "submit",
+  );
+  expect(limitSubmits).toHaveLength(1);
+  expect(textOf(limitSubmits[0])).toBe("Guardar cambios");
+
+  // 4. Pausa tab includes Revisiones de PRs with inline confirmation.
+  const pausePanel = findAll(detailContent, (el) => el.id === "service-panel-pause")[0];
+  const pauseReviewsBtn = findAll(
+    pausePanel,
+    (el) => el.getAttribute?.("aria-label") === "Pausar Revisiones de PRs",
+  )[0];
+  const confirmReviewsBtn = findAll(
+    pausePanel,
+    (el) => el.getAttribute?.("aria-label") === "Confirmar pausa de Revisiones de PRs",
+  )[0];
+  expect(pauseReviewsBtn).toBeDefined();
+  expect(confirmReviewsBtn).toBeDefined();
+  expect(confirmReviewsBtn.dataset.action).toBe("pause");
+
+  // 5. During global pause, Revisiones de PRs resume button is disabled while #loop-settings still opens Límites.
+  const pausedSnap = structuredClone(snap);
+  pausedSnap.stopped = ["*"];
+  pausedSnap.quota.paused = true;
+  const hPaused = createPanelHarness(pausedSnap);
+  hPaused.elements.get("loop-settings").onclick({ type: "click" });
+  const pausedContent = hPaused.elements.get("detail-content");
+  expect(
+    findAll(pausedContent, (el) => el.id === "service-tab-limits")[0].getAttribute("aria-selected"),
+  ).toBe("true");
+  const pausedPausePanel = findAll(pausedContent, (el) => el.id === "service-panel-pause")[0];
+  const resumeReviewsBtn = findAll(
+    pausedPausePanel,
+    (el) => el.getAttribute?.("aria-label") === "Reanudar Revisiones de PRs",
+  )[0];
+  expect(resumeReviewsBtn).toBeDefined();
+  expect(resumeReviewsBtn.dataset.action).toBe("resume");
+  expect(resumeReviewsBtn.disabled).toBeTrue();
+
+  // 6. Backend /dashboard/worker contract supports pause and resume with current limit preserved.
+  const { panel, login, send } = setup();
+  await login();
+  const initial = panel.snapshot("tok");
+  const csrf = (await (await send("/data")).json()).csrf;
+  const pausedRes = await send(
+    "/worker",
+    {
+      csrf,
+      revision: String(initial.quota.revision),
+      action: "pause",
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(pausedRes.status).toBe(200);
+  const pausedBody = await pausedRes.json();
+  expect(pausedBody.result).toBe("pause");
+  expect(pausedBody.snapshot.quota.paused).toBeTrue();
+
+  const resumedRes = await send(
+    "/worker",
+    {
+      csrf: pausedBody.snapshot.csrf,
+      revision: String(pausedBody.snapshot.quota.revision),
+      action: "resume",
+      limit: String(pausedBody.snapshot.quota.limit),
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(resumedRes.status).toBe(200);
+  const resumedBody = await resumedRes.json();
+  expect(resumedBody.result).toBe("resume");
+  expect(resumedBody.snapshot.quota.paused).toBeFalse();
+  expect(resumedBody.snapshot.quota.limit).toBe(initial.quota.limit);
+});
+
 test("global capacity survives map filters and links to the exact project queue", async () => {
   const data = sampleSnapshot();
   const other = "spoty-stats";
@@ -2714,6 +3027,133 @@ test("refresh() skips display() on unchanged payloads, updates status, and clear
   expect(h.listRebuilds).toBe(0);
 });
 
+test("discarded PRs stay out of normal totals and remain accessible in the explicit closed filters", async () => {
+  const { panel } = setup();
+  const { worker } = panel;
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+  await panel.metrics.sync(repo, (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            pageInfo: { hasNextPage: false },
+            nodes: [
+              {
+                number: 101,
+                title: "Open eligible PR",
+                state: "OPEN",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/101",
+                headRefOid: sha(101),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/a.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 102,
+                title: "Regular closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/102",
+                headRefOid: sha(102),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/b.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+              {
+                number: 103,
+                title: "Discarded closed PR",
+                state: "CLOSED",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/103",
+                headRefOid: sha(103),
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 10,
+                deletions: 0,
+                files: { totalCount: 1, nodes: [{ path: "src/c.ts", changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviews: { totalCount: 0 },
+                commits: { totalCount: 1 },
+              },
+            ],
+          },
+        },
+      },
+    })) as unknown as typeof fetch);
+
+  worker.save(
+    {
+      id: "batch-discarded-103",
+      repo,
+      started: Date.now(),
+      attempt: 1,
+      state: "hold",
+      base_sha: "base",
+      items: [{ pr: 103, head_sha: sha(103), paths: ["src/c.ts"] }],
+      recovery: [{ pr: 103, sha: sha(103), status: "discarded", reason: "Descartado." }],
+    },
+    "hold",
+  );
+
+  const snap = panel.snapshot("csrf-token");
+  expect(snap.unmergedTotal).toBe(2);
+  expect(snap.rowsTotal).toBe(2);
+  expect(snap.rows.map((r) => r.num)).toEqual([101, 102]);
+  expect(snap.processingCounts[""]).toEqual({
+    "": 2,
+    eligible: 1,
+    active: 0,
+    blocked: 0,
+    manual: 0,
+    closed: 1,
+  });
+  expect(snap.processingCounts[repo]).toEqual(snap.processingCounts[""]);
+
+  const listAll = panel.listPRs(new URLSearchParams({ integrated: "0", hideDiscarded: "1" }));
+  expect(listAll.unmergedTotal).toBe(2);
+  expect(listAll.total).toBe(2);
+  expect(listAll.processingCounts).toEqual(snap.processingCounts[""]);
+
+  for (const filter of ["processing", "state"]) {
+    const closed = panel.listPRs(
+      new URLSearchParams({ integrated: "0", hideDiscarded: "1", [filter]: "closed" }),
+    );
+    expect(closed.total).toBe(2);
+    expect(closed.items.map((r) => r.num).sort()).toEqual([102, 103]);
+  }
+
+  // Initial panel load via snapshotListPage renders matching Sin integrar and Todos counts
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") return Response.json(panel.listPRs(u.searchParams));
+      return Response.json(snap);
+    },
+  });
+  await h.api.displayList();
+  expect(Number(h.elements.get("unmerged-count").textContent)).toBe(2);
+  const chips = Object.fromEntries(
+    h.elements
+      .get("processing-options")
+      .children.map((btn: any) => [btn.dataset.status, btn.lastElementChild.textContent]),
+  );
+  expect(chips[""]).toBe(2);
+  expect(chips.eligible).toBe(1);
+  expect(chips.closed).toBe(1);
+});
+
 test("metrics() renders server-precomputed Buenos Aires sparklines without client-side Intl.DateTimeFormat calls", () => {
   const realNow = Date.now;
   // Pin to 01:30 UTC (22:30 previous day in America/Argentina/Buenos_Aires, UTC-3)
@@ -2773,6 +3213,246 @@ test("metrics() renders server-precomputed Buenos Aires sparklines without clien
   }
   const openCard = h.elements.get("metrics").children[0];
   expect(openCard.title).toContain(expectedCounts.join(" · "));
+});
+
+test("paginate clamps bounds, ignores in-flight clicks, and displayList manages aria-busy and #unblock stability", async () => {
+  const initial = sampleSnapshot();
+  const example = initial._allRows[0];
+  const rows = Array.from({ length: 25 }, (_, i) => ({
+    ...example,
+    num: 100 + i,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
+  }));
+  initial._allRows = rows;
+  initial.rows = rows.slice(0, 10);
+  initial.rowsTotal = rows.length;
+  initial.unmergedTotal = rows.length;
+  initial.unblockCount = rows.length;
+
+  const requestedPages: string[] = [];
+  let resolveSlow!: (res: Response) => void;
+  let holdNext = false;
+
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        requestedPages.push(u.searchParams.get("page") ?? "");
+        if (holdNext) {
+          holdNext = false;
+          return new Promise<Response>((resolve) => {
+            resolveSlow = resolve;
+          });
+        }
+        return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+
+  // Initial snapshot render (page 0 of 3, unblock visible with count 25).
+  await h.api.displayList();
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+
+  // Repeatedly paginating backward on page 0 never goes negative or triggers a fetch.
+  h.api.paginate(-1);
+  h.api.paginate(-1);
+  expect(h.api.getPage()).toBe(0);
+  expect(requestedPages).toEqual([]);
+
+  // Start a slow fetch for page 1; verify controls lock, aria-busy="true", and #unblock stays visible but disabled.
+  holdNext = true;
+  h.api.paginate(1);
+  expect(h.api.getPage()).toBe(1);
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeTrue();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeTrue();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBe("true");
+
+  // Rapid clicks while in flight are ignored.
+  h.api.paginate(-1);
+  h.api.paginate(1);
+  expect(h.api.getPage()).toBe(1);
+  expect(requestedPages).toEqual(["1"]);
+
+  // Resolve slow fetch and verify busy clears and pagination updates.
+  const page1Params = new URLSearchParams({ page: "1", pageSize: "10" });
+  resolveSlow(Response.json(queryPRs(rows, initial._allBatches, page1Params)));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+  expect(h.elements.get("prev").disabled).toBeFalse();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeFalse();
+});
+
+test("a failed tab and project change restores the last view until retry", async () => {
+  const initial = sampleSnapshot();
+  let failed = true;
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) =>
+      failed
+        ? new Response("error", { status: 500 })
+        : Response.json(
+            queryPRs(initial._allRows, initial._allBatches, new URL(url, origin).searchParams),
+          ),
+  });
+  await h.api.displayList();
+  const metrics = h.metricsRebuilds;
+  const renders = h.listRebuilds;
+  h.location.hash = "#prs-integrados";
+  h.elements.get("repo").value = repo;
+  h.api.display();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs");
+  expect(h.elements.get("repo").value).toBe("");
+  expect(h.listRebuilds).toBe(renders);
+  expect(h.metricsRebuilds).toBeGreaterThan(metrics + 1);
+  failed = false;
+  h.elements.get("notice").querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs-integrados");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.listRebuilds).toBe(renders + 1);
+});
+
+test("displayList rolls back committed state on error and provides a working Reintentar action", async () => {
+  const initial = sampleSnapshot();
+  const example = initial._allRows[0];
+  const rows = Array.from({ length: 15 }, (_, i) => ({
+    ...example,
+    num: 200 + i,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
+  }));
+  initial._allRows = rows;
+  initial.rows = rows.slice(0, 10);
+  initial.rowsTotal = rows.length;
+  initial.unmergedTotal = rows.length;
+  initial.unblockCount = rows.length;
+
+  let failFetch = false;
+  let fetchCount = 0;
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        fetchCount++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+
+  await h.api.displayList();
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+
+  // Trigger a failing fetch after changing search and page.
+  failFetch = true;
+  h.elements.get("search").value = "205";
+  h.api.setPage(1);
+  await h.api.displayList();
+
+  // State rolled back to committed page 0 and empty search; controls restored.
+  expect(h.api.getPage()).toBe(0);
+  expect(h.elements.get("search").value).toBe("");
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeFalse();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(h.elements.get("unblock").disabled).toBeFalse();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+
+  // Notice displays a Reintentar button that repeats the failed fetch.
+  const retryBtn = h.elements.get("notice").querySelector(".notice-action");
+  expect(retryBtn).not.toBeNull();
+  expect(retryBtn.getAttribute("aria-label")).toBe("Reintentar");
+  expect(retryBtn.children).toContain("Reintentar");
+
+  failFetch = false;
+  retryBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(fetchCount).toBe(2);
+  expect(h.elements.get("search").value).toBe("205");
+  expect(h.elements.get("notice").hidden).toBeTrue();
+  expect(h.elements.get("notice").querySelector(".notice-action")).toBeNull();
+});
+
+test("batchDetail and prDetail open #detail immediately with aria-busy loading state and clear it on completion", async () => {
+  const initial = sampleSnapshot();
+  const batch = {
+    id: "abcdef1234567890",
+    repo: initial.repos[0] || "nihongo-renshuu",
+    state: "done",
+    started: Date.now() - 60000,
+    items: [],
+  };
+  const pr = initial._allRows[0];
+
+  let resolveBatch!: (res: Response) => void;
+  let resolvePR!: (res: Response) => void;
+
+  const h = createPanelHarness(initial, {
+    hash: "#resumen",
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/batch") {
+        return new Promise<Response>((resolve) => {
+          resolveBatch = resolve;
+        });
+      }
+      if (u.pathname === "/dashboard/pr") {
+        return new Promise<Response>((resolve) => {
+          resolvePR = resolve;
+        });
+      }
+      return Response.json(initial);
+    },
+  });
+
+  // Batch detail opens immediately with loading state and aria-busy="true".
+  const batchPending = h.api.batchDetail(batch);
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBe("true");
+  resolveBatch(Response.json({ batch, recoveryNext: {} }));
+  await batchPending;
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
+
+  // PR detail opens immediately with loading state and clears aria-busy even on fallback error.
+  const prPending = h.api.prDetail(pr);
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBe("true");
+  resolvePR(new Response("err", { status: 500 }));
+  await prPending;
+  expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
+});
+
+test("panel.css pins .dialog-actions and .selector-panel .selector-actions as sticky opaque footers", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s);
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*background:\s*var\(--panel\);/s);
+  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s);
+  expect(css).toMatch(
+    /\.selector-panel \.selector-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s,
+  );
+  expect(css).toMatch(
+    /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
+  );
+  expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
@@ -2948,6 +3628,137 @@ test("server-side batch unblockTargets isolates only matching unblockable PRs wi
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
 });
 
+test("mobile filter bottom sheet markup, styles, and Loop search parity controls are rendered", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).toContain('id="filters-backdrop"');
+  expect(html).toContain('id="filters-sheet"');
+  expect(html).toContain('id="filters-title"');
+  expect(html).toContain('id="filters-close"');
+  expect(html).toContain('id="filters-apply"');
+  expect(html).toContain(">Aplicar<");
+  expect(html).toContain('id="loop-search-clear"');
+  expect(html).toContain(
+    'id="loop-search" placeholder="Buscar en loops" aria-label="Buscar en loops" aria-keyshortcuts="/"',
+  );
+  const css = uiText("panel.css");
+  expect(css).toContain("@media (max-width: 760px)");
+  expect(css).toContain("#filters[open] .filter-backdrop");
+  expect(css).toContain("#filters[open] .popover");
+});
+
+test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
+  const initial = sampleSnapshot();
+  const h = createPanelHarness(initial, { hash: "#prs" });
+  await h.api.displayList();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeFalse();
+
+  // Activating external category card adds a chip in #filter-bar without incrementing #filters-label
+  h.api.setCategory("open");
+  await h.api.displayList();
+  expect(h.elements.get("filter-bar").hidden).toBeFalse();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeFalse();
+
+  // Activating a control inside #filters increments #filters-label accurately
+  h.elements.get("state").value = "conflict";
+  await h.api.displayList();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros (1)");
+  expect(h.elements.get("filters").classList.contains("filtered")).toBeTrue();
+});
+
+test("switching from #prs to #prs-integrados hides and clears #eligibility and renders integrated PRs", async () => {
+  const initial = sampleSnapshot();
+  initial._allRows.push({
+    ...initial._allRows[0],
+    num: 205,
+    state: "MERGED",
+    integrated: true,
+    batchId: "batch-merged",
+  });
+  const h = createPanelHarness(initial, { hash: "#prs" });
+  h.elements.get("eligibility").value = "excluded";
+  await h.api.displayList();
+  expect(h.elements.get("eligibility").parentElement.hidden).toBeFalse();
+  expect(h.elements.get("eligibility").value).toBe("excluded");
+
+  h.location.hash = "#prs-integrados";
+  h.window.onhashchange({ oldURL: origin + "/dashboard#prs" });
+  await Promise.resolve();
+  expect(h.elements.get("eligibility").value).toBe("");
+  expect(h.elements.get("eligibility").parentElement.hidden).toBeTrue();
+  expect(h.elements.get("filters-label").textContent).toBe("Filtros");
+});
+
+test("/ shortcut focuses #loop-search on #loops, typing reveals #loop-search-clear, and empty search renders Limpiar búsqueda", async () => {
+  const { h, get, nodes, text } = await loopPanel();
+  expect(get("loop-search-clear").hidden).toBeTrue();
+
+  let prevented = false;
+  for (const handler of h.docListeners.get("keydown") ?? []) {
+    handler({
+      key: "/",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      target: { closest: () => null },
+      preventDefault() {
+        prevented = true;
+      },
+    });
+  }
+  expect(prevented).toBeTrue();
+  expect(h.document.activeElement).toBe(get("loop-search"));
+
+  get("loop-search").value = "sin-coincidencias-xyz";
+  get("loop-search").oninput();
+  expect(get("loop-search-clear").hidden).toBeFalse();
+  expect(get("loop-count").textContent).toBe("0 sugerencias");
+  const clearBtn = nodes(get("loop-list")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Limpiar búsqueda"),
+  );
+  expect(clearBtn).toBeTruthy();
+  clearBtn.click();
+  expect(get("loop-search").value).toBe("");
+  expect(get("loop-search-clear").hidden).toBeTrue();
+  expect(get("loop-count").textContent).toBe("2 sugerencias");
+});
+
+test("URL sync persists dashboard filters and hydrates state while stripping transient feedback params", async () => {
+  const initial = sampleSnapshot();
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    search: "?state=conflict&level=complex&order=old&q=kanji&worker=pause",
+  });
+  await Promise.resolve();
+  expect(h.elements.get("state").value).toBe("conflict");
+  expect(h.elements.get("level").value).toBe("complex");
+  expect(h.elements.get("order").value).toBe("old");
+  expect(h.elements.get("search").value).toBe("kanji");
+  expect(h.elements.get("notice").hidden).toBeFalse();
+
+  const lastUrl = h.historyCalls.at(-1) ?? "";
+  const parsed = new URL(lastUrl, origin);
+  expect(parsed.hash).toBe("#prs");
+  expect(parsed.searchParams.get("state")).toBe("conflict");
+  expect(parsed.searchParams.get("level")).toBe("complex");
+  expect(parsed.searchParams.get("order")).toBe("old");
+  expect(parsed.searchParams.get("q")).toBe("kanji");
+  expect(parsed.searchParams.has("worker")).toBeFalse();
+  expect(parsed.searchParams.has("release")).toBeFalse();
+  expect(parsed.searchParams.has("recover")).toBeFalse();
+
+  // Clearing filters updates URL to strip filter params
+  h.elements.get("clear").click();
+  await Promise.resolve();
+  const afterClear = new URL(h.historyCalls.at(-1) ?? "", origin);
+  expect(afterClear.searchParams.has("state")).toBeFalse();
+  expect(afterClear.searchParams.has("level")).toBeFalse();
+  expect(afterClear.searchParams.get("q")).toBe("kanji");
+});
+
 test("#search input debounces displayList() by 150ms and cancels pending timers on reset, mode switch, and navigation", async () => {
   const h = createPanelHarness(sampleSnapshot(), {
     hash: "#resumen",
@@ -3079,7 +3890,7 @@ test("onboarding statuses report structured alert flags for ok, incomplete, erro
   await login();
   const snapshot = await (await send("/data")).json();
   const source = uiText("panel.js");
-  const fmtStart = source.indexOf("const releaseStates = {");
+  const fmtStart = source.indexOf("const policyDeliveryStates = {");
   const fmtEnd = source.indexOf("const active = [");
   const infoStart = source.indexOf("function onboardingInfo(entry)");
   const infoEnd = source.indexOf("function workerForm(");
@@ -3440,6 +4251,269 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
   expect(panel.loops.view().projects[0].paused).toBeTrue();
 });
 
+test("dashboard markup configures ARIA groups, Loops live region, persistent notice live regions, and #guide tabindex", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  // Requirement 1: #loop-tabs and #modes have role="group" and non-empty aria-label
+  expect(page).toContain(
+    '<div class="switch flex" id="loop-tabs" role="group" aria-label="Estado de las tareas"></div>',
+  );
+  expect(page).toContain(
+    '<div class="switch flex" id="modes" role="group" aria-label="Vista de lotes">',
+  );
+
+  // Requirement 3: #loop-list omits aria-live while #loop-count has aria-live="polite"
+  expect(page).toContain('<div id="loop-list"></div>');
+  expect(page).not.toContain('id="loop-list" aria-live');
+  expect(page).toContain('<span id="loop-count" aria-live="polite"></span>');
+
+  // Requirement 4: persistent #notice-status and #notice-alert mounted without hidden
+  expect(page).toContain(
+    '<div id="notice-status" role="status" aria-live="polite" aria-atomic="true"></div>',
+  );
+  expect(page).toContain(
+    '<div id="notice-alert" role="alert" aria-live="assertive" aria-atomic="true"></div>',
+  );
+  expect(page).toContain('<div id="notice" class="flex" hidden><span></span>');
+  expect(page).not.toContain('id="notice" role="status"');
+
+  // Requirement 6: #guide is programmatically focusable
+  expect(page).toContain('<h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>');
+});
+
+test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {
+  const { get, nodes } = await loopPanel();
+  const sidebarButtons = nodes(get("loop-groups")).filter((n) => n.tagName === "BUTTON");
+  expect(sidebarButtons.length).toBeGreaterThanOrEqual(2);
+  for (const btn of sidebarButtons) {
+    expect(btn.getAttribute("aria-label")).toBeNull();
+  }
+  const tabButtons = nodes(get("loop-tabs")).filter((n) => n.tagName === "BUTTON");
+  expect(tabButtons).toHaveLength(3);
+  for (const btn of tabButtons) {
+    expect(btn.getAttribute("aria-label")).toBeNull();
+  }
+});
+
+test("notice() routes polite and assertive live regions and ciRetryButton uses an inline role=status element", async () => {
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  const makeNode = (tag = "div") => {
+    const attrs = new Map<string, string>();
+    const classes = new Set<string>();
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      hidden: false,
+      disabled: false,
+      textContent: "",
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      classList: {
+        toggle(name: string, force?: boolean) {
+          if (force === undefined) {
+            if (classes.has(name)) classes.delete(name);
+            else classes.add(name);
+          } else if (force) classes.add(name);
+          else classes.delete(name);
+        },
+        contains(name: string) {
+          return classes.has(name);
+        },
+      },
+      append(...items: any[]) {
+        for (const item of items) this.children.push(item);
+      },
+      insertBefore(item: any) {
+        this.children.push(item);
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      querySelector() {
+        return null;
+      },
+      get firstElementChild() {
+        return this.children[0] ?? null;
+      },
+    };
+    return node;
+  };
+
+  const noticeBox = makeNode("div");
+  noticeBox.hidden = true;
+  noticeBox.append(makeNode("span"));
+  const noticeStatus = makeNode("div");
+  const noticeAlert = makeNode("div");
+  const detailDialog = makeNode("dialog");
+  detailDialog.close = () => {
+    detailDialog.open = false;
+  };
+  const byId: Record<string, any> = {
+    notice: noticeBox,
+    "notice-status": noticeStatus,
+    "notice-alert": noticeAlert,
+    detail: detailDialog,
+  };
+  let nextFetchStatus = 409;
+  let nextFetchPayload: any = { result: "refused" };
+  let throwFetch = false;
+
+  const harness = new Function(
+    "document",
+    "data",
+    "fetch",
+    "location",
+    "setTimeout",
+    `const $ = (id) => document.getElementById(id);
+    function el(name, className = "", ...children) {
+      const node = document.createElement(name);
+      node.className = className;
+      node.append(...children);
+      return node;
+    }
+    const div = (c, ...children) => el("div", c, ...children);
+    const span = (c, text) => Object.assign(el("span", c), {textContent: text});
+    const icon = () => el("svg");
+    const refresh = () => {};
+    const updateCsrf = () => {};
+    ${panelSource.slice(panelSource.indexOf("function button("), panelSource.indexOf("const githubRepo ="))}
+    ${panelSource.slice(panelSource.indexOf("function ciRetryButton("), panelSource.indexOf("function batchLink("))}
+    ${panelSource.slice(panelSource.indexOf("async function postForm("), panelSource.indexOf("function mergeAction("))}
+    ${panelSource.slice(panelSource.indexOf("function clearNotice("), panelSource.indexOf("function workerFeedback("))}
+    return { button, notice, clearNotice, ciRetryButton };`,
+  )(
+    {
+      getElementById: (id: string) => byId[id] ?? null,
+      createElement: (tag: string) => makeNode(tag),
+      querySelectorAll: () => [],
+    },
+    { csrf: "tok" },
+    async () => {
+      if (throwFetch) throw new Error("network");
+      return new Response(JSON.stringify(nextFetchPayload), { status: nextFetchStatus });
+    },
+    { reload() {} },
+    (fn: () => void) => fn(),
+  );
+
+  // button() omits aria-label when empty and sets it when provided
+  expect(harness.button("", "", () => {}, "Texto").getAttribute("aria-label")).toBeNull();
+  expect(harness.button("", "Cerrar", () => {}, "×").getAttribute("aria-label")).toBe("Cerrar");
+
+  // notice() routes polite vs assertive live regions
+  harness.notice("Guardado", false);
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeStatus.textContent).toBe("Guardado");
+  expect(noticeAlert.textContent).toBe("");
+
+  harness.notice("Fallo de red", true);
+  expect(noticeStatus.textContent).toBe("");
+  expect(noticeAlert.textContent).toBe("Fallo de red");
+
+  harness.clearNotice();
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeStatus.textContent).toBe("");
+  expect(noticeAlert.textContent).toBe("");
+
+  // ciRetryButton keeps button label intact and updates inline role="status"
+  const container = harness.ciRetryButton({ id: "b1", retryHead: "abc", pr: 12 });
+  const [sendBtn, statusEl] = container.children;
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.getAttribute("role")).toBe("status");
+  expect(statusEl.textContent).toBe("");
+
+  // 409 stale
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(sendBtn.textContent).toBe("");
+  expect(statusEl.textContent).toContain("El lote cambió");
+
+  // refused
+  nextFetchStatus = 200;
+  nextFetchPayload = { result: "refused" };
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.textContent).toContain("GitHub rechazó");
+
+  // network error
+  throwFetch = true;
+  await sendBtn.onclick();
+  expect(sendBtn.children[1].textContent).toBe("Reintentar CI");
+  expect(statusEl.textContent).toContain("Sin confirmación");
+});
+
+test("dialogs focus #guide and #target on open, bindRowClick focuses target, and #detail restores focus after re-render", async () => {
+  const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
+  expect(panelSource).toContain("target.focus({ preventScroll: true });");
+  expect(panelSource).toContain('$("target").focus({ preventScroll: true });');
+  expect(panelSource).toContain("guide.tabIndex = -1;");
+  expect(panelSource).toContain("guide.focus({ preventScroll: true });");
+  expect(panelSource).toContain("restoreDetailFocus();");
+
+  // Verify focus restoration when original opener is detached by displayList()
+  const focused: any[] = [];
+  const makeFocusable = (focusKey: string, connected = true) => ({
+    isConnected: connected,
+    dataset: { focusKey, focusFallback: "" },
+    id: "",
+    getAttribute: () => "",
+    focus() {
+      focused.push(this);
+    },
+  });
+  const detachedOpener = makeFocusable("conflict:repo#42", false);
+  const rerenderedOpener = makeFocusable("conflict:repo#42", true);
+  const detail = {
+    open: false,
+    scrollTop: 0,
+    showModal() {
+      this.open = true;
+    },
+  };
+  const detailContent = { replaceChildren() {}, removeAttribute() {} };
+  const doc = {
+    body: {},
+    documentElement: {},
+    activeElement: detachedOpener,
+    getElementById(id: string) {
+      if (id === "detail") return detail;
+      if (id === "detail-content") return detailContent;
+      return null;
+    },
+    createElement() {
+      return { id: "", className: "", tabIndex: 0, append() {}, focus() {} };
+    },
+    querySelector(sel: string) {
+      return sel === '[data-focus-key="conflict:repo#42"]' ? rerenderedOpener : null;
+    },
+  };
+  const api = new Function(
+    "document",
+    "CSS",
+    `const $ = (id) => document.getElementById(id);
+    function el(name, className = "", ...children) {
+      const node = document.createElement(name);
+      node.className = className;
+      node.append(...children);
+      return node;
+    }
+    let detailSeq = 0;
+    ${panelSource.slice(panelSource.indexOf("let releaseNotesController = null;"), panelSource.indexOf("function fields("))}
+    return { showDetail, restoreDetailFocus };`,
+  )(doc, { escape: (s: string) => s });
+
+  api.showDetail("Resolver conflictos");
+  detail.open = false;
+  api.restoreDetailFocus();
+  expect(focused).toEqual([rerenderedOpener]);
+});
+
 test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars, and mobile layout rules", async () => {
   const { send, login } = setup();
   await login();
@@ -3705,6 +4779,205 @@ test("the orchestrator can resolve conflicts while remaining outside automated b
   });
   expect(panel.batchRepos).not.toContain(ownRepo);
   expect(panel.publish).not.toContain(ownRepo);
+});
+
+test("fetchDashboard enforces no-store, redirects on 401, and returns raw responses otherwise", async () => {
+  const calls: Array<{ url: string; init: any }> = [];
+  let status = 200;
+  const initial = sampleSnapshot({ loopRepos: [repo] });
+  const h = createPanelHarness(initial, {
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ ok: status === 200, error: "bad" }), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  const okRes = await h.api.fetchDashboard("/dashboard/data", { method: "GET" });
+  expect(okRes).not.toBeNull();
+  expect(okRes.status).toBe(200);
+  expect(calls.at(-1)).toEqual({
+    url: "/dashboard/data",
+    init: { cache: "no-store", method: "GET" },
+  });
+  expect(h.replaces).toEqual([]);
+
+  status = 409;
+  const errRes = await h.api.fetchDashboard("/dashboard/release", { method: "POST" });
+  expect(errRes).not.toBeNull();
+  expect(errRes.status).toBe(409);
+  expect(await errRes.json()).toEqual({ ok: false, error: "bad" });
+  expect(h.replaces).toEqual([]);
+
+  status = 401;
+  const unauth = await h.api.fetchDashboard("/dashboard/data");
+  expect(unauth).toBeNull();
+  expect(h.replaces).toEqual(["/dashboard"]);
+
+  // createLoopPanel().load delegates to fetchDashboard and redirects on 401.
+  await h.api.loopPanel.load();
+  expect(calls.at(-1)?.url).toBe("/dashboard/loops");
+  expect(calls.at(-1)?.init?.cache).toBe("no-store");
+  expect(h.replaces).toEqual(["/dashboard", "/dashboard"]);
+});
+
+test("fetchDetail aborts prior requests, ignores AbortError, guards stale sequences, and cleans up", async () => {
+  const signals: AbortSignal[] = [];
+  const resolvers: Array<(res: Response) => void> = [];
+  const rejecters: Array<(err: unknown) => void> = [];
+  const h = createPanelHarness(sampleSnapshot(), {
+    fetchImpl: (_url, init) => {
+      signals.push(init.signal);
+      return new Promise<Response>((resolve, reject) => {
+        resolvers.push(resolve);
+        rejecters.push(reject);
+      });
+    },
+  });
+
+  const successes: any[] = [];
+  const errors: any[] = [];
+  const first = h.api.fetchDetail(
+    "/dashboard/batch?id=1",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  expect(signals).toHaveLength(1);
+  expect(signals[0]!.aborted).toBeFalse();
+  expect(h.api.getDetailAbort()).not.toBeNull();
+
+  // Starting a second request aborts the first and supersedes its sequence.
+  const second = h.api.fetchDetail(
+    "/dashboard/batch?id=2",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  expect(signals).toHaveLength(2);
+  expect(signals[0]!.aborted).toBeTrue();
+  expect(signals[1]!.aborted).toBeFalse();
+
+  // AbortError on the first request is ignored and must not clear the second controller.
+  const abortErr = new Error("aborted");
+  abortErr.name = "AbortError";
+  rejecters[0]!(abortErr);
+  await first;
+  expect(errors).toEqual([]);
+  expect(h.api.getDetailAbort()).not.toBeNull();
+
+  // Resolving the second request invokes onSuccess and clears detailAbort in finally.
+  resolvers[1]!(Response.json({ id: "2" }));
+  await second;
+  expect(successes).toEqual([{ id: "2" }]);
+  expect(h.api.getDetailAbort()).toBeNull();
+
+  // Closing #detail increments detailSeq and aborts the active request so a late response is ignored.
+  const third = h.api.fetchDetail(
+    "/dashboard/batch?id=3",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  h.elements.get("detail").onclose();
+  expect(signals[2]!.aborted).toBeTrue();
+  expect(h.api.getDetailAbort()).toBeNull();
+  resolvers[2]!(Response.json({ id: "3" }));
+  await third;
+  expect(successes).toEqual([{ id: "2" }]);
+  expect(errors).toEqual([]);
+
+  // Non-ok response invokes onError; 401 redirects without invoking onError.
+  const fourth = h.api.fetchDetail(
+    "/dashboard/batch?id=4",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  resolvers[3]!(new Response("fail", { status: 500 }));
+  await fourth;
+  expect(errors).toHaveLength(1);
+  expect(h.api.getDetailAbort()).toBeNull();
+
+  const fifth = h.api.fetchDetail(
+    "/dashboard/batch?id=5",
+    (d: any) => successes.push(d),
+    (e: any) => errors.push(e),
+  );
+  resolvers[4]!(new Response("unauthorized", { status: 401 }));
+  await fifth;
+  expect(h.replaces).toEqual(["/dashboard"]);
+  expect(errors).toHaveLength(1);
+  expect(h.api.getDetailAbort()).toBeNull();
+});
+
+test("modalRetryForm builds modal-footer form with csrf, fields, close action, submit state, and hint", () => {
+  const h = createPanelHarness(sampleSnapshot({ csrf: "tok-123" }));
+  const detail = h.elements.get("detail");
+  detail.open = true;
+
+  const enabledForm = h.api.modalRetryForm({
+    kind: "recover",
+    fields: [["id", "batch-42"]],
+    label: "Reintentar lote",
+    disabled: false,
+    title: "",
+    hint: "Hint normal",
+  });
+  expect(enabledForm.tagName).toBe("FORM");
+  expect(enabledForm.className).toBe("modal-footer");
+  expect(enabledForm.method).toBe("post");
+  expect(enabledForm.action).toBe("/dashboard/batch-recover");
+  const inputs = enabledForm.children.filter((c: any) => c.tagName === "INPUT");
+  expect(inputs.map((i: any) => [i.type, i.name, i.value])).toEqual([
+    ["hidden", "csrf", "tok-123"],
+    ["hidden", "id", "batch-42"],
+  ]);
+  const actions = enabledForm.children.find((c: any) => c.className === "dialog-actions flex");
+  const [closeBtn, retryBtn] = actions.children;
+  expect(closeBtn.children).toEqual(["Cerrar"]);
+  expect(closeBtn.type).toBe("button");
+  closeBtn.onclick();
+  expect(detail.open).toBeFalse();
+  expect(retryBtn.children).toEqual(["Reintentar lote"]);
+  expect(retryBtn.type).toBe("submit");
+  expect(retryBtn.disabled).toBeFalse();
+  expect(retryBtn.title).toBe("");
+  const hint = enabledForm.children.find((c: any) => c.tagName === "P");
+  expect(hint.className).toBe("footer-hint");
+  expect(hint.children).toEqual(["Hint normal"]);
+
+  const disabledForm = h.api.modalRetryForm({
+    kind: "release",
+    fields: [
+      ["repo", repo],
+      ["confirm", repo],
+    ],
+    label: "Reintentar release",
+    disabled: true,
+    title: "Proyecto en pausa",
+    hint: "En pausa",
+  });
+  const disabledActions = disabledForm.children.find(
+    (c: any) => c.className === "dialog-actions flex",
+  );
+  const disabledRetry = disabledActions.children[1];
+  expect(disabledRetry.disabled).toBeTrue();
+  expect(disabledRetry.title).toBe("Proyecto en pausa");
+  const disabledHint = disabledForm.children.find((c: any) => c.tagName === "P");
+  expect(disabledHint.className).toBe("footer-hint orange");
+  expect(disabledHint.children).toEqual(["En pausa"]);
+});
+
+test("releaseNotes keeps inline login link on 401 without redirecting via location.replace", async () => {
+  const h = createPanelHarness(sampleSnapshot(), {
+    fetchImpl: async () => new Response("unauthorized", { status: 401 }),
+  });
+  const target = h.document.createElement("div");
+  await h.api.releaseNotes({ repo, version: "1.2.3", main: "main", sha: "deadbeef" }, target);
+  expect(h.replaces).toEqual([]);
+  const link = target.children.find((c: any) => c.tagName === "A");
+  expect(link).toBeDefined();
+  expect(link.href).toBe("/dashboard/login");
+  expect(link.children).toEqual(["Iniciar sesión"]);
 });
 
 test("postForm handles plain objects, URLSearchParams, 403 reload, stale statuses, and CSRF rotation", async () => {
@@ -4128,6 +5401,462 @@ test("preliminary eligibility respects only reviewed modifications for this proj
   expect(summarize(node, "spoty-stats").eligibility?.status).toBe("excluded");
 });
 
+test("Dashboard memoizes loadState() across snapshot, list, and detail calls and invalidates on every mutation", async () => {
+  const { panel } = setup("42", { ANTHROPIC_API_KEY: "test-key" });
+  const { db } = panel.worker.q;
+  const sha = "a".repeat(40);
+  panel.worker.save(
+    {
+      repo,
+      id: "batch-memo-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now() - 10_000,
+      state: "checking",
+      items: [{ pr: 1, head_sha: sha, paths: ["src/a.ts"] }],
+    },
+    "checking",
+  );
+  db.run("INSERT INTO metrics VALUES (?,?,?)", [
+    repo,
+    1,
+    JSON.stringify({
+      repo,
+      num: 1,
+      sha,
+      title: "Memoized PR",
+      updated: new Date().toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      conflict: true,
+      scope: { status: "ok" },
+    }),
+  ]);
+
+  let loads = 0;
+  const origAll = panel.worker.all.bind(panel.worker);
+  panel.worker.all = () => {
+    loads++;
+    return origAll();
+  };
+
+  // Back-to-back calls without mutations must execute loadState() exactly once.
+  const snap1 = panel.snapshot("csrf-1");
+  const snap2 = panel.snapshot("csrf-2");
+  expect(snap1.csrf).toBe("csrf-1");
+  expect(snap2.csrf).toBe("csrf-2");
+  expect(panel.listBatches(new URLSearchParams({ latest: "1" })).items).toHaveLength(1);
+  expect(panel.listPRs(new URLSearchParams({ integrated: "0" })).items).toHaveLength(1);
+  expect(panel.batchDetail("batch-memo-1")?.batch.id).toBe("batch-memo-1");
+  expect(panel.prDetail(repo, 1)?.pr.num).toBe(1);
+  expect(loads).toBe(1);
+
+  const expectInvalidated = (mutate: () => void) => {
+    const before = loads;
+    mutate();
+    panel.snapshot("csrf-1");
+    expect(loads).toBe(before + 1);
+  };
+
+  // SQLite writes across every table read by Dashboard invalidate the cache.
+  expectInvalidated(() => {
+    panel.worker.save(
+      {
+        repo,
+        id: "batch-memo-2",
+        attempt: 1,
+        base_sha: "base",
+        started: Date.now(),
+        state: "hold",
+        items: [{ pr: 2, head_sha: "b".repeat(40), paths: ["src/b.ts"] }],
+      },
+      "hold",
+    );
+  });
+  expectInvalidated(() => {
+    db.run("INSERT INTO metrics VALUES (?,?,?)", [
+      repo,
+      2,
+      JSON.stringify({
+        repo,
+        num: 2,
+        sha: "b".repeat(40),
+        title: "Second PR",
+        updated: new Date().toISOString(),
+        state: "OPEN",
+        base: "develop",
+        reviewed: false,
+      }),
+    ]);
+  });
+  expectInvalidated(() => {
+    panel.worker.recordEligibility(repo, 2, "b".repeat(40), {
+      status: "waiting",
+      reason: "batch-capacity",
+      source: "worker",
+    });
+  });
+  expectInvalidated(() => {
+    db.run("INSERT OR REPLACE INTO fetched VALUES (?,?)", [repo, Date.now()]);
+  });
+  expectInvalidated(() => {
+    db.run("INSERT OR REPLACE INTO sync_status VALUES (?,?,?,?)", [repo, "ok", Date.now(), null]);
+  });
+  expectInvalidated(() => {
+    panel.releases.enqueue(repo, "v1.0.0");
+  });
+  expectInvalidated(() => {
+    const rev = panel.worker.controls.read().revision;
+    panel.worker.controls.change(
+      new URLSearchParams({ action: "stop", scope: repo, revision: String(rev) }),
+      panel.batchRepos,
+      panel.scopes,
+    );
+  });
+  expectInvalidated(() => {
+    const rev = panel.worker.controls.read().revision;
+    panel.worker.controls.change(
+      new URLSearchParams({ action: "start", scope: repo, revision: String(rev) }),
+      panel.batchRepos,
+      panel.scopes,
+    );
+  });
+
+  // In-memory state mutations invalidate the cache.
+  expectInvalidated(() => {
+    panel.lastTick = Date.now();
+  });
+  expectInvalidated(() => {
+    panel.configured = false;
+  });
+  expectInvalidated(() => {
+    panel.configured = true;
+  });
+  expectInvalidated(() => {
+    panel.onboarding[repo] = {
+      status: "ok",
+      routinesReady: true,
+      redirectedPRs: 0,
+      policyDelivery: "retry",
+    };
+  });
+
+  // ConflictFixes transitions (preparing -> proposed -> applying -> applied / error / discard) invalidate the cache.
+  const target = { repo, num: 1, sha };
+  let resolvePrepare!: (proposal: Awaited<ReturnType<typeof panel.conflicts.prepare>>) => void;
+  panel.conflicts.prepare = () =>
+    new Promise((resolve) => {
+      resolvePrepare = resolve;
+    });
+  let resolveApply!: (commit: string) => void;
+  panel.conflicts.apply = () =>
+    new Promise((resolve) => {
+      resolveApply = resolve;
+    });
+  panel.conflicts.client = () => async () => ({});
+
+  const revBeforePropose = panel.conflicts.revision;
+  expectInvalidated(() => {
+    const res = panel.conflicts.change(
+      target,
+      new URLSearchParams({ action: "propose", model: "sonnet", metered: "yes" }),
+      () => true,
+    );
+    expect(res.result).toBe("preparing");
+  });
+  expect(panel.conflicts.revision).toBe(revBeforePropose + 1);
+
+  resolvePrepare({
+    model: "sonnet",
+    branch: "feat",
+    base: "develop",
+    baseTree: "d".repeat(40),
+    changes: [],
+    blocks: [],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const loadsBeforeProposed = loads;
+  panel.snapshot("csrf-1");
+  expect(loads).toBe(loadsBeforeProposed + 1);
+
+  const proposedStatus = panel.conflicts.change(
+    target,
+    new URLSearchParams({ action: "status" }),
+    () => true,
+  ) as { id: string; result: string };
+  expect(proposedStatus.result).toBe("proposed");
+
+  expectInvalidated(() => {
+    const res = panel.conflicts.change(
+      target,
+      new URLSearchParams({ action: "apply", id: proposedStatus.id, confirm: "branch" }),
+      () => true,
+    );
+    expect(res.result).toBe("applying");
+  });
+
+  resolveApply("c".repeat(40));
+  await new Promise((r) => setTimeout(r, 0));
+  const loadsBeforeApplied = loads;
+  panel.snapshot("csrf-1");
+  expect(loads).toBe(loadsBeforeApplied + 1);
+
+  // Invalidate at the exact planning and eligibility deadlines, even inside the same clock bucket.
+  const realNow = Date.now;
+  try {
+    const t0 = Math.floor(realNow() / 300000) * 300000 + 10000;
+    Date.now = () => t0;
+    panel.worker["note"](repo, { status: "blocked", reason: "test", until: t0 + 3000 });
+    db.run("INSERT OR REPLACE INTO pr_eligibility VALUES (?,?,?,?,?)", [
+      repo,
+      77,
+      sha,
+      '{"status":"excluded"}',
+      t0 - 299000,
+    ]);
+    panel.snapshot("csrf-1");
+    const loadsAtT0 = loads;
+    Date.now = () => t0 + 1001;
+    panel.snapshot("csrf-1");
+    expect(loads).toBe(loadsAtT0 + 1);
+    Date.now = () => t0 + 3000;
+    panel.snapshot("csrf-1");
+    expect(loads).toBe(loadsAtT0 + 2);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("GET /dashboard/data, /dashboard/batches, and /dashboard/prs support weak ETag and 304 Not Modified without running loadState()", async () => {
+  const { panel, send, login } = setup();
+  const { db } = panel.worker.q;
+  const sha = "a".repeat(40);
+  panel.worker.save(
+    {
+      repo,
+      id: "etag-batch-1",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now() - 5_000,
+      state: "checking",
+      items: [{ pr: 11, head_sha: sha, paths: ["src/a.ts"] }],
+    },
+    "checking",
+  );
+  db.run("INSERT INTO metrics VALUES (?,?,?)", [
+    repo,
+    11,
+    JSON.stringify({
+      repo,
+      num: 11,
+      sha,
+      title: "ETag PR",
+      updated: new Date().toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+    }),
+  ]);
+
+  // Unauthenticated conditional request must still return 401 with private, no-store.
+  const unauth = await panel.handle(
+    new Request(origin + "/dashboard/data", {
+      headers: { "If-None-Match": 'W/"anything"' },
+    }),
+  );
+  expect(unauth.status).toBe(401);
+  expect(unauth.headers.get("cache-control")).toBe("private, no-store");
+
+  await login();
+  const authedGet = (path: string, etag?: string) =>
+    send(path, undefined, origin, etag ? { "If-None-Match": etag } : {});
+
+  let loads = 0;
+  const origAll = panel.worker.all.bind(panel.worker);
+  panel.worker.all = () => {
+    loads++;
+    return origAll();
+  };
+
+  for (const path of ["/data", "/batches?latest=1&page=0&pageSize=6", "/prs?integrated=0"]) {
+    const res200 = await authedGet(path);
+    expect(res200.status).toBe(200);
+    expect(res200.headers.get("cache-control")).toBe("private, no-cache");
+    const etag = res200.headers.get("etag");
+    expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+    const body = await res200.json();
+    expect(body).toBeDefined();
+
+    // Matching If-None-Match returns 304 with empty body and ZERO loadState() calls.
+    const loadsBefore304 = loads;
+    const res304 = await authedGet(path, etag!);
+    expect(res304.status).toBe(304);
+    expect(res304.headers.get("cache-control")).toBe("private, no-cache");
+    expect(res304.headers.get("etag")).toBe(etag);
+    expect(res304.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(await res304.text()).toBe("");
+    expect(loads).toBe(loadsBefore304);
+  }
+  // All three initial 200s shared the single memoized loadState().
+  expect(loads).toBe(1);
+
+  // Rotating session CSRF changes /dashboard/data ETag so stale If-None-Match gets 200 with new CSRF.
+  const firstData = await authedGet("/data");
+  const firstEtag = firstData.headers.get("etag")!;
+  const firstBody = await firstData.json();
+  const [session] = panel.sessions.values();
+  session.csrf = "rotated-csrf-token";
+  const afterRotate = await authedGet("/data", firstEtag);
+  expect(afterRotate.status).toBe(200);
+  expect(afterRotate.headers.get("etag")).not.toBe(firstEtag);
+  expect((await afterRotate.json()).csrf).toBe("rotated-csrf-token");
+
+  // Mutating DB invalidates ETag for /batches and /prs as well.
+  const batches200 = await authedGet("/batches?latest=1");
+  const batchesEtag = batches200.headers.get("etag")!;
+  panel.worker.save(
+    {
+      repo,
+      id: "etag-batch-2",
+      attempt: 1,
+      base_sha: "base",
+      started: Date.now(),
+      state: "hold",
+      items: [{ pr: 12, head_sha: "b".repeat(40), paths: ["src/b.ts"] }],
+    },
+    "hold",
+  );
+  const batchesAfterWrite = await authedGet("/batches?latest=1", batchesEtag);
+  expect(batchesAfterWrite.status).toBe(200);
+  expect(batchesAfterWrite.headers.get("etag")).not.toBe(batchesEtag);
+  expect((await batchesAfterWrite.json()).total).toBe(2);
+  expect(firstBody.batches).toBeUndefined();
+  expect(firstBody.batchesTotal).toBeUndefined();
+});
+
+test("panel.js canUseSnapshotList(true) works without data.batches and refresh() sends If-None-Match and handles 304", async () => {
+  const initial = sampleSnapshot();
+  Reflect.deleteProperty(initial, "batches");
+  Reflect.deleteProperty(initial, "batchesTotal");
+
+  const seenHeaders: Array<{ url: string; ifNoneMatch: string | null }> = [];
+  let dataVersion = 'W/"data-v1"';
+  let listVersion = 'W/"list-v1"';
+  let dialog = false;
+  let interrupt = false;
+  let currentData = initial;
+
+  const h = createPanelHarness(initial, {
+    manualTimers: true,
+    hasDialog: () => dialog,
+    fetchImpl: async (url, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined);
+      const ifNoneMatch = headers.get("if-none-match");
+      seenHeaders.push({ url, ifNoneMatch });
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/data") {
+        if (ifNoneMatch === dataVersion) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: dataVersion, "Cache-Control": "private, no-cache" },
+          });
+        }
+        return new Response(JSON.stringify(currentData), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            ETag: dataVersion,
+            "Cache-Control": "private, no-cache",
+          },
+        });
+      }
+      if (u.pathname === "/dashboard/batches") {
+        if (interrupt) dialog = true;
+        if (ifNoneMatch === listVersion) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: listVersion, "Cache-Control": "private, no-cache" },
+          });
+        }
+        const body = queryBatches(
+          initial._allBatches,
+          initial._allRows,
+          u.searchParams,
+          initial.stopped,
+        );
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            ETag: listVersion,
+            "Cache-Control": "private, no-cache",
+          },
+        });
+      }
+      return new Response("{}", { status: 200 });
+    },
+  });
+
+  // Initial load must use snapshot currentBatches without fetching /dashboard/batches.
+  expect(h.listRebuilds).toBe(1);
+  expect(seenHeaders).toHaveLength(0);
+  h.resetListRebuilds();
+
+  // First unfiltered refresh gets 200 + ETag (no If-None-Match yet).
+  await h.api.refresh();
+  expect(seenHeaders).toEqual([{ url: "/dashboard/data", ifNoneMatch: null }]);
+  expect(h.listRebuilds).toBe(0);
+
+  // Second unfiltered refresh sends If-None-Match and receives 304 with zero DOM rebuild.
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders).toEqual([{ url: "/dashboard/data", ifNoneMatch: 'W/"data-v1"' }]);
+  expect(h.listRebuilds).toBe(0);
+
+  // Activate a repo filter so panel polls both /dashboard/data and /dashboard/batches in parallel.
+  seenHeaders.length = 0;
+  h.elements.get("repo").value = repo;
+  await h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(seenHeaders).toHaveLength(1);
+  expect(seenHeaders[0].url).toContain("/dashboard/batches");
+  expect(seenHeaders[0].ifNoneMatch).toBeNull();
+  h.resetListRebuilds();
+
+  // Filtered refresh sends If-None-Match for BOTH endpoints and skips DOM rebuild on 304 + 304.
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders).toHaveLength(2);
+  expect(seenHeaders[0]).toEqual({ url: "/dashboard/data", ifNoneMatch: 'W/"data-v1"' });
+  expect(seenHeaders[1].url).toContain("/dashboard/batches");
+  expect(seenHeaders[1].ifNoneMatch).toBe('W/"list-v1"');
+  expect(h.listRebuilds).toBe(0);
+
+  // A response discarded while a dialog is open must not advance the list validator.
+  listVersion = 'W/"list-v2"';
+  interrupt = true;
+  await h.api.refresh();
+  expect(dialog).toBe(true);
+  dialog = interrupt = false;
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders[1].ifNoneMatch).toBe('W/"list-v1"');
+  expect(h.listRebuilds).toBe(0);
+
+  // When /dashboard/data changes (200 OK) while list returns 304, panel updates data and reuses cached list without an extra fetch.
+  dataVersion = 'W/"data-v2"';
+  currentData = {
+    ...initial,
+    worker: { ...initial.worker, updated: Date.now() + 5000 },
+  };
+  seenHeaders.length = 0;
+  await h.api.refresh();
+  expect(seenHeaders).toHaveLength(2);
+  expect(h.listRebuilds).toBe(1);
+  expect(h.api.getData().worker.updated).toBe(currentData.worker.updated);
+});
+
 test("dashboard expires old planning reasons even without another worker cycle", () => {
   const { panel } = setup();
   panel.worker.recordEligibility(repo, 17, "a".repeat(40), {
@@ -4219,6 +5948,883 @@ test("large unblock selections are counted on list reads and loaded only on requ
   expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
 });
 
+test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility without leaking session IDs or paths", async () => {
+  const { panel, send, login } = setup();
+  panel.batchRepos = [repo];
+  const baseBatch = {
+    repo,
+    attempt: 1,
+    base_sha: "base",
+    started: 1,
+    state: "hold" as const,
+    session: "cse_secret_session_id",
+    items: [{ pr: 11, head_sha: "sha11", paths: ["src/secret/path.ts"] }],
+  };
+  panel.worker.save({ ...baseBatch, id: "eligible-hold" }, "hold", "", {
+    code: "missing_files",
+    params: { paths: ["src/secret/path.test.ts"] },
+  });
+  panel.worker.save(
+    {
+      ...baseBatch,
+      id: "has-pr-hold",
+      pr: 77,
+      items: [{ pr: 12, head_sha: "sha12", paths: ["src/b.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+  panel.worker.save(
+    {
+      ...baseBatch,
+      id: "done-batch",
+      state: "done",
+      items: [{ pr: 13, head_sha: "sha13", paths: ["src/c.ts"] }],
+    },
+    "done",
+  );
+  panel.worker.save(
+    {
+      ...baseBatch,
+      repo: "spoty-stats",
+      id: "disabled-repo-hold",
+      items: [{ pr: 14, head_sha: "sha14", paths: ["src/d.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+
+  await login();
+  const snap = await (await send("/data")).json();
+  const serialized = JSON.stringify(snap);
+  expect(serialized).not.toContain("cse_secret_session_id");
+  expect(serialized).not.toContain("src/secret/path.ts");
+
+  const byId = new Map<string, any>(snap.currentBatches.map((b: any) => [b.id, b]));
+  expect(byId.get("eligible-hold").recoveryEligibility).toEqual({ eligible: true });
+  expect(byId.get("has-pr-hold").recoveryEligibility).toEqual({
+    eligible: false,
+    code: "has-pr",
+    reason: "El lote ya tiene un PR de integración abierto.",
+  });
+  expect(byId.get("done-batch").recoveryEligibility).toBeUndefined();
+  expect(byId.get("disabled-repo-hold").recoveryEligibility).toBeUndefined();
+
+  const detailRes = await send("/batch?id=eligible-hold");
+  expect(detailRes.status).toBe(200);
+  const detail = await detailRes.json();
+  expect(detail.batch.recoveryEligibility).toEqual({ eligible: true });
+  expect(JSON.stringify(detail)).not.toContain("cse_secret_session_id");
+});
+
+test("/dashboard/batch-recover supports JSON mutations with CSRF rotation, snapshots, and structured errors", async () => {
+  const { panel, send, login } = setup();
+  const acceptJson = { accept: "application/json" };
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  panel.batchRepos = [repo];
+  panel.worker.save(
+    {
+      repo,
+      id: "held-no-session",
+      attempt: 1,
+      base_sha: "base",
+      started: 1,
+      state: "hold",
+      items: [{ pr: 1, head_sha: "src", paths: ["src/a.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+  panel.worker.save(
+    {
+      repo,
+      id: "held-ok",
+      attempt: 1,
+      base_sha: "base",
+      started: 2,
+      state: "hold",
+      session: "cse_ok",
+      items: [{ pr: 2, head_sha: "src2", paths: ["src/b.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+
+  // Unauthenticated JSON request returns 401 JSON
+  const unauth = await send("/batch-recover", { id: "held-ok" }, origin, acceptJson);
+  expect(unauth.status).toBe(401);
+  expect(unauth.headers.get("content-type")).toContain("application/json");
+
+  await login();
+  const initial = await (await send("/data")).json();
+
+  // Bad origin and bad CSRF return 403 JSON
+  const badOrigin = await send(
+    "/batch-recover",
+    { csrf: initial.csrf, id: "held-ok" },
+    "https://example.org",
+    acceptJson,
+  );
+  expect(badOrigin.status).toBe(403);
+  expect(badOrigin.headers.get("content-type")).toContain("application/json");
+  expect((await badOrigin.json()).error).toBeTruthy();
+
+  const badCsrf = await send(
+    "/batch-recover",
+    { csrf: "wrong", id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(badCsrf.status).toBe(403);
+  expect((await badCsrf.json()).error).toBeTruthy();
+
+  // Missing batch returns 404 JSON with snapshot
+  const missing = await send(
+    "/batch-recover",
+    { csrf: initial.csrf, id: "does-not-exist" },
+    origin,
+    acceptJson,
+  );
+  expect(missing.status).toBe(404);
+  expect(missing.headers.get("content-type")).toContain("application/json");
+  expect(await missing.json()).toMatchObject({
+    result: "not-found",
+    ok: false,
+    error: "Lote no encontrado.",
+    snapshot: { csrf: initial.csrf },
+  });
+
+  // Precondition rejection returns 409 JSON with reason, error, and rotated CSRF snapshot
+  const rejected = await send(
+    "/batch-recover",
+    { csrf: initial.csrf, id: "held-no-session" },
+    origin,
+    acceptJson,
+  );
+  expect(rejected.status).toBe(409);
+  const rejectedBody = await rejected.json();
+  expect(rejectedBody).toMatchObject({
+    result: "no-session",
+    ok: false,
+    reason: "El lote no tiene una sesión de Claude confirmada.",
+    error: "El lote no tiene una sesión de Claude confirmada.",
+  });
+  expect(rejectedBody.snapshot.csrf).toBeTruthy();
+  expect(rejectedBody.snapshot.csrf).not.toBe(initial.csrf);
+
+  // Old CSRF is rejected after rotation
+  expect(
+    (await send("/batch-recover", { csrf: initial.csrf, id: "held-ok" }, origin, acceptJson))
+      .status,
+  ).toBe(403);
+
+  // Thrown error during recovery returns 502 JSON with rotated CSRF snapshot
+  const originalRecover = panel.worker.recover.bind(panel.worker);
+  panel.worker.recover = async () => {
+    throw Error("GitHub 500");
+  };
+  const failed = await send(
+    "/batch-recover",
+    { csrf: rejectedBody.snapshot.csrf, id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(failed.status).toBe(502);
+  const failedBody = await failed.json();
+  expect(failedBody).toMatchObject({
+    result: "error",
+    ok: false,
+  });
+  expect(failedBody.error).toBeTruthy();
+  expect(failedBody.snapshot.csrf).not.toBe(rejectedBody.snapshot.csrf);
+
+  // Successful recovery returns 200 JSON, wakes worker, and rotates CSRF
+  panel.worker.recover = async () => ({ ok: true, code: "requeued" });
+  const succeeded = await send(
+    "/batch-recover",
+    { csrf: failedBody.snapshot.csrf, id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(succeeded.status).toBe(200);
+  expect(wakes).toBe(1);
+  const succeededBody = await succeeded.json();
+  expect(succeededBody).toMatchObject({
+    result: "requeued",
+    ok: true,
+  });
+  expect(succeededBody.snapshot.csrf).not.toBe(failedBody.snapshot.csrf);
+
+  // Session invalidated during async recover returns 403 JSON
+  panel.worker.recover = async () => {
+    panel.sessions.clear();
+    return { ok: true, code: "requeued" };
+  };
+  const expiredMidflight = await send(
+    "/batch-recover",
+    { csrf: succeededBody.snapshot.csrf, id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(expiredMidflight.status).toBe(403);
+  expect(expiredMidflight.headers.get("content-type")).toContain("application/json");
+  expect((await expiredMidflight.json()).ok).toBeFalse();
+  panel.worker.recover = originalRecover;
+});
+
+test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JSON flows without losing hash", async () => {
+  const source = uiText("panel.js");
+  const batchMapSource = uiText("batch-map.js");
+  const loopsSource = uiText("loops.js");
+  const processingSource = uiText("processing.js");
+  const resolutionSource = uiText("resolution.js");
+  const unblockSource = uiText("unblock.js");
+
+  const elements = new Map<string, any>();
+  const makeClassList = () => {
+    const set = new Set<string>();
+    return {
+      add: (...c: string[]) => {
+        for (const x of c) set.add(x);
+      },
+      remove: (...c: string[]) => {
+        for (const x of c) set.delete(x);
+      },
+      toggle: (c: string, force = !set.has(c)) => {
+        if (force) set.add(c);
+        else set.delete(c);
+        return force;
+      },
+      contains: (c: string) => set.has(c),
+    };
+  };
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const makeElement = (id = "", tag = "div") => {
+    const attrs = new Map<string, string>();
+    const el: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      open: false,
+      isConnected: true,
+      value: "",
+      type: "",
+      name: "",
+      action: "",
+      method: "",
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      classList: makeClassList(),
+      parentElement: { hidden: false },
+      get firstElementChild() {
+        if (!this._first) this._first = makeElement("", "span");
+        return this._first;
+      },
+      get lastElementChild() {
+        for (let i = this.children.length - 1; i >= 0; i--) {
+          if (typeof this.children[i] === "object" && this.children[i] !== null)
+            return this.children[i];
+        }
+        if (!this._last) this._last = makeElement("", "span");
+        return this._last;
+      },
+      get childElementCount() {
+        return this.children.filter((c: any) => typeof c === "object" && c !== null).length;
+      },
+      get selectedOptions() {
+        return [{ text: "Todos" }];
+      },
+      get selectedIndex() {
+        return 0;
+      },
+      add() {},
+      append(...nodes: any[]) {
+        this.children.push(...nodes);
+      },
+      replaceChildren(...nodes: any[]) {
+        this.children = [...nodes];
+      },
+      insertBefore(node: any) {
+        this.children.push(node);
+      },
+      remove() {},
+      contains(target: any) {
+        return walk(this).includes(target);
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        if (k === "action" && this.action) return this.action;
+        return attrs.get(k) ?? null;
+      },
+      hasAttribute(k: string) {
+        return attrs.has(k);
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+      querySelector(sel: string) {
+        if (sel === ".notice-action") return null;
+        return makeElement();
+      },
+      querySelectorAll(sel: string) {
+        const all = walk(this);
+        if (sel.includes('button[type="submit"]')) {
+          return all.filter((n) => n.tagName === "BUTTON" && (n.type === "submit" || !n.type));
+        }
+        if (sel === 'input[name="csrf"]') {
+          return all.filter((n) => n.tagName === "INPUT" && n.name === "csrf");
+        }
+        return [];
+      },
+      getBoundingClientRect() {
+        return { top: 0 };
+      },
+      scrollIntoView() {},
+      focus() {},
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+    };
+    return el;
+  };
+
+  class FakeFormData {
+    private entries: [string, string][];
+    constructor(form: any) {
+      this.entries = walk(form)
+        .filter((n) => n.tagName === "INPUT" && n.name)
+        .map((n) => [n.name, String(n.value ?? "")]);
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  const document: any = {
+    hidden: false,
+    activeElement: null,
+    getElementById(id: string) {
+      if (id.startsWith("i-")) return null;
+      if (!elements.has(id)) elements.set(id, makeElement(id));
+      return elements.get(id);
+    },
+    createElement(tag: string) {
+      return makeElement("", tag);
+    },
+    createElementNS(_ns: string, tag: string) {
+      return makeElement("", tag);
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll(sel: string) {
+      if (sel === 'input[name="csrf"]') {
+        const out: any[] = [];
+        for (const el of elements.values()) out.push(...el.querySelectorAll(sel));
+        return out;
+      }
+      return [];
+    },
+    addEventListener() {},
+  };
+  // Nest detail-content inside detail dialog just like real HTML markup
+  const detailDialog = document.getElementById("detail");
+  const detailContent = document.getElementById("detail-content");
+  detailDialog.append(detailContent);
+
+  const replaced: string[] = [];
+  const locationObj: any = {
+    hash: "#lotes",
+    search: "",
+    replace(url: string) {
+      replaced.push(url);
+    },
+    reload() {},
+  };
+
+  const requests: { url: string; headers: Record<string, string>; body: URLSearchParams }[] = [];
+  const timeouts: number[] = [];
+  let nextFetch: (url: string, init?: any) => Promise<Response> = async () =>
+    Response.json({ ok: true });
+  const origTimeout = AbortSignal.timeout;
+  const fakeAbortSignal = Object.assign(Object.create(AbortSignal), {
+    timeout(ms: number) {
+      timeouts.push(ms);
+      return origTimeout.call(AbortSignal, ms);
+    },
+  });
+
+  const baseData: Record<string, any> = sampleSnapshot();
+  baseData.csrf = "csrf-1";
+  baseData.batchRepos = [repo];
+  baseData.publish = [repo];
+  baseData.stopped = [];
+  baseData.releases = [
+    {
+      repo,
+      version: "v1.0.0",
+      start: Date.now() - 60_000,
+      state: "failed",
+      message: "CI failed",
+    },
+  ];
+
+  const api = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "AbortSignal",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    `${classificationSource}
+    ${batchMapSource}
+    ${loopsSource}
+    ${processingSource}
+    ${resolutionSource}
+    ${unblockSource}
+    ${source}
+    return {
+      renderBatchDetail,
+      releaseDetail,
+      submitMutation,
+      getData: () => data,
+    };`,
+  )(
+    structuredClone(baseData),
+    document,
+    { onhashchange: null, scrollTo() {} },
+    locationObj,
+    { replaceState() {} },
+    async (url: string, init?: any) => {
+      if (init?.method === "POST") {
+        requests.push({ url, headers: init.headers, body: init.body });
+      }
+      return nextFetch(url, init);
+    },
+    FakeFormData,
+    fakeAbortSignal,
+    class {
+      constructor(
+        public text: string,
+        public value: string,
+      ) {}
+    },
+    { escape: (s: string) => s },
+    () => 1,
+    () => {},
+    () => 1,
+  );
+
+  // 1. Ineligible held batch does not render an enabled "Reintentar lote" submit button and shows server reason
+  const ineligibleBatch = {
+    id: "held-has-pr",
+    repo,
+    started: Date.now() - 60_000,
+    state: "hold",
+    attempt: 1,
+    pr: 88,
+    items: [{ pr: 1, sha: "a".repeat(40), files: 1 }],
+    recoveryEligibility: {
+      eligible: false,
+      code: "has-pr",
+      reason: "El lote ya tiene un PR de integración abierto.",
+    },
+  };
+  api.renderBatchDetail({ batch: ineligibleBatch, recoveryNext: {} });
+  expect(detailDialog.open).toBeTrue();
+  const ineligibleNodes = walk(detailContent);
+  expect(ineligibleNodes.some((n) => n.tagName === "BUTTON" && n.type === "submit")).toBeFalse();
+  const textOf = (n: any): string =>
+    (n.textContent || "") +
+    (n.children ?? []).map((c: any) => (typeof c === "string" ? c : textOf(c))).join("");
+  expect(
+    ineligibleNodes.some(
+      (n) =>
+        n.className.includes("footer-hint") &&
+        textOf(n).includes("El lote ya tiene un PR de integración abierto."),
+    ),
+  ).toBeTrue();
+
+  // 2. Eligible held batch renders active "Reintentar lote" and submits via JSON with 45s timeout
+  const eligibleBatch = {
+    id: "held-eligible",
+    repo,
+    started: Date.now() - 60_000,
+    state: "hold",
+    attempt: 1,
+    items: [{ pr: 2, sha: "b".repeat(40), files: 1 }],
+    recoveryEligibility: { eligible: true },
+  };
+  api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
+  const batchForm = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/batch-recover",
+  );
+  expect(batchForm).toBeTruthy();
+  const batchSubmitBtn = batchForm.querySelectorAll('button[type="submit"]')[0];
+  expect(batchSubmitBtn.disabled).toBeFalse();
+
+  // 2a. Rejection (409) keeps detail open, restores button disabled state, rotates CSRF, and shows reason
+  nextFetch = async (url: string) => {
+    if (url === "/dashboard/batch-recover") {
+      return Response.json(
+        {
+          result: "stale-pr",
+          ok: false,
+          reason: "Uno de los PRs de origen cambió o ya no apunta abierto a develop.",
+          error: "Uno de los PRs de origen cambió o ya no apunta abierto a develop.",
+          snapshot: { ...baseData, csrf: "csrf-2" },
+        },
+        { status: 409 },
+      );
+    }
+    return Response.json(queryBatches([], [], new URLSearchParams()));
+  };
+  let prevented = false;
+  batchForm.onsubmit({
+    preventDefault() {
+      prevented = true;
+    },
+    submitter: batchSubmitBtn,
+  });
+  expect(batchSubmitBtn.disabled).toBeTrue();
+  await api.submitMutation(batchForm, batchSubmitBtn, "recover");
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  expect(prevented).toBeTrue();
+  expect(requests.filter((r) => r.url === "/dashboard/batch-recover")).toHaveLength(1);
+  expect(requests[0].url).toBe("/dashboard/batch-recover");
+  expect(requests[0].headers.Accept).toBe("application/json");
+  expect(requests[0].body.get("id")).toBe("held-eligible");
+  expect(timeouts).toContain(45000);
+  expect(detailDialog.open).toBeTrue();
+  expect(batchSubmitBtn.disabled).toBeFalse();
+  expect(api.getData().csrf).toBe("csrf-2");
+  expect(document.getElementById("notice").firstElementChild.textContent).toContain(
+    "Uno de los PRs de origen cambió",
+  );
+  expect(locationObj.hash).toBe("#lotes");
+
+  // 2b. Success (200 requeued) closes detail modal, rotates CSRF, and preserves #lotes
+  nextFetch = async (url: string) => {
+    if (url === "/dashboard/batch-recover") {
+      return Response.json({
+        result: "requeued",
+        ok: true,
+        snapshot: { ...baseData, csrf: "csrf-3" },
+      });
+    }
+    return Response.json(queryBatches([], [], new URLSearchParams()));
+  };
+  await api.submitMutation(batchForm, batchSubmitBtn, "recover");
+  expect(detailDialog.open).toBeFalse();
+  expect(api.getData().csrf).toBe("csrf-3");
+  expect(document.getElementById("notice").firstElementChild.textContent).toContain(
+    "Lote reencolado",
+  );
+  expect(locationObj.hash).toBe("#lotes");
+
+  // 3. Release detail retry submits via JSON, closes detail on queued, and keeps #releases
+  locationObj.hash = "#releases";
+  api.releaseDetail(baseData.releases[0]);
+  expect(detailDialog.open).toBeTrue();
+  const relForm = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/release",
+  );
+  expect(relForm).toBeTruthy();
+  const relSubmitBtn = relForm.querySelectorAll('button[type="submit"]')[0];
+  expect(relSubmitBtn.disabled).toBeFalse();
+
+  // 3a. Release blocked (409) keeps detail open and restores button disabled state
+  nextFetch = async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+        snapshot: { ...baseData, csrf: "csrf-3", stopped: [repo] },
+      },
+      { status: 409 },
+    );
+  await api.submitMutation(relForm, relSubmitBtn, "release");
+  expect(detailDialog.open).toBeTrue();
+  expect(relSubmitBtn.disabled).toBeFalse();
+  expect(locationObj.hash).toBe("#releases");
+
+  // 3b. Release queued (200) closes detail modal and keeps #releases
+  nextFetch = async () =>
+    Response.json({
+      result: "queued",
+      snapshot: { ...baseData, csrf: "csrf-3" },
+    });
+  let relPrevented = false;
+  relForm.onsubmit({
+    preventDefault() {
+      relPrevented = true;
+    },
+    submitter: relSubmitBtn,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  expect(relPrevented).toBeTrue();
+  expect(detailDialog.open).toBeFalse();
+  expect(document.getElementById("notice").firstElementChild.textContent).toContain(
+    "Release en cola",
+  );
+  expect(locationObj.hash).toBe("#releases");
+
+  // 4. 401 on batch-recover redirects to /dashboard
+  api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
+  const form401 = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/batch-recover",
+  );
+  nextFetch = async () => Response.json({ error: "Sesión vencida." }, { status: 401 });
+  await api.submitMutation(form401, null, "recover");
+  expect(replaced).toEqual(["/dashboard"]);
+});
+
+function collectNodes(root: any, predicate: (node: any) => boolean): any[] {
+  const found: any[] = [];
+  const visit = (node: any) => {
+    if (!node || typeof node !== "object") return;
+    if (predicate(node)) found.push(node);
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(root);
+  return found;
+}
+
+function collectText(node: any): string {
+  if (typeof node === "string") return node;
+  if (!node || typeof node !== "object") return "";
+  return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
+}
+
+test("batchDetail opens modal for both batch object and batch ID with titled, untitled, missing-sha, and stale items", async () => {
+  const now = Date.now();
+  const rows = [
+    {
+      repo,
+      num: 101,
+      sha: "aaaa1112222",
+      title: "Add kanji practice filter",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 102,
+      sha: "bbbb2223333",
+      title: "",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+    {
+      repo,
+      num: 103,
+      sha: "newsha999",
+      title: "Updated PR title",
+      updated: new Date(now - 3600000).toISOString(),
+      state: "OPEN",
+      base: "develop",
+      reviewed: false,
+      modified: false,
+      rejected: false,
+      integrated: false,
+      draft: false,
+      batchId: "batch-modal",
+      batch: 201,
+      preliminary: { level: "standard", reasons: [] },
+    },
+  ];
+  const batches = [
+    {
+      id: "batch-modal",
+      repo,
+      state: "checking",
+      attempt: 1,
+      started: now - 3600000,
+      pr: 201,
+      verdict: "ok",
+      review: { model: "sonnet", reasons: [], lines: 90, files: 5 },
+      items: [
+        {
+          pr: 101,
+          sha: "aaaa1112222",
+          files: 2,
+          classification: { level: "standard", reasons: [], lines: 40 },
+        },
+        {
+          pr: 102,
+          sha: "bbbb2223333",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 103,
+          sha: "oldsha111",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 20 },
+        },
+        {
+          pr: 104,
+          sha: "abc",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+        {
+          pr: 105,
+          sha: "",
+          files: 1,
+          classification: { level: "standard", reasons: [], lines: 5 },
+        },
+      ],
+    },
+  ];
+  const snapshot = sampleSnapshot({ rows, batches });
+  const h = createPanelHarness(snapshot);
+
+  // Batch object entry point
+  await h.api.batchDetail(snapshot.batches[0]);
+  expect(h.elements.get("detail").open).toBeTrue();
+  const mapButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(mapButtons).toHaveLength(5);
+  expect(mapButtons[0].title).toBe("Add kanji practice filter");
+  expect(mapButtons[1].title).toBe("bbbb222");
+  expect(mapButtons[2].title).toBe("Versión anterior");
+  expect(mapButtons[2].className).toContain("stale");
+  expect(mapButtons[3].title).toBe("abc");
+  expect(mapButtons[4].title).toBe("#105");
+  // Clicking the missing-sha map item should not throw
+  mapButtons[4].click();
+
+  // Batch ID string entry point
+  h.elements.get("detail").close();
+  await h.api.batchDetail("batch-modal");
+  expect(h.elements.get("detail").open).toBeTrue();
+  const idButtons = collectNodes(
+    h.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(idButtons.map((b) => b.title)).toEqual([
+    "Add kanji practice filter",
+    "bbbb222",
+    "Versión anterior",
+    "abc",
+    "#105",
+  ]);
+});
+
+test("batchDetail falls back to local batch on fetch failure and isolates render errors", async () => {
+  const snapshot = sampleSnapshot();
+
+  // 1. Network/500 failure with batch object falls back to local batch summary
+  const fallbackHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => new Response("Internal Server Error", { status: 500 }),
+  });
+  await fallbackHarness.api.batchDetail(snapshot.batches[0]);
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  const fallbackButtons = collectNodes(
+    fallbackHarness.elements.get("detail-content"),
+    (n) => typeof n.className === "string" && n.className.includes("map-pr"),
+  );
+  expect(fallbackButtons).toHaveLength(1);
+  expect(fallbackButtons[0].title).toBe("Add kanji practice filter");
+
+  // 2. Network/500 failure with batch ID string shows load error
+  fallbackHarness.elements.get("detail").close();
+  await fallbackHarness.api.batchDetail("batch-1");
+  expect(fallbackHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(fallbackHarness.elements.get("detail-content"))).toContain(
+    "No se pudo cargar el detalle del lote.",
+  );
+
+  // 3. HTTP 200 with malformed payload isolates renderBatchDetail failure without re-invoking it
+  const renderErrHarness = createPanelHarness(snapshot, {
+    fetchImpl: async () => Response.json({ batch: { id: "batch-1", repo }, recoveryNext: {} }),
+  });
+  await renderErrHarness.api.batchDetail(snapshot.batches[0]);
+  expect(renderErrHarness.elements.get("detail").open).toBeTrue();
+  const renderErrText = collectText(renderErrHarness.elements.get("detail-content"));
+  expect(renderErrText).toContain("No se pudo mostrar el detalle del lote.");
+  expect(renderErrText).not.toContain("No se pudo cargar el detalle del lote.");
+
+  // 4. Aborted/superseded request stays silent
+  let resolveFirst!: (res: Response) => void;
+  let calls = 0;
+  const abortHarness = createPanelHarness(snapshot, {
+    fetchImpl: async (_url, init) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          resolveFirst = resolve;
+          init?.signal?.addEventListener?.("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return Response.json(batchDetailData("batch-1", snapshot._allBatches, snapshot._allRows));
+    },
+  });
+  const first = abortHarness.api.batchDetail("missing-batch");
+  const second = abortHarness.api.batchDetail("batch-1");
+  await second;
+  resolveFirst(new Response("error", { status: 500 }));
+  await first;
+  expect(abortHarness.elements.get("detail").open).toBeTrue();
+  expect(collectText(abortHarness.elements.get("detail-content"))).toContain(
+    "Add kanji practice filter",
+  );
+});
+
 test("dashboardPage renders #batch-capacity closed by default and places #unblock in .toolbar", () => {
   const { panel } = setup();
   const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
@@ -4303,4 +6909,484 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   await new Promise((r) => setTimeout(r, 0));
   expect(h.location.hash).toBe("#prs");
   expect(blockedPill.getAttribute("aria-pressed")).toBe("true");
+});
+
+test("JSON 401 and 403 responses include structured error codes while preserving HTML fallbacks", async () => {
+  const { send, login } = setup();
+  const acceptJson = { accept: "application/json" };
+
+  // Invalid origin returns 403 JSON with code: invalid_origin
+  const badOrigin = await send(
+    "/worker",
+    { action: "pause", revision: "0" },
+    "https://evil.example",
+    acceptJson,
+  );
+  expect(badOrigin.status).toBe(403);
+  expect(await badOrigin.json()).toMatchObject({ code: "invalid_origin" });
+
+  // Missing/expired session returns 401 JSON with code: session_expired
+  const expired = await send("/worker", { action: "pause", revision: "0" }, origin, acceptJson);
+  expect(expired.status).toBe(401);
+  expect(await expired.json()).toEqual({
+    error: "Sesión vencida.",
+    code: "session_expired",
+  });
+
+  // Non-JSON missing session still returns 403 HTML errorPage fallback
+  const htmlExpired = await send("/worker", { action: "pause", revision: "0" }, origin);
+  expect(htmlExpired.status).toBe(403);
+  expect(htmlExpired.headers.get("content-type")).toContain("text/html");
+  expect(await htmlExpired.text()).toContain("Tu sesión venció");
+
+  // Wrong CSRF returns 403 JSON with code: csrf_mismatch
+  await login();
+  const badCsrf = await send(
+    "/worker",
+    { action: "pause", revision: "0", csrf: "stale-token" },
+    origin,
+    acceptJson,
+  );
+  expect(badCsrf.status).toBe(403);
+  expect(await badCsrf.json()).toMatchObject({ code: "csrf_mismatch" });
+});
+
+test("sendMutation always sends Accept: application/json and classifies outcomes", async () => {
+  const source = uiText("panel.js");
+  const slice = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const data = { csrf: "tok-0" };
+  const headersSeen: Record<string, string>[] = [];
+  let nextResponse: () => Response | Promise<Response> = () =>
+    Response.json({ result: "ok", csrf: "tok-1" });
+
+  const { sendMutation } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    `${slice}
+    return { sendMutation };`,
+  )(
+    data,
+    { querySelectorAll: () => [] },
+    { reload: () => {}, replace: () => {} },
+    async (_url: string, init: { headers?: Record<string, string> }) => {
+      headersSeen.push(init.headers ?? {});
+      return nextResponse();
+    },
+  );
+
+  expect(await sendMutation("/dashboard/resolve", { action: "observe" })).toMatchObject({
+    outcome: "ok",
+    status: 200,
+    data: { result: "ok", csrf: "tok-1" },
+  });
+  expect(headersSeen[0].Accept).toBe("application/json");
+
+  nextResponse = () => new Response("", { status: 409 });
+  expect(
+    await sendMutation("/dashboard/resolve", { action: "observe" }, { staleStatuses: [409] }),
+  ).toMatchObject({ outcome: "stale", status: 409 });
+
+  nextResponse = () =>
+    Response.json({ error: "stale csrf", code: "csrf_mismatch" }, { status: 403 });
+  expect(await sendMutation("/dashboard/worker", { action: "pause" })).toMatchObject({
+    outcome: "csrf_mismatch",
+    status: 403,
+  });
+
+  nextResponse = () =>
+    Response.json({ error: "Sesión vencida.", code: "session_expired" }, { status: 401 });
+  expect(await sendMutation("/dashboard/worker", { action: "pause" })).toMatchObject({
+    outcome: "session_expired",
+    status: 401,
+  });
+
+  nextResponse = () => Promise.reject(new Error("offline"));
+  expect(await sendMutation("/dashboard/worker", { action: "pause" })).toMatchObject({
+    outcome: "network_error",
+    status: 0,
+  });
+});
+
+test("resolutionDialog restores Cancelar and eligible controls after stale and network errors while preserving consent gating", async () => {
+  const source = uiText("panel.js");
+  const helpers = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const makeNode = (tag: string, className = "", text = "") => {
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: text,
+      disabled: false,
+      checked: false,
+      isConnected: true,
+      children: [] as any[],
+      attrs: new Map<string, string>(),
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      },
+      append(...items: any[]) {
+        for (const item of items) {
+          if (typeof item === "string") this.textContent += item;
+          else if (item) this.children.push(item);
+        }
+      },
+      querySelectorAll(sel: string) {
+        const tags = sel.split(",").map((s) => s.trim().toUpperCase());
+        const out: any[] = [];
+        const walk = (n: any) => {
+          for (const c of n.children || []) {
+            if (tags.includes(c.tagName)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  };
+  let shownPanel: any = null;
+  let nextResponse: () => Promise<Response> = async () => new Response("", { status: 409 });
+
+  const { resolutionDialog } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "link",
+    "icon",
+    "notice",
+    "refresh",
+    "showDetail",
+    `${helpers}
+    ${uiText("resolution.js")}
+    return { resolutionDialog };`,
+  )(
+    { csrf: "tok-0" },
+    { querySelectorAll: () => [] },
+    { reload: () => {}, replace: () => {} },
+    () => nextResponse(),
+    () => ({ open: true, close: () => {} }),
+    (tag: string, cls = "", ...kids: any[]) => {
+      const n = makeNode(tag, cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("div", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("span", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls: string, label: string, onclick: () => any, ...kids: any[]) => {
+      const n = makeNode("button", cls);
+      n.ariaLabel = label;
+      n.onclick = onclick;
+      n.append(...kids);
+      return n;
+    },
+    () => makeNode("a"),
+    () => makeNode("svg"),
+    () => {},
+    async () => {},
+    (_title: string, panel: any) => {
+      shownPanel = panel;
+    },
+  );
+
+  const pr = {
+    repo,
+    num: 42,
+    sha: "a".repeat(40),
+    title: "Fix",
+    resolution: { status: "blocked", batch: "b1", astra: "", stopped: false },
+  };
+
+  // Consent-gated Astra dialog: unchecked submit stays disabled, Cancelar re-enables after stale
+  resolutionDialog(pr, "astra");
+  const controls = shownPanel.querySelectorAll("button,input");
+  const consent = controls.find((c: any) => c.tagName === "INPUT");
+  const cancel = controls.find((c: any) => c.ariaLabel === "Cancelar");
+  const submit = controls.find((c: any) => c.ariaLabel === "Encolar con Astra");
+  expect(submit.disabled).toBeTrue();
+  expect(cancel.disabled).toBeFalse();
+
+  // Trigger stale (409) while consent is unchecked -> submit stays disabled, Cancelar re-enables
+  await submit.onclick();
+  expect(cancel.disabled).toBeFalse();
+  expect(consent.disabled).toBeFalse();
+  expect(submit.disabled).toBeTrue();
+
+  // Check consent -> submit enables; trigger network error -> all 3 restore to enabled
+  consent.checked = true;
+  consent.onchange();
+  expect(submit.disabled).toBeFalse();
+  nextResponse = () => Promise.reject(new Error("network"));
+  await submit.onclick();
+  expect(cancel.disabled).toBeFalse();
+  expect(consent.disabled).toBeFalse();
+  expect(submit.disabled).toBeFalse();
+});
+
+test("ciRetryButton restores label and enabled state and renders errors in a separate live region", async () => {
+  const source = uiText("panel.js");
+  const ciSlice = source.slice(
+    source.indexOf("function ciRetryButton("),
+    source.indexOf("function batchLink("),
+  );
+  const helpers = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const makeNode = (tag: string, className = "") => {
+    const node: any = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: "",
+      disabled: false,
+      isConnected: true,
+      children: [] as any[],
+      attrs: new Map<string, string>(),
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      },
+      append(...items: any[]) {
+        for (const item of items) {
+          if (typeof item === "string") this.textContent += item;
+          else if (item) this.children.push(item);
+        }
+      },
+    };
+    return node;
+  };
+  let nextResponse: () => Promise<Response> = async () => new Response("", { status: 409 });
+
+  const { ciRetryButton } = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "icon",
+    "notice",
+    "refresh",
+    `${helpers}
+    ${ciSlice}
+    return { ciRetryButton };`,
+  )(
+    { csrf: "tok-0" },
+    { querySelectorAll: () => [] },
+    { reload: () => {}, replace: () => {} },
+    () => nextResponse(),
+    () => ({ open: true, close: () => {} }),
+    (tag: string, cls = "", ...kids: any[]) => {
+      const n = makeNode(tag, cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("div", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls = "", ...kids: any[]) => {
+      const n = makeNode("span", cls);
+      n.append(...kids);
+      return n;
+    },
+    (cls: string, label: string, onclick: () => any, ...kids: any[]) => {
+      const n = makeNode("button", cls);
+      n.ariaLabel = label;
+      n.onclick = onclick;
+      n.append(...kids);
+      return n;
+    },
+    () => makeNode("svg"),
+    () => {},
+    async () => {},
+  );
+
+  const container = ciRetryButton({ id: "b1", pr: 7, retryHead: "a".repeat(40) });
+  const sendBtn = container.children[0];
+  const labelNode = sendBtn.children[1];
+  const alertEl = container.children[1];
+  expect(alertEl.attrs.get("role")).toBe("status");
+  expect(labelNode.textContent).toBe("Reintentar CI");
+
+  // 1. Stale (409)
+  await sendBtn.onclick();
+  expect(sendBtn.disabled).toBeFalse();
+  expect(labelNode.textContent).toBe("Reintentar CI");
+  expect(alertEl.textContent).toContain("El lote cambió");
+
+  // 2. Refused
+  nextResponse = async () => Response.json({ result: "refused", csrf: "tok-1" });
+  await sendBtn.onclick();
+  expect(sendBtn.disabled).toBeFalse();
+  expect(labelNode.textContent).toBe("Reintentar CI");
+  expect(alertEl.textContent).toContain("GitHub rechazó el pedido");
+
+  // 3. Network error (catch)
+  nextResponse = () => Promise.reject(new Error("timeout"));
+  await sendBtn.onclick();
+  expect(sendBtn.disabled).toBeFalse();
+  expect(labelNode.textContent).toBe("Reintentar CI");
+  expect(alertEl.textContent).toContain("Sin confirmación");
+});
+
+test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /dashboard/release via /dashboard/data", async () => {
+  const source = uiText("panel.js");
+  const helpers = source.slice(
+    source.indexOf("function updateCsrf("),
+    source.indexOf("function mergeAction("),
+  );
+  const submitSlice = source.slice(
+    source.indexOf("function workerFeedback("),
+    source.indexOf("let lastPayload ="),
+  );
+  const csrfInputs = [{ value: "stale-csrf" }];
+  const notices: { message: string; bad: boolean }[] = [];
+  const warningEl = { textContent: "" };
+  const modalEl = { open: true, close: () => (modalEl.open = false) };
+  const detailEl = { open: true };
+  let healthFeedback: any = null;
+  let restoredRepo = "";
+  let freshCsrf = "fresh-csrf-1";
+  const postedCsrfs: string[] = [];
+
+  const env = new Function(
+    "data",
+    "document",
+    "location",
+    "fetch",
+    "FormData",
+    "$",
+    "notice",
+    "display",
+    "healthDetail",
+    "restoreReleaseTarget",
+    "loopPanel",
+    `
+    let lastPayload = JSON.stringify(data);
+    let pendingRefresh = false;
+    let detailDialog = 0;
+    ${helpers}
+    ${submitSlice}
+    return { submitMutation, getData: () => data };
+    `,
+  )(
+    { csrf: "stale-csrf", quota: { revision: 0, paused: false } },
+    { querySelectorAll: () => csrfInputs },
+    { replace: () => {}, reload: () => {} },
+    async (url: string, init?: { method?: string; body?: URLSearchParams }) => {
+      if (url === "/dashboard/data") {
+        return Response.json({ csrf: freshCsrf, quota: { revision: 0, paused: false } });
+      }
+      const sent = init?.body?.get("csrf") ?? "";
+      postedCsrfs.push(sent);
+      if (sent !== freshCsrf) {
+        return Response.json(
+          { error: "La sesión cambió.", code: "csrf_mismatch" },
+          { status: 403 },
+        );
+      }
+      if (url === "/dashboard/worker") {
+        return Response.json({
+          result: "save",
+          snapshot: { csrf: freshCsrf, quota: { revision: 1, paused: false } },
+        });
+      }
+      return Response.json({
+        result: "queued",
+        snapshot: { csrf: freshCsrf, quota: { revision: 1, paused: false } },
+      });
+    },
+    class FakeFormData {
+      private entries: [string, string][];
+      constructor(form: { fields: () => [string, string][] }) {
+        this.entries = form.fields();
+      }
+      [Symbol.iterator]() {
+        return this.entries[Symbol.iterator]();
+      }
+    },
+    (id: string) => (id === "modal" ? modalEl : id === "detail" ? detailEl : warningEl),
+    (message: string, bad = false) => notices.push({ message, bad }),
+    () => {},
+    ({ feedback }: { feedback: { message: string; bad: boolean } }) => {
+      healthFeedback = feedback;
+    },
+    (r: string) => {
+      restoredRepo = r;
+    },
+    { invalidate: () => {} },
+  );
+
+  // 1. /dashboard/worker hits 403 csrf_mismatch -> fetches /dashboard/data -> updates data.csrf -> next submit succeeds
+  const workerBtn = { disabled: false };
+  const workerForm = {
+    dataset: {} as Record<string, string>,
+    isConnected: true,
+    getAttribute: () => "/dashboard/worker",
+    querySelectorAll: () => [workerBtn],
+    fields: (): [string, string][] => [
+      ["action", "save"],
+      ["revision", "0"],
+      ["csrf", csrfInputs[0].value],
+    ],
+  };
+  await env.submitMutation(workerForm, workerBtn, "worker");
+  expect(env.getData().csrf).toBe("fresh-csrf-1");
+  expect(csrfInputs[0].value).toBe("fresh-csrf-1");
+  expect(workerBtn.disabled).toBeFalse();
+  expect(healthFeedback?.bad).toBeTrue();
+
+  await env.submitMutation(workerForm, workerBtn, "worker");
+  expect(postedCsrfs).toEqual(["stale-csrf", "fresh-csrf-1"]);
+  expect(env.getData().quota.revision).toBe(1);
+
+  // 2. /dashboard/release hits 403 csrf_mismatch -> fetches /dashboard/data -> updates data.csrf -> next submit succeeds
+  freshCsrf = "fresh-csrf-2";
+  const releaseBtn = { disabled: false };
+  const releaseForm = {
+    dataset: {} as Record<string, string>,
+    isConnected: true,
+    getAttribute: () => "/dashboard/release",
+    querySelectorAll: () => [releaseBtn],
+    fields: (): [string, string][] => [
+      ["repo", repo],
+      ["confirm", repo],
+      ["csrf", csrfInputs[0].value],
+    ],
+  };
+  await env.submitMutation(releaseForm, releaseBtn, "release");
+  expect(env.getData().csrf).toBe("fresh-csrf-2");
+  expect(csrfInputs[0].value).toBe("fresh-csrf-2");
+  expect(restoredRepo).toBe(repo);
+  expect(warningEl.textContent).toContain("La sesión se actualizó");
+
+  await env.submitMutation(releaseForm, releaseBtn, "release");
+  expect(postedCsrfs).toEqual(["stale-csrf", "fresh-csrf-1", "fresh-csrf-1", "fresh-csrf-2"]);
+  expect(modalEl.open).toBeFalse();
+  expect(notices.at(-1)?.bad).toBeFalse();
 });

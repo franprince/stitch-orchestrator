@@ -8,18 +8,18 @@ import type { ReviewControls } from "./quota";
 import { oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
 
-export type OrchestratorReviewReceipt = {
+type OrchestratorReviewReceipt = {
   sha: string;
   comment_id: number | null;
   requested: number;
 };
 
-export type OrchestratorReviewReceipts = {
+type OrchestratorReviewReceipts = {
   exact: Map<string, OrchestratorReviewReceipt>;
   latest: Map<number, OrchestratorReviewReceipt>;
 };
 
-export type OrchestratorActionContext = {
+type OrchestratorActionContext = {
   receipts?: OrchestratorReviewReceipts;
   paused?: boolean;
 };

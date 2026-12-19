@@ -2,8 +2,21 @@ import type { BlockResolutions } from "./block-resolution";
 import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
+import {
+  canUnblock,
+  discardedSource,
+  fixingCI,
+  hasCodex,
+  matchesRevision,
+  openPR,
+  prStateCode,
+  verdictKey,
+} from "./ui/classification";
+import type { RecoveryEligibility } from "./worker";
 
-export type ReviewAction = {
+export { canUnblock, discardedSource, openPR, prStateCode };
+
+type ReviewAction = {
   kind?: "codex";
   status: string;
   error?: string | null;
@@ -18,7 +31,7 @@ export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   canMerge?: boolean;
   processing?: Processing;
 };
-export type ProcessingCounts = {
+type ProcessingCounts = {
   "": number;
   eligible: number;
   active: number;
@@ -28,8 +41,9 @@ export type ProcessingCounts = {
 };
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   retryHead?: string;
+  recoveryEligibility?: RecoveryEligibility;
 };
-export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
+type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   title?: string;
   currentSha?: string;
   conflict?: boolean;
@@ -40,27 +54,27 @@ export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
   items: EnrichedBatchItem[];
   totalItems?: number;
 };
-export type SummaryCounts = {
+type SummaryCounts = {
   open: number;
   unassigned: number;
   integrated: number;
   onHold: number;
   integratedBatches: number;
 };
-export type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
-export type CategoryChart = {
+type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
+type CategoryChart = {
   total: number;
   counts: number[];
 };
-export type RepoCharts = Record<CategoryKey, CategoryChart>;
-export type BatchLinkStub = {
+type RepoCharts = Record<CategoryKey, CategoryChart>;
+type BatchLinkStub = {
   id: string;
   pr?: number;
 };
 
-export const DEFAULT_BATCH_PAGE_SIZE = 6;
-export const DEFAULT_PR_PAGE_SIZE = 10;
-export const MAX_PAGE_SIZE = 50;
+const DEFAULT_BATCH_PAGE_SIZE = 6;
+const DEFAULT_PR_PAGE_SIZE = 10;
+const MAX_PAGE_SIZE = 50;
 
 const ACTIVE_STATES = new Set(["awaiting", "checking", "merging", "closing"]);
 const CATEGORIES: CategoryKey[] = ["open", "reviewed", "modified", "rejected"];
@@ -68,48 +82,32 @@ const DAY_FORMAT = new Intl.DateTimeFormat("en-CA", {
   timeZone: "America/Argentina/Buenos_Aires",
 });
 
-const prKey = (repo: string, num: number) => repo + "/" + num;
-const matchesRevision = (item: { sha: string; finalSha?: string }, sha: string) =>
-  item.sha === sha || Boolean(item.finalSha && item.finalSha === sha);
+export function dayKey(now = Date.now()): string {
+  return DAY_FORMAT.format(now);
+}
 
-export function parsePage(raw: string | null): number {
+const prKey = (repo: string, num: number) => repo + "/" + num;
+
+function parsePage(raw: string | null): number {
   if (!raw || !/^\d+$/.test(raw)) return 0;
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
-export function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
+function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
   if (!raw || !/^\d+$/.test(raw)) return fallback;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 1) return fallback;
   return Math.min(n, max);
 }
 
-export function openPR(r: ClassifiedRow): boolean {
-  return r.state === "OPEN" && !r.integrated;
-}
-
-export function discardedSource(batch: BaseBatchSummary | undefined, pr: number): boolean {
-  return Boolean(batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded"));
-}
-
-export function canUnblock(r: ClassifiedRow): boolean {
-  if (!openPR(r)) return false;
-  if (r.conflict) {
-    return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result ?? "");
-  }
-  if (r.reviewAction?.kind === "codex") return r.reviewAction.status === "ready";
-  if (r.resolution?.status === "manual") {
-    return !r.resolution.stopped && !r.resolution.astra;
-  }
-  return r.resolution?.status === "blocked" && !r.resolution.stopped;
-}
-
-export function prStateCode(r: ClassifiedRow): "merged" | "closed" | "conflict" | "draft" | "open" {
-  if (r.integrated) return "merged";
-  if (r.state !== "OPEN") return "closed";
-  if (r.conflict) return "conflict";
-  return r.draft ? "draft" : "open";
+export function isExcludedDiscardedClosedPR(
+  r: ClassifiedRow,
+  byBatch: ReadonlyMap<string, BaseBatchSummary>,
+): boolean {
+  return (
+    r.state === "CLOSED" && discardedSource(r.batchId ? byBatch.get(r.batchId) : undefined, r.num)
+  );
 }
 
 function matchesCategory(r: ClassifiedRow, category: string): boolean {
@@ -144,54 +142,6 @@ export function latestBatches(
       );
   }
   return rows;
-}
-
-function fixingCI(b: BaseBatchSummary | BatchSummary | undefined): boolean {
-  return (
-    b?.state === "awaiting" &&
-    Boolean(b.previous_pr || b.review?.reasons.includes("source-ci-failure"))
-  );
-}
-
-function hasCodex(
-  item: { codexReview?: string; reviewAction?: { status?: string } } | undefined,
-): boolean {
-  return Boolean(item?.codexReview || item?.reviewAction?.status === "sent");
-}
-
-function verdictKey(
-  b: BaseBatchSummary | BatchSummary | undefined,
-  item:
-    | {
-        repo?: string;
-        codexReview?: string;
-        primary?: { verdict?: string };
-      }
-    | undefined,
-  enabledRepos?: ReadonlySet<string>,
-): string {
-  if (b?.astra === "manual") return "manual";
-  if (!b && item?.codexReview === "RUNNING") return "pending";
-  if (
-    !b &&
-    item?.repo &&
-    enabledRepos &&
-    !enabledRepos.has(item.repo) &&
-    (item.codexReview === "CLEAN" || item.codexReview === "APPROVED")
-  )
-    return "ok";
-  if (fixingCI(b)) return "fixing";
-  if (
-    b?.state === "retryQueued" ||
-    b?.reason?.code === "ci_failed_twice" ||
-    b?.message === "CI failed twice" ||
-    b?.message?.startsWith("CI failed twice · ")
-  )
-    return "failed";
-  if ((b?.cli || b?.cloud) && item) {
-    return item.primary?.verdict || (b.state === "awaiting" ? "pending" : "unknown");
-  }
-  return b?.verdict || "unknown";
 }
 
 function matchesReview(
@@ -232,7 +182,19 @@ export function indexRows(rows: ClassifiedRow[]) {
   return byPR;
 }
 
-export function enrichBatch(
+export function indexBatches(batches: BaseBatchSummary[]) {
+  const byBatch = new Map<string, BaseBatchSummary>();
+  for (const b of batches) byBatch.set(b.id, b);
+  return byBatch;
+}
+
+type QueryIndexes = {
+  byPR?: Map<string, ClassifiedRow>;
+  byBatch?: Map<string, BaseBatchSummary>;
+  latest?: Array<BaseBatchSummary & { totalItems?: number }>;
+};
+
+function enrichBatch(
   batch: BaseBatchSummary & { totalItems?: number },
   byPR: Map<string, ClassifiedRow>,
   includeDetail = false,
@@ -260,6 +222,7 @@ export function computeSummary(
   repos: Repo[],
   rows: ClassifiedRow[],
   batches: BaseBatchSummary[],
+  latest?: Array<BaseBatchSummary & { totalItems?: number }>,
 ): Record<string, SummaryCounts> {
   const empty = (): SummaryCounts => ({
     open: 0,
@@ -281,7 +244,7 @@ export function computeSummary(
       if (r.integrated) bucket.integrated++;
     }
   }
-  for (const b of latestBatches(batches)) {
+  for (const b of latest ?? latestBatches(batches)) {
     const targets = [result[""], result[b.repo]].filter(Boolean);
     for (const bucket of targets) {
       if (b.state === "hold") bucket.onHold++;
@@ -294,6 +257,7 @@ export function computeSummary(
 export function computeProcessingCounts(
   repos: Repo[],
   rows: ClassifiedRow[],
+  batches: BaseBatchSummary[] = [],
 ): Record<string, ProcessingCounts> {
   const empty = (): ProcessingCounts => ({
     "": 0,
@@ -305,9 +269,11 @@ export function computeProcessingCounts(
   });
   const result: Record<string, ProcessingCounts> = { "": empty() };
   for (const repo of repos) result[repo] = empty();
+  const byBatch = new Map<string, BaseBatchSummary>();
+  for (const b of batches) byBatch.set(b.id, b);
 
   for (const r of rows) {
-    if (r.integrated) continue;
+    if (r.integrated || isExcludedDiscardedClosedPR(r, byBatch)) continue;
     const targets = [result[""], result[r.repo]].filter(Boolean);
     const status = r.processing?.status;
     for (const bucket of targets) {
@@ -371,8 +337,9 @@ export function queryBatches(
   rows: ClassifiedRow[],
   params: URLSearchParams,
   stopped: readonly string[] = [],
+  indexes?: Pick<QueryIndexes, "byPR" | "latest">,
 ) {
-  const byPR = indexRows(rows);
+  const byPR = indexes?.byPR ?? indexRows(rows);
   const isStopped = (r: string) => stopped.includes("*") || stopped.includes(r);
   const repo = params.get("repo") ?? "";
   const stage = params.get("stage") ?? "";
@@ -392,7 +359,7 @@ export function queryBatches(
     stage === "superseded" ||
     stage === "discarded" ||
     (query.length >= 7 && batches.some((b) => b.id.startsWith(query)));
-  const source = historyMode ? batches : latestBatches(batches);
+  const source = historyMode ? batches : (indexes?.latest ?? latestBatches(batches));
 
   const matchesBatch = (b: BaseBatchSummary & { totalItems?: number }) => {
     if (repo && b.repo !== repo) return false;
@@ -477,9 +444,9 @@ export function queryPRs(
   params: URLSearchParams,
   enabledRepos?: ReadonlySet<string>,
   batchRepos?: readonly string[],
+  indexes?: Pick<QueryIndexes, "byPR" | "byBatch">,
 ) {
-  const byBatch = new Map<string, BaseBatchSummary>();
-  for (const b of batches) byBatch.set(b.id, b);
+  const byBatch = indexes?.byBatch ?? indexBatches(batches);
 
   const repo = params.get("repo") ?? "";
   const category = params.get("category") ?? "";
@@ -559,21 +526,16 @@ export function queryPRs(
   }
   const hideDiscardedParam = params.get("hideDiscarded") ?? "";
   const hideDiscarded = hideDiscardedParam === "1" || hideDiscardedParam === "true";
-  const showClosed = !hideDiscarded || processing === "closed" || state === "closed";
-  const visibleUnmerged = showClosed
-    ? unmerged
-    : unmerged.filter(
-        (r) =>
-          r.state !== "CLOSED" ||
-          !discardedSource(r.batchId ? byBatch.get(r.batchId) : undefined, r.num),
-      );
+  const visibleUnmerged =
+    hideDiscarded && processing !== "closed" && state !== "closed"
+      ? unmerged.filter((r) => !isExcludedDiscardedClosedPR(r, byBatch))
+      : unmerged;
   const unmergedTotal = visibleUnmerged.length;
   const integratedTotal = merged.length;
 
   const isIntegratedList = integratedParam === "1" || integratedParam === "true";
   const isUnmergedList = integratedParam === "0" || integratedParam === "false";
   const scoped = isIntegratedList ? merged : isUnmergedList ? visibleUnmerged : filtered;
-  const countBase = isIntegratedList ? merged : isUnmergedList ? unmerged : filtered;
 
   const processingCounts: ProcessingCounts = {
     "": scoped.length,
@@ -583,7 +545,7 @@ export function queryPRs(
     manual: 0,
     closed: 0,
   };
-  for (const r of countBase) {
+  for (const r of scoped) {
     const status = r.processing?.status;
     if (status && status in processingCounts) processingCounts[status]++;
   }
@@ -600,7 +562,7 @@ export function queryPRs(
   const start = page * pageSize;
   const items = results.slice(start, start + pageSize);
 
-  const byPR = indexRows(rows);
+  const byPR = indexes?.byPR ?? indexRows(rows);
   const linkedBatches: Record<string, BatchSummary> = {};
   for (const r of items) {
     if (r.batchId && !linkedBatches[r.batchId]) {
@@ -628,15 +590,19 @@ function linkStub(b: BaseBatchSummary | undefined): BatchLinkStub | undefined {
   return b.pr !== undefined ? { id: b.id, pr: b.pr } : { id: b.id };
 }
 
-export function batchDetailData(id: string, batches: BaseBatchSummary[], rows: ClassifiedRow[]) {
-  const byBatch = new Map<string, BaseBatchSummary>();
-  for (const b of batches) byBatch.set(b.id, b);
+export function batchDetailData(
+  id: string,
+  batches: BaseBatchSummary[],
+  rows: ClassifiedRow[],
+  indexes?: Pick<QueryIndexes, "byPR" | "byBatch">,
+) {
+  const byBatch = indexes?.byBatch ?? indexBatches(batches);
 
   const target = byBatch.get(id);
   if (!target) return null;
 
   const index = batches.findIndex((a) => a.id === id);
-  const byPR = indexRows(rows);
+  const byPR = indexes?.byPR ?? indexRows(rows);
   const batch = enrichBatch(target, byPR, true);
   const parent = target.isolatedFrom ? linkStub(byBatch.get(target.isolatedFrom)) : undefined;
   const previous = target.previous_pr
@@ -682,12 +648,19 @@ export function prDetailData(
   num: number,
   rows: ClassifiedRow[],
   batches: BaseBatchSummary[],
+  indexes?: Pick<QueryIndexes, "byPR" | "byBatch">,
 ) {
-  const pr = rows.find((r) => r.repo === repo && r.num === num);
+  const pr = indexes?.byPR
+    ? indexes.byPR.get(prKey(repo, num))
+    : rows.find((r) => r.repo === repo && r.num === num);
   if (!pr) return null;
 
-  const byPR = indexRows(rows);
-  const currentBatch = pr.batchId ? batches.find((b) => b.id === pr.batchId) : undefined;
+  const byPR = indexes?.byPR ?? indexRows(rows);
+  const currentBatch = pr.batchId
+    ? indexes?.byBatch
+      ? indexes.byBatch.get(pr.batchId)
+      : batches.find((b) => b.id === pr.batchId)
+    : undefined;
   const history: Array<{
     id: string;
     pr?: number;
