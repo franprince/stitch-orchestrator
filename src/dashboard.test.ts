@@ -2208,6 +2208,45 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
   expect(panel.loops.view().projects[0].paused).toBeTrue();
 });
 
+test("dashboard preserves dialog focus, dialog ARIA semantics, stable scrollbars, and mobile layout rules", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+
+  // Static modal triggers expose aria-haspopup="dialog"
+  expect(page).toContain('id="worker" aria-haspopup="dialog"');
+  expect(page).toContain('id="new" aria-haspopup="dialog"');
+  expect(page).toContain('id="loop-settings" aria-haspopup="dialog"');
+  const helpButtons = page.match(/<button[^>]*data-help[^>]*>/g) ?? [];
+  expect(helpButtons.length).toBeGreaterThanOrEqual(3);
+  for (const tag of helpButtons) {
+    expect(tag).toContain('aria-haspopup="dialog"');
+  }
+
+  // Dynamic modal triggers and showDetail focus handling
+  const script = page.match(/<script nonce="[^"]+">([\s\S]*)<\/script>/)![1];
+  expect(script).toContain('association.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain('more.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain('help.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain('row.setAttribute("aria-haspopup", "dialog")');
+  expect(script).toContain("heading.tabIndex = -1");
+  expect(script).toContain("heading.focus({ preventScroll: true })");
+
+  // Desktop scrollbar stability and expandable batch-map source rows
+  const style = page.match(/<style>([\s\S]*?)<\/style>/)![1];
+  expect(style).toMatch(/:root\s*\{[^}]*scrollbar-gutter:\s*stable/);
+  expect(style).toContain("grid-auto-rows: minmax(86px, 1fr)");
+  expect(style).toMatch(/\.map-track \.join\s*\{[^}]*align-self:\s*stretch/);
+
+  // Mobile tap targets >= 24px and visible sync stamp / loose-count / header help
+  expect(style).not.toMatch(/\.more\s*\{\s*width:\s*(?:1\d|2[0-3])px/);
+  expect(style).not.toMatch(/\.toolbar \.quiet\s*\{\s*width:\s*(?:1\d|2[0-3])px/);
+  expect(style).not.toContain(".overview #stamp");
+  expect(style).not.toMatch(/\.account \.quiet\s*\{\s*display:\s*none/);
+  expect(style).not.toMatch(/#loose-count\s*\{\s*display:\s*none/);
+  expect(style).toMatch(/\.sources,\s*\.map-sources\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+});
+
 test("changing a selector requires login, same origin, current CSRF and revision; preview is read-only", async () => {
   const env: Record<string, string> = {
     NIHONGO_RENSHUU_REVIEW_MODE: "github",

@@ -132,7 +132,7 @@ kbd { padding-inline: 5px; font-size: 11px; line-height: 16px; border: 1px solid
   --rail: minmax(0, 1fr) 5.8% 106px 7% 104px 7% 106px;
   grid-template-columns: minmax(170px, .94fr) minmax(0, 3.65fr) 117px 24px;
 }
-.pr-row { grid-template-columns: minmax(0,1fr) 118px 322px 158px 88px 22px; min-height: 80px; column-gap: 16px }
+.pr-row { grid-template-columns: minmax(0,1fr) 118px 322px 158px 88px 24px; min-height: 80px; column-gap: 16px }
 .columns {
   padding-block: 10px; min-height: auto; background: #13141e; color: var(--muted); font-size: 12px; font-weight: 510;
 }
@@ -482,11 +482,11 @@ dialog .pink { color: var(--pink) }
 @media (max-width: 1210px) {
   .batch-row, .batch-row.columns {
     --rail: minmax(0,1fr) 5.2% 100px 5.7% 93px 5.7% 96px;
-    grid-template-columns: 168px minmax(0,1fr) 105px 20px;
+    grid-template-columns: 168px minmax(0,1fr) 105px 24px;
     column-gap: 13px;
   }
   .project { gap: 8px }
-  .pr-row { column-gap: 10px; grid-template-columns: minmax(0,1fr) 116px 295px 135px 80px 21px }
+  .pr-row { column-gap: 10px; grid-template-columns: minmax(0,1fr) 116px 295px 135px 80px 24px }
   .pr-review { gap: 4px }
   .batch-row .source { padding-inline: 6px; gap: 5px }
   .batch-row .source .level { font-size: 10px; padding-inline: 4px }
@@ -503,9 +503,8 @@ dialog .pink { color: var(--pink) }
 @media (max-width: 1100px) {
   #summary { flex-direction: column; align-items: start; gap: 0 }
   #summary > div + div { border-left: none; padding-left: 0 }
-  .overview .intro { gap: 12px }
-  .overview #refresh { padding: 5px; flex: none }
-  .overview #stamp { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden }
+  .overview .intro { gap: 6px 12px }
+  .overview #refresh { padding: 4px 0; min-height: 24px; max-width: 100%; text-align: left }
   .batch-row.columns { display: none }
   .batch-row { --rail: minmax(0,1fr) 5% 106px 6% 104px 6% 106px; grid-template-columns: 1fr auto 24px; gap: 14px; padding-block: 18px }
   .pipeline { grid-column: 1/-1; grid-row: 2 }
@@ -561,7 +560,6 @@ dialog .pink { color: var(--pink) }
   .tools summary { padding: 0 9px }
   .search { width: 168px; gap: 6px }
   #worker { font-size: 12px }
-  .account .quiet { display: none }
   .actions .btn { padding: 0 11px; font-size: 13px }
   .metric { padding: 14px }
   .metric .tile { width: 26px; height: 26px; border-radius: 7px }
@@ -575,7 +573,7 @@ dialog .pink { color: var(--pink) }
   #summary button { padding-block: 4px }
   :root { --gap: 14px; --pad: 16px }
   .top .wrap { flex-wrap: wrap; height: auto; gap: 0; padding-top: 13px }
-  .account .demo, .account .quiet { display: inline-flex }
+  .account .demo { display: inline-flex }
   #worker::after { display: none }
   nav { order: 1; height: 49px; width: 100%; justify-content: space-between; gap: 8px; padding-inline: 2px; margin-top: 5px }
   nav a { gap: 6px }
@@ -594,7 +592,7 @@ dialog .pink { color: var(--pink) }
   .search { width: auto; flex: auto }
   .batch-row, .pr-row { gap: 10px }
   .pr-row.columns { display: none }
-  .pr-row { grid-template-columns: minmax(0,1fr) auto 21px; row-gap: 8px; font-size: 12px }
+  .pr-row { grid-template-columns: minmax(0,1fr) auto 24px; row-gap: 8px; font-size: 12px }
   .pr-row .pr-info a { font-size: 13px }
   .pr-row .pr-info span { font-size: 11px }
   .pr-row .pr-review { margin-left: 0; gap: 12px; grid-area: 2 / 1 / auto / -1 }
@@ -612,12 +610,12 @@ dialog .pink { color: var(--pink) }
   .pixel-rocket { width: 82px; top: 50%; right: 12% }
 }
 @media (max-width: 680px) {
-  .batch-row { grid-template-columns: minmax(0,1fr) auto 19px; padding: 16px var(--pad); row-gap: 14px }
+  .batch-row { grid-template-columns: minmax(0,1fr) auto 24px; padding: 16px var(--pad); row-gap: 14px }
   .outcome { display: grid; justify-items: end; gap: 3px }
   .outcome time { font-size: 11px }
   .batch-row .project-info { display: grid; gap: 2px }
   .batch-row .project-info strong { font-size: 13px }
-  .more { width: 22px }
+  .more { width: 24px; min-width: 24px; min-height: 24px }
   .pipeline { grid-template-columns: 31% 5% 28% 5% 31% }
   .pipeline { --thread: #9274d4 }
   .sources, .map-sources {
@@ -646,13 +644,12 @@ dialog .pink { color: var(--pink) }
   .top .brand span { display: none }
 }
 @media (max-width: 540px) {
-  .overview .intro { flex-wrap: nowrap; gap: 4px }
-  .overview #refresh { margin-left: auto }
+  .overview .intro { flex-direction: column; align-items: flex-start; gap: 6px }
+  .overview #refresh { margin-left: 0 }
   .hero.overview { gap: 9px; padding-block: 0 }
   #worker .antenna { width: 26px }
   #worker { gap: 4px; white-space: normal; line-height: 1.24 }
   .account { gap: 8px }
-  .account .quiet { display: none }
   :root { --gap: 12px; --pad: 14px }
   .wrap { width: calc(100% - 28px) }
   .brand .mark { width: 27px; margin-right: 7px }
@@ -678,7 +675,7 @@ dialog .pink { color: var(--pink) }
   .toolbar { gap: 12px; align-items: center; padding: 14px var(--pad) }
   .toolbar > .flex:first-child { gap: 0 }
   .toolbar h2 { font-size: 16px }
-  .toolbar .quiet { width: 23px }
+  .toolbar .quiet { width: 24px; min-width: 24px; min-height: 24px }
   .switch { height: 32px; padding: 2px; font-size: 12px }
   .switch button { padding: 0 8px }
   #loose-count, #pr-lists span { margin-left: 0; font-size: 10px; padding: 1px 4px }
@@ -723,7 +720,7 @@ dialog .pink { color: var(--pink) }
   .wrap { width: calc(100% - 20px) }
   .account { gap: 7px }
   .actions .btn { padding-inline: 7px; gap: 4px; font-size: 11px }
-  .toolbar .quiet, #loose-count { display: none }
+  .switch button { padding-inline: 5px }
   #refresh { font-size: 11px }
   #worker { gap: 6px; font-size: 11px }
   .toolbar h2 { font-size: 14px }
