@@ -656,10 +656,10 @@ export class Dashboard {
     if (path === "/dashboard/loops") {
       if (!this.loops) return respond("", 503);
       const loops = this.loops;
-      const result = loops.change(form);
-      return actionResponse(session, headers, result, {
+      const change = loops.mutate(form);
+      return actionResponse(session, headers, change.result, {
         rotate: true,
-        body: () => ({ result, board: loops.view() }),
+        body: () => ({ result: change.result, board: change.board }),
       });
     }
     if (path === "/dashboard/logout") {
