@@ -221,7 +221,7 @@ async function deliverContext(
   else throw Error("Stitch contexts " + status);
 }
 
-export type SweepFeedbackOptions = {
+type SweepFeedbackOptions = {
   request?: typeof fetch;
   stopped?: (repo: string) => boolean;
   now?: number;

@@ -90,7 +90,7 @@ export type HistoryIndex = {
   byId: Map<string, Batch>;
 };
 
-export type ReviewRequestEntry = {
+type ReviewRequestEntry = {
   error: string | null;
   astraBatch: string | null;
 };

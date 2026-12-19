@@ -37,7 +37,7 @@ type Release = {
   ciUrl?: string;
   reason?: ReleaseReason;
 };
-export type MonitorResult = {
+type MonitorResult = {
   state: "monitoring" | "done" | "failed" | "blocked";
   detail?: string;
   runUrl?: string;

@@ -70,7 +70,6 @@
           "selection",
           "sourceLabel",
           "span",
-          "stages",
           "verdictKey",
           "verdicts"
         ]
@@ -177,19 +176,15 @@
           "$",
           "batchDetail",
           "button",
-          "byBatch",
-          "data",
           "div",
           "el",
           "icon",
-          "key",
           "link",
           "modelLabel",
           "notice",
           "refresh",
           "showDetail",
           "span",
-          "updateCsrf",
           "verdictLabel",
           "postForm"
         ]
@@ -208,7 +203,6 @@
         "globals": [
           "$",
           "button",
-          "data",
           "displayList",
           "div",
           "el",
@@ -220,7 +214,6 @@
           "reviewModels",
           "showDetail",
           "span",
-          "updateCsrf",
           "postForm"
         ]
       },
@@ -240,17 +233,14 @@
           "button",
           "conflictModelSelect",
           "conflictPreview",
-          "data",
           "div",
           "el",
           "icon",
-          "key",
           "link",
           "refresh",
           "reviewModels",
           "showDetail",
           "span",
-          "updateCsrf",
           "postForm"
         ]
       },
@@ -273,7 +263,6 @@
           "createLoopPanel",
           "data",
           "discardedSource",
-          "latestBatches",
           "mapReason",
           "processingFilter",
           "processingInfo",

@@ -1,21 +1,3 @@
-// History arrives newest first. A retry can move just one PR out of a group.
-// Project the compact rows without changing the full attempts used in detail.
-function latestBatches(history) {
-  const seen = new Set();
-  const rows = [];
-  for (const batch of history) {
-    const items = batch.items.filter(({ pr }) => {
-      const key = batch.repo + "/" + pr;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      // A discarded source must not expose its previous attempt again.
-      return !discardedSource(batch, pr);
-    });
-    if (items.length) rows.push(items.length === batch.items.length ? batch : { ...batch, items });
-  }
-  return rows;
-}
-
 function discardedSource(batch, pr) {
   return batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded");
 }
@@ -188,5 +170,4 @@ function batchMap(b) {
   );
 }
 
-globalThis.latestBatches = latestBatches;
 globalThis.batchMap = batchMap;

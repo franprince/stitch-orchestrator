@@ -377,22 +377,6 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(get("new").disabled).toBeTrue();
 });
 
-test("the map keeps each project's latest attempt per PR, including partially retried groups", () => {
-  const latestBatches = new Function(uiText("batch-map.js") + "\nreturn latestBatches;")();
-  const one = { pr: 226, sha: "one" };
-  const two = { pr: 227, sha: "two" };
-  const history = [
-    { repo, id: "manual", items: [one] },
-    { repo, id: "recovery", items: [one] },
-    { repo, id: "group", items: [one, two] },
-    { repo: "spoty-stats", id: "other", items: [one] },
-    { repo, id: "older", items: [{ ...two, sha: "earlier" }] },
-  ];
-  expect(latestBatches(history)).toEqual([history[0], { ...history[2], items: [two] }, history[3]]);
-  expect(history[2].items).toEqual([one, two]);
-  expect(history).toHaveLength(5);
-});
-
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
   const { panel, send, login } = setup();
   const unauthenticated = await send("/data");

@@ -277,7 +277,7 @@ export function recoveryUsed(
   });
 }
 
-export type ResolveBatchOptions = {
+type ResolveBatchOptions = {
   concurrency?: number;
   base?: () => Promise<string>;
 };

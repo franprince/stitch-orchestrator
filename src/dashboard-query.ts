@@ -3,7 +3,7 @@ import type { batchSummaries, classify } from "./metrics";
 import type { Processing } from "./processing";
 import type { Repo } from "./queue";
 
-export type ReviewAction = {
+type ReviewAction = {
   kind?: "codex";
   status: string;
   error?: string | null;
@@ -11,14 +11,14 @@ export type ReviewAction = {
   requested?: number;
   previous?: { sha: string; commentId: number; requested: number };
 };
-export type ClassifiedRow = ReturnType<typeof classify>[number] & {
+type ClassifiedRow = ReturnType<typeof classify>[number] & {
   conflictFix?: { result?: string; [key: string]: unknown };
   resolution?: ReturnType<BlockResolutions["action"]>;
   reviewAction?: ReviewAction;
   canMerge?: boolean;
   processing?: Processing;
 };
-export type ProcessingCounts = {
+type ProcessingCounts = {
   "": number;
   eligible: number;
   active: number;
@@ -26,41 +26,41 @@ export type ProcessingCounts = {
   manual: number;
   closed: number;
 };
-export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
+type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   retryHead?: string;
 };
-export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
+type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   title?: string;
   currentSha?: string;
   conflict?: boolean;
   latestBatchId?: string;
   prRow?: ClassifiedRow;
 };
-export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
+type BatchSummary = Omit<BaseBatchSummary, "items"> & {
   items: EnrichedBatchItem[];
   totalItems?: number;
 };
-export type SummaryCounts = {
+type SummaryCounts = {
   open: number;
   unassigned: number;
   integrated: number;
   onHold: number;
   integratedBatches: number;
 };
-export type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
-export type CategoryChart = {
+type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
+type CategoryChart = {
   total: number;
   counts: number[];
 };
-export type RepoCharts = Record<CategoryKey, CategoryChart>;
-export type BatchLinkStub = {
+type RepoCharts = Record<CategoryKey, CategoryChart>;
+type BatchLinkStub = {
   id: string;
   pr?: number;
 };
 
-export const DEFAULT_BATCH_PAGE_SIZE = 6;
-export const DEFAULT_PR_PAGE_SIZE = 10;
-export const MAX_PAGE_SIZE = 50;
+const DEFAULT_BATCH_PAGE_SIZE = 6;
+const DEFAULT_PR_PAGE_SIZE = 10;
+const MAX_PAGE_SIZE = 50;
 
 const ACTIVE_STATES = new Set(["awaiting", "checking", "merging", "closing"]);
 const CATEGORIES: CategoryKey[] = ["open", "reviewed", "modified", "rejected"];
@@ -72,28 +72,28 @@ const prKey = (repo: string, num: number) => repo + "/" + num;
 const matchesRevision = (item: { sha: string; finalSha?: string }, sha: string) =>
   item.sha === sha || Boolean(item.finalSha && item.finalSha === sha);
 
-export function parsePage(raw: string | null): number {
+function parsePage(raw: string | null): number {
   if (!raw || !/^\d+$/.test(raw)) return 0;
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
-export function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
+function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
   if (!raw || !/^\d+$/.test(raw)) return fallback;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 1) return fallback;
   return Math.min(n, max);
 }
 
-export function openPR(r: ClassifiedRow): boolean {
+function openPR(r: ClassifiedRow): boolean {
   return r.state === "OPEN" && !r.integrated;
 }
 
-export function discardedSource(batch: BaseBatchSummary | undefined, pr: number): boolean {
+function discardedSource(batch: BaseBatchSummary | undefined, pr: number): boolean {
   return Boolean(batch?.recovery?.some((r) => r.pr === pr && r.status === "discarded"));
 }
 
-export function canUnblock(r: ClassifiedRow): boolean {
+function canUnblock(r: ClassifiedRow): boolean {
   if (!openPR(r)) return false;
   if (r.conflict) {
     return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result ?? "");
@@ -104,7 +104,7 @@ export function canUnblock(r: ClassifiedRow): boolean {
   return r.resolution?.status === "blocked" && !r.resolution.stopped;
 }
 
-export function prStateCode(r: ClassifiedRow): "merged" | "closed" | "conflict" | "draft" | "open" {
+function prStateCode(r: ClassifiedRow): "merged" | "closed" | "conflict" | "draft" | "open" {
   if (r.integrated) return "merged";
   if (r.state !== "OPEN") return "closed";
   if (r.conflict) return "conflict";
@@ -122,7 +122,7 @@ function matchesCategory(r: ClassifiedRow, category: string): boolean {
 
 // History arrives newest first. A retry can move just one PR out of a group.
 // Project the compact rows without changing the full attempts used in detail.
-export function latestBatches(
+function latestBatches(
   history: BaseBatchSummary[],
 ): Array<BaseBatchSummary & { totalItems?: number }> {
   const seen = new Set<string>();
@@ -225,13 +225,13 @@ function matchesReview(
   );
 }
 
-export function indexRows(rows: ClassifiedRow[]) {
+function indexRows(rows: ClassifiedRow[]) {
   const byPR = new Map<string, ClassifiedRow>();
   for (const r of rows) byPR.set(prKey(r.repo, r.num), r);
   return byPR;
 }
 
-export function enrichBatch(
+function enrichBatch(
   batch: BaseBatchSummary & { totalItems?: number },
   byPR: Map<string, ClassifiedRow>,
   includeDetail = false,

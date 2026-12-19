@@ -136,8 +136,7 @@ function fixture(manual: number[] = []) {
     const updateCsrf = (token) => { data.csrf = token; };
     ${postFormSource}
     ${uiText("unblock.js")}
-    ${uiText("batch-map.js")}
-    return { canUnblock, unblockTask, runUnblock, latestBatches };
+    return { canUnblock, unblockTask, runUnblock };
   `,
   )(data, send, queueMicrotask);
   const row = (n: number) => data.rows.find((r) => r.num === n)!;
@@ -275,10 +274,9 @@ test("closing two review blockers removes only confirmed sources from the map, r
       .map((r) => r.num)
       .sort(),
   ).toEqual([11, 13]);
-  const older = { ...batches[0], id: "old", recovery: undefined };
-  const current = client.latestBatches([...batches, older]);
+  const current = panel.listBatches(new URLSearchParams({ latest: "1" })).items;
   expect(current).toHaveLength(1);
-  expect(current[0].items.map((r: any) => r.pr)).toEqual([11, 13]);
+  expect(current[0].items.map((r) => r.pr)).toEqual([11, 13]);
   expect(batches[0].items).toHaveLength(4);
 });
 

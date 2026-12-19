@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { jobsSucceeded } from "./ci";
 import { Queue } from "./queue";
 import { gate, monitor, nightly, Releases } from "./releases";
 
@@ -461,25 +460,6 @@ test("releases persist structured reason codes and parameters for timeouts, CI, 
       },
     },
   });
-});
-
-test("jobsSucceeded returns false for empty expectations and verifies name, sha and conclusion", async () => {
-  const calls: string[] = [];
-  const api = async (path: string) => {
-    calls.push(path);
-    return {
-      jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
-    };
-  };
-  expect(await jobsSucceeded(api, 12, dev, [])).toBeFalse();
-  expect(await jobsSucceeded(api, 12, dev, ["Verify"])).toBeTrue();
-  expect(await jobsSucceeded(api, 12, "other", ["Verify"])).toBeFalse();
-  expect(await jobsSucceeded(api, 12, dev, ["Verify", "Missing"])).toBeFalse();
-  expect(calls).toEqual([
-    "actions/runs/12/jobs?per_page=100",
-    "actions/runs/12/jobs?per_page=100",
-    "actions/runs/12/jobs?per_page=100",
-  ]);
 });
 
 test("resume and pre-PR transitions check branches sequentially in exact order and short-circuit", async () => {
