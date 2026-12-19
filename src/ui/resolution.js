@@ -73,7 +73,8 @@ function resolutionDialog(r, confirm) {
   feedback.setAttribute("role", "alert");
   const panel = div("resolution-panel", id, meta);
   const send = async (action) => {
-    for (const control of panel.querySelectorAll("button,input")) control.disabled = true;
+    const guard = guardControls(panel.querySelectorAll("button,input"));
+    let restore = true;
     const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, batch, action });
     if (action === "astra" || action === "reevaluate") body.set("metered", "yes");
     if (action === "discard") body.set("confirm", "close");
@@ -82,13 +83,17 @@ function resolutionDialog(r, confirm) {
         timeoutMs: 95000,
         staleStatuses: [400, 409],
       });
-      if (response.reloaded) return;
+      if (response.reloaded) {
+        restore = false;
+        return;
+      }
       if (response.stale) {
         feedback.textContent =
           "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
         if (!panel.isConnected) notice(pr + " · " + feedback.textContent, true);
         return;
       }
+      restore = false;
       const { result } = response.data;
       const messages = {
         queued: manual ? "Reevaluación con Astra en cola." : "Resolución con Astra en cola.",
@@ -105,6 +110,8 @@ function resolutionDialog(r, confirm) {
       feedback.textContent =
         "Sin confirmación. Actualizá el panel y revisá GitHub antes de repetir la acción.";
       notice(pr + " · " + feedback.textContent, true);
+    } finally {
+      if (restore) guard.release();
     }
   };
   const resume = status === "observing";
