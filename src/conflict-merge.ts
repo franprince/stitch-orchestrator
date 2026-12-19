@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mapWithConcurrency } from "./auto-recovery";
+import { createLimiter, mapWithConcurrency } from "./auto-recovery";
 import { inspectConcurrency } from "./batch-limits";
 import { allowed, changesRequested, eligible, sourceScope } from "./candidate";
 import type { Conflict, ConflictModels, Family } from "./conflict-model";
@@ -218,11 +218,15 @@ export async function prepareConflict(
       );
     conflicting.push({ path, a, b, c });
   }
+  // Each file requires up to three blobs. Share the cap across files.
+  const limitRead = createLimiter(inspectConcurrency);
   const merged = await mapWithConcurrency(
     conflicting,
     inspectConcurrency,
     async ({ path, a, b, c }) => {
-      const texts = await Promise.all([b, a, c].map((e) => (e ? readBlob(api, e.sha) : "")));
+      const texts = await Promise.all(
+        [b, a, c].map((e) => (e ? limitRead(() => readBlob(api, e.sha)) : "")),
+      );
       if (!texts.every((s): s is string => s !== undefined))
         throw new ConflictError(
           `No se pudo verificar el contenido de ${path} como texto UTF-8. Revisá el archivo en GitHub.`,

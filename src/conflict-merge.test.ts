@@ -511,6 +511,8 @@ function setupMultiFile(
   const metrics = {
     blobCalls: 0,
     maxActiveFiles: 0,
+    activeBlobs: 0,
+    maxActiveBlobs: 0,
     fetchedFiles: new Set<number>(),
     blocks: [] as Conflict[],
   };
@@ -530,6 +532,7 @@ function setupMultiFile(
     }
     if (route.startsWith("git/blobs/")) {
       metrics.blobCalls++;
+      metrics.maxActiveBlobs = Math.max(metrics.maxActiveBlobs, ++metrics.activeBlobs);
       const blobSha = route.split("/")[2];
       const fileIndex = shaToFile.get(blobSha);
       if (fileIndex !== undefined) {
@@ -543,6 +546,7 @@ function setupMultiFile(
         if (delay > 0) await Bun.sleep(delay);
         return blobs.get(blobSha);
       } finally {
+        metrics.activeBlobs--;
         if (fileIndex !== undefined) {
           const remaining = (activeByFile.get(fileIndex) ?? 1) - 1;
           if (remaining <= 0) activeByFile.delete(fileIndex);
@@ -571,7 +575,10 @@ test("prepareConflict bounds concurrency and preserves deterministic blocks and 
     blobDelay: (i) => (fileCount - i) * 6,
   });
   const proposal = await prepare();
-  expect(metrics.maxActiveFiles).toBe(inspectConcurrency);
+  expect(metrics.maxActiveFiles).toBeGreaterThan(1);
+  expect(metrics.maxActiveFiles).toBeLessThanOrEqual(inspectConcurrency);
+  expect(metrics.maxActiveBlobs).toBe(inspectConcurrency);
+  expect(metrics.activeBlobs).toBe(0);
   expect(metrics.blocks.map((b) => b.id)).toEqual(
     Array.from({ length: fileCount }, (_, i) => i + 1),
   );
