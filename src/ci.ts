@@ -1,9 +1,10 @@
-import { fullName, type Repo } from "./queue";
-import type { API } from "./github";
 import type { Item } from "./candidate";
-import type { Patch } from "./review-patch";
 import { checks, workflows } from "./ci-config";
+import type { API } from "./github";
 import { unstarted } from "./pc-ci";
+import { fullName, type Repo } from "./queue";
+import type { Patch } from "./review-patch";
+
 export { checks, workflows };
 
 export async function missingJobs(
@@ -23,7 +24,12 @@ export async function missingJobs(
   return missing;
 }
 
-export async function jobsSucceeded(api: API, runId: number, sha: string | undefined, expected: string[]) {
+export async function jobsSucceeded(
+  api: API,
+  runId: number,
+  sha: string | undefined,
+  expected: string[],
+) {
   return expected.length > 0 && !(await missingJobs(api, runId, sha, expected)).length;
 }
 
@@ -32,20 +38,13 @@ export type GateResult = {
   detail?: string;
   runUrl?: string;
 };
-export function actionsRunUrl(
-  repo: Repo,
-  run?: { id?: number; html_url?: string },
-) {
+export function actionsRunUrl(repo: Repo, run?: { id?: number; html_url?: string }) {
   const prefix = "https://github.com/" + fullName(repo) + "/actions/runs/";
   if (typeof run?.html_url === "string" && run.html_url.startsWith(prefix)) {
     const suffix = run.html_url.slice(prefix.length);
     if (/^\d+(?:\/job\/\d+)?$/.test(suffix)) return run.html_url;
   }
-  if (
-    typeof run?.id === "number" &&
-    Number.isSafeInteger(run.id) &&
-    run.id > 0
-  ) {
+  if (typeof run?.id === "number" && Number.isSafeInteger(run.id) && run.id > 0) {
     return prefix + run.id;
   }
   return undefined;
@@ -63,11 +62,8 @@ export async function latestRun(
   x: RunTarget & { start?: number; pr?: number; base?: string },
   api: API,
 ) {
-  const list = await api(
-    "actions/runs?event=pull_request&head_sha=" + x.sha + "&per_page=100",
-  );
-  if (list.total_count > 100 || list.total_count > list.workflow_runs.length)
-    return "blocked";
+  const list = await api("actions/runs?event=pull_request&head_sha=" + x.sha + "&per_page=100");
+  if (list.total_count > 100 || list.total_count > list.workflow_runs.length) return "blocked";
   const matching = list.workflow_runs.filter(
     (r: any) =>
       r.event === "pull_request" &&
@@ -79,13 +75,9 @@ export async function latestRun(
         ? r.head_repository?.full_name === fullName(x.repo) &&
           Array.isArray(r.pull_requests) &&
           r.pull_requests.some(
-            (p: any) =>
-              p?.number === x.pr &&
-              p?.base?.ref === x.base &&
-              p?.head?.ref === x.branch,
+            (p: any) => p?.number === x.pr && p?.base?.ref === x.base && p?.head?.ref === x.branch,
           )
-        : (!r.head_repository ||
-            r.head_repository.full_name === fullName(x.repo)) &&
+        : (!r.head_repository || r.head_repository.full_name === fullName(x.repo)) &&
           (!x.pr ||
             !r.pull_requests?.length ||
             r.pull_requests.some((p: any) => p.number === x.pr))),
@@ -100,11 +92,7 @@ export type SourceFailure = {
   run_attempt: number;
 };
 
-export function repairRequest(
-  repo: Repo,
-  failures: SourceFailure[] = [],
-  previous?: number,
-) {
+export function repairRequest(repo: Repo, failures: SourceFailure[] = [], previous?: number) {
   if (!failures.length && !previous) return;
   const runs = "https://github.com/" + fullName(repo) + "/actions/runs/";
   return {
@@ -125,8 +113,7 @@ function edits(file?: Patch) {
   const added = lines.filter((s) => s.startsWith("+")).length;
   return {
     text: lines.join("\n"),
-    complete:
-      added === file.additions && lines.length - added === file.deletions,
+    complete: added === file.additions && lines.length - added === file.deletions,
   };
 }
 export type Comparison = { changed: string[]; unknown: string[] };
@@ -161,10 +148,7 @@ export async function compareEdits(
     // distinguish file operations and avoid claims about truncated patches.
     if (before.text !== after.text) differentLines = true;
     if (!before.complete || !after.complete) unknown.push(path);
-    else if (
-      before.text !== after.text ||
-      original.status !== candidate?.status
-    )
+    else if (before.text !== after.text || original.status !== candidate?.status)
       changed.push(path);
   }
   return { changed, unknown, differentLines };
@@ -173,13 +157,7 @@ export async function compareEdits(
 // A PC request belongs to the reviewed base. An unstarted hosted attempt
 // or its stranded PC queue can only set a lower bound for a NEW run.
 // Never apply this exception to actionsGate or to a real test failure.
-async function obsoletePC(
-  api: API,
-  repo: Repo,
-  pr: number,
-  run: any,
-  previous?: PreviousPC,
-) {
+async function obsoletePC(api: API, repo: Repo, pr: number, run: any, previous?: PreviousPC) {
   if (
     !previous ||
     run.head_sha !== previous.head ||
@@ -209,9 +187,7 @@ async function obsoletePC(
     run.actor?.login !== fullName(repo).split("/")[0]
   )
     return false;
-  const { jobs, total_count } = await api(
-    "actions/runs/" + run.id + "/jobs?per_page=100",
-  );
+  const { jobs, total_count } = await api("actions/runs/" + run.id + "/jobs?per_page=100");
   return (
     Array.isArray(jobs) &&
     jobs.length === total_count &&
@@ -225,8 +201,7 @@ async function obsoletePC(
           j.head_sha === previous.head &&
           j.labels?.length === 1 &&
           j.labels[0] === "stitch-pc-" + run.id &&
-          (j.status === "queued" ||
-            (j.status === "completed" && j.conclusion === "success")),
+          (j.status === "queued" || (j.status === "completed" && j.conclusion === "success")),
       ),
     )
   );
@@ -290,17 +265,11 @@ export async function sourceCI(
 
 // A skipped run for this same SHA is normal before the worker requests CI.
 // An old successful run (including a rerun of it) cannot approve a new attempt.
-export async function runCursor(
-  x: RunTarget & { pr: number },
-  api: API,
-  previous?: PreviousPC,
-) {
+export async function runCursor(x: RunTarget & { pr: number }, api: API, previous?: PreviousPC) {
   const run = await latestRun(x, api);
   if (!run) return 0;
-  if (run === "blocked" || !Number.isSafeInteger(run.id) || run.id < 1)
-    return "blocked";
-  if (await retryableSourceRun(api, x.repo, x.pr, run, previous))
-    return run.id as number;
+  if (run === "blocked" || !Number.isSafeInteger(run.id) || run.id < 1) return "blocked";
+  if (await retryableSourceRun(api, x.repo, x.pr, run, previous)) return run.id as number;
   if (run.status !== "completed") return "waiting";
   if (run.conclusion === "failure") return "failed";
   if (!["success", "skipped"].includes(run.conclusion)) return "blocked";
@@ -309,13 +278,13 @@ export async function runCursor(
 
 export async function actionsGate(
   x: RunTarget & { start: number } & (
-    | { pr: number; base: string; original?: undefined }
-    | {
-        original: { pr: number; base: string; after: number };
-        pr?: undefined;
-        base?: undefined;
-      }
-  ),
+      | { pr: number; base: string; original?: undefined }
+      | {
+          original: { pr: number; base: string; after: number };
+          pr?: undefined;
+          base?: undefined;
+        }
+    ),
   api: API,
 ): Promise<GateResult> {
   const run = await latestRun(x, api);
@@ -326,11 +295,10 @@ export async function actionsGate(
     };
   const workflow = workflows[x.repo];
   const runUrl = actionsRunUrl(x.repo, run);
-  if (!run || run.status !== "completed") return { state: "waiting", runUrl };
+  if (run?.status !== "completed") return { state: "waiting", runUrl };
   if (x.original) {
     const { pr, base, after } = x.original;
-    if (!Number.isSafeInteger(run.id) || run.id <= after)
-      return { state: "waiting", runUrl };
+    if (!Number.isSafeInteger(run.id) || run.id <= after) return { state: "waiting", runUrl };
     if (
       run.head_repository?.full_name !== fullName(x.repo) ||
       !run.pull_requests?.some(
@@ -354,12 +322,7 @@ export async function actionsGate(
         const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
         failing = (jobs?.jobs ?? [])
           .filter((j: any) =>
-            [
-              "failure",
-              "timed_out",
-              "action_required",
-              "startup_failure",
-            ].includes(j.conclusion),
+            ["failure", "timed_out", "action_required", "startup_failure"].includes(j.conclusion),
           )
           .map((j: any) => j.name)
           .filter((n: any) => typeof n === "string" && n);

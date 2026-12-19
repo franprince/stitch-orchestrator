@@ -1,6 +1,6 @@
+import type { Database } from "bun:sqlite";
 import { slug } from "./queue";
 import type { Batch } from "./worker";
-import type { Database } from "bun:sqlite";
 
 export function stitchHeaders(token: string) {
   const headers: Record<string, string> = {
@@ -39,11 +39,7 @@ export async function postStitchContext(
       ...context,
     }),
   });
-  const state = res.ok
-    ? "sent"
-    : [401, 403, 429].includes(res.status)
-      ? "retry"
-      : "unknown";
+  const state = res.ok ? "sent" : [401, 403, 429].includes(res.status) ? "retry" : "unknown";
   return { state, status: res.status };
 }
 
@@ -65,13 +61,9 @@ export function initFeedbackTable(db: Database) {
       .map((c) => c.name),
   );
   if (!cols.has("attempts"))
-    db.run(
-      "ALTER TABLE feedback ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
-    );
+    db.run("ALTER TABLE feedback ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
   if (!cols.has("next_retry"))
-    db.run(
-      "ALTER TABLE feedback ADD COLUMN next_retry INTEGER NOT NULL DEFAULT 0",
-    );
+    db.run("ALTER TABLE feedback ADD COLUMN next_retry INTEGER NOT NULL DEFAULT 0");
   initializedDbs.add(db);
 }
 
@@ -94,7 +86,14 @@ function buildPendingBatch(b: Batch, attempts = 0): PendingBatch {
     aliases.set(prLink(slug(b.repo), pr), pr);
     aliases.set(prLink(b.repo, pr), pr);
   }
-  return { batch: b, sources, aliases, missing: new Set(aliases.values()), tasks: new Set(), attempts };
+  return {
+    batch: b,
+    sources,
+    aliases,
+    missing: new Set(aliases.values()),
+    tasks: new Set(),
+    attempts,
+  };
 }
 
 function claimSending(db: Database, id: string): boolean {
@@ -106,10 +105,8 @@ function claimSending(db: Database, id: string): boolean {
   )
     return true;
   return (
-    db.run(
-      "UPDATE feedback SET state='sending', next_retry=0 WHERE id=? AND state='retry'",
-      [id],
-    ).changes > 0
+    db.run("UPDATE feedback SET state='sending', next_retry=0 WHERE id=? AND state='retry'", [id])
+      .changes > 0
   );
 }
 
@@ -124,9 +121,7 @@ function recordUnmatched(
   const attempts = previous + 1;
   const exhausted = attempts >= maxAttempts;
   const state = exhausted ? "unmatched" : "retry";
-  const nextRetry = exhausted
-    ? 0
-    : now + baseBackoffMs * 2 ** (attempts - 1);
+  const nextRetry = exhausted ? 0 : now + baseBackoffMs * 2 ** (attempts - 1);
   db.run(
     `INSERT INTO feedback(id, state, attempts, next_retry)
      VALUES(?, ?, ?, ?)
@@ -163,10 +158,11 @@ async function fetchWorkspaceTasks(
   for (let n = 0; n < FEEDBACK_MAX_PAGES; n++) {
     const repos = new Set(pending.filter((pb) => pb.missing.size).map((pb) => pb.batch.repo));
     if (![...repos].some((repo) => !stopped(repo))) break;
-    const res = await request(
-      root + "/tasks?pageSize=50&pageToken=" + encodeURIComponent(page),
-      { headers, redirect: "error", signal: AbortSignal.timeout(15000) },
-    );
+    const res = await request(root + "/tasks?pageSize=50&pageToken=" + encodeURIComponent(page), {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
     if (!res.ok) throw Error("Stitch tasks " + res.status);
     const data = await res.json();
     for (const t of data.tasks || []) {
@@ -174,10 +170,11 @@ async function fetchWorkspaceTasks(
         const url = a.pullRequest?.url;
         if (!url) continue;
         const matched = urlToBatches.get(url);
-        if (matched) for (const pb of matched) {
-          pb.tasks.add(t.name);
-          pb.missing.delete(pb.aliases.get(url)!);
-        }
+        if (matched)
+          for (const pb of matched) {
+            pb.tasks.add(t.name);
+            pb.missing.delete(pb.aliases.get(url)!);
+          }
       }
     }
     page = data.nextPageToken;
@@ -219,13 +216,8 @@ async function deliverContext(
     request,
   );
   if (state === "retry") db.run("DELETE FROM feedback WHERE id=?", [b.id]);
-  else
-    db.run("UPDATE feedback SET state=?, next_retry=0 WHERE id=?", [
-      state,
-      b.id,
-    ]);
-  if (state === "sent")
-    console.log("Stitch delivered", b.repo, b.pr, pb.tasks.size);
+  else db.run("UPDATE feedback SET state=?, next_retry=0 WHERE id=?", [state, b.id]);
+  if (state === "sent") console.log("Stitch delivered", b.repo, b.pr, pb.tasks.size);
   else throw Error("Stitch contexts " + status);
 }
 
@@ -278,12 +270,7 @@ export async function sweepFeedback(
     try {
       stitchWorkspaceUrl(ws);
     } catch (e) {
-      console.warn(
-        "Stitch feedback",
-        b.repo,
-        b.pr,
-        e instanceof Error ? e.message : "unknown",
-      );
+      console.warn("Stitch feedback", b.repo, b.pr, e instanceof Error ? e.message : "unknown");
       continue;
     }
     let group = byWorkspace.get(ws);
@@ -299,11 +286,7 @@ export async function sweepFeedback(
     try {
       await fetchWorkspaceTasks(ws, token, group, request, stopped);
     } catch (e) {
-      console.warn(
-        "Stitch feedback",
-        ws,
-        e instanceof Error ? e.message : "unknown",
-      );
+      console.warn("Stitch feedback", ws, e instanceof Error ? e.message : "unknown");
       incomplete = true;
     }
     for (const pb of group) {
@@ -317,12 +300,7 @@ export async function sweepFeedback(
       try {
         await deliverContext(db, pb, ws, token, request, () => stopped(b.repo));
       } catch (e) {
-        console.warn(
-          "Stitch feedback",
-          b.repo,
-          b.pr,
-          e instanceof Error ? e.message : "unknown",
-        );
+        console.warn("Stitch feedback", b.repo, b.pr, e instanceof Error ? e.message : "unknown");
       }
     }
   }
@@ -346,8 +324,7 @@ export async function feedback(
       "SELECT state, next_retry, attempts FROM feedback WHERE id=?",
     )
     .get(b.id);
-  if (existing && (existing.state !== "retry" || existing.next_retry > now))
-    return;
+  if (existing && (existing.state !== "retry" || existing.next_retry > now)) return;
   const pb = buildPendingBatch(b);
   await fetchWorkspaceTasks(workspace, token, [pb], request, () => stopped());
   if (stopped()) return;

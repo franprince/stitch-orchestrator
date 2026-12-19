@@ -14,10 +14,7 @@ const stateLabels: Record<ServiceState, string> = {
   stale: "Sin actividad reciente",
 };
 
-export function publicStatus(
-  lastTick: number,
-  options: number | ServiceStatusOptions = {},
-) {
+export function publicStatus(lastTick: number, options: number | ServiceStatusOptions = {}) {
   const {
     configured = true,
     paused = false,
@@ -36,15 +33,10 @@ export function publicStatus(
   return { healthy, state, updated };
 }
 
-export function statusResponse(
-  req: Request,
-  lastTick: number,
-  options?: ServiceStatusOptions,
-) {
+export function statusResponse(req: Request, lastTick: number, options?: ServiceStatusOptions) {
   const path = new URL(req.url).pathname;
   const file = asset(path);
-  if (!file && path !== "/" && path !== "/health")
-    return new Response(null, { status: 404 });
+  if (!file && path !== "/" && path !== "/health") return new Response(null, { status: 404 });
   if (!["GET", "HEAD"].includes(req.method))
     return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
   if (file) return file;
@@ -56,10 +48,7 @@ export function statusResponse(
     "X-Content-Type-Options": "nosniff",
   };
   if (path === "/health")
-    return Response.json(
-      { healthy, state, updated },
-      { status: healthy ? 200 : 503, headers },
-    );
+    return Response.json({ healthy, state, updated }, { status: healthy ? 200 : 503, headers });
   const timestamp = updated
     ? new Intl.DateTimeFormat("es-AR", {
         timeZone: "America/Argentina/Buenos_Aires",
@@ -67,8 +56,7 @@ export function statusResponse(
         timeStyle: "medium",
       }).format(new Date(updated))
     : "Sin registro";
-  const headingClass =
-    state === "active" ? "" : state === "paused" ? "paused" : "offline";
+  const headingClass = state === "active" ? "" : state === "paused" ? "paused" : "offline";
   return new Response(
     gatePage(
       "Estado",

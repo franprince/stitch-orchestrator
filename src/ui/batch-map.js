@@ -11,8 +11,7 @@ function latestBatches(history) {
       // A discarded source must not expose its previous attempt again.
       return !discardedSource(batch, pr);
     });
-    if (items.length)
-      rows.push(items.length === batch.items.length ? batch : { ...batch, items });
+    if (items.length) rows.push(items.length === batch.items.length ? batch : { ...batch, items });
   }
   return rows;
 }
@@ -24,18 +23,33 @@ function discardedSource(batch, pr) {
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
-  if (b.astra === "manual") return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
-  if (b.reassess === "inspection") return "Reevaluación con Astra y Opus. El candidato requiere inspección antes del merge.";
+  if (b.astra === "manual")
+    return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
+  if (b.reassess === "inspection")
+    return "Reevaluación con Astra y Opus. El candidato requiere inspección antes del merge.";
   if (b.reassess === "manual") return "Reevaluación con Astra · integración con Opus.";
   if (b.astra) return "Resolución con Astra · integración con Opus.";
-  if (b.cli || b.cloud) return (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
-    (b.integrationSent || b.pr || b.inspected ? "Integración con " + reviewModels[b.review.model] + "." : "Elegí un PR para ver su revisión.");
+  if (b.cli || b.cloud)
+    return (
+      (b.cloud ? "Revisión individual en la nube. " : "Revisión individual por CLI. ") +
+      (b.integrationSent || b.pr || b.inspected
+        ? "Integración con " + reviewModels[b.review.model] + "."
+        : "Elegí un PR para ver su revisión.")
+    );
   if (!b.review) return "No se registró el criterio de este intento.";
   const { reasons, model } = b.review;
   if (b.items.length > 1 && b.items.every((i) => i.classification?.level === "standard")) {
-    const thresholds = { "large-diff": (b.review.thresholds?.lines ?? 400) + " líneas", "many-files": (b.review.thresholds?.files ?? 8) + " archivos" };
+    const thresholds = {
+      "large-diff": (b.review.thresholds?.lines ?? 400) + " líneas",
+      "many-files": (b.review.thresholds?.files ?? 8) + " archivos",
+    };
     if (reasons.length && reasons.every((r) => Object.hasOwn(thresholds, r)))
-      return "Todos los PRs son estándar. Juntos alcanzan " + reasons.map((r) => thresholds[r]).join(" y ") + ". Modelo elegido · " + reviewModels[model];
+      return (
+        "Todos los PRs son estándar. Juntos alcanzan " +
+        reasons.map((r) => thresholds[r]).join(" y ") +
+        ". Modelo elegido · " +
+        reviewModels[model]
+      );
   }
   if (!reasons.length && model === "sonnet")
     return "Stitch eligió Sonnet porque el lote cumple los criterios de revisión estándar.";
@@ -56,7 +70,8 @@ function batchMap(b) {
   const ciStatus = {
     current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
     waiting: "Sin abrir",
-    stopped: b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
+    stopped:
+      b.state === "retryQueued" ? "CI fallido" : b.state === "waiting" ? "En espera" : "En pausa",
     complete: "CI aprobado",
     replaced: "Reemplazado",
   };
@@ -65,14 +80,17 @@ function batchMap(b) {
       ? "Integrado"
       : merge === "current"
         ? "Integrando"
-        : b.state === "observing" ? "En observación"
-        : b.state === "hold"
-          ? "En pausa"
-          : b.state === "waiting" ? "En espera"
-          : b.state === "recovering" ? "En cola"
-          : b.state === "superseded" || b.state === "discarded"
-            ? "Sin integrar"
-            : "Pendiente";
+        : b.state === "observing"
+          ? "En observación"
+          : b.state === "hold"
+            ? "En pausa"
+            : b.state === "waiting"
+              ? "En espera"
+              : b.state === "recovering"
+                ? "En cola"
+                : b.state === "superseded" || b.state === "discarded"
+                  ? "Sin integrar"
+                  : "Pendiente";
   const pr = b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "PR + CI";
   const sources = div("map-sources");
   const wires = join(b.items.length);
@@ -112,7 +130,9 @@ function batchMap(b) {
       control.setAttribute("aria-pressed", String(i === selected));
     const item = b.items[index];
     if (!item) {
-      const count = b.review ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas") : "Modelo";
+      const count = b.review
+        ? b.review.lines + " " + plural(b.review.lines, "línea", "líneas")
+        : "Modelo";
       note.replaceChildren(el("strong", "", count), span("", mapReason(b)));
       return;
     }
@@ -123,7 +143,11 @@ function batchMap(b) {
         "",
         [
           others ? "Comparte lote con " + others : "Revisión individual",
-          item.primary ? cliDescription(item.primary) : item.classification ? selection(item.classification) : "Sin clasificar",
+          item.primary
+            ? cliDescription(item.primary)
+            : item.classification
+              ? selection(item.classification)
+              : "Sin clasificar",
           item.sha.slice(0, 7),
         ].join(" · "),
       ),
@@ -163,3 +187,6 @@ function batchMap(b) {
     note,
   );
 }
+
+globalThis.latestBatches = latestBatches;
+globalThis.batchMap = batchMap;

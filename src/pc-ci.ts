@@ -1,14 +1,11 @@
-import type { API } from "./github";
 import { checks, workflows } from "./ci-config";
+import type { API } from "./github";
 import { fullName } from "./queue";
 import type { Batch } from "./worker";
 
-export const pcWait =
-  "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";
+export const pcWait = "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";
 export type PCRequest = { run: number; attempt: number; checkIds: number[] };
-export function waitingOnPC(
-  b: Batch,
-): b is Batch & { pc: PCRequest; pr: number; head: string } {
+export function waitingOnPC(b: Batch): b is Batch & { pc: PCRequest; pr: number; head: string } {
   return (
     (b.state === "hold" || b.state === "waiting") &&
     b.message === pcWait &&
@@ -41,24 +38,17 @@ export async function unstarted(
   )
     return;
   const { jobs, total_count } = await api(
-    "actions/runs/" +
-      run.id +
-      "/attempts/" +
-      run.run_attempt +
-      "/jobs?per_page=100",
+    "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
   );
   if (
     !Array.isArray(jobs) ||
     jobs.length !== total_count ||
-    !checks[repo].every(
-      (name) => jobs.filter((j) => j.name === name).length === 1,
-    )
+    !checks[repo].every((name) => jobs.filter((j) => j.name === name).length === 1)
   )
     return;
   const checkIds: number[] = [];
   for (const job of jobs) {
-    if (job.conclusion === "skipped" && !checks[repo].includes(job.name))
-      continue;
+    if (job.conclusion === "skipped" && !checks[repo].includes(job.name)) continue;
     if (
       job.run_id !== run.id ||
       job.run_attempt !== run.run_attempt ||
@@ -77,16 +67,12 @@ export async function unstarted(
       !Number.isSafeInteger(job.id) ||
       job.id < 1 ||
       job.check_run_url !==
-        "https://api.github.com/repos/" +
-          fullName(repo) +
-          "/check-runs/" +
-          job.id
+        "https://api.github.com/repos/" + fullName(repo) + "/check-runs/" + job.id
     )
       return;
     checkIds.push(job.id);
   }
-  if (checkIds.length)
-    return { run: run.id, attempt: run.run_attempt, checkIds };
+  if (checkIds.length) return { run: run.id, attempt: run.run_attempt, checkIds };
 }
 
 export function pcTarget(b: Batch, p: any, run: any) {

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { Worker, type Batch, resultError } from "./worker";
 import { Queue } from "./queue";
 import { verifyTest } from "./recovery";
 import { blockedReview, reviewVerdict } from "./review-report";
+import { type Batch, resultError, Worker } from "./worker";
+
 const repo = "nihongo-renshuu";
 const proof = {
   path: "src/theme.test.tsx",
@@ -29,8 +30,7 @@ function setup() {
   };
   const original = {
     commit: {
-      message:
-        "Stitch-Result: abc ok\nClaude-Session: https://claude.ai/code/session_one",
+      message: "Stitch-Result: abc ok\nClaude-Session: https://claude.ai/code/session_one",
     },
     parents: [{ sha: "old" }],
     stats: { total: 709 },
@@ -41,7 +41,9 @@ function setup() {
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("commits/")) return original;
     if (path.startsWith("git/trees/"))
-      return { tree: [{ path: proof.path, sha: proof.source, type: "blob", mode: "100644", size: 12 }] };
+      return {
+        tree: [{ path: proof.path, sha: proof.source, type: "blob", mode: "100644", size: 12 }],
+      };
     if (path.startsWith("contents/"))
       return {
         type: "file",
@@ -105,21 +107,15 @@ test("recovery keeps cap and stops on changed test or source", async () => {
     expect(state.requests).toBe(0);
   }
   const { w, b, state } = setup();
-  for (let i = 0; i < 5; i++)
-    w.save({ ...b, id: "other" + i, items: [] }, "done");
+  for (let i = 0; i < 5; i++) w.save({ ...b, id: "other" + i, items: [] }, "done");
   await w.tick([repo]);
   expect(state.requests).toBe(0);
   expect(w.all().at(-1)?.state).toBe("requeued");
 });
 test("no waiver for missing production code, wrong session or explicit block", async () => {
   const { w, b, original, api } = setup();
-  expect(
-    await verifyTest(b, { ...proof, path: "src/main.ts" }, api),
-  ).toBeFalse();
-  original.commit.message = original.commit.message.replace(
-    "abc ok",
-    "abc blocked",
-  );
+  expect(await verifyTest(b, { ...proof, path: "src/main.ts" }, api)).toBeFalse();
+  original.commit.message = original.commit.message.replace("abc ok", "abc blocked");
   const blocked = await w.recover(b, proof);
   expect(blocked.ok).toBeFalse();
   expect(blocked.code).toBe("invalid-result");
@@ -190,7 +186,8 @@ test("dashboard recovery uses the verified identical blob without an operator pr
   state.base = proof.source;
   expect(await w.recover(b)).toEqual({ ok: true, code: "requeued" });
   expect(w.findById(b.id)?.reason).toEqual({
-    code: "requeued_equivalent_test", params: { path: proof.path },
+    code: "requeued_equivalent_test",
+    params: { path: proof.path },
   });
 });
 
@@ -201,7 +198,12 @@ test("recovery cannot overwrite a superseding decision, expired session or pause
     const pending = w.recover(b, proof, () => signedIn);
     if (change === "replace") w.save({ ...b }, "superseded");
     if (change === "logout") signedIn = false;
-    if (change === "pause") w.controls.change(new URLSearchParams({ action: "stop", scope: repo, revision: "0" }), [repo], [repo]);
+    if (change === "pause")
+      w.controls.change(
+        new URLSearchParams({ action: "stop", scope: repo, revision: "0" }),
+        [repo],
+        [repo],
+      );
     expect((await pending).ok).toBeFalse();
     expect(w.findById(b.id)?.state).toBe(change === "replace" ? "superseded" : "hold");
   }

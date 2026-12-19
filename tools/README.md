@@ -22,11 +22,11 @@ bun --no-env-file tools/review-cost.ts "$dir/229.json"
 
 La salida JSON incluye modelo, motivos de selección, huella de la evidencia, consumo declarado y decisiones. El estado de salida es 0 para aprobación, 2 para bloqueo confirmado, 3 para revisión manual y 1 ante un error de ejecución. La herramienta de costos da una línea por llamada, incluida la de Opus cuando corresponde.
 
-| Cambio observado | Selección |
-| --- | --- |
-| CSS simple, clases literales, textos visibles, traducciones sin perder claves ni variables, Markdown, sangría o reordenamiento de nombres en un import | Haiku |
-| Lógica, cambios mixtos, tests, conflicto, archivos también modificados en la base, reintento o criterio de complejidad del worker | Codex CLI con GPT-6.3 Astra |
-| Propuesta de bloqueo de cualquiera de los dos | Opus puede confirmarla, descartarla o pedir comprobación manual |
+| Cambio observado                                                                                                                                       | Selección                                                       |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| CSS simple, clases literales, textos visibles, traducciones sin perder claves ni variables, Markdown, sangría o reordenamiento de nombres en un import | Haiku                                                           |
+| Lógica, cambios mixtos, tests, conflicto, archivos también modificados en la base, reintento o criterio de complejidad del worker                      | Codex CLI con GPT-6.3 Astra                                     |
+| Propuesta de bloqueo de cualquiera de los dos                                                                                                          | Opus puede confirmarla, descartarla o pedir comprobación manual |
 
 La selección depende del contenido de los parches. Las rutas excluidas y los diffs truncados detienen la revisión. Para probar la lógica con proveedores simulados usá `bun --no-env-file test src/primary-review.test.ts src/worker-cli.test.ts tools`.
 
@@ -40,12 +40,12 @@ bun --no-env-file tools/review-local.ts codex   "$repo" "$base" "231:$head231" "
 bun --no-env-file tools/review-local.ts fable   "$repo" "$base" "231:$head231" "238:$head238"
 ```
 
-| Opción | Qué hace |
-| --- | --- |
-| `preview` | Muestra el texto exacto que se enviaría, sin llamar a un modelo. |
-| `codex` | Ejecuta Codex CLI con la sesión de ChatGPT y su modelo predeterminado. |
-| `haiku`, `sonnet`, `opus` | Usan el alias correspondiente en Claude Code. |
-| `fable` | Pide explícitamente Claude Fable 5.2. |
+| Opción                    | Qué hace                                                               |
+| ------------------------- | ---------------------------------------------------------------------- |
+| `preview`                 | Muestra el texto exacto que se enviaría, sin llamar a un modelo.       |
+| `codex`                   | Ejecuta Codex CLI con la sesión de ChatGPT y su modelo predeterminado. |
+| `haiku`, `sonnet`, `opus` | Usan el alias correspondiente en Claude Code.                          |
+| `fable`                   | Pide explícitamente Claude Fable 5.2.                                  |
 
 Cada ejecución con un modelo envía el texto a ese proveedor y consume cuota de la suscripción correspondiente. Verificá la sesión con `codex login status` o `claude auth status`. El comando aísla las variables del proceso, no pasa claves de API y falla si no reconoce la sesión. En Claude también comprueba el modelo declarado al terminar. Los alias y el modelo predeterminado pueden cambiar.
 

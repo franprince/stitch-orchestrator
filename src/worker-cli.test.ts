@@ -1,10 +1,10 @@
-import { test, expect } from "bun:test";
-import { Worker } from "./worker";
-import { Queue, fullName } from "./queue";
-import { batchSummaries } from "./metrics";
+import { expect, test } from "bun:test";
 import { resolveBatch } from "./auto-recovery";
 import type { API } from "./github";
+import { batchSummaries } from "./metrics";
 import type { ReviewCall } from "./primary-review";
+import { fullName, Queue } from "./queue";
+import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const base_sha = "b".repeat(40);
@@ -31,9 +31,7 @@ function setup(votes: string[], count = 1) {
     if (p === "branches/develop") return { commit: { sha: changes.base } };
     if (p.startsWith("actions/runs?")) return { workflow_runs: runs };
     if (p.startsWith("pulls?")) return [await api("pulls/10")];
-    const i = items.find(
-      (i) => p.includes(i.head_sha) || p.startsWith("pulls/" + i.pr),
-    )!;
+    const i = items.find((i) => p.includes(i.head_sha) || p.startsWith("pulls/" + i.pr))!;
     if (p.includes("/reviews?")) return [];
     const files = [
       {
@@ -80,9 +78,7 @@ function setup(votes: string[], count = 1) {
     const verdict = votes.shift();
     if (verdict === "failure") throw Error("private CLI output");
     if (changes.paused)
-      worker.controls.change(new URLSearchParams("revision=0&action=pause"), [
-        repo,
-      ]);
+      worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
     return {
       model,
       durationMs: 1,
@@ -110,10 +106,7 @@ function setup(votes: string[], count = 1) {
 }
 
 test("failed CI routes to a fix before the CLI gate reviews the corrected commit", async () => {
-  const { worker, plan, calls, writes, routines, runs, api, inputs } = setup([
-    "block",
-    "confirm",
-  ]);
+  const { worker, plan, calls, writes, routines, runs, api, inputs } = setup(["block", "confirm"]);
   const item = plan.items[0];
   runs.push({
     id: 42,
@@ -133,18 +126,14 @@ test("failed CI routes to a fix before the CLI gate reviews the corrected commit
   const fixed = "c".repeat(40);
   worker.client = () => async (p, method, body) => {
     if (p.startsWith("git/matching-refs/"))
-      return [
-        { ref: "refs/heads/claude/stitch-" + b.id, object: { sha: fixed } },
-      ];
+      return [{ ref: "refs/heads/claude/stitch-" + b.id, object: { sha: fixed } }];
     if (p === "commits/" + fixed)
       return {
         sha: fixed,
         parents: [{ sha: base_sha }],
         commit: {
           message:
-            "Stitch-Result: " +
-            b.id +
-            " ok\nClaude-Session: https://claude.ai/code/session_valid",
+            "Stitch-Result: " + b.id + " ok\nClaude-Session: https://claude.ai/code/session_valid",
         },
         stats: { total: 2 },
         files: [
@@ -183,10 +172,7 @@ test("a dashboard request uses the same CLI gate and cannot bypass Opus", async 
   });
 });
 test("a confirmed blocker stops integration and lets only an approved sibling recover", async () => {
-  const { worker, calls, writes, routines, plan, api } = setup(
-    ["ok", "block", "confirm"],
-    2,
-  );
+  const { worker, calls, writes, routines, plan, api } = setup(["ok", "block", "confirm"], 2);
   await worker.launch(plan);
   expect(calls).toEqual(["haiku", "codex", "opus"]);
   expect(writes).toEqual([]);
@@ -207,16 +193,10 @@ test("a confirmed blocker stops integration and lets only an approved sibling re
   });
   expect(JSON.stringify(view)).not.toContain("private CLI output");
   expect(JSON.stringify(view)).not.toContain("src/game.ts");
-  expect((await resolveBatch(api, b, [b])).map((r) => r.status)).toEqual([
-    "queued",
-    "waiting",
-  ]);
+  expect((await resolveBatch(api, b, [b])).map((r) => r.status)).toEqual(["queued", "waiting"]);
 });
 test("a dismissal hands off only the pinned approved inputs for integration", async () => {
-  const { worker, calls, routines, plan } = setup(
-    ["block", "dismiss", "ok"],
-    2,
-  );
+  const { worker, calls, routines, plan } = setup(["block", "dismiss", "ok"], 2);
   await worker.launch(plan);
   expect(calls).toEqual(["haiku", "opus", "codex"]);
   expect(routines).toHaveLength(1);

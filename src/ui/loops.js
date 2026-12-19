@@ -41,7 +41,9 @@ function createLoopPanel() {
       .join(" · ") || "Sin loop asociado";
   const state = (t) => labels[t.state] || ["Estado pendiente", "muted"];
   const terminal = (t) =>
-    ["COMPLETED", "FAILED", "REFUSED", "SKIPPED", "CANCELLED", "CANCELED", "CLOSED"].includes(t.state);
+    ["COMPLETED", "FAILED", "REFUSED", "SKIPPED", "CANCELLED", "CANCELED", "CLOSED"].includes(
+      t.state,
+    );
   const status = (message) => $("loop-list").replaceChildren(div("empty", icon("loops"), message));
 
   function reset() {
@@ -68,7 +70,10 @@ function createLoopPanel() {
     const request = generation;
     loading = (async () => {
       try {
-        const res = await fetch("/dashboard/loops", { cache: "no-store", signal: AbortSignal.timeout(15000) });
+        const res = await fetch("/dashboard/loops", {
+          cache: "no-store",
+          signal: AbortSignal.timeout(15000),
+        });
         if (res.status === 401) return location.replace("/dashboard");
         if (!res.ok) throw Error();
         const fresh = await res.json();
@@ -186,7 +191,10 @@ function createLoopPanel() {
         ["Proyecto", p.repo],
         ["Loop", description(p, t)],
         ["Actualización", date(t.updated)],
-        ["Pull request", t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : "Sin PR asociado"],
+        [
+          "Pull request",
+          t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : "Sin PR asociado",
+        ],
       ),
     ];
     if (t.state === "PENDING") body.push(submitForm("cancel", t.id, [], "Quitar de la cola"));
@@ -225,12 +233,24 @@ function createLoopPanel() {
   function clean(rows, restore) {
     const action = restore ? "restore" : "archive";
     const title =
-      (restore ? "Restaurar " : "Archivar ") + rows.length + (rows.length === 1 ? " tarea" : " tareas");
+      (restore ? "Restaurar " : "Archivar ") +
+      rows.length +
+      (rows.length === 1 ? " tarea" : " tareas");
     const list = el("ul", "loop-preview");
     for (const { p, t } of rows) {
-      const input = Object.assign(el("input"), { type: "hidden", name: "pick", value: t.archiveKey });
+      const input = Object.assign(el("input"), {
+        type: "hidden",
+        name: "pick",
+        value: t.archiveKey,
+      });
       list.append(
-        el("li", "", input, t.title, span("muted", p.repo + (t.pr ? " · PR #" + t.pr : " · " + state(t)[0]))),
+        el(
+          "li",
+          "",
+          input,
+          t.title,
+          span("muted", p.repo + (t.pr ? " · PR #" + t.pr : " · " + state(t)[0])),
+        ),
       );
     }
     const hint = el(
@@ -283,12 +303,19 @@ function createLoopPanel() {
       };
       line.append(pick);
       line.classList.add("can-pick");
-    } else line.append(span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)));
+    } else
+      line.append(
+        span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
+      );
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
     const info = div("loop-copy", title, meta);
     if (pending) {
       info.append(
-        span("loop-solution", t.title, options.length > 1 ? " · " + options.length + " soluciones" : ""),
+        span(
+          "loop-solution",
+          t.title,
+          options.length > 1 ? " · " + options.length + " soluciones" : "",
+        ),
       );
       const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
       start.disabled = title.disabled;
@@ -298,7 +325,11 @@ function createLoopPanel() {
       line.append(
         info,
         badge(state(t)),
-        div("loop-result flex", t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : time(t.updated), more),
+        div(
+          "loop-result flex",
+          t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : time(t.updated),
+          more,
+        ),
       );
     }
     return line;
@@ -352,11 +383,16 @@ function createLoopPanel() {
       };
       for (const g of p.goals) {
         group.append(
-          entry(p.repo + "/" + g.id, g.title, span("muted", p.tasks.filter((t) => t.goals.includes(g.id)).length)),
+          entry(
+            p.repo + "/" + g.id,
+            g.title,
+            span("muted", p.tasks.filter((t) => t.goals.includes(g.id)).length),
+          ),
         );
         opt.append(new Option(g.title, p.repo + "/" + g.id));
       }
-      if (!p.goals.length) group.append(span("muted", p.error || (p.paused ? "En pausa" : "Sin loops")));
+      if (!p.goals.length)
+        group.append(span("muted", p.error || (p.paused ? "En pausa" : "Sin loops")));
       nav.append(group);
       select.append(opt);
     }
@@ -382,11 +418,22 @@ function createLoopPanel() {
     const at = Math.min(...projects.map((p) => p.at));
     $("stamp").textContent = !projects.length
       ? "Loops desactivados"
-      : at ? "Stitch actualizado " + ago(at) : "Esperando sincronización";
+      : at
+        ? "Stitch actualizado " + ago(at)
+        : "Esperando sincronización";
     $("refresh").classList.toggle("stale-sync", !!error || projects.some((p) => p.error));
-    const queued = board.projects.reduce((n, p) => n + p.tasks.filter(t => t.state === "PENDING").length, 0);
-    data.loopCapacity = { limit: board.limit, revision: board.revision, active: board.active, pending: queued };
-    $("loop-capacity").textContent = board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
+    const queued = board.projects.reduce(
+      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
+      0,
+    );
+    data.loopCapacity = {
+      limit: board.limit,
+      revision: board.revision,
+      active: board.active,
+      pending: queued,
+    };
+    $("loop-capacity").textContent =
+      board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
     catalog(projects);
     const alerts = projects
       .filter((p) => p.paused || p.error)
@@ -495,7 +542,8 @@ function createLoopPanel() {
           "text-link",
           label,
           () => {
-            for (const entry of selectable.slice(0, 50)) picks.set(entry.t.key, { ...entry, selected: entry.t });
+            for (const entry of selectable.slice(0, 50))
+              picks.set(entry.t.key, { ...entry, selected: entry.t });
             display();
           },
           label,
@@ -516,7 +564,8 @@ function createLoopPanel() {
     $("loop-page").textContent = page + 1 + " de " + pages;
     $("loop-prev").disabled = page === 0;
     $("loop-next").disabled = page + 1 >= pages;
-    if (!projects.length) return status("Este proyecto no tiene un espacio de trabajo de Stitch configurado.");
+    if (!projects.length)
+      return status("Este proyecto no tiene un espacio de trabajo de Stitch configurado.");
     if (!items.length)
       return status(
         pending
@@ -549,3 +598,5 @@ function createLoopPanel() {
   };
   return { display, load, reset, invalidate };
 }
+
+globalThis.createLoopPanel = createLoopPanel;

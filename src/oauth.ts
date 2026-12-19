@@ -5,6 +5,7 @@ import {
   randomBytes,
   timingSafeEqual,
 } from "node:crypto";
+
 const callback = "https://stitch.franprince.dev/dashboard/callback";
 const flowCookie = "__Host-stitch-oauth";
 const flowKeyDomain = "stitch-oauth-flow-v1\0";
@@ -24,51 +25,34 @@ export class GitHubLogin {
     private request: typeof fetch = fetch,
   ) {}
   get ready() {
-    return (
-      !!this.config.client &&
-      !!this.config.key &&
-      /^\d+$/.test(this.config.owner)
-    );
+    return !!this.config.client && !!this.config.key && /^\d+$/.test(this.config.owner);
   }
   private cookieKey() {
-    return createHash("sha256")
-      .update(flowKeyDomain)
-      .update(this.config.key)
-      .digest();
+    return createHash("sha256").update(flowKeyDomain).update(this.config.key).digest();
   }
   private seal(flow: Flow) {
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", this.cookieKey(), iv);
     cipher.setAAD(Buffer.from(flowCookie));
-    const ciphertext = Buffer.concat([
-      cipher.update(JSON.stringify(flow), "utf8"),
-      cipher.final(),
-    ]);
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(flow), "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
     return `${iv.toString("base64url")}.${ciphertext.toString("base64url")}.${tag.toString("base64url")}`;
   }
   private open(token: string): Flow | null {
-    if (
-      !this.config.key ||
-      !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token)
-    )
+    if (!this.config.key || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(token))
       return null;
     const [ivB64, ctB64, tagB64] = token.split(".");
     const iv = Buffer.from(ivB64, "base64url");
     const ciphertext = Buffer.from(ctB64, "base64url");
     const tag = Buffer.from(tagB64, "base64url");
-    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0)
-      return null;
+    if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) return null;
     try {
       const decipher = createDecipheriv("aes-256-gcm", this.cookieKey(), iv, {
         authTagLength: 16,
       });
       decipher.setAAD(Buffer.from(flowCookie));
       decipher.setAuthTag(tag);
-      const raw = Buffer.concat([
-        decipher.update(ciphertext),
-        decipher.final(),
-      ]).toString("utf8");
+      const raw = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
       const parsed = JSON.parse(raw);
       if (
         !parsed ||
@@ -94,10 +78,7 @@ export class GitHubLogin {
     const token = this.seal({ state, verifier, expires: Date.now() + 600000 });
     headers.set(
       "Set-Cookie",
-      flowCookie +
-        "=" +
-        token +
-        "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
+      flowCookie + "=" + token + "; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=600",
     );
     const params = new URLSearchParams({
       client_id: this.config.client,
@@ -128,22 +109,19 @@ export class GitHubLogin {
       u.searchParams.has("error")
     )
       return false;
-    const result = await this.request(
-      "https://github.com/login/oauth/access_token",
-      {
-        method: "POST",
-        redirect: "error",
-        headers: { Accept: "application/json" },
-        body: new URLSearchParams({
-          client_id: this.config.client,
-          client_secret: this.config.key,
-          code,
-          redirect_uri: callback,
-          code_verifier: flow.verifier,
-        }),
-        signal: AbortSignal.timeout(12000),
-      },
-    );
+    const result = await this.request("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      redirect: "error",
+      headers: { Accept: "application/json" },
+      body: new URLSearchParams({
+        client_id: this.config.client,
+        client_secret: this.config.key,
+        code,
+        redirect_uri: callback,
+        code_verifier: flow.verifier,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
     if (!result.ok) return false;
     const token = (await result.json()).access_token;
     if (!token || typeof token !== "string") return false;

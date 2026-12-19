@@ -1,15 +1,15 @@
 import { expect, test } from "bun:test";
-import { actionsGate, checks, workflows } from "./ci";
-import { GitHubError, type API } from "./github";
-import { inspectWorkflow } from "./onboard";
-import { Queue, fullName } from "./queue";
-import { classify, batchSummaries, type Row } from "./metrics";
 import { integrationReady } from "./auto-recovery";
-import { reviewTarget } from "./review-requests";
-import { Worker, type Batch } from "./worker";
+import { actionsGate, checks, workflows } from "./ci";
+import { type API, GitHubError } from "./github";
+import { batchSummaries, classify, type Row } from "./metrics";
+import { inspectWorkflow } from "./onboard";
 import { pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
+import { fullName, Queue } from "./queue";
 import { blockedReview } from "./review-report";
+import { reviewTarget } from "./review-requests";
+import { type Batch, Worker } from "./worker";
 
 const sha = (c: string) => c.repeat(40);
 const base = sha("a"),
@@ -42,9 +42,7 @@ function sandbox(adjust = false) {
     state: "awaiting",
     base_sha: base,
     session: "cse_start",
-    items: [
-      { pr: 23, branch, head_sha: source, paths: ["src/style.css"], lines: 2 },
-    ],
+    items: [{ pr: 23, branch, head_sha: source, paths: ["src/style.css"], lines: 2 }],
   };
   const pr = {
     number: 23,
@@ -104,9 +102,7 @@ function sandbox(adjust = false) {
       head_branch: branch,
       head_sha: pr.head.sha,
       head_repository: pr.head.repo,
-      pull_requests: [
-        { number: pr.number, base: { ...pr.base }, head: { sha: pr.head.sha } },
-      ],
+      pull_requests: [{ number: pr.number, base: { ...pr.base }, head: { sha: pr.head.sha } }],
     };
   }
   const file = (value: string) => ({
@@ -120,8 +116,7 @@ function sandbox(adjust = false) {
     if (method) writes.push(method + " " + path);
     if (path === "branches/develop") return { commit: { sha: config.base } };
     if (path === "pulls/23") return structuredClone(pr);
-    if (path === "pulls?state=open&base=develop&per_page=100&page=1")
-      return [pr];
+    if (path === "pulls?state=open&base=develop&per_page=100&page=1") return [pr];
     if (path === "pulls/23/files?per_page=100") return [file(config.applied)];
     if (path.startsWith("pulls/23/reviews?"))
       return config.changes
@@ -215,11 +210,8 @@ function sandbox(adjust = false) {
       if (config.loseLabel) throw Error("label response lost");
       return pr.labels;
     }
-    if (path.startsWith("actions/runs?"))
-      return { total_count: runs.length, workflow_runs: runs };
-    const attempt = path.match(
-      /^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/,
-    );
+    if (path.startsWith("actions/runs?")) return { total_count: runs.length, workflow_runs: runs };
+    const attempt = path.match(/^actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs\?/);
     if (attempt) {
       const id = Number(attempt[1]);
       return {
@@ -237,19 +229,13 @@ function sandbox(adjust = false) {
             labels: ["ubuntu-latest"],
             conclusion: "failure",
             check_run_url:
-              "https://api.github.com/repos/" +
-              fullName(repo) +
-              "/check-runs/" +
-              (id + 100),
+              "https://api.github.com/repos/" + fullName(repo) + "/check-runs/" + (id + 100),
             ...config.hostedJob,
           },
         ],
       };
     }
-    if (
-      path === "actions/runs/12/jobs?per_page=100" &&
-      runs[0]?.status === "queued"
-    )
+    if (path === "actions/runs/12/jobs?per_page=100" && runs[0]?.status === "queued")
       return {
         total_count: 1,
         jobs: [
@@ -266,9 +252,7 @@ function sandbox(adjust = false) {
     if (path.match(/^actions\/runs\/\d+\/jobs\?/)) {
       config.onJobs();
       return {
-        jobs: [
-          { name: "Verify", head_sha: pr.head.sha, conclusion: config.job },
-        ],
+        jobs: [{ name: "Verify", head_sha: pr.head.sha, conclusion: config.job }],
       };
     }
     if (path === "commits/" + pr.head.sha + "/check-runs?per_page=100")
@@ -338,9 +322,7 @@ function blockedSource() {
   const b = s.latest();
   b.reviewVerdict = "blocked";
   b.sourceFailures = [{ pr: 23, head_sha: source, run_id: 11, run_attempt: 1 }];
-  b.recovery = [
-    { pr: 23, sha: source, status: "waiting", reason: blockedReview },
-  ];
+  b.recovery = [{ pr: 23, sha: source, status: "waiting", reason: blockedReview }];
   b.recoveryChecked = Date.now();
   w.save(b, "waiting", blockedReview);
   w.requests.enqueue({ repo, num: 23, sha: source });
@@ -364,9 +346,7 @@ test("a private source that never started gets reviewed and fresh CI, then PC fa
   expect(s.pr.merged).toBeFalse();
   s.runs.push(s.run(12, "failure"));
   expect((await s.step()).message).toBe(pcWait);
-  expect(queue()).toMatchObject([
-    { pr: 23, head: source, base, run: 12, checkIds: [112] },
-  ]);
+  expect(queue()).toMatchObject([{ pr: 23, head: source, base, run: 12, checkIds: [112] }]);
   s.runs.push(s.run(13));
   expect((await s.step()).state).toBe("closing");
   expect(s.pr.merged).toBeTrue();
@@ -384,12 +364,10 @@ test("real or unverifiable source failures still request an Opus repair", async 
     "other actor",
   ]) {
     const s = blockedSource();
-    if (kind === "executed")
-      s.config.hostedJob = { steps: [{ conclusion: "failure" }] };
+    if (kind === "executed") s.config.hostedJob = { steps: [{ conclusion: "failure" }] };
     if (kind === "public") Object.assign(s.pr.head.repo, { private: false });
     if (kind === "missing PR") s.failed.pull_requests = [];
-    if (kind === "different head")
-      s.failed.pull_requests[0].head.sha = sha("4");
+    if (kind === "different head") s.failed.pull_requests[0].head.sha = sha("4");
     if (kind === "PC") s.config.hostedJob = { labels: ["stitch-pc-11"] };
     if (kind === "runner") s.config.hostedJob = { runner_id: 42 };
     if (kind === "other actor") s.failed.actor.login = "other";
@@ -533,8 +511,7 @@ test("a new failed attempt still needs a repair, other queues still block a stal
   ]) {
     const s = fallback(kind !== "new-attempt");
     s.config.base = sha("7");
-    if (kind === "failure")
-      Object.assign(s.oldRun, { status: "completed", conclusion: "failure" });
+    if (kind === "failure") Object.assign(s.oldRun, { status: "completed", conclusion: "failure" });
     if (kind === "new-attempt") s.oldRun.run_attempt = 2;
     if (kind === "other-owner") s.oldRun.actor.login = "other";
     if (kind === "new-base") s.oldRun.pull_requests[0].base.sha = s.config.base;
@@ -558,7 +535,9 @@ test("onboarding only accepts the scoped label event alongside ordinary PR event
     "(github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/'))",
   );
   expect(inspectWorkflow(guarded, ["Verify"])).toBeTrue();
-  expect(() => inspectWorkflow(guarded.replace("!= 'labeled'", "== 'labeled'"), ["Verify"])).toThrow();
+  expect(() =>
+    inspectWorkflow(guarded.replace("!= 'labeled'", "== 'labeled'"), ["Verify"]),
+  ).toThrow();
   for (const invalid of [
     workflow.replace("reopened, ", ""),
     workflow.replace("labeled]", "labeled, edited]"),
@@ -590,11 +569,7 @@ test("equal merge trees keep the original SHA and require fresh, successful CI o
   s.runs.push(s.run(13));
   expect((await s.step()).state).toBe("closing");
   expect((await s.step()).state).toBe("done");
-  expect(s.writes).toEqual([
-    "POST labels",
-    "POST issues/23/labels",
-    "PUT pulls/23/merge",
-  ]);
+  expect(s.writes).toEqual(["POST labels", "POST issues/23/labels", "PUT pulls/23/merge"]);
 });
 
 test("a stale PR base can catch up without losing the review or changing the source", async () => {
@@ -619,10 +594,7 @@ test("persistent lag refreshes the PR with the reviewed tree and waits for a new
   expect(await s.step()).toMatchObject({ state: "checking", head: corrected });
   expect(s.commits).toMatchObject([{ tree, parents: [source, base] }]);
   expect((await s.step()).state).toBe("checking");
-  expect(s.writes).toEqual([
-    "POST git/commits",
-    "PATCH git/refs/heads/" + branch,
-  ]);
+  expect(s.writes).toEqual(["POST git/commits", "PATCH git/refs/heads/" + branch]);
   s.pr.base.sha = base;
   await s.step();
   expect(s.writes).toHaveLength(2);
@@ -636,15 +608,7 @@ test("persistent lag refreshes the PR with the reviewed tree and waits for a new
 });
 
 test("stale metadata cannot authorize changes after drift or failed verification", async () => {
-  for (const issue of [
-    "base",
-    "source",
-    "ref",
-    "review",
-    "ancestor",
-    "parent",
-    "label",
-  ]) {
+  for (const issue of ["base", "source", "ref", "review", "ancestor", "parent", "label"]) {
     const s = sandbox();
     s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
     await s.step();
@@ -679,23 +643,17 @@ test("a held approved result resumes once across restarts even at quota, only on
     b.head = sha("e");
     b.reviewVerdict = guard === "blocked" ? "blocked" : "ok";
     if (guard === "expired") b.started -= 7200001;
-    if (guard === "lagging")
-      s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
+    if (guard === "lagging") s.pr.base.sha = s.config.mergedBase = s.config.fork = sha("1");
     if (guard === "pending") w.requests.enqueue({ repo, num: 23, sha: source });
     b.recovery = [{ pr: 23, sha: source, status: "waiting", reason: "old" }];
     b.recoveryChecked = Date.now();
     w.save(b, "waiting", "Inputs changed");
-    w.controls.change(new URLSearchParams("action=save&revision=0&limit=1"), [
-      repo,
-    ]);
+    w.controls.change(new URLSearchParams("action=save&revision=0&limit=1"), [repo]);
     if (guard === "base") s.config.base = sha("9");
     if (guard === "source") s.pr.head.sha = sha("9");
     if (guard === "ref") s.config.result = sha("9");
     if (guard === "paused")
-      w.controls.change(
-        new URLSearchParams("action=stop&revision=1&scope=" + repo),
-        [repo],
-      );
+      w.controls.change(new URLSearchParams("action=stop&revision=1&scope=" + repo), [repo]);
     if (guard === "newer") w.save({ ...b, id: "next" }, "done");
     await w.tick([repo]);
     await s.boot().tick([repo]);
@@ -723,10 +681,7 @@ test("a held approved result resumes once across restarts even at quota, only on
 
 test("an invalid label guard pauses the attempt before writing a branch or opening another PR", async () => {
   const s = sandbox(true);
-  s.config.workflow = workflow.replace(
-    "== github.repository",
-    "!= github.repository",
-  );
+  s.config.workflow = workflow.replace("== github.repository", "!= github.repository");
   expect(await s.step()).toMatchObject({ state: "hold" });
   expect(s.writes).toEqual([]);
 });
@@ -777,9 +732,7 @@ test("publish only the approved tree without force and recover lost write receip
       "POST issues/23/labels",
       "PUT pulls/23/merge",
     ]);
-    expect(
-      reviewTarget([s.latest()], { repo, num: 23, sha: corrected }),
-    ).toBeUndefined();
+    expect(reviewTarget([s.latest()], { repo, num: 23, sha: corrected })).toBeUndefined();
   }
 });
 
@@ -889,9 +842,7 @@ test("recovery validates the original branch and the dashboard associates the co
   s.config.changes = true;
   expect(await integrationReady(s.api, held)).toBeFalse();
   const rows = classify(
-    [corrected, sha("3")].map(
-      (sha) => ({ repo, num: 23, sha, state: "OPEN" }) as Row,
-    ),
+    [corrected, sha("3")].map((sha) => ({ repo, num: 23, sha, state: "OPEN" }) as Row),
     [b],
   );
   expect(rows[0].batchId).toBe(b.id);
@@ -914,8 +865,7 @@ test("the original PR gate requires all four Asaichi jobs from the right workflo
     conclusion: "success",
     head_sha: source,
   }));
-  const api: API = async (path) =>
-    path.includes("/jobs?") ? { jobs } : { workflow_runs: [run] };
+  const api: API = async (path) => (path.includes("/jobs?") ? { jobs } : { workflow_runs: [run] });
   const gate = () =>
     actionsGate(
       {

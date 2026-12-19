@@ -1,19 +1,18 @@
-import { conflictAPI, type API } from "./github";
 import {
   applyConflict,
   ConflictError,
-  prepareConflict,
   type Proposal,
+  prepareConflict,
   type Target,
 } from "./conflict-merge";
 import type { Family } from "./conflict-model";
+import { type API, conflictAPI } from "./github";
 import type { Worker } from "./worker";
 
 type Job = {
   id: string;
   family: Family;
-  result:
-    "preparing" | "proposed" | "applying" | "applied" | "unknown" | "error";
+  result: "preparing" | "proposed" | "applying" | "applied" | "unknown" | "error";
   proposal?: Proposal;
   commit?: string;
   error?: string;
@@ -43,8 +42,7 @@ export class ConflictFixes {
     let job = this.jobs.get(k);
     if (action === "status") {
       const proposal = job?.proposal;
-      if (!job || !proposal || job.result !== "proposed")
-        return this.status(target);
+      if (!job || !proposal || job.result !== "proposed") return this.status(target);
       const { model, branch, base, blocks } = proposal;
       return { result: "proposed", id: job.id, model, branch, base, blocks };
     }
@@ -53,10 +51,8 @@ export class ConflictFixes {
       const choice = this.worker.conflictModels
         .options(target.repo)
         .find((m) => m.family === form.get("model"));
-      if (!choice || form.get("metered") !== "yes")
-        return { result: "invalid" };
-      if (!choice.available || (job && job.result !== "error"))
-        return { result: "stale" };
+      if (!choice || form.get("metered") !== "yes") return { result: "invalid" };
+      if (!choice.available || (job && job.result !== "error")) return { result: "stale" };
       job = {
         id: crypto.randomUUID(),
         family: choice.family,
@@ -68,8 +64,7 @@ export class ConflictFixes {
         if (this.jobs.get(k)?.id === id) this.jobs.delete(k);
       }, 15 * 60_000).unref();
     } else if (action === "apply" || action === "discard") {
-      if (!job || job.result !== "proposed" || form.get("id") !== job.id)
-        return { result: "stale" };
+      if (job?.result !== "proposed" || form.get("id") !== job.id) return { result: "stale" };
       if (action === "discard") {
         this.jobs.delete(k);
         return { result: "ready" };
@@ -83,10 +78,7 @@ export class ConflictFixes {
 
   private async run(target: Target, job: Job, authorized: () => boolean) {
     try {
-      const client = this.worker.controls.guard(
-        target.repo,
-        this.client(target.repo, target.num),
-      );
+      const client = this.worker.controls.guard(target.repo, this.client(target.repo, target.num));
       const api: API = async (path, method = "GET", body) => {
         if (method !== "GET" && !authorized())
           throw new ConflictError("Cambió el estado del PR o de la sesión.");

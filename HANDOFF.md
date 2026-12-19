@@ -4,12 +4,12 @@
 
 - `Dockerfile` fija `oven/bun:1.4.5` por digest SHA-256 inmutable y define un `HEALTHCHECK` con `bun` contra `http://127.0.0.1:3180/health` para que Docker y Dokploy detecten ciclos detenidos del worker.
 - `.github/workflows/container-release.yml` ejecuta el job `verify` (permisos de solo lectura `contents: read`) en cada PR y push a `develop`: corre `bun --no-env-file test`, construye el contenedor y ejecuta un smoke check con `DATA_DIR` temporal y **sin secretos de producción**, comprobando que no haya errores de archivos faltantes (`src/release-template.md`, `src/ui/*`), que `/health` devuelva HTTP `503` con `{"healthy":false,"state":"unconfigured","updated":null}`, y que `/`, `/assets/observatory.png` y `/assets/inter.woff2` devuelvan HTTP `200`.
-- En pushes a `develop`, tras pasar `verify`, el job `publish` (único job con `packages: write`, `id-token: write` y `attestations: write`) publica `ghcr.io/franprince/stitch-orchestrator` con el tag del SHA del commit y `develop`, adjunta la atestación SLSA con `actions/attest-build-provenance`, escribe el digest y las sumas SHA-256 en el resumen del workflow y sube un artefacto `container-checksums-<run_id>-<run_attempt>`.
+- En pushes a `develop`, `verify` guarda la imagen probada como artefacto por un día. El job `publish` comprueba el ID de la imagen antes de subirla. Este job (único job con `packages: write`, `id-token: write` y `attestations: write`) publica `ghcr.io/franprince/stitch-orchestrator` con el tag del SHA del commit y `develop`, adjunta la atestación SLSA con `actions/attest-build-provenance`, escribe el digest y las sumas SHA-256 en el resumen del workflow y sube un artefacto `container-checksums-<run_id>-<run_attempt>`.
 
 ### Verificación local de contenedor
 
 ```sh
-bun install --frozen-lockfile && bun --no-env-file test
+bun install --frozen-lockfile --ignore-scripts && bun --no-env-file test
 docker build -t stitch-orchestrator:smoke .
 SMOKE_DATA_DIR="$(mktemp -d)" && chmod 0777 "$SMOKE_DATA_DIR"
 docker run -d --name stitch-orchestrator-smoke -p 127.0.0.1:3180:3180 \
@@ -29,10 +29,11 @@ Los pasos administrativos en Dokploy quedan como propuesta manual para el manten
 
 1. Tras integrar en `develop`, esperar a que `Container release` finalice en verde y obtener el digest `sha256:...` (o tag de commit SHA) desde el resumen del workflow o el artefacto de checksums.
 2. Verificar la atestación SLSA antes de desplegar:
+
    ```sh
    gh attestation verify "oci://ghcr.io/franprince/stitch-orchestrator@sha256:<DIGEST>" --owner franprince
    ```
-3. *(Configuración administrativa única en Dokploy)*: Configurar el origen de `stitch-worker` como imagen Docker desde `ghcr.io/franprince/stitch-orchestrator` (usando un token de solo lectura `read:packages` si el paquete GHCR es privado).
+3. _(Configuración administrativa única en Dokploy)_: Configurar el origen de `stitch-worker` como imagen Docker desde `ghcr.io/franprince/stitch-orchestrator` (usando un token de solo lectura `read:packages` si el paquete GHCR es privado).
 4. Actualizar la referencia de imagen de `stitch-worker` en Dokploy al tag del SHA verificado o al digest inmutable `@sha256:<DIGEST>` y ejecutar el despliegue manual.
 5. Preservar en cada actualización las variables de entorno existentes, una sola réplica, el puerto interno `3180` y el volumen persistente `/var/lib/stitch` (`queue.sqlite`). Confirmar luego el `HEALTHCHECK` en verde, `Worker tick complete` en logs y HTTPS en `https://stitch.franprince.dev`.
 

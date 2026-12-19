@@ -176,8 +176,7 @@ export class StitchLoops implements LoopAPI {
   private async listAssessments(repo: string, base: string, insightIds: string[]) {
     if (!insightIds.length) return [];
     const chunks: string[][] = [];
-    for (let i = 0; i < insightIds.length; i += 20)
-      chunks.push(insightIds.slice(i, i + 20));
+    for (let i = 0; i < insightIds.length; i += 20) chunks.push(insightIds.slice(i, i + 20));
     const pages = await Promise.all(
       chunks.map((chunk) => {
         const filter = chunk.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
@@ -256,9 +255,7 @@ export class StitchLoops implements LoopAPI {
         jobs
           .filter((t) => !t.title && t.assessment)
           .map((t) => id(t.assessment, base + "/assessments"))
-          .filter(
-            (aid) => !assessments.has(aid) && !this.assessmentTitles.has(base + "/" + aid),
-          ),
+          .filter((aid) => !assessments.has(aid) && !this.assessmentTitles.has(base + "/" + aid)),
       ),
     ];
     if (missingTitleIds.length) {
@@ -288,8 +285,7 @@ export class StitchLoops implements LoopAPI {
       const fallbackTitle =
         a?.title || (row.assessment ? this.assessmentTitles.get(base + "/" + row.assessment) : "");
       if (!t.title && fallbackTitle) row.title = fallbackTitle;
-      for (const k of [...row.insights, ...refs(a?.insights, base + "/insights")])
-        taken.add(k);
+      for (const k of [...row.insights, ...refs(a?.insights, base + "/insights")]) taken.add(k);
       return row;
     });
     const solutions: Solution[] = [];

@@ -22,6 +22,9 @@ env:
 jobs:
   verify:
     name: Build and smoke test container
+    outputs:
+      image_archive: ${{ steps.package.outputs.archive }}
+      image_id: ${{ steps.package.outputs.image_id }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,11 +39,17 @@ jobs:
 
       - name: Install dependencies and run tests
         run: |
-          bun install --frozen-lockfile
+          bun install --frozen-lockfile --ignore-scripts
           bun --no-env-file test
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
       - name: Build container image for smoke test
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -48,6 +57,8 @@ jobs:
           context: .
           load: true
           push: false
+          provenance: false
+          labels: ${{ steps.meta.outputs.labels }}
           tags: stitch-orchestrator:smoke
 
       - name: Run container runtime smoke check
@@ -108,7 +119,7 @@ jobs:
 
           HEALTH_STATUS="$(curl -sS -D "$TMP_OUT/health.headers" -o "$TMP_OUT/health.body" -w '%{http_code}' http://127.0.0.1:3180/health)"
           if [ "$HEALTH_STATUS" != "503" ]; then
-            echo "Expected /health HTTP 503 when paused, got $HEALTH_STATUS" >&2
+            echo "Expected /health HTTP 503 when unconfigured, got $HEALTH_STATUS" >&2
             cat "$TMP_OUT/health.body" >&2
             exit 1
           fi
@@ -154,6 +165,25 @@ jobs:
 
           echo "Container smoke check passed."
 
+      # Transfer the tested image. A rebuild could fetch different OS packages.
+      - name: Save the smoke-tested image
+        id: package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+        run: |
+          set -euo pipefail
+          docker image save -o "$RUNNER_TEMP/tested.tar" stitch-orchestrator:smoke
+          echo "image_id=$(docker image inspect --format '{{.Id}}' stitch-orchestrator:smoke)" >> "$GITHUB_OUTPUT"
+          echo "archive=tested-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Transfer the tested image to the publish job
+        if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.package.outputs.archive }}
+          path: ${{ runner.temp }}/tested.tar
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
     name: Publish attested GHCR image
     needs: verify
@@ -168,8 +198,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Download the smoke-tested image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.verify.outputs.image_archive }}
+          path: ${{ runner.temp }}/tested
+
+      - name: Verify the loaded image identity
+        env:
+          EXPECTED_IMAGE: ${{ needs.verify.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          docker image load -i "$RUNNER_TEMP/tested/tested.tar"
+          [[ "$EXPECTED_IMAGE" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$(docker image inspect --format '{{.Id}}' stitch-orchestrator:smoke)" = "$EXPECTED_IMAGE"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -178,24 +220,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=develop
-            type=sha,prefix=,format=long
-
-      - name: Build and push container image
+      - name: Push the tested image by commit
         id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          push: true
-          provenance: false
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+        env:
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        run: |
+          set -euo pipefail
+          docker tag stitch-orchestrator:smoke "$FULL_IMAGE:$GITHUB_SHA"
+          docker push "$FULL_IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"
+          digest="$(awk '{for(i=1;i<NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/push.log" | tail -1)"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
@@ -203,6 +238,16 @@ jobs:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+      - name: Tag the attested image as develop
+        env:
+          FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker tag stitch-orchestrator:smoke "$FULL_IMAGE:develop"
+          docker push "$FULL_IMAGE:develop" | tee "$RUNNER_TEMP/develop.log"
+          grep -Fq "digest: $IMAGE_DIGEST " "$RUNNER_TEMP/develop.log"
 
       - name: Record digest and checksum summary
         env:

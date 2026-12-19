@@ -147,8 +147,7 @@ test("createOpenAIResponse rejects non-OK HTTP status and malformed envelopes", 
   ];
 
   for (const payload of malformedCases) {
-    const request = (async () =>
-      Response.json(payload)) as unknown as typeof fetch;
+    const request = (async () => Response.json(payload)) as unknown as typeof fetch;
     await expect(
       createOpenAIResponse({
         request,

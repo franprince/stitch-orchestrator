@@ -2,13 +2,13 @@ import { projects } from "./art";
 
 // Reuse the same stroke icons in the HTML and in rows created on the client.
 const paths = {
-  loops: "M12 12C9 7 7.5 6 5.5 6a6 6 0 0 0 0 12C10 18 14 6 18.5 6a6 6 0 0 1 0 12C16.5 18 15 17 12 12Z",
+  loops:
+    "M12 12C9 7 7.5 6 5.5 6a6 6 0 0 0 0 12C10 18 14 6 18.5 6a6 6 0 0 1 0 12C16.5 18 15 17 12 12Z",
   play: "M6 4l14 8-14 8z",
   warning: "M12 3 1.8 21h20.4L12 3Zm0 6v5m0 3h.01",
   dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   stitch: "M2 7h4c6 0 6 10 12 10h4M2 17h4c6 0 6-10 12-10h4",
-  workflow:
-    "M3 3h5v5H3zm0 13h5v5H3zm13-7h5v6h-5zM8 5h1c5 0 1 7 7 7M8 19h1c5 0 1-7 7-7",
+  workflow: "M3 3h5v5H3zm0 13h5v5H3zm13-7h5v6h-5zM8 5h1c5 0 1 7 7 7M8 19h1c5 0 1-7 7-7",
   info: "M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0ZM12 11v5m0-9h.01",
   pause: "M9 6v12m6-12v12",
   merge:
@@ -23,8 +23,7 @@ const paths = {
   prev: "m15 6-6 6 6 6",
   arrow: "M4 12h16m-6-6 6 6-6 6",
   external: "M6 18 18 6M7 6h11v11",
-  refresh:
-    "M20.5 4v6h-6m6 0A8.8 8.8 0 0 0 4 8M3.5 20v-6h6m-6 0A8.8 8.8 0 0 0 20 16",
+  refresh: "M20.5 4v6h-6m6 0A8.8 8.8 0 0 0 4 8M3.5 20v-6h6m-6 0A8.8 8.8 0 0 0 20 16",
   logout: "M9 4H4v16h5m-1-8h13m-5-5 5 5-5 5",
   pulse: "M2 12h5l3-9 4 18 3-9h5",
   plus: "M12 4v16M4 12h16",
@@ -41,10 +40,7 @@ const paths = {
 };
 export const symbols = `<svg aria-hidden="true" width="0" height="0" style="position:absolute"><defs>
   ${Object.entries(paths)
-    .map(
-      ([id, d]) =>
-        `<symbol id="i-${id}" viewBox="0 0 24 24"><path d="${d}"/></symbol>`,
-    )
+    .map(([id, d]) => `<symbol id="i-${id}" viewBox="0 0 24 24"><path d="${d}"/></symbol>`)
     .join("")}
   ${Object.entries(projects)
     .map(

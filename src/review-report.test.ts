@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { Metrics, batchSummaries, classify, summarize } from "./metrics";
+import { batchSummaries, classify, Metrics, summarize } from "./metrics";
 import { Queue } from "./queue";
 import { classifyReview } from "./review-model";
 import { blockedReview, classifyPR, reviewVerdict } from "./review-report";
-import { Worker, type Batch } from "./worker";
+import { type Batch, Worker } from "./worker";
 
 const item = { pr: 42, head_sha: "src", paths: ["src/button.ts"], lines: 214 };
 const batch: Batch = {
@@ -33,14 +33,9 @@ const pr = {
 };
 test("standard PRs can share an Opus batch without inheriting each other's criteria", () => {
   const items = [item, { ...item, pr: 43, paths: ["src/tooltip.ts"] }];
-  const [report] = batchSummaries([
-    { ...batch, items, review: classifyReview(items, 1) },
-  ]);
+  const [report] = batchSummaries([{ ...batch, items, review: classifyReview(items, 1) }]);
   expect(report.review?.model).toBe("opus");
-  expect(report.items.map((i) => i.classification?.level)).toEqual([
-    "standard",
-    "standard",
-  ]);
+  expect(report.items.map((i) => i.classification?.level)).toEqual(["standard", "standard"]);
   expect(report.verdict).toBe("pending");
   expect(classifyPR({ ...item, lines: 400 })).toMatchObject({
     level: "complex",
@@ -50,10 +45,7 @@ test("standard PRs can share an Opus batch without inheriting each other's crite
   expect(JSON.stringify(report)).not.toContain(batch.session!);
 });
 test("a backend PR and its standard partner keep distinct classes on retry", () => {
-  const items = [
-    item,
-    { ...item, pr: 48, lines: 18, paths: ["src/server/routes.ts"] },
-  ];
+  const items = [item, { ...item, pr: 48, lines: 18, paths: ["src/server/routes.ts"] }];
   const [report] = batchSummaries([
     { ...batch, items, attempt: 2, review: classifyReview(items, 2) },
   ]);
@@ -68,13 +60,11 @@ test("unbatched classification uses complete GitHub metadata and stays prelimina
   expect(row.reviewDecision).toBe("APPROVED");
   expect(JSON.stringify(row)).not.toContain("src/button.ts");
   expect(
-    summarize({ ...pr, files: { ...pr.files, totalCount: 33 } }, batch.repo)
-      .preliminary,
+    summarize({ ...pr, files: { ...pr.files, totalCount: 33 } }, batch.repo).preliminary,
   ).toBeUndefined();
-  expect(
-    summarize({ ...pr, mergeable: "CONFLICTING" }, batch.repo).preliminary
-      ?.level,
-  ).toBe("complex");
+  expect(summarize({ ...pr, mergeable: "CONFLICTING" }, batch.repo).preliminary?.level).toBe(
+    "complex",
+  );
   expect(classify([row], [batch])[0].preliminary).toBeUndefined();
 });
 test("GitHub sync records the worker's scope decision without retaining file names", () => {
@@ -91,12 +81,8 @@ test("GitHub sync records the worker's scope decision without retaining file nam
     expect(JSON.stringify(row)).not.toContain(path);
     return row.scope;
   };
-  expect(scope("src/components/game/session-summary-card.tsx")?.status).toBe(
-    "ok",
-  );
-  expect(scope("src/server/auth/validate.ts")?.reason).toContain(
-    "autenticación",
-  );
+  expect(scope("src/components/game/session-summary-card.tsx")?.status).toBe("ok");
+  expect(scope("src/server/auth/validate.ts")?.reason).toContain("autenticación");
   expect(scope("scripts/check-fonts.ts")?.reason).toContain("scripts");
   expect(scope("src/ui.ts", 10, "RENAMED")?.reason).toContain("renombrado");
   expect(scope("src/ui.ts", 1350)?.status).toBe("ok");
@@ -104,12 +90,10 @@ test("GitHub sync records the worker's scope decision without retaining file nam
   expect(scope("src/server/importer/backup.ts")?.status).toBe("inspection");
   expect(scope("src/server/db.ts", 2501)?.reason).toContain("2500");
   expect(
-    summarize({ ...pr, files: { totalCount: 300, nodes: [] } }, batch.repo)
-      .scope?.reason,
+    summarize({ ...pr, files: { totalCount: 300, nodes: [] } }, batch.repo).scope?.reason,
   ).toMatch(/300.*299/);
   expect(
-    summarize({ ...pr, files: { totalCount: 2, nodes: [] } }, batch.repo).scope
-      ?.reason,
+    summarize({ ...pr, files: { totalCount: 2, nodes: [] } }, batch.repo).scope?.reason,
   ).toContain("incompleto");
 });
 test("a current conflict is independent of file metadata, batch classification and verdict", () => {
@@ -122,12 +106,8 @@ test("a current conflict is independent of file metadata, batch classification a
     rejected: false,
     integrated: false,
   });
-  expect(
-    classify([row], [{ ...batch, state: "done" }])[0].conflict,
-  ).toBeFalse();
-  expect(
-    summarize({ ...conflict, state: "CLOSED" }, batch.repo).conflict,
-  ).toBeFalse();
+  expect(classify([row], [{ ...batch, state: "done" }])[0].conflict).toBeFalse();
+  expect(summarize({ ...conflict, state: "CLOSED" }, batch.repo).conflict).toBeFalse();
   const unknown = summarize({ ...pr, mergeable: "UNKNOWN" }, batch.repo);
   const old = { ...batch, items: [{ ...item, conflict: true }] };
   expect(classify([unknown], [old])[0].conflict).toBeFalse();
@@ -146,8 +126,7 @@ test("older open PRs gain and lose conflicts when only the base moves", async ()
         },
       },
     });
-  await metrics.sync(batch.repo, (async () =>
-    page([source])) as unknown as typeof fetch);
+  await metrics.sync(batch.repo, (async () => page([source])) as unknown as typeof fetch);
   for (const mergeable of ["CONFLICTING", "MERGEABLE"]) {
     const queries: any[] = [];
     const request = async (_url: string, init: RequestInit) => {
@@ -174,16 +153,12 @@ test("history never equates a hold to a verdict or infers a missing model", () =
   expect(report.review).toBeUndefined();
   expect(report.verdict).toBe("unknown");
   expect(reviewVerdict({ ...old, message: blockedReview })).toBe("blocked");
-  expect(
-    reviewVerdict({ ...old, head: "accepted", message: "CI timeout" }),
-  ).toBe("ok");
+  expect(reviewVerdict({ ...old, head: "accepted", message: "CI timeout" })).toBe("ok");
 });
 async function review(outcome: string, session = "abc") {
   const worker = new Worker(new Queue(), () => async (path) => {
     if (path.startsWith("git/matching-refs/"))
-      return [
-        { ref: "refs/heads/claude/stitch-demo", object: { sha: "result" } },
-      ];
+      return [{ ref: "refs/heads/claude/stitch-demo", object: { sha: "result" } }];
     if (path === "commits/result")
       return {
         sha: "result",
@@ -233,8 +208,5 @@ test("a later stale input holds integration without discarding a validated verdi
   const [row] = classify([summarize(pr, batch.repo)], [newer, held]);
   expect(row.batchId).toBe("retry");
   expect(row.reviewed).toBeFalse();
-  expect(batchSummaries([newer, held]).map((b) => b.verdict)).toEqual([
-    "pending",
-    "ok",
-  ]);
+  expect(batchSummaries([newer, held]).map((b) => b.verdict)).toEqual(["pending", "ok"]);
 });

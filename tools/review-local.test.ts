@@ -3,17 +3,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  claudeResult,
-  codexResult,
-  reviewer,
-  reviewInput,
-  subscription,
-} from "./review-local";
-import { estimate } from "./review-cost";
-import { git as hardenedGit, gitDiff } from "./git-diff";
-import { fromGit } from "./review-pr";
 import { route } from "../src/review-patch";
+import { gitDiff, git as hardenedGit } from "./git-diff";
+import { estimate } from "./review-cost";
+import { claudeResult, codexResult, reviewer, reviewInput, subscription } from "./review-local";
+import { fromGit } from "./review-pr";
 
 test("Codex requires ChatGPT and runs without write access or apps", () => {
   const { cli, args } = reviewer("codex");
@@ -34,12 +28,8 @@ test("Claude requires a signed-in subscription, without an API key", () => {
     subscriptionType: "max",
   };
   expect(subscription("claude", JSON.stringify(auth))).toBe(true);
-  expect(
-    subscription("claude", JSON.stringify({ ...auth, apiKeySource: "env" })),
-  ).toBe(false);
-  expect(
-    subscription("claude", JSON.stringify({ ...auth, loggedIn: false })),
-  ).toBe(false);
+  expect(subscription("claude", JSON.stringify({ ...auth, apiKeySource: "env" }))).toBe(false);
+  expect(subscription("claude", JSON.stringify({ ...auth, loggedIn: false }))).toBe(false);
   expect(subscription("claude", "")).toBe(false);
 });
 
@@ -50,8 +40,7 @@ test("Fable is explicit and its result cannot be replaced with Sonnet", () => {
   expect(args[args.indexOf("--tools") + 1]).toBe("");
   expect(args).toContain("--restricted");
   expect(args).not.toContain("--fallback-model");
-  const result = (model: string) =>
-    JSON.stringify({ modelUsage: { [model]: {} }, result: "OK" });
+  const result = (model: string) => JSON.stringify({ modelUsage: { [model]: {} }, result: "OK" });
   expect(claudeResult("fable", result("claude-fable-5-2")).review).toBe("OK");
   expect(() => claudeResult("fable", result("claude-sonnet-5-5"))).toThrow();
   expect(() => claudeResult("fable", '{"result":"OK"}')).toThrow();
@@ -76,11 +65,7 @@ test("structured Codex output separates reads and includes reasoning only once",
     },
   });
   const parse = (...lines: string[]) => codexResult(lines.join("\n"));
-  const result = parse(
-    '{"type":"thread.started","thread_id":"private"}',
-    message,
-    turn,
-  );
+  const result = parse('{"type":"thread.started","thread_id":"private"}', message, turn);
   expect(result).toEqual({
     model: "gpt-6.3-astra",
     review: "OK",
@@ -125,15 +110,10 @@ test("Opus verifies its alias and its cached estimate matches Claude Code", () =
   const result = claudeResult("opus", raw);
   expect(JSON.stringify(result)).not.toContain("private");
   expect(() => claudeResult("sonnet", raw)).toThrow();
-  expect(estimate(result).apiReportedCacheUSD).toBeCloseTo(
-    result.cliEstimateUSD,
-    9,
-  );
+  expect(estimate(result).apiReportedCacheUSD).toBeCloseTo(result.cliEstimateUSD, 9);
   expect(estimate(result).totalInput).toBe(17416);
   expect(estimate(result).chatgptStandardCredits).toBeUndefined();
-  expect(() =>
-    estimate({ ...result, usage: { ...result.usage, write5m: 1 } }),
-  ).toThrow();
+  expect(() => estimate({ ...result, usage: { ...result.usage, write5m: 1 } })).toThrow();
 });
 
 test("estimates refuse missing counts, unknown prices and unsupported context lengths", () => {
@@ -161,18 +141,13 @@ test("estimates refuse missing counts, unknown prices and unsupported context le
   ).toBeCloseTo(0.00094979, 9);
   expect(() => estimate({ model })).toThrow();
   expect(() => estimate({ model: "future-model", usage })).toThrow();
-  expect(() =>
-    estimate({ model, usage: { input: -10, read: 20, output: 10 } }),
-  ).toThrow();
-  expect(() =>
-    estimate({ model, usage: { input: 272000, read: 1, output: 10 } }),
-  ).toThrow();
-  expect(
-    estimate({ model: "claude-sonnet-5-5", usage }).apiReportedCacheUSD,
-  ).toBeCloseTo(330 / 1e6, 9);
-  expect(
-    estimate({ model: "claude-fable-5-2", usage }).apiNoCacheUSD,
-  ).toBeCloseTo(1440 / 1e6, 9);
+  expect(() => estimate({ model, usage: { input: -10, read: 20, output: 10 } })).toThrow();
+  expect(() => estimate({ model, usage: { input: 272000, read: 1, output: 10 } })).toThrow();
+  expect(estimate({ model: "claude-sonnet-5-5", usage }).apiReportedCacheUSD).toBeCloseTo(
+    330 / 1e6,
+    9,
+  );
+  expect(estimate({ model: "claude-fable-5-2", usage }).apiNoCacheUSD).toBeCloseTo(1440 / 1e6, 9);
 });
 
 test("reviews pinned patches on a divergent base without checking out or exposing the verdict", () => {
@@ -226,12 +201,8 @@ test("reviews pinned patches on a divergent base without checking out or exposin
     expect(input).not.toContain("private verdict");
     expect(input).not.toContain("uncommitted");
     expect(input).not.toContain("excluded");
-    expect(() => reviewInput(dir, base, ["1:" + first, "2:" + first])).toThrow(
-      "compartida",
-    );
-    expect(() => reviewInput(dir, base, ["238:" + sensitive])).toThrow(
-      "excluida",
-    );
+    expect(() => reviewInput(dir, base, ["1:" + first, "2:" + first])).toThrow("compartida");
+    expect(() => reviewInput(dir, base, ["238:" + sensitive])).toThrow("excluida");
     expect(() => reviewInput(dir, base, ["1:HEAD"])).toThrow();
     expect(() => reviewInput(dir, base, ["1:" + base])).toThrow("sin cambios");
     expect(git("rev-parse", "HEAD")).toBe(sensitive);
@@ -305,15 +276,7 @@ test("git and gitDiff isolate config, preserve --find-renames override order, an
     expect(noRenamesRaw).toContain(" A\0renamed.txt\0");
 
     // Passing --find-renames overrides --no-renames because ...args comes after
-    const withRenamesRaw = gitDiff(
-      dir,
-      "--find-renames",
-      "--raw",
-      "-z",
-      modified,
-      renamed,
-      "--",
-    );
+    const withRenamesRaw = gitDiff(dir, "--find-renames", "--raw", "-z", modified, renamed, "--");
     expect(withRenamesRaw).toMatch(/R100\0file\.txt\0renamed\.txt\0/);
 
     // Invalid refs throw in both git() and gitDiff()

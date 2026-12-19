@@ -3,14 +3,7 @@ import { execFileSync } from "node:child_process";
 export function git(dir: string, ...args: string[]): string {
   return execFileSync(
     "git",
-    [
-      "--no-lazy-fetch",
-      "--no-replace-objects",
-      "--literal-pathspecs",
-      "-C",
-      dir,
-      ...args,
-    ],
+    ["--no-lazy-fetch", "--no-replace-objects", "--literal-pathspecs", "-C", dir, ...args],
     {
       encoding: "utf8",
       env: {
@@ -24,13 +17,5 @@ export function git(dir: string, ...args: string[]): string {
 }
 
 export function gitDiff(dir: string, ...args: string[]): string {
-  return git(
-    dir,
-    "diff",
-    "--no-color",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-renames",
-    ...args,
-  );
+  return git(dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", ...args);
 }

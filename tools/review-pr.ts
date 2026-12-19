@@ -1,7 +1,7 @@
 // Standalone read-only entry point. No queue, service, GitHub client or routine.
 import { allowed } from "../src/candidate";
 import { reviewPR } from "../src/primary-review";
-import { oid, route, type Patch, type Source } from "../src/review-patch";
+import { oid, type Patch, route, type Source } from "../src/review-patch";
 import { git, gitDiff } from "./git-diff";
 
 export function fromGit(
@@ -21,16 +21,9 @@ export function fromGit(
     throw Error("Repositorio, PR o SHA inválido");
   const fork = git(dir, "merge-base", base_sha, head_sha).trim();
   function read(to: string, filter: string[] = []): Patch[] {
-    const raw = gitDiff(
-      dir,
-      "--find-renames",
-      "--raw",
-      "-z",
-      fork,
-      to,
-      "--",
-      ...filter,
-    ).split("\0");
+    const raw = gitDiff(dir, "--find-renames", "--raw", "-z", fork, to, "--", ...filter).split(
+      "\0",
+    );
     const files: Patch[] = [];
     for (let i = 0; i < raw.length - 1; i += 2) {
       const filename = raw[i + 1];
@@ -49,8 +42,7 @@ export function fromGit(
       files.push({
         filename,
         patch,
-        status:
-          status === "A" ? "added" : status === "D" ? "removed" : "modified",
+        status: status === "A" ? "added" : status === "D" ? "removed" : "modified",
         additions: patch.match(/^\+/gm)?.length ?? 0,
         deletions: patch.match(/^-/gm)?.length ?? 0,
       });

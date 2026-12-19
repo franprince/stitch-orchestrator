@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
 import {
   FEEDBACK_BASE_BACKOFF_MS,
   FEEDBACK_MAX_ATTEMPTS,
@@ -14,9 +14,7 @@ const sha = "a".repeat(40);
 
 function makeDb() {
   const db = new Database(":memory:");
-  db.run(
-    "CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)",
-  );
+  db.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
   return db;
 }
 
@@ -51,10 +49,7 @@ test("200-batch benchmark: zero per-batch DDL, one unsent query, capped GET /tas
   for (let i = 1; i <= 190; i++) {
     const b = makeBatch("sent-" + i, 1000 + i, [i]);
     insertBatch(db, b);
-    db.run(
-      "INSERT INTO feedback(id, state, attempts, next_retry) VALUES(?, 'sent', 0, 0)",
-      [b.id],
-    );
+    db.run("INSERT INTO feedback(id, state, attempts, next_retry) VALUES(?, 'sent', 0, 0)", [b.id]);
   }
   // 5 unsent matching on page 10
   for (let i = 1; i <= 5; i++) {
@@ -180,7 +175,7 @@ test("shared workspace pagination exits early once all pending batches match", a
 
   let pagesFetched = 0;
   const delivered: Record<string, any> = {};
-  const mock = (async (url: string, options: any) => {
+  const mock = (async (_url: string, options: any) => {
     if (options?.method === "POST") {
       const body = JSON.parse(options.body);
       delivered[body.annotations.batch] = JSON.parse(body.data);
@@ -234,13 +229,9 @@ test("shared workspace pagination exits early once all pending batches match", a
     throw Error("Should have stopped after page 2");
   }) as unknown as typeof fetch;
 
-  await sweepFeedback(
-    db,
-    ["nihongo-renshuu", "asaichi-coffee"],
-    () => "shared-ws",
-    "tok",
-    { request: mock },
-  );
+  await sweepFeedback(db, ["nihongo-renshuu", "asaichi-coffee"], () => "shared-ws", "tok", {
+    request: mock,
+  });
 
   expect(pagesFetched).toBe(2);
   expect(delivered.b1.tasks).toEqual(["t1"]);
@@ -312,9 +303,7 @@ test("unmatched batch backs off and recovers when task appears on a later retry"
   expect(gets).toBe(2);
   expect(posts).toBe(1);
   const row2 = db
-    .query<{ state: string }, [string]>(
-      "SELECT state FROM feedback WHERE id=?",
-    )
+    .query<{ state: string }, [string]>("SELECT state FROM feedback WHERE id=?")
     .get("delayed")!;
   expect(row2.state).toBe("sent");
 });
@@ -358,9 +347,7 @@ test("legacy feedback table migrates safely without losing sent or unknown rows"
 
   expect(posted).toEqual(["new-batch"]);
   const rows = db
-    .query<{ id: string; state: string }, []>(
-      "SELECT id, state FROM feedback ORDER BY id",
-    )
+    .query<{ id: string; state: string }, []>("SELECT id, state FROM feedback ORDER BY id")
     .all();
   expect(rows).toEqual([
     { id: "new-batch", state: "sent" },
@@ -410,23 +397,15 @@ test("401/403/429 clear lock for retry while 500 and network errors never double
   });
 
   // 401/403/429 locks deleted; 500 -> unknown; network error -> sending
-  expect(
-    db.query("SELECT state FROM feedback WHERE id=?").get("retry-401"),
-  ).toBeNull();
-  expect(
-    db.query("SELECT state FROM feedback WHERE id=?").get("retry-403"),
-  ).toBeNull();
-  expect(
-    db.query("SELECT state FROM feedback WHERE id=?").get("retry-429"),
-  ).toBeNull();
-  expect(
-    (db.query("SELECT state FROM feedback WHERE id=?").get("err-500") as any)
-      .state,
-  ).toBe("unknown");
-  expect(
-    (db.query("SELECT state FROM feedback WHERE id=?").get("err-net") as any)
-      .state,
-  ).toBe("sending");
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-401")).toBeNull();
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-403")).toBeNull();
+  expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-429")).toBeNull();
+  expect((db.query("SELECT state FROM feedback WHERE id=?").get("err-500") as any).state).toBe(
+    "unknown",
+  );
+  expect((db.query("SELECT state FROM feedback WHERE id=?").get("err-net") as any).state).toBe(
+    "sending",
+  );
 
   // Second sweep: 401/403/429 succeed; err-500 and err-net are NEVER re-posted
   failRetryables = false;
@@ -445,7 +424,8 @@ test("transient GET /tasks failure does not record unmatched misses", async () =
   const db = makeDb();
   insertBatch(db, makeBatch("b1", 10, [1]));
 
-  const mock = (async () => new Response("rate limited", { status: 429 })) as unknown as typeof fetch;
+  const mock = (async () =>
+    new Response("rate limited", { status: 429 })) as unknown as typeof fetch;
   await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", {
     request: mock,
   });
@@ -536,9 +516,9 @@ test("single-batch feedback() respects backoff and PR alias matching", async () 
   }) as unknown as typeof fetch;
 
   const t0 = 5_000_000;
-  await expect(
-    feedback(db, b, "ws", "AQ.key", mockMiss, () => false, t0),
-  ).rejects.toThrow("No matching Stitch task");
+  await expect(feedback(db, b, "ws", "AQ.key", mockMiss, () => false, t0)).rejects.toThrow(
+    "No matching Stitch task",
+  );
   expect(gets).toBe(1);
 
   // Backed off -> no-op without throwing or calling API
@@ -570,23 +550,11 @@ test("single-batch feedback() respects backoff and PR alias matching", async () 
     });
   }) as unknown as typeof fetch;
 
-  await feedback(
-    db,
-    b,
-    "ws",
-    "AQ.key",
-    mockHit,
-    () => false,
-    t0 + FEEDBACK_BASE_BACKOFF_MS,
-  );
+  await feedback(db, b, "ws", "AQ.key", mockHit, () => false, t0 + FEEDBACK_BASE_BACKOFF_MS);
   expect(postedHeaders["x-goog-api-key"]).toBe("AQ.key");
   const data = JSON.parse(postedBody.data);
-  expect(data.sources).toEqual([
-    "https://github.com/franprince/video-downloader-plugin/pull/11",
-  ]);
-  expect(data.integration).toBe(
-    "https://github.com/franprince/video-downloader-plugin/pull/18",
-  );
+  expect(data.sources).toEqual(["https://github.com/franprince/video-downloader-plugin/pull/11"]);
+  expect(data.integration).toBe("https://github.com/franprince/video-downloader-plugin/pull/18");
 });
 
 test("a failed second page delivers only batches with every source accounted for", async () => {
@@ -605,7 +573,9 @@ test("a failed second page delivers only batches with every source accounted for
       nextPageToken: "second",
       tasks: [1, 2, 2].map((pr, i) => ({
         name: "task-" + i,
-        artifacts: [{ pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/" + pr } }],
+        artifacts: [
+          { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/" + pr } },
+        ],
       })),
     });
   }) as unknown as typeof fetch;

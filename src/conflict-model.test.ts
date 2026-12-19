@@ -1,10 +1,5 @@
 import { expect, test } from "bun:test";
-import {
-  ConflictModels,
-  families,
-  latestModel,
-  type Conflict,
-} from "./conflict-model";
+import { type Conflict, ConflictModels, families, latestModel } from "./conflict-model";
 
 const env = {
   OPENAI_API_KEY: "openai-key",
@@ -56,9 +51,7 @@ test("selects the latest stable version numerically and rejects previews, other 
       { line: "opus", lifecycle: "active", id: "claude-fable-7" },
     ]),
   ).toBe("claude-fable-5-10");
-  expect(
-    latestModel("haiku", [{ id: "claude-haiku-5-5", line: null }]),
-  ).toBeUndefined();
+  expect(latestModel("haiku", [{ id: "claude-haiku-5-5", line: null }])).toBeUndefined();
 });
 
 test("all seven families query their own provider on every request and parse completed structured results", async () => {
@@ -66,12 +59,8 @@ test("all seven families query their own provider on every request and parse com
   const request = (async (url: string, init: RequestInit) => {
     const claude = url.startsWith("https://api.anthropic.com/v1/");
     const headers = new Headers(init.headers);
-    expect(headers.get("x-api-key")).toBe(
-      claude ? env.ANTHROPIC_API_KEY : null,
-    );
-    expect(headers.get("Authorization")).toBe(
-      claude ? null : "Bearer " + env.OPENAI_API_KEY,
-    );
+    expect(headers.get("x-api-key")).toBe(claude ? env.ANTHROPIC_API_KEY : null);
+    expect(headers.get("Authorization")).toBe(claude ? null : "Bearer " + env.OPENAI_API_KEY);
     expect(init.redirect).toBe("error");
     if (!init.body) {
       expect(url).toContain("/models");
@@ -79,9 +68,7 @@ test("all seven families query their own provider on every request and parse com
       return Response.json({ data: catalog });
     }
     const data = JSON.parse(String(init.body));
-    expect(JSON.parse(claude ? data.messages[0].content : data.input)).toEqual(
-      blocks,
-    );
+    expect(JSON.parse(claude ? data.messages[0].content : data.input)).toEqual(blocks);
     const text = JSON.stringify({ replacements: [{ id: 1, text: "xy\n" }] });
     if (claude) {
       expect(url).toEndWith("/messages");
@@ -118,9 +105,7 @@ test("all seven families query their own provider on every request and parse com
   for (const family of [...families, "astra"] as const) {
     const expected = ids[family];
     const answer = await models.resolve("repo", family, blocks, () => true);
-    expect(answer.model).toBe(
-      expected.startsWith("gpt") ? expected + "-2026-11-12" : expected,
-    );
+    expect(answer.model).toBe(expected.startsWith("gpt") ? expected + "-2026-11-12" : expected);
     expect(answer.texts).toEqual(["xy\n"]);
   }
   expect(lists).toBe(8);
@@ -135,9 +120,7 @@ test("no cross-provider fallback, silent substitution, partial output or dispatc
     return Response.json(response);
   }) as unknown as typeof fetch;
   const models = new ConflictModels({ OPENAI_API_KEY: "key" }, request);
-  await expect(
-    models.resolve("repo", "haiku", blocks, () => true),
-  ).rejects.toThrow();
+  await expect(models.resolve("repo", "haiku", blocks, () => true)).rejects.toThrow();
   let live = true;
   const pending = models.resolve("repo", "astra", blocks, () => live);
   live = false;
@@ -147,9 +130,7 @@ test("no cross-provider fallback, silent substitution, partial output or dispatc
     role: "assistant",
     type: "message",
     status: "completed",
-    content: [
-      { type: "output_text", text: '{"replacements":[{"id":1,"text":"ok"}]}' },
-    ],
+    content: [{ type: "output_text", text: '{"replacements":[{"id":1,"text":"ok"}]}' }],
   };
   const ok = { model: ids.astra, status: "completed", output: [message] };
   for (const change of [
@@ -157,17 +138,11 @@ test("no cross-provider fallback, silent substitution, partial output or dispatc
     { model: ids.astra + "-preview" },
     { status: "incomplete" },
     { output: [message, message] },
-    ...[
-      "{}",
-      '{"replacements":[]}',
-      '{"replacements":[{"id":2,"text":"x"}]}',
-    ].map((text) => ({
+    ...["{}", '{"replacements":[]}', '{"replacements":[{"id":2,"text":"x"}]}'].map((text) => ({
       output: [{ ...message, content: [{ type: "output_text", text }] }],
     })),
   ]) {
     response = { ...ok, ...change };
-    await expect(
-      models.resolve("repo", "astra", blocks, () => true),
-    ).rejects.toThrow();
+    await expect(models.resolve("repo", "astra", blocks, () => true)).rejects.toThrow();
   }
 });

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
+import { reviewAstra } from "./astra-review";
 import { Queue } from "./queue";
 import { defaults, integrationReview, primaryTier } from "./review-model";
-import { astraKey, ReviewSelectors } from "./review-selector";
-import { reviewAstra } from "./astra-review";
 import { classifyPR, preliminaryWith } from "./review-report";
+import { astraKey, ReviewSelectors } from "./review-selector";
 import type { Batch } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -28,9 +28,7 @@ const form = (overrides = {}) =>
     ...overrides,
   });
 const standard = {
-  items: [
-    { pr: 1, head_sha: "a".repeat(40), paths: ["src/page.ts"], lines: 100 },
-  ],
+  items: [{ pr: 1, head_sha: "a".repeat(40), paths: ["src/page.ts"], lines: 100 }],
   attempt: 1,
 };
 const large = { ...standard, items: [{ ...standard.items[0], lines: 562 }] };
@@ -38,9 +36,7 @@ test("independent selector per project and mode, with optimistic concurrency", (
   const q = new Queue();
   const selectors = new ReviewSelectors(q.db, env);
   expect(selectors.read(repo).settings).toEqual(defaults);
-  expect(selectors.change(form({ standard: "haiku" }), [repo]).result).toBe(
-    "saved",
-  );
+  expect(selectors.change(form({ standard: "haiku" }), [repo]).result).toBe("saved");
   expect(selectors.change(form(), [repo]).result).toBe("stale");
   const reopened = new ReviewSelectors(q.db, env);
   expect(reopened.read(repo).settings).toMatchObject({
@@ -74,18 +70,14 @@ test("reject missing credentials, incorrect modes, unsupported tiers and invalid
     { repo: "other" },
   ])
     expect(selectors.change(form(changes), [repo]).result).toBe("invalid");
-  expect(selectors.change(form({ mode: "routine" }), [repo]).result).toBe(
-    "stale",
-  );
+  expect(selectors.change(form({ mode: "routine" }), [repo]).result).toBe("stale");
   expect(selectors.read(repo).revision).toBe(0);
   const api = new ReviewSelectors(new Queue().db, {
     ...env,
     OPENAI_API_KEY: "private",
   });
   expect(api.change(form({ complex: "astra" }), [repo]).result).toBe("invalid");
-  expect(
-    api.change(form({ complex: "astra", metered: "yes" }), [repo]).result,
-  ).toBe("saved");
+  expect(api.change(form({ complex: "astra", metered: "yes" }), [repo]).result).toBe("saved");
   expect(JSON.stringify(api.view(repo))).not.toContain("private");
 });
 test("Astra prefers the server key and supports existing per-repository credentials", () => {

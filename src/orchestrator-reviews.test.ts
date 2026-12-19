@@ -1,16 +1,16 @@
 import { expect, test } from "bun:test";
-import { Queue } from "./queue";
-import { ReviewControls } from "./quota";
 import {
-  github,
+  type API,
   GitHubError,
+  github,
   mergeOrchestratorPR,
   orchestratorReviewAPI,
-  type API,
 } from "./github";
 import { ownRepo } from "./loop-api";
-import { OrchestratorReviews } from "./orchestrator-reviews";
 import type { Row } from "./metrics";
+import { OrchestratorReviews } from "./orchestrator-reviews";
+import { Queue } from "./queue";
+import { ReviewControls } from "./quota";
 
 const num = 32;
 const sha = "a".repeat(40);
@@ -30,9 +30,7 @@ const pr = {
 };
 const authorized = () => true;
 
-function setup(
-  onPost: () => unknown = () => ({ id: 45, body: "@codex review" }),
-) {
+function setup(onPost: () => unknown = () => ({ id: 45, body: "@codex review" })) {
   const { db } = new Queue();
   const controls = new ReviewControls(db);
   const state = {
@@ -117,10 +115,7 @@ test("manual merge only accepts live Codex approval of the actual head and a cle
   expect(state.writes).toEqual([]);
   state.pull = clean;
   const concurrent = await Promise.all([merge(), merge()]);
-  expect(concurrent).toEqual([
-    { result: "merged", commit: other },
-    { result: "stale" },
-  ]);
+  expect(concurrent).toEqual([{ result: "merged", commit: other }, { result: "stale" }]);
   expect(state.writes).toEqual([[num, sha]]);
 });
 
@@ -194,9 +189,7 @@ test("even concurrent requests and restarts deliver only one command per SHA", a
   });
   expect(restart().action({ ...row, codexReview: "CLEAN" })).toBeUndefined();
   expect((await restart().send(num, sha, authorized)).result).toBe("stale");
-  expect(state.writes).toEqual([
-    ["POST", "issues/32/comments", { body: "@codex review" }],
-  ]);
+  expect(state.writes).toEqual([["POST", "issues/32/comments", { body: "@codex review" }]]);
   state.pull.head = { ...pr.head, sha: other };
   expect(restart().action({ ...row, sha: other })).toMatchObject({
     status: "ready",
@@ -304,7 +297,5 @@ test("the orchestrator never gets a general GitHub client, even for an authorize
     ["issues/33/comments", "POST", { body: "@codex review" }],
     ["pulls/33", "GET", {}],
   ] as const)
-    await expect(api(path, verb, body)).rejects.toThrow(
-      "Invalid orchestrator review operation",
-    );
+    await expect(api(path, verb, body)).rejects.toThrow("Invalid orchestrator review operation");
 });

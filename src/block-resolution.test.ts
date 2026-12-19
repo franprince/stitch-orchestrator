@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test";
-import { Dashboard } from "./dashboard";
 import { sourceScope } from "./candidate";
+import { Dashboard } from "./dashboard";
+import type { API } from "./github";
 import { GitHubLogin } from "./oauth";
-import { Queue, fullName } from "./queue";
+import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
-import { Worker, type Batch } from "./worker";
-import type { API } from "./github";
+import { type Batch, Worker } from "./worker";
 
 const repo = "spoty-stats";
 const origin = "https://stitch.franprince.dev";
@@ -175,11 +175,18 @@ function manualReview() {
   const s = setup();
   const { parent, worker } = s;
   parent.recovery![1].status = "waiting";
-  parent.primaryReviews = [{
-    pr, head_sha: sha, reviewer: "haiku", sha256: "previous", reasons: ["style"],
-    primary: { model: "haiku", verdict: "uncertain", durationMs: 1, path: "", reason: "private" },
-    validation: undefined, verdict: "manual",
-  }];
+  parent.primaryReviews = [
+    {
+      pr,
+      head_sha: sha,
+      reviewer: "haiku",
+      sha256: "previous",
+      reasons: ["style"],
+      primary: { model: "haiku", verdict: "uncertain", durationMs: 1, path: "", reason: "private" },
+      validation: undefined,
+      verdict: "manual",
+    },
+  ];
   worker.save(parent, "waiting", "Revisión pendiente de comprobación manual.");
   return s;
 }
@@ -213,7 +220,17 @@ test("a manual vote can be reassessed once without authorizing dismissal, closin
 });
 
 test("never infer a manual vote from a sibling, old SHA, hold message or ambiguous dispatch", async () => {
-  for (const change of ["sibling", "old", "message", "sending", "session", "active", "closed", "protected", "conflict"]) {
+  for (const change of [
+    "sibling",
+    "old",
+    "message",
+    "sending",
+    "session",
+    "active",
+    "closed",
+    "protected",
+    "conflict",
+  ]) {
     const s = manualReview();
     const vote = s.parent.primaryReviews![0];
     if (change === "sibling") vote.pr--;
@@ -290,14 +307,20 @@ test("an explicit backend inspection with or without a prior candidate always st
     s.sync();
     if (previous) {
       Object.assign(s.parent, {
-        session: "cse_test", reviewVerdict: "ok", head: "f".repeat(40),
+        session: "cse_test",
+        reviewVerdict: "ok",
+        head: "f".repeat(40),
         items: [{ pr, head_sha: sha, paths: [path], lines: 2 }],
         recovery: [{ pr, sha, status: "sensitive", reason: "Requiere inspección." }],
       });
       s.worker.save(s.parent, "hold", "Requiere inspección antes de integrar.");
     } else s.worker.q.db.run("DELETE FROM batches");
     const id = previous ? batch : "";
-    expect(s.data().rows[0].resolution).toMatchObject({ status: "manual", reassess: "inspection", batch: id });
+    expect(s.data().rows[0].resolution).toMatchObject({
+      status: "manual",
+      reassess: "inspection",
+      batch: id,
+    });
     expect((await s.send("reevaluate", { metered: "yes", batch: id })).status).toBe(200);
     const worker = s.boot();
     expect(worker.requests.pending(repo)[0].astraBatch).toBe(id);
@@ -313,8 +336,14 @@ test("an explicit backend inspection with or without a prior candidate always st
         return [{ ref: "refs/heads/claude/stitch-" + b.id, object: { sha: head } }];
       if (route === "commits/" + head)
         return {
-          sha: head, parents: [{ sha: base }], files: s.files, stats: { total: 2 },
-          commit: { message: "Stitch-Result: " + b.id + " ok\nClaude-Session: https://claude.ai/code/session_mock" },
+          sha: head,
+          parents: [{ sha: base }],
+          files: s.files,
+          stats: { total: 2 },
+          commit: {
+            message:
+              "Stitch-Result: " + b.id + " ok\nClaude-Session: https://claude.ai/code/session_mock",
+          },
         };
       return api(route, method, body);
     };

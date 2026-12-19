@@ -1,8 +1,4 @@
-import {
-  maxAutoMergeLines,
-  maxBatchLines,
-  maxSourceFiles,
-} from "./batch-limits";
+import { maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import type { Repo } from "./queue";
 import { backendPath } from "./review-model";
 
@@ -17,12 +13,7 @@ export type EligibilityReason =
   | "restricted-paths";
 
 export type WaitReason =
-  | "integrating"
-  | "solo-wait"
-  | "file-overlap"
-  | "batch-capacity"
-  | "reserved"
-  | "incomplete-files";
+  "integrating" | "solo-wait" | "file-overlap" | "batch-capacity" | "reserved" | "incomplete-files";
 
 export type EligibilitySource = "preliminary" | "worker";
 
@@ -67,10 +58,7 @@ export type EligibilityInput = {
 const pathExceptions = new Map([
   [
     "nihongo-renshuu",
-    [
-      "src/components/game/session-progress.tsx",
-      "src/components/game/session-summary-card.tsx",
-    ],
+    ["src/components/game/session-progress.tsx", "src/components/game/session-summary-card.tsx"],
   ],
   [
     "spoty-stats",
@@ -114,7 +102,7 @@ export function reviewable(path: string, repo?: Repo) {
   )
     return false;
   return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@\[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
+    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
       path,
     ) &&
     !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
@@ -166,7 +154,14 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
     return result;
   }
 
-  if (!validCount || !validLines || !complete || !files?.length || files.length !== fileCount || new Set(files.map(f => f.path)).size !== fileCount) {
+  if (
+    !validCount ||
+    !validLines ||
+    !complete ||
+    !files?.length ||
+    files.length !== fileCount ||
+    new Set(files.map((f) => f.path)).size !== fileCount
+  ) {
     return { status: "waiting", reason: "incomplete-files", source };
   }
 

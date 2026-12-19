@@ -1,16 +1,13 @@
 import { readFileSync } from "node:fs";
-import { checks, compareEdits, type Comparison, type Corrections } from "./ci";
+import { type Comparison, type Corrections, checks, compareEdits } from "./ci";
 import type { API } from "./github";
 import { description, fold, markdown, plain } from "./pr-markdown";
-import { defaults } from "./review-model";
 import { fullName } from "./queue";
+import { defaults } from "./review-model";
 import type { Patch } from "./review-patch";
 import type { Batch } from "./worker";
 
-const template = readFileSync(
-  import.meta.dir + "/integration-template.md",
-  "utf8",
-);
+const template = readFileSync(import.meta.dir + "/integration-template.md", "utf8");
 
 export type Proposal = { title?: string; body?: string | null };
 type Candidate = {
@@ -41,15 +38,9 @@ const criteria: Record<string, string> = {
 function excerpt(value: unknown, limit: number) {
   if (typeof value !== "string") return "";
   const s = plain(value);
-  if (
-    /Claude-Session|claude\.ai\/code\/|Co-authored-by:|\b(?:session|cse)_[\w-]+/i.test(
-      s,
-    )
-  )
+  if (/Claude-Session|claude\.ai\/code\/|Co-authored-by:|\b(?:session|cse)_[\w-]+/i.test(s))
     return "";
-  return markdown(
-    s.length > limit ? Array.from(s).slice(0, limit).join("") + "…" : s,
-  );
+  return markdown(s.length > limit ? Array.from(s).slice(0, limit).join("") + "…" : s);
 }
 
 // Only attributed, explicitly public notes from the correlated commit.
@@ -60,9 +51,7 @@ function readNotes(message: string) {
   for (const line of message.split("\n")) {
     if (!line.startsWith("Stitch-Note: ")) continue;
     try {
-      const { pr, summary, change, reason } = JSON.parse(
-        line.slice("Stitch-Note: ".length),
-      );
+      const { pr, summary, change, reason } = JSON.parse(line.slice("Stitch-Note: ".length));
       if (!Number.isSafeInteger(pr) || pr <= 0) continue;
       // Don't choose between conflicting explanations for the same PR.
       const note = { summary, change, reason };
@@ -77,9 +66,7 @@ function readNotes(message: string) {
 // Older routines use one explanation for the entire batch. A finding
 // alone is not evidence of a change or of why any one PR was adjusted.
 function batchExplanation(message: string) {
-  const correction = message.match(
-    /^Corre(?:cci[oó]n(?:es)?|ctions?):[ \t]+(.+)$/im,
-  );
+  const correction = message.match(/^Corre(?:cci[oó]n(?:es)?|ctions?):[ \t]+(.+)$/im);
   const change = excerpt(correction?.[1], 600);
   if (!change || /^(?:ningun[ao]|none|sin cambios)\b/i.test(change)) return;
   const finding = message.match(
@@ -96,8 +83,7 @@ function batchExplanation(message: string) {
 
 function validation(b: Batch) {
   const rows: string[] = [];
-  if (b.reviewVerdict === "ok")
-    rows.push("- La revisión de código del lote fue aprobada.");
+  if (b.reviewVerdict === "ok") rows.push("- La revisión de código del lote fue aprobada.");
   if (b.primaryReviews?.length) {
     const reviews = b.primaryReviews.map(
       (r) => `#${r.pr} ${r.reviewer}${r.validation ? " + Opus" : ""}`,
@@ -146,9 +132,7 @@ function fileList(b: Batch, files: Patch[]) {
     for (const f of files) {
       if (!paths.includes(f.filename)) continue;
       rows.push(
-        [`- #${pr}`, action[f.status], code(f.filename), stats(f)]
-          .filter(Boolean)
-          .join(" · "),
+        [`- #${pr}`, action[f.status], code(f.filename), stats(f)].filter(Boolean).join(" · "),
       );
     }
   }
@@ -164,12 +148,7 @@ type Entry = {
   proof?: Batch["proof"];
 };
 
-function adjustments(
-  b: Batch,
-  entries: Entry[],
-  legacy: string | undefined,
-  mode: string,
-) {
+function adjustments(b: Batch, entries: Entry[], legacy: string | undefined, mode: string) {
   const paths = (list: string[]) =>
     mode === "full" ? list.map(code).join(", ") : countFiles(list.length);
   const url = "https://github.com/" + fullName(b.repo);
@@ -179,31 +158,24 @@ function adjustments(
     const { pr } = item;
     const lines: string[] = [];
     const unknown = diff.unknown.filter((p) => p !== proof?.path);
-    if (diff.changed.length)
-      lines.push(`Se ajustó el parche original · ${paths(diff.changed)}.`);
+    if (diff.changed.length) lines.push(`Se ajustó el parche original · ${paths(diff.changed)}.`);
     if (proof)
       lines.push(
         `Test equivalente en \`develop\` · Se omitió ${code(proof.path)} porque la base ya contiene el cambio (${proof.kind ?? "manual"}).`,
       );
-    if (unknown.length)
-      lines.push(`No se pudo verificar si hubo ajustes en ${paths(unknown)}.`);
+    if (unknown.length) lines.push(`No se pudo verificar si hubo ajustes en ${paths(unknown)}.`);
     if (!lines.length) same.push("#" + pr);
 
     // Retrying can restore the original patch. Report each comparison separately.
     if (previous?.length)
-      lines.push(
-        `Frente al intento #${b.previous_pr} cambió el parche de ${paths(previous)}.`,
-      );
+      lines.push(`Frente al intento #${b.previous_pr} cambió el parche de ${paths(previous)}.`);
     const failure = b.sourceFailures?.find((f) => f.pr === pr);
     if (failure) {
       const run = `${url}/actions/runs/${failure.run_id}/attempts/${failure.run_attempt}`;
-      lines.push(
-        `Se pidió una corrección por el [fallo de CI de origen](${run}).`,
-      );
+      lines.push(`Se pidió una corrección por el [fallo de CI de origen](${run}).`);
     }
     if (diff.changed.length || previous?.length || unknown.length) {
-      if (item.conflict)
-        lines.push("GitHub informó un conflicto con `develop`.");
+      if (item.conflict) lines.push("GitHub informó un conflicto con `develop`.");
       const change = excerpt(note?.change, mode === "compact" ? 100 : 500);
       const reason = excerpt(note?.reason, mode === "compact" ? 140 : 500);
       if (change) lines.push("Ajuste informado · " + change);
@@ -214,9 +186,7 @@ function adjustments(
     if (lines.length) rows.push(`- **#${pr}** · ${lines.join("\n  - ")}`);
   }
   if (same.length)
-    rows.push(
-      `- Sin cambios en las líneas añadidas o eliminadas respecto de ${same.join(", ")}.`,
-    );
+    rows.push(`- Sin cambios en las líneas añadidas o eliminadas respecto de ${same.join(", ")}.`);
   if (legacy) rows.push(legacy);
   return rows.join("\n");
 }
@@ -232,9 +202,7 @@ export async function integrationBody(
 ) {
   const notes = readNotes(c.commit.message);
   const omitted =
-    b.proof && !c.files.some((f) => f.filename === b.proof?.path)
-      ? b.proof
-      : undefined;
+    b.proof && !c.files.some((f) => f.filename === b.proof?.path) ? b.proof : undefined;
   // Read the pinned proposals together so a slow API doesn't add a full
   // timeout per PR between validating the inputs and opening the candidate.
   const entries: Entry[] = await Promise.all(
@@ -242,24 +210,22 @@ export async function integrationBody(
       const { pr, paths, head_sha } = item;
       const diff =
         corrections.sources.get(pr) ??
-        (await compareEdits(api, b.base_sha, head_sha, paths, c.files).catch(
-          () => ({ changed: [], unknown: paths }),
-        ));
+        (await compareEdits(api, b.base_sha, head_sha, paths, c.files).catch(() => ({
+          changed: [],
+          unknown: paths,
+        })));
       return {
         item,
         diff,
         source: sources.get(pr),
         note: notes.get(pr),
         proof: omitted && paths.includes(omitted.path) ? omitted : undefined,
-        previous: corrections.previous?.changed.filter((p) =>
-          paths.includes(p),
-        ),
+        previous: corrections.previous?.changed.filter((p) => paths.includes(p)),
       };
     }),
   );
   const legacy =
-    !entries.some((e) => e.note) &&
-    entries.some((e) => e.diff.changed.length || e.previous?.length)
+    !entries.some((e) => e.note) && entries.some((e) => e.diff.changed.length || e.previous?.length)
       ? batchExplanation(c.commit.message)
       : undefined;
   const url = "https://github.com/" + fullName(b.repo);
@@ -286,8 +252,7 @@ export async function integrationBody(
         excerpt(description(source?.body, true), compact ? 80 : 600);
       const link = `[#${item.pr}](${url}/pull/${item.pr})`;
       return (
-        `- ${link} · **${title}** · ${commit(item.head_sha)}` +
-        (summary ? "\n  - " + summary : "")
+        `- ${link} · **${title}** · ${commit(item.head_sha)}` + (summary ? "\n  - " + summary : "")
       );
     });
     const values: Record<string, string> = {
@@ -303,9 +268,7 @@ export async function integrationBody(
           ? fileList(b, c.files)
           : `El detalle de archivos supera el espacio disponible. [Ver la comparación completa](${comparison}).`,
     };
-    const text = template
-      .replace(/\{\{(\w+)\}\}/g, (_, key) => values[key])
-      .trim();
+    const text = template.replace(/\{\{(\w+)\}\}/g, (_, key) => values[key]).trim();
     const body = `Stitch batch ${b.id}\n\n${text}\n\n${origins}`;
     if (Buffer.byteLength(body) <= 60000) return body;
   }

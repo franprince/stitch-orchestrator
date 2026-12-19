@@ -56,9 +56,7 @@ export function latestModel(family: Family, catalog: any[]) {
     if (anthropic && (m.line !== family || m.lifecycle !== "active")) return [];
     if (m.shutdown_date && Date.parse(m.shutdown_date) <= Date.now()) return [];
     const match = typeof m.id === "string" && m.id.match(pattern);
-    return match
-      ? [{ id: m.id as string, major: +match[1], minor: +(match[2] || 0) }]
-      : [];
+    return match ? [{ id: m.id as string, major: +match[1], minor: +(match[2] || 0) }] : [];
   });
   return versions.sort((a, b) => b.major - a.major || b.minor - a.minor)[0]?.id;
 }
@@ -69,8 +67,7 @@ export class ConflictModels {
     private request: typeof fetch,
   ) {}
   private key(repo: string, family: Family) {
-    if (providers[family] === "Anthropic")
-      return this.env.ANTHROPIC_API_KEY?.trim();
+    if (providers[family] === "Anthropic") return this.env.ANTHROPIC_API_KEY?.trim();
     if (family === "astra") {
       try {
         return astraKey(repo, this.env);
@@ -88,18 +85,11 @@ export class ConflictModels {
     }));
   }
 
-  async resolve(
-    repo: string,
-    family: Family,
-    blocks: Conflict[],
-    authorized: () => boolean,
-  ) {
+  async resolve(repo: string, family: Family, blocks: Conflict[], authorized: () => boolean) {
     const key = this.key(repo, family);
     if (!key || !families.includes(family) || !authorized()) throw Error();
     const anthropic = providers[family] === "Anthropic";
-    const url = anthropic
-      ? "https://api.anthropic.com/v1/"
-      : "https://api.openai.com/v1/";
+    const url = anthropic ? "https://api.anthropic.com/v1/" : "https://api.openai.com/v1/";
     const headers: Record<string, string> = anthropic
       ? { "x-api-key": key, "anthropic-version": "2026-10-21" }
       : { Authorization: "Bearer " + key };
@@ -131,14 +121,9 @@ export class ConflictModels {
       });
       if (!response.ok) throw Error();
       const data = await response.json();
-      if (data.error || typeof data.model !== "string" || data.model !== model)
-        throw Error();
+      if (data.error || typeof data.model !== "string" || data.model !== model) throw Error();
       const parts = data.content.filter((p: any) => p.type === "text");
-      if (
-        data.role !== "assistant" ||
-        data.stop_reason !== "end_turn" ||
-        parts.length !== 1
-      )
+      if (data.role !== "assistant" || data.stop_reason !== "end_turn" || parts.length !== 1)
         throw Error();
       resolvedModel = data.model;
       text = parts[0].text;
@@ -158,9 +143,7 @@ export class ConflictModels {
     if (
       !Array.isArray(replacements) ||
       replacements.length !== blocks.length ||
-      replacements.some(
-        (r, i) => r?.id !== blocks[i].id || typeof r.text !== "string",
-      )
+      replacements.some((r, i) => r?.id !== blocks[i].id || typeof r.text !== "string")
     )
       throw Error();
     return {
