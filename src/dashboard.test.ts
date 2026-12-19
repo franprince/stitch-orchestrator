@@ -4909,13 +4909,13 @@ test("fetchDetail aborts prior requests, ignores AbortError, guards stale sequen
   expect(h.api.getDetailAbort()).toBeNull();
 });
 
-test("modalRetryForm builds modal-footer form with csrf, fields, close action, submit disable, and hint", () => {
+test("modalRetryForm builds modal-footer form with csrf, fields, close action, submit state, and hint", () => {
   const h = createPanelHarness(sampleSnapshot({ csrf: "tok-123" }));
   const detail = h.elements.get("detail");
   detail.open = true;
 
   const enabledForm = h.api.modalRetryForm({
-    action: "/dashboard/batch-recover",
+    kind: "recover",
     fields: [["id", "batch-42"]],
     label: "Reintentar lote",
     disabled: false,
@@ -4941,14 +4941,12 @@ test("modalRetryForm builds modal-footer form with csrf, fields, close action, s
   expect(retryBtn.type).toBe("submit");
   expect(retryBtn.disabled).toBeFalse();
   expect(retryBtn.title).toBe("");
-  enabledForm.onsubmit();
-  expect(retryBtn.disabled).toBeTrue();
   const hint = enabledForm.children.find((c: any) => c.tagName === "P");
   expect(hint.className).toBe("footer-hint");
   expect(hint.children).toEqual(["Hint normal"]);
 
   const disabledForm = h.api.modalRetryForm({
-    action: "/dashboard/release",
+    kind: "release",
     fields: [
       ["repo", repo],
       ["confirm", repo],
@@ -5950,6 +5948,666 @@ test("large unblock selections are counted on list reads and loaded only on requ
   expect(queryPRs(rows, [], params).unblockTargets).toHaveLength(80);
 });
 
+test("snapshot and /dashboard/batch attach pre-computed recoveryEligibility without leaking session IDs or paths", async () => {
+  const { panel, send, login } = setup();
+  panel.batchRepos = [repo];
+  const baseBatch = {
+    repo,
+    attempt: 1,
+    base_sha: "base",
+    started: 1,
+    state: "hold" as const,
+    session: "cse_secret_session_id",
+    items: [{ pr: 11, head_sha: "sha11", paths: ["src/secret/path.ts"] }],
+  };
+  panel.worker.save({ ...baseBatch, id: "eligible-hold" }, "hold", "", {
+    code: "missing_files",
+    params: { paths: ["src/secret/path.test.ts"] },
+  });
+  panel.worker.save(
+    {
+      ...baseBatch,
+      id: "has-pr-hold",
+      pr: 77,
+      items: [{ pr: 12, head_sha: "sha12", paths: ["src/b.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+  panel.worker.save(
+    {
+      ...baseBatch,
+      id: "done-batch",
+      state: "done",
+      items: [{ pr: 13, head_sha: "sha13", paths: ["src/c.ts"] }],
+    },
+    "done",
+  );
+  panel.worker.save(
+    {
+      ...baseBatch,
+      repo: "spoty-stats",
+      id: "disabled-repo-hold",
+      items: [{ pr: 14, head_sha: "sha14", paths: ["src/d.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+
+  await login();
+  const snap = await (await send("/data")).json();
+  const serialized = JSON.stringify(snap);
+  expect(serialized).not.toContain("cse_secret_session_id");
+  expect(serialized).not.toContain("src/secret/path.ts");
+
+  const byId = new Map<string, any>(snap.currentBatches.map((b: any) => [b.id, b]));
+  expect(byId.get("eligible-hold").recoveryEligibility).toEqual({ eligible: true });
+  expect(byId.get("has-pr-hold").recoveryEligibility).toEqual({
+    eligible: false,
+    code: "has-pr",
+    reason: "El lote ya tiene un PR de integración abierto.",
+  });
+  expect(byId.get("done-batch").recoveryEligibility).toBeUndefined();
+  expect(byId.get("disabled-repo-hold").recoveryEligibility).toBeUndefined();
+
+  const detailRes = await send("/batch?id=eligible-hold");
+  expect(detailRes.status).toBe(200);
+  const detail = await detailRes.json();
+  expect(detail.batch.recoveryEligibility).toEqual({ eligible: true });
+  expect(JSON.stringify(detail)).not.toContain("cse_secret_session_id");
+});
+
+test("/dashboard/batch-recover supports JSON mutations with CSRF rotation, snapshots, and structured errors", async () => {
+  const { panel, send, login } = setup();
+  const acceptJson = { accept: "application/json" };
+  let wakes = 0;
+  panel.wake = () => {
+    wakes++;
+  };
+  panel.batchRepos = [repo];
+  panel.worker.save(
+    {
+      repo,
+      id: "held-no-session",
+      attempt: 1,
+      base_sha: "base",
+      started: 1,
+      state: "hold",
+      items: [{ pr: 1, head_sha: "src", paths: ["src/a.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+  panel.worker.save(
+    {
+      repo,
+      id: "held-ok",
+      attempt: 1,
+      base_sha: "base",
+      started: 2,
+      state: "hold",
+      session: "cse_ok",
+      items: [{ pr: 2, head_sha: "src2", paths: ["src/b.ts"] }],
+    },
+    "hold",
+    "",
+    { code: "missing_files" },
+  );
+
+  // Unauthenticated JSON request returns 401 JSON
+  const unauth = await send("/batch-recover", { id: "held-ok" }, origin, acceptJson);
+  expect(unauth.status).toBe(401);
+  expect(unauth.headers.get("content-type")).toContain("application/json");
+
+  await login();
+  const initial = await (await send("/data")).json();
+
+  // Bad origin and bad CSRF return 403 JSON
+  const badOrigin = await send(
+    "/batch-recover",
+    { csrf: initial.csrf, id: "held-ok" },
+    "https://example.org",
+    acceptJson,
+  );
+  expect(badOrigin.status).toBe(403);
+  expect(badOrigin.headers.get("content-type")).toContain("application/json");
+  expect((await badOrigin.json()).error).toBeTruthy();
+
+  const badCsrf = await send(
+    "/batch-recover",
+    { csrf: "wrong", id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(badCsrf.status).toBe(403);
+  expect((await badCsrf.json()).error).toBeTruthy();
+
+  // Missing batch returns 404 JSON with snapshot
+  const missing = await send(
+    "/batch-recover",
+    { csrf: initial.csrf, id: "does-not-exist" },
+    origin,
+    acceptJson,
+  );
+  expect(missing.status).toBe(404);
+  expect(missing.headers.get("content-type")).toContain("application/json");
+  expect(await missing.json()).toMatchObject({
+    result: "not-found",
+    ok: false,
+    error: "Lote no encontrado.",
+    snapshot: { csrf: initial.csrf },
+  });
+
+  // Precondition rejection returns 409 JSON with reason, error, and rotated CSRF snapshot
+  const rejected = await send(
+    "/batch-recover",
+    { csrf: initial.csrf, id: "held-no-session" },
+    origin,
+    acceptJson,
+  );
+  expect(rejected.status).toBe(409);
+  const rejectedBody = await rejected.json();
+  expect(rejectedBody).toMatchObject({
+    result: "no-session",
+    ok: false,
+    reason: "El lote no tiene una sesión de Claude confirmada.",
+    error: "El lote no tiene una sesión de Claude confirmada.",
+  });
+  expect(rejectedBody.snapshot.csrf).toBeTruthy();
+  expect(rejectedBody.snapshot.csrf).not.toBe(initial.csrf);
+
+  // Old CSRF is rejected after rotation
+  expect(
+    (await send("/batch-recover", { csrf: initial.csrf, id: "held-ok" }, origin, acceptJson))
+      .status,
+  ).toBe(403);
+
+  // Thrown error during recovery returns 502 JSON with rotated CSRF snapshot
+  const originalRecover = panel.worker.recover.bind(panel.worker);
+  panel.worker.recover = async () => {
+    throw Error("GitHub 500");
+  };
+  const failed = await send(
+    "/batch-recover",
+    { csrf: rejectedBody.snapshot.csrf, id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(failed.status).toBe(502);
+  const failedBody = await failed.json();
+  expect(failedBody).toMatchObject({
+    result: "error",
+    ok: false,
+  });
+  expect(failedBody.error).toBeTruthy();
+  expect(failedBody.snapshot.csrf).not.toBe(rejectedBody.snapshot.csrf);
+
+  // Successful recovery returns 200 JSON, wakes worker, and rotates CSRF
+  panel.worker.recover = async () => ({ ok: true, code: "requeued" });
+  const succeeded = await send(
+    "/batch-recover",
+    { csrf: failedBody.snapshot.csrf, id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(succeeded.status).toBe(200);
+  expect(wakes).toBe(1);
+  const succeededBody = await succeeded.json();
+  expect(succeededBody).toMatchObject({
+    result: "requeued",
+    ok: true,
+  });
+  expect(succeededBody.snapshot.csrf).not.toBe(failedBody.snapshot.csrf);
+
+  // Session invalidated during async recover returns 403 JSON
+  panel.worker.recover = async () => {
+    panel.sessions.clear();
+    return { ok: true, code: "requeued" };
+  };
+  const expiredMidflight = await send(
+    "/batch-recover",
+    { csrf: succeededBody.snapshot.csrf, id: "held-ok" },
+    origin,
+    acceptJson,
+  );
+  expect(expiredMidflight.status).toBe(403);
+  expect(expiredMidflight.headers.get("content-type")).toContain("application/json");
+  expect((await expiredMidflight.json()).ok).toBeFalse();
+  panel.worker.recover = originalRecover;
+});
+
+test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JSON flows without losing hash", async () => {
+  const source = uiText("panel.js");
+  const batchMapSource = uiText("batch-map.js");
+  const loopsSource = uiText("loops.js");
+  const processingSource = uiText("processing.js");
+  const resolutionSource = uiText("resolution.js");
+  const unblockSource = uiText("unblock.js");
+
+  const elements = new Map<string, any>();
+  const makeClassList = () => {
+    const set = new Set<string>();
+    return {
+      add: (...c: string[]) => {
+        for (const x of c) set.add(x);
+      },
+      remove: (...c: string[]) => {
+        for (const x of c) set.delete(x);
+      },
+      toggle: (c: string, force = !set.has(c)) => {
+        if (force) set.add(c);
+        else set.delete(c);
+        return force;
+      },
+      contains: (c: string) => set.has(c),
+    };
+  };
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const makeElement = (id = "", tag = "div") => {
+    const attrs = new Map<string, string>();
+    const el: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      open: false,
+      isConnected: true,
+      value: "",
+      type: "",
+      name: "",
+      action: "",
+      method: "",
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      classList: makeClassList(),
+      parentElement: { hidden: false },
+      get firstElementChild() {
+        if (!this._first) this._first = makeElement("", "span");
+        return this._first;
+      },
+      get lastElementChild() {
+        for (let i = this.children.length - 1; i >= 0; i--) {
+          if (typeof this.children[i] === "object" && this.children[i] !== null)
+            return this.children[i];
+        }
+        if (!this._last) this._last = makeElement("", "span");
+        return this._last;
+      },
+      get childElementCount() {
+        return this.children.filter((c: any) => typeof c === "object" && c !== null).length;
+      },
+      get selectedOptions() {
+        return [{ text: "Todos" }];
+      },
+      get selectedIndex() {
+        return 0;
+      },
+      add() {},
+      append(...nodes: any[]) {
+        this.children.push(...nodes);
+      },
+      replaceChildren(...nodes: any[]) {
+        this.children = [...nodes];
+      },
+      insertBefore(node: any) {
+        this.children.push(node);
+      },
+      remove() {},
+      contains(target: any) {
+        return walk(this).includes(target);
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        if (k === "action" && this.action) return this.action;
+        return attrs.get(k) ?? null;
+      },
+      hasAttribute(k: string) {
+        return attrs.has(k);
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+      querySelector(sel: string) {
+        if (sel === ".notice-action") return null;
+        return makeElement();
+      },
+      querySelectorAll(sel: string) {
+        const all = walk(this);
+        if (sel.includes('button[type="submit"]')) {
+          return all.filter((n) => n.tagName === "BUTTON" && (n.type === "submit" || !n.type));
+        }
+        if (sel === 'input[name="csrf"]') {
+          return all.filter((n) => n.tagName === "INPUT" && n.name === "csrf");
+        }
+        return [];
+      },
+      getBoundingClientRect() {
+        return { top: 0 };
+      },
+      scrollIntoView() {},
+      focus() {},
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+      },
+    };
+    return el;
+  };
+
+  class FakeFormData {
+    private entries: [string, string][];
+    constructor(form: any) {
+      this.entries = walk(form)
+        .filter((n) => n.tagName === "INPUT" && n.name)
+        .map((n) => [n.name, String(n.value ?? "")]);
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  const document: any = {
+    hidden: false,
+    activeElement: null,
+    getElementById(id: string) {
+      if (id.startsWith("i-")) return null;
+      if (!elements.has(id)) elements.set(id, makeElement(id));
+      return elements.get(id);
+    },
+    createElement(tag: string) {
+      return makeElement("", tag);
+    },
+    createElementNS(_ns: string, tag: string) {
+      return makeElement("", tag);
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll(sel: string) {
+      if (sel === 'input[name="csrf"]') {
+        const out: any[] = [];
+        for (const el of elements.values()) out.push(...el.querySelectorAll(sel));
+        return out;
+      }
+      return [];
+    },
+    addEventListener() {},
+  };
+  // Nest detail-content inside detail dialog just like real HTML markup
+  const detailDialog = document.getElementById("detail");
+  const detailContent = document.getElementById("detail-content");
+  detailDialog.append(detailContent);
+
+  const replaced: string[] = [];
+  const locationObj: any = {
+    hash: "#lotes",
+    search: "",
+    replace(url: string) {
+      replaced.push(url);
+    },
+    reload() {},
+  };
+
+  const requests: { url: string; headers: Record<string, string>; body: URLSearchParams }[] = [];
+  const timeouts: number[] = [];
+  let nextFetch: (url: string, init?: any) => Promise<Response> = async () =>
+    Response.json({ ok: true });
+  const origTimeout = AbortSignal.timeout;
+  const fakeAbortSignal = Object.assign(Object.create(AbortSignal), {
+    timeout(ms: number) {
+      timeouts.push(ms);
+      return origTimeout.call(AbortSignal, ms);
+    },
+  });
+
+  const baseData: Record<string, any> = sampleSnapshot();
+  baseData.csrf = "csrf-1";
+  baseData.batchRepos = [repo];
+  baseData.publish = [repo];
+  baseData.stopped = [];
+  baseData.releases = [
+    {
+      repo,
+      version: "v1.0.0",
+      start: Date.now() - 60_000,
+      state: "failed",
+      message: "CI failed",
+    },
+  ];
+
+  const api = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "AbortSignal",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    `${classificationSource}
+    ${batchMapSource}
+    ${loopsSource}
+    ${processingSource}
+    ${resolutionSource}
+    ${unblockSource}
+    ${source}
+    return {
+      renderBatchDetail,
+      releaseDetail,
+      submitMutation,
+      getData: () => data,
+    };`,
+  )(
+    structuredClone(baseData),
+    document,
+    { onhashchange: null, scrollTo() {} },
+    locationObj,
+    { replaceState() {} },
+    async (url: string, init?: any) => {
+      if (init?.method === "POST") {
+        requests.push({ url, headers: init.headers, body: init.body });
+      }
+      return nextFetch(url, init);
+    },
+    FakeFormData,
+    fakeAbortSignal,
+    class {
+      constructor(
+        public text: string,
+        public value: string,
+      ) {}
+    },
+    { escape: (s: string) => s },
+    () => 1,
+    () => {},
+    () => 1,
+  );
+
+  // 1. Ineligible held batch does not render an enabled "Reintentar lote" submit button and shows server reason
+  const ineligibleBatch = {
+    id: "held-has-pr",
+    repo,
+    started: Date.now() - 60_000,
+    state: "hold",
+    attempt: 1,
+    pr: 88,
+    items: [{ pr: 1, sha: "a".repeat(40), files: 1 }],
+    recoveryEligibility: {
+      eligible: false,
+      code: "has-pr",
+      reason: "El lote ya tiene un PR de integración abierto.",
+    },
+  };
+  api.renderBatchDetail({ batch: ineligibleBatch, recoveryNext: {} });
+  expect(detailDialog.open).toBeTrue();
+  const ineligibleNodes = walk(detailContent);
+  expect(ineligibleNodes.some((n) => n.tagName === "BUTTON" && n.type === "submit")).toBeFalse();
+  const textOf = (n: any): string =>
+    (n.textContent || "") +
+    (n.children ?? []).map((c: any) => (typeof c === "string" ? c : textOf(c))).join("");
+  expect(
+    ineligibleNodes.some(
+      (n) =>
+        n.className.includes("footer-hint") &&
+        textOf(n).includes("El lote ya tiene un PR de integración abierto."),
+    ),
+  ).toBeTrue();
+
+  // 2. Eligible held batch renders active "Reintentar lote" and submits via JSON with 45s timeout
+  const eligibleBatch = {
+    id: "held-eligible",
+    repo,
+    started: Date.now() - 60_000,
+    state: "hold",
+    attempt: 1,
+    items: [{ pr: 2, sha: "b".repeat(40), files: 1 }],
+    recoveryEligibility: { eligible: true },
+  };
+  api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
+  const batchForm = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/batch-recover",
+  );
+  expect(batchForm).toBeTruthy();
+  const batchSubmitBtn = batchForm.querySelectorAll('button[type="submit"]')[0];
+  expect(batchSubmitBtn.disabled).toBeFalse();
+
+  // 2a. Rejection (409) keeps detail open, restores button disabled state, rotates CSRF, and shows reason
+  nextFetch = async (url: string) => {
+    if (url === "/dashboard/batch-recover") {
+      return Response.json(
+        {
+          result: "stale-pr",
+          ok: false,
+          reason: "Uno de los PRs de origen cambió o ya no apunta abierto a develop.",
+          error: "Uno de los PRs de origen cambió o ya no apunta abierto a develop.",
+          snapshot: { ...baseData, csrf: "csrf-2" },
+        },
+        { status: 409 },
+      );
+    }
+    return Response.json(queryBatches([], [], new URLSearchParams()));
+  };
+  let prevented = false;
+  batchForm.onsubmit({
+    preventDefault() {
+      prevented = true;
+    },
+    submitter: batchSubmitBtn,
+  });
+  expect(batchSubmitBtn.disabled).toBeTrue();
+  await api.submitMutation(batchForm, batchSubmitBtn, "recover");
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 10));
+  expect(prevented).toBeTrue();
+  expect(requests.filter((r) => r.url === "/dashboard/batch-recover")).toHaveLength(1);
+  expect(requests[0].url).toBe("/dashboard/batch-recover");
+  expect(requests[0].headers.Accept).toBe("application/json");
+  expect(requests[0].body.get("id")).toBe("held-eligible");
+  expect(timeouts).toContain(45000);
+  expect(detailDialog.open).toBeTrue();
+  expect(batchSubmitBtn.disabled).toBeFalse();
+  expect(api.getData().csrf).toBe("csrf-2");
+  expect(document.getElementById("notice").firstElementChild.textContent).toContain(
+    "Uno de los PRs de origen cambió",
+  );
+  expect(locationObj.hash).toBe("#lotes");
+
+  // 2b. Success (200 requeued) closes detail modal, rotates CSRF, and preserves #lotes
+  nextFetch = async (url: string) => {
+    if (url === "/dashboard/batch-recover") {
+      return Response.json({
+        result: "requeued",
+        ok: true,
+        snapshot: { ...baseData, csrf: "csrf-3" },
+      });
+    }
+    return Response.json(queryBatches([], [], new URLSearchParams()));
+  };
+  await api.submitMutation(batchForm, batchSubmitBtn, "recover");
+  expect(detailDialog.open).toBeFalse();
+  expect(api.getData().csrf).toBe("csrf-3");
+  expect(document.getElementById("notice").firstElementChild.textContent).toContain(
+    "Lote reencolado",
+  );
+  expect(locationObj.hash).toBe("#lotes");
+
+  // 3. Release detail retry submits via JSON, closes detail on queued, and keeps #releases
+  locationObj.hash = "#releases";
+  api.releaseDetail(baseData.releases[0]);
+  expect(detailDialog.open).toBeTrue();
+  const relForm = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/release",
+  );
+  expect(relForm).toBeTruthy();
+  const relSubmitBtn = relForm.querySelectorAll('button[type="submit"]')[0];
+  expect(relSubmitBtn.disabled).toBeFalse();
+
+  // 3a. Release blocked (409) keeps detail open and restores button disabled state
+  nextFetch = async () =>
+    Response.json(
+      {
+        result: "blocked",
+        error: "El proyecto está en pausa. Reanudalo para crear una release.",
+        snapshot: { ...baseData, csrf: "csrf-3", stopped: [repo] },
+      },
+      { status: 409 },
+    );
+  await api.submitMutation(relForm, relSubmitBtn, "release");
+  expect(detailDialog.open).toBeTrue();
+  expect(relSubmitBtn.disabled).toBeFalse();
+  expect(locationObj.hash).toBe("#releases");
+
+  // 3b. Release queued (200) closes detail modal and keeps #releases
+  nextFetch = async () =>
+    Response.json({
+      result: "queued",
+      snapshot: { ...baseData, csrf: "csrf-3" },
+    });
+  let relPrevented = false;
+  relForm.onsubmit({
+    preventDefault() {
+      relPrevented = true;
+    },
+    submitter: relSubmitBtn,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  expect(relPrevented).toBeTrue();
+  expect(detailDialog.open).toBeFalse();
+  expect(document.getElementById("notice").firstElementChild.textContent).toContain(
+    "Release en cola",
+  );
+  expect(locationObj.hash).toBe("#releases");
+
+  // 4. 401 on batch-recover redirects to /dashboard
+  api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
+  const form401 = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/batch-recover",
+  );
+  nextFetch = async () => Response.json({ error: "Sesión vencida." }, { status: 401 });
+  await api.submitMutation(form401, null, "recover");
+  expect(replaced).toEqual(["/dashboard"]);
+});
+
 function collectNodes(root: any, predicate: (node: any) => boolean): any[] {
   const found: any[] = [];
   const visit = (node: any) => {
@@ -6631,6 +7289,7 @@ test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /d
     `
     let lastPayload = JSON.stringify(data);
     let pendingRefresh = false;
+    let detailDialog = 0;
     ${helpers}
     ${submitSlice}
     return { submitMutation, getData: () => data };

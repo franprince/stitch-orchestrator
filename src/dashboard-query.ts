@@ -12,6 +12,7 @@ import {
   prStateCode,
   verdictKey,
 } from "./ui/classification";
+import type { RecoveryEligibility } from "./worker";
 
 export { canUnblock, discardedSource, openPR, prStateCode };
 
@@ -40,6 +41,7 @@ type ProcessingCounts = {
 };
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   retryHead?: string;
+  recoveryEligibility?: RecoveryEligibility;
 };
 type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   title?: string;

@@ -198,6 +198,20 @@ type RecoverResult = {
   code: RecoverCode;
   reason?: string;
 };
+export type RecoveryEligibility =
+  | { eligible: true }
+  | {
+      eligible: false;
+      code:
+        | "paused"
+        | "not-hold"
+        | "has-pr"
+        | "no-session"
+        | "attempt-limit"
+        | "ineligible-reason"
+        | "superseded";
+      reason: string;
+    };
 type PlanNote = {
   status: "blocked" | "eligible";
   reason: string;
@@ -2511,38 +2525,37 @@ export class Worker {
     }
   }
 
-  private async recoverVerified(
+  recoveryEligibility(
     b: Batch,
-    proof: TestProof | undefined,
-    authorized: () => boolean,
-  ): Promise<RecoverResult> {
-    if (this.controls.stopped(b.repo))
+    opts?: { stopped?: boolean; hasNewer?: boolean },
+  ): RecoveryEligibility {
+    if (opts?.stopped ?? this.controls.stopped(b.repo))
       return {
-        ok: false,
+        eligible: false,
         code: "paused",
         reason: "El proyecto está en pausa. Reanudalo antes de reintentar.",
       };
     if (b.state !== "hold")
       return {
-        ok: false,
+        eligible: false,
         code: "not-hold",
         reason: "El lote ya no está en pausa.",
       };
     if (b.pr)
       return {
-        ok: false,
+        eligible: false,
         code: "has-pr",
         reason: "El lote ya tiene un PR de integración abierto.",
       };
     if (!b.session)
       return {
-        ok: false,
+        eligible: false,
         code: "no-session",
         reason: "El lote no tiene una sesión de Claude confirmada.",
       };
     if (b.attempt !== 1)
       return {
-        ok: false,
+        eligible: false,
         code: "attempt-limit",
         reason: "El lote ya agotó el máximo de intentos.",
       };
@@ -2554,17 +2567,34 @@ export class Worker {
         !!b.message?.startsWith("Faltan archivos del lote"));
     if (!recoverableReason && !legacyRecoverable)
       return {
-        ok: false,
+        eligible: false,
         code: "ineligible-reason",
         reason:
           "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.",
       };
+    if (opts?.hasNewer ?? this.hasNewerBatchForPRs(b))
+      return {
+        eligible: false,
+        code: "superseded",
+        reason: "Ya existe un intento posterior para alguno de los PRs del lote.",
+      };
+    return { eligible: true };
+  }
+
+  private async recoverVerified(
+    b: Batch,
+    proof: TestProof | undefined,
+    authorized: () => boolean,
+  ): Promise<RecoverResult> {
+    const eligibility = this.recoveryEligibility(b);
+    if (!eligibility.eligible)
+      return {
+        ok: false,
+        code: eligibility.code,
+        reason: eligibility.reason,
+      };
     const before = JSON.stringify(b);
-    if (
-      this.hasNewerBatchForPRs(b) ||
-      !authorized() ||
-      JSON.stringify(this.findById(b.id)) !== before
-    )
+    if (!authorized() || JSON.stringify(this.findById(b.id)) !== before)
       return {
         ok: false,
         code: "superseded",

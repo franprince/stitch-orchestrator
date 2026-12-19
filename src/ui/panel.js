@@ -1523,6 +1523,7 @@ async function displayList(prefetched) {
 }
 
 let releaseNotesController = null;
+let detailDialog = 0;
 let detailReturnFocus = null;
 function abortReleaseNotes() {
   releaseNotesController?.abort();
@@ -1564,6 +1565,7 @@ function openHelp() {
   guide.focus({ preventScroll: true });
 }
 function showDetail(title, ...content) {
+  detailDialog++;
   abortReleaseNotes();
   if (!$("detail").open) {
     detailReturnFocus = captureFocusTarget(document.activeElement);
@@ -1766,25 +1768,39 @@ function renderBatchDetail(detail) {
   if (detail.next) content.push(batchLink(detail.next, "Siguiente intento"));
   if (b.state === "hold" && data.batchRepos.includes(b.repo)) {
     const paused = stopped(b.repo);
-    content.push(
-      modalRetryForm({
-        action: "/dashboard/batch-recover",
-        fields: [["id", b.id]],
-        label: "Reintentar lote",
-        disabled: paused,
-        title: paused ? "Proyecto en pausa" : "",
-        hint: paused
-          ? "El proyecto está en pausa. Reanudalo para reintentar el lote."
-          : "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
-      }),
-    );
+    const eligibility = b.recoveryEligibility;
+    const eligible = !paused && eligibility?.eligible === true;
+    if (eligible) {
+      content.push(
+        modalRetryForm({
+          kind: "recover",
+          fields: [["id", b.id]],
+          label: "Reintentar lote",
+          hint: "Verifica que los PRs de origen y develop sigan vigentes antes de encolar.",
+        }),
+      );
+    } else {
+      const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
+      closeBtn.onclick = () => $("detail").close();
+      const hintText = paused
+        ? "El proyecto está en pausa. Reanudalo para reintentar el lote."
+        : eligibility?.reason ||
+          "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.";
+      content.push(
+        div(
+          "modal-footer",
+          div("dialog-actions flex", closeBtn),
+          el("p", "footer-hint orange", hintText),
+        ),
+      );
+    }
   }
   showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
 }
-function modalRetryForm({ action, fields, label, disabled, title, hint }) {
+function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
   const form = el("form", "modal-footer");
   form.method = "post";
-  form.action = action;
+  form.action = kind === "recover" ? "/dashboard/batch-recover" : "/dashboard/release";
   for (const [name, value] of [["csrf", data.csrf], ...fields]) {
     form.append(Object.assign(el("input"), { type: "hidden", name, value }));
   }
@@ -1795,8 +1811,9 @@ function modalRetryForm({ action, fields, label, disabled, title, hint }) {
     disabled: !!disabled,
   });
   if (title) retryBtn.title = title;
-  form.onsubmit = () => {
-    retryBtn.disabled = true;
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    void submitMutation(form, event.submitter || retryBtn, kind);
   };
   form.append(
     div("dialog-actions flex", closeBtn, retryBtn),
@@ -2525,7 +2542,7 @@ function releaseDetail(x) {
       latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
     content.push(
       modalRetryForm({
-        action: "/dashboard/release",
+        kind: "release",
         fields: [
           ["repo", x.repo],
           ["confirm", x.repo],
@@ -3345,6 +3362,31 @@ function releaseFeedback(result) {
     bad: result !== "queued",
   };
 }
+function recoverFeedback(result, fallback = "") {
+  const messages = {
+    requeued:
+      "Lote reencolado. El worker lo revisará sobre develop actualizado en el próximo ciclo.",
+    paused: "El proyecto está en pausa. Reanudalo antes de reintentar el lote.",
+    "not-hold": "El lote ya no está en pausa.",
+    "has-pr": "El lote ya tiene un PR de integración abierto. Inspeccionalo en GitHub.",
+    "no-session": "El lote no tiene una sesión de Claude confirmada.",
+    "attempt-limit": "El lote ya agotó el máximo de intentos automáticos.",
+    "ineligible-reason":
+      "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.",
+    "invalid-path": "El archivo de test indicado no está permitido para recuperación.",
+    "file-present": "El archivo de test ya figura en el commit original.",
+    "invalid-result": "El commit original del lote no supera las validaciones de recuperación.",
+    "proof-mismatch": "No se pudo demostrar la equivalencia del test omitido con develop.",
+    "missing-proof": "Se requiere un único archivo de test omitido para recuperar el lote.",
+    "stale-pr": "Uno de los PRs de origen cambió o ya no está abierto hacia develop.",
+    superseded: "Ya existe un intento posterior para alguno de los PRs del lote.",
+    error: "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.",
+  };
+  if (Object.hasOwn(messages, result)) {
+    return { message: messages[result], bad: result !== "requeued" };
+  }
+  return fallback ? { message: fallback, bad: true } : null;
+}
 let mutationRevision = 0;
 let releaseDialog = 0;
 async function submitMutation(form, submitter, kind) {
@@ -3356,13 +3398,16 @@ async function submitMutation(form, submitter, kind) {
   const controls = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
   const revision = ++mutationRevision;
   const dialog = releaseDialog;
+  const inDetail = Boolean($("detail")?.contains?.(form));
+  const detailRev = detailDialog;
   const currentRelease = () => $("modal").open && releaseDialog === dialog;
+  const currentDetail = () => inDetail && $("detail").open && detailDialog === detailRev;
   let refreshedModal = false;
   form.dataset.busy = "1";
   const guard = guardControls(controls);
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
-      timeoutMs: 15000,
+      timeoutMs: kind === "recover" ? 45000 : 15000,
       staleStatuses: [400, 409],
       includeCsrf: false,
     });
@@ -3426,8 +3471,24 @@ async function submitMutation(form, submitter, kind) {
       if (form.isConnected && $("detail").open) healthDetail({ feedback });
       return;
     }
+    if (kind === "recover") {
+      const ok = Boolean(payload?.ok ?? payload?.result === "requeued");
+      if (ok && currentDetail()) $("detail").close();
+      const fallback =
+        payload?.reason ||
+        payload?.error ||
+        "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.";
+      const feedback = ok
+        ? recoverFeedback(payload?.result || "requeued", fallback)
+        : payload?.reason || payload?.error
+          ? { message: payload.reason || payload.error, bad: true }
+          : recoverFeedback(payload?.result, fallback);
+      if (feedback) notice(feedback.message, feedback.bad);
+      return;
+    }
     if (payload?.result === "queued" || payload?.result === "busy") {
       if (currentRelease()) $("modal").close();
+      if (currentDetail()) $("detail").close();
       const feedback = releaseFeedback(payload.result);
       notice(feedback.message, feedback.bad);
       return;
@@ -3450,7 +3511,11 @@ async function submitMutation(form, submitter, kind) {
     if (kind === "release" && currentRelease()) $("warning").textContent = message;
   } finally {
     delete form.dataset.busy;
-    if (form.isConnected && !refreshedModal && (kind === "worker" || currentRelease())) {
+    if (
+      form.isConnected &&
+      !refreshedModal &&
+      (kind === "worker" || currentRelease() || currentDetail())
+    ) {
       guard.release();
     }
   }
@@ -3795,27 +3860,8 @@ if (releaseResult) {
 }
 const recoverResult = params.get("recover");
 if (recoverResult) {
-  const messages = {
-    requeued:
-      "Lote reencolado. El worker lo revisará sobre develop actualizado en el próximo ciclo.",
-    paused: "El proyecto está en pausa. Reanudalo antes de reintentar el lote.",
-    "not-hold": "El lote ya no está en pausa.",
-    "has-pr": "El lote ya tiene un PR de integración abierto. Inspeccionalo en GitHub.",
-    "no-session": "El lote no tiene una sesión de Claude confirmada.",
-    "attempt-limit": "El lote ya agotó el máximo de intentos automáticos.",
-    "ineligible-reason":
-      "Este motivo de pausa no admite recuperación automática; inspeccioná el lote en GitHub.",
-    "invalid-path": "El archivo de test indicado no está permitido para recuperación.",
-    "file-present": "El archivo de test ya figura en el commit original.",
-    "invalid-result": "El commit original del lote no supera las validaciones de recuperación.",
-    "proof-mismatch": "No se pudo demostrar la equivalencia del test omitido con develop.",
-    "missing-proof": "Se requiere un único archivo de test omitido para recuperar el lote.",
-    "stale-pr": "Uno de los PRs de origen cambió o ya no está abierto hacia develop.",
-    superseded: "Ya existe un intento posterior para alguno de los PRs del lote.",
-    error: "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.",
-  };
-  if (Object.hasOwn(messages, recoverResult))
-    notice(messages[recoverResult], recoverResult !== "requeued");
+  const feedback = recoverFeedback(recoverResult);
+  if (feedback) notice(feedback.message, feedback.bad);
 }
 hydrateFromUrl(params);
 display();

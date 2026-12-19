@@ -428,7 +428,13 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     };
   });
 
-  const baselineBatches = batchSummaries(baselineHistory);
+  const baselineBatches = batchSummaries(baselineHistory).map((batch, i) => ({
+    ...batch,
+    recoveryEligibility:
+      batch.state === "hold" && enabledRepos.includes(batch.repo)
+        ? worker.recoveryEligibility(baselineHistory[i])
+        : undefined,
+  }));
   const baselineCurrentBatches = queryBatches(
     baselineBatches,
     baselineRows,

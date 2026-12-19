@@ -480,13 +480,21 @@ export class Dashboard {
         preliminary: preliminaryWith(row.preliminary, limits.get(row.repo)),
       };
     });
-    const batches = batchSummaries(history).map((batch, i) => ({
-      ...batch,
-      retryHead:
-        this.batchRepos.includes(batch.repo) && this.worker.canRetryCI(history[i], retryContext)
-          ? history[i].head
-          : undefined,
-    }));
+    const batches = batchSummaries(history).map((batch, i) => {
+      const raw = history[i];
+      const enabled = this.batchRepos.includes(batch.repo);
+      return {
+        ...batch,
+        retryHead: enabled && this.worker.canRetryCI(raw, retryContext) ? raw.head : undefined,
+        recoveryEligibility:
+          batch.state === "hold" && enabled
+            ? this.worker.recoveryEligibility(raw, {
+                stopped: isStopped(batch.repo),
+                hasNewer: hasNewerBatch(raw),
+              })
+            : undefined,
+      };
+    });
     const turnList = turns(rows);
     const byPR = indexRows(rows);
     const latest = latestBatches(batches);
@@ -876,8 +884,19 @@ export class Dashboard {
     if (path === "/dashboard/batch-recover") {
       const id = form.get("id")?.trim() ?? "";
       const batch = this.worker.findById(id);
-      if (!batch || !this.repos.includes(batch.repo) || !this.batchRepos.includes(batch.repo))
+      if (!batch || !this.repos.includes(batch.repo) || !this.batchRepos.includes(batch.repo)) {
+        if (wantsJson)
+          return json(
+            {
+              result: "not-found",
+              ok: false,
+              error: "Lote no encontrado.",
+              snapshot: this.snapshot(session.csrf),
+            },
+            404,
+          );
         return respond("Lote no encontrado", 404);
+      }
       const proofPath = form.get("path")?.trim() ?? "";
       const proofSource = form.get("source")?.trim() ?? "";
       const proofBase = form.get("base")?.trim() ?? "";
@@ -886,15 +905,44 @@ export class Dashboard {
           ? { path: proofPath, source: proofSource, base: proofBase }
           : undefined;
       let code: string = "error";
+      let ok = false;
+      let reason: string | undefined =
+        "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.";
       try {
         const res = await this.worker.recover(batch, proof, authorized);
         code = res.code;
+        ok = res.ok;
+        reason = res.reason;
         if (res.ok) this.wake();
       } catch {
         code = "error";
+        ok = false;
+        reason = "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.";
       }
-      if (!authorized()) return respond("", 403);
+      if (!authorized()) {
+        if (wantsJson)
+          return json(
+            {
+              ok: false,
+              error: "La sesión cambió o venció. Actualizá el panel.",
+            },
+            403,
+          );
+        return respond("", 403);
+      }
       session.csrf = random();
+      if (wantsJson) {
+        const status = ok ? 200 : code === "invalid-path" ? 400 : code === "error" ? 502 : 409;
+        return json(
+          {
+            result: code,
+            ok,
+            ...(ok || !reason ? {} : { reason, error: reason }),
+            snapshot: this.snapshot(session.csrf),
+          },
+          status,
+        );
+      }
       return redirect("/dashboard?recover=" + code);
     }
     if (path !== "/dashboard/release") return respond("", 404);
