@@ -2407,7 +2407,7 @@ test("PR target validation rejects malformed PR numbers and non-oid SHAs without
   await login();
   const sha = "a".repeat(40);
   const { csrf } = await (await send("/data")).json();
-  const invalidInputs = [
+  const invalidInputs: Record<string, string>[] = [
     { pr: "0" },
     { pr: "01" },
     { pr: "9007199254740992" },

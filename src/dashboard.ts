@@ -5,7 +5,11 @@ import { GitHubLogin } from "./oauth";
 import { Metrics, classify, batchSummaries, type Row } from "./metrics";
 import { processingFor } from "./processing";
 import { preliminaryWith } from "./review-report";
-import { reviewTarget } from "./review-requests";
+import {
+  indexHistory,
+  reviewRequestKey,
+  reviewTarget,
+} from "./review-requests";
 import { BlockResolutions } from "./block-resolution";
 import { ConflictFixes } from "./conflict-fixes";
 import { oid } from "./review-patch";
@@ -82,28 +86,71 @@ export class Dashboard {
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
   }
-  private reviewRows(history: Batch[], rows: Row[]) {
+  private reviewRows(history: Batch[], rows: Row[], activeStops?: string[]) {
     const controls = this.worker.controls;
-    const { paused, caps } = controls.read();
-    const action = (row: ReturnType<typeof classify>[number]) => {
-      if (row.repo === ownRepo) return this.codex.action(row);
-      if (!this.batchRepos.includes(row.repo)) return;
+    const controlState = controls.read();
+    const { paused, caps } = controlState;
+    const stopSet = new Set(activeStops ?? controls.stops());
+    const isStopped = (repo: string) => stopSet.has("*") || stopSet.has(repo);
+    const batchRepoSet = new Set(this.batchRepos);
+    const classified = classify(rows, history);
+    const hasOpenBatchRow = classified.some(
+      (row) =>
+        row.state === "OPEN" &&
+        !row.integrated &&
+        row.repo !== ownRepo &&
+        batchRepoSet.has(row.repo),
+    );
+    const hasOpenCodexRow = classified.some(
+      (row) =>
+        row.state === "OPEN" &&
+        !row.integrated &&
+        !row.draft &&
+        !row.rejected &&
+        row.base === "develop" &&
+        row.repo === ownRepo &&
+        !row.codexReview,
+    );
+    const historyIndex = hasOpenBatchRow ? indexHistory(history) : undefined;
+    const requestMap = hasOpenBatchRow
+      ? this.worker.requests.allByKey()
+      : undefined;
+    const codexReceipts = hasOpenCodexRow
+      ? this.codex.allReceipts()
+      : undefined;
+    const codexPaused = paused || isStopped(ownRepo);
+    const resolutionContext = hasOpenBatchRow
+      ? {
+          historyIndex,
+          requests: requestMap,
+          controls: controlState,
+          isStopped,
+        }
+      : undefined;
+    const codexContext = hasOpenCodexRow
+      ? { receipts: codexReceipts, paused: codexPaused }
+      : undefined;
+    const action = (row: (typeof classified)[number]) => {
+      if (row.repo === ownRepo) return this.codex.action(row, codexContext);
+      if (!batchRepoSet.has(row.repo)) return;
       if (row.scope?.status === "sensitive" || row.scope?.status === "waiting")
         return;
-      const target = reviewTarget(history, row);
+      const target = reviewTarget(history, row, historyIndex);
       if (!target) return;
-      const request = this.worker.requests.get(row);
+      const request = requestMap
+        ? requestMap.get(reviewRequestKey(row))
+        : this.worker.requests.get(row);
       const recovery = target.parent?.recovery?.find((i) => i.pr === row.num);
       if (
         request?.error === null ||
         (recovery?.status === "queued" && recovery.sha === row.sha)
       )
         return { status: "queued" };
-      if (paused || controls.stopped(row.repo) || caps[row.repo] === 0)
+      if (paused || isStopped(row.repo) || caps[row.repo] === 0)
         return { status: "paused" };
       return { status: "ready", error: request?.error };
     };
-    return classify(rows, history).map((row) => {
+    return classified.map((row) => {
       const active =
         row.state === "OPEN" &&
         !row.integrated &&
@@ -118,11 +165,11 @@ export class Dashboard {
         row.reviewDecision !== "REVIEW_REQUIRED" &&
         row.reviewDecision !== "CHANGES_REQUESTED" &&
         !paused &&
-        !controls.stopped(ownRepo);
+        !isStopped(ownRepo);
       const reviewAction = active ? action(row) : undefined;
       const resolution =
-        this.batchRepos.includes(row.repo) && row.repo !== ownRepo
-          ? this.resolutions.action(history, row)
+        batchRepoSet.has(row.repo) && row.repo !== ownRepo
+          ? this.resolutions.action(history, row, resolutionContext)
           : undefined;
       // Both confirmed and inconclusive votes can block a plain retry.
       // Resolve a conflict first, unless a recovery is already pending.
@@ -131,15 +178,15 @@ export class Dashboard {
         !reviewAction &&
         (resolution?.status === "blocked" || resolution?.status === "manual") &&
         caps[row.repo] !== 0 &&
-        !history.find((b) => b.id === resolution.batch)?.recovery?.some(
-          (i) => i.pr === row.num && i.status === "queued",
-        );
+        !historyIndex?.byId
+          .get(resolution.batch)
+          ?.recovery?.some((i) => i.pr === row.num && i.status === "queued");
       const canFix =
         active &&
         row.conflict &&
         row.scope?.status === "ok" &&
         !paused &&
-        !controls.stopped(row.repo) &&
+        !isStopped(row.repo) &&
         row.reviewDecision !== "CHANGES_REQUESTED" &&
         (row.repo === ownRepo || reviewAction?.status === "ready" || blockedConflict);
       const conflictFix = canFix
@@ -301,8 +348,11 @@ export class Dashboard {
         .filter(publishing)
         .map((r) => r.repo),
     });
-    const rows = this.reviewRows(history, this.metrics.rowsForRepos(prRepos)).map(
-      (row) => {
+    const rows = this.reviewRows(
+      history,
+      this.metrics.rowsForRepos(prRepos),
+      stopped,
+    ).map((row) => {
         const { scope, ...view } = row;
         return {
           ...view,
