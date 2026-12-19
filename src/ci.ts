@@ -6,6 +6,23 @@ import { checks, workflows } from "./ci-config";
 import { unstarted } from "./pc-ci";
 export { checks, workflows };
 
+export async function jobsSucceeded(
+  api: API,
+  runId: number,
+  sha: string | undefined,
+  expected: string[],
+) {
+  const jobs = await api("actions/runs/" + runId + "/jobs?per_page=100");
+  return (
+    expected.length > 0 &&
+    expected.every((name) =>
+      jobs.jobs.some(
+        (j: any) =>
+          j.name === name && j.conclusion === "success" && j.head_sha === sha,
+      ),
+    )
+  );
+}
 type RunTarget = { repo: Repo; sha?: string; branch: string };
 export type PreviousPC = {
   base: string;
@@ -280,14 +297,7 @@ export async function actionsGate(
   }
   if (run.conclusion === "failure") return "failed";
   if (run.conclusion !== "success") return "blocked";
-  const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
-  return checks[x.repo].length &&
-    checks[x.repo].every((name) =>
-      jobs.jobs.some(
-        (j: any) =>
-          j.name === name && j.conclusion === "success" && j.head_sha === x.sha,
-      ),
-    )
+  return (await jobsSucceeded(api, run.id, x.sha, checks[x.repo]))
     ? "green"
     : "blocked";
 }

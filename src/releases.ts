@@ -9,7 +9,7 @@ import type { ReleaseReason } from "./reasons";
 import type { Database } from "bun:sqlite";
 import { github, type API } from "./github";
 import { fullName, builtins, type Repo } from "./queue";
-import { actionsGate, workflows } from "./ci";
+import { actionsGate, jobsSucceeded, workflows } from "./ci";
 
 const zone = "America/Argentina/Buenos_Aires";
 export function nightly(now: Date) {
@@ -45,6 +45,21 @@ type Release = {
 };
 export const publishing = (release: Release) =>
   ["creating", "checking", "merging"].includes(release.state);
+function findSuccessfulRun(runs: any[], file: string | undefined) {
+  return runs.find(
+    (r: any) =>
+      r.path === ".github/workflows/" + file && r.conclusion === "success",
+  );
+}
+async function branchesMoved(
+  api: API,
+  expected: ReadonlyArray<readonly [string, string | undefined]>,
+) {
+  for (const [name, sha] of expected) {
+    if ((await api("branches/" + name)).commit.sha !== sha) return true;
+  }
+  return false;
+}
 export function gate(x: Release, api: API) {
   return actionsGate({ ...x, branch: "release/" + x.version }, api);
 }
@@ -65,33 +80,18 @@ export async function monitor(x: Release, api: API) {
     return "failed";
   if (x.repo === "asaichi-coffee")
     return ["checks.yml", "post-deploy-smoke.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
+      findSuccessfulRun(runs, file),
     )
       ? "done"
       : "monitoring";
   if (x.repo === "brave-video-downloader" || x.repo === "spoty-stats") {
-    const file = workflows[x.repo];
-    const run = runs.find(
-      (r: any) =>
-        r.path === ".github/workflows/" + file && r.conclusion === "success",
-    );
+    const run = findSuccessfulRun(runs, workflows[x.repo]);
     if (!run) return "monitoring";
-    const jobs = await api("actions/runs/" + run.id + "/jobs?per_page=100");
     const expected =
       x.repo === "brave-video-downloader"
         ? ["Koma tests", "Publish Koma"]
         : ["verify", "Production health"];
-    return expected.every((name) =>
-      jobs.jobs.some(
-        (j: any) =>
-          j.head_sha === merged &&
-          j.name === name &&
-          j.conclusion === "success",
-      ),
-    )
+    return (await jobsSucceeded(api, run.id, merged, expected))
       ? "done"
       : "blocked";
   }
@@ -110,12 +110,7 @@ export async function monitor(x: Release, api: API) {
   const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
   if (["failure", "error"].includes(vercel?.state)) return "failed";
   if (
-    !["ci.yml", "release.yml"].every((file) =>
-      runs.some(
-        (r: any) =>
-          r.path === ".github/workflows/" + file && r.conclusion === "success",
-      ),
-    )
+    !["ci.yml", "release.yml"].every((file) => findSuccessfulRun(runs, file))
   )
     return "monitoring";
   const deployments = await api(
@@ -348,9 +343,11 @@ export class Releases {
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
       if (
-        (await api("branches/develop")).commit.sha !== x.dev ||
-        (await api("branches/main")).commit.sha !== x.main ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["develop", x.dev],
+          ["main", x.main],
+          [branch, x.sha],
+        ])
       )
         return this.save(x, "blocked", "Branches moved during pause", {
           code: "branches_moved_during_pause",
@@ -396,9 +393,11 @@ export class Releases {
       );
       // Do not publish a description for a branch that moved during collection.
       if (
-        (await api("branches/main")).commit.sha !== main ||
-        (await api("branches/develop")).commit.sha !== dev ||
-        (await api("branches/" + branch)).commit.sha !== x.sha
+        await branchesMoved(api, [
+          ["main", main],
+          ["develop", dev],
+          [branch, x.sha],
+        ])
       )
         return this.save(
           x,
@@ -474,8 +473,10 @@ export class Releases {
         code: "review_requested",
       });
     if (
-      (await api("branches/main")).commit.sha !== x.main ||
-      (await api("branches/develop")).commit.sha !== x.dev
+      await branchesMoved(api, [
+        ["main", x.main],
+        ["develop", x.dev],
+      ])
     )
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",

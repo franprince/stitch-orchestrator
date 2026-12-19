@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { jobsSucceeded } from "./ci";
 import { Queue } from "./queue";
 import { Releases, nightly, monitor, gate } from "./releases";
 const repo = "nihongo-renshuu";
@@ -381,6 +382,123 @@ test("releases persist structured reason codes and parameters for timeouts, CI, 
     reason: { code: "production_deployment", params: { state: "failed" } },
   });
 });
+
+test("jobsSucceeded returns false for empty expectations and verifies name, sha and conclusion", async () => {
+  const calls: string[] = [];
+  const api = async (path: string) => {
+    calls.push(path);
+    return {
+      jobs: [{ name: "Verify", head_sha: dev, conclusion: "success" }],
+    };
+  };
+  expect(await jobsSucceeded(api, 12, dev, [])).toBeFalse();
+  expect(await jobsSucceeded(api, 12, dev, ["Verify"])).toBeTrue();
+  expect(await jobsSucceeded(api, 12, "other", ["Verify"])).toBeFalse();
+  expect(await jobsSucceeded(api, 12, dev, ["Verify", "Missing"])).toBeFalse();
+  expect(calls).toEqual([
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+    "actions/runs/12/jobs?per_page=100",
+  ]);
+});
+
+test("resume and pre-PR transitions check branches sequentially in exact order and short-circuit", async () => {
+  // 1. Resume checks develop -> main -> release/<version>, then pre-PR checks main -> develop -> release/<version>.
+  const reads: string[] = [];
+  const db = new Queue().db;
+  const scheduler = new Releases(db, () => async (path, method) => {
+    if (!method && path.startsWith("branches/")) reads.push(path);
+    if (path.startsWith("branches/"))
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    if (path.startsWith("compare/")) return range;
+    if (path === "pulls") return { number: 15 };
+    return [];
+  });
+  scheduler.enqueue(repo, x.version, date);
+  scheduler.save(
+    {
+      ...x,
+      state: "creating",
+      dev,
+      main: base,
+      sha: dev,
+      resumeCreation: "pull",
+    },
+    "creating",
+  );
+  await scheduler.tick([repo], date);
+  expect(reads).toEqual([
+    "branches/develop",
+    "branches/main",
+    "branches/release/" + x.version,
+    "branches/main",
+    "branches/develop",
+    "branches/release/" + x.version,
+  ]);
+  expect(scheduler.list()[0].state).toBe("checking");
+
+  // 2. Resume short-circuits when develop moves without querying main or release branch.
+  const resumeShortCircuitReads: string[] = [];
+  const resumeScheduler = new Releases(
+    new Queue().db,
+    () => async (path, method) => {
+      if (method) throw Error("unexpected write");
+      if (path.startsWith("branches/")) resumeShortCircuitReads.push(path);
+      if (path === "branches/develop")
+        return { commit: { sha: "e".repeat(40) } };
+      return { commit: { sha: path === "branches/main" ? base : dev } };
+    },
+  );
+  resumeScheduler.enqueue(repo, x.version, date);
+  resumeScheduler.save(
+    {
+      ...x,
+      state: "creating",
+      dev,
+      main: base,
+      sha: dev,
+      resumeCreation: "pull",
+    },
+    "creating",
+  );
+  await resumeScheduler.tick([repo], date);
+  expect(resumeShortCircuitReads).toEqual(["branches/develop"]);
+  expect(resumeScheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Branches moved during pause",
+  });
+
+  // 3. Pre-PR check short-circuits when main moves without querying develop or release branch.
+  const prePrReads: string[] = [];
+  let createdRef = false;
+  const prePrScheduler = new Releases(
+    new Queue().db,
+    () => async (path, method) => {
+      if (path === "git/refs") {
+        createdRef = true;
+        return { object: { sha: dev } };
+      }
+      if (path.startsWith("branches/")) {
+        if (createdRef) prePrReads.push(path);
+        if (createdRef && path === "branches/main")
+          return { commit: { sha: "f".repeat(40) } };
+        return { commit: { sha: path === "branches/main" ? base : dev } };
+      }
+      if (path.startsWith("compare/")) return range;
+      if (path.startsWith("actions/workflows/")) return { state: "active" };
+      if (method) throw Error("unexpected write: " + path);
+      return [];
+    },
+  );
+  await prePrScheduler.tick([repo], date);
+  expect(prePrReads).toEqual(["branches/main"]);
+  expect(prePrScheduler.list()[0]).toMatchObject({
+    state: "blocked",
+    message: "Branches moved while preparing notes",
+  });
+});
+
 test("external fork release/ PRs and 100+ fork PRs do not block release creation, while same-repo release/ PRs still do", async () => {
   const forkPage1 = Array.from({ length: 100 }, (_, i) => ({
     number: 1000 + i,
