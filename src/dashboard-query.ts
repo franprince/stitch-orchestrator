@@ -15,7 +15,7 @@ import {
 
 export { canUnblock, discardedSource, openPR, prStateCode };
 
-export type ReviewAction = {
+type ReviewAction = {
   kind?: "codex";
   status: string;
   error?: string | null;
@@ -30,7 +30,7 @@ export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   canMerge?: boolean;
   processing?: Processing;
 };
-export type ProcessingCounts = {
+type ProcessingCounts = {
   "": number;
   eligible: number;
   active: number;
@@ -41,7 +41,7 @@ export type ProcessingCounts = {
 export type BaseBatchSummary = ReturnType<typeof batchSummaries>[number] & {
   retryHead?: string;
 };
-export type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
+type EnrichedBatchItem = BaseBatchSummary["items"][number] & {
   title?: string;
   currentSha?: string;
   conflict?: boolean;
@@ -52,27 +52,27 @@ export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
   items: EnrichedBatchItem[];
   totalItems?: number;
 };
-export type SummaryCounts = {
+type SummaryCounts = {
   open: number;
   unassigned: number;
   integrated: number;
   onHold: number;
   integratedBatches: number;
 };
-export type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
-export type CategoryChart = {
+type CategoryKey = "open" | "reviewed" | "modified" | "rejected";
+type CategoryChart = {
   total: number;
   counts: number[];
 };
-export type RepoCharts = Record<CategoryKey, CategoryChart>;
-export type BatchLinkStub = {
+type RepoCharts = Record<CategoryKey, CategoryChart>;
+type BatchLinkStub = {
   id: string;
   pr?: number;
 };
 
-export const DEFAULT_BATCH_PAGE_SIZE = 6;
-export const DEFAULT_PR_PAGE_SIZE = 10;
-export const MAX_PAGE_SIZE = 50;
+const DEFAULT_BATCH_PAGE_SIZE = 6;
+const DEFAULT_PR_PAGE_SIZE = 10;
+const MAX_PAGE_SIZE = 50;
 
 const ACTIVE_STATES = new Set(["awaiting", "checking", "merging", "closing"]);
 const CATEGORIES: CategoryKey[] = ["open", "reviewed", "modified", "rejected"];
@@ -86,13 +86,13 @@ export function dayKey(now = Date.now()): string {
 
 const prKey = (repo: string, num: number) => repo + "/" + num;
 
-export function parsePage(raw: string | null): number {
+function parsePage(raw: string | null): number {
   if (!raw || !/^\d+$/.test(raw)) return 0;
   const n = Number(raw);
   return Number.isSafeInteger(n) && n >= 0 ? n : 0;
 }
 
-export function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
+function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE): number {
   if (!raw || !/^\d+$/.test(raw)) return fallback;
   const n = Number(raw);
   if (!Number.isSafeInteger(n) || n < 1) return fallback;
@@ -186,13 +186,13 @@ export function indexBatches(batches: BaseBatchSummary[]) {
   return byBatch;
 }
 
-export type QueryIndexes = {
+type QueryIndexes = {
   byPR?: Map<string, ClassifiedRow>;
   byBatch?: Map<string, BaseBatchSummary>;
   latest?: Array<BaseBatchSummary & { totalItems?: number }>;
 };
 
-export function enrichBatch(
+function enrichBatch(
   batch: BaseBatchSummary & { totalItems?: number },
   byPR: Map<string, ClassifiedRow>,
   includeDetail = false,

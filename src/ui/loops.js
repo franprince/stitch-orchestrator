@@ -438,7 +438,7 @@ function createLoopPanel() {
     const nav = $("loop-groups");
     const all = "Todos los loops";
     const entry = (key, name, caption) => {
-      const b = button("loop-option flex", name, () => choose(key), span("", name), caption);
+      const b = button("loop-option flex", "", () => choose(key), span("", name), caption);
       b.setAttribute("aria-pressed", String(key === loop));
       return b;
     };
@@ -570,7 +570,7 @@ function createLoopPanel() {
       ...tabs.map((name, i) => {
         const b = button(
           "",
-          name,
+          "",
           () => {
             tab = i;
             page = 0;

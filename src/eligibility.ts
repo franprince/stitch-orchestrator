@@ -1,21 +1,20 @@
-import { maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
+import { maxBatchLines, maxSourceFiles } from "./batch-limits";
 import type { Repo } from "./queue";
 import { backendPath } from "./review-model";
 
-export const maxCandidateFiles = maxSourceFiles;
-export const maxNonBackendLines = maxAutoMergeLines;
+const maxCandidateFiles = maxSourceFiles;
 
-export type EligibilityReason =
+type EligibilityReason =
   | "too-many-files"
   | "too-many-lines"
   | "too-many-non-backend-lines"
   | "renamed-files"
   | "restricted-paths";
 
-export type WaitReason =
+type WaitReason =
   "integrating" | "solo-wait" | "file-overlap" | "batch-capacity" | "reserved" | "incomplete-files";
 
-export type EligibilitySource = "preliminary" | "worker";
+type EligibilitySource = "preliminary" | "worker";
 
 export type EligibilityStatus =
   | {
@@ -38,13 +37,13 @@ export type EligibilityStatus =
       source: EligibilitySource;
     };
 
-export type EligibilityFile = {
+type EligibilityFile = {
   path: string;
   renamed?: boolean;
   reviewedEdit?: boolean;
 };
 
-export type EligibilityInput = {
+type EligibilityInput = {
   repo: Repo;
   fileCount: number;
   lines: number;

@@ -27,15 +27,6 @@ export async function missingJobs(
   return missing;
 }
 
-export async function jobsSucceeded(
-  api: API,
-  runId: number,
-  sha: string | undefined,
-  expected: string[],
-) {
-  return expected.length > 0 && !(await missingJobs(api, runId, sha, expected)).length;
-}
-
 export async function failingJobs(
   api: API,
   runId: number | null | undefined,
