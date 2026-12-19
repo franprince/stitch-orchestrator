@@ -3,7 +3,7 @@ import { groupedSourceFiles, maxAutoMergeLines } from "./batch-limits";
 import { isTriggerId } from "./routine";
 
 export type PrimaryModel = "haiku" | "codex" | "astra" | "sonnet" | "opus";
-export type IntegrationModel = "sonnet" | "opus";
+type IntegrationModel = "sonnet" | "opus";
 export type Selector = {
   lines: number;
   files: number;

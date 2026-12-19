@@ -7,7 +7,7 @@ import { waitingOnPC } from "./pc-ci";
 import type { Row } from "./metrics";
 import type { Batch, Worker } from "./worker";
 
-export type Processing = {
+type Processing = {
   status: "eligible" | "active" | "blocked" | "manual" | "closed";
   reason: string;
   until?: number;
