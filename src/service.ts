@@ -79,6 +79,19 @@ if (cmd === "release") {
       panel.metrics,
       undefined,
       (repos) => worker.listForRepos(repos),
+      {
+        repos: configured ? batches : [],
+        env: process.env,
+        ready: (repo) => {
+          const controls = worker.controls.read();
+          return (
+            !controls.paused &&
+            controls.caps[repo] !== 0 &&
+            routinesReady(repo, process.env) &&
+            worker.selectors.configured(repo)
+          );
+        },
+      },
     );
     panel.loops.poll();
   }

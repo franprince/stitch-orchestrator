@@ -37,6 +37,7 @@ function createLoopPanel() {
     const [label, color, symbol] = verdicts[verdict];
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
+    if (s.automatic) note.append(el("div", "loop-meta", s.automatic));
     return note;
   }
   const tabs = ["Pendientes", "En curso", "Historial"];
@@ -384,6 +385,7 @@ function createLoopPanel() {
         ],
       ),
     ];
+    if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
     if (t.state === "PENDING") body.push(submitForm("cancel", t.id, [], "Quitar de la cola"));
     if (t.state === "UNKNOWN")
       body.push(
@@ -511,6 +513,7 @@ function createLoopPanel() {
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
       );
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
+    if (!pending && t.automatic) meta.append(span("", "Inicio automático"));
     const info = div("loop-copy", title, meta);
     if (pending) {
       info.append(
@@ -551,7 +554,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. Solo vos decidís qué iniciar.",
+        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. En Configuración podés cambiar el inicio automático por proyecto.",
       ),
       el(
         "p",
@@ -561,12 +564,12 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Revisar · Hay trabajo relacionado, dudas sobre el riesgo o el proyecto está en pausa.",
+        "Revisar · En modo automático Astra evalúa las alternativas si no hay una sugerida. Si no puede decidir, la sugerencia queda para revisión manual.",
       ),
       el(
         "p",
         "",
-        "Descartar · El título coincide con trabajo en curso o integrado. Verificá el alcance antes de repetirlo.",
+        "Descartar · El título coincide con trabajo en curso o integrado. El worker informa el descarte a Stitch cuando se descartan todas las alternativas.",
       ),
       el(
         "p",
@@ -716,13 +719,25 @@ function createLoopPanel() {
       0,
     );
     data.loopCapacity = {
+      automation: board.automation,
       limit: board.limit,
       revision: board.revision,
       active: board.active,
       pending: queued,
     };
+    const automated = projects.filter((p) => board.automation?.[p.repo]?.enabled).length;
     $("loop-capacity").textContent =
-      board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
+      board.active +
+      " en curso · Límite " +
+      board.limit +
+      " · " +
+      queued +
+      " en cola local" +
+      (projects.length === 1
+        ? automated
+          ? " · Inicio automático"
+          : " · Inicio manual"
+        : " · Inicio automático en " + automated + " proyectos");
     const alerts = [];
     for (const p of projects) {
       if (p.paused) {
