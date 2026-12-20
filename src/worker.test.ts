@@ -735,6 +735,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         deletions: 5,
       };
     if (path.startsWith("pulls/15/files")) return [{ filename: "src/clean.ts", patch: "+" }];
+    if (path === "branches/develop") return { commit: { sha: sha("a") } };
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     throw Error(path);
   });
@@ -841,6 +842,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
       };
     if (path.startsWith("pulls/22/files")) return [{ filename: "src/server/other.ts", patch: "+" }];
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    if (path === "branches/develop") return { commit: { sha: sha("a") } };
     throw Error(path);
   });
   expect(await w3.plan(repo)).toBeUndefined();

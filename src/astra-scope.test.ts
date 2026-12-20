@@ -30,16 +30,17 @@ function fixture(key = "test") {
     additions: 1,
     deletions: 1,
   };
+  const branch = { sha: base };
   const calls: any[] = [];
   const api = async (p: string) => {
     if (p.startsWith("pulls?")) return [pull];
     if (p === "pulls/378") return pull;
     if (p === "pulls/378/files?per_page=100") return [file];
-    if (p === "branches/develop") return { commit: { sha: pull.base.sha } };
+    if (p === "branches/develop") return { commit: branch };
     if (p.startsWith("compare/"))
       return {
-        base_commit: { sha: pull.base.sha },
-        merge_base_commit: { sha: pull.base.sha },
+        base_commit: { sha: p.split("/")[1].slice(0, 40) },
+        merge_base_commit: { sha: p.split("/")[1].slice(0, 40) },
         files: [file],
       };
     if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
@@ -76,6 +77,7 @@ function fixture(key = "test") {
   };
   return {
     worker,
+    branch,
     started: started.promise,
     hold: (delay: Promise<void>) => {
       wait = delay;
@@ -145,7 +147,7 @@ test("model errors, extra fields and uncertainty never approve a proposal", asyn
 test("approval cannot be reused across a new develop or PR revision", async () => {
   const s = fixture();
   await s.settle();
-  s.pull.base.sha = "c".repeat(40);
+  s.branch.sha = "c".repeat(40);
   await s.settle();
   s.pull.head.sha = "d".repeat(40);
   await s.settle();
@@ -197,4 +199,13 @@ test("manual decisions are not an alternate approval path through launch", async
   });
   expect(s.calls).toHaveLength(1);
   expect(s.worker.all()).toEqual([]);
+});
+
+test("a stale PR base cannot cause a second assessment or hide a newer develop", async () => {
+  const s = fixture();
+  s.branch.sha = "c".repeat(40);
+  await s.settle();
+  expect(JSON.parse(s.calls[0].input).base_sha).toBe(s.branch.sha);
+  expect((await s.worker.plan(repo))?.base_sha).toBe(s.branch.sha);
+  expect(s.calls).toHaveLength(1);
 });

@@ -450,6 +450,7 @@ test("the dashboard explains the planner's actual skips without another GitHub r
             ]
           : [],
       };
+    if (path === "branches/develop") return { commit: { sha: sha(44) } };
     if (path.includes("/files?")) return [{ filename: "src/demo.ts", patch: "+" }];
     if (path.startsWith("pulls/")) return pulls[Number(path.split("/")[1]) - 1];
     throw Error(path);
