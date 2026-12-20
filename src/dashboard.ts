@@ -349,14 +349,38 @@ export class Dashboard {
     const result = worker.q.db
       .transaction(() => {
         const settings = loops?.settings();
+        const manual = new Set(settings?.manualRepos);
+        for (const [name, value] of form) {
+          if (!name.startsWith("loopMode.")) continue;
+          const repo = name.slice("loopMode.".length);
+          if (
+            action !== "save" ||
+            raw === null ||
+            !loops?.canAutomate(repo) ||
+            !this.batchRepos.includes(repo) ||
+            form.getAll(name).length !== 1
+          )
+            return "invalid";
+          if (value === "manual") manual.add(repo);
+          else if (value === "auto") manual.delete(repo);
+          else return "invalid";
+        }
         if (raw !== null) {
           if (!settings || !validLoopLimit(raw)) return "invalid";
           if (form.get("loopRevision") !== String(settings.revision)) return "stale";
         }
         const result = worker.controls.change(form, this.batchRepos, this.scopes);
         if (result === "invalid" || result === "stale") return result;
-        if (loops && settings && raw !== null && Number(raw) !== settings.limit) {
-          loops.saveLimit(Number(raw), settings.revision);
+        const previous = settings?.manualRepos ?? [];
+        if (
+          loops &&
+          settings &&
+          raw !== null &&
+          (Number(raw) !== settings.limit ||
+            manual.size !== previous.length ||
+            previous.some((r) => !manual.has(r)))
+        ) {
+          loops.saveLimit(Number(raw), settings.revision, [...manual]);
           loopChanged = true;
         }
         return result;
