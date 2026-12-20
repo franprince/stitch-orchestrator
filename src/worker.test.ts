@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { allowed, eligible } from "./candidate";
 import { evaluateEligibility } from "./eligibility";
 import { Queue, targets } from "./queue";
+import { sweepFeedback } from "./stitch";
 import { type Batch, resultError, status, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -106,11 +107,10 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
   expect(calls).toEqual(["pulls/3/merge", "pulls/1"]);
 });
 
-import { feedback } from "./stitch";
-
 test("Stitch context only after merge, deduplicated by batch", async () => {
   const b = batch(),
-    q = new Queue();
+    q = new Queue(),
+    w = new Worker(q);
   const calls: string[] = [];
   const mock = (async (url: string, options: any) => {
     calls.push(url);
@@ -133,11 +133,12 @@ test("Stitch context only after merge, deduplicated by batch", async () => {
       ],
     });
   }) as unknown as typeof fetch;
-  await feedback(q.db, b, "test", "mock", mock);
+  w.save(b, "checking");
+  await sweepFeedback(q.db, [repo], () => "test", "mock", { request: mock });
   expect(calls).toHaveLength(0);
-  b.state = "done";
-  await feedback(q.db, b, "test", "mock", mock);
-  await feedback(q.db, b, "test", "mock", mock);
+  w.save(b, "done");
+  await sweepFeedback(q.db, [repo], () => "test", "mock", { request: mock });
+  await sweepFeedback(q.db, [repo], () => "test", "mock", { request: mock });
   expect(calls).toHaveLength(2);
 });
 test("stale source blocks a green merge before any mutation", async () => {
@@ -1116,7 +1117,7 @@ test("plan ignores chunk rejections after batch completion but propagates earlie
   failPr = 2;
   await expect(w.plan(repo)).rejects.toThrow("transient failure on #2");
 });
-test("repo-filtered batch queries return empty arrays on empty input without creating feedback table", () => {
+test("repo-filtered batch queries return empty arrays on empty input", () => {
   const q = new Queue();
   const w = new Worker(q, () => async () => {
     throw Error("unexpected API call");
@@ -1128,16 +1129,8 @@ test("repo-filtered batch queries return empty arrays on empty input without cre
   expect(w.listForRepos([])).toEqual([]);
   expect(w.findHeld([])).toEqual([]);
   expect(w.findWaiting([])).toEqual([]);
-  expect(w.findPendingFeedback([])).toEqual([]);
-
-  const feedbackTable = q.db
-    .query<{ name: string }, []>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'feedback'",
-    )
-    .get();
-  expect(feedbackTable).toBeNull();
 });
-test("repo-filtered batch queries filter by state, deduplicate repos, preserve rowid DESC order, and exclude recorded feedback", () => {
+test("repo-filtered batch queries filter by state, deduplicate repos, and preserve rowid DESC order", () => {
   const q = new Queue();
   const w = new Worker(q, () => async () => {
     throw Error("unexpected API call");
@@ -1161,15 +1154,5 @@ test("repo-filtered batch queries filter by state, deduplicate repos, preserve r
   expect(w.findWaiting(["nihongo-renshuu", "spoty-stats"]).map((b) => b.id)).toEqual([
     "ss-wait",
     "nr-wait",
-  ]);
-  expect(w.findPendingFeedback(["nihongo-renshuu", "nihongo-renshuu"]).map((b) => b.id)).toEqual([
-    "nr-done-2",
-    "nr-done-1",
-  ]);
-
-  q.db.run("INSERT INTO feedback (id, state) VALUES (?, ?)", ["nr-done-2", "sent"]);
-  expect(w.findPendingFeedback(["nihongo-renshuu", "spoty-stats"]).map((b) => b.id)).toEqual([
-    "ss-done",
-    "nr-done-1",
   ]);
 });

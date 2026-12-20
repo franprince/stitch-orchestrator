@@ -251,13 +251,13 @@ const pendingSql = "'retryQueued','requeued'";
 const activePendingSql = `${activeSql},${pendingSql}`;
 const heldSql = "'hold','recovering','waiting','observing'";
 type BatchRow = { data: string };
-function repoFilter(repos: Repo[], column = "data") {
+function repoFilter(repos: Repo[]) {
   const unique = [...new Set(repos)];
   if (!unique.length) return undefined;
   const qs = unique.map(() => "?").join(",");
   return {
     repos: unique,
-    clause: `json_extract(${column}, '$.repo') IN (${qs})`,
+    clause: `json_extract(data, '$.repo') IN (${qs})`,
   };
 }
 function parseBatch(row: BatchRow): Batch;
@@ -522,24 +522,13 @@ export class Worker {
       this.q.db.query<BatchRow, []>("SELECT data FROM batches ORDER BY rowid DESC").all(),
     );
   }
-  private queryByRepos(
-    repos: Repo[],
-    extraWhere = "",
-    options?: { alias?: string; beforeQuery?: () => void },
-  ) {
-    const alias = options?.alias;
-    const col = alias ? `${alias}.data` : "data";
-    const filter = repoFilter(repos, col);
+  private queryByRepos(repos: Repo[], extraWhere = "") {
+    const filter = repoFilter(repos);
     if (!filter) return [];
-    options?.beforeQuery?.();
-    const table = alias ? `batches ${alias}` : "batches";
-    const rowid = alias ? `${alias}.rowid` : "rowid";
     const where = extraWhere ? `${filter.clause} AND ${extraWhere}` : filter.clause;
     return parseBatches(
       this.q.db
-        .query<BatchRow, string[]>(
-          `SELECT ${col} FROM ${table} WHERE ${where} ORDER BY ${rowid} DESC`,
-        )
+        .query<BatchRow, string[]>(`SELECT data FROM batches WHERE ${where} ORDER BY rowid DESC`)
         .all(...filter.repos),
     );
   }
@@ -656,19 +645,6 @@ export class Worker {
   }
   findWaiting(repos: Repo[]) {
     return this.queryByRepos(repos, "json_extract(data, '$.state') = 'waiting'");
-  }
-  findPendingFeedback(repos: Repo[]) {
-    return this.queryByRepos(
-      repos,
-      `json_extract(b.data, '$.state') = 'done'
-         AND json_extract(b.data, '$.pr') IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)`,
-      {
-        alias: "b",
-        beforeQuery: () =>
-          this.q.db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)"),
-      },
-    );
   }
   private hasNewerBatchForPRs(b: Batch) {
     const prs = new Set(b.items.map((i) => i.pr));
