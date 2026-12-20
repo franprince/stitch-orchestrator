@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 import { allowed } from "./candidate";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
 import { classifyReview, inspectionOnly } from "./review-model";
-import { type Batch, Worker } from "./worker";
+import type { Batch } from "./worker";
 
 const repos = ["nihongo-renshuu", "spoty-stats", "asaichi-coffee", "brave-video-downloader"];
 const now = Date.now(),
@@ -33,7 +34,7 @@ test("one first turn per project, two flex slots, then a rolling wait", () => {
   expect(quota(history, repos.slice(1), now).remaining).toBe(0);
 });
 test("a failed integration waits for its turn and does not spend a seventh session", async () => {
-  const worker = new Worker(
+  const worker = new ApprovedWorker(
     new Queue(),
     () => async (path) => {
       if (path === "branches/develop") return { commit: { sha: "base" } };
@@ -107,14 +108,7 @@ test("ordinary backend goes to Opus even on tiny patches, protected files stay o
       reasons: ["backend"],
     });
   }
-  for (const path of [
-    "src/server/auth.ts",
-    "src/server/billing.ts",
-    "src/server/database.ts",
-    "src/server/migrations/a.ts",
-    "src/server/importer/backup.ts",
-    "src/server/secrets.ts",
-  ])
+  for (const path of ["src/server/.env", "src/server/credentials.json", "src/server/secrets.ts"])
     expect(allowed(path, repos[1])).toBeFalse();
   expect(inspectionOnly({ paths: ["src/server/foo.ts"], lines: 1251 })).toBeTrue();
 });
@@ -139,7 +133,7 @@ test("isolate data PRs, validate their result and stop before any GitHub mutatio
     head: { ref: "stitch/change", sha, repo: { full_name: fullName(repo) } },
   };
   const files = paths.map((filename) => ({ filename, patch: "+" }));
-  const w = new Worker(new Queue(), () => async (path, method) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path, method) => {
     if (method) throw Error("unexpected write");
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("pulls?")) return [pull, { ...pull, number: 263 }];
@@ -195,7 +189,7 @@ test("large backlogs paginate and advance past an ineligible window", async () =
       repo: { full_name: fullName(repo) },
     },
   }));
-  const w = new Worker(new Queue(), () => async (path) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path) => {
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     if (path.startsWith("pulls?"))
       return path.endsWith("page=1") ? list.slice(0, 100) : list.slice(100);
@@ -227,7 +221,7 @@ function batchQueue(count: number, repo = repos[0]) {
     paths: ["src/" + (i + 1) + ".ts"],
   }));
   const calls: { items: { pr: number; head_sha: string }[] }[] = [];
-  const worker = new Worker(
+  const worker = new ApprovedWorker(
     new Queue(),
     () => async (path) => {
       if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
@@ -259,7 +253,7 @@ function batchQueue(count: number, repo = repos[0]) {
 test("a single session covers five compatible PRs and leaves the rest queued", async () => {
   const { worker, repo, pulls, calls } = batchQueue(8);
   pulls[2].paths = pulls[1].paths;
-  pulls[4].paths = ["src/server/database.ts"];
+  pulls[4].paths = [".github/workflows/ci.yml"];
   await worker.tick([repo]);
   expect(calls).toHaveLength(1);
   expect(calls[0].items).toEqual(
@@ -369,7 +363,7 @@ test("a lower maximum during planning prevents a stale dispatch", async () => {
   expect(worker.all()).toEqual([]);
 });
 test("raising the budget wakes Spoty, lowering it keeps history, pausing during planning prevents dispatch", async () => {
-  const w = new Worker(new Queue());
+  const w = new ApprovedWorker(new Queue());
   for (let n = 0; n < 6; n++)
     w.save(
       {
@@ -417,7 +411,7 @@ test("raising the budget wakes Spoty, lowering it keeps history, pausing during 
 });
 test("overlapping full pauses stop active jobs and network writes without changing real quota or timestamps", async () => {
   const calls: string[] = [];
-  const w = new Worker(new Queue(), (repo) => async () => {
+  const w = new ApprovedWorker(new Queue(), (repo) => async () => {
     calls.push(repo);
     return [];
   });
@@ -532,7 +526,7 @@ function projects() {
   }) as unknown as typeof fetch;
   const q = new Queue();
   function boot() {
-    const w = new Worker(
+    const w = new ApprovedWorker(
       q,
       () => async (path) => {
         if (path.startsWith("git/matching-refs/")) return [];

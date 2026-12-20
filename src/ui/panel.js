@@ -641,7 +641,8 @@ function prState(r) {
   return prStates[prStateCode(r)];
 }
 const exclusionLabels = {
-  "restricted-paths": "Ruta restringida",
+  "restricted-paths": "Ruta protegida",
+  "astra-manual": "Revisión solicitada por Astra",
   "too-many-files": "Más de 299 archivos",
   "too-many-lines": "Más de 2500 líneas",
   "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
@@ -660,12 +661,12 @@ function exclusionSummary(e) {
   return [base, detail, extra].filter(Boolean).join(" · ");
 }
 function exclusionDetail(code, e) {
+  if (code === "astra-manual")
+    return "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
   if (code === "restricted-paths") {
     return e.restricted > 1
-      ? "Modifica " +
-          e.restricted +
-          " rutas restringidas o fuera de los directorios permitidos para agrupación automática."
-      : "Toca una ruta restringida o fuera de los directorios permitidos para agrupación automática.";
+      ? "Modifica " + e.restricted + " rutas protegidas o no válidas."
+      : "Toca una ruta protegida o no válida.";
   }
   if (code === "too-many-files")
     return (
@@ -689,6 +690,8 @@ function exclusionDetail(code, e) {
   return "No cumple las reglas de agrupación automática.";
 }
 function waitSummary(e) {
+  if (e.reason === "astra-pending") return "Astra está evaluando el diff";
+  if (e.reason === "astra-unavailable") return "Evaluación sin confirmar";
   if (e.status === "eligible") return "Apto · próximo ciclo";
   if (e.reason === "solo-wait") {
     const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
@@ -702,6 +705,10 @@ function waitSummary(e) {
   return "En espera";
 }
 function waitDetail(e) {
+  if (e.reason === "astra-pending")
+    return "Astra evaluará el diff antes de la revisión configurada.";
+  if (e.reason === "astra-unavailable")
+    return "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.";
   if (e.status === "eligible") return "Este PR es apto para agrupación automática. " + batchRule();
   if (e.reason === "solo-wait") {
     const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
@@ -2871,6 +2878,48 @@ function reviewControls() {
     el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
     capacity,
     capacityNote,
+  );
+  const projects = Object.entries(loops?.automation ?? {});
+  if (projects.length) {
+    const summary = span("");
+    const switches = [];
+    const count = () => {
+      summary.textContent =
+        switches.filter((s) => s.value === "auto").length + " de " + projects.length + " proyectos";
+    };
+    const modes = settingsGroup(
+      "Inicio automático de Loops",
+      summary,
+      el(
+        "p",
+        "settings-note",
+        "El worker inicia las sugeridas, consulta a Astra para las que requieren revisión y avisa a Stitch de los descartes. Los inicios consumen cupo. Astra se factura por API.",
+      ),
+    );
+    for (const [repo, mode] of projects) {
+      const select = el("select");
+      select.name = "loopMode." + repo;
+      select.setAttribute("aria-label", "Inicio de Loops en " + repo);
+      select.add(new Option("Automático", "auto"));
+      select.add(new Option("Manual", "manual"));
+      select.value = mode.enabled ? "auto" : "manual";
+      switches.push(select);
+      select.onchange = count;
+      const name = span("", repo);
+      if (!mode.astra) name.append(el("small", "muted", "Sin Astra · revisión manual"));
+      modes.append(el("label", "loop-mode", name, select));
+    }
+    count();
+    modes.append(
+      el(
+        "p",
+        "settings-note",
+        "Manual detiene los nuevos inicios automáticos, las consultas a Astra y los descartes. Las tareas en curso y los pedidos manuales continúan.",
+      ),
+    );
+    form.append(modes);
+  }
+  form.append(
     el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
     div(
       "settings-grid",
@@ -2915,7 +2964,7 @@ function reviewControls() {
           (waiting === 1 ? "termine una tarea" : "terminen " + waiting + " tareas") +
           " de Stitch."
         : loops
-          ? "El límite de Stitch regula los nuevos envíos de la cola local."
+          ? "El límite de Stitch regula los inicios automáticos y manuales."
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +

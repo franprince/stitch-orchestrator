@@ -247,6 +247,8 @@ export function processingFor({
           ? "GitHub registra cambios solicitados."
           : "El PR tiene una etiqueta de rechazo.",
       );
+    if (row.eligibility?.status === "excluded" && row.eligibility.reasons.includes("astra-manual"))
+      return manual("Astra no confirmó que el diff pueda procesarse automáticamente.");
     if (scope?.status === "sensitive") return manual(scope.reason);
     if (scope?.status === "waiting") return blocked(scope.reason);
     const previous = project.held.get(row.num);
