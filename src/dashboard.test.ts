@@ -2793,13 +2793,15 @@ test("stale verdict shows Sin verificar without inflating Revisar and drops stal
 
 test("Loops header and alerts surface GitHub freshness, errors, never-synced repos, and paused projects", async () => {
   const { h, get, text, board } = await loopPanel();
-  const project = board.projects[0] as any;
   const now = Date.now();
+  const project = Object.assign(board.projects[0], {
+    githubAt: now - 60_000,
+    githubStale: false,
+    githubError: "",
+    paused: false,
+  });
 
   // Fresh GitHub sync: no stale-sync class and no alerts.
-  project.githubAt = now - 60_000;
-  project.githubStale = false;
-  delete project.githubError;
   await h.api.refresh();
   expect(get("stamp").textContent).toContain("GitHub actualizado");
   expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
