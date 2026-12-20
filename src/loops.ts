@@ -141,13 +141,23 @@ export class Loops {
     };
   }
 
-  private freshRepos(now: number) {
-    return new Set(
-      this.metrics
-        ?.stamps()
-        .filter((r) => this.repos.includes(r.repo) && recentSync(Date.parse(r.stamp), now))
-        .map((r) => r.repo) ?? [],
-    );
+  private githubFreshness(now: number) {
+    const stamps = new Map<string, number>();
+    for (const row of this.metrics?.stamps() ?? []) {
+      if (!this.repos.includes(row.repo)) continue;
+      const parsed = Date.parse(row.stamp);
+      stamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
+    }
+    const errors = new Map<string, string>();
+    for (const status of this.metrics?.syncStatuses() ?? []) {
+      if (!this.repos.includes(status.repo) || status.state !== "error") continue;
+      errors.set(status.repo, status.error || "Error de sincronización");
+    }
+    const fresh = new Set<string>();
+    for (const [repo, at] of stamps) {
+      if (at && recentSync(at, now)) fresh.add(repo);
+    }
+    return { stamps, errors, fresh };
   }
 
   private allOrders(): Map<string, Order[]> {
@@ -202,7 +212,7 @@ export class Loops {
     });
     let keys: ReturnType<Loops["archiveKeys"]> | undefined;
     if (withArchive) {
-      const freshSet = fresh ?? this.freshRepos(now);
+      const freshSet = fresh ?? this.githubFreshness(now).fresh;
       const targets: { repo: string; num: number }[] = [];
       for (const entry of entries) {
         if (!entry.ready || !freshSet.has(entry.repo)) continue;
@@ -241,11 +251,11 @@ export class Loops {
 
   private withAdvice(
     inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">,
-    fresh: Set<string>,
+    github: ReturnType<Loops["githubFreshness"]>,
     now: number,
   ) {
     const pending = inventory.projects
-      .filter((p) => p.ready && p.solutions.length && fresh.has(p.repo))
+      .filter((p) => p.ready && p.solutions.length && github.fresh.has(p.repo))
       .map((p) => p.repo);
     const pulls = pending.length
       ? classify(this.metrics?.rowsForRepos(pending) ?? [], this.batches?.(pending) ?? [])
@@ -254,8 +264,14 @@ export class Loops {
     const projects = inventory.projects.map((p) => {
       const prs = pending.includes(p.repo) ? (byRepo.get(p.repo) ?? []) : undefined;
       const advise = advisorFor(p, prs, now);
+      const githubAt = github.stamps.get(p.repo) ?? 0;
+      const githubStale = !githubAt || !recentSync(githubAt, now);
+      const githubError = github.errors.get(p.repo);
       return {
         ...p,
+        githubAt,
+        githubStale,
+        ...(githubError ? { githubError } : {}),
         solutions: p.solutions.map((s) => ({ ...s, advice: advise(s) })),
       };
     });
@@ -265,16 +281,16 @@ export class Loops {
   // Keep advice out of reservations, archive changes and the polling loop.
   view(withArchive = true) {
     const now = Date.now();
-    const fresh = this.freshRepos(now);
-    const { pending: _, ...inventory } = this.snapshot(withArchive, now, fresh);
-    return this.withAdvice(inventory, fresh, now);
+    const github = this.githubFreshness(now);
+    const { pending: _, ...inventory } = this.snapshot(withArchive, now, github.fresh);
+    return this.withAdvice(inventory, github, now);
   }
 
   private runChange(form: URLSearchParams, withBoard: boolean) {
     let archivedState:
       | {
           inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">;
-          fresh: Set<string>;
+          github: ReturnType<Loops["githubFreshness"]>;
           now: number;
         }
       | undefined;
@@ -283,8 +299,8 @@ export class Loops {
         const action = form.get("action");
         const isArchiveAction = action === "archive" || action === "restore";
         const now = isArchiveAction ? Date.now() : 0;
-        const fresh = isArchiveAction ? this.freshRepos(now) : undefined;
-        const snap = this.snapshot(isArchiveAction, now, fresh);
+        const github = isArchiveAction ? this.githubFreshness(now) : undefined;
+        const snap = this.snapshot(isArchiveAction, now, github?.fresh);
         const { projects, revision } = snap;
         if (form.get("revision") !== String(revision)) return "stale";
         if (isArchiveAction) {
@@ -324,7 +340,7 @@ export class Loops {
                   ),
                 })),
               },
-              fresh: fresh!,
+              github: github!,
               now,
             };
           }
@@ -373,7 +389,7 @@ export class Loops {
     if (result === "queued" || result === "saved") this.wake();
     if (!withBoard || result === "invalid" || result === "stale") return { result };
     const board = archivedState
-      ? this.withAdvice(archivedState.inventory, archivedState.fresh, archivedState.now)
+      ? this.withAdvice(archivedState.inventory, archivedState.github, archivedState.now)
       : this.view();
     return { result, board };
   }
