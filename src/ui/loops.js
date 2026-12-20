@@ -29,7 +29,7 @@ function createLoopPanel() {
     reject: ["Descartar", "pink", "reject"],
   };
   const order = Object.keys(verdicts);
-  const riskOrder = { reject: 0, review: 1, suggest: 2 };
+  const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3 };
   const adviceOrder = (a, b) =>
     error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
   function recommendation(p, s) {
@@ -132,7 +132,7 @@ function createLoopPanel() {
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
       body.set("revision", rev);
-      body.set("confirm", typeof confirm === "function" ? confirm() : confirm);
+      if (confirm !== null) body.set("confirm", confirm);
       try {
         const r = await postForm("/dashboard/loops", body, {
           timeoutMs: 15000,
@@ -209,14 +209,16 @@ function createLoopPanel() {
       if (send) send.textContent = nextTitle;
       let rejectCount = 0;
       let reviewCount = 0;
+      let staleCount = 0;
       for (const item of entries) {
         const v = item.current.advice?.verdict;
         if (v === "reject") rejectCount++;
         else if (v === "review") reviewCount++;
+        else if (v === "stale") staleCount++;
       }
-      warning.hidden = !rejectCount && !reviewCount;
+      warning.hidden = !rejectCount && !reviewCount && !staleCount;
       if (!warning.hidden) {
-        const copy = el("p", "loop-warning-text", "Atención: incluís ");
+        const copy = el("p", "loop-warning-text", "Tu selección incluye ");
         if (rejectCount) {
           copy.append(
             el(
@@ -228,7 +230,7 @@ function createLoopPanel() {
             ),
           );
         }
-        if (rejectCount && reviewCount) copy.append(" y ");
+        if (rejectCount && reviewCount) copy.append(staleCount ? ", " : " y ");
         if (reviewCount) {
           copy.append(
             el(
@@ -241,6 +243,16 @@ function createLoopPanel() {
                 : rejectCount
                   ? reviewCount + " para Revisar"
                   : reviewCount + " tareas marcadas para Revisar",
+            ),
+          );
+        }
+        if (staleCount) {
+          if (rejectCount || reviewCount) copy.append(" y ");
+          copy.append(
+            el(
+              "strong",
+              "orange",
+              staleCount === 1 ? "1 tarea sin verificar" : staleCount + " tareas sin verificar",
             ),
           );
         }
@@ -347,7 +359,8 @@ function createLoopPanel() {
       fields.push(card);
     }
     const title = modalTitle(entries.length);
-    form = submitForm("start", () => String(entries.length), fields, title);
+    // The hidden confirmation field tracks removals in this form.
+    form = submitForm("start", null, fields, title);
     showDetail(title, form);
     updateModal();
   }

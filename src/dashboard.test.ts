@@ -2609,8 +2609,7 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   };
 }
 
-async function loopPanel(customSolutions?: any[]) {
-  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+function sampleLoopSolutions() {
   const first = {
     key: "first",
     rank: 1,
@@ -2622,7 +2621,7 @@ async function loopPanel(customSolutions?: any[]) {
     risk: "LOW",
     advice: { verdict: "reject", reason: "Ya tiene un PR.", pr: 24 },
   };
-  const solutions = customSolutions ?? [
+  return [
     first,
     {
       ...first,
@@ -2633,6 +2632,10 @@ async function loopPanel(customSolutions?: any[]) {
     },
     { ...first, key: "another", insights: ["j"], problem: "Teclado", updated: 2 },
   ];
+}
+
+async function loopPanel(solutions = sampleLoopSolutions()) {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const board = {
     active: 0,
     limit: 5,
@@ -2837,6 +2840,26 @@ test("safe bulk select in Todas selects only Sugerida rows and keeps Seleccionar
     .nodes(allSuggested.get("loop-selection"))
     .find((n) => n.tagName === "BUTTON");
   expect(allSuggested.text(allBulk)).toBe("Seleccionar todas");
+});
+
+test("confirmation warns about unverified choices until the user chooses a verified alternative", async () => {
+  const solutions = sampleLoopSolutions();
+  solutions[0].advice = { verdict: "stale", reason: "Esperá la actualización de GitHub." };
+  const { get, nodes, text } = await loopPanel(solutions);
+  nodes(get("loop-list"))
+    .find((node) => node.className === "loop-name")
+    .click();
+  const detail = get("detail-content");
+  const select = nodes(detail).find((node) => node.tagName === "SELECT");
+  const warning = nodes(detail).find((node) => node.className === "loop-warning flex");
+  expect(warning.hidden).toBeTrue();
+  select.value = "first";
+  select.onchange();
+  expect(warning.hidden).toBeFalse();
+  expect(text(warning)).toContain("1 tarea sin verificar");
+  select.value = "alt";
+  select.onchange();
+  expect(warning.hidden).toBeTrue();
 });
 
 test("advisor filter switches preserve manual picks and show hidden-selection indicator", async () => {
