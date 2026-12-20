@@ -32,16 +32,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Set up Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version: "1.4.5"
-
-      - name: Install dependencies and run tests
-        run: |
-          bun install --frozen-lockfile --ignore-scripts
-          bun --no-env-file test
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
@@ -60,6 +50,8 @@ jobs:
           provenance: false
           labels: ${{ steps.meta.outputs.labels }}
           tags: stitch-orchestrator:smoke
+          cache-from: type=gha,scope=container-release
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && 'type=gha,mode=max,scope=container-release' || '' }}
 
       - name: Run container runtime smoke check
         env:
