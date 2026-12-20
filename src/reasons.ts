@@ -86,7 +86,7 @@ export type BatchReason = {
   params?: BatchReasonParams;
 };
 
-export type ReleaseReasonCode =
+type ReleaseReasonCode =
   | "timeout"
   | "no_changes"
   | "open_release"
@@ -153,10 +153,7 @@ export type ReleaseReason = {
 type SharedReasonsModule = {
   formatKnownBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
   formatBatchReason: (b: { reason?: BatchReason; message?: string }) => string;
-  formatActionsConclusion: (conclusion: string) => string;
-  formatVercelState: (state: string) => string;
   formatReleaseReason: (x: { state?: string; reason?: ReleaseReason; message?: string }) => string;
-  formatReleaseTechnicalDetail: (x: { reason?: ReleaseReason }) => string;
 };
 
 const sharedReasons = (() => {
@@ -173,24 +170,12 @@ export function formatBatchReason(b: { reason?: BatchReason; message?: string })
   return sharedReasons.formatBatchReason(b);
 }
 
-export function formatActionsConclusion(conclusion: string): string {
-  return sharedReasons.formatActionsConclusion(conclusion);
-}
-
-export function formatVercelState(state: string): string {
-  return sharedReasons.formatVercelState(state);
-}
-
 export function formatReleaseReason(x: {
   state?: string;
   reason?: ReleaseReason;
   message?: string;
 }): string {
   return sharedReasons.formatReleaseReason(x);
-}
-
-export function formatReleaseTechnicalDetail(x: { reason?: ReleaseReason }): string {
-  return sharedReasons.formatReleaseTechnicalDetail(x);
 }
 
 export type PolicyDeliveryState = "sent" | "pending" | "sending" | "retry" | "unknown";
