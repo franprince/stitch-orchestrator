@@ -79,7 +79,8 @@ bun run test:pc-ci   # Run the offline tools/pc-ci Python unittest suite
 
 - Entrypoint: `src/service.ts serve` on port `3180`, SQLite database stored at `${DATA_DIR}/queue.sqlite` (default `/var/lib/stitch` in Docker).
 - Packaging: `.dockerignore` uses a deny-all `*` rule with an explicit allowlist. Keep `.env`, local SQLite files, and `src/*.test.ts` excluded, and verify that any new runtime assets (templates, CSS, JS, images, fonts) are allowlisted and exercised by the container smoke check.
-- CI/CD: `.github/workflows/container-release.yml` runs `verify` (cached container build + secret-free runtime smoke check) on pull requests and pushes to `develop`, while `.github/workflows/ci.yml` runs unit tests in `Verify`; `publish` (GHCR push + SLSA build provenance attestation + checksum artifact) runs only on pushes to `develop`.
+- On pull requests, `.github/workflows/ci.yml` runs unit tests in `Verify`. The `verify` job in `.github/workflows/container-release.yml` builds the container with Buildx caching and runs the secret-free runtime smoke check.
+- On pushes to `develop`, the container workflow also runs unit tests before building the image. Its `publish` job requires `verify` to pass before pushing to GHCR, attesting SLSA build provenance and recording the checksum. Only these pushes populate the Buildx cache.
 
 ### Local container build and smoke check
 
