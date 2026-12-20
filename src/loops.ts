@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { mapWithConcurrency } from "./concurrency";
 import { advisorFor, recentSync } from "./loop-advisor";
 import {
   type Board,
@@ -444,16 +445,8 @@ export class Loops {
 
   private async run() {
     // Isolate this poll from the worker's CI and release timers.
-    const cap = Math.max(1, Math.min(4, Math.floor(this.syncConcurrency)));
-    let next = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(cap, this.repos.length) }, async () => {
-        while (next < this.repos.length) {
-          const repo = this.repos[next++];
-          await this.sync(repo);
-        }
-      }),
-    );
+    const cap = Math.max(1, Math.min(4, Math.floor(this.syncConcurrency) || 1));
+    await mapWithConcurrency(this.repos, cap, (repo) => this.sync(repo));
     const snap = this.snapshot();
     let active = snap.active;
     let first = true;

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { reviewedModification, type SourceScope, sourceScope } from "./candidate";
+import { mapWithConcurrency } from "./concurrency";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
 import { codexBot, codexSummary } from "./github-review";
 import { waitingOnPC } from "./pc-ci";
@@ -288,19 +289,6 @@ function primarySummary(batch: Batch, pr: number) {
 const repoSyncConcurrency = 4;
 const moreFilesConcurrency = 4;
 
-async function runBounded<T>(items: T[], limit: number, task: (item: T) => Promise<void>) {
-  if (!items.length) return;
-  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
-  let next = 0;
-  const workers = Array.from({ length: width }, async () => {
-    while (next < items.length) {
-      const item = items[next++];
-      await task(item);
-    }
-  });
-  await Promise.all(workers);
-}
-
 export class Metrics {
   constructor(public db: Database) {
     db.run(`
@@ -496,35 +484,40 @@ export class Metrics {
       });
       let moreFilesError: unknown;
       let hasMoreFilesError = false;
-      await runBounded(moreFilesPRs, moreFilesConcurrency, async (p) => {
-        const files = p.files;
-        let page = files.pageInfo;
-        try {
-          while (page?.hasNextPage && page.endCursor && files.nodes.length < files.totalCount) {
-            if (hasMoreFilesError || stopped(repo)) return;
-            const { pullRequest: next } = await graphql(moreFiles, {
-              num: p.number,
-              cursor: page.endCursor,
-            });
-            if (hasMoreFilesError || stopped(repo)) return;
-            if (
-              !next ||
-              next.headRefOid !== p.headRefOid ||
-              next.baseRefOid !== p.baseRefOid ||
-              next.files?.totalCount !== files.totalCount ||
-              !next.files.nodes?.length
-            )
-              break;
-            files.nodes.push(...next.files.nodes);
-            page = next.files.pageInfo;
+      await mapWithConcurrency(
+        moreFilesPRs,
+        moreFilesConcurrency,
+        async (p) => {
+          const files = p.files;
+          let page = files.pageInfo;
+          try {
+            while (page?.hasNextPage && page.endCursor && files.nodes.length < files.totalCount) {
+              if (hasMoreFilesError || stopped(repo)) return;
+              const { pullRequest: next } = await graphql(moreFiles, {
+                num: p.number,
+                cursor: page.endCursor,
+              });
+              if (hasMoreFilesError || stopped(repo)) return;
+              if (
+                !next ||
+                next.headRefOid !== p.headRefOid ||
+                next.baseRefOid !== p.baseRefOid ||
+                next.files?.totalCount !== files.totalCount ||
+                !next.files.nodes?.length
+              )
+                break;
+              files.nodes.push(...next.files.nodes);
+              page = next.files.pageInfo;
+            }
+          } catch (error) {
+            if (!hasMoreFilesError) {
+              hasMoreFilesError = true;
+              moreFilesError = error;
+            }
           }
-        } catch (error) {
-          if (!hasMoreFilesError) {
-            hasMoreFilesError = true;
-            moreFilesError = error;
-          }
-        }
-      });
+        },
+        () => hasMoreFilesError || stopped(repo),
+      );
       if (hasMoreFilesError) throw moreFilesError;
       if (pauseIfStopped()) return;
       const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
@@ -564,7 +557,7 @@ export class Metrics {
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
   ) {
-    await runBounded(repos, repoSyncConcurrency, async (r) => {
+    await mapWithConcurrency(repos, repoSyncConcurrency, async (r) => {
       try {
         await this.sync(r, request, stopped);
       } catch (error) {

@@ -1,5 +1,5 @@
-import { createLimiter, mapWithConcurrency } from "./auto-recovery";
 import { inspectConcurrency } from "./batch-limits";
+import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 
 // A sync may replace the head commit without touching the sensitive file.

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { reviewAstra } from "./astra-review";
-import { createLimiter, mapWithConcurrency } from "./auto-recovery";
 import { inspectConcurrency } from "./batch-limits";
+import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";

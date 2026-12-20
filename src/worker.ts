@@ -4,10 +4,8 @@ import {
   approvedOriginalCI,
   baseChangedDuringCI,
   canRefreshBase,
-  createLimiter,
   groupableRecovery,
   integrationReady,
-  mapWithConcurrency,
   type Resolution,
   recheckExisting,
   recoveryState,
@@ -47,6 +45,7 @@ import {
 } from "./ci";
 import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
+import { createLimiter, mapWithConcurrency } from "./concurrency";
 import { ConflictModels } from "./conflict-model";
 import type { EligibilityStatus } from "./eligibility";
 import { proveTest } from "./equivalence";
