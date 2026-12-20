@@ -22,6 +22,36 @@ function createLoopPanel() {
     HIGH: ["Riesgo alto", "pink"],
     CRITICAL: ["Riesgo crítico", "pink"],
   };
+  const scope = {
+    SMALL: ["Alcance chico", "muted"],
+    MEDIUM: ["Alcance medio", "muted"],
+    LARGE: ["Alcance grande", "muted"],
+  };
+  const scopeInfo = (value) => scope[value] || ["Alcance sin evaluar", "muted"];
+  const scopePill = (value) => {
+    const [label, color] = scopeInfo(value);
+    return span("badge " + color + " loop-scope", label);
+  };
+  function stitchInsightUrl(repo, goalId, insightId) {
+    if (!goalId || !insightId) return "";
+    return (
+      "https://stitch.google.com/loop/franprince/" +
+      githubRepo(repo) +
+      "/loops/" +
+      goalId +
+      "/insights/" +
+      insightId
+    );
+  }
+  function stitchInsightLink(repo, goalId, insightId, className, label) {
+    const href = stitchInsightUrl(repo, goalId, insightId);
+    if (!href) return null;
+    const a = el("a", className, label, icon("external"));
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  }
   const verdicts = {
     suggest: ["Sugerida", "green", "check"],
     review: ["Revisar", "orange", "warning"],
@@ -316,6 +346,7 @@ function createLoopPanel() {
       const summary = el("p", "loop-choice-summary");
       const meta = div("flex loop-choice-meta");
       const advice = div("loop-choice-advice");
+      const links = div("flex loop-choice-links");
       for (const s of options) select.add(new Option(s.title, s.key));
       select.value = selected.key;
       const entry = {
@@ -341,7 +372,7 @@ function createLoopPanel() {
         ),
         removeBtn,
       );
-      const card = div("loop-choice", header, select, meta, summary, advice);
+      const card = div("loop-choice", header, select, meta, summary, advice, links);
       entry.card = card;
       select.onchange = () => {
         const s = options[select.selectedIndex] || selected;
@@ -350,8 +381,26 @@ function createLoopPanel() {
         advice.replaceChildren(recommendation(p, s));
         meta.replaceChildren(
           badge(risk[s.risk] || ["Riesgo sin evaluar", "muted"]),
+          scopePill(s.size),
           span("muted", "Opción " + (select.selectedIndex + 1) + " de " + options.length),
         );
+        const insightIds = s.insights || [];
+        const goalId = s.goals?.[0];
+        const stitchLinks = insightIds
+          .map((insightId, idx) =>
+            stitchInsightLink(
+              p.repo,
+              goalId,
+              insightId,
+              "text-link loop-choice-link",
+              insightIds.length > 1
+                ? "Ver sugerencia " + (idx + 1) + " en Stitch"
+                : "Ver sugerencia en Stitch",
+            ),
+          )
+          .filter(Boolean);
+        links.hidden = !stitchLinks.length;
+        links.replaceChildren(...stitchLinks);
         if (form) updateModal();
       };
       select.onchange();
@@ -395,19 +444,14 @@ function createLoopPanel() {
       const label = t.archived ? "Restaurar tarea" : "Archivar tarea";
       body.push(button("text-link related", label, () => clean([{ p, t }], t.archived), label));
     }
-    if (t.insights[0] && t.goals[0]) {
-      const a = el("a", "text-link related", "Ver sugerencia en Stitch", icon("external"));
-      a.href =
-        "https://stitch.google.com/loop/franprince/" +
-        githubRepo(p.repo) +
-        "/loops/" +
-        t.goals[0] +
-        "/insights/" +
-        t.insights[0];
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      body.push(a);
-    }
+    const stitchLink = stitchInsightLink(
+      p.repo,
+      t.goals?.[0],
+      t.insights?.[0],
+      "text-link related",
+      "Ver sugerencia en Stitch",
+    );
+    if (stitchLink) body.push(stitchLink);
     showDetail(t.title, ...body);
   }
 
@@ -505,6 +549,16 @@ function createLoopPanel() {
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
       );
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
+    if (pending) {
+      const stitchLink = stitchInsightLink(
+        p.repo,
+        t.goals?.[0],
+        t.insights?.[0],
+        "loop-stitch-link",
+        "Ver en Stitch",
+      );
+      if (stitchLink) meta.append(stitchLink);
+    }
     const info = div("loop-copy", title, meta);
     if (pending) {
       info.append(
@@ -517,7 +571,12 @@ function createLoopPanel() {
       if (!error) info.append(recommendation(p, t));
       const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
       start.disabled = title.disabled;
-      line.append(info, badge(risk[t.risk] || ["Sin evaluar", "muted"]), start);
+      const badges = div(
+        "loop-badges flex",
+        scopePill(t.size),
+        badge(risk[t.risk] || ["Sin evaluar", "muted"]),
+      );
+      line.append(info, badges, start);
     } else {
       const more = button("quiet", "Detalles de " + name, show, icon("next"));
       line.append(
@@ -822,7 +881,7 @@ function createLoopPanel() {
           ...(!error && t.advice
             ? [verdicts[t.advice.verdict]?.[0], t.advice.reason, t.advice.pr && "#" + t.advice.pr]
             : []),
-          ...(options?.map((s) => s.title) || [state(t)[0]]),
+          ...(options ? options.flatMap((s) => [s.title, scopeInfo(s.size)[0]]) : [state(t)[0]]),
         ]
           .join(" ")
           .toLowerCase()
