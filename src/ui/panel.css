@@ -191,6 +191,12 @@ summary .icon {
   background: #27283b;
   color: white;
 }
+#account .popover a .icon:last-child {
+  margin-left: auto;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
 #account strong {
   border-bottom: 1px solid var(--border);
   border-radius: 0;
@@ -1381,6 +1387,14 @@ dialog .review-action {
   color: var(--muted);
   width: 24px;
   height: 24px;
+}
+.empty h3 {
+  color: var(--text);
+}
+.empty p {
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 46ch;
 }
 .empty-route {
   flex-wrap: wrap;

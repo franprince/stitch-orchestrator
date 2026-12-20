@@ -7825,3 +7825,281 @@ test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /d
   expect(modalEl.open).toBeFalse();
   expect(notices.at(-1)?.bad).toBeFalse();
 });
+
+function nodeText(node: any): string {
+  if (typeof node === "string") return node;
+  if (!node || typeof node !== "object") return "";
+  return (node.textContent || "") + (node.children ?? []).map(nodeText).join("");
+}
+
+test("account menu separates Estado del servicio from Salud pública and aligns help dialog copy", () => {
+  const snap = sampleSnapshot({
+    quota: null,
+    selectors: [
+      {
+        repo,
+        mode: "github",
+        revision: 0,
+        models: ["haiku", "codex"],
+        integrations: ["sonnet", "opus"],
+        bounds: { complexLines: [1, 5000], complexFiles: [1, 100] },
+        defaults: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+        settings: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+      },
+    ],
+  });
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-account");
+  expect(html).toContain(
+    '<button type="button" id="account-service" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>Estado del servicio</button>',
+  );
+  expect(html).toContain(
+    '<a href="/"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg><span>Salud pública</span><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg></a>',
+  );
+  expect(html).toContain(
+    "Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong>",
+  );
+
+  const h = createPanelHarness(snap);
+  const account = h.document.getElementById("account");
+  account.open = true;
+  h.elements.get("account-service").onclick({ type: "click" });
+  expect(account.open).toBeFalse();
+  const detailContent = h.elements.get("detail-content");
+  expect(nodeText(collectNodes(detailContent, (el) => el.id === "detail-title")[0])).toBe(
+    "Estado del servicio",
+  );
+  expect(
+    collectNodes(
+      detailContent,
+      (el) => el.tagName === "BUTTON" && nodeText(el).includes("Selector de modelos"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("canShowReviewAction hides reviewAction for non-inspection blocked PRs across prRow, batch detail, and PR detail", async () => {
+  const blockedBatchId = "b-blocked-1";
+  const inspectBatchId = "b-inspect-1";
+  const makeBatch = (id: string, pr: number, sha: string) => ({
+    id,
+    repo,
+    state: "hold",
+    pr: null,
+    attempt: 1,
+    started: "2026-04-01T12:00:00Z",
+    updated: "2026-04-01T12:05:00Z",
+    reason: "Revisión bloqueada",
+    items: [
+      {
+        pr,
+        sha,
+        currentSha: sha,
+        title: `PR #${pr}`,
+        repo,
+      },
+    ],
+  });
+  const blockedRow = {
+    repo,
+    num: 101,
+    title: "PR bloqueado",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    updated: "2026-04-01T12:05:00Z",
+    batchId: blockedBatchId,
+    resolution: {
+      batch: blockedBatchId,
+      sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      kind: "block",
+      reassess: "block",
+    },
+    reviewAction: { status: "ready" },
+  };
+  const inspectRow = {
+    repo,
+    num: 102,
+    title: "PR con inspección",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    updated: "2026-04-01T12:06:00Z",
+    batchId: inspectBatchId,
+    resolution: {
+      batch: inspectBatchId,
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      kind: "manual",
+      reassess: "inspection",
+    },
+    reviewAction: { status: "ready" },
+  };
+  const blockedBatch = makeBatch(blockedBatchId, 101, blockedRow.sha);
+  const inspectBatch = makeBatch(inspectBatchId, 102, inspectRow.sha);
+
+  const snap = sampleSnapshot({
+    batches: [blockedBatch, inspectBatch],
+    rows: [blockedRow, inspectRow],
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      if (url.startsWith("/dashboard/prs?")) {
+        return Response.json({
+          items: [blockedRow, inspectRow],
+          batches: { [blockedBatchId]: blockedBatch, [inspectBatchId]: inspectBatch },
+          total: 2,
+          unmergedTotal: 2,
+          integratedTotal: 0,
+          page: 0,
+          pages: 1,
+          pageSize: 10,
+        });
+      }
+      if (url.includes(blockedBatchId)) {
+        return Response.json({
+          batch: {
+            ...blockedBatch,
+            items: [{ ...blockedBatch.items[0], prRow: blockedRow }],
+          },
+        });
+      }
+      if (url.includes(inspectBatchId)) {
+        return Response.json({
+          batch: {
+            ...inspectBatch,
+            items: [{ ...inspectBatch.items[0], prRow: inspectRow }],
+          },
+        });
+      }
+      if (url.includes("/dashboard/pr?") && url.includes("pr=101")) {
+        return Response.json({ row: blockedRow, batch: blockedBatch });
+      }
+      if (url.includes("/dashboard/pr?") && url.includes("pr=102")) {
+        return Response.json({ row: inspectRow, batch: inspectBatch });
+      }
+      return Response.json({ error: "unexpected" }, { status: 404 });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const list = h.elements.get("list");
+  const rows = collectNodes(list, (el) => el.className === "pr-row");
+  expect(rows).toHaveLength(2);
+  const hasNewReview = (root: any) =>
+    collectNodes(root, (el) => el.tagName === "BUTTON" && nodeText(el).includes("Nueva revisión"))
+      .length > 0;
+
+  // 1. PR list rows: blocked hides Nueva revisión, inspection+ready shows it.
+  expect(hasNewReview(rows[0])).toBeFalse();
+  expect(hasNewReview(rows[1])).toBeTrue();
+
+  // 2. Batch detail modal: same predicate for both PRs.
+  const detailContent = h.document.getElementById("detail-content");
+  const blockedBatchBtn = collectNodes(rows[0], (el) => el.className === "association")[0];
+  blockedBatchBtn.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("#101");
+  expect(hasNewReview(detailContent)).toBeFalse();
+
+  const inspectBatchBtn = collectNodes(rows[1], (el) => el.className === "association")[0];
+  inspectBatchBtn.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("#102");
+  expect(hasNewReview(detailContent)).toBeTrue();
+
+  // 3. PR detail modal: same predicate for both PRs.
+  const blockedMore = collectNodes(rows[0], (el) => el.className.includes("more"))[0];
+  blockedMore.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("PR bloqueado");
+  expect(hasNewReview(detailContent)).toBeFalse();
+
+  const inspectMore = collectNodes(rows[1], (el) => el.className.includes("more"))[0];
+  inspectMore.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("PR con inspección");
+  expect(hasNewReview(detailContent)).toBeTrue();
+});
+
+test("emptyList on #resumen shows Merge manual or Lotes desactivados without pipeline diagram for non-batch repos", async () => {
+  const disabledRepo = "paused-batches-repo";
+  const snap = sampleSnapshot({
+    repos: [repo, disabledRepo],
+    prRepos: [repo, disabledRepo, "stitch-orchestrator"],
+    batchRepos: [repo],
+    batches: [],
+    rows: [
+      {
+        repo: "stitch-orchestrator",
+        num: 401,
+        title: "Self PR",
+        state: "OPEN",
+        draft: false,
+        base: "develop",
+        sha: "cccccccccccccccccccccccccccccccccccccccc",
+        updated: "2026-04-01T12:00:00Z",
+        batchId: null,
+      },
+    ],
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#resumen",
+    fetchImpl: async () =>
+      Response.json({
+        items: [],
+        total: 0,
+        page: 0,
+        pages: 1,
+        pageSize: 6,
+      }),
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const list = h.elements.get("list");
+  // Default "Todos los proyectos" still shows Todavía no hay lotes and the pipeline diagram.
+  expect(nodeText(list)).toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(1);
+
+  // Selecting stitch-orchestrator shows Merge manual, omits .empty-route, and links to unassigned PRs.
+  h.elements.get("repo").value = "stitch-orchestrator";
+  h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(list)).toContain("Merge manual");
+  expect(nodeText(list)).not.toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(0);
+  expect(
+    collectNodes(
+      list,
+      (el) => el.tagName === "BUTTON" && nodeText(el).includes("Ver PRs sin lote"),
+    ),
+  ).toHaveLength(1);
+
+  // Selecting a repo excluded from data.batchRepos shows Lotes desactivados, omits .empty-route, and links to PRs.
+  h.elements.get("repo").value = disabledRepo;
+  h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(list)).toContain("Lotes desactivados");
+  expect(nodeText(list)).not.toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(0);
+  const prsLink = collectNodes(list, (el) => el.tagName === "A" && el.href === "#prs")[0];
+  expect(prsLink).toBeDefined();
+  expect(nodeText(prsLink)).toContain("Ver pull requests");
+});
