@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { previewCloud } from "../tools/review-cloud";
 import { Dashboard } from "./dashboard";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
 import { githubFeedback } from "./github-review";
 import { batchSummaries, classify, summarize } from "./metrics";
@@ -9,7 +10,6 @@ import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { defaults } from "./review-model";
 import { reviewTarget } from "./review-requests";
-import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
@@ -157,7 +157,7 @@ function sandbox(items = [code]) {
   }) as unknown as typeof fetch;
   const q = new Queue();
   const boot = () =>
-    new Worker(
+    new ApprovedWorker(
       q,
       () => api,
       request,
@@ -1050,7 +1050,7 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
     return Response.json({ claude_code_session_id: session });
   }) as unknown as typeof fetch;
 
-  const worker = new Worker(
+  const worker = new ApprovedWorker(
     new Queue(),
     () => api,
     request,

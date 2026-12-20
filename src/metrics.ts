@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
-import { reviewedModification, type SourceScope, sourceScope } from "./candidate";
+import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
 import { codexBot, codexSummary } from "./github-review";
@@ -74,7 +74,6 @@ function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefin
     files: validNodes?.map((f) => ({
       path: f.path,
       renamed: f.changeType === "RENAMED",
-      reviewedEdit: reviewedModification(repo, p.number, f.path, f.changeType?.toLowerCase()),
     })),
     complete,
     source: "preliminary",
@@ -114,7 +113,6 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
               status: f?.changeType?.toLowerCase(),
               previous_filename: f?.changeType === "RENAMED",
             })) ?? [],
-            { pr: p.number, head_sha: p.headRefOid, metadataOnly: true },
           )
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",

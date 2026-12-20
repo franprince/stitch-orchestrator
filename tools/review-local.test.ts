@@ -185,7 +185,7 @@ test("reviews pinned patches on a divergent base without checking out or exposin
     const second = commit("b.ts", "additional");
     git("switch", "-q", "--detach", fork);
     const base = commit("a.ts", "concurrent");
-    const sensitive = commit("session-cache.ts", "excluded");
+    const sensitive = commit("credentials.ts", "excluded");
     writeFileSync(join(dir, "src/a.ts"), "uncommitted");
     const input = reviewInput(dir, base, ["1:" + first, "2:" + second]);
     const source = fromGit("nihongo-renshuu", dir, base, 1, first);

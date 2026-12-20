@@ -49,8 +49,7 @@ export const exceedsGroupSize = (files: number, lines: number) =>
 export const largeChange = (i: ReviewInput) => exceedsGroupSize(i.paths.length, i.lines ?? 0);
 export const inspectionOnly = (i: ReviewInput) =>
   i.paths.some((p) => backendPath(p) && !p.startsWith("tests/")) &&
-  ((i.lines ?? Infinity) > maxAutoMergeLines ||
-    i.paths.some((p) => /database|backup|restore/i.test(p)));
+  (i.lines ?? Infinity) > maxAutoMergeLines;
 
 export function requiresOpus(reasons: string[]) {
   return reasons.some((reason) =>

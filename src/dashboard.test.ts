@@ -1014,8 +1014,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
     source: "preliminary",
   });
   expect(byNum.get(103)?.eligibility).toMatchObject({
-    status: "excluded",
-    reasons: ["restricted-paths"],
+    status: "eligible",
     source: "preliminary",
   });
   expect(byNum.get(104)?.eligibility).toMatchObject({
@@ -1267,7 +1266,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   const r204 = snapRows.find((r: any) => r.num === 204);
 
   expect(api.reason(r201).textContent).toContain("Revisión manual");
-  expect(api.reason(r201).textContent).toContain("Ruta restringida");
+  expect(api.reason(r201).textContent).toContain("Ruta protegida");
   expect(api.reason(r202).textContent).toContain("Revisión manual");
   expect(api.reason(r202).textContent).toContain("Más de 299 archivos · 305 archivos");
   expect(api.reason(r203).textContent).toContain("Esperando lote");
@@ -1279,9 +1278,21 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   api.prDetail(r201);
   const detail201 = getEl("detail-content").textContent;
   expect(detail201).toContain("Revisión manual");
-  expect(detail201).toContain("ruta restringida");
+  expect(detail201).toContain("ruta protegida");
   expect(detail201).not.toContain("después de una hora");
 
+  const manual = {
+    ...r201,
+    eligibility: { status: "excluded", source: "worker", reasons: ["astra-manual"] },
+  };
+  api.prDetail(manual);
+  expect(getEl("detail-content").textContent).toContain("Astra no confirmó");
+  expect(
+    api.reason({
+      ...r201,
+      eligibility: { status: "waiting", source: "worker", reason: "astra-pending" },
+    }).textContent,
+  ).toContain("Astra está evaluando");
   api.prDetail(r202);
   const detail202 = getEl("detail-content").textContent;
   expect(detail202).toContain("299 archivos");
@@ -5846,7 +5857,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   expect(viewCalls).toBe(1);
 });
 
-test("preliminary eligibility respects only reviewed modifications for this project and PR", () => {
+test("no historical project or PR number can override protected build configuration", () => {
   const node = {
     number: 294,
     state: "OPEN",
@@ -5864,7 +5875,7 @@ test("preliminary eligibility respects only reviewed modifications for this proj
       })),
     },
   };
-  expect(summarize(node, "spoty-stats").eligibility?.status).toBe("eligible");
+  expect(summarize(node, "spoty-stats").eligibility?.status).toBe("excluded");
   expect(summarize({ ...node, number: 295 }, "spoty-stats").eligibility?.status).toBe("excluded");
   node.files.nodes[0].changeType = "ADDED";
   expect(summarize(node, "spoty-stats").eligibility?.status).toBe("excluded");

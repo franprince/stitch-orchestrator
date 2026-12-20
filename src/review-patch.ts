@@ -1,8 +1,8 @@
 import { maxBatchFiles, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import { allowed, type Item, reviewable } from "./candidate";
+import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { classifyReview, defaults, inspectionOnly, primaryTier } from "./review-model";
-import { matchesUIEdit } from "./reviewed-ui";
 
 export type Patch = {
   filename: string;
@@ -238,13 +238,14 @@ export function route(source: Source, attempt = 1, selector = defaults, inspecti
   for (const f of [...files, ...concurrent]) {
     if (
       !paths.includes(f.filename) ||
-      (!inScope(f.filename, repo) && (concurrent.includes(f) || !matchesUIEdit(repo, item, f))) ||
+      !inScope(f.filename, repo) ||
       f.previous_filename ||
       !Number.isSafeInteger(f.additions) ||
       !Number.isSafeInteger(f.deletions) ||
       f.additions + f.deletions < 1 ||
       !["modified", "added", "removed"].includes(f.status) ||
-      typeof f.patch !== "string"
+      typeof f.patch !== "string" ||
+      sensitivePatch(f.patch)
     )
       throw Error("Parche ausente o ruta fuera de alcance");
   }
