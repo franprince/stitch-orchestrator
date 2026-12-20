@@ -1008,6 +1008,15 @@ export class Worker {
           j,
         );
     const candidates = jobs.slice(start, end);
+    // GitHub may keep the PR's reported base at an older commit after a merge.
+    // Share the live branch lookup across this pass. Launch checks the decision
+    // against the final base again if develop moves during planning.
+    let branchTip: Promise<string> | undefined;
+    const scopeBase = () => {
+      if (priority) return priority.base_sha;
+      branchTip ??= api("branches/develop").then((branch) => branch.commit.sha);
+      return branchTip;
+    };
     const chunkSize = inspectConcurrency;
     let done = false;
     for (let i = 0; i < candidates.length && !done; i += chunkSize) {
@@ -1017,7 +1026,7 @@ export class Worker {
         chunk.map(async (j) => {
           const source = await inspectSource(api, r, j.num, j.sha);
           if ("reason" in source) return { j, source };
-          if (!this.admitted(api, r, source.item, source.base)) return;
+          if (!this.admitted(api, r, source.item, await scopeBase())) return;
           const branch = rows.find((p) => p.number === j.num)!.head.ref;
           const failure = await sourceCI(api, r, source.item, branch);
           return { j, source, failure };
