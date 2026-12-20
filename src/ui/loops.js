@@ -25,6 +25,7 @@ function createLoopPanel() {
   const verdicts = {
     suggest: ["Sugerida", "green", "check"],
     review: ["Revisar", "orange", "warning"],
+    stale: ["Sin verificar", "muted", "clock"],
     reject: ["Descartar", "pink", "reject"],
   };
   const order = Object.keys(verdicts);
@@ -383,12 +384,17 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Revisar · Hay trabajo relacionado, dudas sobre el riesgo o datos pendientes de actualización.",
+        "Revisar · Hay trabajo relacionado, dudas sobre el riesgo o el proyecto está en pausa.",
       ),
       el(
         "p",
         "",
         "Descartar · El título coincide con trabajo en curso o integrado. Verificá el alcance antes de repetirlo.",
+      ),
+      el(
+        "p",
+        "",
+        "Sin verificar · Faltan datos actualizados de Stitch o GitHub para comparar la solución con el historial.",
       ),
       el(
         "p",
@@ -402,7 +408,11 @@ function createLoopPanel() {
     const filters = div("loop-filters flex");
     filters.setAttribute("role", "group");
     filters.setAttribute("aria-label", "Filtrar por recomendación");
-    for (const key of ["", ...order]) {
+    const hasStale = items.some(({ t }) => t.advice.verdict === "stale");
+    for (const key of [
+      "",
+      ...order.filter((k) => k !== "stale" || hasStale || verdict === "stale"),
+    ]) {
       const [label, color] = key ? verdicts[key] : ["Todas", "purple"];
       const name = key === "suggest" ? "Sugeridas" : label;
       const count = key ? items.filter(({ t }) => t.advice.verdict === key).length : items.length;
@@ -508,13 +518,35 @@ function createLoopPanel() {
       return;
     }
     const projects = board.projects.filter(selectedRepo);
+    const activeProjects = projects.filter((p) => !p.paused);
+    const hasGithubMeta = activeProjects.some(
+      (p) => p.githubAt !== undefined || p.githubStale !== undefined || p.githubError,
+    );
+    const githubIssue = (p) => !p.paused && !!(p.githubStale || p.githubError);
     const at = Math.min(...projects.map((p) => p.at));
-    $("stamp").textContent = !projects.length
+    let stamp = !projects.length
       ? "Loops desactivados"
       : at
         ? "Stitch actualizado " + ago(at)
         : "Esperando sincronización";
-    $("refresh").classList.toggle("stale-sync", !!error || projects.some((p) => p.error));
+    if (projects.length && hasGithubMeta) {
+      const githubAt = Math.min(...activeProjects.map((p) => p.githubAt || 0));
+      const githubNote = activeProjects.some((p) => p.githubError)
+        ? "GitHub con error"
+        : activeProjects.some((p) => p.githubStale)
+          ? githubAt
+            ? "GitHub desactualizado (" + ago(githubAt) + ")"
+            : "GitHub sin sincronizar"
+          : githubAt
+            ? "GitHub actualizado " + ago(githubAt)
+            : "";
+      if (githubNote) stamp += " · " + githubNote;
+    }
+    $("stamp").textContent = stamp;
+    $("refresh").classList.toggle(
+      "stale-sync",
+      !!error || projects.some((p) => p.error || githubIssue(p)),
+    );
     const queued = board.projects.reduce(
       (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
       0,
@@ -528,9 +560,27 @@ function createLoopPanel() {
     $("loop-capacity").textContent =
       board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
     catalog(projects);
-    const alerts = projects
-      .filter((p) => p.paused || p.error)
-      .map((p) => p.repo + " · " + (p.paused ? "En pausa" : p.error));
+    const alerts = [];
+    for (const p of projects) {
+      if (p.paused) {
+        alerts.push(p.repo + " · En pausa");
+        continue;
+      }
+      if (p.error) alerts.push(p.repo + " · " + p.error);
+      if (p.githubError) {
+        const detail =
+          p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
+        alerts.push(p.repo + " · Error de sincronización de GitHub" + detail);
+      } else if (p.githubStale) {
+        alerts.push(
+          p.repo +
+            " · " +
+            (p.githubAt
+              ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
+              : "GitHub sin sincronizar"),
+        );
+      }
+    }
     if (error) alerts.unshift(error);
     $("loop-alerts").replaceChildren(...alerts.map((s) => el("p", "", s)));
     const groups = new Map();

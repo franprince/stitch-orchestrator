@@ -3582,11 +3582,11 @@ async function refresh() {
         lastListUrl = listUrl;
         lastListData = resolvedListData;
       }
+      showStatus();
       if (location.hash === "#loops") {
         await loopPanel.load();
         loopPanel.display();
       }
-      showStatus();
       if ($("notice").dataset.sync) clearNotice();
       return;
     }
