@@ -2673,6 +2673,7 @@ async function loopPanel() {
     get,
     nodes,
     text,
+    board,
     solutions,
     disconnect: () => {
       offline = true;
@@ -2741,12 +2742,103 @@ test("returning to Loops refreshes the advice before offering tasks", async () =
   const { h, get, solutions, text } = await loopPanel();
   h.location.hash = "#prs";
   h.window.onhashchange();
-  solutions[1].advice = { verdict: "review", reason: "Esperá la actualización de GitHub." };
+  solutions[1].advice = { verdict: "stale", reason: "Esperá la actualización de GitHub." };
   h.location.hash = "#loops";
   h.window.onhashchange();
   expect(text(get("loop-list"))).not.toContain("Sin coincidencias.");
   await h.api.refresh();
   expect(text(get("loop-list"))).toContain("Esperá la actualización de GitHub.");
+});
+
+test("stale verdict shows Sin verificar without inflating Revisar and drops stale picks on refresh", async () => {
+  const { h, get, nodes, text, solutions } = await loopPanel();
+  const filters = () => nodes(get("loop-advisor")).filter((n) => n.tagName === "BUTTON");
+  const filterLabels = () => filters().map((b) => b.getAttribute("aria-label"));
+
+  // Fresh data: no Sin verificar chip.
+  expect(filterLabels().some((l) => l?.startsWith("Sin verificar"))).toBeFalse();
+  expect(filterLabels()).toContain("Revisar (0)");
+
+  // Mark one suggestion stale and verify Sin verificar appears without inflating Revisar.
+  solutions[0].advice = { verdict: "stale", reason: "Esperá la actualización de GitHub." };
+  solutions[1].advice = { verdict: "stale", reason: "Esperá la actualización de GitHub." };
+  await h.api.refresh();
+  expect(filterLabels()).toContain("Revisar (0)");
+  expect(filterLabels()).toContain("Sin verificar (1)");
+  expect(text(get("loop-list"))).toContain("Sin verificar");
+
+  // Select Sin verificar chip, pick the stale suggestion, then refresh to fresh advice.
+  filters()
+    .find((b) => text(b).includes("Sin verificar"))
+    .click();
+  expect(get("loop-count").textContent).toBe("1 sugerencia");
+  const pick = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  pick.checked = true;
+  pick.onchange();
+  expect(get("loop-selection").hidden).toBeFalse();
+
+  solutions[1].advice = { verdict: "suggest", reason: "Sin coincidencias." };
+  await h.api.refresh();
+  // Stale selection drops automatically when verdict changes, and chip stays visible while selected.
+  expect(get("loop-selection").hidden).toBeTrue();
+  expect(filterLabels()).toContain("Sin verificar (0)");
+  expect(get("loop-count").textContent).toBe("0 sugerencias");
+
+  // Help dialog documents Sin verificar.
+  filters()
+    .find((b) => b.className.includes("loop-help"))
+    .click();
+  expect(text(get("detail-content"))).toContain("Sin verificar");
+});
+
+test("Loops header and alerts surface GitHub freshness, errors, never-synced repos, and paused projects", async () => {
+  const { h, get, text, board } = await loopPanel();
+  const now = Date.now();
+  const project = Object.assign(board.projects[0], {
+    githubAt: now - 60_000,
+    githubStale: false,
+    githubError: "",
+    paused: false,
+  });
+
+  // Fresh GitHub sync: no stale-sync class and no alerts.
+  await h.api.refresh();
+  expect(get("stamp").textContent).toContain("GitHub actualizado");
+  expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
+  expect(text(get("loop-alerts"))).toBe("");
+
+  // Never-synced GitHub (githubAt === 0): shows GitHub sin sincronizar instead of bogus timestamp.
+  project.githubAt = 0;
+  project.githubStale = true;
+  await h.api.refresh();
+  expect(get("stamp").textContent).toContain("GitHub sin sincronizar");
+  expect(get("refresh").classList.contains("stale-sync")).toBeTrue();
+  expect(text(get("loop-alerts"))).toContain(repo + " · GitHub sin sincronizar");
+
+  // Stale GitHub sync with a real timestamp: shows GitHub desactualizado.
+  project.githubAt = now - 25 * 60_000;
+  project.githubStale = true;
+  await h.api.refresh();
+  expect(get("stamp").textContent).toContain("GitHub desactualizado");
+  expect(get("refresh").classList.contains("stale-sync")).toBeTrue();
+  expect(text(get("loop-alerts"))).toContain(repo + " · GitHub desactualizado");
+
+  // GitHub sync error: shows Error de sincronización de GitHub.
+  project.githubError = "HTTP 502";
+  await h.api.refresh();
+  expect(get("stamp").textContent).toContain("GitHub con error");
+  expect(get("refresh").classList.contains("stale-sync")).toBeTrue();
+  expect(text(get("loop-alerts"))).toContain(
+    repo + " · Error de sincronización de GitHub (HTTP 502)",
+  );
+
+  // Paused project does not duplicate stale GitHub warnings or toggle stale-sync.
+  project.paused = true;
+  project.ready = false;
+  await h.api.refresh();
+  expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
+  expect(text(get("loop-alerts"))).toContain(repo + " · En pausa");
+  expect(text(get("loop-alerts"))).not.toContain("GitHub");
 });
 
 test("healthDetail validates feedback, routes #loop-settings to Límites, unifies pause controls, and matches selector back link", async () => {

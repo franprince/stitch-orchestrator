@@ -387,6 +387,9 @@
   .loop-filters button {
     justify-content: space-between;
   }
+  .loop-filters button:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
   .top .brand span {
     display: none;
   }

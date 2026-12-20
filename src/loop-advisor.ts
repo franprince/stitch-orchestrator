@@ -4,7 +4,7 @@ import type { Row } from "./metrics";
 type Pull = Row & { integrated: boolean };
 
 export type LoopAdvice = {
-  verdict: "suggest" | "review" | "reject";
+  verdict: "suggest" | "review" | "reject" | "stale";
   reason: string;
   pr?: number;
 };
@@ -14,6 +14,7 @@ export const recentSync = (stamp: number, now: number) => stamp <= now && now - 
 const titleKey = (text: string) =>
   typeof text === "string" ? text.normalize().trim().replace(/\s+/g, " ").toLowerCase() : "";
 const review = (reason: string, pr?: number): LoopAdvice => ({ verdict: "review", reason, pr });
+const stale = (reason: string): LoopAdvice => ({ verdict: "stale", reason });
 
 function sameTitle(row: Pull, viaTask = false): LoopAdvice {
   const status = row.integrated
@@ -55,8 +56,8 @@ export function advisorFor(
 ) {
   if (project.paused) return () => review("El proyecto está en pausa.");
   if (!project.ready || !recentSync(project.at, now))
-    return () => review("Esperá la actualización de Stitch.");
-  if (!rows) return () => review("Esperá la actualización de GitHub.");
+    return () => stale("Esperá la actualización de Stitch.");
+  if (!rows) return () => stale("Esperá la actualización de GitHub.");
   const byTitle = new Map<string, LoopAdvice>();
   const byPR = new Map<number, Pull>();
   const byGoal = new Map<string, LoopAdvice>();

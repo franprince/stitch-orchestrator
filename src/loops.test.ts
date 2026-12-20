@@ -241,13 +241,22 @@ test("advice follows the project's current PRs without starting or removing solu
 
 test("advice waits for fresh project data and changes on pause, failure and recovery", async () => {
   const { loops, pause, db, api } = example();
-  const advice = () => loops.view().projects[0].solutions[0].advice;
+  const project = () => loops.view().projects[0];
+  const advice = () => project().solutions[0].advice;
   await loops.tick();
-  expect(advice().verdict).toBe("review");
+  expect(advice().verdict).toBe("stale");
   expect(advice().reason).toContain("GitHub");
-  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  expect(project().githubAt).toBe(0);
+  expect(project().githubStale).toBeTrue();
+  expect(project().githubError).toBeUndefined();
+  const freshStamp = new Date().toISOString();
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, freshStamp]);
   expect(advice().verdict).toBe("suggest");
+  expect(project().githubAt).toBe(Date.parse(freshStamp));
+  expect(project().githubStale).toBeFalse();
+  expect(project().githubError).toBeUndefined();
   pause();
+  expect(advice().verdict).toBe("review");
   expect(advice().reason).toContain("pausa");
   pause(false);
   const read = api.read;
@@ -255,13 +264,39 @@ test("advice waits for fresh project data and changes on pause, failure and reco
     throw Error("private");
   };
   await loops.tick();
-  expect(advice().verdict).toBe("review");
+  expect(advice().verdict).toBe("stale");
   expect(advice().reason).toContain("Stitch");
   api.read = read;
   await loops.tick();
   expect(advice().verdict).toBe("suggest");
-  db.run("UPDATE fetched SET stamp=?", [new Date(Date.now() - 900000).toISOString()]);
-  expect(advice().verdict).toBe("review");
+  const staleStamp = new Date(Date.now() - 900000).toISOString();
+  db.run("UPDATE fetched SET stamp=?", [staleStamp]);
+  expect(advice().verdict).toBe("stale");
+  expect(project().githubAt).toBe(Date.parse(staleStamp));
+  expect(project().githubStale).toBeTrue();
+  db.run("INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)", [
+    repo,
+    "error",
+    new Date().toISOString(),
+    "HTTP 502",
+  ]);
+  expect(project().githubError).toBe("HTTP 502");
+  db.run("INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)", [
+    repo,
+    "ok",
+    new Date().toISOString(),
+    null,
+  ]);
+  expect(project().githubError).toBeUndefined();
+
+  // When Metrics is omitted, Loops still exposes githubAt: 0, githubStale: true, and stale advice.
+  const withoutMetrics = new Loops(db, [repo], api, () => false);
+  await withoutMetrics.tick();
+  const noMetricsProject = withoutMetrics.view().projects[0];
+  expect(noMetricsProject.githubAt).toBe(0);
+  expect(noMetricsProject.githubStale).toBeTrue();
+  expect(noMetricsProject.githubError).toBeUndefined();
+  expect(noMetricsProject.solutions[0].advice.verdict).toBe("stale");
 });
 
 test("the advisor distinguishes duplicates from other work on the same goal", async () => {
