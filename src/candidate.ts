@@ -5,7 +5,6 @@ import type { API } from "./github";
 import { fullName as name, type Repo } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
 import type { classifyPR } from "./review-report";
-import { matchesUIEdit, reviewedEdits, unchangedUIBase } from "./reviewed-ui";
 import type { Batch } from "./worker";
 
 export { allowed, reviewable };
@@ -57,19 +56,7 @@ function sizeLimit(count: number, lines: number): Exclusion | undefined {
 // Describe the restriction without putting repository paths in metrics.
 function protectedReason(path: string) {
   if (/^(scripts|\.github)\//.test(path)) return "Modifica scripts o flujos de trabajo protegidos.";
-  if (/(^|\/)(auth|oauth|login|sessions?)/i.test(path))
-    return "Modifica archivos protegidos de autenticación o sesión.";
-  if (/(^|\/)admin/i.test(path))
-    return "Modifica un archivo protegido de administración. Requiere inspección.";
-  if (/^specs\//.test(path))
-    return "Modifica una especificación fuera del alcance automático. Requiere inspección.";
-  if (/manifest\.json$/i.test(path))
-    return "Modifica un manifiesto protegido. Requiere inspección.";
-  if (/database|backup|restore/i.test(path))
-    return "Modifica archivos protegidos de datos o copias de seguridad.";
-  if (/package\.json|config\.|\.config\b/i.test(path))
-    return "Modifica la configuración protegida del proyecto.";
-  return "Incluye una ruta o un tipo de archivo fuera del alcance permitido.";
+  return "El cambio afecta credenciales, configuración protegida o una ruta no válida.";
 }
 
 type ChangedFile = {
@@ -80,17 +67,12 @@ type ChangedFile = {
   patch?: string;
 };
 
-export function reviewedModification(repo: Repo, pr: number, path: string, status?: string) {
-  return status === "modified" && reviewedEdits(repo, pr).some((edit) => edit.path === path);
-}
-
 // Both the REST planner and GraphQL dashboard evaluate this same file list.
 export function sourceScope(
   repo: Repo,
   count: number,
   lines: number,
   files: ChangedFile[],
-  revision?: Pick<Item, "pr" | "head_sha"> & { metadataOnly?: boolean },
 ): SourceScope {
   const limit = sizeLimit(count, lines);
   if (limit) return limit;
@@ -115,30 +97,19 @@ export function sourceScope(
         reason: "Incluye un archivo renombrado. Separá el cambio de nombre.",
       };
     if (reviewable(file.filename, repo)) continue;
-    // GraphQL reports the head and change type. REST must also prove the blob.
-    if (
-      revision &&
-      (revision.metadataOnly
-        ? reviewedModification(repo, revision.pr, file.filename, file.status)
-        : matchesUIEdit(repo, revision, file))
-    )
-      continue;
     return { status: "sensitive", reason: protectedReason(file.filename) };
   }
   const paths = files.map((f) => f.filename);
   if (inspectionOnly({ paths, lines }))
     return {
       status: "inspection",
-      reason:
-        lines > maxAutoMergeLines
-          ? `Cambia ${lines} líneas con backend. Supera el límite de ${maxAutoMergeLines}. Revisión individual e inspección antes del merge.`
-          : "Cambio de datos. Revisión individual e inspección antes del merge.",
+      reason: `Cambia ${lines} líneas con backend. Supera el límite de ${maxAutoMergeLines}. Revisión individual e inspección antes del merge.`,
     };
   return { status: "ok" };
 }
 
 type Inspection =
-  | { item: Item & { lines: number }; eligibility?: never }
+  | { item: Item & { lines: number }; base: string; eligibility?: never }
   | {
       item?: never;
       status: "sensitive" | "waiting" | "skipped";
@@ -202,8 +173,8 @@ export async function inspectSource(
         reason: "El PR cambió mientras se consultaban los archivos.",
       };
   }
-  const revision = { pr, head_sha: sha };
-  const scope = sourceScope(r, p.changed_files, lines, files, revision);
+
+  const scope = sourceScope(r, p.changed_files, lines, files);
   if (scope.status === "waiting" || scope.status === "sensitive") {
     const validFiles =
       Array.isArray(files) &&
@@ -220,7 +191,6 @@ export async function inspectSource(
             files: files.map((f) => ({
               path: f.filename,
               renamed: Boolean(f.previous_filename),
-              reviewedEdit: matchesUIEdit(r, revision, f),
             })),
             complete: true,
             source: "worker",
@@ -233,23 +203,8 @@ export async function inspectSource(
     };
   }
   const paths: string[] = files.map((f) => f.filename);
-  if (!(await unchangedUIBase(api, r, { pr, paths }, p.base.sha)))
-    return {
-      status: "sensitive",
-      reason: "Cambió el archivo revisado en develop. Requiere otra inspección.",
-      eligibility: evaluateEligibility({
-        repo: r,
-        fileCount: p.changed_files,
-        lines,
-        files: files.map((f) => ({
-          path: f.filename,
-          renamed: Boolean(f.previous_filename),
-        })),
-        complete: true,
-        source: "worker",
-      }),
-    };
   return {
+    base: p.base.sha,
     item: {
       pr,
       head_sha: sha,

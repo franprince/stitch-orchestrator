@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { ownRepo } from "./loop-api";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
@@ -7,14 +8,14 @@ import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
-import { type Batch, Worker } from "./worker";
+import type { Batch } from "./worker";
 
 const repo = "nihongo-renshuu";
 const other = "spoty-stats";
 const sha = (n: number) => n.toString(16).padStart(40, "0");
 
 function fixture() {
-  const worker = new Worker(new Queue(), () => async () => {
+  const worker = new ApprovedWorker(new Queue(), () => async () => {
     throw Error("Unexpected GitHub request");
   });
   const panel = new Dashboard(

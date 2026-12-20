@@ -1,0 +1,200 @@
+import { expect, test } from "bun:test";
+import { fullName, Queue } from "./queue";
+import { Worker } from "./worker";
+
+const repo = "asaichi-coffee";
+const base = "a".repeat(40);
+const head = "b".repeat(40);
+const path = "apps/frontend/src/__tests__/PaymentReturnLink.test.tsx";
+
+function fixture(key = "test") {
+  let wait: Promise<void> | undefined;
+  const started = Promise.withResolvers<void>();
+  const pull = {
+    state: "open",
+    number: 378,
+    title: "untrusted title",
+    created_at: "2026-01-01T00:00:00Z",
+    draft: false,
+    merged: false,
+    head: { ref: "stitch/fix", repo: { full_name: fullName(repo) }, sha: head },
+    base: { ref: "develop", sha: base },
+    changed_files: 1,
+    additions: 1,
+    deletions: 1,
+  };
+  const file = {
+    filename: path,
+    status: "modified",
+    patch: "@@ -1 +1 @@\n-old\n+new",
+    additions: 1,
+    deletions: 1,
+  };
+  const calls: any[] = [];
+  const api = async (p: string) => {
+    if (p.startsWith("pulls?")) return [pull];
+    if (p === "pulls/378") return pull;
+    if (p === "pulls/378/files?per_page=100") return [file];
+    if (p === "branches/develop") return { commit: { sha: pull.base.sha } };
+    if (p.startsWith("compare/"))
+      return {
+        base_commit: { sha: pull.base.sha },
+        merge_base_commit: { sha: pull.base.sha },
+        files: [file],
+      };
+    if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
+    throw Error(p);
+  };
+  const q = new Queue();
+  let response = JSON.stringify({ verdict: "allow", reason: "display" });
+  const request = async (_url: unknown, opts: any) => {
+    const body = JSON.parse(opts.body);
+    calls.push(body);
+    started.resolve();
+    await wait;
+    return Response.json({
+      status: "completed",
+      model: body.model,
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: response }],
+        },
+      ],
+    });
+  };
+  const build = () => new Worker(q, () => api, request as typeof fetch, { OPENAI_API_KEY: key });
+  const worker = build();
+  const settle = async () => {
+    const wake = new Promise<void>((resolve) => {
+      worker.onWake = resolve;
+    });
+    expect(await worker.plan(repo)).toBeUndefined();
+    await wake;
+  };
+  return {
+    worker,
+    started: started.promise,
+    hold: (delay: Promise<void>) => {
+      wait = delay;
+    },
+    build,
+    settle,
+    calls,
+    file,
+    pull,
+    setResponse: (text: string) => {
+      response = text;
+    },
+  };
+}
+test("Astra reads the pinned patch before a payment return test enters a batch", async () => {
+  const { settle, build, calls } = fixture();
+  await settle();
+  expect(calls).toHaveLength(1);
+  expect(JSON.parse(calls[0].input)).toMatchObject({
+    base_sha: base,
+    head_sha: head,
+    files: [{ filename: path, patch: "@@ -1 +1 @@\n-old\n+new" }],
+  });
+  expect(calls[0].input).not.toContain("untrusted title");
+  expect((await build().plan(repo))?.items.map((i) => i.pr)).toEqual([378]);
+  expect(calls).toHaveLength(1);
+}, 1200);
+test("missing, invalid and sensitive evidence cannot result in an API submission", async () => {
+  for (const patch of [
+    "@@ -2,3 +2,1 @@\n-old\n+new",
+    "@@ -1 +1 @@\n-old\n+-----BEGIN PRIVATE KEY-----",
+    "@@ -1 +1 @@\n-old\n+const api_key = 'test-value-that-looks-secret'",
+  ]) {
+    const s = fixture();
+    s.file.patch = patch;
+    await s.settle();
+    expect(s.calls).toHaveLength(0);
+    expect(await s.worker.plan(repo)).toBeUndefined();
+  }
+});
+test("Astra can block an ordinary source path and the dashboard records its verdict", async () => {
+  const s = fixture();
+  s.file.filename = "src/format.ts";
+  s.setResponse(JSON.stringify({ verdict: "manual", reason: "sensitive" }));
+  await s.settle();
+  expect(await s.worker.plan(repo)).toBeUndefined();
+  expect(s.worker.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "excluded",
+    reasons: ["astra-manual"],
+  });
+  expect(s.calls).toHaveLength(1);
+});
+test("model errors, extra fields and uncertainty never approve a proposal", async () => {
+  for (const text of [
+    "bad",
+    '{"verdict":"allow","reason":""}',
+    '{"verdict":"allow","reason":"ok","merge":true}',
+    '{"verdict":"uncertain","reason":"context"}',
+  ]) {
+    const s = fixture();
+    s.setResponse(text);
+    await s.settle();
+    expect(await s.build().plan(repo)).toBeUndefined();
+    expect(s.calls).toHaveLength(1);
+  }
+});
+test("approval cannot be reused across a new develop or PR revision", async () => {
+  const s = fixture();
+  await s.settle();
+  s.pull.base.sha = "c".repeat(40);
+  await s.settle();
+  s.pull.head.sha = "d".repeat(40);
+  await s.settle();
+  expect(s.calls).toHaveLength(3);
+});
+
+test("a deployment file, missing key or paused project never spends scope quota", async () => {
+  for (const state of ["protected", "unconfigured", "paused"]) {
+    const s = fixture(state === "unconfigured" ? "" : "test");
+    if (state === "protected") s.file.filename = ".github/workflows/deploy.yml";
+    if (state === "paused")
+      s.worker.controls.change(new URLSearchParams("action=stop&scope=*&revision=0"), [repo]);
+    await s.worker.tick([repo]);
+    expect(s.calls).toHaveLength(0);
+    expect(s.worker.all()).toEqual([]);
+  }
+});
+
+test("a second planner cannot submit the same diff during a paid evaluation or after a restart", async () => {
+  const s = fixture();
+  let finish!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  s.hold(delayed);
+  const wake = new Promise<void>((resolve) => {
+    s.worker.onWake = resolve;
+  });
+  await s.worker.plan(repo);
+  await s.started;
+  expect(s.calls).toHaveLength(1);
+  await s.build().plan(repo);
+  expect(s.calls).toHaveLength(1);
+  s.pull.head.sha = "d".repeat(40);
+  finish();
+  await wake;
+  await s.settle();
+  expect(s.calls).toHaveLength(2);
+});
+
+test("manual decisions are not an alternate approval path through launch", async () => {
+  const s = fixture();
+  s.setResponse(JSON.stringify({ verdict: "uncertain", reason: "context" }));
+  await s.settle();
+  await s.worker.launch({
+    repo,
+    base_sha: base,
+    items: [{ pr: 378, head_sha: head, paths: [path], lines: 2 }],
+  });
+  expect(s.calls).toHaveLength(1);
+  expect(s.worker.all()).toEqual([]);
+});
