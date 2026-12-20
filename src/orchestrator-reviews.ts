@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { reviewSchema } from "./astra-review";
 import { eligible, inspectSource } from "./candidate";
-import { type API, GitHubError, mergeOrchestratorPR, orchestratorReviewAPI } from "./github";
+import {
+  type API,
+  GitHubError,
+  mergeOrchestratorPR,
+  orchestratorReviewAPI,
+  refreshOrchestratorPR,
+} from "./github";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { ownRepo } from "./loop-api";
 import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
@@ -12,6 +18,7 @@ import type { ReviewControls } from "./quota";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
+import type { Worker } from "./worker";
 
 type OrchestratorReviewReceipt = {
   sha: string;
@@ -52,6 +59,7 @@ type AutomaticMerge = { base: string; digest: string; branch: string };
 // is ambiguous, so never dispatch it again on restart.
 export class OrchestratorReviews {
   private merging = new Set<number>();
+  refreshPull = refreshOrchestratorPR;
   constructor(
     private db: Database,
     private controls: ReviewControls,
@@ -70,6 +78,9 @@ export class OrchestratorReviews {
     );
     CREATE TABLE IF NOT EXISTS orchestrator_merges(
       num INTEGER, sha TEXT, state TEXT, PRIMARY KEY(num,sha)
+    );
+    CREATE TABLE IF NOT EXISTS orchestrator_refreshes(
+      num INTEGER, sha TEXT, base TEXT, requested INTEGER, PRIMARY KEY(num,sha)
     )`);
   }
 
@@ -179,6 +190,8 @@ export class OrchestratorReviews {
         return "stale";
       if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
         return "blocked";
+      if (automatic && (await api("branches/develop")).commit.sha !== automatic.base)
+        return "stale";
     } catch {
       return "unavailable";
     }
@@ -227,7 +240,58 @@ export class OrchestratorReviews {
     }
   }
 
-  async advance(row: Row, authorized: () => boolean) {
+  private async refresh(api: API, row: Row, base: string, current: () => boolean) {
+    const { num, sha } = row;
+    // Do not churn through a queue of updates while GitHub syncs a new head.
+    if (
+      this.db
+        .query("SELECT 1 FROM orchestrator_refreshes WHERE requested>? LIMIT 1")
+        .get(Date.now() - 300000)
+    )
+      return "refreshing";
+    const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+    if (
+      feedback.requested ||
+      feedback.verdict === "block" ||
+      feedback.verdict === "pending" ||
+      feedback.summary?.state === "UNKNOWN"
+    )
+      return "blocked";
+    const pr = await api("pulls/" + num);
+    if (
+      pr.number !== num ||
+      !eligible(pr, ownRepo, sha) ||
+      pr.merged !== false ||
+      pr.mergeable !== true ||
+      pr.auto_merge ||
+      pr.labels.some(rejectionLabel) ||
+      pr.base.sha === base ||
+      (await api("branches/develop")).commit.sha !== base ||
+      !current()
+    )
+      return "stale";
+    if (
+      !this.db.run("INSERT OR IGNORE INTO orchestrator_refreshes VALUES(?,?,?,?)", [
+        num,
+        sha,
+        base,
+        Date.now(),
+      ]).changes
+    )
+      return "unknown";
+    try {
+      await this.refreshPull(num, sha);
+      return "updated";
+    } catch (err) {
+      if (err instanceof GitHubError && [401, 403, 404, 409, 422, 429].includes(err.status)) {
+        this.db.run("DELETE FROM orchestrator_refreshes WHERE num=? AND sha=?", [num, sha]);
+        return "refused";
+      }
+      return "unknown";
+    }
+  }
+
+  async advance(row: Row, authorized: () => boolean, scope: Worker["loopScope"]) {
     const { num, sha } = row;
     const current = () => !this.paused() && authorized();
     if (!loopCandidate(row) || !current()) return "skipped";
@@ -242,9 +306,10 @@ export class OrchestratorReviews {
     if (!source.item || source.item.conflict || inspectionOnly(source.item) || !current())
       return "blocked";
     const pr = await api("pulls/" + num);
-    const base = pr.base?.sha;
+    const base = (await api("branches/develop")).commit.sha;
     if (
       !oid.test(base) ||
+      !oid.test(pr.base?.sha) ||
       pr.number !== num ||
       !eligible(pr, ownRepo, sha) ||
       pr.head.ref !== source.item.branch ||
@@ -256,6 +321,9 @@ export class OrchestratorReviews {
       return "stale";
     if (source.item.paths.includes("biome.json") && !(await onlyBrowserGlobals(api, base, sha)))
       return "protected";
+    const allowed = scope(api, ownRepo, source.item, base, current);
+    if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
+    if (pr.base.sha !== base) return this.refresh(api, row, base, current);
     if (action?.status === "ready") return (await this.send(num, sha, current)).result;
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
     if (

@@ -300,6 +300,7 @@ test("the orchestrator never gets a general GitHub client, even for an authorize
     await expect(api(path, verb, body)).rejects.toThrow("Invalid orchestrator review operation");
 });
 
+const allowScope = () => "allow" as const;
 const linked: Row = {
   ...row,
   state: "OPEN",
@@ -343,8 +344,9 @@ function automatic() {
     conclusion: "success",
   }));
   const api = manual.client(num);
-  const hooks = { afterCI: () => {} };
+  const hooks = { afterCI: () => {}, base };
   manual.client = () => async (path, method, body) => {
+    if (path === "branches/develop") return { commit: { sha: hooks.base } };
     if (path === "pulls/32/files?per_page=100") return [file];
     if (path === "compare/" + base + "..." + sha + "?per_page=1")
       return { base_commit: { sha: base }, merge_base_commit: { sha: base }, files: [file] };
@@ -372,6 +374,7 @@ test("automatic orchestrator merges require both successful PR jobs and revalida
     "renamed job",
     "declined",
     "base moved",
+    "develop moved",
     "head moved",
     "changes",
     "pause",
@@ -393,16 +396,40 @@ test("automatic orchestrator merges require both successful PR jobs and revalida
     hooks.afterCI = () => {
       if (variant === "declined") live = false;
       if (variant === "base moved") state.pull.base = { ref: "develop", sha: other };
+      if (variant === "develop moved") hooks.base = other;
       if (variant === "head moved") state.pull.head = { ...pr.head, sha: other };
       if (variant === "changes")
         state.reviews.push({ id: 4, state: "CHANGES_REQUESTED", user: { login: "owner" } });
       if (variant === "pause") controls.change(new URLSearchParams("action=pause&revision=0"), []);
     };
-    await manual.advance(linked, () => live);
+    await manual.advance(linked, () => live, allowScope);
     expect({ variant, writes: state.writes }).toEqual({
       variant,
       writes: variant === "ok" ? [[num, sha]] : [],
     });
+  }
+});
+
+test("a stale base refreshes only a scoped Loop head once and waits for a fresh review", async () => {
+  for (const variant of ["allow", "pending", "manual", "changes", "unconfirmed"] as const) {
+    const { manual, state, hooks } = automatic();
+    state.pull.base = { ref: "develop", sha: other };
+    if (variant === "changes")
+      state.reviews.push({ id: 3, state: "CHANGES_REQUESTED", user: { login: "owner" } });
+    let calls = 0;
+    manual.refreshPull = async (n, head) => {
+      expect([n, head]).toEqual([num, sha]);
+      calls++;
+      if (variant === "unconfirmed") throw Error("lost");
+      return {};
+    };
+    for (let i = 0; i < 2; i++)
+      await manual.advance(linked, authorized, (_api, _repo, _item, base) => {
+        expect(base).toBe(hooks.base);
+        return variant === "pending" || variant === "manual" ? variant : "allow";
+      });
+    expect(state.writes).toEqual([]);
+    expect(calls).toBe(variant === "allow" || variant === "unconfirmed" ? 1 : 0);
   }
 });
 
@@ -415,8 +442,8 @@ test("an ambiguous merge is reserved across restarts", async () => {
       calls++;
       throw Error("lost response");
     });
-  expect(await boot().advance(linked, authorized)).toBe("unknown");
-  await boot().advance(linked, authorized);
+  expect(await boot().advance(linked, authorized, allowScope)).toBe("unknown");
+  await boot().advance(linked, authorized, allowScope);
   expect(state.writes).toEqual([]);
   expect(calls).toBe(1);
 });
@@ -452,14 +479,14 @@ test("only a confirmed unanswered mention can escalate after one hour of active 
       }) as typeof fetch,
     );
   const candidate = { ...linked, codexReview: undefined };
-  expect(await boot().advance(candidate, authorized)).toBe("sent");
-  expect(await boot().advance(candidate, authorized)).toBe("waiting");
+  expect(await boot().advance(candidate, authorized, allowScope)).toBe("sent");
+  expect(await boot().advance(candidate, authorized, allowScope)).toBe("waiting");
   db.run("UPDATE orchestrator_reviews SET requested=?,comment_id=NULL", [Date.now() - 3600001]);
-  expect(await boot().advance(candidate, authorized)).toBe("waiting");
+  expect(await boot().advance(candidate, authorized, allowScope)).toBe("waiting");
   expect(calls).toBe(0);
   db.run("UPDATE orchestrator_reviews SET comment_id=45");
-  expect(await boot().advance(candidate, authorized)).toBe("evaluated");
-  expect(await boot().advance(candidate, authorized)).toBe("merged");
+  expect(await boot().advance(candidate, authorized, allowScope)).toBe("evaluated");
+  expect(await boot().advance(candidate, authorized, allowScope)).toBe("merged");
   expect(calls).toBe(1);
   expect(state.writes).toEqual([
     ["POST", "issues/32/comments", { body: "@codex review" }],
@@ -510,13 +537,14 @@ test("a comment without findings can escalate once, never overriding a negative 
         }) as typeof fetch,
       );
     const candidate = { ...linked, codexReview: "COMMENTED" as const };
-    if (verdict === "lost") await expect(boot().advance(candidate, authorized)).rejects.toThrow();
-    else await boot().advance(candidate, authorized);
+    if (verdict === "lost")
+      await expect(boot().advance(candidate, authorized, allowScope)).rejects.toThrow();
+    else await boot().advance(candidate, authorized, allowScope);
     expect(state.writes).toEqual([]);
     if (verdict === "changes")
       state.reviews.push({ id: 5, user: { login: "owner" }, state: "CHANGES_REQUESTED" });
-    await boot().advance(candidate, authorized);
-    await boot().advance(candidate, authorized);
+    await boot().advance(candidate, authorized, allowScope);
+    await boot().advance(candidate, authorized, allowScope);
     expect(calls).toBe(1);
     expect(state.writes).toEqual(verdict === "ok" ? [[num, sha]] : []);
   }
@@ -551,7 +579,7 @@ test("only globals changes for browser scripts are automatic in biome.json", asy
         content: Buffer.from(JSON.stringify(config)).toString("base64"),
       };
     };
-    await manual.advance(linked, authorized);
+    await manual.advance(linked, authorized, allowScope);
     expect(state.writes).toEqual(change === "globals" ? [[num, sha]] : []);
   }
 });

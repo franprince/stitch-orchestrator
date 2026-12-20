@@ -448,8 +448,17 @@ export class Worker {
   }
 
   private readonly astraScope: AstraScope;
-  protected scope(api: API, repo: Repo, item: Item, base: string): ScopeResult {
-    return this.astraScope.check(api, repo, item, base);
+  protected scope(
+    api: API,
+    repo: Repo,
+    item: Item,
+    base: string,
+    current?: () => boolean,
+  ): ScopeResult {
+    return this.astraScope.check(api, repo, item, base, current);
+  }
+  loopScope(api: API, repo: Repo, item: Item, base: string, current: () => boolean) {
+    return this.scope(api, repo, item, base, current);
   }
   private admitted(
     api: API,
@@ -502,6 +511,8 @@ export class Worker {
       request,
       (r) => this.controls.stopped(r),
       () => this.onWake?.(),
+      (repo, item) =>
+        !!this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha),
     );
     this.selectors = new ReviewSelectors(q.db, env);
     this.conflictModels = new ConflictModels(env, request);

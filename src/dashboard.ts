@@ -426,12 +426,21 @@ export class Dashboard {
         };
         if (sent && !["CLEAN", "APPROVED"].includes(row.codexReview ?? "")) continue;
         try {
-          const result = await this.codex.advance(row, current);
+          const result = await this.codex.advance(
+            row,
+            current,
+            this.worker.loopScope.bind(this.worker),
+          );
+          console.log("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), result);
           if (result === "merged") {
             this.metrics.markMerged(row);
             break;
           }
-          if (result === "sent" || result === "evaluated") sent = true;
+          if (result === "sent" || result === "evaluated" || result === "updated") sent = true;
+          if (result === "sensitive")
+            blocks.set(key, "La evaluación del diff no autorizó el procesamiento automático.");
+          if (result === "refreshing" || result === "updated")
+            blocks.set(key, "Esperando la actualización de la rama con develop y el nuevo CI.");
           if (result === "protected")
             blocks.set(
               key,
@@ -450,6 +459,7 @@ export class Dashboard {
               "Falta confirmar la revisión o los controles de GitHub para este commit.",
             );
         } catch {
+          console.warn("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), "unavailable");
           blocks.set(key, "No se pudo verificar la revisión automática. Se consultará de nuevo.");
         }
       }

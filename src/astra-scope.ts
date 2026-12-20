@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { Item } from "./candidate";
 import type { API } from "./github";
-import { createOpenAIResponse } from "./openai-responses";
+import { loopOpinion } from "./loop-model";
 import { prepareReview } from "./primary-review";
 import { fromGitHub, oid } from "./review-patch";
 import { astraKey } from "./review-selector";
@@ -36,14 +36,21 @@ export class AstraScope {
     private request: typeof fetch,
     private stopped: (repo: string) => boolean,
     private wake: () => void,
+    private linked: (repo: string, item: Item) => boolean = () => false,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS astra_scope(
       id TEXT PRIMARY KEY, verdict TEXT NOT NULL, updated INTEGER NOT NULL, evidence TEXT
     )`);
   }
-  check(api: API, repo: string, item: Item, base: string): ScopeResult {
-    if (!oid.test(base) || !oid.test(item.head_sha) || this.stopped(repo)) return "unavailable";
-    const id = createHash("sha256")
+  check(api: API, repo: string, item: Item, base: string, current?: () => boolean): ScopeResult {
+    if (
+      !oid.test(base) ||
+      !oid.test(item.head_sha) ||
+      this.stopped(repo) ||
+      (current && !current())
+    )
+      return "unavailable";
+    const key = createHash("sha256")
       .update(
         JSON.stringify([
           instructions,
@@ -56,19 +63,25 @@ export class AstraScope {
         ]),
       )
       .digest("hex");
-    const row = this.db
-      .query<{ verdict: string; updated: number }, [string]>(
-        "SELECT verdict,updated FROM astra_scope WHERE id=?",
-      )
-      .get(id);
+    const receipts = this.db.query<
+      { verdict: string; updated: number; evidence: string | null },
+      [string]
+    >("SELECT verdict,updated,evidence FROM astra_scope WHERE id=?");
+    const first = receipts.get(key);
+    // The Loop sync may finish after the first verdict. Retain the uncertainty
+    // across restarts without ever promoting an explicit manual decision.
+    const strong = first?.verdict === "uncertain";
+    const canEscalate = current ?? (() => this.linked(repo, item));
+    if (strong && (!first.evidence || !canEscalate())) return "manual";
+    const id = strong ? "strong:" + key : key;
+    const row = strong ? receipts.get(id) : first;
     if (row?.verdict === "allow" || row?.verdict === "manual") return row.verdict;
     if (this.active.has(id)) return "pending";
     if (row?.verdict === "sent") return Date.now() - row.updated < retryMs ? "pending" : "manual";
     if (row && Date.now() - row.updated < retryMs) return "unavailable";
     if (this.active.size >= 3) return "pending";
-    let key: string;
     try {
-      key = astraKey(repo, this.env);
+      astraKey(repo, this.env);
     } catch {
       return "unavailable";
     }
@@ -83,7 +96,16 @@ export class AstraScope {
     )
       return "pending";
     this.active.add(id);
-    void this.evaluate(api, repo, item, base, key, id, now)
+    void this.evaluate(
+      api,
+      repo,
+      item,
+      base,
+      id,
+      now,
+      strong ? canEscalate : current,
+      strong ? first.evidence : null,
+    )
       .catch(() => console.warn("Astra scope storage failed", repo, item.pr))
       .finally(() => {
         this.active.delete(id);
@@ -96,18 +118,21 @@ export class AstraScope {
     repo: string,
     item: Item,
     base: string,
-    key: string,
     id: string,
     now: number,
+    current: (() => boolean) | undefined,
+    priorEvidence: string | null,
   ) {
-    let verdict: ScopeResult = "unavailable";
+    let verdict: ScopeResult | "uncertain" = "unavailable";
     let evidenceHash: string | null = null;
     let phase = "pending";
     try {
       const source = await fromGitHub(api, repo, base, item);
       const { evidence, sha256 } = prepareReview(source);
       evidenceHash = sha256;
-      if (this.stopped(repo)) return;
+      const strong = priorEvidence !== null;
+      if (strong && priorEvidence !== sha256) return;
+      if (this.stopped(repo) || (current && !current())) return;
       // Once the paid call starts, an ambiguous failure must not trigger more
       // calls for this revision on each poll.
       if (
@@ -119,26 +144,27 @@ export class AstraScope {
         return;
       phase = "sent";
       verdict = "manual";
-      const { text } = await createOpenAIResponse({
-        request: this.request,
-        apiKey: key,
-        model: "gpt-6.3-astra",
+      if (strong)
+        console.log("Loop scope escalation", repo, "#" + item.pr, item.head_sha.slice(0, 7));
+      const { text } = await loopOpinion(repo, this.env, this.request, strong, {
         instructions,
         input: evidence,
-        maxOutputTokens: 4096,
+        maxOutputTokens: strong ? 8192 : 4096,
         schemaName: "pr_scope",
         schema,
       });
       const result = JSON.parse(text);
       if (
-        result &&
-        Object.keys(result).length === 2 &&
-        ["allow", "manual", "uncertain"].includes(result.verdict) &&
-        typeof result.reason === "string" &&
-        result.reason.trim() &&
-        result.reason.length <= 2000
+        !result ||
+        Object.keys(result).length !== 2 ||
+        !["allow", "manual", "uncertain"].includes(result.verdict) ||
+        typeof result.reason !== "string" ||
+        !result.reason.trim() ||
+        result.reason.length > 2000
       )
-        verdict = result.verdict === "allow" ? "allow" : "manual";
+        return;
+      if (result.verdict === "allow") verdict = "allow";
+      if (!strong && result.verdict === "uncertain") verdict = "uncertain";
     } catch {
       // Never expose model output, GitHub content or credentials in the logs.
     } finally {

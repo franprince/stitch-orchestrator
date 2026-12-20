@@ -312,6 +312,7 @@ test("the Manual filter excludes an automated orchestrator Loop PR waiting for r
   const calls: string[] = [];
   panel.codex.client = (n) => async (path, method) => {
     expect(n).toBe(95);
+    if (path === "branches/develop") return { commit: { sha: sha(100) } };
     if (path === "pulls/95")
       return {
         number: n,

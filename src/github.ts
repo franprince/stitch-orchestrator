@@ -67,6 +67,7 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   const pull = "pulls/" + pr;
   const reads = [
     pull,
+    "branches/develop",
     comments + "?per_page=100",
     pull + "/reviews?per_page=100",
     pull + "/comments?per_page=100",
@@ -90,6 +91,15 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
       return api(comments, "POST", { body: codexCommand });
     throw Error("Invalid orchestrator review operation");
   };
+}
+
+// GitHub merges the PR's base into its source branch, never a force update.
+export async function refreshOrchestratorPR(pr: number, sha: string, request = fetch) {
+  if (!Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/.test(sha))
+    throw Error("Invalid refresh target");
+  return repository(ownRepo, request)("pulls/" + pr + "/update-branch", "PUT", {
+    expected_head_sha: sha,
+  });
 }
 
 // Separate from the review client. GitHub enforces the expected head atomically.
