@@ -65,6 +65,30 @@ function createLoopPanel() {
     );
   const status = (message, ...extra) =>
     $("loop-list").replaceChildren(div("empty", icon("loops"), message, ...extra));
+  function isInside(container, node) {
+    if (!container || !node) return false;
+    if (typeof container.contains === "function") return container.contains(node);
+    let cur = node;
+    while (cur) {
+      if (cur === container) return true;
+      cur = cur._parent || cur.parentElement || null;
+    }
+    return false;
+  }
+  function withFocusPreserved(container, render) {
+    const active = document.activeElement;
+    const dialogOpen = !!document.querySelector("dialog[open]");
+    const target = !dialogOpen && isInside(container, active) ? captureFocusTarget(active) : null;
+    const result = render();
+    if (
+      target &&
+      !document.querySelector("dialog[open]") &&
+      !isFocusableCandidate(target.element)
+    ) {
+      restoreFocusTarget(target, { root: $("loop-panel") });
+    }
+    return result;
+  }
 
   function reset({ reload = false } = {}) {
     if (reload && !saving) {
@@ -444,49 +468,70 @@ function createLoopPanel() {
     showDetail(title, submitForm(action, action + ":" + rows.length, [hint, list], title));
   }
 
-  function selection() {
-    const target = $("loop-selection");
-    target.hidden = !picks.size;
-    let hiddenCount = 0;
-    for (const key of picks.keys()) if (!visibleKeys.has(key)) hiddenCount++;
-    const start = "Iniciar selección (" + picks.size + ")";
-    const clear = button(
-      "text-link",
-      "Limpiar selección",
-      () => {
-        picks.clear();
-        display();
-      },
-      "Limpiar selección",
-    );
-    const left = hiddenCount
-      ? div(
-          "loop-selection-meta flex",
-          span(
-            "loop-selection-summary",
-            (picks.size === 1 ? "1 seleccionada" : picks.size + " seleccionadas") +
-              " (" +
-              (hiddenCount === 1 ? "1 oculta por filtro" : hiddenCount + " ocultas por filtro") +
-              ")",
-          ),
-          clear,
-        )
-      : clear;
-    target.replaceChildren(
-      left,
-      button("btn primary", start, () => confirm([...picks.values()]), icon("play"), start),
-    );
+  function selection({ preserveFocus = true } = {}) {
+    const render = () => {
+      const target = $("loop-selection");
+      target.hidden = !picks.size;
+      let hiddenCount = 0;
+      for (const key of picks.keys()) if (!visibleKeys.has(key)) hiddenCount++;
+      const start = "Iniciar selección (" + picks.size + ")";
+      const clear = button(
+        "text-link",
+        "Limpiar selección",
+        () => {
+          picks.clear();
+          display();
+        },
+        "Limpiar selección",
+      );
+      clear.dataset.focusKey = "loop-selection-clear";
+      clear.dataset.focusFallback = "loop-selection-bulk,loop-search";
+      const startBtn = button(
+        "btn primary",
+        start,
+        () => confirm([...picks.values()]),
+        icon("play"),
+        start,
+      );
+      startBtn.disabled = !!error;
+      startBtn.dataset.focusKey = "loop-selection-start";
+      startBtn.dataset.focusFallback = "loop-selection-bulk,loop-search";
+      const left = hiddenCount
+        ? div(
+            "loop-selection-meta flex",
+            span(
+              "loop-selection-summary",
+              (picks.size === 1 ? "1 seleccionada" : picks.size + " seleccionadas") +
+                " (" +
+                (hiddenCount === 1 ? "1 oculta por filtro" : hiddenCount + " ocultas por filtro") +
+                ")",
+            ),
+            clear,
+          )
+        : clear;
+      target.replaceChildren(left, startBtn);
+    };
+    if (preserveFocus) withFocusPreserved($("loop-selection"), render);
+    else render();
   }
 
   function row({ p, t, options }) {
     const line = div("loop-row");
     const pending = !!options;
     const name = pending ? t.problem : t.title;
+    const rowId = t.key || p.repo + ":" + (t.id || t.title);
     const show = () => (pending ? confirm([{ p, options, selected: t }]) : taskDetail(p, t));
     const title = button("loop-name", name, show, name);
+    title.dataset.focusKey = "loop-row:" + rowId;
+    title.dataset.focusFallback = "loop-search";
     if (pending) {
-      const pick = Object.assign(el("input"), { type: "checkbox", checked: picks.has(t.key) });
+      const pick = Object.assign(el("input"), {
+        type: "checkbox",
+        checked: picks.has(t.key) || (!!error && options.some((o) => picks.has(o.key))),
+      });
       pick.setAttribute("aria-label", "Seleccionar " + name);
+      pick.dataset.focusKey = "loop-pick:" + rowId;
+      pick.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
       pick.disabled = title.disabled = !p.ready || !!error;
       pick.onchange = () => {
         if (pick.checked && picks.size >= 50) {
@@ -517,18 +562,19 @@ function createLoopPanel() {
       if (!error) info.append(recommendation(p, t));
       const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
       start.disabled = title.disabled;
+      start.dataset.focusKey = "loop-start:" + rowId;
+      start.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
       line.append(info, badge(risk[t.risk] || ["Sin evaluar", "muted"]), start);
     } else {
       const more = button("quiet", "Detalles de " + name, show, icon("next"));
-      line.append(
-        info,
-        badge(state(t)),
-        div(
-          "loop-result flex",
-          t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : time(t.updated),
-          more,
-        ),
-      );
+      more.dataset.focusKey = "loop-detail:" + rowId;
+      more.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+      const prLink = t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : null;
+      if (prLink) {
+        prLink.dataset.focusKey = "loop-pr:" + rowId;
+        prLink.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+      }
+      line.append(info, badge(state(t)), div("loop-result flex", prLink || time(t.updated), more));
     }
     return line;
   }
@@ -599,18 +645,20 @@ function createLoopPanel() {
         el("strong", "", count),
       );
       b.setAttribute("aria-pressed", String(key === verdict));
+      b.dataset.focusKey = "loop-verdict:" + (key || "all");
+      b.dataset.focusFallback = "loop-verdict:all,loop-search";
       filters.append(b);
     }
-    $("loop-advisor").replaceChildren(
-      button(
-        "loop-help flex",
-        "Cómo funciona el asesor de tareas",
-        advisorHelp,
-        "Asesor de tareas",
-        icon("info"),
-      ),
-      filters,
+    const help = button(
+      "loop-help flex",
+      "Cómo funciona el asesor de tareas",
+      advisorHelp,
+      "Asesor de tareas",
+      icon("info"),
     );
+    help.dataset.focusKey = "loop-advisor-help";
+    help.dataset.focusFallback = "loop-tab:0,loop-search";
+    $("loop-advisor").replaceChildren(help, filters);
     return verdict ? items.filter(({ t }) => t.advice.verdict === verdict) : items;
   }
 
@@ -621,6 +669,8 @@ function createLoopPanel() {
     const entry = (key, name, caption) => {
       const b = button("loop-option flex", "", () => choose(key), span("", name), caption);
       b.setAttribute("aria-pressed", String(key === loop));
+      b.dataset.focusKey = "loop-group:" + (key || "all");
+      b.dataset.focusFallback = "loop-group:all";
       return b;
     };
     select.replaceChildren(new Option(all, ""));
@@ -646,6 +696,8 @@ function createLoopPanel() {
         span("", p.repo),
         icon("down"),
       );
+      header.dataset.focusKey = "loop-project:" + p.repo;
+      header.dataset.focusFallback = "loop-group:all";
       group.append(header);
       group.open = active || projects.length === 1 || expanded.has(key);
       group.ontoggle = () => {
@@ -675,172 +727,191 @@ function createLoopPanel() {
   const expanded = new Set();
   function display() {
     if (location.hash !== "#loops") return;
-    $("loop-settings").disabled = !board || !!error;
-    $("refresh").title = "Actualizar loops";
-    $("stamp").textContent = "Consultando Stitch…";
-    if (!data.loopRepos.length || (!board && error)) {
-      $("stamp").textContent = "Actualizar";
-      return status(error || "No hay una conexión a Stitch configurada.");
-    }
-    if (!board) {
-      status("Cargando los loops…");
-      void load().then(display);
-      return;
-    }
-    const projects = board.projects.filter(selectedRepo);
-    const activeProjects = projects.filter((p) => !p.paused);
-    const hasGithubMeta = activeProjects.some(
-      (p) => p.githubAt !== undefined || p.githubStale !== undefined || p.githubError,
-    );
-    const githubIssue = (p) => !p.paused && !!(p.githubStale || p.githubError);
-    const at = Math.min(...projects.map((p) => p.at));
-    let stamp = !projects.length
-      ? "Loops desactivados"
-      : at
-        ? "Stitch actualizado " + ago(at)
-        : "Esperando sincronización";
-    if (projects.length && hasGithubMeta) {
-      const githubAt = Math.min(...activeProjects.map((p) => p.githubAt || 0));
-      const githubNote = activeProjects.some((p) => p.githubError)
-        ? "GitHub con error"
-        : activeProjects.some((p) => p.githubStale)
-          ? githubAt
-            ? "GitHub desactualizado (" + ago(githubAt) + ")"
-            : "GitHub sin sincronizar"
-          : githubAt
-            ? "GitHub actualizado " + ago(githubAt)
-            : "";
-      if (githubNote) stamp += " · " + githubNote;
-    }
-    $("stamp").textContent = stamp;
-    $("refresh").classList.toggle(
-      "stale-sync",
-      !!error || projects.some((p) => p.error || githubIssue(p)),
-    );
-    const queued = board.projects.reduce(
-      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
-      0,
-    );
-    data.loopCapacity = {
-      limit: board.limit,
-      revision: board.revision,
-      active: board.active,
-      pending: queued,
-    };
-    $("loop-capacity").textContent =
-      board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
-    catalog(projects);
-    const alerts = [];
-    for (const p of projects) {
-      if (p.paused) {
-        alerts.push(p.repo + " · En pausa");
-        continue;
+    withFocusPreserved($("loop-panel"), () => {
+      $("loop-settings").disabled = !board || !!error;
+      $("refresh").title = "Actualizar loops";
+      $("stamp").textContent = "Consultando Stitch…";
+      if (!data.loopRepos.length || (!board && error)) {
+        $("stamp").textContent = "Actualizar";
+        if (!board && error && data.loopRepos.length) {
+          const retry = button(
+            "btn",
+            "Reintentar",
+            () => void refresh(),
+            icon("refresh"),
+            "Reintentar",
+          );
+          retry.dataset.focusKey = "loop-retry";
+          retry.dataset.focusFallback = "loop-tab:0,loop-search,refresh";
+          return status(error, div("empty-actions flex", retry));
+        }
+        return status(error || "No hay una conexión a Stitch configurada.");
       }
-      if (p.error) alerts.push(p.repo + " · " + p.error);
-      if (p.githubError) {
-        const detail =
-          p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
-        alerts.push(p.repo + " · Error de sincronización de GitHub" + detail);
-      } else if (p.githubStale) {
-        alerts.push(
-          p.repo +
-            " · " +
-            (p.githubAt
-              ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
-              : "GitHub sin sincronizar"),
-        );
+      if (!board) {
+        status("Cargando los loops…");
+        void load().then(display);
+        return;
       }
-    }
-    if (error) alerts.unshift(error);
-    $("loop-alerts").replaceChildren(...alerts.map((s) => el("p", "", s)));
-    const groups = new Map();
-    const lists = [[], [], []],
-      archived = [];
-    const matchesLoop = (p, x) => !loop || goals(p, x).some((g) => p.repo + "/" + g.id === loop);
-    for (const p of projects) {
-      for (const s of p.solutions) {
-        if (!matchesLoop(p, s)) continue;
-        const id = p.repo + "/" + s.insights.join("/");
-        if (!groups.has(id)) groups.set(id, { p, options: [] });
-        groups.get(id).options.push(s);
+      const projects = board.projects.filter(selectedRepo);
+      const activeProjects = projects.filter((p) => !p.paused);
+      const hasGithubMeta = activeProjects.some(
+        (p) => p.githubAt !== undefined || p.githubStale !== undefined || p.githubError,
+      );
+      const githubIssue = (p) => !p.paused && !!(p.githubStale || p.githubError);
+      const at = Math.min(...projects.map((p) => p.at));
+      let stamp = !projects.length
+        ? "Loops desactivados"
+        : at
+          ? "Stitch actualizado " + ago(at)
+          : "Esperando sincronización";
+      if (projects.length && hasGithubMeta) {
+        const githubAt = Math.min(...activeProjects.map((p) => p.githubAt || 0));
+        const githubNote = activeProjects.some((p) => p.githubError)
+          ? "GitHub con error"
+          : activeProjects.some((p) => p.githubStale)
+            ? githubAt
+              ? "GitHub desactualizado (" + ago(githubAt) + ")"
+              : "GitHub sin sincronizar"
+            : githubAt
+              ? "GitHub actualizado " + ago(githubAt)
+              : "";
+        if (githubNote) stamp += " · " + githubNote;
       }
-      for (const t of p.tasks)
-        if (matchesLoop(p, t)) (t.archived ? archived : lists[terminal(t) ? 2 : 1]).push({ p, t });
-    }
-    for (const group of groups.values()) {
-      group.options.sort((a, b) => adviceOrder(a, b) || (a.rank ?? 999) - (b.rank ?? 999));
-      group.t = group.options[0];
-      lists[0].push(group);
-    }
-    for (const k of picks.keys()) {
-      const group = lists[0].find((x) => x.t.key === k && x.p.ready);
-      if (!group || error || group.t.advice.verdict !== picks.get(k).selected.advice.verdict)
-        picks.delete(k);
-      else picks.set(k, { ...group, selected: group.t });
-    }
-    const pending = projects.some((p) => !p.at && !p.error && !p.paused);
-    if (pending) {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (location.hash === "#loops" && !document.hidden) void refresh();
-      }, 4000);
-    }
-    if (tab === undefined && !pending) tab = lists[0].length ? 0 : lists[1].length ? 1 : 2;
-    const index = tab ?? 0;
-    $("loop-tabs").replaceChildren(
-      ...tabs.map((name, i) => {
-        const b = button(
-          "",
-          "",
-          () => {
-            tab = i;
-            page = 0;
-            verdict = "";
-            archive = false;
-            picks.clear();
-            display();
-          },
-          name,
-          span("", lists[i].length),
-        );
-        b.setAttribute("aria-pressed", String(index === i));
-        return b;
-      }),
-    );
-    const rawQuery = $("loop-search").value;
-    $("loop-search-clear").hidden = !rawQuery;
-    const query = rawQuery.trim().toLowerCase();
-    const matches = (index === 2 && archive ? archived : lists[index]).filter(
-      ({ p, t, options }) =>
-        !query ||
-        [
-          p.repo,
-          description(p, t),
-          t.problem,
-          t.title,
-          t.pr && "#" + t.pr,
-          ...(!error && t.advice
-            ? [verdicts[t.advice.verdict]?.[0], t.advice.reason, t.advice.pr && "#" + t.advice.pr]
-            : []),
-          ...(options?.map((s) => s.title) || [state(t)[0]]),
-        ]
-          .join(" ")
-          .toLowerCase()
-          .includes(query),
-    );
-    $("loop-advisor").hidden = index !== 0 || !lists[0].length || !!error;
-    const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
-    items.sort((a, b) => (index === 0 && adviceOrder(a.t, b.t)) || b.t.updated - a.t.updated);
-    const history = $("loop-history");
-    history.hidden = index !== 2;
-    if (index === 2) {
-      const toggle = archive ? "Volver al historial" : "Archivadas (" + archived.length + ")";
-      const eligible = items.filter((x) => x.t.archiveKey).slice(0, 50);
-      const action = (archive ? "Restaurar" : "Archivar") + " (" + eligible.length + ")";
-      const act = button("text-link", action, () => clean(eligible, archive), action);
-      act.disabled = !eligible.length || !!error;
-      history.replaceChildren(
-        button(
+      $("stamp").textContent = stamp;
+      $("refresh").classList.toggle(
+        "stale-sync",
+        !!error || projects.some((p) => p.error || githubIssue(p)),
+      );
+      const queued = board.projects.reduce(
+        (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
+        0,
+      );
+      data.loopCapacity = {
+        limit: board.limit,
+        revision: board.revision,
+        active: board.active,
+        pending: queued,
+      };
+      $("loop-capacity").textContent =
+        board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
+      catalog(projects);
+      const alerts = [];
+      for (const p of projects) {
+        if (p.paused) {
+          alerts.push(p.repo + " · En pausa");
+          continue;
+        }
+        if (p.error) alerts.push(p.repo + " · " + p.error);
+        if (p.githubError) {
+          const detail =
+            p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
+          alerts.push(p.repo + " · Error de sincronización de GitHub" + detail);
+        } else if (p.githubStale) {
+          alerts.push(
+            p.repo +
+              " · " +
+              (p.githubAt
+                ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
+                : "GitHub sin sincronizar"),
+          );
+        }
+      }
+      if (error) alerts.unshift(error);
+      $("loop-alerts").replaceChildren(...alerts.map((s) => el("p", "", s)));
+      const groups = new Map();
+      const lists = [[], [], []],
+        archived = [];
+      const matchesLoop = (p, x) => !loop || goals(p, x).some((g) => p.repo + "/" + g.id === loop);
+      for (const p of projects) {
+        for (const s of p.solutions) {
+          if (!matchesLoop(p, s)) continue;
+          const id = p.repo + "/" + s.insights.join("/");
+          if (!groups.has(id)) groups.set(id, { p, options: [] });
+          groups.get(id).options.push(s);
+        }
+        for (const t of p.tasks)
+          if (matchesLoop(p, t))
+            (t.archived ? archived : lists[terminal(t) ? 2 : 1]).push({ p, t });
+      }
+      for (const group of groups.values()) {
+        group.options.sort((a, b) => adviceOrder(a, b) || (a.rank ?? 999) - (b.rank ?? 999));
+        group.t = group.options[0];
+        lists[0].push(group);
+      }
+      if (!error) {
+        for (const k of picks.keys()) {
+          const group = lists[0].find((x) => x.t.key === k && x.p.ready);
+          if (!group || group.t.advice.verdict !== picks.get(k).selected.advice.verdict)
+            picks.delete(k);
+          else picks.set(k, { ...group, selected: group.t });
+        }
+      }
+      const pending = projects.some((p) => !p.at && !p.error && !p.paused);
+      if (pending) {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (location.hash === "#loops" && !document.hidden) void refresh();
+        }, 4000);
+      }
+      if (tab === undefined && !pending) tab = lists[0].length ? 0 : lists[1].length ? 1 : 2;
+      const index = tab ?? 0;
+      $("loop-tabs").replaceChildren(
+        ...tabs.map((name, i) => {
+          const b = button(
+            "",
+            "",
+            () => {
+              tab = i;
+              page = 0;
+              verdict = "";
+              archive = false;
+              picks.clear();
+              display();
+            },
+            name,
+            span("", lists[i].length),
+          );
+          b.setAttribute("aria-pressed", String(index === i));
+          b.dataset.focusKey = "loop-tab:" + i;
+          b.dataset.focusFallback = "loop-tab:0";
+          return b;
+        }),
+      );
+      const rawQuery = $("loop-search").value;
+      $("loop-search-clear").hidden = !rawQuery;
+      const query = rawQuery.trim().toLowerCase();
+      const matches = (index === 2 && archive ? archived : lists[index]).filter(
+        ({ p, t, options }) =>
+          !query ||
+          [
+            p.repo,
+            description(p, t),
+            t.problem,
+            t.title,
+            t.pr && "#" + t.pr,
+            ...(!error && t.advice
+              ? [verdicts[t.advice.verdict]?.[0], t.advice.reason, t.advice.pr && "#" + t.advice.pr]
+              : []),
+            ...(options?.map((s) => s.title) || [state(t)[0]]),
+          ]
+            .join(" ")
+            .toLowerCase()
+            .includes(query),
+      );
+      $("loop-advisor").hidden = index !== 0 || !lists[0].length || !!error;
+      const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
+      items.sort((a, b) => (index === 0 && adviceOrder(a.t, b.t)) || b.t.updated - a.t.updated);
+      const history = $("loop-history");
+      history.hidden = index !== 2;
+      if (index === 2) {
+        const toggle = archive ? "Volver al historial" : "Archivadas (" + archived.length + ")";
+        const eligible = items.filter((x) => x.t.archiveKey).slice(0, 50);
+        const action = (archive ? "Restaurar" : "Archivar") + " (" + eligible.length + ")";
+        const act = button("text-link", action, () => clean(eligible, archive), action);
+        act.disabled = !eligible.length || !!error;
+        act.dataset.focusKey = "loop-history-action";
+        act.dataset.focusFallback = "loop-history-toggle,loop-tab:2";
+        const toggleBtn = button(
           "text-link",
           toggle,
           () => {
@@ -849,26 +920,24 @@ function createLoopPanel() {
             display();
           },
           toggle,
-        ),
-        act,
-      );
-    }
-    visibleKeys = new Set(items.map((x) => x.t.key));
-    selection();
-    const selectable = items.filter((r) => r.p.ready && r.options && !error);
-    if (!picks.size && selectable.length > 1) {
-      const suggested = selectable.filter((r) => r.t.advice.verdict === "suggest");
-      let batch = selectable.slice(0, 50);
-      let label = selectable.length > 50 ? "Seleccionar 50" : "Seleccionar todas";
-      if (!verdict && suggested.length < selectable.length) {
-        batch = suggested.slice(0, 50);
-        label = "Seleccionar sugeridas (" + batch.length + ")";
+        );
+        toggleBtn.dataset.focusKey = "loop-history-toggle";
+        toggleBtn.dataset.focusFallback = "loop-tab:2";
+        history.replaceChildren(toggleBtn, act);
       }
-      if (batch.length) {
-        $("loop-selection").hidden = false;
-        $("loop-selection").replaceChildren(
-          span("", "Una solución por sugerencia"),
-          button(
+      visibleKeys = new Set(items.map((x) => x.t.key));
+      selection({ preserveFocus: false });
+      const selectable = items.filter((r) => r.p.ready && r.options && !error);
+      if (!picks.size && selectable.length > 1) {
+        const suggested = selectable.filter((r) => r.t.advice.verdict === "suggest");
+        let batch = selectable.slice(0, 50);
+        let label = selectable.length > 50 ? "Seleccionar 50" : "Seleccionar todas";
+        if (!verdict && suggested.length < selectable.length) {
+          batch = suggested.slice(0, 50);
+          label = "Seleccionar sugeridas (" + batch.length + ")";
+        }
+        if (batch.length) {
+          const bulkBtn = button(
             "text-link",
             label,
             () => {
@@ -876,55 +945,76 @@ function createLoopPanel() {
               display();
             },
             label,
-          ),
-        );
+          );
+          bulkBtn.dataset.focusKey = "loop-selection-bulk";
+          bulkBtn.dataset.focusFallback = "loop-selection-start,loop-search";
+          $("loop-selection").hidden = false;
+          $("loop-selection").replaceChildren(span("", "Una solución por sugerencia"), bulkBtn);
+        }
       }
-    }
-    const pages = Math.max(1, Math.ceil(items.length / size));
-    page = Math.min(page, pages - 1);
-    $("loop-count").textContent =
-      items.length +
-      (index === 0
-        ? items.length === 1
-          ? " sugerencia"
-          : " sugerencias"
-        : items.length === 1
-          ? " tarea"
-          : " tareas");
-    $("loop-page").textContent = page + 1 + " de " + pages;
-    $("loop-prev").disabled = page === 0;
-    $("loop-next").disabled = page + 1 >= pages;
-    if (!projects.length)
-      return status("Este proyecto no tiene un espacio de trabajo de Stitch configurado.");
-    if (!items.length) {
-      const actions = [];
-      if (!pending && query)
-        actions.push(
-          button(
+      const pages = Math.max(1, Math.ceil(items.length / size));
+      page = Math.min(page, pages - 1);
+      $("loop-count").textContent =
+        items.length +
+        (index === 0
+          ? items.length === 1
+            ? " sugerencia"
+            : " sugerencias"
+          : items.length === 1
+            ? " tarea"
+            : " tareas");
+      $("loop-page").textContent = page + 1 + " de " + pages;
+      $("loop-prev").disabled = page === 0;
+      $("loop-next").disabled = page + 1 >= pages;
+      if (!projects.length)
+        return status("Este proyecto no tiene un espacio de trabajo de Stitch configurado.");
+      if (!items.length) {
+        const actions = [];
+        if (!pending && query) {
+          const clearSearch = button(
             "text-link",
             "Limpiar búsqueda",
             () => $("loop-search-clear").click(),
             "Limpiar búsqueda",
-          ),
+          );
+          clearSearch.dataset.focusKey = "loop-clear-search";
+          clearSearch.dataset.focusFallback = "loop-search";
+          actions.push(clearSearch);
+        }
+        if (!pending && index === 0 && verdict) {
+          const clearVerdict = button(
+            "text-link",
+            "Mostrar todas las recomendaciones",
+            () => {
+              verdict = "";
+              page = 0;
+              display();
+            },
+            "Mostrar todas",
+          );
+          clearVerdict.dataset.focusKey = "loop-clear-verdict";
+          clearVerdict.dataset.focusFallback = "loop-verdict:all,loop-search";
+          actions.push(clearVerdict);
+        }
+        return status(
+          pending
+            ? "Sincronizando los proyectos…"
+            : query && !(index === 0 && verdict)
+              ? "No hay resultados para esta búsqueda."
+              : query || (index === 0 && verdict)
+                ? "No hay resultados para estos filtros."
+                : archive && index === 2
+                  ? "No hay tareas archivadas."
+                  : [
+                      "No hay sugerencias con soluciones pendientes.",
+                      "No hay tareas en curso.",
+                      "Todavía no hay tareas finalizadas.",
+                    ][index],
+          ...(actions.length ? [div("empty-actions flex", ...actions)] : []),
         );
-      return status(
-        pending
-          ? "Sincronizando los proyectos…"
-          : query && !(index === 0 && verdict)
-            ? "No hay resultados para esta búsqueda."
-            : query || (index === 0 && verdict)
-              ? "No hay resultados para estos filtros."
-              : archive && index === 2
-                ? "No hay tareas archivadas."
-                : [
-                    "No hay sugerencias con soluciones pendientes.",
-                    "No hay tareas en curso.",
-                    "Todavía no hay tareas finalizadas.",
-                  ][index],
-        ...(actions.length ? [div("empty-actions flex", ...actions)] : []),
-      );
-    }
-    $("loop-list").replaceChildren(...items.slice(page * size, page * size + size).map(row));
+      }
+      $("loop-list").replaceChildren(...items.slice(page * size, page * size + size).map(row));
+    });
   }
   $("loop-select").onchange = (e) => choose(e.target.value);
   $("loop-search").oninput = () => {
