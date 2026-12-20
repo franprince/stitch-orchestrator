@@ -3890,6 +3890,286 @@ test("panel.css pins .dialog-actions and .selector-panel .selector-actions as st
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
 
+test("panel.css styles .selector-feedback as a full-width sticky footer row that collapses without display:none", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*flex:\s*0 0 100%;/s);
+  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*margin:\s*0;/s);
+  const emptyRule = css.match(/\.selector-panel \.selector-feedback:empty\s*\{([^}]*)\}/s);
+  expect(emptyRule).not.toBeNull();
+  expect(emptyRule?.[1]).not.toMatch(/display:\s*none/i);
+  expect(css).toMatch(
+    /\.selector-panel \.selector-feedback:not\(:empty\)\s*\{[^}]*background:\s*var\(--inset\);/s,
+  );
+});
+
+test("selectorDetail renders .selector-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
+  type FakeNode = {
+    tag: string;
+    className: string;
+    textContent: string;
+    type: string;
+    name: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    hidden: boolean;
+    isConnected: boolean;
+    children: (FakeNode | string)[];
+    options: { text: string; value: string; disabled: boolean }[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    oninput?: () => void;
+    onsubmit?: (event: {
+      preventDefault: () => void;
+      submitter?: { value: string };
+    }) => Promise<void>;
+    classList: {
+      toggle: (cls: string, force?: boolean) => boolean;
+      contains: (cls: string) => boolean;
+    };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    add: (opt: { text: string; value: string; disabled: boolean }) => void;
+    append: (...nodes: (FakeNode | string)[]) => void;
+    replaceChildren: (...nodes: (FakeNode | string)[]) => void;
+    querySelector: (sel: string) => FakeNode | null;
+    readonly selectedOptions: { text: string; value: string; disabled: boolean }[];
+    readonly elements: FakeNode[];
+  };
+
+  function makeNode(tag: string, cls = "", ...kids: (FakeNode | string)[]): FakeNode {
+    const node: FakeNode = {
+      tag,
+      className: cls,
+      textContent: "",
+      type: "",
+      name: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      children: [],
+      options: [],
+      attrs: new Map(),
+      classList: {
+        toggle(c: string, force?: boolean) {
+          const list = node.className.split(/\s+/).filter(Boolean);
+          const has = list.includes(c);
+          const next = force ?? !has;
+          if (next && !has) list.push(c);
+          if (!next && has) list.splice(list.indexOf(c), 1);
+          node.className = list.join(" ");
+          return next;
+        },
+        contains(c: string) {
+          return node.className.split(/\s+/).includes(c);
+        },
+      },
+      setAttribute(k: string, v: string) {
+        node.attrs.set(k, v);
+      },
+      getAttribute(k: string) {
+        return node.attrs.get(k) ?? null;
+      },
+      add(opt) {
+        if (!node.options.length && !node.value) node.value = opt.value;
+        node.options.push(opt);
+      },
+      append(...items) {
+        for (const item of items) {
+          if (typeof item === "string") {
+            node.textContent += item;
+          } else if (item) {
+            node.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.textContent = "";
+        node.append(...items);
+      },
+      querySelector(sel: string) {
+        const clsName = sel.startsWith(".") ? sel.slice(1) : sel;
+        const find = (cur: FakeNode): FakeNode | null => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (child.className.split(/\s+/).includes(clsName)) return child;
+            const found = find(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        return find(node);
+      },
+      get selectedOptions() {
+        const match = node.options.find((o) => o.value === node.value);
+        return match ? [match] : [];
+      },
+      get elements() {
+        const out: FakeNode[] = [];
+        const visit = (cur: FakeNode) => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (["input", "select", "button"].includes(child.tag)) out.push(child);
+            visit(child);
+          }
+        };
+        visit(node);
+        return out;
+      },
+    };
+    node.append(...kids);
+    return node;
+  }
+
+  class FakeOption {
+    disabled = false;
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  class FakeFormData {
+    private pairs: [string, string][];
+    constructor(form: FakeNode) {
+      this.pairs = form.elements
+        .filter((f) => f.name && !f.disabled && (f.type !== "checkbox" || f.checked))
+        .map((f) => [f.name, f.value]);
+    }
+    [Symbol.iterator]() {
+      return this.pairs[Symbol.iterator]();
+    }
+  }
+
+  let shownSection: FakeNode | null = null;
+  let nextPostResult: () => Promise<Record<string, unknown>> = async () => ({
+    ok: true,
+    data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
+  });
+
+  const selectorItem = {
+    repo,
+    mode: "github",
+    revision: 1,
+    models: ["haiku", "codex", "sonnet", "opus"],
+    integrations: ["sonnet", "opus"],
+    bounds: { lines: 5000, files: 200 },
+    defaults: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+    settings: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+  };
+
+  const { selectorDetail } = new Function(
+    "data",
+    "reviewModels",
+    "$",
+    "el",
+    "div",
+    "button",
+    "healthDetail",
+    "showDetail",
+    "postForm",
+    "Option",
+    "FormData",
+    `${selectorSource}
+    return { selectorDetail };`,
+  )(
+    { selectors: [structuredClone(selectorItem)] },
+    { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
+    () => ({ value: repo }),
+    (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls: string, _title: string, onclick: () => void, label: string) => {
+      const btn = makeNode("button", cls, label);
+      btn.onclick = onclick;
+      return btn;
+    },
+    () => {},
+    (_title: string, section: FakeNode) => {
+      shownSection = section;
+    },
+    async () => nextPostResult(),
+    FakeOption,
+    FakeFormData,
+  );
+
+  selectorDetail();
+  expect(shownSection).not.toBeNull();
+  const root = shownSection!;
+  const getForm = () => root.children[2] as FakeNode;
+  const getActions = () => root.querySelector(".selector-actions")!;
+  const getFeedback = () => root.querySelector(".selector-feedback")!;
+
+  // Feedback is the first child inside .selector-actions (before reset, preview, save) with role="status".
+  const actions = getActions();
+  const feedback = getFeedback();
+  expect(actions.children[0]).toBe(feedback);
+  expect(actions.children.length).toBe(4);
+  expect(feedback.getAttribute("role")).toBe("status");
+  expect(feedback.textContent).toBe("");
+
+  // Preview state writes simulation summary into .selector-feedback inside .selector-actions.
+  const form = getForm().children[0] as FakeNode;
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "preview" } });
+  expect(actions.children[0]).toBe(feedback);
+  expect(feedback.textContent).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
+  expect(feedback.classList.contains("orange")).toBeFalse();
+
+  // Stale 409 error writes orange error message inside .selector-actions.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(feedback.textContent).toContain("La configuración cambió");
+  expect(feedback.classList.contains("orange")).toBeTrue();
+
+  // Validation 400 error writes orange error message inside .selector-actions.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 400 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(feedback.textContent).toContain("Revisá los modelos y los umbrales disponibles");
+  expect(feedback.classList.contains("orange")).toBeTrue();
+
+  // Save state re-renders the form and writes confirmation into the new .selector-actions .selector-feedback.
+  nextPostResult = async () => ({
+    ok: true,
+    data: {
+      result: "saved",
+      selector: { ...structuredClone(selectorItem), revision: 2 },
+    },
+  });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  const actionsAfterSave = getActions();
+  const feedbackAfterSave = getFeedback();
+  expect(actionsAfterSave).not.toBe(actions);
+  expect(actionsAfterSave.children[0]).toBe(feedbackAfterSave);
+  expect(feedbackAfterSave.getAttribute("role")).toBe("status");
+  expect(feedbackAfterSave.textContent).toBe(`Configuración guardada para ${repo}.`);
+  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+
+  // Updating form input clears feedback cleanly.
+  const formAfterSave = getForm().children[0] as FakeNode;
+  formAfterSave.oninput!();
+  expect(feedbackAfterSave.textContent).toBe("");
+  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+});
+
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
   const now = Date.now();
   const rows = Array.from({ length: 200 }, (_, i) => ({
