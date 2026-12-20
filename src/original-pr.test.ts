@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { integrationReady } from "./auto-recovery";
 import { actionsGate, checks, matchesRunPR, workflows } from "./ci";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { type API, GitHubError } from "./github";
 import type { Board } from "./loop-api";
 import { Loops } from "./loops";
@@ -280,14 +281,36 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     throw Error("Unexpected call " + path);
   };
   const boot = () =>
-    new Worker(
+    new (fromLoop ? Worker : ApprovedWorker)(
       q,
       () => api,
       (async (_: string, options: RequestInit) => {
-        calls.push(JSON.parse(JSON.parse(String(options.body)).text));
+        const body = JSON.parse(String(options.body));
+        if (body.text?.format?.name === "pr_scope") {
+          expect(JSON.parse(body.input).files[0].patch).toContain("+original");
+          return Response.json({
+            status: "completed",
+            model: body.model,
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({ verdict: "allow", reason: "style" }),
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        calls.push(JSON.parse(body.text));
         return Response.json({ claude_code_session_id: "cse_retry" });
       }) as unknown as typeof fetch,
       {
+        OPENAI_API_KEY: "test",
         NIHONGO_RENSHUU_ROUTINE_ID: "trig_sonnet",
         NIHONGO_RENSHUU_ROUTINE_TOKEN: "mock",
         NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
@@ -392,6 +415,12 @@ test("a Loop suggestion reaches review, fresh CI, merge and one Stitch notificat
   await worker.tick([repo]);
   expect(s.calls).toHaveLength(0);
   await loops.tick();
+  const evaluated = new Promise<void>((resolve) => {
+    worker.onWake = resolve;
+  });
+  await worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  await evaluated;
   await worker.tick([repo]);
   expect(s.calls[0].items).toEqual([{ pr: s.pr.number, head_sha: source }]);
   expect((await s.step()).reviewVerdict).toBe("ok");
