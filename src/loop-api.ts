@@ -19,6 +19,7 @@ export type Solution = {
 };
 export type LoopTask = {
   id: string;
+  automatic?: string;
   title: string;
   assessment?: string;
   state: string;
@@ -32,6 +33,7 @@ export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 export const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 export type Board = {
   workspace: string;
+  etags?: Map<string, string>;
   goals: Goal[];
   solutions: Solution[];
   tasks: LoopTask[];
@@ -40,14 +42,22 @@ export interface LoopAPI {
   read(repo: string): Promise<Board>;
   check(repo: string, board: Board, item: Solution): Promise<boolean>;
   start(repo: string, board: Board, item: Solution): Promise<LoopTask>;
+  dismiss?(repo: string, board: Board, insight: string, reason: string): Promise<void>;
 }
-export class Refused extends Error {}
+export class Refused extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
 export class WrongProject extends Error {}
 
 const root = "https://jules.googleapis.com/v2alpha/";
 const masks = {
   goals: "name,title,objective",
-  insights: "name,title,state,goals,updateTime",
+  insights: "name,title,state,goals,updateTime,etag",
   assessments:
     "name,insights,title,spec(summary),taskCreated,solutionSetInfo(recommendedRank),comparisonData(axes(risk(level),scope(level))),updateTime",
   tasks: "name,title,assessment,goals,insights,state,updateTime,artifacts(pullRequest(url))",
@@ -144,7 +154,7 @@ export class StitchLoops implements LoopAPI {
     private request: typeof fetch = fetch,
   ) {}
 
-  private async call(repo: string, path: string, body?: { assessment: string }) {
+  private async call(repo: string, path: string, body?: Record<string, string>) {
     if (this.stopped(repo)) throw Error("Paused");
     const res = await this.request(root + path, {
       headers: stitchHeaders(this.token),
@@ -154,7 +164,7 @@ export class StitchLoops implements LoopAPI {
       signal: AbortSignal.timeout(15000),
     });
     if (body && [400, 401, 403, 404, 422, 429].includes(res.status))
-      throw new Refused("Stitch " + res.status);
+      throw new Refused("Stitch " + res.status, res.status);
     if (!res.ok) throw Error("Stitch " + res.status);
     return res.json();
   }
@@ -283,7 +293,10 @@ export class StitchLoops implements LoopAPI {
       const item = solution(base, a, issues, goals);
       if (item && !item.insights.some((k) => taken.has(k))) solutions.push(item);
     }
-    return { workspace, goals, solutions, tasks };
+    const etags = new Map<string, string>();
+    for (const [key, issue] of issues)
+      if (typeof issue.etag === "string" && issue.etag) etags.set(key, issue.etag);
+    return { workspace, goals, solutions, tasks, etags };
   }
 
   async check(repo: string, board: Board, item: Solution) {
@@ -296,9 +309,22 @@ export class StitchLoops implements LoopAPI {
       ),
     ]);
     const map = new Map(issues.map((i) => [id(i.name, base + "/insights"), i]));
+    if (item.insights.some((k) => board.etags?.has(k) && board.etags.get(k) !== map.get(k)?.etag))
+      return false;
     if (solution(base, a, map, board.goals)?.key !== item.key) return false;
     const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
     return (await this.list(repo, base + "/", "tasks", filter)).length === 0;
+  }
+
+  async dismiss(repo: string, board: Board, insight: string, reason: string) {
+    const etag = board.etags?.get(insight);
+    if (!valid(insight) || !valid(board.workspace)) throw new WrongProject();
+    const name = "workspaces/" + board.workspace + "/insights/" + insight;
+    const result = await this.call(repo, name + ":dismiss", {
+      ...(etag && { etag }),
+      dismissReason: reason,
+    });
+    if (result.name !== name || result.state !== "DISMISSED") throw Error("Unconfirmed dismissal");
   }
 
   async start(repo: string, board: Board, item: Solution) {
