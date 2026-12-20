@@ -62,6 +62,12 @@ function matchesIfNoneMatch(header: string | null, etag: string): boolean {
 
 type Session = { expires: number; csrf: string };
 
+function isActiveDevelopRow(row: ReturnType<typeof classify>[number]): boolean {
+  return (
+    row.state === "OPEN" && !row.integrated && !row.draft && !row.rejected && row.base === "develop"
+  );
+}
+
 function parsePrTarget(form: URLSearchParams) {
   const repo = form.get("repo") ?? "";
   const pr = form.get("pr") ?? "";
@@ -163,14 +169,7 @@ export class Dashboard {
         batchRepoSet.has(row.repo),
     );
     const hasOpenCodexRow = classified.some(
-      (row) =>
-        row.state === "OPEN" &&
-        !row.integrated &&
-        !row.draft &&
-        !row.rejected &&
-        row.base === "develop" &&
-        row.repo === ownRepo &&
-        !row.codexReview,
+      (row) => isActiveDevelopRow(row) && row.repo === ownRepo && !row.codexReview,
     );
     const historyIndex = hasOpenBatchRow ? indexHistory(history) : undefined;
     const requestMap = hasOpenBatchRow ? this.worker.requests.allByKey() : undefined;
@@ -204,12 +203,7 @@ export class Dashboard {
       return { status: "ready", error: request?.error };
     };
     return classified.map((row) => {
-      const active =
-        row.state === "OPEN" &&
-        !row.integrated &&
-        !row.draft &&
-        !row.rejected &&
-        row.base === "develop";
+      const active = isActiveDevelopRow(row);
       const canMerge =
         active &&
         row.repo === ownRepo &&
@@ -853,50 +847,60 @@ export class Dashboard {
         body: () => change,
       });
     }
-    if (path === "/dashboard/worker") {
-      const result = this.changeWorker(form);
-      if (result === "invalid") {
-        if (wantsJson)
-          return json(
-            {
-              result,
-              error: "Límites inválidos",
-              snapshot: this.snapshot(session.csrf),
-            },
-            400,
-          );
-        return respond(
-          errorPage(
-            "Límites inválidos",
-            "Límites inválidos",
-            "Revisá los valores ingresados y volvé a intentar desde el panel.",
-          ),
-          400,
+    const mutationResponse = (options: {
+      payload: Record<string, unknown>;
+      status?: number;
+      snapshot?: boolean;
+      fallback: { redirect: string } | { text: string } | { errorPage: [string, string, string] };
+    }) => {
+      const status = options.status ?? 200;
+      if (wantsJson) {
+        return json(
+          options.snapshot === false
+            ? options.payload
+            : { ...options.payload, snapshot: this.snapshot(session.csrf) },
+          status,
         );
       }
-      if (result === "stale") {
-        if (wantsJson) return json({ result, snapshot: this.snapshot(session.csrf) }, 409);
-        return redirect("/dashboard?worker=stale");
-      }
-      if (wantsJson) return json({ result, snapshot: this.snapshot(session.csrf) });
-      return redirect("/dashboard?worker=" + result);
+      if ("redirect" in options.fallback) return redirect(options.fallback.redirect);
+      if ("errorPage" in options.fallback)
+        return respond(errorPage(...options.fallback.errorPage), status);
+      return respond(options.fallback.text, status);
+    };
+    if (path === "/dashboard/worker") {
+      const result = this.changeWorker(form);
+      if (result === "invalid")
+        return mutationResponse({
+          status: 400,
+          payload: { result, error: "Límites inválidos" },
+          fallback: {
+            errorPage: [
+              "Límites inválidos",
+              "Límites inválidos",
+              "Revisá los valores ingresados y volvé a intentar desde el panel.",
+            ],
+          },
+        });
+      if (result === "stale")
+        return mutationResponse({
+          status: 409,
+          payload: { result },
+          fallback: { redirect: "/dashboard?worker=stale" },
+        });
+      return mutationResponse({
+        payload: { result },
+        fallback: { redirect: "/dashboard?worker=" + result },
+      });
     }
     if (path === "/dashboard/batch-recover") {
       const id = form.get("id")?.trim() ?? "";
       const batch = this.worker.findById(id);
-      if (!batch || !this.repos.includes(batch.repo) || !this.batchRepos.includes(batch.repo)) {
-        if (wantsJson)
-          return json(
-            {
-              result: "not-found",
-              ok: false,
-              error: "Lote no encontrado.",
-              snapshot: this.snapshot(session.csrf),
-            },
-            404,
-          );
-        return respond("Lote no encontrado", 404);
-      }
+      if (!batch || !this.repos.includes(batch.repo) || !this.batchRepos.includes(batch.repo))
+        return mutationResponse({
+          status: 404,
+          payload: { result: "not-found", ok: false, error: "Lote no encontrado." },
+          fallback: { text: "Lote no encontrado" },
+        });
       const proofPath = form.get("path")?.trim() ?? "";
       const proofSource = form.get("source")?.trim() ?? "";
       const proofBase = form.get("base")?.trim() ?? "";
@@ -919,69 +923,56 @@ export class Dashboard {
         ok = false;
         reason = "No se pudo verificar el lote en GitHub. Volvé a intentarlo más tarde.";
       }
-      if (!authorized()) {
-        if (wantsJson)
-          return json(
-            {
-              ok: false,
-              error: "La sesión cambió o venció. Actualizá el panel.",
-            },
-            403,
-          );
-        return respond("", 403);
-      }
-      session.csrf = random();
-      if (wantsJson) {
-        const status = ok ? 200 : code === "invalid-path" ? 400 : code === "error" ? 502 : 409;
-        return json(
-          {
-            result: code,
-            ok,
-            ...(ok || !reason ? {} : { reason, error: reason }),
-            snapshot: this.snapshot(session.csrf),
+      if (!authorized())
+        return mutationResponse({
+          status: 403,
+          snapshot: false,
+          payload: {
+            ok: false,
+            error: "La sesión cambió o venció. Actualizá el panel.",
           },
-          status,
-        );
-      }
-      return redirect("/dashboard?recover=" + code);
+          fallback: { text: "" },
+        });
+      session.csrf = random();
+      return mutationResponse({
+        status: ok ? 200 : code === "invalid-path" ? 400 : code === "error" ? 502 : 409,
+        payload: {
+          result: code,
+          ok,
+          ...(ok || !reason ? {} : { reason, error: reason }),
+        },
+        fallback: { redirect: "/dashboard?recover=" + code },
+      });
     }
     if (path !== "/dashboard/release") return respond("", 404);
     const repo = form.get("repo") as Repo;
-    if (!this.publish.includes(repo) || form.get("confirm") !== repo) {
-      if (wantsJson)
-        return json(
-          {
-            result: "invalid",
-            error: "Proyecto no habilitado",
-            snapshot: this.snapshot(session.csrf),
-          },
-          400,
-        );
-      return respond(
-        errorPage(
-          "Proyecto no habilitado",
-          "Proyecto no habilitado",
-          "Este proyecto no está habilitado para releases manuales o la confirmación no coincide.",
-        ),
-        400,
-      );
-    }
-    if (this.worker.controls.stopped(repo)) {
-      if (wantsJson)
-        return json(
-          {
-            result: "blocked",
-            error: "El proyecto está en pausa. Reanudalo para crear una release.",
-            snapshot: this.snapshot(session.csrf),
-          },
-          409,
-        );
-      return redirect("/dashboard?worker=blocked");
-    }
+    if (!this.publish.includes(repo) || form.get("confirm") !== repo)
+      return mutationResponse({
+        status: 400,
+        payload: { result: "invalid", error: "Proyecto no habilitado" },
+        fallback: {
+          errorPage: [
+            "Proyecto no habilitado",
+            "Proyecto no habilitado",
+            "Este proyecto no está habilitado para releases manuales o la confirmación no coincide.",
+          ],
+        },
+      });
+    if (this.worker.controls.stopped(repo))
+      return mutationResponse({
+        status: 409,
+        payload: {
+          result: "blocked",
+          error: "El proyecto está en pausa. Reanudalo para crear una release.",
+        },
+        fallback: { redirect: "/dashboard?worker=blocked" },
+      });
     const version = "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
     const ok = this.releases.enqueue(repo, version);
     const result = ok ? "queued" : "busy";
-    if (wantsJson) return json({ result, snapshot: this.snapshot(session.csrf) });
-    return redirect("/dashboard?release=" + result);
+    return mutationResponse({
+      payload: { result },
+      fallback: { redirect: "/dashboard?release=" + result },
+    });
   }
 }
