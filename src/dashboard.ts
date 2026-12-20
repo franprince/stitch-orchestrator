@@ -831,6 +831,13 @@ export class Dashboard {
     if (path === "/dashboard/loops") {
       if (!this.loops) return respond("", 503);
       const loops = this.loops;
+      if (form.get("action") === "sync") {
+        const status = loops.requestSync();
+        return actionResponse(session, headers, status, {
+          rotate: true,
+          body: () => ({ result: status, status, board: loops.view() }),
+        });
+      }
       const change = loops.mutate(form);
       return actionResponse(session, headers, change.result, {
         rotate: true,

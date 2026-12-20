@@ -3524,7 +3524,7 @@ let lastPayload = JSON.stringify(data);
 let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
-async function refresh() {
+async function refresh({ manual = false } = {}) {
   if (refreshing || document.hidden) return;
   if (document.querySelector("dialog[open]")) {
     pendingRefresh = true;
@@ -3584,7 +3584,7 @@ async function refresh() {
       }
       showStatus();
       if (location.hash === "#loops") {
-        await loopPanel.load();
+        await (manual ? loopPanel.sync() : loopPanel.load());
         loopPanel.display();
       }
       if ($("notice").dataset.sync) clearNotice();
@@ -3612,7 +3612,7 @@ async function refresh() {
       lastListPayload = null;
     }
     if (csrfChanged) updateCsrf(data.csrf);
-    if (location.hash === "#loops") await loopPanel.load();
+    if (location.hash === "#loops") await (manual ? loopPanel.sync() : loopPanel.load());
     display(prefetchedList);
     // A live update should not drop keyboard focus from a row or chart.
     if (focused && !focused.isConnected) {
@@ -3638,7 +3638,7 @@ async function refresh() {
 }
 const loopPanel = createLoopPanel();
 $("worker").onclick = () => healthDetail();
-$("refresh").onclick = () => refresh();
+$("refresh").onclick = () => refresh({ manual: true });
 $("repo").onchange = () => {
   page = 0;
   loopPanel.reset();

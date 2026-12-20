@@ -25,6 +25,7 @@ type Order = {
 type Settings = { limit: number; revision: number };
 const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
+export const LOOP_SYNC_COOLDOWN_MS = 20_000;
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -41,6 +42,7 @@ const local = (o: Order): LoopTask => ({
 export class Loops {
   private boards = new Map<string, Snapshot>();
   private running?: Promise<void>;
+  private lastManualSync = 0;
   wake = () => {};
   constructor(
     private db: Database,
@@ -400,6 +402,13 @@ export class Loops {
 
   mutate(form: URLSearchParams) {
     return this.runChange(form, true);
+  }
+
+  requestSync(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): "syncing" | "cooldown" {
+    if (this.lastManualSync > 0 && now - this.lastManualSync < cooldownMs) return "cooldown";
+    this.lastManualSync = now;
+    if (!this.running) this.wake();
+    return "syncing";
   }
 
   private async sync(repo: string) {
