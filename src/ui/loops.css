@@ -12,6 +12,7 @@
   padding: var(--pad) var(--pad) 16px;
 }
 #loop-capacity,
+#loop-metric,
 .loop-meta,
 .loop-solution,
 .loop-result {
@@ -20,6 +21,10 @@
 }
 #loop-capacity {
   margin-top: 7px;
+}
+#loop-metric {
+  margin-top: 4px;
+  color: var(--soft);
 }
 #loop-groups {
   padding: 0 10px 10px;
@@ -423,6 +428,9 @@
   }
   #loop-capacity {
     margin: 0;
+  }
+  #loop-metric {
+    margin-top: 2px;
   }
   #loop-select {
     display: block;

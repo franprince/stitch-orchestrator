@@ -50,6 +50,7 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
     <div class="loop-overview">
       <h2>Loops por proyecto</h2>
       <p id="loop-capacity"></p>
+      <p id="loop-metric"></p>
     </div>
     <div id="loop-groups"></div>
     <select id="loop-select" aria-label="Loop"></select>

@@ -4732,6 +4732,348 @@ test("Loops sidebar and tab buttons omit aria-label so counts remain in computed
   }
 });
 
+test("Loops sidebar, mobile selector, and metric caption stay synced with active tab and auto-selected tab", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+  expect(page).toContain('<p id="loop-capacity"></p>\n      <p id="loop-metric"></p>');
+
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const makeSolution = (
+    key: string,
+    insights: string[],
+    goals: string[],
+    verdict: "suggest" | "review" | "reject" = "suggest",
+    problem = "Problema " + key,
+  ) => ({
+    key,
+    rank: 1,
+    title: "Solución " + key,
+    problem,
+    summary: "Resumen " + key,
+    goals,
+    insights,
+    updated: 10,
+    risk: "LOW",
+    advice: { verdict, reason: "Detalle " + key },
+  });
+  const makeTask = (
+    id: string,
+    state: string,
+    goals: string[],
+    archived = false,
+    title = "Tarea " + id,
+  ) => ({
+    id,
+    title,
+    state,
+    goals,
+    insights: [],
+    updated: 20,
+    archived,
+    archiveKey: state === "COMPLETED" ? "arch:" + id : undefined,
+  });
+
+  const board = {
+    active: 2,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        goals: [
+          { id: "g1", title: "Loop A" },
+          { id: "g2", title: "Loop B" },
+        ],
+        solutions: [
+          makeSolution("s1a", ["i1"], ["g1"]),
+          makeSolution("s1b", ["i1"], ["g1"]),
+          makeSolution("s2", ["i2"], ["g1"]),
+        ],
+        tasks: [
+          makeTask("t1", "ACTIVE", ["g2"]),
+          makeTask("t2", "QUEUED", ["g2"]),
+          makeTask("t3", "COMPLETED", ["g2"], false),
+          makeTask("t4", "COMPLETED", ["g2"], true),
+          makeTask("t5", "CLOSED", ["g2"], true),
+        ],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+  const sidebarRows = () =>
+    nodes(get("loop-groups"))
+      .filter((n) => n.tagName === "BUTTON")
+      .map((b) => text(b));
+  const selectOptions = () =>
+    get("loop-select").children.flatMap((c: any) =>
+      c.tagName === "OPTGROUP" ? c.children.map((o: any) => o.text) : [c.text],
+    );
+
+  // Pendientes: Loop A has 2 grouped unique insights (3 solutions across 2 insights) and 0 tasks
+  expect(get("loop-metric").textContent).toBe("Sugerencias pendientes");
+  expect(sidebarRows()).toEqual(["Todos los loops 2", "Loop A 2", "Loop B 0"]);
+  expect(selectOptions()).toEqual(["Todos los loops (2)", "Loop A (2)", "Loop B (0)"]);
+
+  // En curso: non-archived active tasks
+  get("loop-tabs").children[1].click();
+  expect(get("loop-metric").textContent).toBe("Tareas en curso");
+  expect(sidebarRows()).toEqual(["Todos los loops 2", "Loop A 0", "Loop B 2"]);
+  expect(selectOptions()).toEqual(["Todos los loops (2)", "Loop A (0)", "Loop B (2)"]);
+
+  // Historial: non-archived terminal tasks
+  get("loop-tabs").children[2].click();
+  expect(get("loop-metric").textContent).toBe("Tareas en historial");
+  expect(sidebarRows()).toEqual(["Todos los loops 1", "Loop A 0", "Loop B 1"]);
+  expect(selectOptions()).toEqual(["Todos los loops (1)", "Loop A (0)", "Loop B (1)"]);
+
+  // Archivadas: archived tasks toggle inside Historial
+  const archiveToggle = nodes(get("loop-history")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"),
+  );
+  archiveToggle.click();
+  expect(get("loop-metric").textContent).toBe("Tareas archivadas");
+  expect(sidebarRows()).toEqual(["Todos los loops 2", "Loop A 0", "Loop B 2"]);
+  expect(selectOptions()).toEqual(["Todos los loops (2)", "Loop A (0)", "Loop B (2)"]);
+
+  // Auto-selected initial tab when Pendientes is empty picks En curso and syncs counts immediately
+  const noPendingBoard = {
+    ...board,
+    projects: [{ ...board.projects[0], solutions: [] }],
+  };
+  const h2 = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(noPendingBoard) : Response.json(snapshot),
+  });
+  await h2.api.refresh();
+  const get2 = (id: string) => h2.elements.get(id);
+  expect(get2("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(get2("loop-metric").textContent).toBe("Tareas en curso");
+  expect(
+    nodes(get2("loop-groups"))
+      .filter((n) => n.tagName === "BUTTON")
+      .map((b) => text(b)),
+  ).toEqual(["Todos los loops 2", "Loop A 0", "Loop B 2"]);
+});
+
+test("switching loops preserves tab, search, archive, and verdict, resets page, reconciles picks, and keeps global reset", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const activeTasks = Array.from({ length: 10 }, (_, i) => ({
+    id: "act-" + i,
+    title: "En curso alfa " + i,
+    state: "ACTIVE",
+    goals: [i < 9 ? "g1" : "g2"],
+    insights: [],
+    updated: 100 - i,
+    archived: false,
+  }));
+  const archivedTasks = [
+    {
+      id: "arch-1",
+      title: "Archivada alfa 1",
+      state: "COMPLETED",
+      goals: ["g1"],
+      insights: [],
+      updated: 50,
+      archived: true,
+      archiveKey: "arch:1",
+    },
+    {
+      id: "arch-2",
+      title: "Archivada beta 2",
+      state: "COMPLETED",
+      goals: ["g2"],
+      insights: [],
+      updated: 40,
+      archived: true,
+      archiveKey: "arch:2",
+    },
+  ];
+  const solutions = [
+    {
+      key: "sol-g1",
+      rank: 1,
+      title: "Fix A",
+      problem: "Problema alfa A",
+      summary: "Resumen A",
+      goals: ["g1"],
+      insights: ["i1"],
+      updated: 30,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "sol-g2",
+      rank: 1,
+      title: "Fix B",
+      problem: "Problema alfa B",
+      summary: "Resumen B",
+      goals: ["g2"],
+      insights: ["i2"],
+      updated: 20,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "sol-g1-rev",
+      rank: 1,
+      title: "Fix C",
+      problem: "Problema alfa C",
+      summary: "Resumen C",
+      goals: ["g1"],
+      insights: ["i3"],
+      updated: 10,
+      risk: "MEDIUM",
+      advice: { verdict: "review", reason: "Revisar alcance." },
+    },
+  ];
+  const board = {
+    active: 10,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        goals: [
+          { id: "g1", title: "Loop A" },
+          { id: "g2", title: "Loop B" },
+        ],
+        solutions,
+        tasks: [...activeTasks, ...archivedTasks],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+  const sidebarBtn = (label: string) =>
+    nodes(get("loop-groups")).find((n) => n.tagName === "BUTTON" && text(n).startsWith(label));
+
+  // 1. Pendientes: preserve verdict + search + reconcile picks across loops
+  const suggestedFilter = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Sugeridas"),
+  );
+  suggestedFilter.click();
+  get("loop-search").value = "alfa";
+  get("loop-search").oninput();
+  const checkboxes = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  expect(checkboxes).toHaveLength(2);
+  for (const box of checkboxes) {
+    box.checked = true;
+    box.onchange();
+  }
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (2)");
+
+  sidebarBtn("Loop A").click();
+  expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-search").value).toBe("alfa");
+  const activeVerdict = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-pressed") === "true",
+  );
+  expect(text(activeVerdict)).toContain("Sugeridas");
+  expect(get("loop-count").textContent).toBe("1 sugerencia");
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+
+  // Switching back to Todos los loops keeps active tab and search
+  sidebarBtn("Todos los loops").click();
+  expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-search").value).toBe("alfa");
+  expect(get("loop-count").textContent).toBe("2 sugerencias");
+
+  // 2. En curso: preserve tab + search, reset pagination to page 1
+  get("loop-tabs").children[1].click();
+  get("loop-search").value = "alfa";
+  get("loop-search").oninput();
+  expect(get("loop-page").textContent).toBe("1 de 2");
+  get("loop-next").click();
+  expect(get("loop-page").textContent).toBe("2 de 2");
+
+  sidebarBtn("Loop A").click();
+  expect(get("loop-tabs").children[1].getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-search").value).toBe("alfa");
+  expect(get("loop-page").textContent).toBe("1 de 2");
+  expect(get("loop-count").textContent).toBe("9 tareas");
+
+  // 3. Historial + Archivadas via mobile #loop-select: preserve tab, archive, and search
+  get("loop-tabs").children[2].click();
+  nodes(get("loop-history"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"))
+    .click();
+  get("loop-search").value = "Archivada";
+  get("loop-search").oninput();
+  expect(get("loop-metric").textContent).toBe("Tareas archivadas");
+
+  get("loop-select").value = repo + "/g2";
+  get("loop-select").onchange({ target: get("loop-select") });
+  expect(get("loop-tabs").children[2].getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-metric").textContent).toBe("Tareas archivadas");
+  expect(get("loop-search").value).toBe("Archivada");
+  expect(get("loop-count").textContent).toBe("1 tarea");
+  expect(text(get("loop-list"))).toContain("Archivada beta 2");
+
+  // 4. Global #repo change still invokes reset() and clears loop, tab, archive, and search
+  get("repo").value = repo;
+  get("repo").onchange();
+  expect(get("loop-select").value).toBe("");
+  expect(get("loop-search").value).toBe("");
+  expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-metric").textContent).toBe("Sugerencias pendientes");
+
+  // 5. Navigating away from #loops and back still invokes reset()
+  get("loop-tabs").children[1].click();
+  sidebarBtn("Loop B").click();
+  get("loop-search").value = "alfa";
+  get("loop-search").oninput();
+  h.location.hash = "#prs";
+  h.window.onhashchange();
+  expect(get("loop-search").value).toBe("");
+  h.location.hash = "#loops";
+  h.window.onhashchange();
+  await h.api.refresh();
+  expect(get("loop-select").value).toBe("");
+  expect(get("loop-tabs").children[0].getAttribute("aria-pressed")).toBe("true");
+});
+
 test("notice() routes polite and assertive live regions and ciRetryButton uses an inline role=status element", async () => {
   const panelSource = await Bun.file(new URL("./ui/panel.js", import.meta.url)).text();
   const makeNode = (tag = "div") => {

@@ -40,6 +40,12 @@ function createLoopPanel() {
     return note;
   }
   const tabs = ["Pendientes", "En curso", "Historial"];
+  const metrics = [
+    "Sugerencias pendientes",
+    "Tareas en curso",
+    "Tareas en historial",
+    "Tareas archivadas",
+  ];
   const size = 8;
   let board,
     loading,
@@ -534,8 +540,8 @@ function createLoopPanel() {
   }
 
   function choose(key) {
-    reset();
     loop = key;
+    page = 0;
     display();
   }
 
@@ -614,26 +620,18 @@ function createLoopPanel() {
     return verdict ? items.filter(({ t }) => t.advice.verdict === verdict) : items;
   }
 
-  function catalog(projects) {
+  function catalog(projects, counts) {
     const select = $("loop-select");
     const nav = $("loop-groups");
     const all = "Todos los loops";
+    $("loop-metric").textContent = counts.label;
     const entry = (key, name, caption) => {
       const b = button("loop-option flex", "", () => choose(key), span("", name), caption);
       b.setAttribute("aria-pressed", String(key === loop));
       return b;
     };
-    select.replaceChildren(new Option(all, ""));
-    nav.replaceChildren(
-      entry(
-        "",
-        all,
-        span(
-          "",
-          projects.reduce((n, p) => n + p.goals.length, 0),
-        ),
-      ),
-    );
+    select.replaceChildren(new Option(all + " (" + counts.total + ")", ""));
+    nav.replaceChildren(entry("", all, span("", counts.total)));
     for (const p of projects) {
       const group = el("details", "loop-group");
       const opt = Object.assign(el("optgroup"), { label: p.repo });
@@ -655,14 +653,10 @@ function createLoopPanel() {
         }
       };
       for (const g of p.goals) {
-        group.append(
-          entry(
-            p.repo + "/" + g.id,
-            g.title,
-            span("muted", p.tasks.filter((t) => t.goals.includes(g.id)).length),
-          ),
-        );
-        opt.append(new Option(g.title, p.repo + "/" + g.id));
+        const loopKey = p.repo + "/" + g.id;
+        const count = counts.byLoop.get(loopKey) || 0;
+        group.append(entry(loopKey, g.title, span("muted", count)));
+        opt.append(new Option(g.title + " (" + count + ")", loopKey));
       }
       if (!p.goals.length)
         group.append(span("muted", p.error || (p.paused ? "En pausa" : "Sin loops")));
@@ -729,7 +723,6 @@ function createLoopPanel() {
     };
     $("loop-capacity").textContent =
       board.active + " en curso · Límite " + board.limit + " · " + queued + " en cola local";
-    catalog(projects);
     const alerts = [];
     for (const p of projects) {
       if (p.paused) {
@@ -756,17 +749,36 @@ function createLoopPanel() {
     const groups = new Map();
     const lists = [[], [], []],
       archived = [];
+    const pendingAll = new Set();
+    const pendingByLoop = new Map();
+    const bucketTotals = [0, 0, 0, 0];
+    const bucketByLoop = [new Map(), new Map(), new Map(), new Map()];
     const matchesLoop = (p, x) => !loop || goals(p, x).some((g) => p.repo + "/" + g.id === loop);
     for (const p of projects) {
       for (const s of p.solutions) {
-        if (!matchesLoop(p, s)) continue;
         const id = p.repo + "/" + s.insights.join("/");
+        pendingAll.add(id);
+        for (const g of goals(p, s)) {
+          const loopKey = p.repo + "/" + g.id;
+          if (!pendingByLoop.has(loopKey)) pendingByLoop.set(loopKey, new Set());
+          pendingByLoop.get(loopKey).add(id);
+        }
+        if (!matchesLoop(p, s)) continue;
         if (!groups.has(id)) groups.set(id, { p, options: [] });
         groups.get(id).options.push(s);
       }
-      for (const t of p.tasks)
+      for (const t of p.tasks) {
+        const bucket = t.archived ? 3 : terminal(t) ? 2 : 1;
+        bucketTotals[bucket]++;
+        for (const g of goals(p, t)) {
+          const loopKey = p.repo + "/" + g.id;
+          bucketByLoop[bucket].set(loopKey, (bucketByLoop[bucket].get(loopKey) || 0) + 1);
+        }
         if (matchesLoop(p, t)) (t.archived ? archived : lists[terminal(t) ? 2 : 1]).push({ p, t });
+      }
     }
+    bucketTotals[0] = pendingAll.size;
+    for (const [loopKey, ids] of pendingByLoop) bucketByLoop[0].set(loopKey, ids.size);
     for (const group of groups.values()) {
       group.options.sort((a, b) => adviceOrder(a, b) || (a.rank ?? 999) - (b.rank ?? 999));
       group.t = group.options[0];
@@ -787,6 +799,12 @@ function createLoopPanel() {
     }
     if (tab === undefined && !pending) tab = lists[0].length ? 0 : lists[1].length ? 1 : 2;
     const index = tab ?? 0;
+    const activeBucket = index === 2 && archive ? 3 : index;
+    catalog(projects, {
+      label: metrics[activeBucket],
+      total: bucketTotals[activeBucket],
+      byLoop: bucketByLoop[activeBucket],
+    });
     $("loop-tabs").replaceChildren(
       ...tabs.map((name, i) => {
         const b = button(
