@@ -132,7 +132,6 @@ test("a session change or pause during verification prevents the merge", async (
 });
 
 test("GitHub refusals and uncertain merge responses never cause an automatic retry", async () => {
-  const { manual } = readyToMerge();
   for (const [status, result] of [
     [403, "refused"],
     [405, "blocked"],
@@ -140,6 +139,7 @@ test("GitHub refusals and uncertain merge responses never cause an automatic ret
     [500, "unknown"],
     [0, "unknown"],
   ] as const) {
+    const { manual } = readyToMerge();
     let attempts = 0;
     manual.mergePull = async () => {
       attempts++;
@@ -298,4 +298,260 @@ test("the orchestrator never gets a general GitHub client, even for an authorize
     ["pulls/33", "GET", {}],
   ] as const)
     await expect(api(path, verb, body)).rejects.toThrow("Invalid orchestrator review operation");
+});
+
+const linked: Row = {
+  ...row,
+  state: "OPEN",
+  base: "develop",
+  scope: { status: "ok" },
+  codexReview: "CLEAN",
+};
+function automatic() {
+  const { manual, controls, state, clean, ok } = readyToMerge();
+  const base = "c".repeat(40);
+  const file = {
+    filename: "src/ui/loops.js",
+    status: "modified",
+    additions: 1,
+    deletions: 1,
+    patch: "@@ -1 +1 @@\n-old\n+new",
+  };
+  state.pull = {
+    ...clean,
+    base: { ref: "develop", sha: base },
+    changed_files: 1,
+    additions: 1,
+    deletions: 1,
+  };
+  const runs = ["ci.yml", "container-release.yml"].map((name, i) => ({
+    id: i + 1,
+    head_sha: sha,
+    head_branch: pr.head.ref,
+    head_repository: pr.head.repo,
+    event: "pull_request",
+    path: ".github/workflows/" + name,
+    status: "completed",
+    conclusion: "success",
+    pull_requests: [{ number: num, base: { ref: "develop", sha: base }, head: { sha } }],
+  }));
+  const jobs = ["Verify", "Build and smoke test container"].map((name, i) => ({
+    name,
+    run_id: i + 1,
+    head_sha: sha,
+    status: "completed",
+    conclusion: "success",
+  }));
+  const api = manual.client(num);
+  const hooks = { afterCI: () => {} };
+  manual.client = () => async (path, method, body) => {
+    if (path === "pulls/32/files?per_page=100") return [file];
+    if (path === "compare/" + base + "..." + sha + "?per_page=1")
+      return { base_commit: { sha: base }, merge_base_commit: { sha: base }, files: [file] };
+    if (path === "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100")
+      return { total_count: runs.length, workflow_runs: runs };
+    const match = /^actions\/runs\/(\d+)\/jobs/.exec(path);
+    if (match) {
+      if (match[1] === "2") hooks.afterCI();
+      return { total_count: 1, jobs: [jobs[Number(match[1]) - 1]] };
+    }
+    return api(path, method, body);
+  };
+  return { manual, controls, state, runs, jobs, file, hooks, ok };
+}
+
+test("automatic orchestrator merges require both successful PR jobs and revalidate feedback and pointers after CI", async () => {
+  const cases = [
+    "missing",
+    "wrong PR",
+    "wrong base",
+    "wrong branch",
+    "skipped",
+    "other head",
+    "new run",
+    "renamed job",
+    "declined",
+    "base moved",
+    "head moved",
+    "changes",
+    "pause",
+    "protected",
+    "ok",
+  ];
+  for (const variant of cases) {
+    const { manual, controls, state, runs, jobs, file, hooks } = automatic();
+    if (variant === "missing") runs.pop();
+    if (variant === "wrong PR") runs[0].pull_requests[0].number++;
+    if (variant === "wrong base") runs[0].pull_requests[0].base.sha = other;
+    if (variant === "wrong branch") runs[0].head_branch = "stitch/other";
+    if (variant === "skipped") jobs[1].conclusion = "skipped";
+    if (variant === "other head") jobs[0].head_sha = other;
+    if (variant === "new run") runs.push({ ...runs[0], id: 3, status: "in_progress" });
+    if (variant === "renamed job") jobs[0].name = "Not Verify";
+    if (variant === "protected") file.filename = ".github/workflows/ci.yml";
+    let live = true;
+    hooks.afterCI = () => {
+      if (variant === "declined") live = false;
+      if (variant === "base moved") state.pull.base = { ref: "develop", sha: other };
+      if (variant === "head moved") state.pull.head = { ...pr.head, sha: other };
+      if (variant === "changes")
+        state.reviews.push({ id: 4, state: "CHANGES_REQUESTED", user: { login: "owner" } });
+      if (variant === "pause") controls.change(new URLSearchParams("action=pause&revision=0"), []);
+    };
+    await manual.advance(linked, () => live);
+    expect({ variant, writes: state.writes }).toEqual({
+      variant,
+      writes: variant === "ok" ? [[num, sha]] : [],
+    });
+  }
+});
+
+test("an ambiguous merge is reserved across restarts", async () => {
+  const { manual, state, controls } = automatic();
+  const db = new Queue().db;
+  let calls = 0;
+  const boot = () =>
+    new OrchestratorReviews(db, controls, manual.client, async () => {
+      calls++;
+      throw Error("lost response");
+    });
+  expect(await boot().advance(linked, authorized)).toBe("unknown");
+  await boot().advance(linked, authorized);
+  expect(state.writes).toEqual([]);
+  expect(calls).toBe(1);
+});
+
+test("only a confirmed unanswered mention can escalate after one hour of active time", async () => {
+  const { manual, state, controls } = automatic();
+  state.reviews = [];
+  const db = new Queue().db;
+  let calls = 0;
+  const boot = () =>
+    new OrchestratorReviews(
+      db,
+      controls,
+      manual.client,
+      manual.mergePull,
+      { ANTHROPIC_API_KEY: "fixture" },
+      (async (_url: string, init: RequestInit) => {
+        calls++;
+        const body = JSON.parse(String(init.body));
+        expect(body.model).toBe("claude-fable-5-2");
+        expect(JSON.parse(body.messages[0].content).head_sha).toBe(sha);
+        return Response.json({
+          model: body.model,
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ verdict: "ok", path: "src/ui/loops.js", reason: "Revisado." }),
+            },
+          ],
+        });
+      }) as typeof fetch,
+    );
+  const candidate = { ...linked, codexReview: undefined };
+  expect(await boot().advance(candidate, authorized)).toBe("sent");
+  expect(await boot().advance(candidate, authorized)).toBe("waiting");
+  db.run("UPDATE orchestrator_reviews SET requested=?,comment_id=NULL", [Date.now() - 3600001]);
+  expect(await boot().advance(candidate, authorized)).toBe("waiting");
+  expect(calls).toBe(0);
+  db.run("UPDATE orchestrator_reviews SET comment_id=45");
+  expect(await boot().advance(candidate, authorized)).toBe("evaluated");
+  expect(await boot().advance(candidate, authorized)).toBe("merged");
+  expect(calls).toBe(1);
+  expect(state.writes).toEqual([
+    ["POST", "issues/32/comments", { body: "@codex review" }],
+    [num, sha],
+  ]);
+});
+
+test("a comment without findings can escalate once, never overriding a negative or uncertain opinion", async () => {
+  for (const verdict of ["ok", "block", "uncertain", "lost", "changes"]) {
+    const { manual, state, controls, ok } = automatic();
+    state.reviews = [{ ...ok, state: "COMMENTED" }];
+    const db = new Queue().db;
+    let calls = 0;
+    const boot = () =>
+      new OrchestratorReviews(
+        db,
+        controls,
+        manual.client,
+        manual.mergePull,
+        { OPENAI_API_KEY: "fixture" },
+        (async (_url: string, init: RequestInit) => {
+          calls++;
+          if (verdict === "lost") throw Error("lost");
+          const body = JSON.parse(String(init.body));
+          expect(body.reasoning.effort).toBe("high");
+          expect(JSON.parse(body.input).head_sha).toBe(sha);
+          return Response.json({
+            model: body.model,
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      verdict: verdict === "changes" ? "ok" : verdict,
+                      path: "src/ui/loops.js",
+                      reason: "Reviewed.",
+                    }),
+                  },
+                ],
+              },
+            ],
+          });
+        }) as typeof fetch,
+      );
+    const candidate = { ...linked, codexReview: "COMMENTED" as const };
+    if (verdict === "lost") await expect(boot().advance(candidate, authorized)).rejects.toThrow();
+    else await boot().advance(candidate, authorized);
+    expect(state.writes).toEqual([]);
+    if (verdict === "changes")
+      state.reviews.push({ id: 5, user: { login: "owner" }, state: "CHANGES_REQUESTED" });
+    await boot().advance(candidate, authorized);
+    await boot().advance(candidate, authorized);
+    expect(calls).toBe(1);
+    expect(state.writes).toEqual(verdict === "ok" ? [[num, sha]] : []);
+  }
+});
+
+test("only globals changes for browser scripts are automatic in biome.json", async () => {
+  for (const change of ["globals", "linter", "files", "other"]) {
+    const { manual, state, file } = automatic();
+    file.filename = "biome.json";
+    const api = manual.client(num);
+    manual.client = () => async (path, method, body) => {
+      if (!path.startsWith("contents/biome.json?ref=")) return api(path, method, body);
+      const head = path.endsWith(sha);
+      const config = {
+        linter: { enabled: !(head && change === "linter") },
+        overrides: [
+          {
+            includes: [
+              change === "other"
+                ? "src/worker.ts"
+                : head && change === "files"
+                  ? "src/ui/selector.js"
+                  : "src/ui/loops.js",
+            ],
+            javascript: { globals: head ? ["newHelper"] : ["oldHelper"] },
+          },
+        ],
+      };
+      return {
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(JSON.stringify(config)).toString("base64"),
+      };
+    };
+    await manual.advance(linked, authorized);
+    expect(state.writes).toEqual(change === "globals" ? [[num, sha]] : []);
+  }
 });

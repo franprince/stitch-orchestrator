@@ -29,6 +29,9 @@ type Pull = Row & {
   resolution?: { status: string; reassess?: string };
   conflictFix?: { result: string };
   canMerge: boolean;
+  loopPR?: boolean;
+  loopBlock?: string;
+  loopReassess?: boolean;
 };
 type Context = {
   history: Batch[];
@@ -210,6 +213,27 @@ export function processingFor({
       case "unknown":
         return manual("Actualización sin confirmar. Revisá la rama del PR en GitHub.");
     }
+    if (row.loopBlock) return blocked(row.loopBlock);
+    if (repo === ownRepo && row.loopPR) {
+      if (row.reviewAction?.status === "unknown")
+        return blocked("Pedido a Codex sin confirmar. No se repetirá.");
+      if (row.reviewDecision === "REVIEW_REQUIRED")
+        return blocked("GitHub requiere una revisión para integrar.");
+      if (row.codexReview === "CLEAN" || row.codexReview === "APPROVED")
+        return {
+          status: "active",
+          reason:
+            "Revisión aprobada. Se verifican ambos controles de CI antes de integrar en develop.",
+        };
+      if (row.codexReview === "COMMENTED" || row.codexReview === "UNKNOWN")
+        return {
+          status: "active",
+          reason: "Se verifica el resultado de Codex y se evalúa una segunda opinión.",
+        };
+      if (row.reviewAction?.status === "sent" || row.codexReview === "RUNNING")
+        return { status: "active", reason: "Esperando la revisión de Codex para este commit." };
+      return eligible("El worker pedirá la revisión de Codex antes de integrar en develop.");
+    }
     if (repo === ownRepo)
       return manualReview(row, quota.paused || stopped.includes("*") || stopped.includes(repo));
     const project = projects.get(repo);
@@ -253,6 +277,7 @@ export function processingFor({
     if (scope?.status === "waiting") return blocked(scope.reason);
     const previous = project.held.get(row.num);
     const queued =
+      row.loopReassess ||
       row.resolution?.status === "queued" ||
       row.reviewAction?.status === "queued" ||
       previous?.recovery?.some(
@@ -277,6 +302,8 @@ export function processingFor({
       };
     if (quota.activeRepos.length >= quota.parallelBatches) return eligible(full);
     if (queued) {
+      if (row.loopReassess)
+        return eligible("Segunda opinión automática con Astra e integración con Opus.");
       if (row.resolution?.status === "queued")
         return eligible(
           row.resolution.reassess

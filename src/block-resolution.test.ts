@@ -3,6 +3,7 @@ import { sourceScope } from "./candidate";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
+import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
@@ -517,4 +518,74 @@ test("an interrupted Astra reservation cannot be sent a second time on restart",
   expect(s.data().rows[0].resolution?.status).toBe("observing");
   expect(s.tickets).toEqual([]);
   expect(s.calls).toEqual([]);
+});
+
+test("only a linked Loop with an inconclusive vote gets one automatic Astra and Opus reassessment", async () => {
+  for (const mode of [
+    "auto",
+    "disabled",
+    "wrong",
+    "ambiguous",
+    "protected",
+    "conflict",
+    "error",
+    "observing",
+  ]) {
+    const s = manualReview();
+    const db = s.worker.q.db;
+    db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+    const task = {
+      id: "t",
+      title: "Select",
+      goals: ["goal"],
+      insights: ["idea"],
+      updated: 1,
+      state: "COMPLETED",
+      pr: mode === "wrong" ? 222 : pr,
+      ambiguousPR: mode === "ambiguous",
+    };
+    const loops = new Loops(
+      db,
+      [repo],
+      {
+        read: async () => ({ workspace: "w", goals: [], solutions: [], tasks: [task] }),
+        check: async () => false,
+        start: async () => {
+          throw Error();
+        },
+      },
+      () => false,
+      s.panel.metrics,
+      undefined,
+      undefined,
+      { repos: [repo] },
+    );
+    s.panel.loops = loops;
+    if (mode === "disabled") loops.saveLimit(5, 0, [repo]);
+    if (mode === "protected") {
+      s.files[0].filename = "src/auth/token.ts";
+      s.sync();
+    }
+    if (mode === "conflict")
+      db.run("UPDATE metrics SET data=json_set(data,'$.conflict',json('true'))");
+    if (mode === "error") s.panel.metrics.recordSync(repo, "error");
+    if (mode === "observing")
+      s.worker.setResolution(s.parent, { pr, sha, status: "observing", reason: "Pause" });
+    await loops.tick();
+    if (mode === "auto") expect(s.data().rows[0].processing?.reason).toContain("Astra");
+    await s.worker.tick([repo]);
+    await s.worker.tick([repo]);
+    expect(s.tickets).toHaveLength(mode === "auto" ? 1 : 0);
+    if (mode === "auto") {
+      expect(s.calls).toHaveLength(1);
+      expect(s.calls[0].url).toEndWith("/trig_opus/fire");
+      expect(s.worker.all()[0]).toMatchObject({
+        manual: false,
+        isolatedFrom: batch,
+        astra: { reassess: "manual" },
+      });
+    }
+    expect(s.worker.requests.pending(repo)).toEqual([]);
+    expect(s.writes).toEqual([]);
+  }
 });
