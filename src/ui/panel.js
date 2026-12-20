@@ -2934,6 +2934,48 @@ function reviewControls() {
     el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
     capacity,
     capacityNote,
+  );
+  const projects = Object.entries(loops?.automation ?? {});
+  if (projects.length) {
+    const summary = span("");
+    const switches = [];
+    const count = () => {
+      summary.textContent =
+        switches.filter((s) => s.value === "auto").length + " de " + projects.length + " proyectos";
+    };
+    const modes = settingsGroup(
+      "Inicio automático de Loops",
+      summary,
+      el(
+        "p",
+        "settings-note",
+        "El worker inicia las sugeridas, consulta a Astra para las que requieren revisión y avisa a Stitch de los descartes. Los inicios consumen cupo. Astra se factura por API.",
+      ),
+    );
+    for (const [repo, mode] of projects) {
+      const select = el("select");
+      select.name = "loopMode." + repo;
+      select.setAttribute("aria-label", "Inicio de Loops en " + repo);
+      select.add(new Option("Automático", "auto"));
+      select.add(new Option("Manual", "manual"));
+      select.value = mode.enabled ? "auto" : "manual";
+      switches.push(select);
+      select.onchange = count;
+      const name = span("", repo);
+      if (!mode.astra) name.append(el("small", "muted", "Sin Astra · revisión manual"));
+      modes.append(el("label", "loop-mode", name, select));
+    }
+    count();
+    modes.append(
+      el(
+        "p",
+        "settings-note",
+        "Manual detiene los nuevos inicios automáticos, las consultas a Astra y los descartes. Las tareas en curso y los pedidos manuales continúan.",
+      ),
+    );
+    form.append(modes);
+  }
+  form.append(
     el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
     div(
       "settings-grid",
@@ -2978,7 +3020,7 @@ function reviewControls() {
           (waiting === 1 ? "termine una tarea" : "terminen " + waiting + " tareas") +
           " de Stitch."
         : loops
-          ? "El límite de Stitch regula los nuevos envíos de la cola local."
+          ? "El límite de Stitch regula los inicios automáticos y manuales."
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +

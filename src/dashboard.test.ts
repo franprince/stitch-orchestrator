@@ -549,6 +549,10 @@ test("worker and Loops settings save together, reject partial or stale edits and
         () => false,
       ),
       () => false,
+      panel.metrics,
+      undefined,
+      undefined,
+      { repos: panel.batchRepos },
     );
   panel.loops = boot();
   let wakes = 0;
@@ -570,8 +574,9 @@ test("worker and Loops settings save together, reject partial or stale edits and
     singleMinutes: "0",
     loopRevision: "0",
     loopLimit: "8",
+    ["loopMode." + repo]: "manual",
   };
-  for (const invalid of [
+  const invalidEdits: Record<string, string>[] = [
     { parallelBatches: "0" },
     { parallelBatches: "5" },
     { busySeconds: "14" },
@@ -581,7 +586,11 @@ test("worker and Loops settings save together, reject partial or stale edits and
     { singleMinutes: "1.5" },
     { idleSeconds: "2e2" },
     { loopLimit: "21" },
-  ]) {
+    { ["loopMode." + repo]: "other" },
+    { ["loopMode." + ownRepo]: "auto" },
+    { "loopMode.spoty-stats": "manual" },
+  ];
+  for (const invalid of invalidEdits) {
     expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
   }
   for (const key of ["revision", "loopRevision"])
@@ -593,7 +602,11 @@ test("worker and Loops settings save together, reject partial or stale edits and
   expect(wakes).toBe(0);
   expect((await send("/worker", form)).status).toBe(303);
   expect(wakes).toBe(1);
-  expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
+  expect(boot().view()).toMatchObject({
+    revision: 1,
+    limit: 8,
+    automation: { [repo]: { enabled: false } },
+  });
   expect((await state()).loopCapacity).toMatchObject({
     revision: 1,
     limit: 8,
@@ -608,6 +621,14 @@ test("worker and Loops settings save together, reject partial or stale edits and
     singleMinutes: 0,
     batchSize: 7,
     limit: 100,
+  });
+  const auto = { ...form, revision: "1", loopRevision: "1", ["loopMode." + repo]: "auto" };
+  expect((await send("/worker", auto)).status).toBe(303);
+  expect(wakes).toBe(2);
+  expect(boot().view()).toMatchObject({
+    revision: 2,
+    limit: 8,
+    automation: { [repo]: { enabled: true } },
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
@@ -3293,6 +3314,16 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
 
   const snap = sampleSnapshot({
     stopped: [],
+    loopCapacity: {
+      active: 0,
+      pending: 0,
+      limit: 5,
+      revision: 0,
+      automation: {
+        [repo]: { enabled: false, astra: true },
+        "spoty-stats": { enabled: true, astra: false },
+      },
+    },
     quota: {
       limit: 10,
       used: 2,
@@ -3384,6 +3415,9 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
   const limitsTab = findAll(detailContent, (el) => el.id === "service-tab-limits")[0];
   expect(limitsTab.getAttribute("aria-selected")).toBe("true");
   const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
+  expect(findAll(limitsPanel, (el) => el.name === "loopMode." + repo)[0].value).toBe("manual");
+  expect(findAll(limitsPanel, (el) => el.name === "loopMode.spoty-stats")[0].value).toBe("auto");
+  expect(textOf(limitsPanel)).toContain("Sin Astra");
   const limitSubmits = findAll(
     limitsPanel,
     (el) => el.tagName === "BUTTON" && el.type === "submit",
