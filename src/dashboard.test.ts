@@ -2609,7 +2609,7 @@ function sampleSnapshot(overrides: Record<string, any> = {}) {
   };
 }
 
-async function loopPanel() {
+async function loopPanel(customSolutions?: any[]) {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const first = {
     key: "first",
@@ -2622,7 +2622,7 @@ async function loopPanel() {
     risk: "LOW",
     advice: { verdict: "reject", reason: "Ya tiene un PR.", pr: 24 },
   };
-  const solutions = [
+  const solutions = customSolutions ?? [
     first,
     {
       ...first,
@@ -2747,6 +2747,326 @@ test("returning to Loops refreshes the advice before offering tasks", async () =
   expect(text(get("loop-list"))).not.toContain("Sin coincidencias.");
   await h.api.refresh();
   expect(text(get("loop-list"))).toContain("Esperá la actualización de GitHub.");
+});
+
+test("safe bulk select in Todas selects only Sugerida rows and keeps Seleccionar todas for explicit filters or all-suggested lists", async () => {
+  const mixed = [
+    {
+      key: "s1",
+      rank: 1,
+      title: "Solución segura 1",
+      problem: "Orden del foco",
+      summary: "Mantener el foco.",
+      goals: ["g"],
+      insights: ["i1"],
+      updated: 3,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "s2",
+      rank: 1,
+      title: "Solución segura 2",
+      problem: "Anuncio de progreso",
+      summary: "Informar al lector.",
+      goals: ["g"],
+      insights: ["i2"],
+      updated: 2,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "r1",
+      rank: 1,
+      title: "Reutilizar lista",
+      problem: "Tiempos de carga",
+      summary: "Evitar consulta.",
+      goals: ["g"],
+      insights: ["i3"],
+      updated: 1,
+      risk: "MEDIUM",
+      advice: { verdict: "review", reason: "Tiene un PR con conflictos.", pr: 264 },
+    },
+    {
+      key: "x1",
+      rank: 1,
+      title: "Aumentar contraste",
+      problem: "Lectura del menú",
+      summary: "Subir contraste.",
+      goals: ["g"],
+      insights: ["i4"],
+      updated: 0,
+      risk: "LOW",
+      advice: { verdict: "reject", reason: "PR integrado.", pr: 316 },
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(mixed);
+  const bulkBtn = () => nodes(get("loop-selection")).find((n) => n.tagName === "BUTTON");
+  expect(text(bulkBtn())).toBe("Seleccionar sugeridas (2)");
+  bulkBtn().click();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (2)");
+  const checkboxes = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  expect(checkboxes.map((c) => c.checked)).toEqual([true, true, false, false]);
+
+  // Clear selection and switch to explicit Descartar filter (with 2 reject items) -> Seleccionar todas
+  const twoRejects = [
+    mixed[3],
+    {
+      ...mixed[3],
+      key: "x2",
+      insights: ["i5"],
+      problem: "Otro duplicado",
+    },
+  ];
+  const onlyRejects = await loopPanel(twoRejects);
+  // In Todas with zero suggest rows, bulk select is hidden so Descartar rows are never bulk-selected by default.
+  expect(onlyRejects.get("loop-selection").hidden).toBeTrue();
+  const rejectFilter = onlyRejects
+    .nodes(onlyRejects.get("loop-advisor"))
+    .find((n) => n.tagName === "BUTTON" && onlyRejects.text(n).includes("Descartar"));
+  rejectFilter.click();
+  const explicitBulk = onlyRejects
+    .nodes(onlyRejects.get("loop-selection"))
+    .find((n) => n.tagName === "BUTTON");
+  expect(onlyRejects.text(explicitBulk)).toBe("Seleccionar todas");
+
+  // All-suggested list in Todas keeps Seleccionar todas.
+  const allSuggested = await loopPanel([mixed[0], mixed[1]]);
+  const allBulk = allSuggested
+    .nodes(allSuggested.get("loop-selection"))
+    .find((n) => n.tagName === "BUTTON");
+  expect(allSuggested.text(allBulk)).toBe("Seleccionar todas");
+});
+
+test("advisor filter switches preserve manual picks and show hidden-selection indicator", async () => {
+  const mixed = [
+    {
+      key: "s1",
+      rank: 1,
+      title: "Solución segura",
+      problem: "Orden del foco",
+      summary: "Mantener el foco.",
+      goals: ["g"],
+      insights: ["i1"],
+      updated: 3,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "r1",
+      rank: 1,
+      title: "Reutilizar lista",
+      problem: "Tiempos de carga",
+      summary: "Evitar consulta.",
+      goals: ["g"],
+      insights: ["i2"],
+      updated: 2,
+      risk: "MEDIUM",
+      advice: { verdict: "review", reason: "PR con conflictos.", pr: 264 },
+    },
+    {
+      key: "x1",
+      rank: 1,
+      title: "Aumentar contraste",
+      problem: "Lectura del menú",
+      summary: "Subir contraste.",
+      goals: ["g"],
+      insights: ["i3"],
+      updated: 1,
+      risk: "LOW",
+      advice: { verdict: "reject", reason: "PR integrado.", pr: 316 },
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(mixed);
+  const filterBtn = (label: string) =>
+    nodes(get("loop-advisor")).find((n) => n.tagName === "BUTTON" && text(n).includes(label));
+
+  // Pick one Sugerida and one Descartar in Todas view.
+  const boxes = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  boxes[0].checked = true;
+  boxes[0].onchange();
+  boxes[2].checked = true;
+  boxes[2].onchange();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (2)");
+  expect(text(get("loop-selection"))).not.toContain("oculta por filtro");
+
+  // Switch to Sugeridas: picks persist and 1 picked item is hidden by filter.
+  filterBtn("Sugeridas").click();
+  expect(get("loop-selection").hidden).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("2 seleccionadas (1 oculta por filtro)");
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (2)");
+
+  // Switch to Revisar: both picked items are hidden by filter.
+  filterBtn("Revisar").click();
+  expect(text(get("loop-selection"))).toContain("2 seleccionadas (2 ocultas por filtro)");
+
+  // Switch back to Todas: both picks remain checked and hidden indicator disappears.
+  filterBtn("Todas").click();
+  expect(text(get("loop-selection"))).not.toContain("oculta por filtro");
+  const afterBoxes = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  expect(afterBoxes.map((c) => c.checked)).toEqual([true, false, true]);
+});
+
+test("guarded confirm modal sorts risk-first, warns on Descartar/Revisar, and supports inline removal", async () => {
+  const mixed = [
+    {
+      key: "s1",
+      rank: 1,
+      title: "Mantener el foco",
+      problem: "Orden del foco",
+      summary: "Foco dentro de la tarjeta.",
+      goals: ["g"],
+      insights: ["i1"],
+      updated: 3,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "r1",
+      rank: 1,
+      title: "Reutilizar lista",
+      problem: "Tiempos de carga",
+      summary: "Evitar consulta.",
+      goals: ["g"],
+      insights: ["i2"],
+      updated: 2,
+      risk: "MEDIUM",
+      advice: { verdict: "review", reason: "PR con conflictos.", pr: 264 },
+    },
+    {
+      key: "x1",
+      rank: 1,
+      title: "Aumentar contraste",
+      problem: "Lectura del menú",
+      summary: "Subir contraste.",
+      goals: ["g"],
+      insights: ["i3"],
+      updated: 1,
+      risk: "LOW",
+      advice: { verdict: "reject", reason: "PR integrado.", pr: 316 },
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(mixed);
+  for (const box of nodes(get("loop-list")).filter((n) => n.type === "checkbox")) {
+    box.checked = true;
+    box.onchange();
+  }
+  const startSelection = nodes(get("loop-selection")).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Iniciar selección (3)"),
+  );
+  startSelection.click();
+
+  const detail = get("detail-content");
+  const form = nodes(detail).find((n) => n.tagName === "FORM");
+  const choices = () => nodes(detail).filter((n) => n.className === "loop-choice");
+  const warning = () => nodes(detail).find((n) => n.className.includes("loop-warning"));
+  const submitBtn = () =>
+    nodes(detail).find((n) => n.tagName === "BUTTON" && n.className.includes("primary"));
+  const heading = () => detail.children[0];
+
+  // Risk-first ordering: Descartar -> Revisar -> Sugerida.
+  expect(choices().map((c) => text(c))).toEqual([
+    expect.stringContaining("Lectura del menú"),
+    expect.stringContaining("Tiempos de carga"),
+    expect.stringContaining("Orden del foco"),
+  ]);
+  expect(heading().textContent).toBe("Iniciar 3 tareas");
+  expect(submitBtn().textContent).toBe("Iniciar 3 tareas");
+  expect(form.elements.confirm.value).toBe("3");
+  expect(warning().hidden).toBeFalse();
+  expect(text(warning())).toContain("1 tarea marcada para Descartar");
+  expect(text(warning())).toContain("1 para Revisar");
+
+  // Click Quitar Descartar (1).
+  const dropReject = nodes(warning()).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Quitar Descartar (1)"),
+  );
+  expect(dropReject.type).toBe("button");
+  dropReject.click();
+
+  expect(choices()).toHaveLength(2);
+  expect(heading().textContent).toBe("Iniciar 2 tareas");
+  expect(submitBtn().textContent).toBe("Iniciar 2 tareas");
+  expect(form.elements.confirm.value).toBe("2");
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (2)");
+  expect(warning().hidden).toBeFalse();
+  expect(text(warning())).toContain("1 tarea marcada para Revisar");
+  expect(text(warning())).not.toContain("Quitar Descartar");
+
+  // Remove the Revisar card individually via its Quitar button.
+  const removeReview = nodes(choices()[0]).find(
+    (n) => n.tagName === "BUTTON" && n.className.includes("loop-choice-remove"),
+  );
+  expect(removeReview.type).toBe("button");
+  removeReview.click();
+
+  expect(choices()).toHaveLength(1);
+  expect(heading().textContent).toBe("Iniciar tarea");
+  expect(submitBtn().textContent).toBe("Iniciar tarea");
+  expect(form.elements.confirm.value).toBe("1");
+  expect(warning().hidden).toBeTrue();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+
+  // Remove the last card -> closes #detail and updates selection bar.
+  const removeLast = nodes(choices()[0]).find(
+    (n) => n.tagName === "BUTTON" && n.className.includes("loop-choice-remove"),
+  );
+  removeLast.click();
+  expect(get("detail").open).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("Seleccionar sugeridas (1)");
+});
+
+test("#loop-search matches visible advisor verdict labels (Sugerida, Revisar, Descartar)", async () => {
+  const mixed = [
+    {
+      key: "s1",
+      rank: 1,
+      title: "Mantener el foco",
+      problem: "Orden del foco",
+      summary: "Foco dentro de la tarjeta.",
+      goals: ["g"],
+      insights: ["i1"],
+      updated: 3,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "r1",
+      rank: 1,
+      title: "Reutilizar lista",
+      problem: "Tiempos de carga",
+      summary: "Evitar consulta.",
+      goals: ["g"],
+      insights: ["i2"],
+      updated: 2,
+      risk: "MEDIUM",
+      advice: { verdict: "review", reason: "PR con conflictos.", pr: 264 },
+    },
+    {
+      key: "x1",
+      rank: 1,
+      title: "Aumentar contraste",
+      problem: "Lectura del menú",
+      summary: "Subir contraste.",
+      goals: ["g"],
+      insights: ["i3"],
+      updated: 1,
+      risk: "LOW",
+      advice: { verdict: "reject", reason: "PR integrado.", pr: 316 },
+    },
+  ];
+  const { get, text } = await loopPanel(mixed);
+  for (const [query, expectedProblem] of [
+    ["Descartar", "Lectura del menú"],
+    ["Revisar", "Tiempos de carga"],
+    ["Sugerida", "Orden del foco"],
+  ] as const) {
+    get("loop-search").value = query;
+    get("loop-search").oninput();
+    expect(get("loop-count").textContent).toBe("1 sugerencia");
+    expect(text(get("loop-list"))).toContain(expectedProblem);
+    expect(text(get("loop-list"))).not.toContain("No hay resultados");
+  }
 });
 
 test("healthDetail validates feedback, routes #loop-settings to Límites, unifies pause controls, and matches selector back link", async () => {

@@ -28,6 +28,7 @@ function createLoopPanel() {
     reject: ["Descartar", "pink", "reject"],
   };
   const order = Object.keys(verdicts);
+  const riskOrder = { reject: 0, review: 1, suggest: 2 };
   const adviceOrder = (a, b) =>
     error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
   function recommendation(p, s) {
@@ -50,6 +51,7 @@ function createLoopPanel() {
     page = 0,
     archive = false;
   const picks = new Map();
+  let visibleKeys = new Set();
   const goals = (p, s) => p.goals.filter((g) => s.goals.includes(g.id));
   const description = (p, s) =>
     goals(p, s)
@@ -129,7 +131,7 @@ function createLoopPanel() {
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
       body.set("revision", rev);
-      body.set("confirm", confirm);
+      body.set("confirm", typeof confirm === "function" ? confirm() : confirm);
       try {
         const r = await postForm("/dashboard/loops", body, {
           timeoutMs: 15000,
@@ -171,42 +173,182 @@ function createLoopPanel() {
   }
 
   function confirm(rows) {
+    const ordered = [...rows].sort(
+      (a, b) =>
+        (riskOrder[a.selected.advice?.verdict] ?? 3) - (riskOrder[b.selected.advice?.verdict] ?? 3),
+    );
+    const confirmInput = Object.assign(el("input"), {
+      type: "hidden",
+      name: "confirm",
+      value: String(ordered.length),
+    });
+    const warning = div("loop-warning flex");
+    warning.setAttribute("role", "status");
+    warning.hidden = true;
+    const entries = [];
+    let form;
+    const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
+
+    function updateModal() {
+      const count = entries.length;
+      if (!count) {
+        $("detail").close();
+        display();
+        return;
+      }
+      const nextTitle = modalTitle(count);
+      confirmInput.value = String(count);
+      const heading =
+        $("detail-content").children[0]?.id === "detail-title"
+          ? $("detail-content").children[0]
+          : $("detail-title");
+      if (heading) heading.textContent = nextTitle;
+      const actions = form?.children[form.children.length - 1];
+      const send = actions?.children[1];
+      if (send) send.textContent = nextTitle;
+      let rejectCount = 0;
+      let reviewCount = 0;
+      for (const item of entries) {
+        const v = item.current.advice?.verdict;
+        if (v === "reject") rejectCount++;
+        else if (v === "review") reviewCount++;
+      }
+      warning.hidden = !rejectCount && !reviewCount;
+      if (!warning.hidden) {
+        const copy = el("p", "loop-warning-text", "Atención: incluís ");
+        if (rejectCount) {
+          copy.append(
+            el(
+              "strong",
+              "pink",
+              rejectCount === 1
+                ? "1 tarea marcada para Descartar"
+                : rejectCount + " tareas marcadas para Descartar",
+            ),
+          );
+        }
+        if (rejectCount && reviewCount) copy.append(" y ");
+        if (reviewCount) {
+          copy.append(
+            el(
+              "strong",
+              "orange",
+              reviewCount === 1
+                ? rejectCount
+                  ? "1 para Revisar"
+                  : "1 tarea marcada para Revisar"
+                : rejectCount
+                  ? reviewCount + " para Revisar"
+                  : reviewCount + " tareas marcadas para Revisar",
+            ),
+          );
+        }
+        copy.append(".");
+        const content = [div("loop-warning-body flex", icon("warning"), copy)];
+        if (rejectCount) {
+          const dropLabel = "Quitar Descartar (" + rejectCount + ")";
+          const drop = button(
+            "btn loop-warning-action",
+            dropLabel,
+            () => {
+              removeEntries((item) => item.current.advice?.verdict === "reject");
+            },
+            dropLabel,
+          );
+          drop.type = "button";
+          content.push(drop);
+        }
+        warning.replaceChildren(...content);
+      } else {
+        warning.replaceChildren();
+      }
+    }
+
+    function removeEntries(predicate) {
+      let removed = false;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (!predicate(entries[i])) continue;
+        const [item] = entries.splice(i, 1);
+        picks.delete(item.pickKey);
+        item.card.remove();
+        removed = true;
+      }
+      if (!removed) return;
+      updateModal();
+      if (entries.length) {
+        display();
+        const nextFocus =
+          entries[0].removeBtn ||
+          ($("detail-content").children[0]?.id === "detail-title"
+            ? $("detail-content").children[0]
+            : null);
+        nextFocus?.focus?.({ preventScroll: true });
+      }
+    }
+
     const fields = [
+      confirmInput,
       el(
         "p",
         "",
         "Stitch implementará cada solución y podrá abrir un PR hacia develop. Las tareas consumen cupo y esperarán en la cola si se alcanza el límite.",
       ),
+      warning,
     ];
-    for (const { p, options, selected } of rows) {
+    for (const rowData of ordered) {
+      const { p, options, selected } = rowData;
       const select = el("select");
       select.name = "pick";
-      const summary = el("p", "");
-      const meta = div("flex");
+      select.setAttribute("aria-label", "Solución para " + selected.problem);
+      const summary = el("p", "loop-choice-summary");
+      const meta = div("flex loop-choice-meta");
       const advice = div("loop-choice-advice");
       for (const s of options) select.add(new Option(s.title, s.key));
       select.value = selected.key;
+      const entry = {
+        pickKey: rowData.t ? rowData.t.key : selected.key,
+        current: selected,
+        card: null,
+        removeBtn: null,
+      };
+      const removeBtn = button(
+        "text-link loop-choice-remove",
+        "Quitar " + selected.problem,
+        () => removeEntries((item) => item === entry),
+        "Quitar",
+      );
+      removeBtn.type = "button";
+      entry.removeBtn = removeBtn;
+      const header = div(
+        "loop-choice-head flex",
+        div(
+          "loop-choice-title",
+          span("muted", p.repo + " · " + description(p, selected)),
+          el("strong", "", selected.problem),
+        ),
+        removeBtn,
+      );
+      const card = div("loop-choice", header, select, meta, summary, advice);
+      entry.card = card;
       select.onchange = () => {
-        const s = options[select.selectedIndex];
+        const s = options[select.selectedIndex] || selected;
+        entry.current = s;
         summary.textContent = s.summary;
         advice.replaceChildren(recommendation(p, s));
         meta.replaceChildren(
           badge(risk[s.risk] || ["Riesgo sin evaluar", "muted"]),
           span("muted", "Opción " + (select.selectedIndex + 1) + " de " + options.length),
         );
+        if (form) updateModal();
       };
       select.onchange();
-      const label = el(
-        "label",
-        "",
-        p.repo + " · " + description(p, selected),
-        el("strong", "", selected.problem),
-        select,
-      );
-      fields.push(div("loop-choice", label, meta, summary, advice));
+      entries.push(entry);
+      fields.push(card);
     }
-    const title = rows.length === 1 ? "Iniciar tarea" : "Iniciar " + rows.length + " tareas";
-    showDetail(title, submitForm("start", String(rows.length), fields, title));
+    const title = modalTitle(entries.length);
+    form = submitForm("start", () => String(entries.length), fields, title);
+    showDetail(title, form);
+    updateModal();
   }
 
   function taskDetail(p, t) {
@@ -291,17 +433,33 @@ function createLoopPanel() {
   function selection() {
     const target = $("loop-selection");
     target.hidden = !picks.size;
+    let hiddenCount = 0;
+    for (const key of picks.keys()) if (!visibleKeys.has(key)) hiddenCount++;
     const start = "Iniciar selección (" + picks.size + ")";
+    const clear = button(
+      "text-link",
+      "Limpiar selección",
+      () => {
+        picks.clear();
+        display();
+      },
+      "Limpiar selección",
+    );
+    const left = hiddenCount
+      ? div(
+          "loop-selection-meta flex",
+          span(
+            "loop-selection-summary",
+            (picks.size === 1 ? "1 seleccionada" : picks.size + " seleccionadas") +
+              " (" +
+              (hiddenCount === 1 ? "1 oculta por filtro" : hiddenCount + " ocultas por filtro") +
+              ")",
+          ),
+          clear,
+        )
+      : clear;
     target.replaceChildren(
-      button(
-        "text-link",
-        "Limpiar selección",
-        () => {
-          picks.clear();
-          display();
-        },
-        "Limpiar selección",
-      ),
+      left,
       button("btn primary", start, () => confirm([...picks.values()]), icon("play"), start),
     );
   }
@@ -412,7 +570,6 @@ function createLoopPanel() {
         () => {
           verdict = key;
           page = 0;
-          picks.clear();
           display();
         },
         name,
@@ -599,7 +756,9 @@ function createLoopPanel() {
           t.problem,
           t.title,
           t.pr && "#" + t.pr,
-          ...(!error && t.advice ? [t.advice.reason, t.advice.pr && "#" + t.advice.pr] : []),
+          ...(!error && t.advice
+            ? [verdicts[t.advice.verdict]?.[0], t.advice.reason, t.advice.pr && "#" + t.advice.pr]
+            : []),
           ...(options?.map((s) => s.title) || [state(t)[0]]),
         ]
           .join(" ")
@@ -631,24 +790,32 @@ function createLoopPanel() {
         act,
       );
     }
+    visibleKeys = new Set(items.map((x) => x.t.key));
     selection();
     const selectable = items.filter((r) => r.p.ready && r.options && !error);
     if (!picks.size && selectable.length > 1) {
-      $("loop-selection").hidden = false;
-      const label = selectable.length > 50 ? "Seleccionar 50" : "Seleccionar todas";
-      $("loop-selection").replaceChildren(
-        span("", "Una solución por sugerencia"),
-        button(
-          "text-link",
-          label,
-          () => {
-            for (const entry of selectable.slice(0, 50))
-              picks.set(entry.t.key, { ...entry, selected: entry.t });
-            display();
-          },
-          label,
-        ),
-      );
+      const suggested = selectable.filter((r) => r.t.advice.verdict === "suggest");
+      let batch = selectable.slice(0, 50);
+      let label = selectable.length > 50 ? "Seleccionar 50" : "Seleccionar todas";
+      if (!verdict && suggested.length < selectable.length) {
+        batch = suggested.slice(0, 50);
+        label = "Seleccionar sugeridas (" + batch.length + ")";
+      }
+      if (batch.length) {
+        $("loop-selection").hidden = false;
+        $("loop-selection").replaceChildren(
+          span("", "Una solución por sugerencia"),
+          button(
+            "text-link",
+            label,
+            () => {
+              for (const entry of batch) picks.set(entry.t.key, { ...entry, selected: entry.t });
+              display();
+            },
+            label,
+          ),
+        );
+      }
     }
     const pages = Math.max(1, Math.ceil(items.length / size));
     page = Math.min(page, pages - 1);
