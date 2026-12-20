@@ -339,6 +339,11 @@ export class Dashboard {
       return response;
     }
     if (row?.reviewAction?.status !== "ready") return { result: "stale" };
+    if (form.get("action") === "codex") {
+      if (form.get("confirm") !== "review") return { result: "invalid" };
+      if (row.conflict) return { result: "stale" };
+      return this.codex.send(row.num, sha, authorized, "bulk-review");
+    }
     return this.codex.send(row.num, sha, authorized);
   }
   changeWorker(form: URLSearchParams) {

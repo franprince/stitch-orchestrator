@@ -16,6 +16,7 @@ function canUnblock(r) {
   if (r.conflict) {
     return ["ready", "error", "preparing", "proposed"].includes(r.conflictFix?.result ?? "");
   }
+  if (r.reviewAction?.kind === "codex") return r.reviewAction.status === "ready";
   if (r.resolution?.status === "manual") {
     return !r.resolution.stopped && !r.resolution.astra;
   }

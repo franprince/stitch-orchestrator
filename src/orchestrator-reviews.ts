@@ -106,7 +106,12 @@ export class OrchestratorReviews {
     };
   }
 
-  private async check(api: API, num: number, sha: string, action: "review" | "merge") {
+  private async check(
+    api: API,
+    num: number,
+    sha: string,
+    action: "review" | "bulk-review" | "merge",
+  ) {
     try {
       const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
       const expected = action === "merge" ? "ok" : undefined;
@@ -122,6 +127,9 @@ export class OrchestratorReviews {
         pr.labels.some(rejectionLabel)
       )
         return "stale";
+      // A base change can introduce conflicts even when the selected SHA is unchanged.
+      if (action === "bulk-review" && (pr.mergeable !== true || pr.mergeable_state === "dirty"))
+        return "blocked";
       if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
         return "blocked";
     } catch {
@@ -154,9 +162,14 @@ export class OrchestratorReviews {
     }
   }
 
-  async send(num: number, sha: string, authorized: () => boolean) {
+  async send(
+    num: number,
+    sha: string,
+    authorized: () => boolean,
+    mode: "review" | "bulk-review" = "review",
+  ) {
     const api = this.controls.guard(ownRepo, this.client(num));
-    const error = await this.check(api, num, sha, "review");
+    const error = await this.check(api, num, sha, mode);
     if (error) return { result: error };
     if (!authorized() || this.paused()) return { result: "stale" };
     const claim = this.db.run(
