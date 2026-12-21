@@ -511,23 +511,46 @@ export function diffRuleset(existing: LiveRuleset | null, desired: RulesetPayloa
   return gaps;
 }
 
+type SubprocessOptions = {
+  cwd?: string;
+  stdin?: Blob | "ignore";
+};
+
+type SubprocessResult = {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+};
+
+async function runSubprocess(
+  cmd: string[],
+  options: SubprocessOptions = {},
+): Promise<SubprocessResult> {
+  const proc = Bun.spawn(cmd, {
+    cwd: options.cwd,
+    stdin: options.stdin ?? "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+
+  return { stdout, stderr, exitCode };
+}
+
 export function createGhApi(repo: string): GhApiFn {
   return async (path, method = "GET", body) => {
     const fullPath = path ? `repos/${repo}/${path}` : `repos/${repo}`;
     const args = ["gh", "api", "--method", method, fullPath];
     if (body) args.push("--input", "-");
 
-    const proc = Bun.spawn(args, {
+    const { stdout, stderr, exitCode } = await runSubprocess(args, {
       stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
     });
-
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
 
     if (exitCode !== 0) {
       const statusMatch = stderr.match(/HTTP\s+(\d{3})/);
@@ -546,18 +569,9 @@ export async function findLocalBranchReferences(
   repoRoot: string,
   branch: string = LEGACY_BRANCH,
 ): Promise<LocalReference[]> {
-  const proc = Bun.spawn(["git", "grep", "-n", "--", branch], {
+  const { stdout, stderr, exitCode } = await runSubprocess(["git", "grep", "-n", "--", branch], {
     cwd: repoRoot,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
   });
-
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
 
   if (exitCode === 1) return [];
   if (exitCode !== 0) {
@@ -820,68 +834,7 @@ export async function runProtectDevelop(
     }
   }
 
-  if (options.apply) {
-    if (blockers.length > 0) {
-      log("");
-      log("Aborted --apply due to blockers above. No mutations were sent.");
-      return {
-        repo: options.repo,
-        mode,
-        workflows,
-        defaultBranch,
-        openLegacyPulls,
-        localReferences,
-        legacyBranch,
-        existingRulesetId: existingRuleset?.id ?? null,
-        desiredRuleset,
-        gaps,
-        blockers,
-        plannedCalls,
-        appliedCalls,
-        exitCode: 1,
-      };
-    }
-
-    for (const call of plannedCalls) {
-      await ghApi(call.path, call.method, call.body);
-      appliedCalls.push(call);
-    }
-
-    log("");
-    log(
-      appliedCalls.length > 0
-        ? `Applied ${appliedCalls.length} change(s) successfully.`
-        : "Already converged. No changes needed.",
-    );
-
-    return {
-      repo: options.repo,
-      mode,
-      workflows,
-      defaultBranch,
-      openLegacyPulls,
-      localReferences,
-      legacyBranch,
-      existingRulesetId: existingRuleset?.id ?? null,
-      desiredRuleset,
-      gaps,
-      blockers,
-      plannedCalls,
-      appliedCalls,
-      exitCode: 0,
-    };
-  }
-
-  // Dry-run / check mode
-  const exitCode = blockers.length === 0 && gaps.length === 0 ? 0 : 1;
-  log("");
-  log(
-    exitCode === 0
-      ? "PASS: Live GitHub governance settings match tracked workflows."
-      : "DRIFT: Re-run with --apply (using local gh credentials) to converge settings.",
-  );
-
-  return {
+  const buildReport = (exitCode: number): AuditReport => ({
     repo: options.repo,
     mode,
     workflows,
@@ -896,7 +849,40 @@ export async function runProtectDevelop(
     plannedCalls,
     appliedCalls,
     exitCode,
-  };
+  });
+
+  if (options.apply) {
+    if (blockers.length > 0) {
+      log("");
+      log("Aborted --apply due to blockers above. No mutations were sent.");
+      return buildReport(1);
+    }
+
+    for (const call of plannedCalls) {
+      await ghApi(call.path, call.method, call.body);
+      appliedCalls.push(call);
+    }
+
+    log("");
+    log(
+      appliedCalls.length > 0
+        ? `Applied ${appliedCalls.length} change(s) successfully.`
+        : "Already converged. No changes needed.",
+    );
+
+    return buildReport(0);
+  }
+
+  // Dry-run / check mode
+  const exitCode = blockers.length === 0 && gaps.length === 0 ? 0 : 1;
+  log("");
+  log(
+    exitCode === 0
+      ? "PASS: Live GitHub governance settings match tracked workflows."
+      : "DRIFT: Re-run with --apply (using local gh credentials) to converge settings.",
+  );
+
+  return buildReport(exitCode);
 }
 
 if (import.meta.main) {
