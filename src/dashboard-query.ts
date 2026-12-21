@@ -101,7 +101,7 @@ function parsePageSize(raw: string | null, fallback: number, max = MAX_PAGE_SIZE
   return Math.min(n, max);
 }
 
-export function isExcludedDiscardedClosedPR(
+function isExcludedDiscardedClosedPR(
   r: ClassifiedRow,
   byBatch: ReadonlyMap<string, BaseBatchSummary>,
 ): boolean {

@@ -68,7 +68,6 @@
           "batchStage",
           "button",
           "cliDescription",
-          "discardedSource",
           "div",
           "el",
           "icon",
@@ -289,7 +288,6 @@
       "javascript": {
         "globals": [
           "batchMap",
-          "batchReasons",
           "batchSources",
           "canUnblock",
           "classifyVerdict",
@@ -302,8 +300,6 @@
           "formatReleaseTechnicalDetail",
           "fixingCI",
           "hasCodex",
-          "legacyBatchMessages",
-          "legacyReleaseMessages",
           "mapReason",
           "matchesRevision",
           "prStateCode",
@@ -311,7 +307,6 @@
           "processingInfo",
           "processingOptions",
           "processingStates",
-          "releaseReasons",
           "releaseStates",
           "renderTurns",
           "requestedProcessing",
