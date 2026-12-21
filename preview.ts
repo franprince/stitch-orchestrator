@@ -584,6 +584,7 @@ const loops = new Loops(
   { repos: loopRepos },
 );
 panel.loops = loops;
+loops.wake = () => void loops.tick();
 await loops.tick();
 const csrf = crypto.randomUUID();
 const server = Bun.serve({
@@ -671,6 +672,10 @@ const server = Bun.serve({
         );
       }
       if (pathname === "/dashboard/loops") {
+        if (form.get("action") === "sync") {
+          const status = loops.requestSync();
+          return Response.json({ result: status, status, csrf, board: loops.view() });
+        }
         const result = loops.change(form);
         if (result === "invalid" || result === "stale") return new Response(null, { status: 409 });
         await loops.tick();
