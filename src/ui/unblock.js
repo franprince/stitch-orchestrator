@@ -75,19 +75,33 @@ async function unblockRequest({ r, action, model, id }) {
   return response.data;
 }
 
-async function runUnblock(tasks, current, report) {
+async function runUnblock(tasks, current, report, options = {}) {
+  const { shouldStop = () => false, onActive } = options;
   // Limit concurrent GitHub/model jobs. Poll only status, never replay a write.
   const pending = [];
   const queue = tasks.slice();
   let sessionExpired = false;
+  let stopped = false;
   while (current() && (queue.length || pending.length)) {
+    if (shouldStop()) {
+      stopped = true;
+      for (const other of queue) report(other, { result: "stopped" });
+      for (const other of pending)
+        report(other.task, {
+          result: "stopped",
+          error: "Detenido. Consultá el estado desde el PR.",
+        });
+      break;
+    }
     const poll = pending.length && (!queue.length || pending.length >= 3);
     if (poll) {
       const wait = pending[0].after - Date.now();
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
       if (!current()) break;
+      if (shouldStop()) continue;
     }
     const task = poll ? pending.shift().task : queue.shift();
+    onActive?.(task, { poll: !!poll });
     try {
       const state = await unblockRequest(poll ? { r: task.r, action: "status" } : task);
       if (state.result === "session_expired") {
@@ -120,7 +134,7 @@ async function runUnblock(tasks, current, report) {
       break;
     }
   }
-  return { sessionExpired };
+  return stopped ? { sessionExpired, stopped: true } : { sessionExpired };
 }
 
 function unblockDialog(rows) {
@@ -188,12 +202,20 @@ function unblockDialog(rows) {
       for (const { input } of items) input.checked = all.checked && !input.disabled;
       update();
     };
+    const clearedNote = el("p", "unblock-notice orange");
+    clearedNote.setAttribute("role", "status");
     function change() {
+      let cleared = 0;
       for (const item of items) {
         const { input, r, reason } = item;
+        const wasChecked = input.checked;
         item.task = unblockTask(r, select?.value);
-        input.checked = false;
-        input.disabled = !!item.task.disabled;
+        const disabled = !!item.task.disabled;
+        input.disabled = disabled;
+        if (disabled) {
+          if (wasChecked) cleared++;
+          input.checked = false;
+        }
         reason.textContent =
           item.task.disabled ||
           (item.task.action === "status"
@@ -202,6 +224,11 @@ function unblockDialog(rows) {
               ? r.processing?.reason
               : "");
       }
+      clearedNote.textContent = cleared
+        ? cleared === 1
+          ? "Se desmarcó 1 PR que dejó de ser elegible con esta opción."
+          : "Se desmarcaron " + cleared + " PRs que dejaron de ser elegibles con esta opción."
+        : "";
       update();
     }
     if (select) select.onchange = change;
@@ -211,6 +238,7 @@ function unblockDialog(rows) {
         "unblock-group",
         div("unblock-heading flex", heading, ...(select ? [select] : [])),
         note,
+        clearedNote,
         list,
       ),
     );
@@ -346,12 +374,19 @@ function unblockDialog(rows) {
   };
 
   async function execute(tasks) {
-    const progress = el(
-      "p",
-      "",
-      "Mantené esta ventana abierta. Si la cerrás se detendrán los envíos pendientes.",
-    );
+    const total = tasks.length;
+    const done = new Set();
+    let stopRequested = false;
+    const progress = el("p", "");
     progress.setAttribute("role", "status");
+    const updateProgress = () => {
+      const counter = done.size + " de " + total;
+      progress.textContent = stopRequested
+        ? "Deteniendo tras el envío en curso… (" + counter + ")"
+        : counter +
+          " · Mantené esta ventana abierta. Si la cerrás se detendrán los envíos pendientes.";
+    };
+    updateProgress();
     const list = div("unblock-results");
     const proposals = [];
     const states = new Map();
@@ -360,8 +395,29 @@ function unblockDialog(rows) {
       states.set(task, status);
       list.append(div("unblock-summary", title(task.r, true), status));
     }
-    panel.replaceChildren(progress, list);
+    const stop = button(
+      "btn",
+      "Detener envíos pendientes",
+      () => {
+        if (stopRequested) return;
+        stopRequested = true;
+        stop.disabled = true;
+        stop.textContent = "Deteniendo…";
+        updateProgress();
+      },
+      "Detener",
+    );
+    const footer = actions(stop);
+    panel.replaceChildren(progress, list, footer);
     showDetail("Resultado por PR", panel);
+    const activeLabel = (task, poll) => {
+      if (poll) return "Consultando estado…";
+      if (task.action === "discard") return "Cerrando PR…";
+      if (task.action === "apply") return "Aplicando propuesta…";
+      if (task.action === "propose") return "Solicitando propuesta…";
+      if (task.action === "status") return "Consultando propuesta…";
+      return "Enviando…";
+    };
     const messages = {
       preparing: "Preparando propuesta…",
       applying: "Actualizando la rama…",
@@ -372,30 +428,65 @@ function unblockDialog(rows) {
       ready: "Propuesta vencida. Pedí una nueva.",
       unknown: "Actualización sin confirmar. Revisá GitHub.",
       unconfirmed: "Cierre sin confirmar. Quedó en observación. Revisá GitHub.",
+      stopped: "Detenido antes de enviar",
     };
-    const outcome = await runUnblock(tasks, current, (task, state) => {
-      const status = states.get(task);
-      status.textContent = state.error || messages[state.result] || "Revisá el estado del PR.";
-      status.className = ["proposed", "applied", "queued", "discarded"].includes(state.result)
-        ? "green"
-        : ["preparing", "applying"].includes(state.result)
-          ? "muted"
-          : "orange";
-      if (state.result === "proposed") proposals.push({ r: task.r, state });
-    });
+    const outcome = await runUnblock(
+      tasks,
+      current,
+      (task, state) => {
+        const status = states.get(task);
+        status.textContent = state.error || messages[state.result] || "Revisá el estado del PR.";
+        status.className = ["proposed", "applied", "queued", "discarded"].includes(state.result)
+          ? "green"
+          : ["preparing", "applying"].includes(state.result) ||
+              (state.result === "stopped" && !state.error)
+            ? "muted"
+            : "orange";
+        if (state.result === "proposed") proposals.push({ r: task.r, state });
+        if (!["preparing", "applying", "stopped"].includes(state.result)) {
+          done.add(task);
+          updateProgress();
+        }
+      },
+      {
+        shouldStop: () => stopRequested,
+        onActive: (task, { poll }) => {
+          const status = states.get(task);
+          status.className = "unblock-active blue";
+          status.replaceChildren(span("spinner"), span("", activeLabel(task, poll)));
+        },
+      },
+    );
     if (!current()) return refresh();
     if (outcome?.sessionExpired) {
       progress.className = "orange";
       progress.setAttribute("role", "alert");
       progress.textContent =
-        "Tu sesión venció. Los PRs ya procesados conservaron su resultado. Iniciá sesión de nuevo para continuar con los pendientes.";
+        "Tu sesión venció (" +
+        done.size +
+        " de " +
+        total +
+        "). Los PRs ya procesados conservaron su resultado. Iniciá sesión de nuevo para continuar con los pendientes.";
       const signIn = Object.assign(el("a", "btn primary", "Iniciar sesión"), {
         href: "/dashboard",
       });
-      return panel.append(actions(close, signIn));
+      footer.replaceChildren(close, signIn);
+      return;
     }
-    progress.textContent = "Consultá el resultado de cada PR antes de repetir una acción.";
-    if (!proposals.length) return panel.append(actions(close));
+    progress.textContent = outcome?.stopped
+      ? "Envío detenido (" +
+        done.size +
+        " de " +
+        total +
+        "). Los PRs ya procesados conservaron su resultado."
+      : done.size +
+        " de " +
+        total +
+        " · Consultá el resultado de cada PR antes de repetir una acción.";
+    if (!proposals.length) {
+      footer.replaceChildren(close);
+      return;
+    }
     const apply = el("button", "btn primary");
     const all = check();
     const picks = [];
@@ -424,7 +515,8 @@ function unblockDialog(rows) {
     };
     apply.onclick = () => execute(picks.filter(({ input }) => input.checked));
     update();
-    panel.append(actions(close, apply));
+    footer.replaceChildren(close, apply);
+    panel.append(footer);
   }
 
   choose();

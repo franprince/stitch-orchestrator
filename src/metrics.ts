@@ -546,18 +546,36 @@ export class Metrics {
       throw error;
     }
   }
-  async poll(
+  // The manual Loops refresh and the timer use the same repository set.
+  // Join an existing pass so that an older response cannot overwrite a newer one.
+  private refreshing?: Promise<void>;
+  refresh(
     repos: Repo[],
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
   ) {
-    await mapWithConcurrency(repos, repoSyncConcurrency, async (r) => {
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = mapWithConcurrency(repos, repoSyncConcurrency, async (r) => {
       try {
         await this.sync(r, request, stopped);
       } catch (error) {
         console.error("Dashboard sync failed", r, sanitizeSyncError(error));
       }
-    });
-    setTimeout(() => void this.poll(repos, stopped, request), 300000);
+    })
+      .then(() => undefined)
+      .finally(() => {
+        this.refreshing = undefined;
+      });
+    return this.refreshing;
+  }
+
+  async poll(
+    repos: Repo[],
+    stopped: (r: Repo) => boolean = () => false,
+    request: typeof fetch = fetch,
+    interval = 300000,
+  ) {
+    await this.refresh(repos, stopped, request);
+    setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
   }
 }
