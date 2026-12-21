@@ -173,36 +173,122 @@ function createLoopPanel() {
 
   function submitForm(action, confirm, fields, label) {
     const form = el("form", "loop-form");
-    const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
+    const isCurrent = () => form.isConnected && $("detail").open;
+    let modalState = "idle";
+    let baseLabel = label;
+    const setState = (next) => {
+      modalState = next;
+      form.dataset.state = next;
+    };
+    setState("idle");
+    const cancel = button(
+      "btn",
+      "Cancelar",
+      () => {
+        if (saving) return;
+        $("detail").close();
+      },
+      "Cancelar",
+    );
     cancel.type = "button";
     const send = el("button", "btn primary", label);
+    const recovery = button(
+      "btn primary loop-recovery",
+      "",
+      () => {
+        if (saving) return;
+        $("detail").close();
+        void refresh();
+      },
+      "",
+    );
+    recovery.type = "button";
+    recovery.hidden = true;
     const feedback = el("p", "loop-error");
     feedback.setAttribute("role", "alert");
+    const actions = div("dialog-actions flex", cancel, send, recovery);
+    const footer = div("loop-modal-footer", feedback, actions);
     const rev = board.revision;
-    form.append(...fields, feedback, div("dialog-actions flex", cancel, send));
+    form.setSubmitLabel = (next) => {
+      baseLabel = next;
+      if (modalState === "idle") send.textContent = next;
+    };
+    form.append(...fields, footer);
+
+    function enterRecovery(nextState, message, actionLabel) {
+      setState(nextState);
+      feedback.textContent = message;
+      send.textContent = baseLabel;
+      send.disabled = true;
+      cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar");
+      cancel.disabled = false;
+      recovery.textContent = actionLabel;
+      recovery.setAttribute("aria-label", actionLabel);
+      recovery.hidden = false;
+      recovery.disabled = false;
+      if (isCurrent()) recovery.focus?.({ preventScroll: true });
+    }
+
     form.onsubmit = async (e) => {
       e.preventDefault();
-      if (saving || loading) return;
-      saving = send.disabled = true;
+      if (saving || modalState !== "idle" || !isCurrent()) return;
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
       body.set("revision", rev);
       if (confirm !== null) body.set("confirm", confirm);
+      saving = true;
+      feedback.textContent = "";
+      const guard = guardControls(form.querySelectorAll("button,select,input,textarea"));
       try {
+        if (loading) {
+          setState("waiting_sync");
+          send.textContent = "Esperando sincronización…";
+          await loading;
+          if (!isCurrent()) {
+            guard.release();
+            setState("idle");
+            send.textContent = baseLabel;
+            return;
+          }
+          if (error || !board) {
+            enterRecovery(
+              "error",
+              error ||
+                "No se pudo sincronizar el panel. Comprobá el estado antes de volver a enviar.",
+              "Comprobar estado",
+            );
+            return;
+          }
+          if (board.revision !== rev) {
+            enterRecovery(
+              "stale",
+              "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
+              "Actualizar panel",
+            );
+            return;
+          }
+        }
+        setState("submitting");
+        send.textContent = "Enviando…";
         const r = await postForm("/dashboard/loops", body, {
           timeoutMs: 15000,
           staleStatuses: [400, 409],
         });
         if (r.reloaded) return;
         if (r.stale) {
-          feedback.textContent =
-            "Cambió la selección o la configuración. Cerrá esta ventana y actualizá el panel.";
+          enterRecovery(
+            "stale",
+            "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
+            "Actualizar panel",
+          );
+          if (!isCurrent()) notice(feedback.textContent, true);
           return;
         }
         const result = r.data;
         board = result.board;
         picks.clear();
-        if (form.isConnected) $("detail").close();
+        if (isCurrent()) $("detail").close();
         if (action === "start") {
           tab = 1;
           page = 0;
@@ -218,9 +304,12 @@ function createLoopPanel() {
         );
         if (location.hash === "#loops") display();
       } catch {
-        feedback.textContent =
-          "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a enviar.";
-        notice(feedback.textContent, true);
+        enterRecovery(
+          "error",
+          "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a enviar.",
+          "Comprobar estado",
+        );
+        if (!isCurrent()) notice(feedback.textContent, true);
       } finally {
         saving = false;
       }
@@ -246,6 +335,7 @@ function createLoopPanel() {
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
 
     function updateModal() {
+      if (saving) return;
       const count = entries.length;
       if (!count) {
         $("detail").close();
@@ -259,9 +349,7 @@ function createLoopPanel() {
           ? $("detail-content").children[0]
           : $("detail-title");
       if (heading) heading.textContent = nextTitle;
-      const actions = form?.children[form.children.length - 1];
-      const send = actions?.children[1];
-      if (send) send.textContent = nextTitle;
+      form?.setSubmitLabel?.(nextTitle);
       let rejectCount = 0;
       let reviewCount = 0;
       let staleCount = 0;
@@ -333,6 +421,7 @@ function createLoopPanel() {
     }
 
     function removeEntries(predicate) {
+      if (saving) return;
       let removed = false;
       for (let i = entries.length - 1; i >= 0; i--) {
         if (!predicate(entries[i])) continue;
@@ -400,6 +489,7 @@ function createLoopPanel() {
       const card = div("loop-choice", header, select, meta, summary, advice, links);
       entry.card = card;
       select.onchange = () => {
+        if (saving) return;
         const s = options[select.selectedIndex] || selected;
         entry.current = s;
         summary.textContent = s.summary;

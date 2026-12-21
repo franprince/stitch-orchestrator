@@ -2358,8 +2358,26 @@ function createPanelHarness(
         }
         return makeElement();
       },
-      querySelectorAll() {
-        return [];
+      querySelectorAll(sel = "") {
+        const tags = new Set(
+          sel
+            .split(",")
+            .map((s) => s.trim().toUpperCase())
+            .filter((s) => /^[A-Z]+$/.test(s)),
+        );
+        if (!tags.size) return [];
+        const out: any[] = [];
+        const visit = (node: any) => {
+          if (!node || typeof node !== "object") return;
+          for (const child of node.children ?? []) {
+            if (child && typeof child === "object") {
+              if (tags.has(child.tagName)) out.push(child);
+              visit(child);
+            }
+          }
+        };
+        visit(this);
+        return out;
       },
       getBoundingClientRect() {
         return { top: 0 };
@@ -2482,6 +2500,29 @@ function createPanelHarness(
     ) {}
   }
 
+  class FakeFormData {
+    private entries: [string, string][];
+    constructor(form: any) {
+      const out: [string, string][] = [];
+      const visit = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          out.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) visit(child);
+      };
+      visit(form);
+      this.entries = out;
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
   const fn = new Function(
     "data",
     "document",
@@ -2568,7 +2609,7 @@ function createPanelHarness(
     locationObj,
     historyObj,
     opts.fetchImpl ?? defaultFetch,
-    opts.formData ?? FormData,
+    opts.formData ?? FakeFormData,
     FakeOption,
     { escape: (s: string) => s },
     opts.manualTimers ? fakeSetTimeout : setTimeout,
@@ -8392,6 +8433,580 @@ test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /d
   expect(postedCsrfs).toEqual(["stale-csrf", "fresh-csrf-1", "fresh-csrf-1", "fresh-csrf-2"]);
   expect(modalEl.open).toBeFalse();
   expect(notices.at(-1)?.bad).toBeFalse();
+});
+
+test("Loops submitForm awaits in-flight load(), locks controls, and submits when revision matches", async () => {
+  const mixed = [
+    {
+      key: "s1",
+      rank: 1,
+      title: "Mantener el foco",
+      problem: "Orden del foco",
+      summary: "Foco dentro de la tarjeta.",
+      goals: ["g"],
+      insights: ["i1"],
+      updated: 3,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "r1",
+      rank: 1,
+      title: "Reutilizar lista",
+      problem: "Tiempos de carga",
+      summary: "Evitar consulta.",
+      goals: ["g"],
+      insights: ["i2"],
+      updated: 2,
+      risk: "MEDIUM",
+      advice: { verdict: "review", reason: "PR con conflictos.", pr: 264 },
+    },
+    {
+      key: "x1",
+      rank: 1,
+      title: "Aumentar contraste",
+      problem: "Lectura del menú",
+      summary: "Subir contraste.",
+      goals: ["g"],
+      insights: ["i3"],
+      updated: 1,
+      risk: "LOW",
+      advice: { verdict: "reject", reason: "PR integrado.", pr: 316 },
+    },
+  ];
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 7,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: mixed,
+      },
+    ],
+  };
+  let releaseLoad: (() => void) | null = null;
+  let holdLoad = false;
+  let releasePost: (() => void) | null = null;
+  const posts: URLSearchParams[] = [];
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        posts.push(init.body);
+        await new Promise<void>((resolve) => {
+          releasePost = resolve;
+        });
+        return Response.json({
+          result: "queued",
+          csrf: "csrf-next",
+          board: { ...board, revision: 8 },
+        });
+      }
+      if (url === "/dashboard/loops") {
+        if (holdLoad) {
+          await new Promise<void>((resolve) => {
+            releaseLoad = resolve;
+          });
+        }
+        return Response.json(board);
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string")
+      .join(" ");
+
+  for (const box of nodes(get("loop-list")).filter((n) => n.type === "checkbox")) {
+    box.checked = true;
+    box.onchange();
+  }
+  nodes(get("loop-selection"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Iniciar selección (3)"))
+    .click();
+
+  const detail = get("detail-content");
+  const form = nodes(detail).find((n) => n.tagName === "FORM");
+  const selects = nodes(form).filter((n) => n.tagName === "SELECT");
+  const removeBtns = nodes(form).filter(
+    (n) => n.tagName === "BUTTON" && n.className.includes("loop-choice-remove"),
+  );
+  const dropReject = nodes(form).find(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Quitar Descartar"),
+  );
+  const cancelBtn = nodes(form).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cancelar",
+  );
+  const sendBtn = nodes(form).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.className.includes("primary") &&
+      !n.className.includes("loop-recovery"),
+  );
+
+  // Start background load() and click submit while it is in flight.
+  holdLoad = true;
+  const bgLoad = h.api.loopPanel.load();
+  const submitPromise = form.onsubmit({ preventDefault() {} });
+
+  expect(form.dataset.state).toBe("waiting_sync");
+  expect(sendBtn.textContent).toBe("Esperando sincronización…");
+  expect(sendBtn.disabled).toBeTrue();
+  expect(cancelBtn.disabled).toBeTrue();
+  expect(dropReject.disabled).toBeTrue();
+  expect(selects.every((s) => s.disabled)).toBeTrue();
+  expect(removeBtns.every((b) => b.disabled)).toBeTrue();
+  expect(posts).toHaveLength(0);
+
+  // Attempting to mutate picks or close #detail while saving must be ignored.
+  dropReject.click();
+  removeBtns[0].click();
+  cancelBtn.click();
+  selects[0].onchange();
+  expect(get("detail").open).toBeTrue();
+  expect(nodes(form).filter((n) => n.className === "loop-choice")).toHaveLength(3);
+
+  // Resolve background load() with unchanged revision -> proceeds to POST automatically.
+  releaseLoad!();
+  await bgLoad;
+  await Promise.resolve();
+  expect(form.dataset.state).toBe("submitting");
+  expect(sendBtn.textContent).toBe("Enviando…");
+  expect(posts).toHaveLength(1);
+  expect(posts[0].get("action")).toBe("start");
+  expect(posts[0].get("revision")).toBe("7");
+  expect(posts[0].get("confirm")).toBe("3");
+  expect(posts[0].getAll("pick")).toEqual(["x1", "r1", "s1"]);
+
+  // Controls remain locked during in-flight POST.
+  dropReject.click();
+  removeBtns[0].click();
+  cancelBtn.click();
+  expect(get("detail").open).toBeTrue();
+  expect(nodes(form).filter((n) => n.className === "loop-choice")).toHaveLength(3);
+
+  releasePost!();
+  await submitPromise;
+  expect(get("detail").open).toBeFalse();
+});
+
+test("Loops submitForm enters stale or error recovery when background load() changes revision or fails", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 3,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: sampleLoopSolutions(),
+      },
+    ],
+  };
+  let holdLoad = false;
+  let failLoad = false;
+  let releaseLoad: (() => void) | null = null;
+  let loopGetCount = 0;
+  let postCount = 0;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        postCount++;
+        return Response.json({ result: "queued", board });
+      }
+      if (url === "/dashboard/loops") {
+        loopGetCount++;
+        if (holdLoad) {
+          await new Promise<void>((resolve) => {
+            releaseLoad = resolve;
+          });
+        }
+        if (failLoad) return new Response(null, { status: 503 });
+        return Response.json(board);
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+
+  // Case 1: background load() resolves with newer board.revision -> stale recovery without POST.
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  let form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  let footer = nodes(form).find((n) => n.className === "loop-modal-footer");
+  let feedback = nodes(footer).find((n) => n.className === "loop-error");
+  let cancelBtn = nodes(footer).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cancelar",
+  );
+  let sendBtn = nodes(footer).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.className.includes("primary") &&
+      !n.className.includes("loop-recovery"),
+  );
+  let recoveryBtn = nodes(footer).find(
+    (n) => n.tagName === "BUTTON" && n.className.includes("loop-recovery"),
+  );
+
+  holdLoad = true;
+  const staleLoad = h.api.loopPanel.load();
+  const staleSubmit = form.onsubmit({ preventDefault() {} });
+  board.revision = 4;
+  releaseLoad!();
+  await staleLoad;
+  await staleSubmit;
+
+  expect(postCount).toBe(0);
+  expect(form.dataset.state).toBe("stale");
+  expect(feedback.getAttribute("role")).toBe("alert");
+  expect(feedback.textContent).toContain("Cambió la selección o la configuración");
+  expect(sendBtn.disabled).toBeTrue();
+  expect(cancelBtn.disabled).toBeFalse();
+  expect(cancelBtn.textContent).toBe("Cerrar");
+  expect(recoveryBtn.hidden).toBeFalse();
+  expect(recoveryBtn.disabled).toBeFalse();
+  expect(recoveryBtn.textContent).toBe("Actualizar panel");
+  expect(h.document.activeElement).toBe(recoveryBtn);
+
+  // Clicking inline Actualizar panel closes #detail and triggers refresh().
+  holdLoad = false;
+  const getsBeforeRefresh = loopGetCount;
+  recoveryBtn.click();
+  expect(get("detail").open).toBeFalse();
+  await Bun.sleep(0);
+  expect(loopGetCount).toBeGreaterThan(getsBeforeRefresh);
+
+  // Case 2: background load() fails -> error recovery without POST.
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  footer = nodes(form).find((n) => n.className === "loop-modal-footer");
+  feedback = nodes(footer).find((n) => n.className === "loop-error");
+  cancelBtn = nodes(footer).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cancelar",
+  );
+  sendBtn = nodes(footer).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.className.includes("primary") &&
+      !n.className.includes("loop-recovery"),
+  );
+  recoveryBtn = nodes(footer).find(
+    (n) => n.tagName === "BUTTON" && n.className.includes("loop-recovery"),
+  );
+
+  holdLoad = true;
+  failLoad = true;
+  const failedLoad = h.api.loopPanel.load();
+  const failedSubmit = form.onsubmit({ preventDefault() {} });
+  releaseLoad!();
+  await failedLoad;
+  await failedSubmit;
+
+  expect(postCount).toBe(0);
+  expect(form.dataset.state).toBe("error");
+  expect(feedback.textContent).toContain("No se pudieron actualizar los loops");
+  expect(sendBtn.disabled).toBeTrue();
+  expect(cancelBtn.disabled).toBeFalse();
+  expect(cancelBtn.textContent).toBe("Cerrar");
+  expect(recoveryBtn.hidden).toBeFalse();
+  expect(recoveryBtn.textContent).toBe("Comprobar estado");
+});
+
+test("Loops confirm, taskDetail, and clean modals pin stale and network alerts in sticky footer with inline recovery", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 1,
+    limit: 5,
+    revision: 2,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: sampleLoopSolutions(),
+        tasks: [
+          {
+            id: "t-pending",
+            title: "Tarea en cola",
+            state: "PENDING",
+            goals: ["g"],
+            insights: ["i1"],
+            updated: Date.now(),
+          },
+          {
+            id: "t-done",
+            title: "Tarea finalizada",
+            state: "COMPLETED",
+            pr: 99,
+            archiveKey: "arch-1",
+            goals: ["g"],
+            insights: ["i2"],
+            updated: Date.now() - 1000,
+          },
+        ],
+      },
+    ],
+  };
+  let nextPost: () => Promise<Response> = async () => new Response("", { status: 409 });
+  let loopGetCount = 0;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") return nextPost();
+      if (url === "/dashboard/loops") {
+        loopGetCount++;
+        return Response.json(board);
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string")
+      .join(" ");
+
+  const inspectFooter = () => {
+    const form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+    const footer = nodes(form).find((n) => n.className === "loop-modal-footer");
+    const feedback = nodes(footer).find((n) => n.className === "loop-error");
+    const cancelBtn = nodes(footer).find(
+      (n) =>
+        n.tagName === "BUTTON" &&
+        (n.getAttribute("aria-label") === "Cancelar" || n.getAttribute("aria-label") === "Cerrar"),
+    );
+    const sendBtn = nodes(footer).find(
+      (n) =>
+        n.tagName === "BUTTON" &&
+        n.className.includes("primary") &&
+        !n.className.includes("loop-recovery"),
+    );
+    const recoveryBtn = nodes(footer).find(
+      (n) => n.tagName === "BUTTON" && n.className.includes("loop-recovery"),
+    );
+    return { form, footer, feedback, cancelBtn, sendBtn, recoveryBtn };
+  };
+
+  // 1. confirm() modal handles 409 stale in sticky footer.
+  get("notice").hidden = true;
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  let m = inspectFooter();
+  await m.form.onsubmit({ preventDefault() {} });
+  expect(m.form.dataset.state).toBe("stale");
+  expect(m.feedback.textContent).toContain("Cambió la selección o la configuración");
+  expect(m.sendBtn.disabled).toBeTrue();
+  expect(m.cancelBtn.disabled).toBeFalse();
+  expect(m.cancelBtn.textContent).toBe("Cerrar");
+  expect(m.recoveryBtn.hidden).toBeFalse();
+  expect(m.recoveryBtn.textContent).toBe("Actualizar panel");
+  expect(get("notice").hidden).toBeTrue();
+  m.cancelBtn.click();
+  expect(get("detail").open).toBeFalse();
+
+  // 2. taskDetail() cancel modal handles 400 stale in sticky footer.
+  get("loop-tabs").children[1].click();
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  nextPost = async () => new Response("", { status: 400 });
+  m = inspectFooter();
+  await m.form.onsubmit({ preventDefault() {} });
+  expect(m.form.dataset.state).toBe("stale");
+  expect(m.sendBtn.disabled).toBeTrue();
+  expect(m.cancelBtn.textContent).toBe("Cerrar");
+  expect(m.recoveryBtn.textContent).toBe("Actualizar panel");
+  m.cancelBtn.click();
+
+  // 3. clean() archive modal handles network error without writing solely to occluded #notice.
+  get("loop-tabs").children[2].click();
+  nodes(get("loop-history"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivar (1)"))
+    .click();
+  nextPost = () => Promise.reject(new Error("timeout"));
+  m = inspectFooter();
+  await m.form.onsubmit({ preventDefault() {} });
+  expect(m.form.dataset.state).toBe("error");
+  expect(m.feedback.getAttribute("role")).toBe("alert");
+  expect(m.feedback.textContent).toContain("Sin confirmación");
+  expect(get("notice").hidden).toBeTrue();
+  expect(m.sendBtn.disabled).toBeTrue();
+  expect(m.cancelBtn.disabled).toBeFalse();
+  expect(m.cancelBtn.textContent).toBe("Cerrar");
+  expect(m.recoveryBtn.hidden).toBeFalse();
+  expect(m.recoveryBtn.textContent).toBe("Comprobar estado");
+
+  // Inline Comprobar estado closes #detail and refreshes the panel.
+  const getsBefore = loopGetCount;
+  m.recoveryBtn.click();
+  expect(get("detail").open).toBeFalse();
+  await Bun.sleep(0);
+  expect(loopGetCount).toBeGreaterThan(getsBefore);
+});
+
+test("Loops submitForm aborts deferred POST if #detail is dismissed during waiting_sync and falls back to #notice if dismissed during POST", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 5,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: sampleLoopSolutions(),
+      },
+    ],
+  };
+  let holdLoad = false;
+  let releaseLoad: (() => void) | null = null;
+  let holdPost = false;
+  let releasePost: (() => void) | null = null;
+  let postStatus = 409;
+  let postCount = 0;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        postCount++;
+        if (holdPost) {
+          await new Promise<void>((resolve) => {
+            releasePost = resolve;
+          });
+        }
+        return new Response("", { status: postStatus });
+      }
+      if (url === "/dashboard/loops") {
+        if (holdLoad) {
+          await new Promise<void>((resolve) => {
+            releaseLoad = resolve;
+          });
+        }
+        return Response.json(board);
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+
+  // Case 1: dismissing #detail (Escape / top-right close) while waiting_sync aborts the deferred POST.
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  let form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  const sendBtn = nodes(form).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.className.includes("primary") &&
+      !n.className.includes("loop-recovery"),
+  );
+
+  holdLoad = true;
+  const bgLoad = h.api.loopPanel.load();
+  const deferredSubmit = form.onsubmit({ preventDefault() {} });
+  expect(form.dataset.state).toBe("waiting_sync");
+  expect(form.isConnected).toBeTrue();
+
+  // Simulate Escape or top-right .dismiss button closing #detail while form remains connected.
+  get("detail").close();
+  expect(get("detail").open).toBeFalse();
+  expect(form.isConnected).toBeTrue();
+
+  // Resolve load() with unchanged revision: POST must NOT run.
+  releaseLoad!();
+  await bgLoad;
+  await deferredSubmit;
+  expect(postCount).toBe(0);
+  expect(form.dataset.state).toBe("idle");
+  expect(sendBtn.disabled).toBeFalse();
+  expect(sendBtn.textContent).toBe("Iniciar tarea");
+
+  // Case 2: dismissing #detail while POST is in flight surfaces stale 409 in #notice.
+  holdLoad = false;
+  holdPost = true;
+  postStatus = 409;
+  get("notice").hidden = true;
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  const postPromise = form.onsubmit({ preventDefault() {} });
+  expect(form.dataset.state).toBe("submitting");
+  get("detail").close();
+  releasePost!();
+  await postPromise;
+  expect(postCount).toBe(1);
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toContain(
+    "Cambió la selección o la configuración",
+  );
+});
+
+test("loops.css pins .loop-modal-footer with .loop-error and .dialog-actions as a sticky opaque footer", async () => {
+  const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
+  expect(css).toMatch(
+    /\.loop-form \.loop-modal-footer\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*z-index:\s*2;/s,
+  );
+  expect(css).toMatch(/\.loop-form \.loop-modal-footer\s*\{[^}]*background:\s*var\(--panel\);/s);
+  expect(css).toMatch(
+    /\.loop-form \.loop-modal-footer\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s,
+  );
+  expect(css).toMatch(/\.loop-form \.loop-error:empty\s*\{[^}]*display:\s*none;/s);
 });
 
 test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups, history toggle, selection actions, checkboxes, and live refreshes", async () => {
