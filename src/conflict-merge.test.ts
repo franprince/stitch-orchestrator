@@ -636,15 +636,17 @@ test("concurrent ConflictError rejections clean up temporary directories and sto
 
 test("async filesystem merge keeps the event loop responsive during multi-file preparation", async () => {
   const { prepare } = setupMultiFile(8, { payloadBytes: 64 * 1024 });
-  let ticks = 0;
-  const timer = setInterval(() => {
-    ticks++;
-  }, 5);
+  // A fast filesystem may finish before a fixed timer expires. Check that
+  // control reaches another event loop turn while preparation is pending.
+  let yielded = false;
+  const turn = setImmediate(() => {
+    yielded = true;
+  });
   try {
     const proposal = await prepare();
     expect(proposal.blocks).toHaveLength(8);
-    expect(ticks).toBeGreaterThan(0);
+    expect(yielded).toBeTrue();
   } finally {
-    clearInterval(timer);
+    clearImmediate(turn);
   }
 });

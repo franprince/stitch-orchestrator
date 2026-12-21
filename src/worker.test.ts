@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { allowed, eligible } from "./candidate";
 import { evaluateEligibility } from "./eligibility";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Queue, targets } from "./queue";
-import { type Batch, resultError, status, Worker } from "./worker";
+import { sweepFeedback } from "./stitch";
+import { type Batch, resultError, status } from "./worker";
 
 const repo = "nihongo-renshuu";
 const batch = (): Batch => ({
@@ -56,8 +58,7 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     }),
   ).toBeString();
   for (const f of [
-    "src/auth/login.ts",
-    "app/api/foo.ts",
+    "src/auth/secret.ts",
     "src/../a.ts",
     ".github/workflows/ci.yml",
     "apps/a/package.json",
@@ -73,7 +74,7 @@ test("no passing by omission or spoofed checks", () => {
 test("merge exact head, confirm merge and close only unchanged sources", async () => {
   let merged = false;
   const calls: string[] = [];
-  const w = new Worker(new Queue(), () => async (path, method, data) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path, method, data) => {
     if (method) {
       calls.push(path);
       if (method === "PUT") {
@@ -106,11 +107,10 @@ test("merge exact head, confirm merge and close only unchanged sources", async (
   expect(calls).toEqual(["pulls/3/merge", "pulls/1"]);
 });
 
-import { feedback } from "./stitch";
-
 test("Stitch context only after merge, deduplicated by batch", async () => {
   const b = batch(),
-    q = new Queue();
+    q = new Queue(),
+    w = new ApprovedWorker(q);
   const calls: string[] = [];
   const mock = (async (url: string, options: any) => {
     calls.push(url);
@@ -133,15 +133,16 @@ test("Stitch context only after merge, deduplicated by batch", async () => {
       ],
     });
   }) as unknown as typeof fetch;
-  await feedback(q.db, b, "test", "mock", mock);
+  w.save(b, "checking");
+  await sweepFeedback(q.db, [repo], () => "test", "mock", { request: mock });
   expect(calls).toHaveLength(0);
-  b.state = "done";
-  await feedback(q.db, b, "test", "mock", mock);
-  await feedback(q.db, b, "test", "mock", mock);
+  w.save(b, "done");
+  await sweepFeedback(q.db, [repo], () => "test", "mock", { request: mock });
+  await sweepFeedback(q.db, [repo], () => "test", "mock", { request: mock });
   expect(calls).toHaveLength(2);
 });
 test("stale source blocks a green merge before any mutation", async () => {
-  const w = new Worker(new Queue(), () => async (path, method) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path, method) => {
     if (method) throw Error("unexpected mutation");
     if (path === "pulls/3") return pull("head", "claude/stitch-abc");
     if (path === "branches/develop") return { commit: { sha: "base" } };
@@ -152,7 +153,7 @@ test("stale source blocks a green merge before any mutation", async () => {
   expect(b.state).toBe("hold");
 });
 test("failed check schedules one reconstruction, second failure stops", async () => {
-  const w = new Worker(
+  const w = new ApprovedWorker(
     new Queue(),
     () => async (path) => {
       if (path === "pulls/3") return pull("head", "claude/stitch-abc");
@@ -182,10 +183,10 @@ test("failed check schedules one reconstruction, second failure stops", async ()
   expect(second.state).toBe("hold");
   expect(retries).toBe(1);
 });
-test("native helper paths are scoped to Brave", () => {
+test("source extensions do not depend on a repository exception", () => {
   expect(allowed("helper/bvd/render.py", "brave-video-downloader")).toBeTrue();
   expect(allowed("extension/manifest.json", "brave-video-downloader")).toBeFalse();
-  expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeFalse();
+  expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeTrue();
 });
 test("external fork workflow runs cannot bypass failing batch CI or block passing batch merges", async () => {
   const spoty = "spoty-stats";
@@ -212,7 +213,7 @@ test("external fork workflow runs cannot bypass failing batch CI or block passin
   // 1. Failing same-repo batch run (id: 200) + newer passing fork run (id: 201)
   //    -> Worker.step must NOT call PUT pulls/7/merge.
   const bypassWrites: string[] = [];
-  const bypassWorker = new Worker(new Queue(), () => async (path, method) => {
+  const bypassWorker = new ApprovedWorker(new Queue(), () => async (path, method) => {
     if (method) bypassWrites.push(method + " " + path);
     if (path === "pulls/7")
       return {
@@ -273,7 +274,7 @@ test("external fork workflow runs cannot bypass failing batch CI or block passin
   // 2. Passing same-repo batch run (id: 202) + newer cancelled fork run (id: 203)
   //    -> Worker.step must ignore run 203 and merge PR #7.
   const mergeWrites: any[] = [];
-  const mergeWorker = new Worker(new Queue(), () => async (path, method, data) => {
+  const mergeWorker = new ApprovedWorker(new Queue(), () => async (path, method, data) => {
     if (method) {
       mergeWrites.push([method, path, data]);
       return { merged: true };
@@ -341,7 +342,7 @@ function workerWithReviews(
 ) {
   let merged = false;
   const reviewPaths: string[] = [];
-  const w = new Worker(
+  const w = new ApprovedWorker(
     new Queue(),
     () => async (path, method) => {
       if (method === "PUT") {
@@ -681,7 +682,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
 
   // 1. Exclusions (restricted-paths, too-many-files, too-many-lines, renamed-files) + solo-wait
   const q1 = new Queue();
-  const w1 = new Worker(q1, () => async (path) => {
+  const w1 = new ApprovedWorker(q1, () => async (path) => {
     if (path.startsWith("pulls?state=open")) {
       return [
         openPull(10, sha("a"), old),
@@ -735,6 +736,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
         deletions: 5,
       };
     if (path.startsWith("pulls/15/files")) return [{ filename: "src/clean.ts", patch: "+" }];
+    if (path === "branches/develop") return { commit: { sha: sha("a") } };
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
     throw Error(path);
   });
@@ -770,7 +772,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
   });
 
   // 2. Active integration PR records integrating wait without overwriting prior exclusion
-  const w2 = new Worker(q1, () => async (path) => {
+  const w2 = new ApprovedWorker(q1, () => async (path) => {
     if (path.startsWith("pulls?state=open")) {
       return [
         openPull(10, sha("a"), old),
@@ -805,7 +807,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
 
   // 3. File overlap and batch capacity wait states
   const q3 = new Queue();
-  const w3 = new Worker(q3, () => async (path) => {
+  const w3 = new ApprovedWorker(q3, () => async (path) => {
     if (path.startsWith("pulls?state=open")) {
       return [
         openPull(20, sha("1"), recent),
@@ -841,6 +843,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
       };
     if (path.startsWith("pulls/22/files")) return [{ filename: "src/server/other.ts", patch: "+" }];
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
+    if (path === "branches/develop") return { commit: { sha: sha("a") } };
     throw Error(path);
   });
   expect(await w3.plan(repo)).toBeUndefined();
@@ -860,7 +863,7 @@ test("Worker.plan persists exclusions and temporary wait states per SHA", async 
 test("blocked and validation-error holds persist b.head for inspected commit link", async () => {
   const sha = "f".repeat(40);
   for (const outcome of ["blocked", "malformed"]) {
-    const w = new Worker(new Queue(), () => async (path) => {
+    const w = new ApprovedWorker(new Queue(), () => async (path) => {
       if (path.startsWith("git/matching-refs/"))
         return [{ ref: "refs/heads/claude/stitch-abc", object: { sha } }];
       if (path === "commits/" + sha)
@@ -893,7 +896,7 @@ test("blocked and validation-error holds persist b.head for inspected commit lin
 });
 test("non-nihongo CI failures store specific job detail and Actions run URL", async () => {
   const start = Date.now();
-  const w = new Worker(new Queue(), () => async (path) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path) => {
     if (path === "pulls/3")
       return {
         state: "open",
@@ -983,7 +986,7 @@ test("plan caps concurrent API calls at 5, preserves deterministic order and fil
     if (n === 3 || n === 4) return [{ filename: "src/other.ts", patch: "+" }];
     return [{ filename: `src/f${n}.ts`, patch: "+" }];
   };
-  const w = new Worker(new Queue(), () => async (path) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path) => {
     inFlight++;
     maxInFlight = Math.max(maxInFlight, inFlight);
     fetched.push(path);
@@ -1022,7 +1025,7 @@ test("plan rotates offset across ineligible windows and skips /files when metada
       repo: { full_name: "franprince/" + repo },
     },
   }));
-  const w = new Worker(new Queue(), () => async (path) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path) => {
     fetched.push(path);
     if (path.startsWith("pulls?")) return list;
     if (path === "branches/develop") return { commit: { sha: "base" } };
@@ -1053,7 +1056,7 @@ test("plan aborts between chunks when ReviewControls pauses the repository", asy
       repo: { full_name: "franprince/" + repo },
     },
   }));
-  const w = new Worker(new Queue(), () => async (path) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path) => {
     fetched.push(path);
     if (path.startsWith("pulls?")) return list;
     const n = Number(path.split("/")[1]);
@@ -1092,7 +1095,7 @@ test("plan ignores chunk rejections after batch completion but propagates earlie
     }));
   const list = makeList();
   let failPr = 4;
-  const w = new Worker(new Queue(), () => async (path) => {
+  const w = new ApprovedWorker(new Queue(), () => async (path) => {
     if (path.startsWith("pulls?")) return list;
     if (path === "branches/develop") return { commit: { sha: "base" } };
     if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
@@ -1116,9 +1119,9 @@ test("plan ignores chunk rejections after batch completion but propagates earlie
   failPr = 2;
   await expect(w.plan(repo)).rejects.toThrow("transient failure on #2");
 });
-test("repo-filtered batch queries return empty arrays on empty input without creating feedback table", () => {
+test("repo-filtered batch queries return empty arrays on empty input", () => {
   const q = new Queue();
-  const w = new Worker(q, () => async () => {
+  const w = new ApprovedWorker(q, () => async () => {
     throw Error("unexpected API call");
   });
   w.save({ ...batch(), id: "done-1", state: "done", pr: 10 }, "done");
@@ -1128,18 +1131,10 @@ test("repo-filtered batch queries return empty arrays on empty input without cre
   expect(w.listForRepos([])).toEqual([]);
   expect(w.findHeld([])).toEqual([]);
   expect(w.findWaiting([])).toEqual([]);
-  expect(w.findPendingFeedback([])).toEqual([]);
-
-  const feedbackTable = q.db
-    .query<{ name: string }, []>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'feedback'",
-    )
-    .get();
-  expect(feedbackTable).toBeNull();
 });
-test("repo-filtered batch queries filter by state, deduplicate repos, preserve rowid DESC order, and exclude recorded feedback", () => {
+test("repo-filtered batch queries filter by state, deduplicate repos, and preserve rowid DESC order", () => {
   const q = new Queue();
-  const w = new Worker(q, () => async () => {
+  const w = new ApprovedWorker(q, () => async () => {
     throw Error("unexpected API call");
   });
   w.save({ ...batch(), id: "nr-done-1", repo: "nihongo-renshuu", pr: 11 }, "done");
@@ -1161,15 +1156,5 @@ test("repo-filtered batch queries filter by state, deduplicate repos, preserve r
   expect(w.findWaiting(["nihongo-renshuu", "spoty-stats"]).map((b) => b.id)).toEqual([
     "ss-wait",
     "nr-wait",
-  ]);
-  expect(w.findPendingFeedback(["nihongo-renshuu", "nihongo-renshuu"]).map((b) => b.id)).toEqual([
-    "nr-done-2",
-    "nr-done-1",
-  ]);
-
-  q.db.run("INSERT INTO feedback (id, state) VALUES (?, ?)", ["nr-done-2", "sent"]);
-  expect(w.findPendingFeedback(["nihongo-renshuu", "spoty-stats"]).map((b) => b.id)).toEqual([
-    "ss-done",
-    "nr-done-1",
   ]);
 });

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Queue } from "./queue";
 import { verifyTest } from "./recovery";
 import { blockedReview, reviewVerdict } from "./review-report";
-import { type Batch, resultError, Worker } from "./worker";
+import { type Batch, resultError } from "./worker";
 
 const repo = "nihongo-renshuu";
 const proof = {
@@ -63,7 +64,7 @@ function setup() {
     if (path.startsWith("pulls?")) return [];
     throw Error(path);
   };
-  const w = new Worker(
+  const w = new ApprovedWorker(
     new Queue(),
     () => api,
     (async () => {

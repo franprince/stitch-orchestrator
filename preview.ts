@@ -507,6 +507,7 @@ for (const [i, repo] of loopRepos.entries()) {
     id: "first",
     rank: 1,
     risk: i === 2 ? "MEDIUM" : "LOW",
+    size: i === 2 || i === 4 ? "MEDIUM" : "SMALL",
     updated: now - i * minute,
   };
   fixtures.set(repo, {
@@ -522,6 +523,7 @@ for (const [i, repo] of loopRepos.entries()) {
             id: "alt",
             rank: 2,
             risk: "HIGH",
+            size: "LARGE",
             title: "Devolver el foco al título de la pregunta",
             summary: "Enfocar el título al avanzar de ronda.",
           },
@@ -548,6 +550,7 @@ const loops = new Loops(
     async check() {
       return true;
     },
+    async dismiss() {},
     async start(repo, board, item) {
       board.solutions = board.solutions.filter(
         (s) => !s.insights.some((i) => item.insights.includes(i)),
@@ -567,6 +570,7 @@ const loops = new Loops(
   panel.metrics,
   undefined,
   (repos) => panel.worker.listForRepos(repos),
+  { repos: loopRepos },
 );
 panel.loops = loops;
 await loops.tick();

@@ -67,12 +67,22 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   const pull = "pulls/" + pr;
   const reads = [
     pull,
+    "branches/develop",
     comments + "?per_page=100",
     pull + "/reviews?per_page=100",
     pull + "/comments?per_page=100",
   ];
   return async (path, method = "GET", body) => {
-    if (method === "GET" && reads.includes(path)) return api(path);
+    if (
+      method === "GET" &&
+      (reads.includes(path) ||
+        /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
+        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
+        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
+        /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path) ||
+        /^actions\/runs\/[1-9]\d*\/jobs\?per_page=100$/.test(path))
+    )
+      return api(path);
     if (
       method === "POST" &&
       path === comments &&
@@ -83,8 +93,16 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
   };
 }
 
-// Separate from the review client. Only the owner's explicit confirmation
-// can reach this operation, with GitHub enforcing the expected head atomically.
+// GitHub merges the PR's base into its source branch, never a force update.
+export async function refreshOrchestratorPR(pr: number, sha: string, request = fetch) {
+  if (!Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/.test(sha))
+    throw Error("Invalid refresh target");
+  return repository(ownRepo, request)("pulls/" + pr + "/update-branch", "PUT", {
+    expected_head_sha: sha,
+  });
+}
+
+// Separate from the review client. GitHub enforces the expected head atomically.
 export async function mergeOrchestratorPR(pr: number, sha: string, request = fetch) {
   if (!Number.isSafeInteger(pr) || pr < 1 || !/^[a-f0-9]{40}$/.test(sha))
     throw Error("Invalid merge target");
