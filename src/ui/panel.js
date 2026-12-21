@@ -2160,11 +2160,16 @@ function createModalMutation(options = {}) {
     actions: defaultActions = null,
     closeButton: defaultClose = null,
     submitButton: defaultSubmit = null,
-    onRefresh = () => {
+    closeDialog = () => {
       if ($("detail")?.open) $("detail").close();
+    },
+    onRefresh = () => {
+      closeDialog();
       void refresh();
     },
   } = options;
+  const initialCloseText = defaultClose?.textContent ?? "";
+  const initialCloseLabel = defaultClose?.getAttribute?.("aria-label") ?? null;
   let state = "idle";
   let refreshBtn = null;
   const status = div("modal-status flex");
@@ -2201,11 +2206,29 @@ function createModalMutation(options = {}) {
     closeBtn.setAttribute("aria-label", "Cerrar");
   }
 
+  function restoreCloseLabel() {
+    if (!defaultClose || !initialCloseText) return;
+    defaultClose.textContent = initialCloseText;
+    if (initialCloseLabel !== null) defaultClose.setAttribute("aria-label", initialCloseLabel);
+    else defaultClose.removeAttribute?.("aria-label");
+  }
+
   function setIdle(error = "") {
     state = "idle";
     clearRefresh();
     status.replaceChildren();
     alert.textContent = error;
+    restoreCloseLabel();
+    if (defaultSubmit) defaultSubmit.hidden = false;
+  }
+
+  function setStatus(message = "") {
+    state = "idle";
+    clearRefresh();
+    alert.textContent = "";
+    if (message) status.replaceChildren(message);
+    else status.replaceChildren();
+    restoreCloseLabel();
     if (defaultSubmit) defaultSubmit.hidden = false;
   }
 
@@ -2272,6 +2295,7 @@ function createModalMutation(options = {}) {
     controls: [defaultClose, defaultSubmit].filter(Boolean),
     getState: () => state,
     setIdle,
+    setStatus,
     setSubmitting,
     setStale,
     setError,
@@ -2292,15 +2316,13 @@ function mergeAction(r) {
 }
 function confirmMerge(r) {
   const pr = r.repo + " #" + r.num;
-  const feedback = el("p", "orange");
-  feedback.setAttribute("role", "alert");
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
   const submit = button(
     "btn primary",
     "Confirmar merge",
     async () => {
       submit.disabled = cancel.disabled = true;
-      feedback.textContent = "Verificando el PR en GitHub…";
+      mutation.setSubmitting("Verificando el PR en GitHub…");
       const errors = {
         stale:
           "El PR, el veredicto o los permisos cambiaron. Actualizá el panel antes de continuar.",
@@ -2311,13 +2333,9 @@ function confirmMerge(r) {
         unknown:
           "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
       };
-      function failed(message) {
-        cancel.disabled = false;
-        cancel.textContent = "Cerrar";
-        cancel.setAttribute("aria-label", "Cerrar aviso");
-        feedback.textContent = message;
+      const notifyDetached = (message) => {
         if (!submit.isConnected || !$("detail").open) notice(pr + " · " + message, true);
-      }
+      };
       try {
         const res = await postForm(
           "/dashboard/orchestrator-merge",
@@ -2325,9 +2343,22 @@ function confirmMerge(r) {
           { timeoutMs: 60000, staleStatuses: [400, 409] },
         );
         if (res.reloaded) return;
-        if (res.stale) return failed(errors.stale);
+        if (res.stale) {
+          mutation.setStale(errors.stale);
+          notifyDetached(errors.stale);
+          return;
+        }
         const { result, commit } = res.data;
-        if (result !== "merged") return failed(errors[result] || errors.unknown);
+        if (result !== "merged") {
+          const message = errors[result] || errors.unknown;
+          if (result === "unavailable") {
+            mutation.setError(message, { recoverable: true });
+          } else {
+            mutation.setError(message, { recoverable: false, showRefresh: true });
+          }
+          notifyDetached(message);
+          return;
+        }
         if (submit.isConnected) $("detail").close();
         Object.assign(r, {
           state: "MERGED",
@@ -2350,12 +2381,19 @@ function confirmMerge(r) {
         void refresh();
         notice(pr + " integrado en develop · " + commit.slice(0, 7));
       } catch {
-        failed(errors.unknown);
+        mutation.setError(errors.unknown, { recoverable: false, showRefresh: true });
+        notifyDetached(errors.unknown);
       }
     },
     icon("merge"),
     "Confirmar merge",
   );
+  const actions = div("dialog-actions flex", cancel, submit);
+  const mutation = createModalMutation({
+    actions,
+    closeButton: cancel,
+    submitButton: submit,
+  });
   showDetail(
     "Mergear en develop",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
@@ -2369,8 +2407,8 @@ function confirmMerge(r) {
       "",
       "Al confirmar, GitHub integrará este PR en develop con un commit de merge. Si cambió el commit revisado o hay controles pendientes, la operación se detendrá.",
     ),
-    feedback,
-    div("dialog-actions flex", cancel, submit),
+    mutation.feedback,
+    actions,
   );
 }
 function reviewAction(r) {
@@ -3713,11 +3751,13 @@ async function submitMutation(form, submitter, kind) {
     body.append(name, String(value));
   const sentCsrf = body.get("csrf") ?? data.csrf;
   const inDetail = Boolean($("detail")?.contains?.(form));
+  const inModal = Boolean($("modal")?.contains?.(form));
   const modalMutation = form._modalMutation || null;
   const controls = [
     ...new Set([
       ...form.querySelectorAll('button[type="submit"], button:not([type])'),
-      ...(inDetail && modalMutation ? modalMutation.controls : []),
+      ...((inDetail || inModal) && modalMutation ? modalMutation.controls : []),
+      ...(inModal && $("target") ? [$("target")] : []),
     ]),
   ];
   const revision = ++mutationRevision;
@@ -3725,10 +3765,11 @@ async function submitMutation(form, submitter, kind) {
   const detailRev = detailDialog;
   const currentRelease = () => $("modal").open && releaseDialog === dialog;
   const currentDetail = () => inDetail && $("detail").open && detailDialog === detailRev;
+  const currentModal = () => currentDetail() || (inModal && currentRelease());
   let refreshedModal = false;
   form.dataset.busy = "1";
   const guard = guardControls(controls);
-  if (currentDetail() && modalMutation) {
+  if (currentModal() && modalMutation) {
     modalMutation.setSubmitting(
       kind === "recover" ? "Verificando el lote en GitHub…" : "Encolando la release…",
     );
@@ -3769,7 +3810,7 @@ async function submitMutation(form, submitter, kind) {
       updateCsrf(data.csrf);
       display();
       const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
-      if (currentDetail() && modalMutation) {
+      if (currentModal() && modalMutation) {
         modalMutation.setError(message, { recoverable: true });
       } else {
         notice(message, true);
@@ -3778,9 +3819,10 @@ async function submitMutation(form, submitter, kind) {
         healthDetail({ feedback: { message, bad: true } });
       }
       if (kind === "release" && currentRelease()) {
+        guard.release();
         restoreReleaseTarget(body.get("repo"));
         refreshedModal = true;
-        $("warning").textContent = message;
+        if (!modalMutation) $("warning").textContent = message;
       }
       return;
     }
@@ -3840,12 +3882,7 @@ async function submitMutation(form, submitter, kind) {
       workerFeedback(payload?.result)?.message ||
       payload?.error ||
       "No se pudo crear la release. Intentá de nuevo.";
-    if (currentRelease() && payload?.snapshot) {
-      restoreReleaseTarget(body.get("repo"));
-      refreshedModal = true;
-    }
-    if (currentRelease()) $("warning").textContent = message;
-    if (currentDetail() && modalMutation) {
+    if (currentModal() && modalMutation) {
       if (result.outcome === "stale") {
         modalMutation.setStale(message, { keepSubmit: true });
       } else {
@@ -3854,16 +3891,22 @@ async function submitMutation(form, submitter, kind) {
     } else {
       notice(message, true);
     }
+    if (currentRelease() && payload?.snapshot) {
+      guard.release();
+      restoreReleaseTarget(body.get("repo"));
+      refreshedModal = true;
+    }
+    if (currentRelease() && !modalMutation) $("warning").textContent = message;
   } catch {
     const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
-    if (currentDetail() && modalMutation) {
+    if (currentModal() && modalMutation) {
       modalMutation.setError(message, { recoverable: true, showRefresh: true });
     } else {
       notice(message, true);
+      if (kind === "release" && currentRelease()) $("warning").textContent = message;
     }
     if (kind === "worker" && form.isConnected && $("detail").open)
       healthDetail({ feedback: { message, bad: true } });
-    if (kind === "release" && currentRelease()) $("warning").textContent = message;
   } finally {
     delete form.dataset.busy;
     if (modalMutation?.getState() === "submitting") {
@@ -4017,19 +4060,49 @@ $("repo").onchange = () => {
   loopPanel.reset();
   display();
 };
-$("target").onchange = confirmRepo;
+const releaseForm = $("modal").querySelector("form");
+let releaseMutation = null;
+if (releaseForm) {
+  const releaseActions = releaseForm.querySelector(".dialog-actions");
+  releaseMutation = createModalMutation({
+    actions: releaseActions,
+    closeButton: $("cancel"),
+    submitButton: $("submit"),
+    closeDialog: () => {
+      if ($("modal")?.open) $("modal").close();
+    },
+  });
+  releaseForm._modalMutation = releaseMutation;
+  const existingFeedback = releaseForm.querySelector("#release-feedback");
+  if (existingFeedback && typeof existingFeedback.replaceWith === "function") {
+    existingFeedback.replaceWith(releaseMutation.feedback);
+  } else if (releaseActions && releaseActions.parentNode === releaseForm) {
+    releaseForm.insertBefore(releaseMutation.feedback, releaseActions);
+  } else {
+    releaseForm.append(releaseMutation.feedback);
+  }
+}
+$("target").onchange = () => {
+  releaseMutation?.setIdle();
+  confirmRepo();
+};
 $("new").onclick = () => {
   releaseDialog++;
   if ($("repo").value) $("target").value = $("repo").value;
+  if ($("cancel")) $("cancel").disabled = false;
+  if ($("target")) $("target").disabled = false;
+  releaseMutation?.setIdle();
   confirmRepo();
   $("modal").showModal();
   $("target").focus({ preventScroll: true });
 };
 $("cancel").onclick = () => $("modal").close();
-$("modal").querySelector("form").onsubmit = (event) => {
-  event.preventDefault();
-  void submitMutation(event.currentTarget, event.submitter || $("submit"), "release");
-};
+if (releaseForm) {
+  releaseForm.onsubmit = (event) => {
+    event.preventDefault();
+    void submitMutation(event.currentTarget, event.submitter || $("submit"), "release");
+  };
+}
 for (const dialog of document.querySelectorAll("dialog")) {
   dialog.addEventListener("close", () => {
     if (dialog.id === "detail") {

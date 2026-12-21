@@ -383,6 +383,7 @@ ${help}
     <div class="route flex">${icon("branch")}develop ${icon("arrow")} ${icon("branch")}main</div>
     <p id="warning" role="status"></p>
     ${preview ? '<p class="demo">Simulación local. No se publicará nada.</p>' : ""}
+    <div id="release-feedback" class="modal-feedback"><div class="modal-status flex" role="status" aria-live="polite"></div><div class="modal-alert orange" role="alert"></div></div>
     <div class="dialog-actions flex">
       <button class="btn" id="cancel" type="button">Cancelar</button>
       <button class="btn primary" id="submit">${icon("rocket")}Encolar release</button>

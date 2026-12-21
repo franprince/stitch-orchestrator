@@ -3369,6 +3369,16 @@ dialog .selector-consent:not([hidden]) {
 .selector-panel .selector-feedback.orange {
   color: var(--orange);
 }
+.selector-panel .selector-actions .modal-feedback {
+  flex: 0 0 100%;
+  margin: 0;
+}
+.selector-panel .selector-actions .modal-status:not(:empty) {
+  background: var(--inset);
+  padding: 8px 12px;
+  border-radius: 8px;
+  color: var(--purple);
+}
 @media (max-width: 570px) {
   .selector-panel .primary-grid {
     grid-template-columns: 1fr;
