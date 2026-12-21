@@ -2,7 +2,13 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { LoopAdvice } from "./loop-advisor";
 import { type Board, type LoopTask, type Solution, terminal } from "./loop-api";
-import { escalationModel, hasAstra, loopModelAvailable, loopOpinion } from "./loop-model";
+import {
+  escalationModel,
+  hasAstra,
+  loopModelAvailable,
+  loopOpinion,
+  modelFailure,
+} from "./loop-model";
 
 export type LoopAutomation = {
   repos: readonly string[];
@@ -22,6 +28,7 @@ type Question = {
   strong: boolean;
   learned: boolean;
   doubt: boolean;
+  retry?: boolean;
 };
 export type Plan = {
   options: Option[];
@@ -197,24 +204,45 @@ export class LoopDecisions {
     const key = createHash("sha256")
       .update(JSON.stringify([repo, board.workspace, options.map((s) => s.key).sort()]))
       .digest("hex");
-    const read = this.db.query<{ result: string | null; evidence: string }, [string]>(
-      "SELECT result,evidence FROM loop_decisions WHERE key=?",
-    );
+    const read = this.db.query<
+      { result: string | null; evidence: string; created: number },
+      [string]
+    >("SELECT result,evidence,created FROM loop_decisions WHERE key=?");
     const first = read.get(key);
     const strong = read.get("strong:" + key);
-    const row = strong ?? first;
+    const retryKey = "retry:strong:" + key;
+    const retried = read.get(retryKey);
+    const row = retried ?? strong ?? first;
     if (row && !row.result) return wait("Consulta sin confirmar. No se repetirá el envío.");
     const recorded = row?.result ? JSON.parse(row.result) : undefined;
+    // Old completed escalations stored only {error:true}. A NULL receipt
+    // always means delivery is unknown. New attempts distinguish a rejected
+    // request from a timeout, invalid decision or lost acknowledgement.
+    const retry =
+      !!strong &&
+      !retried &&
+      recorded?.error === true &&
+      (Object.keys(recorded).length === 1 ||
+        [
+          "http_400",
+          "http_401",
+          "http_403",
+          "http_404",
+          "http_413",
+          "http_422",
+          "http_429",
+        ].includes(recorded.failure));
+    if (retry && Date.now() - strong.created < 5 * 60_000)
+      return wait("Segunda opinión fallida. Se reintentará tras cinco minutos.");
     if (
-      recorded?.error ||
+      (recorded?.error && !retry) ||
       (recorded?.action === "manual" &&
         recorded.reason === "No se pudo confirmar la decisión. Revisá la sugerencia.")
     )
       return wait("No se pudo confirmar la consulta.");
     const ranked = options.toSorted((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
     const item = ranked.find((s) => s.advice.verdict === "suggest");
-    if (!first && !strong && item)
-      return { options, item, action: "start", reason: "Sugerida por el asesor" };
+    if (!row && item) return { options, item, action: "start", reason: "Sugerida por el asesor" };
     // A dismissal affects every solution that references any of these insights.
     const discard = (reason: string): Plan => {
       const shared = board.solutions.some(
@@ -233,6 +261,16 @@ export class LoopDecisions {
     // A prior doubt never becomes permission to start on a changed recommendation.
     const review = ranked.filter((s) => s.advice.verdict !== "reject");
     const q = question(key, repo, board, tasks, review);
+    if (retry) {
+      // Rebuild the evidence and reserve an independent assessment. A
+      // failure is never a vote and cannot teach a preference.
+      if (!hasAstra(repo, this.config.env ?? {}) || q.input.length > 32000)
+        return wait("Sin Astra disponible o contexto demasiado extenso.");
+      q.key = retryKey;
+      q.retry = true;
+      q.strong = true;
+      return { options, action: "ask", question: q, reason: "Pendiente de " + this.label(q) };
+    }
     if (recorded && row?.evidence === q.evidence) {
       const result = parseDecision(recorded.decision ?? recorded, review.length);
       const reason = (recorded.label ?? "Astra") + " · " + result.reason;
@@ -256,6 +294,7 @@ export class LoopDecisions {
   }
 
   private label(q: Question) {
+    if (q.retry) return "Astra (razonamiento alto) · Reintento";
     if (!q.strong) return "Astra";
     return (
       escalationModel(this.config.env ?? {}) +
@@ -274,6 +313,7 @@ export class LoopDecisions {
     )
       return;
     let decision: Decision | undefined;
+    let failure: string | undefined;
     try {
       const { text } = await loopOpinion(
         repo,
@@ -287,17 +327,34 @@ export class LoopDecisions {
           schema,
           maxOutputTokens: q.strong ? 8192 : 2048,
         },
+        q.retry,
       );
+      failure = "invalid_decision";
       decision = parseDecision(JSON.parse(text), q.options.length);
-    } catch {
-      // A network failure or malformed response is not evidence about model quality.
+    } catch (error) {
+      failure ??= modelFailure(error);
     }
     this.db
       .transaction(() => {
-        this.db.run("UPDATE loop_decisions SET result=? WHERE key=?", [
-          JSON.stringify(decision ? { decision, label: this.label(q) } : { error: true }),
-          q.key,
-        ]);
+        const label = this.label(q);
+        if (
+          !this.db.run(
+            "UPDATE loop_decisions SET result=? WHERE key=? AND result IS NULL AND evidence=?",
+            [
+              JSON.stringify(decision ? { decision, label } : { error: true, failure, label }),
+              q.key,
+              q.evidence,
+            ],
+          ).changes
+        )
+          return;
+        console.log(
+          "Loop decision",
+          repo,
+          q.key.split(":").at(-1)!.slice(0, 10),
+          label,
+          decision?.action ?? failure,
+        );
         if (decision && decision.action !== "defer" && q.doubt)
           this.db.run("INSERT OR REPLACE INTO loop_preferences VALUES(?,?)", [
             q.profile,

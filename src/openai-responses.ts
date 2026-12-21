@@ -1,3 +1,15 @@
+// Callers can distinguish an explicit refusal from a request that may
+// already have been billed. Never include provider bodies in an error.
+export class ModelHTTPError extends Error {
+  constructor(
+    public readonly status: number,
+    provider: string,
+  ) {
+    super(provider + " HTTP " + status);
+  }
+}
+export class InvalidModelResponse extends Error {}
+
 type OpenAIResponseParams = {
   request: typeof fetch;
   apiKey: string;
@@ -61,7 +73,7 @@ export async function createOpenAIResponse({
       },
     }),
   });
-  if (!res.ok) throw Error("OpenAI Responses HTTP " + res.status);
+  if (!res.ok) throw new ModelHTTPError(res.status, "OpenAI Responses");
   const data = await res.json();
   const messages = Array.isArray(data?.output)
     ? data.output.filter((o: any) => o?.type === "message")
@@ -80,7 +92,7 @@ export async function createOpenAIResponse({
     part?.type !== "output_text" ||
     typeof part?.text !== "string"
   )
-    throw Error("Incomplete or invalid OpenAI response");
+    throw new InvalidModelResponse("Incomplete or invalid OpenAI response");
   return {
     model: data.model,
     text: part.text,

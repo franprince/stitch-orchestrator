@@ -453,6 +453,9 @@ export class Worker {
   }
 
   private readonly astraScope: AstraScope;
+  scopeDecision(repo: Repo, pr: number, head: string) {
+    return this.astraScope.latest(repo, pr, head);
+  }
   protected scope(
     api: API,
     repo: Repo,
