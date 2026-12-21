@@ -164,6 +164,13 @@
     border-left: 0;
   }
 }
+@media (max-width: 760px), (pointer: coarse) {
+  .turn-prs,
+  .turn-batch {
+    min-height: 44px;
+    padding-block: 6px;
+  }
+}
 @media (max-width: 700px) {
   #batch-capacity {
     margin-bottom: 10px;
