@@ -253,3 +253,24 @@ test("a stale PR base cannot cause a second assessment or hide a newer develop",
   expect((await s.worker.plan(repo))?.base_sha).toBe(s.branch.sha);
   expect(s.calls).toHaveLength(1);
 });
+
+test("dashboard explanations survive restarts and are limited to their own revision", async () => {
+  const s = fixture();
+  s.setResponse(JSON.stringify({ verdict: "manual", reason: "Modifica el control de permisos." }));
+  await s.settle();
+  expect(s.build().scopeDecision(repo, 378, head)).toMatchObject({
+    reason: "Modifica el control de permisos.",
+    base,
+    verdict: "manual",
+    model: "Astra",
+  });
+  expect(s.build().scopeDecision(repo, 378, base)).toBeNull();
+  expect(s.build().scopeDecision(repo, 379, head)).toBeNull();
+  expect(s.build().scopeDecision("another", 378, head)).toBeNull();
+  s.branch.sha = "c".repeat(40);
+  s.setResponse(JSON.stringify({ verdict: "allow", reason: 'api_key = "private-value-test"' }));
+  await s.settle();
+  const note = s.build().scopeDecision(repo, 378, head);
+  expect(note?.base).toBe(s.branch.sha);
+  expect(JSON.stringify(note)).not.toContain("private-value-test");
+});

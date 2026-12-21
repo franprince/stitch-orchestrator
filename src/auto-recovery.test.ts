@@ -1713,3 +1713,62 @@ test("integrationReady enforces isOpenDevelopPR and branch-specific guards in bo
     ).toBeFalse();
   }
 });
+
+test("an obsolete inspection can be reviewed once, including an already isolated source", async () => {
+  const project = "spoty-stats";
+  for (const scenario of [
+    "safe",
+    "large",
+    "unknown",
+    "wrong-parent",
+    "changes",
+    "rejected",
+    "protected",
+    "observing",
+    "large-source",
+    "unapproved",
+  ]) {
+    const s = sandbox(project);
+    const path = scenario === "protected" ? "scripts/restore.ts" : "src/server/database.ts";
+    const p = s.source(339, "a", [path]);
+    if (scenario === "large-source") p.additions = 1300;
+    if (scenario === "changes") s.changes.add(339);
+    if (scenario === "rejected") Object.assign(p, { auto_merge: {} });
+    const b = s.original([339]);
+    b.review = classifyReview(b.items, 1);
+    b.reviewVerdict = scenario === "unapproved" ? "blocked" : "ok";
+    b.head = hash("f");
+    b.isolatedFrom = "prior";
+    b.recovery = [
+      {
+        pr: 339,
+        sha: p.head.sha,
+        status: scenario === "observing" ? "observing" : "sensitive",
+        reason: "inspección",
+      },
+    ];
+    s.worker.save(b, "hold", "Requiere inspección.", { code: "inspection_required" });
+    const api = s.worker.client(project);
+    s.worker.client = () => async (route, method, data) => {
+      if (route === "commits/" + b.head)
+        return {
+          sha: b.head,
+          parents: [{ sha: scenario === "wrong-parent" ? hash("1") : b.base_sha }],
+          files: [{ filename: path }],
+          stats: { total: scenario === "large" ? 1251 : scenario === "unknown" ? undefined : 15 },
+        };
+      return api(route, method, data);
+    };
+    await s.worker.tick([project]);
+    expect(s.calls.length).toBe(scenario === "safe" ? 1 : 0);
+    if (scenario === "safe") {
+      expect(s.calls[0]).toMatchObject({
+        base_sha: s.base.sha,
+        items: [{ pr: 339, head_sha: p.head.sha }],
+      });
+      expect(s.worker.all()[1].state).toBe("superseded");
+      await s.boot().tick([project]);
+      expect(s.calls).toHaveLength(1);
+    }
+  }
+});

@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { Item } from "./candidate";
+import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
-import { loopOpinion } from "./loop-model";
+import { escalationModel, loopOpinion, modelFailure } from "./loop-model";
 import { prepareReview } from "./primary-review";
 import { fromGitHub, oid } from "./review-patch";
 import { astraKey } from "./review-selector";
@@ -24,6 +25,21 @@ const schema = {
   additionalProperties: false,
 };
 export type ScopeResult = "allow" | "manual" | "pending" | "unavailable";
+type ScopeDecision = {
+  verdict: string;
+  base: string;
+  model: string;
+  reason: string;
+  updated: number;
+};
+
+function safeReason(raw: string) {
+  const text = raw.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  if (!text || sensitivePatch(text) || /```|<[^>]+>|[a-zA-Z0-9_/-]{48,}/.test(text))
+    return "Explicación omitida por seguridad.";
+  return text;
+}
+
 const retryMs = 5 * 60_000;
 
 // A branch name is never evidence. Both sides of the comparison are immutable.
@@ -40,7 +56,22 @@ export class AstraScope {
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS astra_scope(
       id TEXT PRIMARY KEY, verdict TEXT NOT NULL, updated INTEGER NOT NULL, evidence TEXT
-    )`);
+    );
+    CREATE TABLE IF NOT EXISTS astra_scope_details(
+      id TEXT PRIMARY KEY, repo TEXT NOT NULL, num INTEGER NOT NULL, head TEXT NOT NULL,
+      base TEXT NOT NULL, started INTEGER NOT NULL, model TEXT NOT NULL, reason TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS astra_decision_pr ON astra_scope_details(repo,num,head,started)`);
+  }
+  // For display only. The admission path always checks the exact evidence key.
+  latest(repo: string, pr: number, head: string) {
+    return this.db
+      .query<ScopeDecision, [string, number, string]>(
+        `SELECT verdict,base,model,reason,updated FROM astra_scope_details d
+       JOIN astra_scope s ON s.id=d.id WHERE repo=? AND num=? AND head=?
+       ORDER BY started DESC,d.rowid DESC LIMIT 1`,
+      )
+      .get(repo, pr, head);
   }
   check(api: API, repo: string, item: Item, base: string, current?: () => boolean): ScopeResult {
     if (
@@ -126,11 +157,14 @@ export class AstraScope {
     let verdict: ScopeResult | "uncertain" = "unavailable";
     let evidenceHash: string | null = null;
     let phase = "pending";
+    const strong = priorEvidence !== null;
+    const model = strong ? escalationModel(this.env) : "Astra";
+    let reason = "No se pudo confirmar la evaluación del modelo.";
+    let failure: string | undefined;
     try {
       const source = await fromGitHub(api, repo, base, item);
       const { evidence, sha256 } = prepareReview(source);
       evidenceHash = sha256;
-      const strong = priorEvidence !== null;
       if (strong && priorEvidence !== sha256) return;
       if (this.stopped(repo) || (current && !current())) return;
       // Once the paid call starts, an ambiguous failure must not trigger more
@@ -153,6 +187,7 @@ export class AstraScope {
         schemaName: "pr_scope",
         schema,
       });
+      failure = "invalid_decision";
       const result = JSON.parse(text);
       if (
         !result ||
@@ -163,15 +198,33 @@ export class AstraScope {
         result.reason.length > 2000
       )
         return;
+      reason = safeReason(result.reason);
+      failure = undefined;
       if (result.verdict === "allow") verdict = "allow";
       if (!strong && result.verdict === "uncertain") verdict = "uncertain";
-    } catch {
-      // Never expose model output, GitHub content or credentials in the logs.
+    } catch (error) {
+      failure ??= phase === "sent" ? modelFailure(error) : "evidence_unavailable";
     } finally {
-      this.db.run(
-        "UPDATE astra_scope SET verdict=?, updated=?, evidence=? WHERE id=? AND updated=? AND verdict=?",
-        [verdict, Date.now(), evidenceHash, id, now, phase],
-      );
+      this.db
+        .transaction(() => {
+          const saved = this.db.run(
+            "UPDATE astra_scope SET verdict=?, updated=?, evidence=? WHERE id=? AND updated=? AND verdict=?",
+            [verdict, Date.now(), evidenceHash, id, now, phase],
+          );
+          if (saved.changes && phase === "sent")
+            this.db.run("INSERT OR REPLACE INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+              id,
+              repo,
+              item.pr,
+              item.head_sha,
+              base,
+              now,
+              model,
+              reason,
+            ]);
+        })
+        .immediate();
+      if (failure) console.warn("Scope evaluation failed", repo, item.pr, model, failure);
       console.log(
         "Astra scope",
         repo,

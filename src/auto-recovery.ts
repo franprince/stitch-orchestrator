@@ -1,4 +1,4 @@
-import { inspectConcurrency } from "./batch-limits";
+import { inspectConcurrency, maxAutoMergeLines } from "./batch-limits";
 import { changesRequested, includesRevision, inspectSource } from "./candidate";
 import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
@@ -246,6 +246,54 @@ export function recoverable(b: Batch) {
   );
 }
 
+// A former policy could put an approved small backend change on inspection
+// solely because of its name. Never reuse that approval or its candidate.
+function priorInspection(b: Batch, sha: string) {
+  const [original] = b.items;
+  return (
+    b.reason?.code === "inspection_required" &&
+    b.items.length === 1 &&
+    original.head_sha === sha &&
+    Number.isSafeInteger(original.lines) &&
+    original.lines !== undefined &&
+    original.lines > 0 &&
+    original.lines <= maxAutoMergeLines &&
+    b.review?.model === "opus" &&
+    b.reviewVerdict === "ok" &&
+    !!b.session &&
+    !b.pr &&
+    !b.previous_pr &&
+    !b.direct &&
+    !b.astra?.interrupted &&
+    !!b.head &&
+    oid.test(b.head) &&
+    oid.test(b.base_sha)
+  );
+}
+
+async function obsoleteInspection(api: API, b: Batch, item: Batch["items"][number]) {
+  if (!priorInspection(b, item.head_sha) || item.lines !== b.items[0].lines) return false;
+  // A small source may have produced a large repair. Check the immutable
+  // result against today's limits before releasing the inspection hold.
+  const result = await api("commits/" + b.head);
+  const total = result.stats?.total;
+  const paths = new Set(item.paths);
+  return (
+    result.sha === b.head &&
+    result.parents?.length === 1 &&
+    result.parents[0].sha === b.base_sha &&
+    Number.isSafeInteger(total) &&
+    total > 0 &&
+    total <= maxAutoMergeLines &&
+    Array.isArray(result.files) &&
+    result.files.length === paths.size &&
+    result.files.every(
+      (file: { filename: string; previous_filename?: string }) =>
+        !file.previous_filename && paths.delete(file.filename),
+    )
+  );
+}
+
 // A returned commit with no verifiable session consumes its own retry,
 // even when the bad result was itself an isolation for an unrelated error.
 // Check the same history during planning and again when claiming the slot.
@@ -263,6 +311,9 @@ export function recoveryUsed(
       return (
         x.id !== parent.id && (x.message === mismatchedSession || x.isolatedFrom === parent.id)
       );
+    // The inspection itself may have been an isolated review. Count only
+    // its replacement, including when claiming the slot after a restart.
+    if (priorInspection(parent, sha)) return x.isolatedFrom === parent.id;
     const retried = x.isolatedFrom || x.items.some((i) => i.pr === pr && i.queuedReview?.parent);
     return !!retried && (!freshBase || x.base_sha === freshBase);
   });
@@ -371,12 +422,13 @@ async function assess(
   const item = source.item;
   const sha = item.head_sha;
   const same = includesRevision(b, pr, sha);
+  const reassess = same && !inspectionOnly(item) && (await obsoleteInspection(api, b, item));
   if (
     inspectionOnly(item) ||
     (same &&
       ((inspectionOnly(original) && original.lines !== undefined) ||
         (b.items.length === 1 &&
-          (b.reason?.code === "inspection_required" ||
+          ((b.reason?.code === "inspection_required" && !reassess) ||
             b.reason?.code === "backend_inspection_required" ||
             (!b.reason &&
               (b.message?.includes("Requiere inspección") ||
@@ -407,7 +459,7 @@ async function assess(
   if (
     (base && !refresh) ||
     recoveryUsed(b, prior, pr, sha, refresh ? base : undefined) ||
-    (same && !approvedSibling && !recoverable(b)) ||
+    (same && !approvedSibling && !reassess && !recoverable(b)) ||
     (!same && prior.length)
   )
     return {
@@ -429,13 +481,15 @@ async function assess(
     pr,
     sha,
     status: "queued",
-    reason: !same
-      ? "Se revisará individualmente el nuevo commit."
-      : b.message === mismatchedSession
-        ? "El resultado se descartó. Se revisará el PR con una sesión nueva."
-        : groupableRecovery(b, sha)
-          ? "Nueva revisión sobre develop actualizado. Puede compartir lote."
-          : "Revisión individual sobre develop actualizado.",
+    reason: reassess
+      ? "El cambio ya no requiere inspección. Nueva evaluación con las reglas actuales."
+      : !same
+        ? "Se revisará individualmente el nuevo commit."
+        : b.message === mismatchedSession
+          ? "El resultado se descartó. Se revisará el PR con una sesión nueva."
+          : groupableRecovery(b, sha)
+            ? "Nueva revisión sobre develop actualizado. Puede compartir lote."
+            : "Revisión individual sobre develop actualizado.",
   };
 }
 

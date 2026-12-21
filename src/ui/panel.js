@@ -2547,6 +2547,30 @@ function renderPRDetail(detail) {
       ["Actualizado", date(r.updated)],
     ),
   ];
+  const decision = detail.scopeDecision;
+  if (decision) {
+    const label =
+      decision.verdict === "allow"
+        ? "Admite revisión"
+        : decision.verdict === "uncertain"
+          ? "Sin conclusión"
+          : "Revisión manual";
+    content.push(
+      el("h3", "", "Última evaluación del alcance"),
+      el(
+        "p",
+        "muted",
+        decision.model +
+          " · " +
+          label +
+          " · develop " +
+          decision.base.slice(0, 7) +
+          " · " +
+          date(decision.updated),
+      ),
+      el("p", "", decision.reason),
+    );
+  }
   if (r.conflictFix) content.push(conflictAction(r));
   if (r.resolution) content.push(resolutionAction(r));
   if (canShowReviewAction(r)) content.push(reviewAction(r));
