@@ -772,6 +772,12 @@ function reason(r) {
   }
   return span("muted", "Sin lote");
 }
+function canShowReviewAction(r) {
+  return (
+    !!r?.reviewAction &&
+    (!r.resolution || (r.resolution.reassess === "inspection" && r.reviewAction.status === "ready"))
+  );
+}
 function prRow(r) {
   const b = byBatch.get(r.batchId);
   const title = link(r.repo, r.num, r.title);
@@ -819,11 +825,7 @@ function prRow(r) {
   if (b || r.canMerge || !r.reviewAction) group.append(association);
   if (r.conflictFix) group.append(conflictAction(r));
   if (r.resolution) group.append(resolutionAction(r));
-  if (
-    r.reviewAction &&
-    (!r.resolution || (r.resolution.reassess === "inspection" && r.reviewAction.status === "ready"))
-  )
-    group.append(reviewAction(r));
+  if (canShowReviewAction(r)) group.append(reviewAction(r));
   if (r.reviewAction?.previous) group.append(previousRequest(r));
   const more = button(
     "quiet more",
@@ -844,7 +846,7 @@ function prRow(r) {
   );
   return bindRowClick(row, more);
 }
-function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount) {
+function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = "") {
   const box = div("empty");
   const integrated = location.hash === integratedHash;
   if ((hasFilters || hasQuery) && otherCount) {
@@ -884,36 +886,56 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount) {
       div("empty-actions flex", ...actions),
     );
   } else if (groups) {
-    const help = button(
-      "text-link",
-      "Cómo funciona",
-      () => openHelp(),
-      "Cómo funciona",
-      icon("help"),
-    );
-    help.setAttribute("aria-haspopup", "dialog");
-    box.append(
-      el("h3", "", "Todavía no hay lotes"),
-      div(
-        "empty-route flex",
-        "PRs",
-        icon("arrow"),
-        "Revisión",
-        icon("arrow"),
-        "CI",
-        icon("arrow"),
-        "develop",
-      ),
-      unassigned
-        ? button(
-            "text-link",
-            "Ver PRs sin lote",
-            () => $("loose").click(),
-            "Ver PRs sin lote",
-            icon("arrow"),
-          )
-        : help,
-    );
+    const viewUnassigned = unassigned
+      ? button(
+          "text-link",
+          "Ver PRs sin lote",
+          () => $("loose").click(),
+          "Ver PRs sin lote",
+          icon("arrow"),
+        )
+      : null;
+    const viewPRs = () => {
+      const linkToPRs = el("a", "text-link", "Ver pull requests", icon("arrow"));
+      linkToPRs.href = "#prs";
+      return linkToPRs;
+    };
+    if (repo && outsideWorker(repo)) {
+      box.append(
+        el("h3", "", "Merge manual"),
+        el("p", "", "Este repositorio revisa con Codex y requiere confirmación antes del merge."),
+        viewUnassigned || viewPRs(),
+      );
+    } else if (repo && !data.batchRepos.includes(repo)) {
+      box.append(
+        el("h3", "", "Lotes desactivados"),
+        el("p", "", "El procesamiento automático de lotes está desactivado para este proyecto."),
+        viewUnassigned || viewPRs(),
+      );
+    } else {
+      const help = button(
+        "text-link",
+        "Cómo funciona",
+        () => openHelp(),
+        "Cómo funciona",
+        icon("help"),
+      );
+      help.setAttribute("aria-haspopup", "dialog");
+      box.append(
+        el("h3", "", "Todavía no hay lotes"),
+        div(
+          "empty-route flex",
+          "PRs",
+          icon("arrow"),
+          "Revisión",
+          icon("arrow"),
+          "CI",
+          icon("arrow"),
+          "develop",
+        ),
+        viewUnassigned || help,
+      );
+    }
   } else {
     const message = loose
       ? "No hay PRs abiertos sin lote."
@@ -1262,13 +1284,14 @@ function renderListPage(groups, result, filtered, unassigned) {
     unblockBtn.onclick = null;
   }
   const start = page * size;
+  const repo = $("repo").value;
   const headers = groups
     ? ["Proyecto", "Pull requests", "Revisión", "PR + CI", "Destino", "Estado"]
     : [
         "Pull request",
         "GitHub",
         integrated ? "Revisión" : "Procesamiento",
-        outsideWorker($("repo").value) ? "Acciones" : "Lote y acciones",
+        outsideWorker(repo) ? "Acciones" : "Lote y acciones",
         "Actualizado",
       ];
   const labelsRow = headers.map((h) => span("", h));
@@ -1292,7 +1315,7 @@ function renderListPage(groups, result, filtered, unassigned) {
   $("list").replaceChildren(
     ...(total
       ? [head, ...rows]
-      : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount)]),
+      : [emptyList(groups, filtered, !!$("search").value.trim(), unassigned, otherCount, repo)]),
   );
   $("count").textContent = total
     ? start +
@@ -1790,14 +1813,7 @@ function renderBatchDetail(detail) {
       if (r.conflictFix) info.append(conflictAction(r));
     }
     if (r?.resolution?.batch === b.id) info.append(resolutionAction(r));
-    if (
-      current &&
-      r &&
-      r.batchId === b.id &&
-      r.reviewAction &&
-      (!r.resolution || r.reviewAction.status === "ready")
-    )
-      info.append(reviewAction(r));
+    if (current && r && r.batchId === b.id && canShowReviewAction(r)) info.append(reviewAction(r));
     originals.append(info);
   }
   const integration = div(
@@ -2513,8 +2529,7 @@ function renderPRDetail(detail) {
   ];
   if (r.conflictFix) content.push(conflictAction(r));
   if (r.resolution) content.push(resolutionAction(r));
-  if (r.reviewAction && (!r.resolution || r.reviewAction.status === "ready"))
-    content.push(reviewAction(r));
+  if (canShowReviewAction(r)) content.push(reviewAction(r));
   if (outsideWorker(r.repo)) {
     if (r.reviewAction?.previous)
       content.push(
@@ -3940,6 +3955,17 @@ async function refresh() {
 }
 const loopPanel = createLoopPanel();
 $("worker").onclick = () => healthDetail();
+const accountService = $("account-service");
+if (accountService) {
+  accountService.onclick = () => {
+    const account = $("account");
+    if (account) {
+      account.open = false;
+      account.querySelector("summary")?.focus({ preventScroll: true });
+    }
+    healthDetail();
+  };
+}
 $("refresh").onclick = () => refresh();
 $("repo").onchange = () => {
   page = 0;
