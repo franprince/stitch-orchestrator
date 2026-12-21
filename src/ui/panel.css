@@ -282,6 +282,8 @@ h1 {
   color: var(--purple);
 }
 #refresh {
+  align-items: flex-start;
+  text-align: left;
   gap: 8px;
   color: var(--muted);
   font-size: 13px;
@@ -294,6 +296,7 @@ h1 {
 #refresh .icon {
   width: 15px;
   height: 15px;
+  margin-top: 2px;
 }
 #refresh:hover,
 #refresh[aria-busy] {
@@ -1587,8 +1590,15 @@ dialog {
   background: var(--panel);
   color: var(--text);
   overflow-wrap: anywhere;
+  scroll-padding-bottom: calc(84px + var(--dialog-pad-y, 28px));
 }
-dialog:has(.dialog-actions, .selector-actions) {
+dialog:has(.dialog-actions, .modal-footer, .selector-actions) {
+  padding-bottom: 0;
+}
+dialog#detail:has(.batch-map):has(.dialog-actions, .modal-footer, .selector-actions) {
+  --dialog-pad-x: var(--map-pad, 28px);
+  --dialog-pad-y: 26px;
+  --dialog-surface: #111219;
   padding-bottom: 0;
 }
 #list[aria-busy="true"] {
@@ -2239,8 +2249,13 @@ dialog .pink {
   text-decoration: underline;
 }
 .modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
   margin-top: 22px;
-  padding: 16px 0 var(--dialog-pad-y, 28px);
+  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  background: var(--dialog-surface, var(--panel));
   border-top: 1px solid var(--line);
 }
 .modal-footer .dialog-actions {
@@ -2248,6 +2263,8 @@ dialog .pink {
   margin: 0;
   padding: 0;
   border-top: 0;
+  background: transparent;
+  box-shadow: none;
 }
 .modal-feedback {
   display: grid;
@@ -3101,13 +3118,8 @@ dialog .pink {
   .toolbar h2 {
     font-size: 16px;
   }
-  .toolbar .quiet {
-    width: 24px;
-    min-width: 24px;
-    min-height: 24px;
-  }
   .switch {
-    height: 32px;
+    height: auto;
     padding: 2px;
     font-size: 12px;
   }
@@ -3409,5 +3421,60 @@ dialog .selector-consent:not([hidden]) {
   .selector-panel select,
   .selector-panel input[type="number"] {
     font-size: 16px;
+  }
+}
+.dialog-actions,
+.modal-footer,
+.selector-panel .selector-actions,
+.loop-form .loop-modal-footer {
+  box-shadow: 0 -10px 24px -12px #05050c99;
+}
+.dialog-actions::before,
+.modal-footer::before,
+.selector-panel .selector-actions::before,
+.loop-form .loop-modal-footer::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 1px);
+  height: 24px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--dialog-surface, var(--panel)));
+}
+.modal-footer .dialog-actions,
+.loop-form .loop-modal-footer .dialog-actions {
+  box-shadow: none;
+}
+.modal-footer .dialog-actions::before,
+.loop-form .loop-modal-footer .dialog-actions::before {
+  content: none;
+}
+@media (max-width: 760px), (pointer: coarse) {
+  #worker {
+    min-height: 44px;
+    padding-block: 6px;
+  }
+  .quiet,
+  .toolbar .quiet,
+  .filter-sheet-header .quiet {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .dismiss {
+    top: 10px;
+    right: 10px;
+  }
+  dialog h2 {
+    margin-right: 40px;
+  }
+  .switch {
+    height: auto;
+    min-height: 44px;
+  }
+  .switch button {
+    min-height: 44px;
   }
 }
