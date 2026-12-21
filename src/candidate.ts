@@ -109,7 +109,7 @@ export function sourceScope(
 }
 
 type Inspection =
-  | { item: Item & { lines: number }; base: string; eligibility?: never }
+  | { item: Item & { lines: number }; eligibility?: never }
   | {
       item?: never;
       status: "sensitive" | "waiting" | "skipped";
@@ -204,7 +204,6 @@ export async function inspectSource(
   }
   const paths: string[] = files.map((f) => f.filename);
   return {
-    base: p.base.sha,
     item: {
       pr,
       head_sha: sha,

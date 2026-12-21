@@ -6,7 +6,6 @@ import {
   closed,
   type LoopAPI,
   type LoopTask,
-  ownRepo,
   Refused,
   type Solution,
   terminal,
@@ -47,6 +46,7 @@ export class Loops {
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
   private manualRevision = 0;
+  syncRevision = 0;
   wake = () => {};
   constructor(
     private db: Database,
@@ -95,7 +95,33 @@ export class Loops {
   }
 
   canAutomate(repo: string) {
-    return repo !== ownRepo && this.repos.includes(repo) && !!this.automation?.repos.includes(repo);
+    return this.repos.includes(repo) && !!this.automation?.repos.includes(repo);
+  }
+
+  // Only a verified workspace artifact can opt a PR into Loop automation.
+  // Neither a branch prefix nor text in a PR is sufficient.
+  loopPRs(repo: string, now = Date.now()): { linked: Set<number>; wait?: string } | undefined {
+    const snapshot = this.boards.get(repo);
+    if (!snapshot || !this.canAutomate(repo) || this.settings().manualRepos?.includes(repo)) return;
+    const linked = new Set<number>();
+    for (const task of snapshot.board.tasks) {
+      if (task.pr && !task.ambiguousPR && task.state === "COMPLETED") linked.add(task.pr);
+    }
+    if (!linked.size) return;
+    // A pause or failed refresh suspends work without handing the PR back to Manual.
+    if (this.stopped(repo) || this.automation?.ready?.(repo) === false)
+      return { linked, wait: "La automatización de Loop está en pausa o sin configurar." };
+    if (snapshot.error || !recentSync(snapshot.at, now))
+      return { linked, wait: "Se espera una sincronización reciente de Stitch." };
+    const github = this.githubFreshness(now);
+    if (!github.fresh.has(repo) || github.errors.has(repo))
+      return { linked, wait: "Se espera una sincronización reciente de GitHub." };
+    return { linked };
+  }
+
+  automaticPRs(repo: string, now = Date.now()) {
+    const project = this.loopPRs(repo, now);
+    return project && !project.wait ? project.linked : new Set<number>();
   }
 
   private modes(settings: Settings) {
@@ -335,12 +361,12 @@ export class Loops {
             continue;
           }
           const plan = this.decisions!.plan(p.repo, board, p.tasks, options);
-          if (plan.action !== "manual") actions?.push({ repo: p.repo, githubAt, plan });
+          if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan });
           const label = {
             start: "Inicio automático",
             ask: "En evaluación",
             discard: "Descartar",
-            manual: "Revisión manual",
+            wait: "En espera",
           }[plan.action];
           for (const s of options)
             if (plan.action !== "start" || plan.item === s)
@@ -500,6 +526,7 @@ export class Loops {
           this.move(order, "SKIPPED");
       }
       this.boards.set(repo, { board, at: Date.now() });
+      this.syncRevision++;
       if (!previous || previous.error)
         console.log(
           "Stitch Loop sync",
@@ -512,6 +539,7 @@ export class Loops {
         const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
         console.warn("Stitch Loop sync failed", repo, status ? status[1] : "unknown");
       }
+      this.syncRevision++;
       this.boards.set(repo, {
         board: previous?.board ?? { workspace: "", goals: [], solutions: [], tasks: [] },
         at: previous?.at ?? 0,
@@ -599,7 +627,7 @@ export class Loops {
     this.withAdvice(snap, this.githubFreshness(now), now, actions);
     // Confirmed manual requests have priority. Use spare slots for suggested
     // work before waiting for a single billed decision per poll.
-    const priority = { start: 0, discard: 1, ask: 2, manual: 3 };
+    const priority = { start: 0, discard: 1, ask: 2, wait: 3 };
     actions.sort((a, b) => priority[a.plan.action] - priority[b.plan.action]);
     let active = snap.active;
     let asked = false;

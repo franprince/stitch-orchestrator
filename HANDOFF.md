@@ -1,4 +1,10 @@
-# Handoff · 18 de diciembre de 2026
+# Handoff · 20 de diciembre de 2026
+
+## Automatización de Loops
+
+La sección [Inicio automático de Loops](README.md#inicio-automático-de-loops) actualiza las notas históricas sobre selección de sugerencias y merge manual. Al desplegar, también se procesan tareas ya completadas que enlazan a PRs abiertos de `stitch-orchestrator`. La opción **Manual** por proyecto permite detener las nuevas acciones de Loops. El propio orquestador sigue fuera de las listas de lotes y releases. No se cambia el despliegue de Dokploy.
+
+Para verificar las decisiones, el aprendizaje y los controles de integración sin consumir sesiones ni enviar cambios, ejecutá `bun --no-env-file test src/loops.test.ts src/processing.test.ts src/block-resolution.test.ts src/cloud-review.test.ts src/orchestrator-reviews.test.ts`.
 
 ## Imágenes GHCR con atestación para Dokploy · 18 de diciembre
 
