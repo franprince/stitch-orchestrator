@@ -274,3 +274,81 @@ test("dashboard explanations survive restarts and are limited to their own revis
   expect(note?.base).toBe(s.branch.sha);
   expect(JSON.stringify(note)).not.toContain("private-value-test");
 });
+
+test("post-send Astra errors record a dedicated error state, stay single-shot, and recover on manual retry", async () => {
+  const s = fixture();
+  s.setResponse("not-valid-json");
+  await s.settle();
+  expect(await s.build().plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(1);
+  expect(s.worker.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "excluded",
+    reasons: ["astra-error"],
+  });
+  expect(s.build().scopeDecision(repo, 378, head)).toMatchObject({
+    verdict: "error",
+    model: "Astra",
+    base,
+  });
+  // Background polling must never issue a second paid call without explicit retry.
+  expect(await s.build().plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(1);
+  // Manual retry clears only the failed state and allows one fresh evaluation.
+  expect(s.worker.retryAstraScope(repo, 378, head)).toBe(true);
+  expect(s.worker.retryAstraScope(repo, 378, head)).toBe(false);
+  expect(s.worker.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "waiting",
+    reason: "astra-pending",
+  });
+  s.setResponse(JSON.stringify({ verdict: "allow", reason: "Cambios de prueba acotados." }));
+  await s.settle();
+  expect(s.calls).toHaveLength(2);
+  expect((await s.build().plan(repo))?.items.map((i) => i.pr)).toEqual([378]);
+});
+
+test("timed-out in-flight sent rows surface as error and can be retried, while confirmed manual verdicts cannot", async () => {
+  const s = fixture();
+  const delayed = Promise.withResolvers<void>();
+  s.hold(delayed.promise);
+  await s.worker.plan(repo);
+  await s.started;
+  expect(s.calls).toHaveLength(1);
+  // Simulate a crashed process leaving a timed-out 'sent' row on disk.
+  const staleAt = Date.now() - 6 * 60_000;
+  s.worker.q.db.run("UPDATE astra_scope SET updated=? WHERE verdict='sent'", [staleAt]);
+  const restarted = s.build();
+  expect(await restarted.plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(1);
+  expect(restarted.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "excluded",
+    reasons: ["astra-error"],
+  });
+  expect(restarted.scopeDecision(repo, 378, head)).toMatchObject({
+    verdict: "error",
+    model: "Astra",
+    base,
+  });
+  // Manual retry clears the timed-out 'sent' row on the restarted worker.
+  expect(restarted.retryAstraScope(repo, 378, head)).toBe(true);
+  delayed.resolve();
+  s.hold(Promise.resolve());
+  s.setResponse(
+    JSON.stringify({ verdict: "manual", reason: "Modifica reglas de autorización de cobros." }),
+  );
+  const wake = new Promise<void>((resolve) => {
+    restarted.onWake = resolve;
+  });
+  expect(await restarted.plan(repo)).toBeUndefined();
+  await wake;
+  expect(await restarted.plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(2);
+  expect(restarted.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "excluded",
+    reasons: ["astra-manual"],
+    astraReason: "Modifica reglas de autorización de cobros.",
+  });
+  // Confirmed manual verdicts must never be overridden by manual retry for an unchanged commit.
+  expect(restarted.retryAstraScope(repo, 378, head)).toBe(false);
+  expect(await restarted.plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(2);
+});

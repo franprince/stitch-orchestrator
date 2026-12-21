@@ -364,6 +364,16 @@ export class Dashboard {
     if (!row?.resolution || (form.get("cause") === "review" && row.conflict)) return "stale";
     return this.resolutions.resolve(history, row, form, authorized);
   }
+  retryScope(form: URLSearchParams) {
+    const target = parsePrTarget(form);
+    if (!target || !this.scopes.includes(target.repo)) return "invalid";
+    const { repo, num, sha } = target;
+    const row = this.metrics.pullRows(repo, num)[0];
+    if (!row || row.sha !== sha || row.state !== "OPEN") return "stale";
+    if (!this.worker.retryAstraScope(repo, num, sha)) return "stale";
+    if (repo === ownRepo && this.loopBlocks.delete(num + ":" + sha)) this.loopRevision++;
+    return "retried";
+  }
   async orchestratorAction(
     action: "review" | "merge",
     form: URLSearchParams,
@@ -447,10 +457,12 @@ export class Dashboard {
             );
           if (result === "unconfigured")
             blocks.set(key, "Falta una clave para la segunda opinión.");
-          if (["blocked", "unavailable", "refused", "unknown"].includes(result))
+          if (["blocked", "unavailable", "refused", "unknown", "error"].includes(result))
             blocks.set(
               key,
-              "Falta confirmar la revisión o los controles de GitHub para este commit.",
+              result === "error"
+                ? "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente."
+                : "Falta confirmar la revisión o los controles de GitHub para este commit.",
             );
         } catch {
           console.warn("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), "unavailable");
@@ -931,6 +943,15 @@ export class Dashboard {
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
       form.get("csrf") === session.csrf;
+    if (path === "/dashboard/retry-scope") {
+      const result = this.retryScope(form);
+      return actionResponse(session, headers, result, {
+        rotate: true,
+        onSuccess: () => {
+          if (result === "retried") this.wake();
+        },
+      });
+    }
     if (path === "/dashboard/retry-ci") {
       const batch = form.get("batch") ?? "";
       const head = form.get("head") ?? "";

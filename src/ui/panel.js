@@ -643,6 +643,7 @@ function prState(r) {
 const exclusionLabels = {
   "restricted-paths": "Ruta protegida",
   "astra-manual": "Revisión solicitada por Astra",
+  "astra-error": "Error al consultar Astra",
   "too-many-files": "Más de 299 archivos",
   "too-many-lines": "Más de 2500 líneas",
   "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
@@ -661,8 +662,12 @@ function exclusionSummary(e) {
   return [base, detail, extra].filter(Boolean).join(" · ");
 }
 function exclusionDetail(code, e) {
+  if (code === "astra-error")
+    return "No se pudo confirmar la evaluación de Astra por un error del proveedor. Podés reintentarla manualmente.";
   if (code === "astra-manual")
-    return "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
+    return e.astraReason
+      ? "Astra solicitó revisión manual: " + e.astraReason
+      : "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
   if (code === "restricted-paths") {
     return e.restricted > 1
       ? "Modifica " + e.restricted + " rutas protegidas o no válidas."
@@ -753,9 +758,11 @@ function reason(r) {
   if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
   if (r.state !== "OPEN") return span("muted", "Sin asociación");
   if (r.eligibility?.status === "excluded") {
+    const providerError =
+      r.eligibility.reasons.length === 1 && r.eligibility.reasons[0] === "astra-error";
     const cell = div(
       "eligibility-cell",
-      badge(["Revisión manual", "orange"]),
+      badge(providerError ? ["Error de Astra", "pink"] : ["Revisión manual", "orange"]),
       span("eligibility-note", exclusionSummary(r.eligibility)),
     );
     cell.title = r.eligibility.reasons.map((c) => exclusionDetail(c, r.eligibility)).join(" ");
@@ -2502,12 +2509,79 @@ function confirmReview(r) {
     actions,
   );
 }
+function retryScopeAction(r) {
+  const feedback = el("p", "muted");
+  feedback.setAttribute("role", "alert");
+  feedback.hidden = true;
+  const label = "Reintentar evaluación de Astra";
+  const btn = button(
+    "btn",
+    label + " de " + r.repo + " #" + r.num,
+    async () => {
+      btn.disabled = true;
+      btn.textContent = "Reintentando…";
+      feedback.hidden = true;
+      feedback.textContent = "";
+      try {
+        const res = await postForm(
+          "/dashboard/retry-scope",
+          { repo: r.repo, pr: r.num, sha: r.sha },
+          { timeoutMs: 15000, staleStatuses: [400, 409] },
+        );
+        if (res.reloaded) return;
+        if (res.stale) {
+          feedback.textContent =
+            "Cambió el estado del PR o la evaluación. Actualizá el panel para ver el estado actual.";
+          feedback.hidden = false;
+          btn.textContent = label;
+          btn.disabled = false;
+          return;
+        }
+        const nextEligibility = { status: "waiting", source: "worker", reason: "astra-pending" };
+        if (r.eligibility?.status === "excluded" && r.eligibility.reasons?.includes("astra-error"))
+          r.eligibility = nextEligibility;
+        const cached = data.rows?.find(
+          (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
+        );
+        if (
+          cached?.eligibility?.status === "excluded" &&
+          cached.eligibility.reasons?.includes("astra-error")
+        )
+          cached.eligibility = nextEligibility;
+        if (btn.isConnected) $("detail").close();
+        display();
+        void refresh();
+        notice(
+          "Evaluación de Astra reencolada para " +
+            r.repo +
+            " #" +
+            r.num +
+            ". El worker volverá a comprobar este commit.",
+        );
+      } catch {
+        feedback.textContent =
+          "Sin confirmación. Actualizá el panel antes de volver a reintentar la evaluación.";
+        feedback.hidden = false;
+        btn.textContent = label;
+        btn.disabled = false;
+      }
+    },
+    icon("refresh"),
+    label,
+  );
+  btn.dataset.focusKey = "retry-scope:" + r.repo + "#" + r.num;
+  return div("scope-retry", btn, feedback);
+}
 function renderPRDetail(detail) {
   const r = detail.pr;
   const batch = detail.batch;
   const item = itemFor(batch, r);
   const kind = eligibilityKind(r);
   const detailInfo = item?.classification ?? r.preliminary;
+  const providerErrorOnly =
+    r.eligibility?.status === "excluded" &&
+    r.eligibility.reasons.length === 1 &&
+    r.eligibility.reasons[0] === "astra-error";
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
@@ -2519,9 +2593,11 @@ function renderPRDetail(detail) {
             [
               "Elegibilidad",
               badge(
-                r.eligibility.status === "excluded"
-                  ? ["Revisión manual", "orange"]
-                  : ["Esperando lote", "blue"],
+                providerErrorOnly
+                  ? ["Error de Astra", "pink"]
+                  : r.eligibility.status === "excluded"
+                    ? ["Revisión manual", "orange"]
+                    : ["Esperando lote", "blue"],
               ),
             ],
           ]
@@ -2552,9 +2628,11 @@ function renderPRDetail(detail) {
     const label =
       decision.verdict === "allow"
         ? "Admite revisión"
-        : decision.verdict === "uncertain"
-          ? "Sin conclusión"
-          : "Revisión manual";
+        : decision.verdict === "error"
+          ? "Error del proveedor"
+          : decision.verdict === "uncertain"
+            ? "Sin conclusión"
+            : "Revisión manual";
     content.push(
       el("h3", "", "Última evaluación del alcance"),
       el(
@@ -2571,6 +2649,13 @@ function renderPRDetail(detail) {
       el("p", "", decision.reason),
     );
   }
+  const canRetryScope =
+    r.state === "OPEN" &&
+    decision?.verdict !== "manual" &&
+    decision?.verdict !== "allow" &&
+    (decision?.verdict === "error" ||
+      (r.eligibility?.status === "excluded" && r.eligibility.reasons.includes("astra-error")));
+  if (canRetryScope) content.push(retryScopeAction(r));
   if (r.conflictFix) content.push(conflictAction(r));
   if (r.resolution) content.push(resolutionAction(r));
   if (canShowReviewAction(r)) content.push(reviewAction(r));
