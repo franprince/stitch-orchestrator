@@ -86,6 +86,7 @@ function createLoopPanel() {
     error,
     timer,
     syncPoll = null,
+    syncing = false,
     saving = false;
   let loop = "",
     verdict = "",
@@ -179,7 +180,14 @@ function createLoopPanel() {
         }
       }
     }
-    if (done || syncPoll.remaining <= 0) syncPoll = null;
+    if ((done || syncPoll.githubOnly) && !fresh.githubSyncing) syncPoll = null;
+    else if (syncPoll.remaining <= 0) {
+      syncPoll = null;
+      notice(
+        "La sincronización sigue pendiente. El panel volverá a consultar los datos automáticamente.",
+        true,
+      );
+    }
   }
 
   async function load() {
@@ -211,9 +219,13 @@ function createLoopPanel() {
   }
 
   async function sync() {
+    if (syncing) return loading;
     if (saving || !data.loopRepos.length) return;
     clearTimeout(timer);
-    const request = generation;
+    syncing = true;
+    $("refresh").setAttribute("aria-busy", "true");
+    // Ignore an older GET even if it arrives after the sync response.
+    const request = ++generation;
     loading = (async () => {
       try {
         const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
@@ -223,8 +235,11 @@ function createLoopPanel() {
         board = result.board;
         error = "";
         const active = (board?.projects || []).filter((p) => selectedRepo(p) && !p.paused);
-        if (result.result === "syncing" && active.length) {
+        if (result.result === "cooldown" && syncPoll) {
+          updateSyncPoll(board);
+        } else if ((result.result === "syncing" || board?.githubSyncing) && active.length) {
           syncPoll = {
+            githubOnly: result.result === "cooldown",
             cycle: typeof board?.syncCycle === "number" ? board.syncCycle : null,
             baseline: new Map(active.map((p) => [p.repo, p.at || 0])),
             remaining: 15,
@@ -239,6 +254,8 @@ function createLoopPanel() {
         syncPoll = null;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
       } finally {
+        syncing = false;
+        $("refresh").removeAttribute("aria-busy");
         if (request === generation) loading = undefined;
       }
     })();
@@ -978,6 +995,7 @@ function createLoopPanel() {
       );
       const githubIssue = (p) => !p.paused && !!(p.githubStale || p.githubError);
       const at = activeProjects.length ? Math.min(...activeProjects.map((p) => p.at)) : 0;
+      const stale = !!at && Date.now() - at > 6 * 60_000;
       let stamp = !projects.length
         ? "Loops desactivados"
         : !activeProjects.length
@@ -985,7 +1003,9 @@ function createLoopPanel() {
           : syncPoll
             ? "Sincronizando Stitch…"
             : at
-              ? "Stitch actualizado " + ago(at)
+              ? (stale || error || activeProjects.some((p) => p.error)
+                  ? "Última sincronización de Stitch "
+                  : "Stitch actualizado ") + ago(at)
               : "Esperando sincronización";
       if (activeProjects.length && hasGithubMeta) {
         const githubAt = Math.min(...activeProjects.map((p) => p.githubAt || 0));
@@ -1006,7 +1026,7 @@ function createLoopPanel() {
       $("stamp").textContent = stamp;
       $("refresh").classList.toggle(
         "stale-sync",
-        !!error || activeProjects.some((p) => p.error || githubIssue(p)),
+        stale || !!error || activeProjects.some((p) => p.error || githubIssue(p)),
       );
       const queued = board.projects.reduce(
         (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
@@ -1033,12 +1053,20 @@ function createLoopPanel() {
             : " · Inicio manual"
           : " · Inicio automático en " + automated + " proyectos");
       const alerts = [];
+      if (board.githubRetryAt > Date.now())
+        alerts.push(
+          "GitHub limitó las consultas de revisión hasta " +
+            date(board.githubRetryAt) +
+            ". Stitch sigue sincronizando.",
+        );
       for (const p of projects) {
         if (p.paused) {
           alerts.push(p.repo + " · En pausa");
           continue;
         }
         if (p.error) alerts.push(p.repo + " · " + p.error);
+        else if (p.at && Date.now() - p.at > 6 * 60_000)
+          alerts.push(p.repo + " · Stitch desactualizado (" + ago(p.at) + ")");
         if (p.githubError) {
           const detail =
             p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
@@ -1120,12 +1148,18 @@ function createLoopPanel() {
         }
       }
       const pending = projects.some((p) => !p.at && !p.error && !p.paused);
-      if (pending || syncPoll) {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          if (location.hash === "#loops" && !document.hidden) void refresh();
-        }, 4000);
-      }
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => {
+          if (
+            location.hash === "#loops" &&
+            !document.hidden &&
+            !document.querySelector("dialog[open]")
+          )
+            void load().then(display);
+        },
+        pending || syncPoll ? 4000 : 20_000,
+      );
       if (tab === undefined && !pending) {
         const first = lists.findIndex((list) => list.length);
         tab = first < 0 ? 3 : first;

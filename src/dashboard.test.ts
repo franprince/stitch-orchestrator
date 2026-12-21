@@ -9466,6 +9466,11 @@ test("POST /dashboard/loops action=sync enforces auth/Origin/CSRF, gates cooldow
   expect((await send("/loops", { action: "sync", csrf: "wrong-csrf" })).status).toBe(403);
   expect(wakes).toBe(0);
 
+  let finishGitHub!: () => void;
+  panel.loops.refreshGitHub = () =>
+    new Promise<void>((resolve) => {
+      finishGitHub = resolve;
+    });
   // Valid manual sync wakes once and returns immediate snapshot + syncing status + rotated CSRF.
   const firstRes = await send("/loops", { action: "sync", csrf: snap.csrf });
   expect(firstRes.status).toBe(200);
@@ -9473,6 +9478,10 @@ test("POST /dashboard/loops action=sync enforces auth/Origin/CSRF, gates cooldow
   expect(first.result).toBe("syncing");
   expect(first.status).toBe("syncing");
   expect(first.board.projects[0].repo).toBe(repo);
+  expect(first.board.githubSyncing).toBeTrue();
+  finishGitHub();
+  await Bun.sleep(0);
+  expect(panel.loops.view().githubSyncing).toBeFalse();
   expect(first.csrf).not.toBe(snap.csrf);
   expect(wakes).toBe(1);
 
@@ -12239,4 +12248,76 @@ test("Service Status expands invalid collapsed quota groups, preserves edits via
   await h.api.submitMutation(freshPauseForm, freshConfirmBtn, "worker");
   expect(textOf(pauseAlert)).toContain("No se pudo enviar la solicitud");
   expect(noticeEl.hidden).toBeTrue();
+});
+
+test("Loops can refresh without /data and a slow GET cannot replace a newer manual sync", async () => {
+  const snap = sampleSnapshot({ loopRepos: [repo] });
+  let old: ((r: Response) => void) | undefined;
+  let lag = false,
+    githubSyncing = false,
+    at = Date.now() - 600_000,
+    name = "Antes",
+    posts = 0;
+  const board = () => ({
+    active: 0,
+    limit: 5,
+    revision: 0,
+    githubSyncing,
+    projects: [
+      {
+        repo,
+        at,
+        ready: true,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: [],
+        waiting: [{ id: "w", title: name, goals: ["g"], updated: at }],
+      },
+    ],
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url !== "/dashboard/loops") return new Response(null, { status: 503 });
+      if (init?.method === "POST") {
+        posts++;
+        name = "Actualizada";
+        githubSyncing = true;
+        return Response.json({ result: "syncing", board: board(), csrf: "next" });
+      }
+      if (lag)
+        return new Promise<Response>((resolve) => {
+          old = resolve;
+        });
+      return Response.json(board());
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+  await h.api.refresh();
+  expect(get("refresh").classList.contains("stale-sync")).toBeTrue();
+  expect(get("stamp").textContent).toContain("Última sincronización");
+  const previous = board();
+  lag = true;
+  const slow = h.api.refresh();
+  await get("refresh").onclick();
+  expect(posts).toBe(1);
+  expect(get("stamp").textContent).toContain("Sincronizando");
+  expect(get("loop-list").children[0].children[1].children[0].children).toContain("Actualizada");
+  old!(Response.json(previous));
+  await slow;
+  expect(get("loop-list").children[0].children[1].children[0].children).toContain("Actualizada");
+  lag = false;
+  at = Date.now();
+  await h.api.refresh();
+  expect(get("stamp").textContent).toContain("Sincronizando");
+  githubSyncing = false;
+  const poll = [...h.timers.values()].find((t) => t.ms === 4000);
+  expect(poll).toBeDefined();
+  poll!.fn();
+  await Bun.sleep(0);
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
+  expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
+  expect(posts).toBe(1);
+  expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
 });
