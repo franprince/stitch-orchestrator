@@ -178,21 +178,23 @@ type Plan = Pick<
   | "isolatedFrom"
   | "manual"
 > & { astraBatch?: string; resumeRepair?: number; automaticReview?: boolean };
-type RecoverCode =
-  | "requeued"
+type IneligibleRecoveryCode =
   | "paused"
   | "not-hold"
   | "has-pr"
   | "no-session"
   | "attempt-limit"
   | "ineligible-reason"
+  | "superseded";
+type RecoverCode =
+  | "requeued"
+  | IneligibleRecoveryCode
   | "invalid-path"
   | "file-present"
   | "invalid-result"
   | "proof-mismatch"
   | "missing-proof"
-  | "stale-pr"
-  | "superseded";
+  | "stale-pr";
 type RecoverResult = {
   ok: boolean;
   code: RecoverCode;
@@ -202,16 +204,20 @@ export type RecoveryEligibility =
   | { eligible: true }
   | {
       eligible: false;
-      code:
-        | "paused"
-        | "not-hold"
-        | "has-pr"
-        | "no-session"
-        | "attempt-limit"
-        | "ineligible-reason"
-        | "superseded";
+      code: IneligibleRecoveryCode;
       reason: string;
     };
+
+const reviewHoldMessages = {
+  paused: "Revisión interrumpida por una pausa.",
+  cloud: "No se pudo verificar la revisión remota. Revisar manualmente.",
+  cli: "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
+} as const;
+
+function reviewHoldMessage(stopped: boolean, cloud?: boolean) {
+  if (stopped) return reviewHoldMessages.paused;
+  return cloud ? reviewHoldMessages.cloud : reviewHoldMessages.cli;
+}
 type PlanNote = {
   status: "blocked" | "eligible";
   reason: string;
@@ -251,13 +257,13 @@ const pendingSql = "'retryQueued','requeued'";
 const activePendingSql = `${activeSql},${pendingSql}`;
 const heldSql = "'hold','recovering','waiting','observing'";
 type BatchRow = { data: string };
-function repoFilter(repos: Repo[], column = "data") {
+function repoFilter(repos: Repo[]) {
   const unique = [...new Set(repos)];
   if (!unique.length) return undefined;
   const qs = unique.map(() => "?").join(",");
   return {
     repos: unique,
-    clause: `json_extract(${column}, '$.repo') IN (${qs})`,
+    clause: `json_extract(data, '$.repo') IN (${qs})`,
   };
 }
 function parseBatch(row: BatchRow): Batch;
@@ -577,24 +583,13 @@ export class Worker {
       this.q.db.query<BatchRow, []>("SELECT data FROM batches ORDER BY rowid DESC").all(),
     );
   }
-  private queryByRepos(
-    repos: Repo[],
-    extraWhere = "",
-    options?: { alias?: string; beforeQuery?: () => void },
-  ) {
-    const alias = options?.alias;
-    const col = alias ? `${alias}.data` : "data";
-    const filter = repoFilter(repos, col);
+  private queryByRepos(repos: Repo[], extraWhere = "") {
+    const filter = repoFilter(repos);
     if (!filter) return [];
-    options?.beforeQuery?.();
-    const table = alias ? `batches ${alias}` : "batches";
-    const rowid = alias ? `${alias}.rowid` : "rowid";
     const where = extraWhere ? `${filter.clause} AND ${extraWhere}` : filter.clause;
     return parseBatches(
       this.q.db
-        .query<BatchRow, string[]>(
-          `SELECT ${col} FROM ${table} WHERE ${where} ORDER BY ${rowid} DESC`,
-        )
+        .query<BatchRow, string[]>(`SELECT data FROM batches WHERE ${where} ORDER BY rowid DESC`)
         .all(...filter.repos),
     );
   }
@@ -711,19 +706,6 @@ export class Worker {
   }
   findWaiting(repos: Repo[]) {
     return this.queryByRepos(repos, "json_extract(data, '$.state') = 'waiting'");
-  }
-  findPendingFeedback(repos: Repo[]) {
-    return this.queryByRepos(
-      repos,
-      `json_extract(b.data, '$.state') = 'done'
-         AND json_extract(b.data, '$.pr') IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)`,
-      {
-        alias: "b",
-        beforeQuery: () =>
-          this.q.db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)"),
-      },
-    );
   }
   private hasNewerBatchForPRs(b: Batch) {
     const prs = new Set(b.items.map((i) => i.pr));
@@ -1436,15 +1418,9 @@ export class Worker {
     );
   }
 
-  // Primary decisions apply to individual immutable PRs. A positive review is
-  // never a substitute for the integrator's correlated commit or the CI gate.
-  private async reviewSources(b: Batch, fix?: { sha: string; files: Patch[] }) {
-    const api = this.client(b.repo);
-    const reviews = b.primaryReviews!;
-    // A second poll may have resumed the same persisted request. Only the
-    // holder of the current snapshot can reserve the next external action.
+  private reviewSession(b: Batch, initialSnapshot = JSON.stringify(b)) {
     const superseded = Symbol();
-    let snapshot = JSON.stringify(b);
+    let snapshot = initialSnapshot;
     const checkpoint = (state: string, message = "", reason?: BatchReason) => {
       this.q.db
         .transaction(() => {
@@ -1458,13 +1434,29 @@ export class Worker {
         .immediate();
     };
     const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
+    return {
+      superseded,
+      checkpoint,
+      stopped,
+      snapshot: () => snapshot,
+    };
+  }
+
+  // Primary decisions apply to individual immutable PRs. A positive review is
+  // never a substitute for the integrator's correlated commit or the CI gate.
+  private async reviewSources(b: Batch, fix?: { sha: string; files: Patch[] }) {
+    const api = this.client(b.repo);
+    const reviews = b.primaryReviews!;
+    // A second poll may have resumed the same persisted request. Only the
+    // holder of the current snapshot can reserve the next external action.
+    const { superseded, checkpoint, stopped, snapshot } = this.reviewSession(b);
     try {
+      if (stopped()) return false;
+      if (this.controls.elapsed(b.repo, b.started) > 3600000) {
+        checkpoint("hold", remoteReviewTimeout);
+        return false;
+      }
       if (b.cloud) {
-        if (stopped()) return false;
-        if (this.controls.elapsed(b.repo, b.started) > 3600000) {
-          checkpoint("hold", remoteReviewTimeout);
-          return false;
-        }
         const beforeSend = async (item?: Item) => {
           if (reviewMode(b.repo, this.env) !== "github" || stopped())
             throw Error("Revisión interrumpida");
@@ -1492,11 +1484,6 @@ export class Worker {
         )
           return false;
       } else {
-        if (stopped()) return false;
-        if (this.controls.elapsed(b.repo, b.started) > 3600000) {
-          checkpoint("hold", remoteReviewTimeout);
-          return false;
-        }
         const pending: number[] = [];
         for (const [index, item] of b.items.entries()) {
           const expectedSha = fix ? fix.sha : item.head_sha;
@@ -1509,7 +1496,7 @@ export class Worker {
         }
         if (pending.length) {
           if (!this.localReviews.has(b.id)) {
-            this.startLocalReview(b, fix, snapshot, pending);
+            this.startLocalReview(b, fix, snapshot(), pending);
           }
           return false;
         }
@@ -1555,14 +1542,7 @@ export class Worker {
     } catch (error) {
       if (error === superseded) return false;
       // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
-      checkpoint(
-        "hold",
-        stopped()
-          ? "Revisión interrumpida por una pausa."
-          : b.cloud
-            ? "No se pudo verificar la revisión remota. Revisar manualmente."
-            : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
-      );
+      checkpoint("hold", reviewHoldMessage(stopped(), Boolean(b.cloud)));
       return false;
     }
   }
@@ -1574,22 +1554,8 @@ export class Worker {
     pending: number[],
   ) {
     const api = this.client(b.repo);
-    const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
-    const superseded = Symbol();
+    const { superseded, checkpoint, stopped } = this.reviewSession(b, initialSnapshot);
     const timedOut = Symbol();
-    let snapshot = initialSnapshot;
-    const checkpoint = (state: string, message = "", reason?: BatchReason) => {
-      this.q.db
-        .transaction(() => {
-          const row = this.q.db
-            .query<{ data: string }, [string]>("SELECT data FROM batches WHERE id=?")
-            .get(b.id);
-          if (row?.data !== snapshot) throw superseded;
-          this.save(b, state, message, reason);
-          snapshot = JSON.stringify(b);
-        })
-        .immediate();
-    };
     const ordered: (PrimaryReview | undefined)[] = b.items.map((item) =>
       b.primaryReviews?.find((r) => r.pr === item.pr),
     );
@@ -1628,12 +1594,7 @@ export class Worker {
             return;
           }
           // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
-          checkpoint(
-            "hold",
-            stopped()
-              ? "Revisión interrumpida por una pausa."
-              : "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
-          );
+          checkpoint("hold", reviewHoldMessage(stopped()));
         } catch (checkpointError) {
           if (checkpointError !== superseded) throw checkpointError;
         }

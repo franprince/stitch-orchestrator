@@ -305,39 +305,3 @@ export async function sweepFeedback(
     }
   }
 }
-
-// A context informs future analyses. It never marks a task complete or deployed.
-export async function feedback(
-  db: Database,
-  b: Batch,
-  workspace: string,
-  token: string,
-  request: typeof fetch = fetch,
-  stopped = () => false,
-  now = Date.now(),
-) {
-  if (b.state !== "done" || !b.pr || !workspace || !token) return;
-  stitchWorkspaceUrl(workspace);
-  initFeedbackTable(db);
-  const existing = db
-    .query<{ state: string; next_retry: number; attempts: number }, [string]>(
-      "SELECT state, next_retry, attempts FROM feedback WHERE id=?",
-    )
-    .get(b.id);
-  if (existing && (existing.state !== "retry" || existing.next_retry > now)) return;
-  const pb = buildPendingBatch(b);
-  await fetchWorkspaceTasks(workspace, token, [pb], request, () => stopped());
-  if (stopped()) return;
-  if (!pb.tasks.size) {
-    recordUnmatched(
-      db,
-      b.id,
-      now,
-      FEEDBACK_MAX_ATTEMPTS,
-      FEEDBACK_BASE_BACKOFF_MS,
-      existing?.attempts ?? 0,
-    );
-    throw Error("No matching Stitch task");
-  }
-  await deliverContext(db, pb, workspace, token, request, stopped);
-}

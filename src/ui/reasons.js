@@ -11,18 +11,6 @@ const releaseStates = {
   creating: ["Creando rama", "purple"],
 };
 
-const actionsConclusions = {
-  failure: "falló",
-  error: "terminó con error",
-  cancelled: "se canceló",
-  timed_out: "superó el tiempo máximo",
-};
-
-const vercelStates = {
-  failure: "falló",
-  error: "terminó con error",
-};
-
 const batchReasons = {
   result_timeout:
     "Claude no devolvió resultado después de una hora. Revisá la sesión o esperá la recuperación automática.",
@@ -164,14 +152,6 @@ function formatBatchReason(b) {
   return formatKnownBatchReason(b) || b?.message || "";
 }
 
-function formatActionsConclusion(conclusion) {
-  return Object.hasOwn(actionsConclusions, conclusion) ? actionsConclusions[conclusion] : "falló";
-}
-
-function formatVercelState(state) {
-  return Object.hasOwn(vercelStates, state) ? vercelStates[state] : "falló";
-}
-
 const releaseReasons = {
   timeout: (p) =>
     "La release superó el tiempo máximo de espera" +
@@ -302,14 +282,10 @@ function formatReleaseTechnicalDetail(x) {
 }
 
 globalThis.releaseStates = releaseStates;
-globalThis.actionsConclusions = actionsConclusions;
-globalThis.vercelStates = vercelStates;
 globalThis.batchReasons = batchReasons;
 globalThis.legacyBatchMessages = legacyBatchMessages;
 globalThis.formatKnownBatchReason = formatKnownBatchReason;
 globalThis.formatBatchReason = formatBatchReason;
-globalThis.formatActionsConclusion = formatActionsConclusion;
-globalThis.formatVercelState = formatVercelState;
 globalThis.releaseReasons = releaseReasons;
 globalThis.legacyReleaseMessages = legacyReleaseMessages;
 globalThis.formatReleaseReason = formatReleaseReason;
