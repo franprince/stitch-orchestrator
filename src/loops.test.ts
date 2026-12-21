@@ -1707,3 +1707,39 @@ test("an escalated retry can start once and never reuses an old decision when pa
   expect(s.started).toEqual(["a"]);
   expect(s.db.query("SELECT 1 FROM loop_preferences").get()).toBeNull();
 });
+
+test("automatic view attaches automatic note only to the lower-ranked chosen alternative on start and to all options on non-start", async () => {
+  const s = automaticExample({ action: "start", choice: 2, reason: "Alternativa más segura." });
+  s.source.solutions = [
+    { ...solution("a"), rank: 1, risk: "HIGH" },
+    { ...solution("b", "a"), rank: 2, risk: "HIGH" },
+  ];
+  // Hold dispatch during preflight so Astra records { action: "start", choice: 2 } while solutions remain pending.
+  s.api.check = async () => false;
+
+  await s.loops.tick();
+  expect(s.started).toEqual([]);
+
+  // Now plan.action is "start" with plan.item pointing to the rank-2 option ("b"):
+  // only "b" carries the automatic note, while rank-1 ("a") has automatic undefined.
+  const after = s.loops.view().projects[0].solutions;
+  expect(after.find((x) => x.id === "a")?.automatic).toBeUndefined();
+  expect(after.find((x) => x.id === "b")?.automatic).toContain("Inicio automático");
+  expect(after.find((x) => x.id === "b")?.automatic).toContain("Alternativa más segura.");
+
+  // For non-start states ("ask" and "wait"), every option in the group carries the automatic note.
+  const deferred = automaticExample({ action: "defer", choice: 0, reason: "Falta contexto." });
+  deferred.source.solutions = [
+    { ...solution("a"), rank: 1, risk: "HIGH" },
+    { ...solution("b", "a"), rank: 2, risk: "HIGH" },
+  ];
+  await deferred.loops.tick();
+  const asking = deferred.loops.view().projects[0].solutions;
+  expect(asking.find((x) => x.id === "a")?.automatic).toContain("En evaluación");
+  expect(asking.find((x) => x.id === "b")?.automatic).toContain("En evaluación");
+
+  await deferred.loops.tick();
+  const waiting = deferred.loops.view().projects[0].solutions;
+  expect(waiting.find((x) => x.id === "a")?.automatic).toContain("En espera");
+  expect(waiting.find((x) => x.id === "b")?.automatic).toContain("En espera");
+});
