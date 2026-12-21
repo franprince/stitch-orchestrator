@@ -318,8 +318,33 @@
 .loop-form h3 + p {
   margin-bottom: 12px;
 }
+.loop-form .loop-modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: 26px;
+  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 12px;
+}
+.loop-form .loop-modal-footer .dialog-actions {
+  position: static;
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+  background: transparent;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .loop-form .loop-error {
+  margin: 0;
   color: var(--orange);
+}
+.loop-form .loop-error:empty {
+  display: none;
 }
 .loop-warning {
   margin-top: 14px;
