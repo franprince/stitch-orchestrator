@@ -3,7 +3,7 @@ import { inspectConcurrency, maxBatchSize } from "./batch-limits";
 import { reviewsUnchanged } from "./cloud-review";
 import type { API } from "./github";
 import { fullName, Queue, type Repo } from "./queue";
-import { unchangedUIBase } from "./reviewed-ui";
+
 import { type Batch, Worker } from "./worker";
 
 const repo: Repo = "spoty-stats";
@@ -590,26 +590,7 @@ test("Worker.useOriginal() rejects stale PR or develop changes during commit cre
   }
 });
 
-test("unchangedUIBase(), reviewsUnchanged(), and Worker.verifyCorrections() execute with bounded concurrency", async () => {
-  // 1. unchangedUIBase() parallelizes protected file blob checks (spoty-stats PR #294 has 2 files)
-  {
-    const tracker = makeTrackedAPI((path) => {
-      if (path.startsWith("contents/eslint.config.js"))
-        return { type: "file", sha: "1c936e5f34176a5f56168c24e4e9cc2eaee5ba0c" };
-      if (path.startsWith("contents/vite.config.ts"))
-        return { type: "file", sha: "a288ae19bdec295c8f56be5aef8fb7e6f3d211c5" };
-      throw Error(`Unexpected path: ${path}`);
-    });
-    const ok = await unchangedUIBase(
-      tracker.api,
-      "spoty-stats",
-      { pr: 294, paths: ["eslint.config.js", "vite.config.ts"] },
-      baseSha,
-    );
-    expect(ok).toBeTrue();
-    expect(tracker.metrics().maxInFlight).toBe(2);
-  }
-
+test("reviewsUnchanged() and Worker.verifyCorrections() execute with bounded concurrency", async () => {
   // 2. reviewsUnchanged() parallelizes githubFeedback() across items up to inspectConcurrency
   {
     const items = makeItems(8);

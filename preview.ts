@@ -568,7 +568,7 @@ const loops = new Loops(
   panel.metrics,
   undefined,
   (repos) => panel.worker.listForRepos(repos),
-  { repos },
+  { repos: loopRepos },
 );
 panel.loops = loops;
 await loops.tick();

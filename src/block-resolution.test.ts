@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
 import { sourceScope } from "./candidate";
 import { Dashboard } from "./dashboard";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
+import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
-import { type Batch, Worker } from "./worker";
+import type { Batch } from "./worker";
 
 const repo = "spoty-stats";
 const origin = "https://stitch.franprince.dev";
@@ -97,7 +99,7 @@ function setup() {
     calls.push({ url, ...JSON.parse(body.text) });
     return Response.json({ claude_code_session_id: "cse_mock" });
   }) as typeof fetch;
-  const boot = () => new Worker(q, () => api, request, env);
+  const boot = () => new ApprovedWorker(q, () => api, request, env);
   const worker = boot();
   const panel = new Dashboard(
     worker,
@@ -239,7 +241,7 @@ test("never infer a manual vote from a sibling, old SHA, hold message or ambiguo
     if (change === "sending") s.parent.cloud = { phase: "sending", jobs: [] };
     if (change === "session") s.parent.session = "cse_old";
     if (change === "closed") s.parent.recovery![1].status = "discarded";
-    if (change === "protected") s.files[0].filename = "src/auth/token.ts";
+    if (change === "protected") s.files[0].filename = "src/auth/secret.ts";
     s.sync();
     if (change === "conflict")
       s.worker.q.db.run("UPDATE metrics SET data=json_set(data, '$.conflict', json('true'))");
@@ -257,8 +259,11 @@ test("manual reassessment rechecks scope and the selected revision before any me
     expect((await s.send("reevaluate", { metered: "yes" })).status).toBe(200);
     if (change === "head") s.pull.head.sha = "b".repeat(40);
     if (change === "review") s.config.changes = true;
-    if (change === "auth") s.files[0].filename = "src/auth/access.ts";
-    if (change === "inspection") s.files[0].filename = "src/server/database.ts";
+    if (change === "auth") s.files[0].filename = "src/auth/credentials.ts";
+    if (change === "inspection") {
+      s.files[0].filename = "src/server/database.ts";
+      s.pull.additions = 1251;
+    }
     if (change === "conflict") Object.assign(s.pull, { mergeable: false });
     if (change === "missing") s.env.OPENAI_API_KEY = "";
     await s.boot().tick([repo]);
@@ -273,6 +278,7 @@ test("a first inspection cannot turn into an ordinary review when the live scope
   const s = setup();
   s.worker.q.db.run("DELETE FROM batches");
   s.files[0].filename = "src/server/database.ts";
+  s.pull.additions = 1251;
   s.sync();
   expect((await s.send("reevaluate", { metered: "yes", batch: "" })).status).toBe(200);
   s.files[0].filename = "src/select.ts";
@@ -304,13 +310,16 @@ test("an explicit backend inspection with or without a prior candidate always st
     const s = setup();
     const path = "src/server/database.ts";
     s.files[0].filename = path;
+    s.pull.additions = 1251;
+    s.files[0].additions = 1251;
+    s.files[0].patch = "@@ -1 +1,1251 @@\n-old" + "\n+new".repeat(1251);
     s.sync();
     if (previous) {
       Object.assign(s.parent, {
         session: "cse_test",
         reviewVerdict: "ok",
         head: "f".repeat(40),
-        items: [{ pr, head_sha: sha, paths: [path], lines: 2 }],
+        items: [{ pr, head_sha: sha, paths: [path], lines: 1252 }],
         recovery: [{ pr, sha, status: "sensitive", reason: "Requiere inspección." }],
       });
       s.worker.save(s.parent, "hold", "Requiere inspección antes de integrar.");
@@ -470,14 +479,14 @@ test("previously queued manual reviews survive the Astra migration without chang
     "CREATE TABLE review_requests(repo TEXT, num INTEGER, sha TEXT, error TEXT, PRIMARY KEY(repo,num,sha))",
   );
   q.db.run("INSERT INTO review_requests VALUES(?,?,?,NULL)", [repo, pr, sha]);
-  const { requests } = new Worker(q);
+  const { requests } = new ApprovedWorker(q);
   const previous = { repo, num: pr, sha };
   expect(requests.pending(repo)).toEqual([previous]);
   requests.reject(previous, "failed");
   const next = { ...previous, astraBatch: batch };
   expect(requests.enqueue(next)).toBeTrue();
   expect(() => requests.claim(previous)).toThrow("already claimed");
-  expect(new Worker(q).requests.pending(repo)).toEqual([next]);
+  expect(new ApprovedWorker(q).requests.pending(repo)).toEqual([next]);
 });
 
 test("paused reviews, stale attempts and a missing server key cannot trigger a metered request", async () => {
@@ -509,4 +518,74 @@ test("an interrupted Astra reservation cannot be sent a second time on restart",
   expect(s.data().rows[0].resolution?.status).toBe("observing");
   expect(s.tickets).toEqual([]);
   expect(s.calls).toEqual([]);
+});
+
+test("only a linked Loop with an inconclusive vote gets one automatic Astra and Opus reassessment", async () => {
+  for (const mode of [
+    "auto",
+    "disabled",
+    "wrong",
+    "ambiguous",
+    "protected",
+    "conflict",
+    "error",
+    "observing",
+  ]) {
+    const s = manualReview();
+    const db = s.worker.q.db;
+    db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+    const task = {
+      id: "t",
+      title: "Select",
+      goals: ["goal"],
+      insights: ["idea"],
+      updated: 1,
+      state: "COMPLETED",
+      pr: mode === "wrong" ? 222 : pr,
+      ambiguousPR: mode === "ambiguous",
+    };
+    const loops = new Loops(
+      db,
+      [repo],
+      {
+        read: async () => ({ workspace: "w", goals: [], solutions: [], tasks: [task] }),
+        check: async () => false,
+        start: async () => {
+          throw Error();
+        },
+      },
+      () => false,
+      s.panel.metrics,
+      undefined,
+      undefined,
+      { repos: [repo] },
+    );
+    s.panel.loops = loops;
+    if (mode === "disabled") loops.saveLimit(5, 0, [repo]);
+    if (mode === "protected") {
+      s.files[0].filename = "src/auth/secret.ts";
+      s.sync();
+    }
+    if (mode === "conflict")
+      db.run("UPDATE metrics SET data=json_set(data,'$.conflict',json('true'))");
+    if (mode === "error") s.panel.metrics.recordSync(repo, "error");
+    if (mode === "observing")
+      s.worker.setResolution(s.parent, { pr, sha, status: "observing", reason: "Pause" });
+    await loops.tick();
+    if (mode === "auto") expect(s.data().rows[0].processing?.reason).toContain("Astra");
+    await s.worker.tick([repo]);
+    await s.worker.tick([repo]);
+    expect(s.tickets).toHaveLength(mode === "auto" ? 1 : 0);
+    if (mode === "auto") {
+      expect(s.calls).toHaveLength(1);
+      expect(s.calls[0].url).toEndWith("/trig_opus/fire");
+      expect(s.worker.all()[0]).toMatchObject({
+        manual: false,
+        isolatedFrom: batch,
+        astra: { reassess: "manual" },
+      });
+    }
+    expect(s.worker.requests.pending(repo)).toEqual([]);
+    expect(s.writes).toEqual([]);
+  }
 });

@@ -20,7 +20,7 @@ import { ownRepo } from "./loop-api";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
-import { OrchestratorReviews } from "./orchestrator-reviews";
+import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
@@ -128,6 +128,32 @@ export class Dashboard {
   ) {
     this.metrics = new Metrics(worker.q.db);
     this.resolutions = new BlockResolutions(worker, this.metrics);
+    worker.loopTargets = (repo) => {
+      if (!this.configured || !this.batchRepos.includes(repo) || repo === ownRepo) return [];
+      const linked = this.loops?.automaticPRs(repo);
+      if (!linked?.size) return [];
+      const open = this.metrics
+        .rowsForRepos([repo])
+        .filter(
+          (r) =>
+            linked.has(r.num) &&
+            r.state === "OPEN" &&
+            !r.draft &&
+            r.base === "develop" &&
+            !r.rejected &&
+            !r.conflict &&
+            r.scope?.status === "ok",
+        );
+      const rows = this.reviewRows(worker.listForRepos([repo]), open);
+      return rows
+        .filter((r) => !r.integrated)
+        .map((r) => ({
+          repo,
+          num: r.num,
+          sha: r.sha,
+          astraBatch: r.loopReassess ? r.batchId : undefined,
+        }));
+    };
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
     this.dataVersionStmt = worker.q.db.query<{ data_version: number }, []>("PRAGMA data_version");
@@ -155,6 +181,9 @@ export class Dashboard {
     const isStopped = (repo: string) => stopSet.has("*") || stopSet.has(repo);
     const batchRepoSet = new Set(this.batchRepos);
     const classified = classify(rows, history, planning);
+    const linked = new Map(
+      [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.loopPRs(repo)]),
+    );
     const hasOpenBatchRow = classified.some(
       (row) =>
         row.state === "OPEN" &&
@@ -210,7 +239,11 @@ export class Dashboard {
         !row.draft &&
         !row.rejected &&
         row.base === "develop";
+      const project = linked.get(row.repo);
+      const automatic = !!project?.linked.has(row.num);
+      const loopPR = automatic && loopCandidate(row);
       const canMerge =
+        !loopPR &&
         active &&
         row.repo === ownRepo &&
         !row.conflict &&
@@ -223,6 +256,23 @@ export class Dashboard {
       const resolution =
         batchRepoSet.has(row.repo) && row.repo !== ownRepo
           ? this.resolutions.action(history, row, resolutionContext)
+          : undefined;
+      const needsOpinion =
+        automatic &&
+        !row.conflict &&
+        resolution?.status === "manual" &&
+        resolution.reassess === "manual" &&
+        !resolution.error &&
+        !historyIndex?.byId.get(resolution.batch)?.astra &&
+        !requestMap?.has(reviewRequestKey(row));
+      const loopReassess = needsOpinion && !project?.wait && !resolution.astra;
+      const loopBlock = loopPR
+        ? (project?.wait ??
+          (codexPaused
+            ? "Las revisiones están en pausa."
+            : this.loopBlocks.get(row.num + ":" + row.sha)))
+        : needsOpinion
+          ? (project?.wait ?? resolution.astra)
           : undefined;
       // Both confirmed and inconclusive votes can block a plain retry.
       // Resolve a conflict first, unless a recovery is already pending.
@@ -252,10 +302,16 @@ export class Dashboard {
         conflictFix && ["applying", "applied", "unknown"].includes(conflictFix.result);
       return {
         ...row,
+        ...(loopPR && { loopPR: true }),
+        ...(loopBlock && { loopBlock }),
+        ...(loopReassess && { loopReassess: true }),
         conflictFix,
         resolution:
-          updating || (row.conflict && resolution?.status === "manual") ? undefined : resolution,
-        reviewAction: updating ? undefined : reviewAction,
+          loopReassess || updating || (row.conflict && resolution?.status === "manual")
+            ? undefined
+            : resolution,
+        reviewAction:
+          updating || (loopPR && reviewAction?.status === "ready") ? undefined : reviewAction,
         canMerge,
       };
     });
@@ -341,6 +397,79 @@ export class Dashboard {
     if (row?.reviewAction?.status !== "ready") return { result: "stale" };
     return this.codex.send(row.num, sha, authorized);
   }
+  private loopBlocks = new Map<string, string>();
+  private loopRevision = 0;
+  private advancing = false;
+
+  async advanceLoopPRs() {
+    if (this.advancing || !this.loops || !this.configured) return;
+    const linked = this.loops.automaticPRs(ownRepo);
+    if (!linked.size) return;
+    this.advancing = true;
+    try {
+      const rows = this.metrics
+        .rowsForRepos([ownRepo])
+        .filter((r) => linked.has(r.num) && loopCandidate(r));
+      const blocks = new Map<string, string>();
+      let sent = false;
+      for (const row of rows) {
+        const key = row.num + ":" + row.sha;
+        const current = () => {
+          if (!this.configured || !this.loops?.automaticPRs(ownRepo).has(row.num)) return false;
+          const latest = this.metrics.pullRows(ownRepo, row.num)[0];
+          return (
+            latest?.sha === row.sha &&
+            loopCandidate(latest) &&
+            latest.reviewDecision === row.reviewDecision &&
+            latest.codexReview === row.codexReview
+          );
+        };
+        if (sent && !["CLEAN", "APPROVED"].includes(row.codexReview ?? "")) continue;
+        try {
+          const result = await this.codex.advance(
+            row,
+            current,
+            this.worker.loopScope.bind(this.worker),
+          );
+          console.log("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), result);
+          if (result === "merged") {
+            this.metrics.markMerged(row);
+            break;
+          }
+          if (result === "sent" || result === "evaluated" || result === "updated") sent = true;
+          if (result === "sensitive")
+            blocks.set(key, "La evaluación del diff no autorizó el procesamiento automático.");
+          if (result === "refreshing" || result === "updated")
+            blocks.set(key, "Esperando la actualización de la rama con develop y el nuevo CI.");
+          if (result === "protected")
+            blocks.set(
+              key,
+              "El cambio de biome.json supera las declaraciones globales de la interfaz.",
+            );
+          if (result === "inconclusive")
+            blocks.set(
+              key,
+              "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
+            );
+          if (result === "unconfigured")
+            blocks.set(key, "Falta una clave para la segunda opinión.");
+          if (["blocked", "unavailable", "refused", "unknown"].includes(result))
+            blocks.set(
+              key,
+              "Falta confirmar la revisión o los controles de GitHub para este commit.",
+            );
+        } catch {
+          console.warn("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), "unavailable");
+          blocks.set(key, "No se pudo verificar la revisión automática. Se consultará de nuevo.");
+        }
+      }
+      this.loopBlocks = blocks;
+      this.loopRevision++;
+    } finally {
+      this.advancing = false;
+    }
+  }
+
   changeWorker(form: URLSearchParams) {
     const { worker, loops } = this;
     const action = form.get("action");
@@ -357,7 +486,7 @@ export class Dashboard {
             action !== "save" ||
             raw === null ||
             !loops?.canAutomate(repo) ||
-            !this.batchRepos.includes(repo) ||
+            (repo !== ownRepo && !this.batchRepos.includes(repo)) ||
             form.getAll(name).length !== 1
           )
             return "invalid";
@@ -412,6 +541,8 @@ export class Dashboard {
       this.configured ? 1 : 0,
       JSON.stringify(this.onboarding),
       loopKey,
+      this.loops?.syncRevision,
+      this.loopRevision,
       this.repos.join(","),
       this.publish.join(","),
       this.batchRepos.join(","),
