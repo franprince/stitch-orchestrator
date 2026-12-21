@@ -221,6 +221,31 @@
 .loop-meta span:first-child {
   color: var(--purple);
 }
+.loop-stitch-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: color-mix(in srgb, var(--purple) 82%, var(--text));
+  font-weight: 520;
+  white-space: nowrap;
+}
+.loop-stitch-link:hover {
+  color: #e2d9ff;
+}
+.loop-stitch-link .icon {
+  width: 12px;
+  height: 12px;
+}
+.loop-badges {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.loop-scope {
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 10%, var(--inset));
+  color: var(--soft);
+}
 .loop-solution {
   color: var(--soft);
 }
@@ -410,9 +435,22 @@
   font-size: 12px;
   margin-top: 10px;
   flex-wrap: wrap;
+  gap: 6px 8px;
 }
 .loop-choice-summary {
   margin-top: 8px;
+}
+.loop-choice-links {
+  margin-top: 10px;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.loop-choice-link {
+  font-size: 12.5px;
+}
+.loop-choice-link .icon {
+  width: 14px;
+  height: 14px;
 }
 @media (max-width: 1180px) {
   .top .wrap {
@@ -477,8 +515,12 @@
   .loop-copy {
     grid-column: 2 / -1;
   }
-  .loop-row .badge {
+  .loop-row > .badge,
+  .loop-row .loop-badges {
     grid-column: 2;
+  }
+  .loop-badges {
+    justify-content: flex-start;
   }
   .loop-row .project-icon {
     transform: scale(0.8);
@@ -516,6 +558,9 @@
   .loop-meta {
     display: grid;
     gap: 2px;
+  }
+  .loop-stitch-link {
+    justify-self: start;
   }
   .loop-work .switch {
     width: 100%;

@@ -3168,6 +3168,156 @@ test("#loop-search matches visible advisor verdict labels (Sugerida, Revisar, De
   }
 });
 
+test("pending rows and confirm modal render scope badges, Stitch insight links, option updates, and scope search", async () => {
+  const items = [
+    {
+      key: "opt-small",
+      rank: 1,
+      title: "Solución chica",
+      problem: "Orden del foco",
+      summary: "Mantener el foco.",
+      goals: ["goal-1"],
+      insights: ["ins-1"],
+      updated: 4,
+      risk: "LOW",
+      size: "SMALL",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "opt-large",
+      rank: 2,
+      title: "Solución grande",
+      problem: "Orden del foco",
+      summary: "Reescribir la gestión del foco.",
+      goals: ["goal-1"],
+      insights: ["ins-1"],
+      updated: 4,
+      risk: "HIGH",
+      size: "LARGE",
+      advice: { verdict: "review", reason: "Stitch señala riesgo alto." },
+    },
+    {
+      key: "opt-multi",
+      rank: 1,
+      title: "Optimizar consultas",
+      problem: "Latencia en tabla · Caché expirada",
+      summary: "Unificar lecturas.",
+      goals: ["goal-1"],
+      insights: ["ins-a", "ins-b"],
+      updated: 3,
+      risk: "MEDIUM",
+      size: "MEDIUM",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "opt-unknown",
+      rank: 1,
+      title: "Ajustar espaciado",
+      problem: "Espaciado en tarjetas",
+      summary: "Normalizar padding.",
+      goals: [],
+      insights: [],
+      updated: 2,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(items);
+  const rows = nodes(get("loop-list")).filter((n) => n.className.includes("loop-row"));
+  expect(rows).toHaveLength(3);
+
+  // Row 1: SMALL scope + LOW risk + Ver en Stitch link.
+  expect(text(rows[0])).toContain("Alcance chico");
+  expect(text(rows[0])).toContain("Riesgo bajo");
+  const row0Link = nodes(rows[0]).find(
+    (n) => n.tagName === "A" && n.className.includes("loop-stitch-link"),
+  );
+  expect(row0Link).toBeDefined();
+  expect(text(row0Link)).toContain("Ver en Stitch");
+  expect(row0Link.href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-1",
+  );
+  expect(row0Link.target).toBe("_blank");
+  expect(row0Link.rel).toBe("noopener noreferrer");
+
+  // Row 2: MEDIUM scope + Ver en Stitch link.
+  expect(text(rows[1])).toContain("Alcance medio");
+  expect(text(rows[1])).toContain("Riesgo medio");
+  const row1Link = nodes(rows[1]).find(
+    (n) => n.tagName === "A" && n.className.includes("loop-stitch-link"),
+  );
+  expect(row1Link.href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-a",
+  );
+
+  // Row 3: Missing size -> fallback badge; missing goals/insights -> no Stitch link.
+  expect(text(rows[2])).toContain("Alcance sin evaluar");
+  expect(
+    nodes(rows[2]).find((n) => n.tagName === "A" && n.className.includes("loop-stitch-link")),
+  ).toBeUndefined();
+
+  // Open confirm modal for row 1 (two options with different scope) and switch options.
+  nodes(rows[0])
+    .find((n) => n.className === "loop-name")
+    .click();
+  const detail = get("detail-content");
+  const meta = nodes(detail).find((n) => n.className.includes("loop-choice-meta"));
+  const choiceLinks = () =>
+    nodes(detail).filter((n) => n.tagName === "A" && n.className.includes("loop-choice-link"));
+  expect(text(meta)).toContain("Riesgo bajo");
+  expect(text(meta)).toContain("Alcance chico");
+  expect(choiceLinks()).toHaveLength(1);
+  expect(text(choiceLinks()[0])).toContain("Ver sugerencia en Stitch");
+  expect(choiceLinks()[0].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-1",
+  );
+  expect(choiceLinks()[0].target).toBe("_blank");
+  expect(choiceLinks()[0].rel).toBe("noopener noreferrer");
+
+  const select = nodes(detail).find((n) => n.tagName === "SELECT");
+  select.value = "opt-large";
+  select.onchange();
+  expect(text(meta)).toContain("Riesgo alto");
+  expect(text(meta)).toContain("Alcance grande");
+
+  // Open confirm modal for multi-insight row 2 -> exposes one labeled link per insight.
+  nodes(rows[1])
+    .find((n) => n.className === "loop-name")
+    .click();
+  const multiLinks = nodes(detail).filter(
+    (n) => n.tagName === "A" && n.className.includes("loop-choice-link"),
+  );
+  expect(multiLinks).toHaveLength(2);
+  expect(text(multiLinks[0])).toContain("Ver sugerencia 1 en Stitch");
+  expect(multiLinks[0].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-a",
+  );
+  expect(text(multiLinks[1])).toContain("Ver sugerencia 2 en Stitch");
+  expect(multiLinks[1].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-b",
+  );
+
+  // Open confirm modal for row 3 (missing size and missing insights) -> fallback badge, links hidden.
+  nodes(rows[2])
+    .find((n) => n.className === "loop-name")
+    .click();
+  expect(text(detail)).toContain("Alcance sin evaluar");
+  const linksWrap = nodes(detail).find((n) => n.className.includes("loop-choice-links"));
+  expect(linksWrap.hidden).toBeTrue();
+
+  // Client-side search matches localized scope labels.
+  for (const [query, expectedProblem] of [
+    ["alcance grande", "Orden del foco"],
+    ["alcance medio", "Latencia en tabla"],
+    ["alcance sin evaluar", "Espaciado en tarjetas"],
+  ] as const) {
+    get("loop-search").value = query;
+    get("loop-search").oninput();
+    expect(get("loop-count").textContent).toBe("1 sugerencia");
+    expect(text(get("loop-list"))).toContain(expectedProblem);
+  }
+});
+
 test("stale verdict shows Sin verificar without inflating Revisar and drops stale picks on refresh", async () => {
   const { h, get, nodes, text, solutions } = await loopPanel();
   const filters = () => nodes(get("loop-advisor")).filter((n) => n.tagName === "BUTTON");
@@ -8381,6 +8531,284 @@ test("loops.css pins .loop-modal-footer with .loop-error and .dialog-actions as 
     /\.loop-form \.loop-modal-footer\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s,
   );
   expect(css).toMatch(/\.loop-form \.loop-error:empty\s*\{[^}]*display:\s*none;/s);
+});
+
+function nodeText(node: any): string {
+  if (typeof node === "string") return node;
+  if (!node || typeof node !== "object") return "";
+  return (node.textContent || "") + (node.children ?? []).map(nodeText).join("");
+}
+
+test("account menu separates Estado del servicio from Salud pública and aligns help dialog copy", () => {
+  const snap = sampleSnapshot({
+    quota: null,
+    selectors: [
+      {
+        repo,
+        mode: "github",
+        revision: 0,
+        models: ["haiku", "codex"],
+        integrations: ["sonnet", "opus"],
+        bounds: { complexLines: [1, 5000], complexFiles: [1, 100] },
+        defaults: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+        settings: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+      },
+    ],
+  });
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-account");
+  expect(html).toContain(
+    '<button type="button" id="account-service" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>Estado del servicio</button>',
+  );
+  expect(html).toContain(
+    '<a href="/"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg><span>Salud pública</span><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg></a>',
+  );
+  expect(html).toContain(
+    "Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong>",
+  );
+
+  const h = createPanelHarness(snap);
+  const account = h.document.getElementById("account");
+  account.open = true;
+  h.elements.get("account-service").onclick({ type: "click" });
+  expect(account.open).toBeFalse();
+  const detailContent = h.elements.get("detail-content");
+  expect(nodeText(collectNodes(detailContent, (el) => el.id === "detail-title")[0])).toBe(
+    "Estado del servicio",
+  );
+  expect(
+    collectNodes(
+      detailContent,
+      (el) => el.tagName === "BUTTON" && nodeText(el).includes("Selector de modelos"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("canShowReviewAction hides reviewAction for non-inspection blocked PRs across prRow, batch detail, and PR detail", async () => {
+  const blockedBatchId = "b-blocked-1";
+  const inspectBatchId = "b-inspect-1";
+  const makeBatch = (id: string, pr: number, sha: string) => ({
+    id,
+    repo,
+    state: "hold",
+    pr: null,
+    attempt: 1,
+    started: "2026-04-01T12:00:00Z",
+    updated: "2026-04-01T12:05:00Z",
+    reason: "Revisión bloqueada",
+    items: [
+      {
+        pr,
+        sha,
+        currentSha: sha,
+        title: `PR #${pr}`,
+        repo,
+      },
+    ],
+  });
+  const blockedRow = {
+    repo,
+    num: 101,
+    title: "PR bloqueado",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    updated: "2026-04-01T12:05:00Z",
+    batchId: blockedBatchId,
+    resolution: {
+      batch: blockedBatchId,
+      sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      kind: "block",
+      reassess: "block",
+    },
+    reviewAction: { status: "ready" },
+  };
+  const inspectRow = {
+    repo,
+    num: 102,
+    title: "PR con inspección",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    updated: "2026-04-01T12:06:00Z",
+    batchId: inspectBatchId,
+    resolution: {
+      batch: inspectBatchId,
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      kind: "manual",
+      reassess: "inspection",
+    },
+    reviewAction: { status: "ready" },
+  };
+  const blockedBatch = makeBatch(blockedBatchId, 101, blockedRow.sha);
+  const inspectBatch = makeBatch(inspectBatchId, 102, inspectRow.sha);
+
+  const snap = sampleSnapshot({
+    batches: [blockedBatch, inspectBatch],
+    rows: [blockedRow, inspectRow],
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      if (url.startsWith("/dashboard/prs?")) {
+        return Response.json({
+          items: [blockedRow, inspectRow],
+          batches: { [blockedBatchId]: blockedBatch, [inspectBatchId]: inspectBatch },
+          total: 2,
+          unmergedTotal: 2,
+          integratedTotal: 0,
+          page: 0,
+          pages: 1,
+          pageSize: 10,
+        });
+      }
+      if (url.includes(blockedBatchId)) {
+        return Response.json({
+          batch: {
+            ...blockedBatch,
+            items: [{ ...blockedBatch.items[0], prRow: blockedRow }],
+          },
+        });
+      }
+      if (url.includes(inspectBatchId)) {
+        return Response.json({
+          batch: {
+            ...inspectBatch,
+            items: [{ ...inspectBatch.items[0], prRow: inspectRow }],
+          },
+        });
+      }
+      if (url.includes("/dashboard/pr?") && url.includes("pr=101")) {
+        return Response.json({ row: blockedRow, batch: blockedBatch });
+      }
+      if (url.includes("/dashboard/pr?") && url.includes("pr=102")) {
+        return Response.json({ row: inspectRow, batch: inspectBatch });
+      }
+      return Response.json({ error: "unexpected" }, { status: 404 });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const list = h.elements.get("list");
+  const rows = collectNodes(list, (el) => el.className === "pr-row");
+  expect(rows).toHaveLength(2);
+  const hasNewReview = (root: any) =>
+    collectNodes(root, (el) => el.tagName === "BUTTON" && nodeText(el).includes("Nueva revisión"))
+      .length > 0;
+
+  // 1. PR list rows: blocked hides Nueva revisión, inspection+ready shows it.
+  expect(hasNewReview(rows[0])).toBeFalse();
+  expect(hasNewReview(rows[1])).toBeTrue();
+
+  // 2. Batch detail modal: same predicate for both PRs.
+  const detailContent = h.document.getElementById("detail-content");
+  const blockedBatchBtn = collectNodes(rows[0], (el) => el.className === "association")[0];
+  blockedBatchBtn.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("#101");
+  expect(hasNewReview(detailContent)).toBeFalse();
+
+  const inspectBatchBtn = collectNodes(rows[1], (el) => el.className === "association")[0];
+  inspectBatchBtn.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("#102");
+  expect(hasNewReview(detailContent)).toBeTrue();
+
+  // 3. PR detail modal: same predicate for both PRs.
+  const blockedMore = collectNodes(rows[0], (el) => el.className.includes("more"))[0];
+  blockedMore.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("PR bloqueado");
+  expect(hasNewReview(detailContent)).toBeFalse();
+
+  const inspectMore = collectNodes(rows[1], (el) => el.className.includes("more"))[0];
+  inspectMore.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("PR con inspección");
+  expect(hasNewReview(detailContent)).toBeTrue();
+});
+
+test("emptyList on #resumen shows Merge manual or Lotes desactivados without pipeline diagram for non-batch repos", async () => {
+  const disabledRepo = "paused-batches-repo";
+  const snap = sampleSnapshot({
+    repos: [repo, disabledRepo],
+    prRepos: [repo, disabledRepo, "stitch-orchestrator"],
+    batchRepos: [repo],
+    batches: [],
+    rows: [
+      {
+        repo: "stitch-orchestrator",
+        num: 401,
+        title: "Self PR",
+        state: "OPEN",
+        draft: false,
+        base: "develop",
+        sha: "cccccccccccccccccccccccccccccccccccccccc",
+        updated: "2026-04-01T12:00:00Z",
+        batchId: null,
+      },
+    ],
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#resumen",
+    fetchImpl: async () =>
+      Response.json({
+        items: [],
+        total: 0,
+        page: 0,
+        pages: 1,
+        pageSize: 6,
+      }),
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const list = h.elements.get("list");
+  // Default "Todos los proyectos" still shows Todavía no hay lotes and the pipeline diagram.
+  expect(nodeText(list)).toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(1);
+
+  // Selecting stitch-orchestrator shows Merge manual, omits .empty-route, and links to unassigned PRs.
+  h.elements.get("repo").value = "stitch-orchestrator";
+  h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(list)).toContain("Merge manual");
+  expect(nodeText(list)).not.toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(0);
+  expect(
+    collectNodes(
+      list,
+      (el) => el.tagName === "BUTTON" && nodeText(el).includes("Ver PRs sin lote"),
+    ),
+  ).toHaveLength(1);
+
+  // Selecting a repo excluded from data.batchRepos shows Lotes desactivados, omits .empty-route, and links to PRs.
+  h.elements.get("repo").value = disabledRepo;
+  h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(list)).toContain("Lotes desactivados");
+  expect(nodeText(list)).not.toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(0);
+  const prsLink = collectNodes(list, (el) => el.tagName === "A" && el.href === "#prs")[0];
+  expect(prsLink).toBeDefined();
+  expect(nodeText(prsLink)).toContain("Ver pull requests");
 });
 
 test("shared modal mutation controller covers recover, release retry, confirmReview, and conflictDialog error/stale/CSRF/network flows", async () => {
