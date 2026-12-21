@@ -2202,8 +2202,35 @@ function createPanelHarness(
     };
   }
 
+  function setConnected(node: any, connected: boolean) {
+    if (!node || typeof node !== "object") return;
+    node.isConnected = connected;
+    for (const child of node.children ?? []) setConnected(child, connected);
+  }
+
+  function matchAttrSelector(node: any, sel: string): boolean {
+    if (!node || typeof node !== "object") return false;
+    const m = sel.match(/^\[(data-focus-key|aria-label|href)="([^"]*)"\]$/);
+    if (!m) return false;
+    const [, attr, val] = m;
+    if (attr === "data-focus-key") return node.dataset?.focusKey === val;
+    if (attr === "href") return node.href === val || node.getAttribute?.("href") === val;
+    return node.getAttribute?.(attr) === val;
+  }
+
+  function findInTree(root: any, sel: string): any {
+    if (!root || typeof root !== "object") return null;
+    for (const child of root.children ?? []) {
+      if (matchAttrSelector(child, sel)) return child;
+      const found = findInTree(child, sel);
+      if (found) return found;
+    }
+    return null;
+  }
+
   function makeElement(id = "", tag = "div") {
     const attrs = new Map<string, string>();
+    const listeners = new Map<string, { fn: (e?: any) => void; once?: boolean }[]>();
     const options: any[] = [];
     const el: any = {
       id,
@@ -2276,12 +2303,34 @@ function createPanelHarness(
         }
       },
       replaceChildren(...nodes: any[]) {
+        for (const prev of this.children) {
+          if (prev && typeof prev === "object") {
+            prev._parent = null;
+            setConnected(prev, false);
+          }
+        }
         this.children = [...nodes];
         for (const n of nodes) {
-          if (n && typeof n === "object") n._parent = this;
+          if (n && typeof n === "object") {
+            n._parent = this;
+            setConnected(n, this.isConnected);
+          }
         }
         if (id === "list") listRebuilds++;
         if (id === "metrics") metricsRebuilds++;
+      },
+      contains(node: any) {
+        let cur = node;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur._parent ?? null;
+        }
+        return false;
+      },
+      addEventListener(type: string, fn: (e?: any) => void, eventOpts?: { once?: boolean }) {
+        const list = listeners.get(type) ?? [];
+        list.push({ fn, once: eventOpts?.once });
+        listeners.set(type, list);
       },
       setAttribute(k: string, v: string) {
         attrs.set(k, String(v));
@@ -2303,6 +2352,9 @@ function createPanelHarness(
             ) ?? null
           );
         }
+        if (sel && /^\[(data-focus-key|aria-label|href)="[^"]*"\]$/.test(sel)) {
+          return findInTree(this, sel);
+        }
         return makeElement();
       },
       querySelectorAll() {
@@ -2323,6 +2375,13 @@ function createPanelHarness(
       },
       close() {
         this.open = false;
+        this.onclose?.();
+        const list = listeners.get("close");
+        if (list) {
+          const remaining = list.filter((entry) => !entry.once);
+          listeners.set("close", remaining);
+          for (const entry of list) entry.fn();
+        }
       },
     };
     return el;
@@ -2330,12 +2389,21 @@ function createPanelHarness(
 
   const docListeners = new Map<string, ((e: any) => void)[]>();
   const document: any = {
+    body: { tagName: "BODY" },
+    documentElement: { tagName: "HTML" },
     hidden: false,
     activeElement: null,
     getElementById(id: string) {
       idReads++;
       if (id.startsWith("i-")) return null;
-      if (!elements.has(id)) elements.set(id, makeElement(id));
+      if (!elements.has(id)) {
+        const created = makeElement(id);
+        elements.set(id, created);
+        if (id.startsWith("loop-") && id !== "loop-panel" && id !== "loop-settings") {
+          if (!elements.has("loop-panel")) elements.set("loop-panel", makeElement("loop-panel"));
+          elements.get("loop-panel").append(created);
+        }
+      }
       return elements.get(id);
     },
     createElement(tag: string) {
@@ -2345,7 +2413,20 @@ function createPanelHarness(
       return makeElement("", tag);
     },
     querySelector(selector: string) {
-      if (selector === "dialog[open]" && opts.hasDialog?.()) return makeElement("", "dialog");
+      if (selector === "dialog[open]") {
+        if (opts.hasDialog?.()) return makeElement("", "dialog");
+        const detailEl = elements.get("detail");
+        if (detailEl?.open) return detailEl;
+        return null;
+      }
+      if (/^\[(data-focus-key|aria-label|href)="[^"]*"\]$/.test(selector)) {
+        for (const root of elements.values()) {
+          if (matchAttrSelector(root, selector)) return root;
+          const found = findInTree(root, selector);
+          if (found) return found;
+        }
+        return null;
+      }
       return null;
     },
     querySelectorAll() {
@@ -2439,6 +2520,7 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      restoreDetailFocus,
       loopPanel,
       getData: () => data,
       getPage: () => page,
@@ -2666,7 +2748,10 @@ function sampleLoopSolutions() {
   ];
 }
 
-async function loopPanel(solutions = sampleLoopSolutions()) {
+async function loopPanel(
+  solutions = sampleLoopSolutions(),
+  { initialOffline = false, tasks = [] as any[] } = {},
+) {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const board = {
     active: 0,
@@ -2677,13 +2762,13 @@ async function loopPanel(solutions = sampleLoopSolutions()) {
         repo,
         at: Date.now(),
         ready: true,
-        tasks: [],
+        tasks,
         goals: [{ id: "g", title: "Foco" }],
         solutions,
       },
     ],
   };
-  let offline = false;
+  let offline = initialOffline;
   const h = createPanelHarness(snapshot, {
     hash: "#loops",
     manualTimers: true,
@@ -2712,6 +2797,9 @@ async function loopPanel(solutions = sampleLoopSolutions()) {
     solutions,
     disconnect: () => {
       offline = true;
+    },
+    reconnect: () => {
+      offline = false;
     },
   };
 }
@@ -4083,6 +4171,286 @@ test("panel.css pins .dialog-actions and .selector-panel .selector-actions as st
     /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
   );
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
+});
+
+test("panel.css styles .selector-feedback as a full-width sticky footer row that collapses without display:none", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*flex:\s*0 0 100%;/s);
+  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*margin:\s*0;/s);
+  const emptyRule = css.match(/\.selector-panel \.selector-feedback:empty\s*\{([^}]*)\}/s);
+  expect(emptyRule).not.toBeNull();
+  expect(emptyRule?.[1]).not.toMatch(/display:\s*none/i);
+  expect(css).toMatch(
+    /\.selector-panel \.selector-feedback:not\(:empty\)\s*\{[^}]*background:\s*var\(--inset\);/s,
+  );
+});
+
+test("selectorDetail renders .selector-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
+  type FakeNode = {
+    tag: string;
+    className: string;
+    textContent: string;
+    type: string;
+    name: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    hidden: boolean;
+    isConnected: boolean;
+    children: (FakeNode | string)[];
+    options: { text: string; value: string; disabled: boolean }[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    oninput?: () => void;
+    onsubmit?: (event: {
+      preventDefault: () => void;
+      submitter?: { value: string };
+    }) => Promise<void>;
+    classList: {
+      toggle: (cls: string, force?: boolean) => boolean;
+      contains: (cls: string) => boolean;
+    };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    add: (opt: { text: string; value: string; disabled: boolean }) => void;
+    append: (...nodes: (FakeNode | string)[]) => void;
+    replaceChildren: (...nodes: (FakeNode | string)[]) => void;
+    querySelector: (sel: string) => FakeNode | null;
+    readonly selectedOptions: { text: string; value: string; disabled: boolean }[];
+    readonly elements: FakeNode[];
+  };
+
+  function makeNode(tag: string, cls = "", ...kids: (FakeNode | string)[]): FakeNode {
+    const node: FakeNode = {
+      tag,
+      className: cls,
+      textContent: "",
+      type: "",
+      name: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      children: [],
+      options: [],
+      attrs: new Map(),
+      classList: {
+        toggle(c: string, force?: boolean) {
+          const list = node.className.split(/\s+/).filter(Boolean);
+          const has = list.includes(c);
+          const next = force ?? !has;
+          if (next && !has) list.push(c);
+          if (!next && has) list.splice(list.indexOf(c), 1);
+          node.className = list.join(" ");
+          return next;
+        },
+        contains(c: string) {
+          return node.className.split(/\s+/).includes(c);
+        },
+      },
+      setAttribute(k: string, v: string) {
+        node.attrs.set(k, v);
+      },
+      getAttribute(k: string) {
+        return node.attrs.get(k) ?? null;
+      },
+      add(opt) {
+        if (!node.options.length && !node.value) node.value = opt.value;
+        node.options.push(opt);
+      },
+      append(...items) {
+        for (const item of items) {
+          if (typeof item === "string") {
+            node.textContent += item;
+          } else if (item) {
+            node.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.textContent = "";
+        node.append(...items);
+      },
+      querySelector(sel: string) {
+        const clsName = sel.startsWith(".") ? sel.slice(1) : sel;
+        const find = (cur: FakeNode): FakeNode | null => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (child.className.split(/\s+/).includes(clsName)) return child;
+            const found = find(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        return find(node);
+      },
+      get selectedOptions() {
+        const match = node.options.find((o) => o.value === node.value);
+        return match ? [match] : [];
+      },
+      get elements() {
+        const out: FakeNode[] = [];
+        const visit = (cur: FakeNode) => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (["input", "select", "button"].includes(child.tag)) out.push(child);
+            visit(child);
+          }
+        };
+        visit(node);
+        return out;
+      },
+    };
+    node.append(...kids);
+    return node;
+  }
+
+  class FakeOption {
+    disabled = false;
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  class FakeFormData {
+    private pairs: [string, string][];
+    constructor(form: FakeNode) {
+      this.pairs = form.elements
+        .filter((f) => f.name && !f.disabled && (f.type !== "checkbox" || f.checked))
+        .map((f) => [f.name, f.value]);
+    }
+    [Symbol.iterator]() {
+      return this.pairs[Symbol.iterator]();
+    }
+  }
+
+  let shownSection: FakeNode | null = null;
+  let nextPostResult: () => Promise<Record<string, unknown>> = async () => ({
+    ok: true,
+    data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
+  });
+
+  const selectorItem = {
+    repo,
+    mode: "github",
+    revision: 1,
+    models: ["haiku", "codex", "sonnet", "opus"],
+    integrations: ["sonnet", "opus"],
+    bounds: { lines: 5000, files: 200 },
+    defaults: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+    settings: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+  };
+
+  const { selectorDetail } = new Function(
+    "data",
+    "reviewModels",
+    "$",
+    "el",
+    "div",
+    "button",
+    "healthDetail",
+    "showDetail",
+    "postForm",
+    "Option",
+    "FormData",
+    `${selectorSource}
+    return { selectorDetail };`,
+  )(
+    { selectors: [structuredClone(selectorItem)] },
+    { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
+    () => ({ value: repo }),
+    (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls: string, _title: string, onclick: () => void, label: string) => {
+      const btn = makeNode("button", cls, label);
+      btn.onclick = onclick;
+      return btn;
+    },
+    () => {},
+    (_title: string, section: FakeNode) => {
+      shownSection = section;
+    },
+    async () => nextPostResult(),
+    FakeOption,
+    FakeFormData,
+  );
+
+  selectorDetail();
+  expect(shownSection).not.toBeNull();
+  const root = shownSection!;
+  const getForm = () => root.children[2] as FakeNode;
+  const getActions = () => root.querySelector(".selector-actions")!;
+  const getFeedback = () => root.querySelector(".selector-feedback")!;
+
+  // Feedback is the first child inside .selector-actions (before reset, preview, save) with role="status".
+  const actions = getActions();
+  const feedback = getFeedback();
+  expect(actions.children[0]).toBe(feedback);
+  expect(actions.children.length).toBe(4);
+  expect(feedback.getAttribute("role")).toBe("status");
+  expect(feedback.textContent).toBe("");
+
+  // Preview state writes simulation summary into .selector-feedback inside .selector-actions.
+  const form = getForm().children[0] as FakeNode;
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "preview" } });
+  expect(actions.children[0]).toBe(feedback);
+  expect(feedback.textContent).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
+  expect(feedback.classList.contains("orange")).toBeFalse();
+
+  // Stale 409 error writes orange error message inside .selector-actions.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(feedback.textContent).toContain("La configuración cambió");
+  expect(feedback.classList.contains("orange")).toBeTrue();
+
+  // Validation 400 error writes orange error message inside .selector-actions.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 400 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(feedback.textContent).toContain("Revisá los modelos y los umbrales disponibles");
+  expect(feedback.classList.contains("orange")).toBeTrue();
+
+  // Save state re-renders the form and writes confirmation into the new .selector-actions .selector-feedback.
+  nextPostResult = async () => ({
+    ok: true,
+    data: {
+      result: "saved",
+      selector: { ...structuredClone(selectorItem), revision: 2 },
+    },
+  });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  const actionsAfterSave = getActions();
+  const feedbackAfterSave = getFeedback();
+  expect(actionsAfterSave).not.toBe(actions);
+  expect(actionsAfterSave.children[0]).toBe(feedbackAfterSave);
+  expect(feedbackAfterSave.getAttribute("role")).toBe("status");
+  expect(feedbackAfterSave.textContent).toBe(`Configuración guardada para ${repo}.`);
+  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+
+  // Updating form input clears feedback cleanly.
+  const formAfterSave = getForm().children[0] as FakeNode;
+  formAfterSave.oninput!();
+  expect(feedbackAfterSave.textContent).toBe("");
+  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
@@ -8293,6 +8661,254 @@ test("Clicking #refresh on #loops sends POST action=sync and polls GET /dashboar
   expect(get("notice").hidden).toBeFalse();
   expect(get("notice").firstElementChild.textContent).toContain("sincronización");
   expect([...h.timers.values()].some((entry) => entry.ms === 4000)).toBeFalse();
+});
+
+test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups, history toggle, selection actions, checkboxes, and live refreshes", async () => {
+  const historyTasks = [
+    {
+      id: "t1",
+      key: "task-1",
+      title: "Tarea finalizada",
+      state: "COMPLETED",
+      updated: Date.now(),
+      goals: ["g"],
+      insights: ["i-done"],
+      pr: 101,
+      archived: false,
+      archiveKey: "arch-1",
+    },
+  ];
+  const { h, get, nodes } = await loopPanel(sampleLoopSolutions(), { tasks: historyTasks });
+
+  // 1. Verdict pill keeps focus on the matching data-focus-key after display()
+  const suggestPill = nodes(get("loop-advisor")).find(
+    (n) => n.dataset?.focusKey === "loop-verdict:suggest",
+  );
+  expect(suggestPill).toBeTruthy();
+  suggestPill.focus();
+  suggestPill.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-verdict:suggest");
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // Reset verdict to all
+  const allPill = nodes(get("loop-advisor")).find(
+    (n) => n.dataset?.focusKey === "loop-verdict:all",
+  );
+  allPill.focus();
+  allPill.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-verdict:all");
+
+  // 2. Final row checkbox uncheck triggers display() and keeps focus on the same checkbox
+  const pickBox = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  const pickKey = pickBox.dataset?.focusKey;
+  expect(pickKey).toBe("loop-pick:alt");
+  pickBox.focus();
+  pickBox.checked = true;
+  pickBox.onchange();
+  expect(h.document.activeElement.dataset?.focusKey).toBe(pickKey);
+  pickBox.checked = false;
+  pickBox.onchange();
+  expect(h.document.activeElement.dataset?.focusKey).toBe(pickKey);
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // 3. Clearing selection from #loop-selection moves focus to fallback instead of body
+  const pickBox2 = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  pickBox2.checked = true;
+  pickBox2.onchange();
+  const clearBtn = nodes(get("loop-selection")).find(
+    (n) => n.dataset?.focusKey === "loop-selection-clear",
+  );
+  expect(clearBtn).toBeTruthy();
+  clearBtn.focus();
+  clearBtn.click();
+  expect(h.document.activeElement).not.toBe(h.document.body);
+  expect(h.document.activeElement.isConnected).toBeTrue();
+  expect(["loop-selection-bulk", "loop-search"]).toContain(
+    h.document.activeElement.dataset?.focusKey || h.document.activeElement.id,
+  );
+
+  // 4. Sidebar loop button preserves focus on its data-focus-key
+  const sidebarLoop = nodes(get("loop-groups")).find(
+    (n) => n.dataset?.focusKey === `loop-group:${repo}/g`,
+  );
+  expect(sidebarLoop).toBeTruthy();
+  sidebarLoop.focus();
+  sidebarLoop.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe(`loop-group:${repo}/g`);
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // 5. Tab switch and history toggle preserve focus
+  const historyTab = nodes(get("loop-tabs")).find((n) => n.dataset?.focusKey === "loop-tab:2");
+  historyTab.focus();
+  historyTab.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-tab:2");
+
+  const historyToggle = nodes(get("loop-history")).find(
+    (n) => n.dataset?.focusKey === "loop-history-toggle",
+  );
+  expect(historyToggle).toBeTruthy();
+  historyToggle.focus();
+  historyToggle.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-history-toggle");
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // 6. Live refresh restores focus inside Loops without stealing focus from outside controls
+  await h.api.refresh();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-history-toggle");
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  const outsideRefresh = get("refresh");
+  outsideRefresh.focus();
+  await h.api.refresh();
+  expect(h.document.activeElement).toBe(outsideRefresh);
+});
+
+test("Loops empty verdict filter renders inline reset button and initial load failure renders inline retry button", async () => {
+  // 1. Initial load failure (!board && error) renders inline Reintentar button that triggers refresh()
+  const failed = await loopPanel(sampleLoopSolutions(), { initialOffline: true });
+  const retryBtn = failed
+    .nodes(failed.get("loop-list"))
+    .find((n) => n.dataset?.focusKey === "loop-retry");
+  expect(retryBtn).toBeTruthy();
+  expect(failed.text(failed.get("loop-list"))).toContain("Reintentar");
+
+  failed.reconnect();
+  retryBtn.focus();
+  retryBtn.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(failed.get("loop-count").textContent).toBe("2 sugerencias");
+  expect(failed.h.document.activeElement.isConnected).toBeTrue();
+
+  // 2. Empty verdict filter renders inline Mostrar todas button that clears verdict and resets page
+  const reviewPill = failed
+    .nodes(failed.get("loop-advisor"))
+    .find((n) => n.dataset?.focusKey === "loop-verdict:review");
+  expect(reviewPill).toBeTruthy();
+  reviewPill.click();
+  expect(failed.get("loop-count").textContent).toBe("0 sugerencias");
+  const clearVerdictBtn = failed
+    .nodes(failed.get("loop-list"))
+    .find((n) => n.dataset?.focusKey === "loop-clear-verdict");
+  expect(clearVerdictBtn).toBeTruthy();
+  expect(failed.text(failed.get("loop-list"))).toContain("Mostrar todas");
+
+  clearVerdictBtn.focus();
+  clearVerdictBtn.click();
+  expect(failed.get("loop-count").textContent).toBe("2 sugerencias");
+  expect(failed.h.document.activeElement.dataset?.focusKey).toBe("loop-verdict:all");
+  expect(failed.h.document.activeElement.isConnected).toBeTrue();
+});
+
+test("transient Loops refresh error preserves picks while disabling bulk start and checkboxes until refresh succeeds", async () => {
+  const { h, get, nodes, text, disconnect, reconnect } = await loopPanel();
+  const box = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  box.checked = true;
+  box.onchange();
+  expect(get("loop-selection").hidden).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+
+  // Transient refresh failure keeps picks intact, disables checkboxes & bulk start
+  disconnect();
+  await h.api.refresh();
+  expect(get("loop-selection").hidden).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+  const startBtnDuringError = nodes(get("loop-selection")).find(
+    (n) => n.dataset?.focusKey === "loop-selection-start",
+  );
+  expect(startBtnDuringError.disabled).toBeTrue();
+  const checkboxesDuringError = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  expect(checkboxesDuringError.every((c) => c.disabled)).toBeTrue();
+  expect(checkboxesDuringError.some((c) => c.checked)).toBeTrue();
+
+  // Clean refresh re-enables the preserved selection
+  reconnect();
+  await h.api.refresh();
+  expect(get("loop-selection").hidden).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+  const startBtnRecovered = nodes(get("loop-selection")).find(
+    (n) => n.dataset?.focusKey === "loop-selection-start",
+  );
+  expect(startBtnRecovered.disabled).toBeFalse();
+  const checkboxesRecovered = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  expect(checkboxesRecovered.some((c) => c.checked && !c.disabled)).toBeTrue();
+});
+
+test("#unblock async target fetch restores focus to #unblock on modal close and on fetch failure", async () => {
+  const targetRow = {
+    repo,
+    num: 77,
+    title: "PR bloqueado",
+    sha: "abc1234567890",
+    conflict: false,
+    resolution: { status: "blocked", batch: "b-1", astra: "" },
+  };
+  let failTargets = false;
+  const snapshot = sampleSnapshot({ repos: [repo], rows: [], batches: [] });
+  const h = createPanelHarness(snapshot, {
+    hash: "#prs",
+    search: "?q=PR",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url.includes("targets=1")) {
+        if (failTargets) return new Response(null, { status: 503 });
+        return Response.json({
+          items: [targetRow],
+          total: 1,
+          page: 0,
+          pages: 1,
+          pageSize: 10,
+          unblockCount: 1,
+          unblockTargets: [targetRow],
+        });
+      }
+      if (url.startsWith("/dashboard/prs")) {
+        return Response.json({
+          items: [targetRow],
+          total: 1,
+          page: 0,
+          pages: 1,
+          pageSize: 10,
+          unblockCount: 1,
+          unblockTargets: [],
+        });
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.displayList();
+  const unblockBtn = h.elements.get("unblock");
+  expect(unblockBtn.hidden).toBeFalse();
+
+  // 1. Fetch failure: disabling #unblock blurs to body, then finally re-enables and restores focus to #unblock
+  failTargets = true;
+  unblockBtn.focus();
+  const origSetDisabled = Object.getOwnPropertyDescriptor(unblockBtn, "disabled");
+  let disabledVal = unblockBtn.disabled;
+  Object.defineProperty(unblockBtn, "disabled", {
+    configurable: true,
+    get: () => disabledVal,
+    set: (v: boolean) => {
+      disabledVal = v;
+      if (v && h.document.activeElement === unblockBtn) {
+        h.document.activeElement = h.document.body;
+      }
+    },
+  });
+  await unblockBtn.onclick();
+  expect(unblockBtn.disabled).toBeFalse();
+  expect(h.document.activeElement).toBe(unblockBtn);
+
+  // 2. Fetch succeeds: opens #detail modal, and closing #detail restores focus to #unblock
+  failTargets = false;
+  unblockBtn.focus();
+  await unblockBtn.onclick();
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.document.activeElement).not.toBe(unblockBtn);
+  h.elements.get("detail").close();
+  h.api.restoreDetailFocus();
+  expect(unblockBtn.disabled).toBeFalse();
+  expect(h.document.activeElement).toBe(unblockBtn);
+  if (origSetDisabled) Object.defineProperty(unblockBtn, "disabled", origSetDisabled);
 });
 
 function nodeText(node: any): string {
