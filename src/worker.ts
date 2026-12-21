@@ -27,7 +27,6 @@ import {
   maxBatchSize,
 } from "./batch-limits";
 import {
-  allowed,
   changesRequested,
   eligible,
   type Item,
@@ -316,7 +315,7 @@ function resultCheck(
       reason: { code: "empty_result" },
     };
   for (const f of c.files) {
-    if (!paths.delete(f.filename) || !reviewable(f.filename, b.repo) || f.previous_filename)
+    if (!paths.delete(f.filename) || !reviewable(f.filename) || f.previous_filename)
       return {
         message: "Archivo inesperado o renombrado en el resultado.",
         reason: { code: "unexpected_file" },
@@ -1836,12 +1835,7 @@ export class Worker {
     };
     try {
       const source = await fromGitHub(api, b.repo, b.base_sha, item);
-      const { sha256, evidence } = prepareReview(
-        source,
-        b.attempt,
-        b.selector,
-        b.astra?.reassess === "inspection",
-      );
+      const { sha256, evidence } = prepareReview(source, b.attempt, b.selector);
       if (!(await ready())) throw Error("Review interrupted");
       const proposal = await reviewAstra(
         this.request,
@@ -2253,7 +2247,7 @@ export class Worker {
         if (
           b.proof ||
           missing.length !== 1 ||
-          !allowed(missing[0], b.repo) ||
+          !reviewable(missing[0]) ||
           resultError(b, c, missing[0])
         )
           return this.holdUnknownVerdict(b, head, check.message, check.reason);
@@ -2731,7 +2725,7 @@ export class Worker {
     const original = await api("commits/" + branch(b));
     let resolved = proof;
     if (resolved) {
-      if (!allowed(resolved.path, b.repo))
+      if (!reviewable(resolved.path))
         return {
           ok: false,
           code: "invalid-path",
@@ -2754,7 +2748,7 @@ export class Worker {
     } else {
       const returned = new Set(original.files?.map((f: any) => f.filename));
       const missing = b.items.flatMap((i) => i.paths).filter((path) => !returned.has(path));
-      if (missing.length !== 1 || !allowed(missing[0], b.repo))
+      if (missing.length !== 1 || !reviewable(missing[0]))
         return {
           ok: false,
           code: "missing-proof",

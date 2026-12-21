@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { allowed, inspectSource, sourceScope } from "./candidate";
+import { inspectSource, reviewable, sourceScope } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Metrics } from "./metrics";
 import { fullName, Queue } from "./queue";
@@ -140,8 +140,7 @@ test("a diff can be evaluated without a filename or language exception", () => {
     "app/SessionTokens.kt",
     "new dir/商品.rs",
   ]) {
-    for (const project of [repo, "asaichi-coffee"])
-      expect(sourceScope(project, 1, 3, [{ filename: path }]).status).toBe("ok");
+    expect(sourceScope(1, 3, [{ filename: path }]).status).toBe("ok");
   }
   for (const path of [
     "specs/../spec.md",
@@ -154,5 +153,5 @@ test("a diff can be evaluated without a filename or language exception", () => {
     "nested/package.json",
     "apps/web/.npmrc",
   ])
-    expect(allowed(path, repo)).toBeFalse();
+    expect(reviewable(path)).toBeFalse();
 });

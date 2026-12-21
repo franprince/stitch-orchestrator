@@ -55,7 +55,7 @@ function preliminary(p: any) {
   });
 }
 
-function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefined {
+function preliminaryEligibility(p: any): EligibilityStatus | undefined {
   const fileCount = p.files?.totalCount;
   const lines =
     typeof p.additions === "number" && typeof p.deletions === "number"
@@ -67,7 +67,6 @@ function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefin
   const complete =
     !!validNodes && validNodes.length === fileCount && validNodes.length === rawNodes?.length;
   return evaluateEligibility({
-    repo,
     fileCount,
     lines,
     files: validNodes?.map((f) => ({
@@ -104,7 +103,6 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     scope:
       p.state === "OPEN"
         ? sourceScope(
-            repo,
             p.files?.totalCount,
             p.additions + p.deletions,
             p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
@@ -116,7 +114,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
-    eligibility: preliminaryEligibility(p, repo),
+    eligibility: preliminaryEligibility(p),
     reviewDecision: p.reviewDecision,
     codexReview,
     reviewed:
