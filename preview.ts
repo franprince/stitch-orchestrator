@@ -548,6 +548,7 @@ const loops = new Loops(
     async check() {
       return true;
     },
+    async dismiss() {},
     async start(repo, board, item) {
       board.solutions = board.solutions.filter(
         (s) => !s.insights.some((i) => item.insights.includes(i)),
@@ -567,6 +568,7 @@ const loops = new Loops(
   panel.metrics,
   undefined,
   (repos) => panel.worker.listForRepos(repos),
+  { repos: loopRepos },
 );
 panel.loops = loops;
 await loops.tick();

@@ -5,10 +5,12 @@ import {
   type LoopAPI,
   type LoopTask,
   ownRepo,
+  Refused,
   type Solution,
   StitchLoops,
   WrongProject,
 } from "./loop-api";
+import type { LoopAutomation } from "./loop-automation";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
@@ -55,7 +57,7 @@ const requestPicks = (...keys: string[]) => {
   for (const k of keys) form.append("pick", k);
   return form;
 };
-const example = (history: Batch[] = []) => {
+const example = (history: Batch[] = [], automation?: LoopAutomation) => {
   const { db } = new Queue();
   const metrics = new Metrics(db);
   const source = sample();
@@ -78,6 +80,7 @@ const example = (history: Batch[] = []) => {
       metrics,
       undefined,
       () => history,
+      automation,
     );
   const loops = restart();
   return {
@@ -406,6 +409,15 @@ test("a closed PR counts as integrated only for the revision delivered by a batc
   expect(JSON.stringify(loops.view())).not.toContain("private.ts");
   sync("c".repeat(40));
   expect(advice().verdict).toBe("review");
+});
+
+test("a batch project starts a recommended suggestion without a manual request", async () => {
+  const { db, loops, source, started } = example([], { repos: [repo] });
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  source.solutions = [solution("a")];
+  await loops.tick();
+  expect(loops.view().projects[0].ready).toBeTrue();
+  expect(started).toEqual(["a"]);
 });
 
 test("manual batches are atomic, cannot combine alternatives and wait for capacity across restarts", async () => {
@@ -1002,4 +1014,538 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
   } finally {
     JSON.parse = origParse;
   }
+});
+
+function automaticExample(
+  answer: unknown = { action: "start", choice: 1, reason: "Alcance acotado." },
+) {
+  const requests: RequestInit[] = [];
+  const config: LoopAutomation = {
+    repos: [repo],
+    env: { NIHONGO_RENSHUU_ASTRA_API_KEY: "fixture" },
+    request: (async (_url: string, init: RequestInit) => {
+      requests.push(init);
+      if (answer instanceof Error) throw answer;
+      return Response.json({
+        model: "gpt-6.3-astra",
+        status: "completed",
+        output: [
+          {
+            type: "message",
+            status: "completed",
+            role: "assistant",
+            content: [{ type: "output_text", text: JSON.stringify(answer) }],
+          },
+        ],
+      });
+    }) as typeof fetch,
+  };
+  const app = example([], config);
+  app.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  app.source.solutions = [solution("a")];
+  const discarded: { id: string; reason: string }[] = [];
+  app.api.dismiss = async (_repo, _board, id, reason) => {
+    discarded.push({ id, reason });
+  };
+  return { ...app, requests, discarded, config };
+}
+
+test("automatic starts use the best suggested alternative, share capacity and avoid repeating an uncertain POST", async () => {
+  const { loops, db, source, api, restart, requests } = automaticExample();
+  source.solutions = [
+    { ...solution("a"), rank: 2 },
+    { ...solution("b", "a"), rank: 1 },
+    { ...solution("c"), goals: ["second"] },
+  ];
+  loops.saveLimit(1, 0);
+  const sent: string[] = [];
+  api.start = async (_repo, _board, s) => {
+    sent.push(s.id);
+    const row = db.query("SELECT state FROM loop_orders WHERE assessment=?").get(s.id);
+    expect(row).toEqual({ state: "UNKNOWN" });
+    throw Error("network");
+  };
+  await Promise.all([loops.tick(), loops.tick()]);
+  const next = restart();
+  await next.tick();
+  expect(next.capacity()).toMatchObject({ active: 1, pending: 0 });
+  expect(sent).toEqual(["b"]);
+  expect(requests).toHaveLength(0);
+  source.tasks = [{ ...task("b", "COMPLETED"), insights: ["a"] }];
+  await next.tick();
+  expect(sent).toEqual(["b", "c"]);
+  expect(next.view().projects[0].tasks.find((t) => t.assessment === "b")?.automatic).toContain(
+    "asesor",
+  );
+});
+
+test("automatic suggestions defer to manual picks, preserve cancellation, and check the project switch at dispatch", async () => {
+  const { loops, db, source, started, api, restart } = automaticExample();
+  source.solutions = [solution("a"), solution("b", "a"), solution("c")];
+  db.run("DELETE FROM fetched");
+  await loops.tick();
+  expect(loops.change(requestPicks("key-b"))).toBe("queued");
+  expect(loops.change(new URLSearchParams("action=cancel&revision=0&confirm=key-b"))).toBe(
+    "cancelled",
+  );
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  api.check = async () => {
+    loops.saveLimit(5, 0, [repo]);
+    return true;
+  };
+  await loops.tick();
+  api.check = async () => true;
+  const next = restart();
+  await next.tick();
+  expect(started).toEqual([]);
+  expect(
+    next.change(new URLSearchParams("action=settings&confirm=settings&limit=1&revision=1")),
+  ).toBe("saved");
+  expect(next.capacity().automation[repo].enabled).toBeFalse();
+  const form = requestPicks("key-c");
+  form.set("revision", "2");
+  expect(next.change(form)).toBe("queued");
+  await next.tick();
+  expect(started).toEqual(["c"]);
+  source.tasks = [task("c", "COMPLETED")];
+  next.saveLimit(5, 3, []);
+  await next.tick();
+  expect(started).toEqual(["c"]);
+});
+
+test("pauses, sync errors, missing GitHub history and failed preflight stop automation", async () => {
+  const { loops, db, pause, api, source, config, started, requests, discarded } =
+    automaticExample();
+  source.solutions.push({ ...solution("b"), risk: "HIGH" });
+  source.tasks = [{ ...task("old", "COMPLETED"), title: "Proposal a", pr: 8 }];
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    8,
+    JSON.stringify({ repo, num: 8, state: "MERGED", base: "develop", title: "Proposal a" }),
+  ]);
+  pause();
+  await loops.tick();
+  pause(false);
+  metrics.recordSync(repo, "error");
+  await loops.tick();
+  metrics.recordSync(repo, "ok");
+  db.run("UPDATE fetched SET stamp=?", [new Date(Date.now() - 16 * 60_000).toISOString()]);
+  await loops.tick();
+  db.run("UPDATE fetched SET stamp=?", [new Date().toISOString()]);
+  config.ready = () => false;
+  await loops.tick();
+  expect(requests).toHaveLength(0);
+  config.ready = () => true;
+  source.solutions[1].risk = "LOW";
+  api.check = async () => false;
+  await loops.tick();
+  api.check = async () => {
+    pause();
+    return true;
+  };
+  await loops.tick();
+  expect(started).toEqual([]);
+  expect(discarded).toEqual([]);
+});
+
+test("Astra chooses only among Revisar alternatives and does not change PR review settings", async () => {
+  const { loops, source, db, started, requests, discarded } = automaticExample({
+    action: "start",
+    choice: 2,
+    reason: "Independiente.",
+  });
+  source.solutions = [solution("a"), solution("b", "a"), solution("c", "a")];
+  source.tasks = [{ ...task("old"), title: "Proposal a" }];
+  await loops.tick();
+  expect(requests).toHaveLength(1);
+  const request = JSON.parse(String(requests[0].body));
+  expect(request).toMatchObject({
+    model: "gpt-6.3-astra",
+    store: false,
+    tools: [],
+    text: { format: { strict: true, name: "loop_decision" } },
+  });
+  expect(JSON.parse(request.input).options.map((v: { title: string }) => v.title)).toEqual([
+    "Proposal b",
+    "Proposal c",
+  ]);
+  expect(started).toEqual(["c"]);
+  expect(discarded).toEqual([]);
+  expect(loops.view().projects[0].tasks[0].automatic).toContain("Independiente.");
+  expect(db.query("SELECT name FROM sqlite_master WHERE name='review_selectors'").get()).toBeNull();
+});
+
+test("automatic Loops escalate an inconclusive decision after a restart", async () => {
+  const { loops, source, requests, restart } = automaticExample({
+    action: "manual",
+    choice: 0,
+    reason: "Falta información.",
+  });
+  source.solutions[0].risk = "HIGH";
+  await loops.tick();
+  const next = restart();
+  await next.tick();
+  expect(next.view().projects[0].solutions[0]?.automatic ?? "").not.toContain("Revisión manual");
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(String(requests[0].body)).text.format.schema.properties.action.enum).toEqual([
+    "start",
+    "discard",
+    "defer",
+  ]);
+  expect(JSON.parse(String(requests[1].body)).reasoning).toEqual({ effort: "high" });
+});
+
+test("a useful stronger opinion teaches only that workspace, goal, risk and scope for 30 days", async () => {
+  const s = automaticExample({ action: "defer", choice: 0, reason: "Falta contexto." });
+  s.source.solutions[0].risk = "HIGH";
+  await s.loops.tick();
+  expect(s.requests).toHaveLength(1);
+  const env = { ...s.config.env, ANTHROPIC_API_KEY: "test" };
+  s.config.env = env;
+  let fable = 0;
+  const first = s.config.request!;
+  s.config.request = (async (url: string, init: RequestInit) => {
+    if (url.includes("api.openai.com")) return first(url, init);
+    fable++;
+    expect(url).toBe("https://api.anthropic.com/v1/messages");
+    const body = JSON.parse(String(init.body));
+    expect(body.model).toBe("claude-fable-5-2");
+    expect(body.messages[0].content).not.toContain("Falta contexto.");
+    return Response.json({
+      model: body.model,
+      role: "assistant",
+      stop_reason: "end_turn",
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ action: "start", choice: 1, reason: "Es independiente." }),
+        },
+      ],
+    });
+  }) as typeof fetch;
+  await s.restart().tick();
+  expect(s.started).toEqual(["a"]);
+  s.source.solutions = [{ ...solution("b"), risk: "HIGH" }];
+  const next = s.restart();
+  await next.tick();
+  expect(s.started).toEqual(["a", "b"]);
+  expect(next.view().projects[0].tasks.find((t) => t.assessment === "b")?.automatic).toContain(
+    "Según el historial",
+  );
+  expect(fable).toBe(2);
+  for (const other of [{ risk: "CRITICAL" }, { size: "LARGE" }, { goals: ["different"] }]) {
+    s.source.solutions = [{ ...solution("c" + s.requests.length), risk: "HIGH", ...other }];
+    await s.restart().tick();
+  }
+  s.db.run("UPDATE loop_preferences SET learned=0");
+  s.source.solutions = [{ ...solution("expired"), risk: "HIGH" }];
+  await s.restart().tick();
+  expect(s.requests).toHaveLength(5);
+  expect(fable).toBe(2);
+});
+
+test("malformed or unavailable decisions wait without repeated billing", async () => {
+  for (const response of [
+    { action: "start", choice: 3, reason: "Elección inexistente." },
+    { action: "discard", choice: 1, reason: "Inválida." },
+    new Error("sensitive upstream error"),
+    null,
+  ]) {
+    const { loops, source, started, config, requests, discarded, restart } =
+      automaticExample(response);
+    source.solutions[0].risk = "HIGH";
+    if (response === null) config.env = {};
+    await loops.tick();
+    const next = restart();
+    await next.tick();
+    expect(next.view().projects[0].solutions[0].automatic).toContain("En espera");
+    expect(JSON.stringify(next.view())).not.toContain("sensitive");
+    expect(requests).toHaveLength(response === null ? 0 : 1);
+    expect(started).toEqual([]);
+    expect(discarded).toEqual([]);
+  }
+});
+
+test("a lost receipt cannot trigger a dismissal or teach a preference after a change of context", async () => {
+  for (const result of [
+    null,
+    JSON.stringify({ error: true }),
+    JSON.stringify({
+      action: "manual",
+      choice: 0,
+      reason: "No se pudo confirmar la decisión. Revisá la sugerencia.",
+    }),
+  ]) {
+    const s = automaticExample({ action: "defer", choice: 0, reason: "Revisar." });
+    s.source.solutions[0].risk = "HIGH";
+    await s.loops.tick();
+    s.db.run("UPDATE loop_decisions SET result=?", [result]);
+    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    await s.restart().tick();
+    s.source.tasks = [task("different")];
+    await s.restart().tick();
+    expect(s.requests).toHaveLength(1);
+    expect(s.discarded).toEqual([]);
+    expect(s.started).toEqual([]);
+    expect(s.db.query("SELECT 1 FROM loop_preferences").get()).toBeNull();
+  }
+});
+
+test("Stitch receives one discard reason per insight, including Astra decisions but never mixed alternatives", async () => {
+  const { loops, source, started, requests, discarded, restart } = automaticExample({
+    action: "discard",
+    choice: 0,
+    reason: "El mismo cambio ya está incluido.",
+  });
+  source.solutions = [solution("a"), solution("b", "a"), { ...solution("c"), risk: "HIGH" }];
+  source.tasks = ["a", "b"].map((id) => ({
+    ...task("other-" + id),
+    goals: ["other"],
+    title: "Proposal " + id,
+  }));
+  await loops.tick();
+  expect(started).toEqual([]);
+  expect(discarded.map((d) => d.id)).toEqual(["a", "c"]);
+  expect(discarded[0].reason).toContain("mismo título");
+  expect(discarded[1].reason).toContain("Astra");
+  await restart().tick();
+  expect(requests).toHaveLength(1);
+  expect(discarded).toHaveLength(2);
+  const mixed = automaticExample();
+  mixed.source.solutions.push(solution("b", "a"));
+  mixed.source.tasks = [source.tasks[0]];
+  await mixed.loops.tick();
+  expect(mixed.started).toEqual(["b"]);
+  expect(mixed.discarded).toEqual([]);
+});
+
+test("a discarded insight is revalidated and dismissed with its etag and reason through Stitch", async () => {
+  const { db } = new Queue();
+  const workspace = {
+    name: ws,
+    repositories: [{ url: "franprince/" + repo, config: { baseBranch: "develop" } }],
+  };
+  const insight = {
+    name: ws + "/insights/a",
+    title: "Repeated",
+    state: "ACTIVE",
+    goals: ["goal"],
+    etag: "etag1",
+  };
+  const item = { name: ws + "/assessments/a", title: "Repeated", insights: ["a"] };
+  const posts: { path: string; body: unknown }[] = [];
+  let changed = true;
+  const client = new StitchLoops(
+    "AQ.fixture",
+    () => "w",
+    () => false,
+    (async (url: string, init: RequestInit) => {
+      const path = new URL(url).pathname.slice("/v2alpha/".length);
+      if (init.method === "POST") {
+        posts.push({ path, body: JSON.parse(String(init.body)) });
+        return Response.json({ ...insight, state: "DISMISSED" });
+      }
+      if (path === ws) return Response.json(workspace);
+      if (path === insight.name)
+        return Response.json(changed ? { ...insight, etag: "etag2" } : insight);
+      if (path === item.name) return Response.json(item);
+      if (path === ws + "/insights") return Response.json({ insights: [insight] });
+      if (path === ws + "/goals")
+        return Response.json({ goals: [{ name: "goal", title: "Loop" }] });
+      if (path === ws + "/assessments") return Response.json({ assessments: [item] });
+      if (path === ws + "/tasks") return Response.json({ tasks: [] });
+      throw Error("Unexpected URL");
+    }) as typeof fetch,
+  );
+  const loops = new Loops(db, [repo], client, () => false, new Metrics(db), undefined, undefined, {
+    repos: [repo],
+  });
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    1,
+    JSON.stringify({ repo, num: 1, state: "MERGED", base: "develop", title: "Repeated" }),
+  ]);
+  await loops.tick();
+  expect(posts).toHaveLength(0);
+  changed = false;
+  await loops.tick();
+  expect(posts).toEqual([
+    {
+      path: insight.name + ":dismiss",
+      body: { etag: "etag1", dismissReason: "El título coincide con un PR integrado." },
+    },
+  ]);
+  expect(db.query("SELECT state FROM loop_dismissals").get()).toEqual({ state: "SENT" });
+});
+
+test("an unconfirmed dismissal cannot turn into an automatic start after restart", async () => {
+  const { loops, restart, api, source, started, requests } = automaticExample({
+    action: "discard",
+    choice: 0,
+    reason: "Trabajo duplicado.",
+  });
+  source.tasks = [task("other")];
+  let sent = 0;
+  api.dismiss = async () => {
+    sent++;
+    throw Error("lost response");
+  };
+  await loops.tick();
+  source.tasks = [];
+  const next = restart();
+  await next.tick();
+  expect(sent).toBe(1);
+  expect(started).toEqual([]);
+  expect(requests).toHaveLength(1);
+  expect(next.view().projects[0].solutions[0].automatic).toContain("sin confirmar");
+});
+
+test("a rate-limited dismissal rechecks all alternatives before retrying", async () => {
+  const { loops, source, api, restart } = automaticExample();
+  source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  let sends = 0,
+    checks = 0;
+  api.check = async () => ++checks !== 2;
+  api.dismiss = async () => {
+    if (++sends === 1) throw new Refused("rate limited", 429);
+  };
+  await loops.tick();
+  const next = restart();
+  await next.tick();
+  expect(sends).toBe(1);
+  await next.tick();
+  await next.tick();
+  expect(sends).toBe(2);
+  expect(checks).toBe(3);
+});
+
+test("a rejected option cannot discard a shared insight from a wider proposal", async () => {
+  const { loops, source, discarded, config } = automaticExample();
+  config.env = {};
+  source.solutions.push({ ...solution("b"), insights: ["a", "b"], risk: "HIGH" });
+  source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  await loops.tick();
+  expect(discarded).toEqual([]);
+  expect(loops.view().projects[0].solutions[0].automatic).toContain("comparte");
+});
+
+test("a second doubt waits for a new solution and does not rebill as tasks change", async () => {
+  const { loops, restart, source, started, requests } = automaticExample({
+    action: "manual",
+    choice: 0,
+    reason: "Requiere decisión.",
+  });
+  source.tasks = [task("other")];
+  await loops.tick();
+  source.tasks[0].state = "BLOCKED";
+  await loops.tick();
+  source.tasks = [];
+  await restart().tick();
+  expect(requests).toHaveLength(2);
+  expect(started).toEqual([]);
+  source.solutions[0].key = "a-v2";
+  await loops.tick();
+  expect(started).toEqual(["a"]);
+});
+
+test("nine same-goal suggestions fill five slots without charging Astra or starting a duplicate title", async () => {
+  const { loops, source, requests, started } = automaticExample();
+  source.solutions = Array.from({ length: 9 }, (_, index) => solution(String(index)));
+  source.solutions[1].title = "  proposal  0   ";
+  await loops.tick();
+  expect(started).toEqual(["0", "2", "3", "4", "5"]);
+  expect(requests).toHaveLength(0);
+  expect(loops.capacity()).toMatchObject({ active: 5, pending: 0 });
+});
+
+test("a manual alternative picked during automatic preflight wins the reservation", async () => {
+  const { loops, source, started, api } = automaticExample();
+  source.solutions.push(solution("b", "a"));
+  api.check = async () => {
+    loops.change(requestPicks("key-b"));
+    return true;
+  };
+  await loops.tick();
+  expect(started).toEqual([]);
+  api.check = async () => true;
+  await loops.tick();
+  expect(started).toEqual(["b"]);
+});
+
+test("the orchestrator automates alongside configured batch projects", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const repos = [ownRepo, "asaichi-coffee", repo];
+  for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+  const starts: string[] = [];
+  const loops = new Loops(
+    db,
+    repos,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r)] }),
+      check: async () => true,
+      start: async (r) => {
+        starts.push(r);
+        return task(r);
+      },
+    },
+    () => false,
+    metrics,
+    undefined,
+    undefined,
+    { repos: [repo, ownRepo] },
+  );
+  await loops.tick();
+  expect(starts).toEqual([ownRepo, repo]);
+  expect(Object.keys(loops.capacity().automation)).toEqual([ownRepo, repo]);
+});
+
+test("manual mode disables new starts, paid decisions and discards together", async () => {
+  const { loops, source, started, requests, discarded } = automaticExample();
+  source.solutions.push(solution("b"), { ...solution("c"), risk: "HIGH" });
+  source.tasks = [{ ...task("other"), goals: ["other"], title: "Proposal b" }];
+  loops.saveLimit(5, 0, [repo]);
+  await loops.tick();
+  expect(loops.view().projects[0].solutions.map((s) => s.advice.verdict)).toEqual([
+    "suggest",
+    "reject",
+    "review",
+  ]);
+  expect(started).toEqual([]);
+  expect(requests).toEqual([]);
+  expect(discarded).toEqual([]);
+});
+
+test("a GitHub sync that fails during preflight prevents both automatic starts and dismissals", async () => {
+  for (const rejecting of [true, false]) {
+    const { loops, db, api, source, started, discarded } = automaticExample();
+    if (rejecting) source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    api.check = async () => {
+      new Metrics(db).recordSync(repo, "error");
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+    expect(discarded).toEqual([]);
+    expect(loops.view().projects[0].solutions[0].advice.verdict).toBe("stale");
+  }
+});
+
+test("a stored legacy manual vote can be resolved without repeating the original evaluation", async () => {
+  const s = automaticExample();
+  s.source.solutions[0].risk = "HIGH";
+  s.api.check = async () => false;
+  await s.loops.tick();
+  s.db.run("UPDATE loop_decisions SET result=?", [
+    JSON.stringify({ action: "manual", choice: 0, reason: "Revisar." }),
+  ]);
+  s.api.check = async () => true;
+  const next = s.restart();
+  await next.tick();
+  await next.tick();
+  expect(s.requests).toHaveLength(2);
+  expect(s.started).toEqual(["a"]);
+  expect(next.view().projects[0].tasks[0].automatic).toContain("Segunda opinión");
 });

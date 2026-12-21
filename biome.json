@@ -220,6 +220,7 @@
         "globals": [
           "$",
           "button",
+          "createModalMutation",
           "displayList",
           "div",
           "el",
