@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { reviewSchema } from "./astra-review";
-import { eligible, inspectSource } from "./candidate";
+import { inspectSource, writablePR } from "./candidate";
 import {
   type API,
   GitHubError,
+  isGitHubRefusal,
   mergeOrchestratorPR,
   orchestratorReviewAPI,
   refreshOrchestratorPR,
@@ -17,7 +18,6 @@ import { decision, prepareReview, primaryInstructions } from "./primary-review";
 import type { ReviewControls } from "./quota";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
-import { rejectionLabel } from "./review-report";
 import type { Worker } from "./worker";
 
 type OrchestratorReviewReceipt = {
@@ -53,6 +53,17 @@ export function loopCandidate(row: Row) {
 }
 
 type AutomaticMerge = { base: string; digest: string; branch: string };
+type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
+
+function feedbackBlocked(feedback: Feedback) {
+  return (
+    feedback.requested ||
+    feedback.verdict === "block" ||
+    feedback.verdict === "pending" ||
+    feedback.summary?.state === "UNKNOWN" ||
+    feedback.summary?.state === "FINDINGS"
+  );
+}
 
 // Codex mentions have no batch, integration candidate or recovery path.
 // Reserve the exact revision before the POST. A missing receipt after a crash
@@ -177,15 +188,8 @@ export class OrchestratorReviews {
       // earlier revision can authorize a write to the current branch.
       const pr = await api("pulls/" + num);
       if (
-        pr.number !== num ||
-        !eligible(pr, ownRepo, sha) ||
-        (automatic &&
-          (pr.base.sha !== automatic.base ||
-            pr.head.ref !== automatic.branch ||
-            pr.merged !== false)) ||
-        pr.merged ||
-        pr.auto_merge ||
-        pr.labels.some(rejectionLabel)
+        !writablePR(pr, ownRepo, num, sha, { strictMerged: Boolean(automatic) }) ||
+        (automatic && (pr.base.sha !== automatic.base || pr.head.ref !== automatic.branch))
       )
         return "stale";
       if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
@@ -227,11 +231,11 @@ export class OrchestratorReviews {
       return { result: "merged", commit: receipt.sha as string };
     } catch (e) {
       if (e instanceof GitHubError) {
-        if (reserved && [401, 403, 404, 405, 409, 422, 429].includes(e.status))
+        if (reserved && isGitHubRefusal(e, [405, 409]))
           this.db.run("DELETE FROM orchestrator_merges WHERE num=? AND sha=?", [num, sha]);
         if (e.status === 409) return { result: "stale" };
         if (e.status === 405) return { result: "blocked" };
-        if ([401, 403, 404, 422, 429].includes(e.status)) return { result: "refused" };
+        if (isGitHubRefusal(e)) return { result: "refused" };
       }
       // A lost reply can mean a completed merge. Keep the reservation.
       return { result: "unknown" };
@@ -250,21 +254,11 @@ export class OrchestratorReviews {
     )
       return "refreshing";
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
-    if (
-      feedback.requested ||
-      feedback.verdict === "block" ||
-      feedback.verdict === "pending" ||
-      feedback.summary?.state === "UNKNOWN"
-    )
-      return "blocked";
+    if (feedbackBlocked(feedback)) return "blocked";
     const pr = await api("pulls/" + num);
     if (
-      pr.number !== num ||
-      !eligible(pr, ownRepo, sha) ||
-      pr.merged !== false ||
+      !writablePR(pr, ownRepo, num, sha) ||
       pr.mergeable !== true ||
-      pr.auto_merge ||
-      pr.labels.some(rejectionLabel) ||
       pr.base.sha === base ||
       (await api("branches/develop")).commit.sha !== base ||
       !current()
@@ -283,7 +277,7 @@ export class OrchestratorReviews {
       await this.refreshPull(num, sha);
       return "updated";
     } catch (err) {
-      if (err instanceof GitHubError && [401, 403, 404, 409, 422, 429].includes(err.status)) {
+      if (isGitHubRefusal(err, [409])) {
         this.db.run("DELETE FROM orchestrator_refreshes WHERE num=? AND sha=?", [num, sha]);
         return "refused";
       }
@@ -310,12 +304,8 @@ export class OrchestratorReviews {
     if (
       !oid.test(base) ||
       !oid.test(pr.base?.sha) ||
-      pr.number !== num ||
-      !eligible(pr, ownRepo, sha) ||
+      !writablePR(pr, ownRepo, num, sha) ||
       pr.head.ref !== source.item.branch ||
-      pr.merged !== false ||
-      pr.auto_merge ||
-      pr.labels.some(rejectionLabel) ||
       !current()
     )
       return "stale";
@@ -326,14 +316,7 @@ export class OrchestratorReviews {
     if (pr.base.sha !== base) return this.refresh(api, row, base, current);
     if (action?.status === "ready") return (await this.send(num, sha, current)).result;
     const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
-    if (
-      feedback.requested ||
-      feedback.verdict === "block" ||
-      feedback.verdict === "pending" ||
-      feedback.summary?.state === "UNKNOWN" ||
-      feedback.summary?.state === "FINDINGS"
-    )
-      return "blocked";
+    if (feedbackBlocked(feedback)) return "blocked";
     const existing = this.opinion(num, sha, base);
     if (existing && existing.verdict !== "ok") return "inconclusive";
     if (feedback.verdict !== "ok") {
@@ -411,7 +394,7 @@ export class OrchestratorReviews {
       return { result: "sent", commentId };
     } catch (e) {
       // Only a definitive refusal is safe to retry by hand.
-      if (e instanceof GitHubError && [401, 403, 404, 422, 429].includes(e.status)) {
+      if (isGitHubRefusal(e)) {
         this.db.run("DELETE FROM orchestrator_reviews WHERE num=? AND sha=?", [num, sha]);
         return { result: "refused" };
       }

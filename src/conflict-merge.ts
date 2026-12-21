@@ -3,13 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLimiter, mapWithConcurrency } from "./auto-recovery";
 import { inspectConcurrency } from "./batch-limits";
-import { allowed, changesRequested, eligible, sourceScope } from "./candidate";
+import { allowed, changesRequested, sourceScope, writablePR } from "./candidate";
 import type { Conflict, ConflictModels, Family } from "./conflict-model";
 import { blobHash, blobLimit, readBlob } from "./equivalence";
 import type { API } from "./github";
 import { publishCorrection } from "./original-pr";
 import { oid } from "./review-patch";
-import { rejectionLabel } from "./review-report";
 
 export type Target = { repo: string; num: number; sha: string };
 type Entry = {
@@ -53,11 +52,7 @@ async function current(
   if (await changesRequested(api, num)) throw new ConflictError(stale);
   const pr = await api("pulls/" + num);
   if (
-    pr.number !== num ||
-    !eligible(pr, repo, sha) ||
-    pr.merged !== false ||
-    pr.auto_merge ||
-    pr.labels.some(rejectionLabel) ||
+    !writablePR(pr, repo, num, sha) ||
     pr.mergeable !== false ||
     pr.mergeable_state !== "dirty" ||
     !oid.test(pr.base.sha) ||

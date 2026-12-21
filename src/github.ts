@@ -122,6 +122,15 @@ export class GitHubError extends Error {
   }
 }
 
+const refusalStatuses = [401, 403, 404, 422, 429];
+
+export function isGitHubRefusal(error: unknown, extra: readonly number[] = []): boolean {
+  return (
+    error instanceof GitHubError &&
+    (refusalStatuses.includes(error.status) || extra.includes(error.status))
+  );
+}
+
 function repository(repo: Repo, request?: typeof fetch): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;

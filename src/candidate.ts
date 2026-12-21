@@ -4,7 +4,7 @@ import { allowed, type EligibilityStatus, evaluateEligibility, reviewable } from
 import type { API } from "./github";
 import { fullName as name, type Repo } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
-import type { classifyPR } from "./review-report";
+import { type classifyPR, rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
 export { allowed, reviewable };
@@ -31,6 +31,22 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.repo?.full_name === name(r) &&
     p.head.ref.startsWith("stitch/") &&
     p.head.sha === sha
+  );
+}
+export function writablePR(
+  p: any,
+  r: Repo,
+  num: number,
+  sha: string,
+  options?: { strictMerged?: boolean },
+) {
+  const strictMerged = options?.strictMerged ?? true;
+  return (
+    p.number === num &&
+    eligible(p, r, sha) &&
+    (strictMerged ? p.merged === false : !p.merged) &&
+    !p.auto_merge &&
+    !p.labels.some(rejectionLabel)
   );
 }
 

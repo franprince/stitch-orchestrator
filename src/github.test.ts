@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { GitHubError, github, githubCli } from "./github";
+import { GitHubError, github, githubCli, isGitHubRefusal } from "./github";
 import { ownRepo } from "./loop-api";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -128,4 +128,19 @@ test("githubCli maps fullName, pipes JSON body only when present, handles empty 
 
   mockSpawn("", 1);
   await expect(api("pulls?state=open&page=2")).rejects.toThrow("GET pulls gh api failed");
+});
+
+test("isGitHubRefusal matches baseline statuses, optional extras, and rejects non-refusals", () => {
+  for (const status of [401, 403, 404, 422, 429]) {
+    expect(isGitHubRefusal(new GitHubError(status, "PUT", "pulls/1/merge"))).toBeTrue();
+  }
+  for (const status of [400, 405, 409, 500, 502, 503]) {
+    expect(isGitHubRefusal(new GitHubError(status, "PUT", "pulls/1/merge"))).toBeFalse();
+  }
+  expect(isGitHubRefusal(new GitHubError(405, "PUT", "pulls/1/merge"), [405, 409])).toBeTrue();
+  expect(isGitHubRefusal(new GitHubError(409, "PUT", "pulls/1/merge"), [409])).toBeTrue();
+  expect(isGitHubRefusal(new GitHubError(502, "PUT", "pulls/1/merge"), [405, 409])).toBeFalse();
+  expect(isGitHubRefusal(new Error("boom"))).toBeFalse();
+  expect(isGitHubRefusal({ status: 403 })).toBeFalse();
+  expect(isGitHubRefusal(null)).toBeFalse();
 });
