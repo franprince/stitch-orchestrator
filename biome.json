@@ -111,6 +111,7 @@
           "fetchDashboard",
           "fields",
           "githubRepo",
+          "guardControls",
           "healthDetail",
           "icon",
           "isFocusableCandidate",

@@ -27,6 +27,7 @@ type Order = {
 type Settings = { limit: number; revision: number; manualRepos?: string[] };
 const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
+export const LOOP_SYNC_COOLDOWN_MS = 20_000;
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -46,7 +47,9 @@ export class Loops {
   private boards = new Map<string, Snapshot>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
+  private lastManualSync = 0;
   private manualRevision = 0;
+  private syncCycle = 0;
   syncRevision = 0;
   wake = () => {};
   constructor(
@@ -382,7 +385,7 @@ export class Loops {
         solutions: solutions.map((s) => ({ ...s, automatic: notes.get(s.key) })),
       };
     });
-    return { ...inventory, projects };
+    return { ...inventory, projects, syncCycle: this.syncCycle };
   }
 
   // Views describe the worker's choices without sending requests.
@@ -508,6 +511,13 @@ export class Loops {
 
   mutate(form: URLSearchParams) {
     return this.runChange(form, true);
+  }
+
+  requestSync(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): "syncing" | "cooldown" {
+    if (this.lastManualSync > 0 && now - this.lastManualSync < cooldownMs) return "cooldown";
+    this.lastManualSync = now;
+    if (!this.running) this.wake();
+    return "syncing";
   }
 
   private async sync(repo: string) {
@@ -739,6 +749,7 @@ export class Loops {
     if (!this.running)
       this.running = this.run().finally(() => {
         this.running = undefined;
+        this.syncCycle++;
       });
     return this.running;
   }

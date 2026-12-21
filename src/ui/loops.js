@@ -76,6 +76,7 @@ function createLoopPanel() {
     loading,
     error,
     timer,
+    syncPoll = null,
     saving = false;
   let loop = "",
     verdict = "",
@@ -126,6 +127,9 @@ function createLoopPanel() {
       invalidate();
       $("loop-advisor").hidden = $("loop-history").hidden = $("loop-selection").hidden = true;
       $("loop-alerts").replaceChildren();
+    } else if (location.hash !== "#loops") {
+      syncPoll = null;
+      clearTimeout(timer);
     }
     page = 0;
     loop = "";
@@ -142,7 +146,30 @@ function createLoopPanel() {
     generation++;
     board = loading = undefined;
     error = "";
+    syncPoll = null;
     clearTimeout(timer);
+  }
+
+  function updateSyncPoll(fresh) {
+    if (!syncPoll) return;
+    syncPoll.remaining--;
+    const cycleDone =
+      syncPoll.cycle !== null &&
+      typeof fresh?.syncCycle === "number" &&
+      fresh.syncCycle > syncPoll.cycle;
+    let done = cycleDone;
+    if (!done) {
+      const byRepo = new Map((fresh?.projects || []).map((p) => [p.repo, p]));
+      done = true;
+      for (const [repo, prevAt] of syncPoll.baseline) {
+        const current = byRepo.get(repo);
+        if (current && !current.paused && (current.at || 0) <= prevAt) {
+          done = false;
+          break;
+        }
+      }
+    }
+    if (done || syncPoll.remaining <= 0) syncPoll = null;
   }
 
   async function load() {
@@ -161,8 +188,45 @@ function createLoopPanel() {
         if (request !== generation) return;
         board = fresh;
         error = "";
+        updateSyncPoll(fresh);
       } catch {
         if (request !== generation) return;
+        syncPoll = null;
+        error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
+      } finally {
+        if (request === generation) loading = undefined;
+      }
+    })();
+    return loading;
+  }
+
+  async function sync() {
+    if (saving || !data.loopRepos.length) return;
+    clearTimeout(timer);
+    const request = generation;
+    loading = (async () => {
+      try {
+        const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
+        if (r.reloaded) return;
+        const result = r.data;
+        if (request !== generation) return;
+        board = result.board;
+        error = "";
+        const active = (board?.projects || []).filter((p) => selectedRepo(p) && !p.paused);
+        if (result.result === "syncing" && active.length) {
+          syncPoll = {
+            cycle: typeof board?.syncCycle === "number" ? board.syncCycle : null,
+            baseline: new Map(active.map((p) => [p.repo, p.at || 0])),
+            remaining: 15,
+          };
+        } else if (result.result === "cooldown") {
+          notice(
+            "Ya se solicitó una sincronización hace unos segundos. Mostrando los últimos datos disponibles.",
+          );
+        }
+      } catch {
+        if (request !== generation) return;
+        syncPoll = null;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
       } finally {
         if (request === generation) loading = undefined;
@@ -173,36 +237,122 @@ function createLoopPanel() {
 
   function submitForm(action, confirm, fields, label) {
     const form = el("form", "loop-form");
-    const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
+    const isCurrent = () => form.isConnected && $("detail").open;
+    let modalState = "idle";
+    let baseLabel = label;
+    const setState = (next) => {
+      modalState = next;
+      form.dataset.state = next;
+    };
+    setState("idle");
+    const cancel = button(
+      "btn",
+      "Cancelar",
+      () => {
+        if (saving) return;
+        $("detail").close();
+      },
+      "Cancelar",
+    );
     cancel.type = "button";
     const send = el("button", "btn primary", label);
+    const recovery = button(
+      "btn primary loop-recovery",
+      "",
+      () => {
+        if (saving) return;
+        $("detail").close();
+        void refresh();
+      },
+      "",
+    );
+    recovery.type = "button";
+    recovery.hidden = true;
     const feedback = el("p", "loop-error");
     feedback.setAttribute("role", "alert");
+    const actions = div("dialog-actions flex", cancel, send, recovery);
+    const footer = div("loop-modal-footer", feedback, actions);
     const rev = board.revision;
-    form.append(...fields, feedback, div("dialog-actions flex", cancel, send));
+    form.setSubmitLabel = (next) => {
+      baseLabel = next;
+      if (modalState === "idle") send.textContent = next;
+    };
+    form.append(...fields, footer);
+
+    function enterRecovery(nextState, message, actionLabel) {
+      setState(nextState);
+      feedback.textContent = message;
+      send.textContent = baseLabel;
+      send.disabled = true;
+      cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar");
+      cancel.disabled = false;
+      recovery.textContent = actionLabel;
+      recovery.setAttribute("aria-label", actionLabel);
+      recovery.hidden = false;
+      recovery.disabled = false;
+      if (isCurrent()) recovery.focus?.({ preventScroll: true });
+    }
+
     form.onsubmit = async (e) => {
       e.preventDefault();
-      if (saving || loading) return;
-      saving = send.disabled = true;
+      if (saving || modalState !== "idle" || !isCurrent()) return;
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
       body.set("revision", rev);
       if (confirm !== null) body.set("confirm", confirm);
+      saving = true;
+      feedback.textContent = "";
+      const guard = guardControls(form.querySelectorAll("button,select,input,textarea"));
       try {
+        if (loading) {
+          setState("waiting_sync");
+          send.textContent = "Esperando sincronización…";
+          await loading;
+          if (!isCurrent()) {
+            guard.release();
+            setState("idle");
+            send.textContent = baseLabel;
+            return;
+          }
+          if (error || !board) {
+            enterRecovery(
+              "error",
+              error ||
+                "No se pudo sincronizar el panel. Comprobá el estado antes de volver a enviar.",
+              "Comprobar estado",
+            );
+            return;
+          }
+          if (board.revision !== rev) {
+            enterRecovery(
+              "stale",
+              "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
+              "Actualizar panel",
+            );
+            return;
+          }
+        }
+        setState("submitting");
+        send.textContent = "Enviando…";
         const r = await postForm("/dashboard/loops", body, {
           timeoutMs: 15000,
           staleStatuses: [400, 409],
         });
         if (r.reloaded) return;
         if (r.stale) {
-          feedback.textContent =
-            "Cambió la selección o la configuración. Cerrá esta ventana y actualizá el panel.";
+          enterRecovery(
+            "stale",
+            "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
+            "Actualizar panel",
+          );
+          if (!isCurrent()) notice(feedback.textContent, true);
           return;
         }
         const result = r.data;
         board = result.board;
         picks.clear();
-        if (form.isConnected) $("detail").close();
+        if (isCurrent()) $("detail").close();
         if (action === "start") {
           tab = 1;
           page = 0;
@@ -218,9 +368,12 @@ function createLoopPanel() {
         );
         if (location.hash === "#loops") display();
       } catch {
-        feedback.textContent =
-          "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a enviar.";
-        notice(feedback.textContent, true);
+        enterRecovery(
+          "error",
+          "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a enviar.",
+          "Comprobar estado",
+        );
+        if (!isCurrent()) notice(feedback.textContent, true);
       } finally {
         saving = false;
       }
@@ -246,6 +399,7 @@ function createLoopPanel() {
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
 
     function updateModal() {
+      if (saving) return;
       const count = entries.length;
       if (!count) {
         $("detail").close();
@@ -259,9 +413,7 @@ function createLoopPanel() {
           ? $("detail-content").children[0]
           : $("detail-title");
       if (heading) heading.textContent = nextTitle;
-      const actions = form?.children[form.children.length - 1];
-      const send = actions?.children[1];
-      if (send) send.textContent = nextTitle;
+      form?.setSubmitLabel?.(nextTitle);
       let rejectCount = 0;
       let reviewCount = 0;
       let staleCount = 0;
@@ -333,6 +485,7 @@ function createLoopPanel() {
     }
 
     function removeEntries(predicate) {
+      if (saving) return;
       let removed = false;
       for (let i = entries.length - 1; i >= 0; i--) {
         if (!predicate(entries[i])) continue;
@@ -400,6 +553,7 @@ function createLoopPanel() {
       const card = div("loop-choice", header, select, meta, summary, advice, links);
       entry.card = card;
       select.onchange = () => {
+        if (saving) return;
         const s = options[select.selectedIndex] || selected;
         entry.current = s;
         summary.textContent = s.summary;
@@ -817,17 +971,22 @@ function createLoopPanel() {
       }
       const projects = board.projects.filter(selectedRepo);
       const activeProjects = projects.filter((p) => !p.paused);
+      const pausedCount = projects.length - activeProjects.length;
       const hasGithubMeta = activeProjects.some(
         (p) => p.githubAt !== undefined || p.githubStale !== undefined || p.githubError,
       );
       const githubIssue = (p) => !p.paused && !!(p.githubStale || p.githubError);
-      const at = Math.min(...projects.map((p) => p.at));
+      const at = activeProjects.length ? Math.min(...activeProjects.map((p) => p.at)) : 0;
       let stamp = !projects.length
         ? "Loops desactivados"
-        : at
-          ? "Stitch actualizado " + ago(at)
-          : "Esperando sincronización";
-      if (projects.length && hasGithubMeta) {
+        : !activeProjects.length
+          ? "Loops en pausa"
+          : syncPoll
+            ? "Sincronizando Stitch…"
+            : at
+              ? "Stitch actualizado " + ago(at)
+              : "Esperando sincronización";
+      if (activeProjects.length && hasGithubMeta) {
         const githubAt = Math.min(...activeProjects.map((p) => p.githubAt || 0));
         const githubNote = activeProjects.some((p) => p.githubError)
           ? "GitHub con error"
@@ -840,10 +999,13 @@ function createLoopPanel() {
               : "";
         if (githubNote) stamp += " · " + githubNote;
       }
+      if (activeProjects.length && pausedCount) {
+        stamp += " · " + pausedCount + " en pausa";
+      }
       $("stamp").textContent = stamp;
       $("refresh").classList.toggle(
         "stale-sync",
-        !!error || projects.some((p) => p.error || githubIssue(p)),
+        !!error || activeProjects.some((p) => p.error || githubIssue(p)),
       );
       const queued = board.projects.reduce(
         (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
@@ -922,7 +1084,7 @@ function createLoopPanel() {
         }
       }
       const pending = projects.some((p) => !p.at && !p.error && !p.paused);
-      if (pending) {
+      if (pending || syncPoll) {
         clearTimeout(timer);
         timer = setTimeout(() => {
           if (location.hash === "#loops" && !document.hidden) void refresh();
@@ -1111,7 +1273,7 @@ function createLoopPanel() {
     page++;
     display();
   };
-  return { display, load, reset, invalidate };
+  return { display, load, sync, reset, invalidate };
 }
 
 globalThis.createLoopPanel = createLoopPanel;
