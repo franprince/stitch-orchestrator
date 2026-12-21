@@ -3,7 +3,7 @@ import type { Row } from "./metrics";
 
 type Pull = Row & { integrated: boolean };
 
-type LoopAdvice = {
+export type LoopAdvice = {
   verdict: "suggest" | "review" | "reject" | "stale";
   reason: string;
   pr?: number;
