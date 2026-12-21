@@ -2216,6 +2216,38 @@ dialog .pink {
   padding: 0;
   border-top: 0;
 }
+.modal-feedback {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.modal-footer .modal-feedback {
+  margin: 0 0 12px;
+}
+.modal-feedback:has(.modal-status:empty):has(.modal-alert:empty) {
+  display: none;
+}
+.modal-status {
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.modal-status .spinner {
+  color: var(--blue);
+}
+.modal-alert {
+  font-size: 13.5px;
+  line-height: 1.55;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #2e2425;
+  border: 1px solid #664733;
+}
+.modal-status:empty,
+.modal-alert:empty {
+  display: none;
+}
 .footer-hint {
   margin-top: 10px;
   font-size: 12px;
