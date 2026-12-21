@@ -101,7 +101,7 @@ test("mixed, sensitive-to-context or ambiguous changes never get the cheap route
 test("truncated patches, path drift, renames and protected files stop before the CLI", async () => {
   let calls = 0;
   for (const source of [
-    change("src/auth.ts", "a", "b"),
+    change("src/credentials.json", "a", "b"),
     { ...style, item: { ...style.item, lines: 1 } },
     {
       ...style,
