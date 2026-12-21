@@ -749,22 +749,23 @@ test("open-PR lookup uses idx_metrics_repo_open partial index and stays in sync 
   expect(openNums()).toEqual([]);
 });
 
-test("closedKeys checks only requested (repo, num) pairs with zero JSON.parse calls", () => {
+test("loopPRStates checks only requested (repo, num) pairs with zero JSON.parse calls", () => {
   const db = new Database(":memory:");
   const metrics = new Metrics(db);
-  const insert = (r: string, num: number, state: string) =>
+  const insert = (r: string, num: number, state: string, draft = false) =>
     db.run("INSERT INTO metrics VALUES(?,?,?)", [
       r,
       num,
-      JSON.stringify({ repo: r, num, state, updated: new Date(baseTime).toISOString() }),
+      JSON.stringify({ repo: r, num, state, draft, updated: new Date(baseTime).toISOString() }),
     ]);
   insert(repo, 1, "MERGED");
   insert(repo, 2, "CLOSED");
   insert(repo, 3, "OPEN");
+  insert(repo, 4, "OPEN", true);
   insert("spoty-stats", 1, "OPEN");
   insert("spoty-stats", 2, "MERGED");
 
-  expect(metrics.closedKeys([]).size).toBe(0);
+  expect(metrics.loopPRStates([]).size).toBe(0);
 
   let parses = 0;
   const origParse = JSON.parse;
@@ -773,16 +774,23 @@ test("closedKeys checks only requested (repo, num) pairs with zero JSON.parse ca
     return origParse(...args);
   }) as typeof JSON.parse;
   try {
-    const done = metrics.closedKeys([
+    const states = metrics.loopPRStates([
       { repo, num: 1 },
       { repo, num: 1 }, // duplicate target
       { repo, num: 2 },
       { repo, num: 3 },
+      { repo, num: 4 },
       { repo, num: 999 }, // missing PR
       { repo: "spoty-stats", num: 1 },
       { repo: "spoty-stats", num: 2 },
     ]);
-    expect([...done].sort()).toEqual([`${repo}/1`, `${repo}/2`, "spoty-stats/2"]);
+    expect(Object.fromEntries(states)).toEqual({
+      [repo + "/1"]: "closed",
+      [repo + "/2"]: "closed",
+      [repo + "/3"]: "review",
+      "spoty-stats/1": "review",
+      "spoty-stats/2": "closed",
+    });
     expect(parses).toBe(0);
   } finally {
     JSON.parse = origParse;

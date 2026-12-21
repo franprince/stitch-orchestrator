@@ -513,6 +513,17 @@ for (const [i, repo] of loopRepos.entries()) {
   fixtures.set(repo, {
     workspace: repo,
     goals,
+    waiting:
+      repo === ownRepo
+        ? [
+            {
+              id: "pending",
+              title: "El panel recorre todos los lotes en cada actualización",
+              goals: ["1"],
+              updated: now - minute,
+            },
+          ]
+        : [],
     solutions: i
       ? [first]
       : [

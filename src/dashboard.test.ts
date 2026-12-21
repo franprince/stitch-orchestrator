@@ -8,7 +8,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
-import { ownRepo, StitchLoops } from "./loop-api";
+import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
 import { classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
@@ -2804,7 +2804,7 @@ function sampleLoopSolutions() {
 
 async function loopPanel(
   solutions = sampleLoopSolutions(),
-  { initialOffline = false, tasks = [] as any[] } = {},
+  { initialOffline = false, tasks = [] as any[], waiting = [] as WaitingInsight[] } = {},
 ) {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const board = {
@@ -2817,6 +2817,7 @@ async function loopPanel(
         at: Date.now(),
         ready: true,
         tasks,
+        waiting,
         goals: [{ id: "g", title: "Foco" }],
         solutions,
       },
@@ -2857,6 +2858,56 @@ async function loopPanel(
     },
   };
 }
+
+test("Loops counts waiting insights without start controls and keeps review PRs out of history", async () => {
+  const title = "Unbounded scans on batches slow worker and dashboard";
+  const problem = "Five backend modules duplicate bounded concurrency helpers";
+  const waiting = [{ id: "wait", title, goals: ["g"], updated: 42 }];
+  const tasks = [
+    {
+      id: "done",
+      title: "Extract shared concurrency utility",
+      problem,
+      goals: ["g"],
+      insights: ["health"],
+      state: "COMPLETED",
+      updated: 12,
+      pr: 85,
+      readyForReview: true,
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(sampleLoopSolutions(), { waiting, tasks });
+  const list = () => nodes(get("loop-list"));
+  expect(get("loop-count").textContent).toBe("3 sugerencias");
+  expect(get("loop-select").children[1].children[0].text).toBe("Foco (3)");
+  expect(list().filter((n) => n.type === "checkbox")).toHaveLength(2);
+  nodes(get("loop-advisor"))
+    .find((n) => n.dataset?.focusKey === "loop-verdict:waiting")
+    .click();
+  expect(get("loop-count").textContent).toBe("1 sugerencia");
+  expect(text(get("loop-list"))).toContain(title);
+  expect(text(get("loop-list"))).not.toContain("Iniciar");
+  expect(get("loop-selection").hidden).toBeTrue();
+  expect(list().some((n) => n.type === "checkbox")).toBeFalse();
+  expect(list().find((n) => n.tagName === "A").href).toBe(
+    "https://stitch.google.com/loop/franprince/" + repo + "/loops/g/insights/wait",
+  );
+  list()
+    .find((n) => n.className === "loop-name")
+    .click();
+  expect(text(get("detail-content"))).toContain("Todavía no hay una solución disponible");
+  get("loop-tabs").children[2].click();
+  expect(get("loop-metric").textContent).toBe("PRs por revisar");
+  expect(get("loop-select").children[1].children[0].text).toBe("Foco (1)");
+  expect(text(get("loop-list"))).toContain(problem);
+  expect(list().find((n) => n.tagName === "A").href).toEndWith("/pull/85");
+  get("loop-search").value = "shared concurrency";
+  get("loop-search").oninput();
+  expect(text(get("loop-list"))).toContain(problem);
+  get("loop-search-clear").click();
+  get("loop-tabs").children[3].click();
+  expect(get("loop-count").textContent).toBe("0 tareas");
+});
 
 test("Loops highlights the suggested alternative and explains the user's choice before starting", async () => {
   const { get, nodes, text } = await loopPanel();
@@ -5343,7 +5394,7 @@ test("Loops sidebar and tab buttons omit aria-label so counts remain in computed
     expect(btn.getAttribute("aria-label")).toBeNull();
   }
   const tabButtons = nodes(get("loop-tabs")).filter((n) => n.tagName === "BUTTON");
-  expect(tabButtons).toHaveLength(3);
+  expect(tabButtons).toHaveLength(4);
   for (const btn of tabButtons) {
     expect(btn.getAttribute("aria-label")).toBeNull();
   }
@@ -5459,7 +5510,7 @@ test("Loops sidebar, mobile selector, and metric caption stay synced with active
   expect(selectOptions()).toEqual(["Todos los loops (2)", "Loop A (0)", "Loop B (2)"]);
 
   // Historial: non-archived terminal tasks
-  get("loop-tabs").children[2].click();
+  get("loop-tabs").children[3].click();
   expect(get("loop-metric").textContent).toBe("Tareas en historial");
   expect(sidebarRows()).toEqual(["Todos los loops 1", "Loop A 0", "Loop B 1"]);
   expect(selectOptions()).toEqual(["Todos los loops (1)", "Loop A (0)", "Loop B (1)"]);
@@ -5652,7 +5703,7 @@ test("switching loops preserves tab, search, archive, and verdict, resets page, 
   expect(get("loop-count").textContent).toBe("9 tareas");
 
   // 3. Historial + Archivadas via mobile #loop-select: preserve tab, archive, and search
-  get("loop-tabs").children[2].click();
+  get("loop-tabs").children[3].click();
   nodes(get("loop-history"))
     .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"))
     .click();
@@ -5662,7 +5713,7 @@ test("switching loops preserves tab, search, archive, and verdict, resets page, 
 
   get("loop-select").value = repo + "/g2";
   get("loop-select").onchange({ target: get("loop-select") });
-  expect(get("loop-tabs").children[2].getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-tabs").children[3].getAttribute("aria-pressed")).toBe("true");
   expect(get("loop-metric").textContent).toBe("Tareas archivadas");
   expect(get("loop-search").value).toBe("Archivada");
   expect(get("loop-count").textContent).toBe("1 tarea");
@@ -9571,7 +9622,7 @@ test("Loops confirm, taskDetail, and clean modals pin stale and network alerts i
   m.cancelBtn.click();
 
   // 3. clean() archive modal handles network error without writing solely to occluded #notice.
-  get("loop-tabs").children[2].click();
+  get("loop-tabs").children[3].click();
   nodes(get("loop-history"))
     .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivar (1)"))
     .click();
@@ -9792,10 +9843,10 @@ test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups,
   expect(h.document.activeElement.isConnected).toBeTrue();
 
   // 5. Tab switch and history toggle preserve focus
-  const historyTab = nodes(get("loop-tabs")).find((n) => n.dataset?.focusKey === "loop-tab:2");
+  const historyTab = nodes(get("loop-tabs")).find((n) => n.dataset?.focusKey === "loop-tab:3");
   historyTab.focus();
   historyTab.click();
-  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-tab:2");
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-tab:3");
 
   const historyToggle = nodes(get("loop-history")).find(
     (n) => n.dataset?.focusKey === "loop-history-toggle",
@@ -11229,4 +11280,299 @@ test("PR table and detail modal show manual fallback controls and copy for hande
   expect(transientDetail).not.toContain("El merge requiere tu confirmación.");
   expect(transientDetail).not.toContain("Pedir a Codex");
   expect(transientDetail).not.toContain("Mergear");
+});
+
+test("Service Status expands invalid collapsed quota groups, preserves edits via modalMutation, focuses Cancelar on pause, and renders Próximo cupo once", async () => {
+  const walk = (node: any, visit: (el: any) => void) => {
+    if (!node || typeof node !== "object") return;
+    visit(node);
+    for (const child of node.children ?? []) walk(child, visit);
+  };
+  const findAll = (root: any, pred: (el: any) => boolean) => {
+    const out: any[] = [];
+    walk(root, (el) => {
+      if (pred(el)) out.push(el);
+    });
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  class SubmitterFormData {
+    private entries: [string, string][];
+    constructor(form: any, submitter?: any) {
+      const out: [string, string][] = [];
+      const visit = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          out.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) visit(child);
+      };
+      visit(form);
+      if (submitter?.name) out.push([submitter.name, String(submitter.value ?? "")]);
+      this.entries = out;
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  let fetchCalls = 0;
+  let fetchHandler: (url: string, init?: any) => Promise<Response> = async () =>
+    Response.json({ result: "save" });
+
+  const snap = sampleSnapshot({
+    csrf: "csrf-initial",
+    stopped: [],
+    quota: {
+      limit: 10,
+      used: 2,
+      remaining: 8,
+      paused: false,
+      revision: 3,
+      caps: { [repo]: 4 },
+      counts: { [repo]: 2 },
+      activeRepos: [],
+      nextAt: Date.now() + 3600_000,
+      busySeconds: 30,
+      idleSeconds: 120,
+      singleMinutes: 60,
+      batchSize: 5,
+      parallelBatches: 4,
+      ranges: {
+        busySeconds: [5, 300],
+        idleSeconds: [10, 600],
+        singleMinutes: [0, 1440],
+        batchSize: [1, 10],
+        parallelBatches: [1, 8],
+        loopLimit: [1, 20],
+      },
+    },
+  });
+
+  const h = createPanelHarness(snap, {
+    manualTimers: true,
+    formData: SubmitterFormData,
+    fetchImpl: async (url, init) => {
+      fetchCalls++;
+      return fetchHandler(url, init);
+    },
+  });
+  // Mirror real DOM containment so $("detail").contains(form) is true.
+  const detailEl = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detailEl.append(detailContent);
+  const noticeEl = h.document.getElementById("notice");
+  noticeEl.hidden = true;
+
+  // Open Service Status on the Limits tab.
+  h.elements.get("loop-settings").onclick({ type: "click" });
+  expect(detailEl.open).toBeTrue();
+
+  // 1. Single "Próximo cupo" notice in Limits tab when data.quota.nextAt is present.
+  const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
+  const nextQuotaNotices = findAll(
+    limitsPanel,
+    (el) => el.tagName === "P" && textOf(el).includes("Próximo cupo"),
+  );
+  expect(nextQuotaNotices).toHaveLength(1);
+
+  // 2. Clicking "Pausar" in pauseControls focuses "Cancelar", not "Confirmar pausa".
+  const pausePanel = findAll(detailContent, (el) => el.id === "service-panel-pause")[0];
+  const pauseForm = findAll(pausePanel, (el) => el.tagName === "FORM")[0];
+  const pauseTrigger = findAll(
+    pauseForm,
+    (el) =>
+      el.tagName === "BUTTON" && el.getAttribute("aria-label") === "Pausar Orquestador completo",
+  )[0];
+  const cancelBtn = findAll(
+    pauseForm,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Cancelar",
+  )[0];
+  const confirmBtn = findAll(
+    pauseForm,
+    (el) =>
+      el.tagName === "BUTTON" &&
+      el.getAttribute("aria-label") === "Confirmar pausa de Orquestador completo",
+  )[0];
+  expect(pauseTrigger).toBeDefined();
+  expect(cancelBtn).toBeDefined();
+  expect(confirmBtn).toBeDefined();
+  pauseTrigger.onclick();
+  expect(h.document.activeElement).toBe(cancelBtn);
+  expect(h.document.activeElement).not.toBe(confirmBtn);
+  cancelBtn.onclick();
+
+  // 3. Collapsed quota validation expands <details class="settings-group">, focuses invalid input, and blocks fetch.
+  const reviewForm = findAll(limitsPanel, (el) => el.tagName === "FORM")[0];
+  expect(reviewForm.noValidate).toBeTrue();
+  const quotaGroup = findAll(
+    reviewForm,
+    (el) => el.tagName === "DETAILS" && String(el.className).includes("settings-group"),
+  )[0];
+  expect(quotaGroup.open).toBeFalse();
+  const limitInput = reviewForm.elements.limit;
+  const capInput = reviewForm.elements["cap." + repo];
+  const reviewSubmit = findAll(
+    reviewForm,
+    (el) => el.tagName === "BUTTON" && el.type === "submit",
+  )[0];
+  let reportedInvalid = 0;
+  limitInput.validity = { valid: false };
+  limitInput.value = "0";
+  limitInput.reportValidity = () => {
+    reportedInvalid++;
+    return false;
+  };
+  reviewForm.checkValidity = () => false;
+  reviewForm.onsubmit({ preventDefault() {}, submitter: reviewSubmit });
+  expect(quotaGroup.open).toBeTrue();
+  expect(h.document.activeElement).toBe(limitInput);
+  expect(reportedInvalid).toBe(1);
+  expect(fetchCalls).toBe(0);
+
+  // Also verify collapsed cap.* input expands and receives focus.
+  quotaGroup.open = false;
+  limitInput.validity = { valid: true };
+  limitInput.value = "15";
+  capInput.validity = { valid: false };
+  capInput.value = "-1";
+  let reportedCap = 0;
+  capInput.reportValidity = () => {
+    reportedCap++;
+    return false;
+  };
+  reviewForm.onsubmit({ preventDefault() {}, submitter: reviewSubmit });
+  expect(quotaGroup.open).toBeTrue();
+  expect(h.document.activeElement).toBe(capInput);
+  expect(reportedCap).toBe(1);
+  expect(fetchCalls).toBe(0);
+
+  // Restore validity for submission tests and mirror action attribute.
+  capInput.validity = { valid: true };
+  capInput.value = "7";
+  reviewForm.elements.busySeconds.value = "45";
+  reviewForm.checkValidity = () => true;
+  reviewForm.setAttribute("action", "/dashboard/worker");
+
+  const reviewAlert = findAll(reviewForm, (el) => el.getAttribute("role") === "alert")[0];
+  expect(reviewAlert).toBeDefined();
+
+  // 4. Network error shows one alert inside #detail, leaves #notice hidden, preserves typed fields.
+  fetchHandler = async () => {
+    throw new Error("offline");
+  };
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("No se pudo enviar la solicitud");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements["cap." + repo].value).toBe("7");
+  expect(reviewForm.elements.busySeconds.value).toBe("45");
+  expect(findAll(detailContent, (el) => el.tagName === "FORM")[0]).toBe(reviewForm);
+
+  // 5. Server error (500) shows one alert inside #detail, leaves #notice hidden, preserves typed fields.
+  fetchHandler = async () => Response.json({ error: "Error interno del worker." }, { status: 500 });
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("Error interno del worker.");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements["cap." + repo].value).toBe("7");
+  expect(reviewForm.elements.busySeconds.value).toBe("45");
+
+  // 6. Stale response (409) calls modalMutation.setStale without rebuilding #detail-content or touching #notice.
+  fetchHandler = async () =>
+    Response.json(
+      { result: "stale", snapshot: { ...snap, csrf: "csrf-after-stale" } },
+      { status: 409 },
+    );
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("La configuración cambió en otra pestaña");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements.csrf.value).toBe("csrf-after-stale");
+  expect(
+    findAll(reviewForm, (el) => el.tagName === "BUTTON" && textOf(el) === "Actualizar panel"),
+  ).toHaveLength(1);
+
+  // 7. csrf_mismatch updates hidden csrf input in place, preserves edits, leaves #notice hidden, and retry succeeds.
+  const postedCsrfs: string[] = [];
+  fetchHandler = async (url, init) => {
+    if (url === "/dashboard/data") {
+      return Response.json({ ...snap, csrf: "csrf-rotated" });
+    }
+    const body = init?.body as URLSearchParams | undefined;
+    const sentCsrf = body?.get("csrf") ?? "";
+    postedCsrfs.push(sentCsrf);
+    if (sentCsrf !== "csrf-rotated") {
+      return Response.json({ error: "La sesión cambió.", code: "csrf_mismatch" }, { status: 403 });
+    }
+    return Response.json({
+      result: "save",
+      snapshot: {
+        ...snap,
+        csrf: "csrf-saved",
+        quota: {
+          ...snap.quota,
+          limit: 15,
+          revision: 4,
+        },
+      },
+    });
+  };
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("La sesión se actualizó");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.csrf.value).toBe("csrf-rotated");
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements["cap." + repo].value).toBe("7");
+
+  // Retrying immediately uses the rotated CSRF and rebuilds #detail-content with success feedback on the active Limits tab.
+  // Re-attach querySelector for active tab detection in healthDetail.
+  detailContent.querySelector = (sel: string) =>
+    sel === '.service-tab[aria-selected="true"]'
+      ? (findAll(
+          detailContent,
+          (el) =>
+            String(el.className).includes("service-tab") &&
+            el.getAttribute("aria-selected") === "true",
+        )[0] ?? null)
+      : null;
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(postedCsrfs).toEqual(["csrf-after-stale", "csrf-rotated"]);
+  expect(h.api.getData().quota.limit).toBe(15);
+  expect(
+    findAll(detailContent, (el) => el.id === "service-tab-limits")[0].getAttribute("aria-selected"),
+  ).toBe("true");
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(1);
+  expect(textOf(findAll(detailContent, (el) => el.role === "status")[0])).toContain(
+    "Configuración guardada",
+  );
+
+  // 8. pauseControls also uses modalMutation in place on error without touching #notice.
+  noticeEl.hidden = true;
+  const freshPausePanel = findAll(detailContent, (el) => el.id === "service-panel-pause")[0];
+  const freshPauseForm = findAll(freshPausePanel, (el) => el.tagName === "FORM")[0];
+  freshPauseForm.setAttribute("action", "/dashboard/worker");
+  const pauseAlert = findAll(freshPauseForm, (el) => el.getAttribute("role") === "alert")[0];
+  const freshConfirmBtn = findAll(
+    freshPauseForm,
+    (el) =>
+      el.tagName === "BUTTON" &&
+      el.getAttribute("aria-label") === "Confirmar pausa de Orquestador completo",
+  )[0];
+  freshPauseForm.elements.action.value = "stop";
+  fetchHandler = async () => {
+    throw new Error("network down");
+  };
+  await h.api.submitMutation(freshPauseForm, freshConfirmBtn, "worker");
+  expect(textOf(pauseAlert)).toContain("No se pudo enviar la solicitud");
+  expect(noticeEl.hidden).toBeTrue();
 });
