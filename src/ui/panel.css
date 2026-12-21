@@ -1767,6 +1767,17 @@ dialog a .icon {
   margin-top: 16px;
   border-bottom: 1px solid var(--line);
 }
+.pause-controls .modal-feedback {
+  margin: 0 0 12px;
+}
+.pause-feedback-actions {
+  margin-bottom: 12px;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.pause-feedback-actions:empty {
+  display: none;
+}
 .pause-item {
   padding: 12px 0;
   border-top: 1px solid var(--line);
@@ -2019,9 +2030,17 @@ dialog .settings-note {
 .review-controls .limit-hint:not(.orange) {
   color: var(--green);
 }
+.review-controls .modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin: 16px calc(var(--dialog-pad-x, 28px) * -1) 0;
+  padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
 .review-controls .dialog-actions {
   flex-wrap: wrap;
-  margin-top: 16px;
   gap: 8px;
 }
 @media (max-width: 620px) {
