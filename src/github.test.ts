@@ -129,3 +129,64 @@ test("githubCli maps fullName, pipes JSON body only when present, handles empty 
   mockSpawn("", 1);
   await expect(api("pulls?state=open&page=2")).rejects.toThrow("GET pulls gh api failed");
 });
+
+test("GitHub revalidates GETs, keeps responses isolated and never falls back on an error", async () => {
+  process.env.GITHUB_TOKEN = "conditional-test";
+  const checks: (string | null)[] = [];
+  const replies = [
+    Response.json({ number: 7 }, { headers: { etag: '"v1"' } }),
+    new Response(null, { status: 304 }),
+    new Response(null, { status: 403 }),
+    Response.json({ number: 8 }, { headers: { etag: '"v2"' } }),
+    Response.json({ ok: true }),
+    Response.json({ number: 9 }),
+  ];
+  spies.push(
+    spyOn(globalThis, "fetch").mockImplementation((async (_url, init) => {
+      checks.push(new Headers(init?.headers).get("if-none-match"));
+      return replies.shift()!;
+    }) as typeof fetch),
+  );
+  const api = github("brave-video-downloader");
+  const first = await api("pulls/7");
+  first.number = 99;
+  expect((await api("pulls/7")).number).toBe(7);
+  await expect(api("pulls/7")).rejects.toThrow("HTTP 403");
+  expect((await api("pulls/7")).number).toBe(8);
+  await api("pulls/7", "PATCH", { draft: false });
+  process.env.GITHUB_TOKEN = "different-test";
+  await api("pulls/7");
+  expect(checks).toEqual([null, '"v1"', '"v1"', '"v1"', null, null]);
+});
+
+test("an exhausted REST quota suspends requests across repos until GitHub's reset", async () => {
+  process.env.GITHUB_TOKEN = "rate-test";
+  let now = 1_800_000_000_000;
+  spies.push(spyOn(Date, "now").mockImplementation(() => now));
+  let requests = 0;
+  spies.push(
+    spyOn(globalThis, "fetch").mockImplementation((async (_url) => {
+      requests++;
+      if (requests === 1)
+        return new Response(null, {
+          status: 403,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now / 1000 + 180) },
+        });
+      if (requests === 2)
+        return new Response(null, { status: 429, headers: { "retry-after": "20" } });
+      return Response.json({ ok: true });
+    }) as typeof fetch),
+  );
+  const first = github("brave-video-downloader");
+  const other = github("spoty-stats");
+  await expect(first("pulls/1")).rejects.toThrow("HTTP 403");
+  now += 120000;
+  await expect(other("pulls/2")).rejects.toThrow("HTTP 429");
+  expect(requests).toBe(1);
+  now += 62000;
+  await expect(other("pulls/2")).rejects.toThrow("HTTP 429");
+  await expect(first("pulls/1")).rejects.toThrow("HTTP 429");
+  expect(requests).toBe(2);
+  now += 22000;
+  expect(await first("pulls/1")).toEqual({ ok: true });
+});
