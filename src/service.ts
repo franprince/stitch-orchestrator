@@ -80,15 +80,17 @@ if (cmd === "release") {
       undefined,
       (repos) => worker.listForRepos(repos),
       {
-        repos: configured ? batches : [],
+        get repos() {
+          return configured ? [...batches, ownRepo] : [];
+        },
         env: process.env,
         ready: (repo) => {
           const controls = worker.controls.read();
           return (
             !controls.paused &&
             controls.caps[repo] !== 0 &&
-            routinesReady(repo, process.env) &&
-            worker.selectors.configured(repo)
+            (repo === ownRepo ||
+              (routinesReady(repo, process.env) && worker.selectors.configured(repo)))
           );
         },
       },
@@ -155,7 +157,7 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
-    // The orchestrator accepts explicit Codex mentions only, never batches.
+    // Loop PRs for the orchestrator use the dedicated review client, never batches.
     void panel.metrics.poll(panel.scopes, stopped);
     void releases.loadHistory(releaseRepos);
   }
@@ -198,6 +200,7 @@ if (cmd === "release") {
       } else if (worker.controls.stopped("*")) {
         console.log("Worker tick skipped: global pause active");
       } else {
+        void panel.advanceLoopPRs().catch(() => console.warn("Loop PR review unavailable"));
         await releases.tick(releaseRepos);
         const current = releases.listActive();
         const releasePending = current.some(

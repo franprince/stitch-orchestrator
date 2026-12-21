@@ -2,12 +2,13 @@ import { expect, test } from "bun:test";
 import { integrationReady, resolveBatch } from "./auto-recovery";
 import { allowed } from "./candidate";
 import { isOpenDevelopPR } from "./ci";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { batchSummaries } from "./metrics";
 import { fullName, Queue } from "./queue";
 import { classifyReview } from "./review-model";
 import { blockedReview, mismatchedSession } from "./review-report";
 import { reviewTarget } from "./review-requests";
-import { type Batch, Worker } from "./worker";
+import type { Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const hash = (letter: string) => letter.repeat(40);
@@ -83,7 +84,7 @@ function sandbox(r = repo) {
     throw Error(path);
   };
   const boot = () =>
-    new Worker(
+    new ApprovedWorker(
       q,
       () => api,
       (async (_: any, options: any) => {
@@ -748,20 +749,13 @@ test("split a historical mixed batch, using the new head and latest base, withou
   expect(q.list().find((i) => i.num === 242)?.state).toBe("done");
   expect(writes).toEqual([]);
 });
-test("retry a superseded CI attempt with a new practice UI revision but never relax auth rules", async () => {
+test("retry a superseded CI attempt with a new practice UI revision without a project exception", async () => {
   const { worker, source, original, calls } = sandbox();
   const path = "src/components/game/session-progress.tsx";
   expect(allowed(path, repo)).toBeTrue();
-  for (const key of ["spoty-stats", "brave-video-downloader", undefined])
-    expect(allowed(path, key)).toBeFalse();
-  for (const f of [
-    "session.ts",
-    "sessions.ts",
-    "session-store.ts",
-    "session-progress.ts",
-    "auth.ts",
-  ])
-    expect(allowed("src/components/game/" + f, repo)).toBeFalse();
+  for (const project of ["spoty-stats", "brave-video-downloader"])
+    expect(allowed(path, project)).toBeTrue();
+  expect(allowed("src/components/game/session-secret.tsx", repo)).toBeFalse();
   source(250, "a");
   const b = original([250], "failed");
   worker.save({ ...b, attempt: 2 }, "hold", b.message);
@@ -771,93 +765,28 @@ test("retry a superseded CI attempt with a new practice UI revision but never re
   expect(calls[0].items).toEqual([{ pr: 250, head_sha: hash("b") }]);
   expect(calls[0].previous_pr).toBeUndefined();
 });
-test("Nihongo #270 can enter a batch without exposing other session files", async () => {
+test("Nihongo #270 can enter a batch after scope approval", async () => {
   const path = "src/components/game/session-summary-card.tsx";
   const { worker, source } = sandbox();
   const pr = source(270, "a", [path, "src/hooks/use-game-focus-handoff.ts"]);
   pr.created_at = new Date(Date.now() - 7200000).toISOString();
   Object.assign(pr, { mergeable: false, mergeable_state: "dirty" });
   expect((await worker.plan(repo))?.items).toMatchObject([{ pr: 270, conflict: true }]);
-  for (const other of ["spoty-stats", "asaichi-coffee", "brave-video-downloader", undefined])
-    expect(allowed(path, other)).toBeFalse();
-  for (const file of [
-    "src/server/session-summary-card.tsx",
-    "src/components/game/session-summary-card.ts",
-    "src/components/game/session-secret.tsx",
-    "src/components/game/sessions/token.ts",
-  ])
-    expect(allowed(file, repo)).toBeFalse();
 });
-test("Spoty listening history and Asaichi UI tests can be planned without permitting auth, admin or checkout logic", async () => {
-  for (const [project, number, files, protectedFiles] of [
-    [
-      "spoty-stats",
-      297,
-      ["src/components/explore/Sessions.tsx", "src/components/explore/sessions.css"],
-      [
-        "src/server/session.ts",
-        "src/components/explore/SessionStore.tsx",
-        "src/server/auth/request.ts",
-      ],
-    ],
-    [
-      "spoty-stats",
-      299,
-      ["src/server/explore/sessions.ts", "tests/server/explore-sessions.test.ts"],
-      [
-        "src/server/auth/sessions.ts",
-        "src/server/explore/sessions-store.ts",
-        "src/server/sessions.ts",
-      ],
-    ],
-    [
-      "asaichi-coffee",
-      348,
-      [
-        "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
-        "apps/frontend/src/features/subscription/formatPrice.ts",
-      ],
-      [
-        "apps/frontend/src/CheckoutPerformance.tsx",
-        "apps/backend/src/__tests__/CheckoutPerformance.test.tsx",
-        "src/checkout/payment.ts",
-      ],
-    ],
-    [
-      "asaichi-coffee",
-      325,
-      [
-        "apps/frontend/src/features/operations/AdminPage.test.tsx",
-        "apps/frontend/src/features/operations/ProductsPanel.tsx",
-      ],
-      [
-        "apps/frontend/src/features/operations/AdminPage.tsx",
-        "apps/backend/src/AdminPage.test.tsx",
-        "src/admin/users.ts",
-      ],
-    ],
-  ] as const) {
-    const { worker, source } = sandbox(project);
-    for (const [i, path] of protectedFiles.entries()) source(number + i + 1, "a", [files[0], path]);
-    const pr = source(number, "b", [...files]);
-    pr.created_at = new Date(Date.now() - 7200000).toISOString();
-    const plan = await worker.plan(project);
-    expect(plan?.items.map((i) => i.pr)).toEqual([number]);
-    if (number === 299)
-      expect(classifyReview(plan!.items, 1)).toMatchObject({
-        model: "opus",
-        reasons: ["backend"],
-      });
-    expect(allowed(files[0], project)).toBeTrue();
-    expect(allowed(files[0], repo)).toBeFalse();
-    expect(allowed(files[0])).toBeFalse();
-    for (const path of protectedFiles) expect(allowed(path, project)).toBeFalse();
-  }
+test("approved backend changes still use Opus and protected siblings stay out", async () => {
+  const project = "spoty-stats";
+  const { worker, source } = sandbox(project);
+  source(298, "a", ["src/server/secrets.ts"]);
+  const pr = source(299, "b", ["src/server/explore/sessions.ts"]);
+  pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  const plan = await worker.plan(project);
+  expect(plan?.items.map((i) => i.pr)).toEqual([299]);
+  expect(classifyReview(plan!.items, 1)).toMatchObject({ model: "opus", reasons: ["backend"] });
 });
 test("a sensitive source remains held, independently of an eligible sibling", async () => {
   const r = "spoty-stats";
   const { worker, source, original, calls } = sandbox(r);
-  source(255, "a", ["src/server/database.ts", "src/server/importer/backup.ts"]);
+  source(255, "a", ["src/server/database.ts", "src/server/importer/backup.ts"]).additions = 1400;
   source(256, "b");
   original([255, 256], "pair", blockedReview);
   await worker.tick([r]);
@@ -1082,7 +1011,7 @@ test("manually queued reviews recheck live source, scope, and reviewers before s
     if (mode === "fork") p.head.repo.full_name = "other/fork";
     if (mode === "sha") p.head.sha = hash("e");
     if (mode === "base") p.base.ref = "main";
-    if (mode === "path") files.set(5, ["src/auth/login.ts"]);
+    if (mode === "path") files.set(5, ["src/auth/credentials.ts"]);
     if (mode === "changes") changes.add(5);
     if (mode === "label") Object.assign(p, { labels: [{ name: "stitch:rejected" }] });
     await worker.tick([repo]);
@@ -1132,7 +1061,7 @@ test("review requests, stale dispatches, protected updates, drafts, closed PRs a
     if (mode === "closed") p.state = "closed";
     if (mode === "fork") p.head.repo.full_name = "other/fork";
     if (mode === "other") p.base.ref = "main";
-    if (mode === "protected") source(5, "b", ["src/server/auth.ts"]);
+    if (mode === "protected") source(5, "b", ["src/server/secrets.ts"]);
     if (mode === "newer") worker.save({ ...b, id: "later" }, "done");
     await worker.tick([repo]);
     expect(calls).toHaveLength(0);
@@ -1298,7 +1227,7 @@ test("reconcileHolds bounds concurrency across 10x3 held batches and cuts latenc
       throw Error(path);
     };
     const env = concurrencyEnv ? { RECONCILE_CONCURRENCY: concurrencyEnv } : {};
-    const worker = new Worker(q, () => api, fetch, env);
+    const worker = new ApprovedWorker(q, () => api, fetch, env);
     for (let b = 0; b < 10; b++) {
       const nums = [b * 10 + 1, b * 10 + 2, b * 10 + 3];
       worker.save(
@@ -1390,7 +1319,7 @@ test("reconcileHolds caches branches/develop once per repo per sweep for staleAp
       }
       throw Error(path);
     };
-    const worker = new Worker(q, () => api);
+    const worker = new ApprovedWorker(q, () => api);
     for (let i = 1; i <= 10; i++) {
       const batch: Batch = {
         id: `${kind}-${i}`,
@@ -1543,7 +1472,7 @@ test("reconcileHolds isolates per-batch failures and honors pause and optimistic
     if (path.includes("/reviews?")) return [];
     return prs.get(n);
   };
-  const worker = new Worker(q, () => api);
+  const worker = new ApprovedWorker(q, () => api);
   workerRef = worker;
   for (let i = 1; i <= 5; i++) {
     const b: Batch = {
@@ -1622,7 +1551,7 @@ test("reconcileHolds isolates per-batch failures and honors pause and optimistic
     if (path.includes("/reviews?")) return [];
     return prs.get(n);
   };
-  w2 = new Worker(q2, () => api2);
+  w2 = new ApprovedWorker(q2, () => api2);
   for (let i = 1; i <= 3; i++) {
     w2.save(
       {

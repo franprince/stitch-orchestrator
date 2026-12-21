@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Queue, type Repo, targets } from "./queue";
 import { classifyReview, reviewCredentials } from "./review-model";
-import { Worker } from "./worker";
 
 const item = { paths: ["src/button.tsx"], lines: 10, pr: 1, head_sha: "one" };
 test("classify combined changes and elevate uncertainty and retries", () => {
@@ -42,7 +42,7 @@ for (const repo of Object.keys(targets) as Repo[])
       calls.push(model);
       return Response.json({ claude_code_session_id: "cse_session" });
     }) as unknown as typeof fetch;
-    const w = new Worker(new Queue(), undefined, request, env);
+    const w = new ApprovedWorker(new Queue(), undefined, request, env);
     const plan = { repo, base_sha: "base", items: [item] };
     await w.launch(plan);
     w.save(w.all()[0], "done");
@@ -88,7 +88,7 @@ test("Worker.launch saves hyphenated session IDs and leaves session unset when m
     Response.json({
       claude_code_session_id: "cse_batch-123",
     })) as unknown as typeof fetch;
-  const w1 = new Worker(new Queue(), undefined, hyphenReq, env);
+  const w1 = new ApprovedWorker(new Queue(), undefined, hyphenReq, env);
   await w1.launch(plan);
   expect(w1.all()[0]).toMatchObject({
     state: "awaiting",
@@ -97,7 +97,7 @@ test("Worker.launch saves hyphenated session IDs and leaves session unset when m
 
   const missingReq = (async () =>
     Response.json({ type: "routine_fire" })) as unknown as typeof fetch;
-  const w2 = new Worker(new Queue(), undefined, missingReq, env);
+  const w2 = new ApprovedWorker(new Queue(), undefined, missingReq, env);
   await w2.launch(plan);
   expect(w2.all()[0].state).toBe("awaiting");
   expect(w2.all()[0].session).toBeUndefined();
@@ -106,7 +106,7 @@ test("Worker.launch saves hyphenated session IDs and leaves session unset when m
     Response.json({
       claude_code_session_id: "unexpected_123",
     })) as unknown as typeof fetch;
-  const w3 = new Worker(new Queue(), undefined, invalidReq, env);
+  const w3 = new ApprovedWorker(new Queue(), undefined, invalidReq, env);
   await w3.launch(plan);
   expect(w3.all()[0].state).toBe("awaiting");
   expect(w3.all()[0].session).toBeUndefined();
