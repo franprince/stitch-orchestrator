@@ -69,10 +69,19 @@ function resolutionDialog(r, confirm) {
     "resolution-meta",
     "Commit " + r.sha.slice(0, 7) + (batch ? " · Lote " + batch.slice(0, 7) : ""),
   );
-  const feedback = el("p", "orange", error || "");
-  feedback.setAttribute("role", "alert");
   const panel = div("resolution-panel", id, meta);
-  const send = async (action) => {
+  const notifyDetached = (message) => {
+    if (!panel.isConnected || !$("detail").open) notice(pr + " · " + message, true);
+  };
+  const send = async (action, mutation) => {
+    const loadingLabels = {
+      astra: "Encolando resolución con Astra…",
+      reevaluate: "Encolando reevaluación con Astra…",
+      observe: "Pasando el PR a observación…",
+      resume: "Retomando el PR…",
+      discard: "Cerrando el PR en GitHub…",
+    };
+    mutation.setSubmitting(loadingLabels[action] || "Enviando acción…");
     const guard = guardControls(panel.querySelectorAll("button,input"));
     let restore = true;
     const body = new URLSearchParams({ repo: r.repo, pr: r.num, sha: r.sha, batch, action });
@@ -88,9 +97,12 @@ function resolutionDialog(r, confirm) {
         return;
       }
       if (response.stale) {
-        feedback.textContent =
-          "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
-        if (!panel.isConnected) notice(pr + " · " + feedback.textContent, true);
+        const message =
+          "Cambió el PR, la cola o la configuración. Actualizá el panel antes de continuar.";
+        guard.release();
+        restore = false;
+        mutation.setStale(message, { keepSubmit: true });
+        notifyDetached(message);
         return;
       }
       restore = false;
@@ -107,9 +119,12 @@ function resolutionDialog(r, confirm) {
       notice(pr + " · " + messages[result], result === "unconfirmed");
       await refresh();
     } catch {
-      feedback.textContent =
+      const message =
         "Sin confirmación. Actualizá el panel y revisá GitHub antes de repetir la acción.";
-      notice(pr + " · " + feedback.textContent, true);
+      mutation.setError(message, { recoverable: true, showRefresh: true });
+      guard.release();
+      restore = false;
+      notifyDetached(message);
     } finally {
       if (restore) guard.release();
     }
@@ -149,10 +164,11 @@ function resolutionDialog(r, confirm) {
       () => (resume || manual ? $("detail").close() : resolutionDialog(r)),
       "Cancelar",
     );
+    let mutation;
     const submit = button(
       "btn " + (action === "discard" ? "discard" : "primary"),
       label,
-      () => send(action),
+      () => send(action, mutation),
       label,
     );
     if ((resume || manual) && r.processing?.reason)
@@ -177,10 +193,24 @@ function resolutionDialog(r, confirm) {
         ),
       );
     }
-    panel.append(feedback, div("dialog-actions flex", cancel, submit));
+    const actions = div("dialog-actions flex", cancel, submit);
+    mutation = createModalMutation({
+      initialError: error || "",
+      actions,
+      closeButton: cancel,
+      submitButton: submit,
+    });
+    panel.append(mutation.feedback, actions);
     return showDetail(title, panel);
   }
 
+  const close = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
+  const actions = div("dialog-actions flex", close);
+  const mutation = createModalMutation({
+    initialError: error || "",
+    actions,
+    closeButton: close,
+  });
   function option(symbol, label, description, run, disabled = false) {
     const control = button(
       "resolution-option flex",
@@ -206,7 +236,7 @@ function resolutionDialog(r, confirm) {
       "pause",
       "Pasar a observación",
       "Dejarlo abierto y pausado hasta que lo retomes desde el panel.",
-      () => send("observe"),
+      () => send("observe", mutation),
     ),
     option(
       "reject",
@@ -216,7 +246,7 @@ function resolutionDialog(r, confirm) {
       stopped,
     ),
   );
-  panel.append(options, feedback);
+  panel.append(options, mutation.feedback, actions);
   showDetail("Resolver bloqueo", panel);
 }
 
