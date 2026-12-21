@@ -11490,6 +11490,159 @@ test("only the authenticated PR detail includes the current scope explanation", 
   expect(await (await send(route)).text()).not.toContain(reason);
 });
 
+test("pending Loop rows prioritize automation-selected alternative and pre-select it in confirmation modal", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const now = Date.now();
+  const makeSolution = (
+    key: string,
+    rank: number,
+    insights: string[],
+    verdict: "suggest" | "review" | "reject",
+    title: string,
+    problem: string,
+    automatic?: string,
+  ) => ({
+    key,
+    rank,
+    title,
+    problem,
+    summary: "Resumen " + key,
+    goals: ["g1"],
+    insights,
+    updated: 100 - rank,
+    risk: "HIGH",
+    advice: { verdict, reason: "Detalle " + key },
+    ...(automatic ? { automatic } : {}),
+  });
+
+  const autoNote = "Inicio automático · Astra · Menor riesgo.";
+  const evalNote = "En evaluación · Pendiente de Astra";
+  const waitNote = "En espera · Esperando cupo";
+
+  let currentBoard = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [
+          makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
+          makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto", autoNote),
+          makeSolution("n2", 2, ["i2"], "review", "No-start rank 2", "Problema eval", evalNote),
+          makeSolution("n1", 1, ["i2"], "review", "No-start rank 1", "Problema eval", evalNote),
+          makeSolution("a1", 1, ["i3"], "review", "Advice review", "Problema advice", waitNote),
+          makeSolution("a2", 2, ["i3"], "suggest", "Advice suggest", "Problema advice", waitNote),
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(currentBoard) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  const rows = get("loop-list").children;
+  expect(rows).toHaveLength(3);
+
+  const autoRow = rows.find((r: any) => text(r).includes("Problema auto"));
+  expect(autoRow).toBeDefined();
+  expect(text(autoRow)).toContain("Opción 2 (elegida)");
+  expect(text(autoRow)).toContain(autoNote);
+
+  const autoStartBtn = nodes(autoRow).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Iniciar Problema auto",
+  );
+  autoStartBtn.click();
+  const modalSelect = nodes(get("detail-content")).find(
+    (n) => n.tagName === "SELECT" && n.name === "pick",
+  );
+  expect(modalSelect.value).toBe("k2");
+  expect(text(get("detail-content"))).toContain(autoNote);
+
+  const evalRow = rows.find((r: any) => text(r).includes("Problema eval"));
+  expect(evalRow).toBeDefined();
+  expect(text(evalRow)).toContain("No-start rank 1");
+  expect(text(evalRow)).toContain(evalNote);
+
+  const evalStartBtn = nodes(evalRow).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Iniciar Problema eval",
+  );
+  evalStartBtn.click();
+  const evalSelect = nodes(get("detail-content")).find(
+    (n) => n.tagName === "SELECT" && n.name === "pick",
+  );
+  expect(evalSelect.value).toBe("n1");
+
+  const adviceRow = rows.find((r: any) => text(r).includes("Problema advice"));
+  expect(adviceRow).toBeDefined();
+  expect(text(adviceRow)).toContain("Advice suggest");
+  expect(text(adviceRow)).toContain(waitNote);
+
+  // Close the confirmation modal before testing refresh reconciliation.
+  get("detail").close();
+
+  // If a user checks the rank-1 option before automation selects a lower-ranked option,
+  // refreshing drops the stale pick key instead of keeping the superseded option checked.
+  currentBoard = {
+    ...currentBoard,
+    projects: [
+      {
+        ...currentBoard.projects[0],
+        solutions: [
+          makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
+          makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto"),
+        ],
+      },
+    ],
+  };
+  await h.api.refresh();
+  const beforeCheckbox = nodes(get("loop-list")).find(
+    (n) => n.tagName === "INPUT" && n.type === "checkbox",
+  );
+  beforeCheckbox.checked = true;
+  beforeCheckbox.onchange();
+  expect(get("loop-selection").hidden).toBe(false);
+
+  currentBoard = {
+    ...currentBoard,
+    projects: [
+      {
+        ...currentBoard.projects[0],
+        solutions: [
+          makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
+          makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto", autoNote),
+        ],
+      },
+    ],
+  };
+  await h.api.refresh();
+  const afterCheckbox = nodes(get("loop-list")).find(
+    (n) => n.tagName === "INPUT" && n.type === "checkbox",
+  );
+  expect(afterCheckbox.checked).toBe(false);
+  expect(get("loop-selection").hidden).toBe(true);
+});
+
 test("Service Status expands invalid collapsed quota groups, preserves edits via modalMutation, focuses Cancelar on pause, and renders Próximo cupo once", async () => {
   const walk = (node: any, visit: (el: any) => void) => {
     if (!node || typeof node !== "object") return;
