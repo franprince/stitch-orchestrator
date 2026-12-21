@@ -8357,6 +8357,104 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   expect(blockedPill.getAttribute("aria-pressed")).toBe("true");
 });
 
+test("Sin lote shows En curso pill when active loose PRs exist or active filter is selected", async () => {
+  const base = sampleSnapshot();
+  const activeSnapshot = sampleSnapshot({
+    rows: [
+      {
+        ...base._allRows[0],
+        num: 201,
+        batchId: undefined,
+        state: "OPEN",
+        integrated: false,
+        processing: { status: "eligible", reason: "Esperando turno." },
+        resolution: undefined,
+      },
+      {
+        ...base._allRows[0],
+        num: 202,
+        batchId: undefined,
+        state: "OPEN",
+        integrated: false,
+        processing: { status: "active", reason: "Aplicando corrección de conflictos." },
+        resolution: undefined,
+      },
+    ],
+    batches: [],
+  });
+
+  // 1. active count > 0: En curso pill is visible, counts match Todos, and clicking filters in place.
+  const hActive = createPanelHarness(activeSnapshot, { hash: "#resumen", manualTimers: true });
+  await hActive.elements.get("loose").onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  const activePills = hActive.elements.get("processing-options").children;
+  const pillByStatus = (pills: any[], status: string) =>
+    pills.find((b: any) => b.dataset.status === status);
+  const allPill = pillByStatus(activePills, "");
+  const eligiblePill = pillByStatus(activePills, "eligible");
+  const activePill = pillByStatus(activePills, "active");
+  const closedPill = pillByStatus(activePills, "closed");
+  expect(allPill.lastElementChild.textContent).toBe(2);
+  expect(eligiblePill.lastElementChild.textContent).toBe(1);
+  expect(activePill.hidden).toBeFalse();
+  expect(activePill.lastElementChild.textContent).toBe(1);
+  expect(closedPill.hidden).toBeTrue();
+  const visibleSum = activePills
+    .filter((b: any) => b.dataset.status && !b.hidden)
+    .reduce((sum: number, b: any) => sum + Number(b.lastElementChild.textContent), 0);
+  expect(visibleSum).toBe(Number(allPill.lastElementChild.textContent));
+
+  activePill.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(hActive.location.hash).toBe("#resumen");
+  expect(activePill.getAttribute("aria-pressed")).toBe("true");
+  const filteredText = collectText(hActive.elements.get("list"));
+  expect(filteredText).toContain("#202");
+  expect(filteredText).not.toContain("#201");
+
+  // 2. active count === 0 with no active filter: En curso pill is hidden.
+  const zeroActiveSnapshot = sampleSnapshot({
+    rows: [
+      {
+        ...base._allRows[0],
+        num: 203,
+        batchId: undefined,
+        state: "OPEN",
+        integrated: false,
+        processing: { status: "eligible", reason: "Esperando turno." },
+        resolution: undefined,
+      },
+    ],
+    batches: [],
+  });
+  const hZero = createPanelHarness(zeroActiveSnapshot, { hash: "#resumen", manualTimers: true });
+  await hZero.elements.get("loose").onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  const zeroPills = hZero.elements.get("processing-options").children;
+  expect(pillByStatus(zeroPills, "active").hidden).toBeTrue();
+  expect(pillByStatus(zeroPills, "closed").hidden).toBeTrue();
+
+  // 3. processingFilter === "active" with 0 matches keeps En curso visible so users can clear it.
+  const hDeepLink = createPanelHarness(zeroActiveSnapshot, {
+    hash: "#resumen",
+    search: "?loose=1&processing=active",
+    manualTimers: true,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const deepLinkPills = hDeepLink.elements.get("processing-options").children;
+  const deepLinkActivePill = pillByStatus(deepLinkPills, "active");
+  expect(deepLinkActivePill.hidden).toBeFalse();
+  expect(deepLinkActivePill.lastElementChild.textContent).toBe(0);
+  expect(deepLinkActivePill.getAttribute("aria-pressed")).toBe("true");
+  expect(pillByStatus(deepLinkPills, "closed").hidden).toBeTrue();
+
+  // Clicking the active pill clears the filter and hides the zero-count pill.
+  deepLinkActivePill.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(deepLinkActivePill.getAttribute("aria-pressed")).toBe("false");
+  expect(deepLinkActivePill.hidden).toBeTrue();
+});
+
 test("JSON 401 and 403 responses include structured error codes while preserving HTML fallbacks", async () => {
   const { send, login } = setup();
   const acceptJson = { accept: "application/json" };
