@@ -28,6 +28,7 @@ export type DismissalError = {
   state: "RETRY" | "REFUSED" | "UNKNOWN";
   at: number;
 };
+type DisplayTask = LoopTask & { archiveKey?: string; archived?: boolean; readyForReview?: boolean };
 type Snapshot = { board: Board; at: number; error?: string };
 type Order = {
   repo: string;
@@ -47,6 +48,7 @@ type AutomaticPlan = { repo: string; githubAt: number; plan: Plan };
 const local = (o: Order): LoopTask => ({
   id: o.item.key,
   title: o.item.title,
+  problem: o.item.problem,
   assessment: o.item.id,
   insights: o.item.insights,
   goals: o.item.goals,
@@ -187,10 +189,8 @@ export class Loops {
 
   // The archive is only a display preference. A reopened PR, changed task,
   // or stale GitHub sync brings the entry back into the visible history.
-  private archiveKeys(targets: { repo: string; num: number }[]) {
-    const done = targets.length
-      ? (this.metrics?.closedKeys(targets) ?? new Set<string>())
-      : new Set<string>();
+  private taskStatus(targets: { repo: string; num: number }[]) {
+    const states = targets.length ? this.metrics?.loopPRStates(targets) : undefined;
     const saved = new Set(
       this.db
         .query<{ key: string }, []>("SELECT key FROM loop_archive")
@@ -199,7 +199,9 @@ export class Loops {
     );
     return (repo: string, workspace: string, t: LoopTask) => {
       if (!terminal.has(t.state) || t.ambiguousPR) return;
-      if (t.pr ? !done.has(repo + "/" + t.pr) : !closed.has(t.state)) return;
+      const status = t.pr && states?.get(repo + "/" + t.pr);
+      if (status === "review" && t.state === "COMPLETED") return { readyForReview: true };
+      if (t.pr ? status !== "closed" : !closed.has(t.state)) return;
       const key = createHash("sha256")
         .update(JSON.stringify([repo, workspace, t.id, t.updated, t.state, t.pr]))
         .digest("hex");
@@ -221,7 +223,7 @@ export class Loops {
     }
     const fresh = new Set<string>();
     for (const [repo, at] of stamps) {
-      if (at && recentSync(at, now)) fresh.add(repo);
+      if (at && recentSync(at, now) && !errors.has(repo)) fresh.add(repo);
     }
     return { stamps, errors, fresh };
   }
@@ -274,16 +276,14 @@ export class Loops {
           )
           .map(local),
       ];
+      const reserved = orders.filter((o) => !["SKIPPED", "CANCELLED", "REFUSED"].includes(o.state));
       const solutions =
-        board?.solutions.filter(
-          (s) =>
-            !orders.some(
-              (o) => !["SKIPPED", "CANCELLED", "REFUSED"].includes(o.state) && overlaps(o.item, s),
-            ),
-        ) ?? [];
-      return { repo, snapshot, board, paused, error, ready, all, solutions };
+        board?.solutions.filter((s) => !reserved.some((o) => overlaps(o.item, s))) ?? [];
+      const waiting =
+        board?.waiting?.filter((i) => !reserved.some((o) => o.item.insights.includes(i.id))) ?? [];
+      return { repo, snapshot, board, paused, error, ready, all, solutions, waiting };
     });
-    let keys: ReturnType<Loops["archiveKeys"]> | undefined;
+    let statusFor: ReturnType<Loops["taskStatus"]> | undefined;
     if (withArchive) {
       const freshSet = fresh ?? this.githubFreshness(now).fresh;
       const targets: { repo: string; num: number }[] = [];
@@ -295,16 +295,14 @@ export class Loops {
           }
         }
       }
-      keys = this.archiveKeys(targets);
+      statusFor = this.taskStatus(targets);
     }
     const projects = entries.map(
-      ({ repo, snapshot, board, paused, error, ready, all, solutions }) => {
-        const tasks = all.map((t) => {
-          const archive = board && ready && keys?.(repo, board.workspace, t);
-          return archive
-            ? { ...t, ...archive }
-            : (t as LoopTask & { archiveKey?: string; archived?: boolean });
-        });
+      ({ repo, snapshot, board, paused, error, ready, all, solutions, waiting }) => {
+        const tasks: DisplayTask[] = all.map((t) => ({
+          ...t,
+          ...(board && ready && statusFor?.(repo, board.workspace, t)),
+        }));
         return {
           repo,
           paused,
@@ -312,6 +310,7 @@ export class Loops {
           ready,
           at: snapshot?.at ?? 0,
           goals: board?.goals ?? [],
+          waiting,
           solutions,
           tasks,
         };
@@ -590,7 +589,7 @@ export class Loops {
         console.log(
           "Stitch Loop sync",
           repo,
-          `goals=${board.goals.length} solutions=${board.solutions.length} tasks=${board.tasks.length}`,
+          `goals=${board.goals.length} waiting=${board.waiting?.length ?? 0} solutions=${board.solutions.length} tasks=${board.tasks.length}`,
         );
     } catch (err) {
       if (this.stopped(repo)) return;

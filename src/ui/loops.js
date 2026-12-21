@@ -1,6 +1,7 @@
 // Only fetch the Loop inventory while its private tab is open.
 function createLoopPanel() {
   const labels = {
+    AWAITING_SOLUTION: ["Sin solución", "muted"],
     PENDING: ["En cola local", "blue"],
     ACCEPTED: ["Aceptada", "blue"],
     QUEUED: ["En cola de Stitch", "blue"],
@@ -63,6 +64,7 @@ function createLoopPanel() {
     review: ["Revisar", "orange", "warning"],
     stale: ["Sin verificar", "muted", "clock"],
     reject: ["Descartar", "pink", "reject"],
+    waiting: ["Sin solución", "muted", "clock"],
   };
   const order = Object.keys(verdicts);
   const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3 };
@@ -76,10 +78,11 @@ function createLoopPanel() {
     if (s.automatic) note.append(el("div", "loop-meta", s.automatic));
     return note;
   }
-  const tabs = ["Pendientes", "En curso", "Historial"];
+  const tabs = ["Pendientes", "En curso", "Por revisar", "Historial"];
   const metrics = [
     "Sugerencias pendientes",
     "Tareas en curso",
+    "PRs por revisar",
     "Tareas en historial",
     "Tareas archivadas",
     "Sugerencias descartadas",
@@ -103,7 +106,8 @@ function createLoopPanel() {
     goals(p, s)
       .map((g) => g.title)
       .join(" · ") || "Sin loop asociado";
-  const state = (t) => labels[t.state] || ["Estado pendiente", "muted"];
+  const state = (t) =>
+    t.readyForReview ? ["Por revisar", "green"] : labels[t.state] || ["Estado pendiente", "muted"];
   const terminal = (t) =>
     ["COMPLETED", "FAILED", "REFUSED", "SKIPPED", "CANCELLED", "CANCELED", "CLOSED"].includes(
       t.state,
@@ -613,12 +617,15 @@ function createLoopPanel() {
         ["Proyecto", p.repo],
         ["Loop", description(p, t)],
         ["Actualización", date(t.updated)],
-        [
-          "Pull request",
-          t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : "Sin PR asociado",
-        ],
+        t.state === "AWAITING_SOLUTION"
+          ? ["Solución", t.advice.reason]
+          : [
+              "Pull request",
+              t.pr ? link(p.repo, t.pr, "#" + t.pr, icon("external")) : "Sin PR asociado",
+            ],
       ),
     ];
+    if (t.problem && t.title !== t.problem) body.push(el("p", "", t.title));
     if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
     if (t.state === "PENDING") body.push(submitForm("cancel", t.id, [], "Quitar de la cola"));
     if (t.state === "UNKNOWN")
@@ -645,7 +652,7 @@ function createLoopPanel() {
       "Ver sugerencia en Stitch",
     );
     if (stitchLink) body.push(stitchLink);
-    showDetail(t.title, ...body);
+    showDetail(t.problem || t.title, ...body);
   }
 
   function dismissalDetail(p, d) {
@@ -767,7 +774,7 @@ function createLoopPanel() {
   function row({ p, t, options, dismissed }) {
     const line = div("loop-row");
     const pending = !!options;
-    const name = pending ? t.problem : dismissed ? t.title || t.insight : t.title;
+    const name = dismissed ? t.title || t.insight : t.problem || t.title;
     const rowId = dismissed
       ? "dismissal:" + p.repo + ":" + t.insight
       : t.key || p.repo + ":" + (t.id || t.title);
@@ -806,7 +813,7 @@ function createLoopPanel() {
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
       );
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
-    if (pending || dismissed) {
+    if (pending || dismissed || t.state === "AWAITING_SOLUTION") {
       const stitchLink = stitchInsightLink(
         p.repo,
         t.goals?.[0],
@@ -895,7 +902,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Los filtros cuentan una solución por sugerencia. Podés comparar las alternativas al confirmar.",
+        "Cada sugerencia se cuenta una vez. Podés comparar las alternativas al confirmar. Las que figuran sin solución se pueden iniciar cuando Stitch publique una opción disponible.",
       ),
     );
   }
@@ -904,10 +911,10 @@ function createLoopPanel() {
     const filters = div("loop-filters flex");
     filters.setAttribute("role", "group");
     filters.setAttribute("aria-label", "Filtrar por recomendación");
-    const hasStale = items.some(({ t }) => t.advice.verdict === "stale");
+    const present = new Set(items.map(({ t }) => t.advice.verdict));
     for (const key of [
       "",
-      ...order.filter((k) => k !== "stale" || hasStale || verdict === "stale"),
+      ...order.filter((k) => !["stale", "waiting"].includes(k) || present.has(k) || verdict === k),
     ]) {
       const [label, color] = key ? verdicts[key] : ["Todas", "purple"];
       const name = key === "suggest" ? "Sugeridas" : label;
@@ -1125,16 +1132,25 @@ function createLoopPanel() {
       if (error) alerts.unshift(el("p", "", error));
       $("loop-alerts").replaceChildren(...alerts);
       const groups = new Map();
-      const lists = [[], [], []],
-        archived = [],
-        dismissed = [];
+      const lists = tabs.map(() => []);
+      const archived = [];
+      const dismissed = [];
       const pendingAll = new Set();
       const pendingByLoop = new Map();
-      const bucketTotals = [0, 0, 0, 0, 0];
-      const bucketByLoop = [new Map(), new Map(), new Map(), new Map(), new Map()];
+      const bucketTotals = metrics.map(() => 0);
+      const bucketByLoop = metrics.map(() => new Map());
       const matchesLoop = (p, x) => !loop || goals(p, x).some((g) => p.repo + "/" + g.id === loop);
       for (const p of projects) {
-        for (const s of p.solutions) {
+        const waiting = (p.waiting ?? []).map((i) => ({
+          ...i,
+          insights: [i.id],
+          state: "AWAITING_SOLUTION",
+          advice: {
+            verdict: "waiting",
+            reason: "Todavía no hay una solución disponible en Stitch.",
+          },
+        }));
+        for (const s of [...p.solutions, ...waiting]) {
           const id = p.repo + "/" + s.insights.join("/");
           pendingAll.add(id);
           for (const g of goals(p, s)) {
@@ -1143,24 +1159,27 @@ function createLoopPanel() {
             pendingByLoop.get(loopKey).add(id);
           }
           if (!matchesLoop(p, s)) continue;
+          if (s.state === "AWAITING_SOLUTION") {
+            lists[0].push({ p, t: s });
+            continue;
+          }
           if (!groups.has(id)) groups.set(id, { p, options: [] });
           groups.get(id).options.push(s);
         }
         for (const t of p.tasks) {
-          const bucket = t.archived ? 3 : terminal(t) ? 2 : 1;
+          const bucket = t.archived ? 4 : t.readyForReview ? 2 : terminal(t) ? 3 : 1;
           bucketTotals[bucket]++;
           for (const g of goals(p, t)) {
             const loopKey = p.repo + "/" + g.id;
             bucketByLoop[bucket].set(loopKey, (bucketByLoop[bucket].get(loopKey) || 0) + 1);
           }
-          if (matchesLoop(p, t))
-            (t.archived ? archived : lists[terminal(t) ? 2 : 1]).push({ p, t });
+          if (matchesLoop(p, t)) (t.archived ? archived : lists[bucket]).push({ p, t });
         }
         for (const d of p.dismissals || []) {
-          bucketTotals[4]++;
+          bucketTotals[5]++;
           for (const g of goals(p, d)) {
             const loopKey = p.repo + "/" + g.id;
-            bucketByLoop[4].set(loopKey, (bucketByLoop[4].get(loopKey) || 0) + 1);
+            bucketByLoop[5].set(loopKey, (bucketByLoop[5].get(loopKey) || 0) + 1);
           }
           if (matchesLoop(p, d)) dismissed.push({ p, t: d, dismissed: true });
         }
@@ -1187,11 +1206,14 @@ function createLoopPanel() {
           if (location.hash === "#loops" && !document.hidden) void refresh();
         }, 4000);
       }
-      if (tab === undefined && !pending) tab = lists[0].length ? 0 : lists[1].length ? 1 : 2;
+      if (tab === undefined && !pending) {
+        const first = lists.findIndex((list) => list.length);
+        tab = first < 0 ? 3 : first;
+      }
       const index = tab ?? 0;
-      const isArchived = index === 2 && historyView === "archived";
-      const isDismissed = index === 2 && historyView === "dismissed";
-      const activeBucket = isArchived ? 3 : isDismissed ? 4 : index;
+      const isArchived = index === 3 && historyView === "archived";
+      const isDismissed = index === 3 && historyView === "dismissed";
+      const activeBucket = isArchived ? 4 : isDismissed ? 5 : index;
       catalog(projects, {
         label: metrics[activeBucket],
         total: bucketTotals[activeBucket],
@@ -1259,8 +1281,8 @@ function createLoopPanel() {
           (b.t.updated ?? b.t.created ?? 0) - (a.t.updated ?? a.t.created ?? 0),
       );
       const history = $("loop-history");
-      history.hidden = index !== 2;
-      if (index === 2) {
+      history.hidden = index !== 3;
+      if (index === 3) {
         const toggle = isArchived ? "Volver al historial" : "Archivadas (" + archived.length + ")";
         const toggleBtn = button(
           "text-link",
@@ -1273,7 +1295,7 @@ function createLoopPanel() {
           toggle,
         );
         toggleBtn.dataset.focusKey = "loop-history-toggle";
-        toggleBtn.dataset.focusFallback = "loop-tab:2";
+        toggleBtn.dataset.focusFallback = "loop-tab:3";
         const dismissedLabel = isDismissed
           ? "Volver al historial"
           : "Descartadas (" + dismissed.length + ")";
@@ -1288,7 +1310,7 @@ function createLoopPanel() {
           dismissedLabel,
         );
         dismissedBtn.dataset.focusKey = "loop-history-dismissed";
-        dismissedBtn.dataset.focusFallback = "loop-tab:2";
+        dismissedBtn.dataset.focusFallback = "loop-tab:3";
         const views = div("loop-history-views flex", toggleBtn, dismissedBtn);
         if (isDismissed) {
           history.replaceChildren(views);
@@ -1298,7 +1320,7 @@ function createLoopPanel() {
           const act = button("text-link", action, () => clean(eligible, isArchived), action);
           act.disabled = !eligible.length || !!error;
           act.dataset.focusKey = "loop-history-action";
-          act.dataset.focusFallback = "loop-history-toggle,loop-tab:2";
+          act.dataset.focusFallback = "loop-history-toggle,loop-tab:3";
           history.replaceChildren(views, act);
         }
       }
@@ -1385,8 +1407,9 @@ function createLoopPanel() {
                   : isDismissed
                     ? "No hay sugerencias descartadas."
                     : [
-                        "No hay sugerencias con soluciones pendientes.",
+                        "No hay sugerencias pendientes.",
                         "No hay tareas en curso.",
+                        "No hay PRs por revisar.",
                         "Todavía no hay tareas finalizadas.",
                       ][index],
           ...(actions.length ? [div("empty-actions flex", ...actions)] : []),
