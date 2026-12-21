@@ -173,6 +173,7 @@ function createLoopPanel() {
 
   function submitForm(action, confirm, fields, label) {
     const form = el("form", "loop-form");
+    const isCurrent = () => form.isConnected && $("detail").open;
     let modalState = "idle";
     let baseLabel = label;
     const setState = (next) => {
@@ -226,12 +227,12 @@ function createLoopPanel() {
       recovery.setAttribute("aria-label", actionLabel);
       recovery.hidden = false;
       recovery.disabled = false;
-      if (form.isConnected) recovery.focus?.({ preventScroll: true });
+      if (isCurrent()) recovery.focus?.({ preventScroll: true });
     }
 
     form.onsubmit = async (e) => {
       e.preventDefault();
-      if (saving || modalState !== "idle") return;
+      if (saving || modalState !== "idle" || !isCurrent()) return;
       const body = new URLSearchParams(new FormData(form));
       body.set("action", action);
       body.set("revision", rev);
@@ -244,8 +245,10 @@ function createLoopPanel() {
           setState("waiting_sync");
           send.textContent = "Esperando sincronización…";
           await loading;
-          if (!form.isConnected) {
+          if (!isCurrent()) {
             guard.release();
+            setState("idle");
+            send.textContent = baseLabel;
             return;
           }
           if (error || !board) {
@@ -279,12 +282,13 @@ function createLoopPanel() {
             "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
             "Actualizar panel",
           );
+          if (!isCurrent()) notice(feedback.textContent, true);
           return;
         }
         const result = r.data;
         board = result.board;
         picks.clear();
-        if (form.isConnected) $("detail").close();
+        if (isCurrent()) $("detail").close();
         if (action === "start") {
           tab = 1;
           page = 0;
@@ -305,7 +309,7 @@ function createLoopPanel() {
           "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a enviar.",
           "Comprobar estado",
         );
-        if (!form.isConnected) notice(feedback.textContent, true);
+        if (!isCurrent()) notice(feedback.textContent, true);
       } finally {
         saving = false;
       }

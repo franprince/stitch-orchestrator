@@ -8886,6 +8886,115 @@ test("Loops confirm, taskDetail, and clean modals pin stale and network alerts i
   expect(loopGetCount).toBeGreaterThan(getsBefore);
 });
 
+test("Loops submitForm aborts deferred POST if #detail is dismissed during waiting_sync and falls back to #notice if dismissed during POST", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 5,
+    projects: [
+      {
+        repo,
+        at: Date.now(),
+        ready: true,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: sampleLoopSolutions(),
+      },
+    ],
+  };
+  let holdLoad = false;
+  let releaseLoad: (() => void) | null = null;
+  let holdPost = false;
+  let releasePost: (() => void) | null = null;
+  let postStatus = 409;
+  let postCount = 0;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        postCount++;
+        if (holdPost) {
+          await new Promise<void>((resolve) => {
+            releasePost = resolve;
+          });
+        }
+        return new Response("", { status: postStatus });
+      }
+      if (url === "/dashboard/loops") {
+        if (holdLoad) {
+          await new Promise<void>((resolve) => {
+            releaseLoad = resolve;
+          });
+        }
+        return Response.json(board);
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+
+  // Case 1: dismissing #detail (Escape / top-right close) while waiting_sync aborts the deferred POST.
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  let form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  const sendBtn = nodes(form).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.className.includes("primary") &&
+      !n.className.includes("loop-recovery"),
+  );
+
+  holdLoad = true;
+  const bgLoad = h.api.loopPanel.load();
+  const deferredSubmit = form.onsubmit({ preventDefault() {} });
+  expect(form.dataset.state).toBe("waiting_sync");
+  expect(form.isConnected).toBeTrue();
+
+  // Simulate Escape or top-right .dismiss button closing #detail while form remains connected.
+  get("detail").close();
+  expect(get("detail").open).toBeFalse();
+  expect(form.isConnected).toBeTrue();
+
+  // Resolve load() with unchanged revision: POST must NOT run.
+  releaseLoad!();
+  await bgLoad;
+  await deferredSubmit;
+  expect(postCount).toBe(0);
+  expect(form.dataset.state).toBe("idle");
+  expect(sendBtn.disabled).toBeFalse();
+  expect(sendBtn.textContent).toBe("Iniciar tarea");
+
+  // Case 2: dismissing #detail while POST is in flight surfaces stale 409 in #notice.
+  holdLoad = false;
+  holdPost = true;
+  postStatus = 409;
+  get("notice").hidden = true;
+  nodes(get("loop-list"))
+    .find((e) => e.className === "loop-name")
+    .click();
+  form = nodes(get("detail-content")).find((n) => n.tagName === "FORM");
+  const postPromise = form.onsubmit({ preventDefault() {} });
+  expect(form.dataset.state).toBe("submitting");
+  get("detail").close();
+  releasePost!();
+  await postPromise;
+  expect(postCount).toBe(1);
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toContain(
+    "Cambió la selección o la configuración",
+  );
+});
+
 test("loops.css pins .loop-modal-footer with .loop-error and .dialog-actions as a sticky opaque footer", async () => {
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
   expect(css).toMatch(
