@@ -4507,11 +4507,11 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
   const getActions = () => root.querySelector(".selector-actions")!;
   const getFeedback = () => root.querySelector(".selector-feedback")!;
 
-  // Feedback is the first child inside .selector-actions (before reset, preview, save) with role="status".
+  // Feedback is the first child inside .selector-actions (followed by consent, dirty confirm, reset, preview, save) with role="status".
   const actions = getActions();
   const feedback = getFeedback();
   expect(actions.children[0]).toBe(feedback);
-  expect(actions.children.length).toBe(4);
+  expect(actions.children.length).toBe(6);
   expect(feedback.getAttribute("role")).toBe("status");
   expect(feedback.textContent).toBe("");
 
@@ -4556,6 +4556,389 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
   formAfterSave.oninput!();
   expect(feedbackAfterSave.textContent).toBe("");
   expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+});
+
+test("selectorDetail guards dirty navigation inline, keeps Astra consent in sticky footer, and defaults submit to save", async () => {
+  type FakeNode = {
+    tag: string;
+    className: string;
+    textContent: string;
+    type: string;
+    name: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    hidden: boolean;
+    isConnected: boolean;
+    focused: number;
+    children: (FakeNode | string)[];
+    options: { text: string; value: string; disabled: boolean }[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    oninput?: () => void;
+    onsubmit?: (event: {
+      preventDefault: () => void;
+      submitter?: { value: string };
+    }) => Promise<void>;
+    focus: () => void;
+    reportValidity?: () => boolean;
+    classList: {
+      toggle: (cls: string, force?: boolean) => boolean;
+      contains: (cls: string) => boolean;
+    };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    add: (opt: { text: string; value: string; disabled: boolean }) => void;
+    append: (...nodes: (FakeNode | string)[]) => void;
+    replaceChildren: (...nodes: (FakeNode | string)[]) => void;
+    querySelector: (sel: string) => FakeNode | null;
+    readonly selectedOptions: { text: string; value: string; disabled: boolean }[];
+    readonly elements: FakeNode[];
+  };
+
+  function makeNode(tag: string, cls = "", ...kids: (FakeNode | string)[]): FakeNode {
+    const node: FakeNode = {
+      tag,
+      className: cls,
+      textContent: "",
+      type: "",
+      name: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      focused: 0,
+      children: [],
+      options: [],
+      attrs: new Map(),
+      focus() {
+        node.focused++;
+      },
+      classList: {
+        toggle(c: string, force?: boolean) {
+          const list = node.className.split(/\s+/).filter(Boolean);
+          const has = list.includes(c);
+          const next = force ?? !has;
+          if (next && !has) list.push(c);
+          if (!next && has) list.splice(list.indexOf(c), 1);
+          node.className = list.join(" ");
+          return next;
+        },
+        contains(c: string) {
+          return node.className.split(/\s+/).includes(c);
+        },
+      },
+      setAttribute(k: string, v: string) {
+        node.attrs.set(k, v);
+      },
+      getAttribute(k: string) {
+        return node.attrs.get(k) ?? null;
+      },
+      add(opt) {
+        if (!node.options.length && !node.value) node.value = opt.value;
+        node.options.push(opt);
+      },
+      append(...items) {
+        for (const item of items) {
+          if (typeof item === "string") {
+            node.textContent += item;
+          } else if (item) {
+            node.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.textContent = "";
+        node.append(...items);
+      },
+      querySelector(sel: string) {
+        const clsName = sel.startsWith(".") ? sel.slice(1) : sel;
+        const find = (cur: FakeNode): FakeNode | null => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (child.className.split(/\s+/).includes(clsName)) return child;
+            const found = find(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        return find(node);
+      },
+      get selectedOptions() {
+        const match = node.options.find((o) => o.value === node.value);
+        return match ? [match] : [];
+      },
+      get elements() {
+        const out: FakeNode[] = [];
+        const visit = (cur: FakeNode) => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (["input", "select", "button"].includes(child.tag)) out.push(child);
+            visit(child);
+          }
+        };
+        visit(node);
+        return out;
+      },
+    };
+    node.append(...kids);
+    return node;
+  }
+
+  class FakeOption {
+    disabled = false;
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  class FakeFormData {
+    private pairs: [string, string][];
+    constructor(form: FakeNode) {
+      this.pairs = form.elements
+        .filter((f) => f.name && !f.disabled && (f.type !== "checkbox" || f.checked))
+        .map((f) => [f.name, f.value]);
+    }
+    [Symbol.iterator]() {
+      return this.pairs[Symbol.iterator]();
+    }
+  }
+
+  const secondRepo = "spoty-stats";
+  let shownSection: FakeNode | null = null;
+  const healthCalls: unknown[] = [];
+  const posted: { path: string; action: string; metered: string | null; lines: string | null }[] =
+    [];
+
+  const makeItem = (name: string) => ({
+    repo: name,
+    mode: "github",
+    revision: 1,
+    models: ["haiku", "codex", "sonnet", "opus", "astra"],
+    integrations: ["sonnet", "opus"],
+    bounds: { lines: 5000, files: 200 },
+    defaults: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+    settings: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+  });
+
+  const { selectorDetail } = new Function(
+    "data",
+    "reviewModels",
+    "$",
+    "el",
+    "div",
+    "button",
+    "healthDetail",
+    "showDetail",
+    "postForm",
+    "Option",
+    "FormData",
+    `${selectorSource}
+    return { selectorDetail };`,
+  )(
+    { selectors: [makeItem(repo), makeItem(secondRepo)] },
+    { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
+    () => ({ value: repo }),
+    (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls: string, _title: string, onclick: () => void, label: string) => {
+      const btn = makeNode("button", cls, label);
+      btn.onclick = onclick;
+      return btn;
+    },
+    (opts: unknown) => healthCalls.push(opts),
+    (_title: string, section: FakeNode) => {
+      shownSection = section;
+    },
+    async (path: string, body: URLSearchParams) => {
+      const action = body.get("action") ?? "";
+      posted.push({
+        path,
+        action,
+        metered: body.get("metered"),
+        lines: body.get("lines"),
+      });
+      if (action === "preview") {
+        return {
+          ok: true,
+          data: { result: "preview", counts: { opus: 1, sonnet: 2, changed: 1, forced: 0 } },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          result: "saved",
+          selector: {
+            ...makeItem(body.get("repo") ?? repo),
+            revision: 2,
+            settings: {
+              simple: body.get("simple"),
+              standard: body.get("standard"),
+              complex: body.get("complex"),
+              lines: Number(body.get("lines")),
+              files: Number(body.get("files")),
+              standardBatch: body.get("standardBatch"),
+              complexBatch: body.get("complexBatch"),
+            },
+          },
+        },
+      };
+    },
+    FakeOption,
+    FakeFormData,
+  );
+
+  selectorDetail();
+  const root = shownSection!;
+  const backBtn = root.children[0] as FakeNode;
+  const projectSelect = (root.children[1] as FakeNode).children[0] as FakeNode;
+  const getForm = () => (root.children[2] as FakeNode).children[0] as FakeNode;
+  const getActions = () => root.querySelector(".selector-actions")!;
+  const getFeedback = () => root.querySelector(".selector-feedback")!;
+  const getConsent = () => root.querySelector(".selector-consent")!;
+  const getConfirm = () => root.querySelector(".selector-confirm")!;
+  const getControl = (name: string) => getForm().elements.find((e) => e.name === name)!;
+  const getButtonByText = (text: string) =>
+    getForm().elements.find((e) => e.tag === "button" && e.textContent === text)!;
+
+  // 1. "Simular lotes" is type="button", "Guardar" is the sole type="submit".
+  const previewBtn = getButtonByText("Simular lotes");
+  const saveBtn = getButtonByText("Guardar");
+  expect(previewBtn.type).toBe("button");
+  expect(saveBtn.type).toBe("submit");
+  expect(getForm().elements.filter((e) => e.tag === "button" && e.type === "submit")).toEqual([
+    saveBtn,
+  ]);
+
+  // 2. Clean navigation works immediately without showing dirty confirmation.
+  expect(getConfirm().hidden).toBeTrue();
+  backBtn.onclick!();
+  expect(healthCalls).toEqual([{ tab: "status" }]);
+  expect(getConfirm().hidden).toBeTrue();
+
+  // 3. Selecting "astra" reveals .selector-consent inside .selector-actions and shows orange feedback.
+  const actions = getActions();
+  const consent = getConsent();
+  expect(actions.children.includes(consent)).toBeTrue();
+  expect(consent.hidden).toBeTrue();
+
+  const complexSelect = getControl("complex");
+  complexSelect.value = "astra";
+  getForm().oninput!();
+  expect(consent.hidden).toBeFalse();
+  expect(saveBtn.disabled).toBeTrue();
+  expect(getFeedback().classList.contains("orange")).toBeTrue();
+  expect(getFeedback().textContent).toContain("OpenAI");
+
+  // Pressing Enter while Save is disabled never submits save or preview.
+  await getForm().onsubmit!({ preventDefault: () => {} });
+  expect(posted.length).toBe(0);
+
+  // Checking consent clears the orange warning and enables Guardar.
+  const meteredCheckbox = getControl("metered");
+  meteredCheckbox.checked = true;
+  meteredCheckbox.onchange!();
+  expect(saveBtn.disabled).toBeFalse();
+  expect(getFeedback().textContent).toBe("");
+  expect(getFeedback().classList.contains("orange")).toBeFalse();
+
+  // 4. Dirty guard on project switch: keeps active repo, shows inline confirm, cancel restores repo & keeps edits.
+  const linesInput = getControl("lines");
+  linesInput.value = "450";
+  getForm().oninput!();
+
+  projectSelect.value = secondRepo;
+  projectSelect.onchange!();
+  expect(projectSelect.value).toBe(repo);
+  expect(getConfirm().hidden).toBeFalse();
+  expect(getConfirm().textContent || (getConfirm().children[0] as FakeNode).textContent).toContain(
+    secondRepo,
+  );
+  const cancelBtn = getButtonByText("Seguir editando");
+  cancelBtn.onclick!();
+  expect(getConfirm().hidden).toBeTrue();
+  expect(projectSelect.value).toBe(repo);
+  expect(linesInput.value).toBe("450");
+
+  // 5. Dirty guard on back navigation: cancel keeps form, reverting edits clears prompt automatically.
+  backBtn.onclick!();
+  expect(healthCalls.length).toBe(1);
+  expect(getConfirm().hidden).toBeFalse();
+  linesInput.value = "300";
+  complexSelect.value = "opus";
+  getForm().oninput!();
+  expect(getConfirm().hidden).toBeTrue();
+
+  // 6. Clicking "Simular lotes" runs form.reportValidity() first; invalid thresholds block preview submission.
+  let validityCalls = 0;
+  let formValid = false;
+  getForm().reportValidity = () => {
+    validityCalls++;
+    return formValid;
+  };
+  const postedBeforeInvalidPreview = posted.length;
+  await previewBtn.onclick!();
+  expect(validityCalls).toBe(1);
+  expect(posted.length).toBe(postedBeforeInvalidPreview);
+
+  formValid = true;
+  await previewBtn.onclick!();
+  expect(validityCalls).toBe(2);
+  expect(posted.at(-1)?.action).toBe("preview");
+  expect(getFeedback().textContent).toContain("Integración · 3 lotes · Opus 1 · Sonnet 2");
+
+  // 7. Pressing Enter (form.onsubmit with no submitter) submits action=save and clears dirty prompt on success.
+  linesInput.value = "420";
+  getForm().oninput!();
+  await getForm().onsubmit!({ preventDefault: () => {} });
+  expect(posted.at(-1)).toEqual({
+    path: "/dashboard/selector",
+    action: "save",
+    metered: null,
+    lines: "420",
+  });
+  expect(getConfirm().hidden).toBeTrue();
+  expect(getFeedback().textContent).toBe(`Configuración guardada para ${repo}.`);
+
+  // 8. Confirming discard on project switch switches to secondRepo cleanly.
+  getControl("lines").value = "999";
+  getForm().oninput!();
+  projectSelect.value = secondRepo;
+  projectSelect.onchange!();
+  expect(getConfirm().hidden).toBeFalse();
+  const discardSwitchBtn = getButtonByText("Descartar y cambiar");
+  discardSwitchBtn.onclick!();
+  expect(projectSelect.value).toBe(secondRepo);
+  expect(String(getControl("lines").value)).toBe("300");
+
+  // 9. Confirming discard on back navigation invokes healthDetail({ tab: "status" }).
+  getControl("files").value = "25";
+  getForm().oninput!();
+  backBtn.onclick!();
+  expect(getConfirm().hidden).toBeFalse();
+  const discardBackBtn = getButtonByText("Descartar y salir");
+  discardBackBtn.onclick!();
+  expect(healthCalls.length).toBe(2);
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {

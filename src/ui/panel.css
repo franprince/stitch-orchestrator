@@ -1860,13 +1860,15 @@ dialog a .icon {
   margin-left: auto;
   flex-shrink: 0;
 }
-.pause-controls .btn.warn {
+.pause-controls .btn.warn,
+.selector-panel .btn.warn {
   color: var(--orange);
   background: color-mix(in srgb, var(--orange) 18%, var(--panel));
   border-color: color-mix(in srgb, var(--orange) 58%, var(--border));
   font-weight: 600;
 }
-.pause-controls .btn.warn:not(:disabled):hover {
+.pause-controls .btn.warn:not(:disabled):hover,
+.selector-panel .btn.warn:not(:disabled):hover {
   background: color-mix(in srgb, var(--orange) 28%, var(--panel));
   border-color: var(--orange);
   color: #ffd4ae;
@@ -3379,6 +3381,24 @@ dialog .selector-consent:not([hidden]) {
   align-items: flex-start;
   color: var(--orange);
 }
+.selector-panel .selector-actions .selector-consent {
+  flex: 0 0 100%;
+  margin: 0;
+  gap: 8px;
+  line-height: 1.4;
+}
+.selector-panel .selector-actions .selector-consent input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.selector-panel .selector-confirm:not([hidden]) {
+  flex: 0 0 100%;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin-top: 0;
+  padding: 12px 14px;
+}
 .selector-panel .selector-feedback {
   flex: 0 0 100%;
   margin: 0;
@@ -3410,6 +3430,27 @@ dialog .selector-consent:not([hidden]) {
   .selector-panel .primary-grid label {
     grid-template-columns: 80px minmax(0, 1fr);
     align-items: center;
+  }
+  .selector-panel .selector-actions {
+    gap: 8px;
+    padding: 12px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  }
+  .selector-panel .selector-actions .selector-consent {
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .selector-panel .selector-confirm:not([hidden]) {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .selector-panel .selector-confirm .pause-confirm-actions {
+    width: 100%;
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
+  .selector-panel .selector-confirm .pause-confirm-actions .btn {
+    padding-inline: 10px;
+    font-size: 13px;
   }
   .selector-panel .selector-actions .text-link {
     width: 100%;
