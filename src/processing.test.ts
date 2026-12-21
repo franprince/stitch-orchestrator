@@ -731,7 +731,11 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
     return resultsByNum.get(row.num) ?? "waiting";
   };
 
-  await panel.advanceLoopPRs();
+  let now = Date.now();
+  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+    await panel.advanceLoopPRs(now);
+    now += 30_000;
+  }
   expect(advanceCalls).toHaveLength(cases.length);
 
   const rowOf = (num: number) =>
@@ -777,7 +781,8 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   expect(rowOf(802)?.canMerge).toBe(false);
 
   advanceCalls.length = 0;
-  await panel.advanceLoopPRs();
+  await panel.advanceLoopPRs(now);
+  now += 30_000;
   expect(advanceCalls).toEqual([]);
   expect(rowOf(801)?.loopManual).toBe(true);
   expect(rowOf(801)?.canMerge).toBe(true);
@@ -840,7 +845,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   expect(status(802, ownRepo)?.status).toBe("eligible");
 
   resultsByNum.set(802, "sent");
-  await panel.advanceLoopPRs();
+  await panel.advanceLoopPRs(now);
   expect(advanceCalls).toEqual([`802:${nextSha}`]);
   // Handed-off PR #804 (still on its blocked SHA) remains handed off after another PR sends.
   expect(rowOf(804)?.loopManual).toBe(true);
@@ -926,7 +931,9 @@ test("transient Loop PR waits stay blocked without triggering manual fallback", 
     if (row.num === 812) return "updated";
     throw new Error("temporary network failure");
   };
-  await panel.advanceLoopPRs();
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  await panel.advanceLoopPRs(now + 30_000);
 
   const rowOf = (num: number) =>
     panel
@@ -971,4 +978,56 @@ test("transient Loop PR waits stay blocked without triggering manual fallback", 
   expect(rowOf(811)?.loopManual).toBeUndefined();
   expect(rowOf(811)?.processing?.status).toBe("blocked");
   expect(rowOf(811)?.canMerge).toBe(false);
+});
+
+test("Loop review sweeps rotate through live heads and ignore repeated worker wakes", async () => {
+  const { panel, worker, pr, sync } = fixture();
+  const nums = [22, 23, 24, 25, 26];
+  panel.loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: nums.map((n) => ({
+          id: String(n),
+          title: "Task",
+          goals: [],
+          insights: [],
+          updated: 1,
+          state: "COMPLETED",
+          pr: n,
+        })),
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error("unexpected");
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+  await sync(
+    nums.map((n) => pr(n)),
+    ownRepo,
+  );
+  await panel.loops.tick();
+  const checked: number[] = [];
+  panel.codex.advance = async (row) => {
+    checked.push(row.num);
+    return "waiting";
+  };
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  await panel.advanceLoopPRs(now + 100);
+  expect(checked).toHaveLength(2);
+  await panel.advanceLoopPRs(now + 30_000);
+  await panel.advanceLoopPRs(now + 60_000);
+  expect(checked).toHaveLength(6);
+  expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
 });

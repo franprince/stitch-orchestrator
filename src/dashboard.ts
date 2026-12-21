@@ -15,6 +15,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import { type Loops, validLoopLimit } from "./loops";
@@ -399,9 +400,18 @@ export class Dashboard {
   private loopBlocks = new Map<string, { reason: string; manual: boolean }>();
   private loopRevision = 0;
   private advancing = false;
+  private loopChecked = new Map<string, number>();
+  private nextLoopCheck = 0;
 
-  async advanceLoopPRs() {
-    if (this.advancing || !this.loops || !this.configured) return;
+  async advanceLoopPRs(now = Date.now()) {
+    if (
+      this.advancing ||
+      !this.loops ||
+      !this.configured ||
+      now < this.nextLoopCheck ||
+      githubRetryAt()
+    )
+      return;
     const linked = this.loops.automaticPRs(ownRepo);
     if (!linked.size) return;
     this.advancing = true;
@@ -409,16 +419,21 @@ export class Dashboard {
       const rows = this.metrics
         .rowsForRepos([ownRepo])
         .filter((r) => linked.has(r.num) && loopCandidate(r));
-      const blocks = new Map<string, { reason: string; manual: boolean }>();
-      for (const row of rows) {
-        const key = row.num + ":" + row.sha;
-        const prior = this.loopBlocks.get(key);
-        if (prior?.manual) blocks.set(key, prior);
-      }
+      // The worker may wake repeatedly in one second. Rotate through live
+      // revisions instead of inspecting every diff on every wake.
+      const keyFor = (row: Row) => row.num + ":" + row.sha;
+      const live = new Set(rows.map(keyFor));
+      for (const key of this.loopChecked.keys()) if (!live.has(key)) this.loopChecked.delete(key);
+      const blocks = new Map([...this.loopBlocks].filter(([key]) => live.has(key)));
+      const candidates = rows
+        .filter((row) => !blocks.get(keyFor(row))?.manual)
+        .sort(
+          (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
+        );
       let sent = false;
-      for (const row of rows) {
-        const key = row.num + ":" + row.sha;
-        if (blocks.get(key)?.manual) continue;
+      for (const row of candidates.slice(0, 2)) {
+        if (githubRetryAt()) break;
+        const key = keyFor(row);
         const current = () => {
           if (!this.configured || !this.loops?.automaticPRs(ownRepo).has(row.num)) return false;
           const latest = this.metrics.pullRows(ownRepo, row.num)[0];
@@ -430,6 +445,9 @@ export class Dashboard {
           );
         };
         if (sent && !["CLEAN", "APPROVED"].includes(row.codexReview ?? "")) continue;
+        this.nextLoopCheck = now + 30_000;
+        this.loopChecked.set(key, now);
+        blocks.delete(key);
         try {
           const result = await this.codex.advance(
             row,

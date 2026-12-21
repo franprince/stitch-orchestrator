@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
 import {
   type Board,
@@ -51,6 +52,8 @@ export class Loops {
   private lastManualSync = 0;
   private manualRevision = 0;
   private syncCycle = 0;
+  refreshGitHub?: () => Promise<void>;
+  private githubSyncing?: Promise<void>;
   syncRevision = 0;
   wake = () => {};
   constructor(
@@ -383,7 +386,13 @@ export class Loops {
         solutions: solutions.map((s) => ({ ...s, automatic: notes.get(s.key) })),
       };
     });
-    return { ...inventory, projects, syncCycle: this.syncCycle };
+    return {
+      ...inventory,
+      projects,
+      syncCycle: this.syncCycle,
+      githubSyncing: !!this.githubSyncing,
+      githubRetryAt: githubRetryAt(),
+    };
   }
 
   // Views describe the worker's choices without sending requests.
@@ -514,6 +523,14 @@ export class Loops {
   requestSync(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): "syncing" | "cooldown" {
     if (this.lastManualSync > 0 && now - this.lastManualSync < cooldownMs) return "cooldown";
     this.lastManualSync = now;
+    if (this.refreshGitHub && !this.githubSyncing)
+      this.githubSyncing = this.refreshGitHub()
+        .catch(() => {
+          console.warn("Loop GitHub sync failed");
+        })
+        .finally(() => {
+          this.githubSyncing = undefined;
+        });
     if (!this.running) this.wake();
     return "syncing";
   }
@@ -536,7 +553,13 @@ export class Loops {
       }
       this.boards.set(repo, { board, at: Date.now() });
       this.syncRevision++;
-      if (!previous || previous.error)
+      if (
+        !previous ||
+        previous.error ||
+        previous.board.waiting?.length !== board.waiting?.length ||
+        previous.board.solutions.length !== board.solutions.length ||
+        previous.board.tasks.length !== board.tasks.length
+      )
         console.log(
           "Stitch Loop sync",
           repo,
@@ -770,8 +793,21 @@ export class Loops {
         console.warn("Stitch Loop sync failed");
       }
       const view = this.snapshot();
+      console.log(
+        "Loop inventory",
+        "cycle=" + this.syncCycle,
+        "ready=" + view.projects.filter((p) => p.ready).length,
+        "errors=" + view.projects.filter((p) => !p.paused && p.error).length,
+      );
       const working =
-        view.active || view.projects.some((p) => p.tasks.some((t) => t.state === "PENDING"));
+        view.active ||
+        view.projects.some(
+          (p) =>
+            !p.paused &&
+            (p.waiting.length ||
+              p.solutions.length ||
+              p.tasks.some((t) => t.state === "PENDING" || (t.problem && t.pr))),
+        );
       timer = setTimeout(cycle, again ? 0 : working ? 60000 : 300000);
       again = false;
     };

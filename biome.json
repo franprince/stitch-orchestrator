@@ -140,6 +140,7 @@
         "globals": [
           "$",
           "button",
+          "createModalMutation",
           "data",
           "div",
           "el",
@@ -194,6 +195,7 @@
           "$",
           "batchDetail",
           "button",
+          "createModalMutation",
           "div",
           "el",
           "guardControls",

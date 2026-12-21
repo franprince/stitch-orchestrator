@@ -988,7 +988,7 @@ export class Worker {
       this.note(r, {
         status: "eligible",
         reason:
-          "En el último ciclo no había PRs disponibles en la cola automática. El panel sincroniza GitHub cada 5 min.",
+          "En el último ciclo no había PRs disponibles en la cola automática. El panel sincroniza GitHub por separado.",
       });
     const { batchSize, singleMinutes } = this.controls.read();
     // A run of ineligible early PRs must not starve the rest of a large backlog.
