@@ -548,8 +548,12 @@
   }
   .loop-row,
   .loop-row.can-pick {
+    align-items: start;
     grid-template-columns: 20px 1fr auto;
     gap: 10px;
+  }
+  .loop-row input {
+    margin-top: 2px;
   }
   .loop-copy {
     grid-column: 2 / -1;
@@ -606,7 +610,7 @@
     display: grid;
     height: auto;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-auto-rows: 32px;
+    grid-auto-rows: minmax(44px, auto);
   }
   .loop-work .switch button {
     padding: 0 4px;

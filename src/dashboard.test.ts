@@ -4290,7 +4290,7 @@ test("panel.css styles .selector-feedback as a full-width sticky footer row that
   );
 });
 
-test("selectorDetail renders .selector-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
+test("selectorDetail renders .modal-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
   type FakeNode = {
     tag: string;
     className: string;
@@ -4302,6 +4302,7 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
     disabled: boolean;
     hidden: boolean;
     isConnected: boolean;
+    parentNode: FakeNode | null;
     children: (FakeNode | string)[];
     options: { text: string; value: string; disabled: boolean }[];
     attrs: Map<string, string>;
@@ -4312,6 +4313,358 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
       preventDefault: () => void;
       submitter?: { value: string };
     }) => Promise<void>;
+    classList: {
+      toggle: (cls: string, force?: boolean) => boolean;
+      contains: (cls: string) => boolean;
+    };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    removeAttribute: (k: string) => void;
+    remove: () => void;
+    add: (opt: { text: string; value: string; disabled: boolean }) => void;
+    append: (...nodes: (FakeNode | string)[]) => void;
+    replaceChildren: (...nodes: (FakeNode | string)[]) => void;
+    querySelector: (sel: string) => FakeNode | null;
+    readonly selectedOptions: { text: string; value: string; disabled: boolean }[];
+    readonly elements: FakeNode[];
+  };
+
+  function makeNode(tag: string, cls = "", ...kids: (FakeNode | string)[]): FakeNode {
+    const node: FakeNode = {
+      tag,
+      className: cls,
+      textContent: "",
+      type: "",
+      name: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      parentNode: null,
+      children: [],
+      options: [],
+      attrs: new Map(),
+      classList: {
+        toggle(c: string, force?: boolean) {
+          const list = node.className.split(/\s+/).filter(Boolean);
+          const has = list.includes(c);
+          const next = force ?? !has;
+          if (next && !has) list.push(c);
+          if (!next && has) list.splice(list.indexOf(c), 1);
+          node.className = list.join(" ");
+          return next;
+        },
+        contains(c: string) {
+          return node.className.split(/\s+/).includes(c);
+        },
+      },
+      setAttribute(k: string, v: string) {
+        node.attrs.set(k, v);
+      },
+      getAttribute(k: string) {
+        return node.attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        node.attrs.delete(k);
+      },
+      remove() {
+        if (node.parentNode) {
+          node.parentNode.children = node.parentNode.children.filter((c) => c !== node);
+          node.parentNode = null;
+        }
+      },
+      add(opt) {
+        if (!node.options.length && !node.value) node.value = opt.value;
+        node.options.push(opt);
+      },
+      append(...items) {
+        for (const item of items) {
+          if (typeof item === "string") {
+            node.textContent += item;
+          } else if (item) {
+            item.parentNode = node;
+            node.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items) {
+        for (const child of node.children) {
+          if (typeof child !== "string") child.parentNode = null;
+        }
+        node.children = [];
+        node.textContent = "";
+        node.append(...items);
+      },
+      querySelector(sel: string) {
+        const clsName = sel.startsWith(".") ? sel.slice(1) : sel;
+        const find = (cur: FakeNode): FakeNode | null => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (child.className.split(/\s+/).includes(clsName)) return child;
+            const found = find(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        return find(node);
+      },
+      get selectedOptions() {
+        const match = node.options.find((o) => o.value === node.value);
+        return match ? [match] : [];
+      },
+      get elements() {
+        const out: FakeNode[] = [];
+        const visit = (cur: FakeNode) => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (["input", "select", "button"].includes(child.tag)) out.push(child);
+            visit(child);
+          }
+        };
+        visit(node);
+        return out;
+      },
+    };
+    node.append(...kids);
+    return node;
+  }
+
+  class FakeOption {
+    disabled = false;
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  class FakeFormData {
+    private pairs: [string, string][];
+    constructor(form: FakeNode) {
+      this.pairs = form.elements
+        .filter((f) => f.name && !f.disabled && (f.type !== "checkbox" || f.checked))
+        .map((f) => [f.name, f.value]);
+    }
+    [Symbol.iterator]() {
+      return this.pairs[Symbol.iterator]();
+    }
+  }
+
+  const panelSource = uiText("panel.js");
+  const modalMutationHelper = panelSource.slice(
+    panelSource.indexOf("function createModalMutation("),
+    panelSource.indexOf("function mergeAction("),
+  );
+
+  let shownSection: FakeNode | null = null;
+  let refreshCount = 0;
+  const detailObj = {
+    open: true,
+    close() {
+      detailObj.open = false;
+    },
+  };
+  let nextPostResult: () => Promise<Record<string, unknown>> = async () => ({
+    ok: true,
+    data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
+  });
+
+  const selectorItem = {
+    repo,
+    mode: "github",
+    revision: 1,
+    models: ["haiku", "codex", "sonnet", "opus"],
+    integrations: ["sonnet", "opus"],
+    bounds: { lines: 5000, files: 200 },
+    defaults: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+    settings: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+  };
+
+  const { selectorDetail } = new Function(
+    "data",
+    "reviewModels",
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "healthDetail",
+    "showDetail",
+    "postForm",
+    "refresh",
+    "Option",
+    "FormData",
+    `${modalMutationHelper}
+    ${selectorSource}
+    return { selectorDetail };`,
+  )(
+    { selectors: [structuredClone(selectorItem)] },
+    { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
+    (id: string) => (id === "detail" ? detailObj : { value: repo }),
+    (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("span", cls, ...kids),
+    (cls: string, _title: string, onclick: () => void, label: string) => {
+      const btn = makeNode("button", cls, label);
+      btn.onclick = onclick;
+      return btn;
+    },
+    () => {},
+    (_title: string, section: FakeNode) => {
+      shownSection = section;
+    },
+    async () => nextPostResult(),
+    async () => {
+      refreshCount++;
+    },
+    FakeOption,
+    FakeFormData,
+  );
+
+  selectorDetail();
+  expect(shownSection).not.toBeNull();
+  const root = shownSection!;
+  const getForm = () => root.children[2] as FakeNode;
+  const getActions = () => root.querySelector(".selector-actions")!;
+  const getFeedback = () => root.querySelector(".modal-feedback")!;
+  const getStatus = () => root.querySelector(".modal-status")!;
+  const getAlert = () => root.querySelector(".modal-alert")!;
+  const textOfNode = (n: FakeNode | string): string =>
+    typeof n === "string" ? n : n.textContent + n.children.map(textOfNode).join("");
+
+  // Feedback is the first child inside .selector-actions (followed by consent, dirty confirm, reset, preview, save) with status + alert regions.
+  const actions = getActions();
+  const feedback = getFeedback();
+  const status = getStatus();
+  const alert = getAlert();
+  expect(actions.children[0]).toBe(feedback);
+  expect(actions.children.length).toBe(6);
+  expect(status.getAttribute("role")).toBe("status");
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(textOfNode(status)).toBe("");
+  expect(textOfNode(alert)).toBe("");
+
+  // Preview state shows spinner while simulating, then writes simulation summary into role="status".
+  let resolvePreview!: () => void;
+  nextPostResult = () =>
+    new Promise((resolve) => {
+      resolvePreview = () =>
+        resolve({
+          ok: true,
+          data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
+        });
+    });
+  const form = getForm().children[0] as FakeNode;
+  const previewRun = form.onsubmit!({ preventDefault: () => {}, submitter: { value: "preview" } });
+  expect(status.querySelector(".spinner")).not.toBeNull();
+  expect(textOfNode(status)).toContain("Simulando…");
+  resolvePreview();
+  await previewRun;
+  expect(actions.children[0]).toBe(feedback);
+  expect(status.querySelector(".spinner")).toBeNull();
+  expect(textOfNode(status)).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
+  expect(textOfNode(alert)).toBe("");
+
+  // Stale 409 error writes alert message with role="alert" and offers inline Actualizar panel button.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(textOfNode(alert)).toContain("La configuración cambió");
+  expect(textOfNode(status)).toBe("");
+  const refreshBtn = actions.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
+  ) as FakeNode | undefined;
+  expect(refreshBtn).toBeDefined();
+  refreshBtn!.onclick!();
+  expect(detailObj.open).toBeFalse();
+  expect(refreshCount).toBe(1);
+  detailObj.open = true;
+
+  // Validation 400 error writes alert message with role="alert" and clears refresh button.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 400 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(textOfNode(alert)).toContain("Revisá los modelos y los umbrales disponibles");
+  expect(
+    actions.children.some(
+      (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
+    ),
+  ).toBeFalse();
+
+  // Save state shows spinner while saving, re-renders the form, and writes confirmation into role="status".
+  let resolveSave!: () => void;
+  nextPostResult = () =>
+    new Promise((resolve) => {
+      resolveSave = () =>
+        resolve({
+          ok: true,
+          data: {
+            result: "saved",
+            selector: { ...structuredClone(selectorItem), revision: 2 },
+          },
+        });
+    });
+  const saveRun = form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(status.querySelector(".spinner")).not.toBeNull();
+  expect(textOfNode(status)).toContain("Guardando…");
+  resolveSave();
+  await saveRun;
+  const actionsAfterSave = getActions();
+  const feedbackAfterSave = getFeedback();
+  const statusAfterSave = getStatus();
+  const alertAfterSave = getAlert();
+  expect(actionsAfterSave).not.toBe(actions);
+  expect(actionsAfterSave.children[0]).toBe(feedbackAfterSave);
+  expect(statusAfterSave.getAttribute("role")).toBe("status");
+  expect(textOfNode(statusAfterSave)).toBe(`Configuración guardada para ${repo}.`);
+  expect(textOfNode(alertAfterSave)).toBe("");
+
+  // Updating form input clears feedback cleanly.
+  const formAfterSave = getForm().children[0] as FakeNode;
+  formAfterSave.oninput!();
+  expect(textOfNode(statusAfterSave)).toBe("");
+  expect(textOfNode(alertAfterSave)).toBe("");
+});
+
+test("selectorDetail guards dirty navigation inline, keeps Astra consent in sticky footer, and defaults submit to save", async () => {
+  type FakeNode = {
+    tag: string;
+    className: string;
+    textContent: string;
+    type: string;
+    name: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    hidden: boolean;
+    isConnected: boolean;
+    focused: number;
+    children: (FakeNode | string)[];
+    options: { text: string; value: string; disabled: boolean }[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    oninput?: () => void;
+    onsubmit?: (event: {
+      preventDefault: () => void;
+      submitter?: { value: string };
+    }) => Promise<void>;
+    focus: () => void;
+    reportValidity?: () => boolean;
     classList: {
       toggle: (cls: string, force?: boolean) => boolean;
       contains: (cls: string) => boolean;
@@ -4338,9 +4691,13 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
       disabled: false,
       hidden: false,
       isConnected: true,
+      focused: 0,
       children: [],
       options: [],
       attrs: new Map(),
+      focus() {
+        node.focused++;
+      },
       classList: {
         toggle(c: string, force?: boolean) {
           const list = node.className.split(/\s+/).filter(Boolean);
@@ -4433,17 +4790,17 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
     }
   }
 
+  const secondRepo = "spoty-stats";
   let shownSection: FakeNode | null = null;
-  let nextPostResult: () => Promise<Record<string, unknown>> = async () => ({
-    ok: true,
-    data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
-  });
+  const healthCalls: unknown[] = [];
+  const posted: { path: string; action: string; metered: string | null; lines: string | null }[] =
+    [];
 
-  const selectorItem = {
-    repo,
+  const makeItem = (name: string) => ({
+    repo: name,
     mode: "github",
     revision: 1,
-    models: ["haiku", "codex", "sonnet", "opus"],
+    models: ["haiku", "codex", "sonnet", "opus", "astra"],
     integrations: ["sonnet", "opus"],
     bounds: { lines: 5000, files: 200 },
     defaults: {
@@ -4464,7 +4821,13 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
       standardBatch: "sonnet",
       complexBatch: "opus",
     },
-  };
+  });
+
+  const panelSource = uiText("panel.js");
+  const modalMutationHelper = panelSource.slice(
+    panelSource.indexOf("function createModalMutation("),
+    panelSource.indexOf("function mergeAction("),
+  );
 
   const { selectorDetail } = new Function(
     "data",
@@ -4472,90 +4835,206 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
     "$",
     "el",
     "div",
+    "span",
     "button",
     "healthDetail",
     "showDetail",
     "postForm",
+    "refresh",
     "Option",
     "FormData",
-    `${selectorSource}
+    `${modalMutationHelper}
+    ${selectorSource}
     return { selectorDetail };`,
   )(
-    { selectors: [structuredClone(selectorItem)] },
+    { selectors: [makeItem(repo), makeItem(secondRepo)] },
     { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
     () => ({ value: repo }),
     (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
     (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("span", cls, ...kids),
     (cls: string, _title: string, onclick: () => void, label: string) => {
       const btn = makeNode("button", cls, label);
       btn.onclick = onclick;
       return btn;
     },
-    () => {},
+    (opts: unknown) => healthCalls.push(opts),
     (_title: string, section: FakeNode) => {
       shownSection = section;
     },
-    async () => nextPostResult(),
+    async (path: string, body: URLSearchParams) => {
+      const action = body.get("action") ?? "";
+      posted.push({
+        path,
+        action,
+        metered: body.get("metered"),
+        lines: body.get("lines"),
+      });
+      if (action === "preview") {
+        return {
+          ok: true,
+          data: { result: "preview", counts: { opus: 1, sonnet: 2, changed: 1, forced: 0 } },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          result: "saved",
+          selector: {
+            ...makeItem(body.get("repo") ?? repo),
+            revision: 2,
+            settings: {
+              simple: body.get("simple"),
+              standard: body.get("standard"),
+              complex: body.get("complex"),
+              lines: Number(body.get("lines")),
+              files: Number(body.get("files")),
+              standardBatch: body.get("standardBatch"),
+              complexBatch: body.get("complexBatch"),
+            },
+          },
+        },
+      };
+    },
+    async () => {},
     FakeOption,
     FakeFormData,
   );
 
   selectorDetail();
-  expect(shownSection).not.toBeNull();
   const root = shownSection!;
-  const getForm = () => root.children[2] as FakeNode;
+  const backBtn = root.children[0] as FakeNode;
+  const projectSelect = (root.children[1] as FakeNode).children[0] as FakeNode;
+  const getForm = () => (root.children[2] as FakeNode).children[0] as FakeNode;
   const getActions = () => root.querySelector(".selector-actions")!;
-  const getFeedback = () => root.querySelector(".selector-feedback")!;
+  const getStatus = () => root.querySelector(".modal-status")!;
+  const getAlert = () => root.querySelector(".modal-alert")!;
+  const textOfNode = (n: FakeNode | string): string =>
+    typeof n === "string" ? n : n.textContent + n.children.map(textOfNode).join("");
+  const getConsent = () => root.querySelector(".selector-consent")!;
+  const getConfirm = () => root.querySelector(".selector-confirm")!;
+  const getControl = (name: string) => getForm().elements.find((e) => e.name === name)!;
+  const getButtonByText = (text: string) =>
+    getForm().elements.find((e) => e.tag === "button" && e.textContent === text)!;
 
-  // Feedback is the first child inside .selector-actions (before reset, preview, save) with role="status".
+  // 1. "Simular lotes" is type="button", "Guardar" is the sole type="submit".
+  const previewBtn = getButtonByText("Simular lotes");
+  const saveBtn = getButtonByText("Guardar");
+  expect(previewBtn.type).toBe("button");
+  expect(saveBtn.type).toBe("submit");
+  expect(getForm().elements.filter((e) => e.tag === "button" && e.type === "submit")).toEqual([
+    saveBtn,
+  ]);
+
+  // 2. Clean navigation works immediately without showing dirty confirmation.
+  expect(getConfirm().hidden).toBeTrue();
+  backBtn.onclick!();
+  expect(healthCalls).toEqual([{ tab: "status" }]);
+  expect(getConfirm().hidden).toBeTrue();
+
+  // 3. Selecting "astra" reveals .selector-consent inside .selector-actions and shows orange feedback.
   const actions = getActions();
-  const feedback = getFeedback();
-  expect(actions.children[0]).toBe(feedback);
-  expect(actions.children.length).toBe(4);
-  expect(feedback.getAttribute("role")).toBe("status");
-  expect(feedback.textContent).toBe("");
+  const consent = getConsent();
+  expect(actions.children.includes(consent)).toBeTrue();
+  expect(consent.hidden).toBeTrue();
 
-  // Preview state writes simulation summary into .selector-feedback inside .selector-actions.
-  const form = getForm().children[0] as FakeNode;
-  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "preview" } });
-  expect(actions.children[0]).toBe(feedback);
-  expect(feedback.textContent).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
-  expect(feedback.classList.contains("orange")).toBeFalse();
+  const complexSelect = getControl("complex");
+  complexSelect.value = "astra";
+  getForm().oninput!();
+  expect(consent.hidden).toBeFalse();
+  expect(saveBtn.disabled).toBeTrue();
+  expect(getAlert().classList.contains("orange")).toBeTrue();
+  expect(textOfNode(getAlert())).toContain("OpenAI");
 
-  // Stale 409 error writes orange error message inside .selector-actions.
-  nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
-  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
-  expect(feedback.textContent).toContain("La configuración cambió");
-  expect(feedback.classList.contains("orange")).toBeTrue();
+  // Pressing Enter while Save is disabled never submits save or preview.
+  await getForm().onsubmit!({ preventDefault: () => {} });
+  expect(posted.length).toBe(0);
 
-  // Validation 400 error writes orange error message inside .selector-actions.
-  nextPostResult = async () => ({ ok: false, stale: true, status: 400 });
-  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
-  expect(feedback.textContent).toContain("Revisá los modelos y los umbrales disponibles");
-  expect(feedback.classList.contains("orange")).toBeTrue();
+  // Checking consent clears the orange warning and enables Guardar.
+  const meteredCheckbox = getControl("metered");
+  meteredCheckbox.checked = true;
+  meteredCheckbox.onchange!();
+  expect(saveBtn.disabled).toBeFalse();
+  expect(textOfNode(getAlert())).toBe("");
+  expect(textOfNode(getStatus())).toBe("");
 
-  // Save state re-renders the form and writes confirmation into the new .selector-actions .selector-feedback.
-  nextPostResult = async () => ({
-    ok: true,
-    data: {
-      result: "saved",
-      selector: { ...structuredClone(selectorItem), revision: 2 },
-    },
+  // 4. Dirty guard on project switch: keeps active repo, shows inline confirm, cancel restores repo & keeps edits.
+  const linesInput = getControl("lines");
+  linesInput.value = "450";
+  getForm().oninput!();
+
+  projectSelect.value = secondRepo;
+  projectSelect.onchange!();
+  expect(projectSelect.value).toBe(repo);
+  expect(getConfirm().hidden).toBeFalse();
+  expect(getConfirm().textContent || (getConfirm().children[0] as FakeNode).textContent).toContain(
+    secondRepo,
+  );
+  const cancelBtn = getButtonByText("Seguir editando");
+  cancelBtn.onclick!();
+  expect(getConfirm().hidden).toBeTrue();
+  expect(projectSelect.value).toBe(repo);
+  expect(linesInput.value).toBe("450");
+
+  // 5. Dirty guard on back navigation: cancel keeps form, reverting edits clears prompt automatically.
+  backBtn.onclick!();
+  expect(healthCalls.length).toBe(1);
+  expect(getConfirm().hidden).toBeFalse();
+  linesInput.value = "300";
+  complexSelect.value = "opus";
+  getForm().oninput!();
+  expect(getConfirm().hidden).toBeTrue();
+
+  // 6. Clicking "Simular lotes" runs form.reportValidity() first; invalid thresholds block preview submission.
+  let validityCalls = 0;
+  let formValid = false;
+  getForm().reportValidity = () => {
+    validityCalls++;
+    return formValid;
+  };
+  const postedBeforeInvalidPreview = posted.length;
+  await previewBtn.onclick!();
+  expect(validityCalls).toBe(1);
+  expect(posted.length).toBe(postedBeforeInvalidPreview);
+
+  formValid = true;
+  await previewBtn.onclick!();
+  expect(validityCalls).toBe(2);
+  expect(posted.at(-1)?.action).toBe("preview");
+  expect(textOfNode(getStatus())).toContain("Integración · 3 lotes · Opus 1 · Sonnet 2");
+
+  // 7. Pressing Enter (form.onsubmit with no submitter) submits action=save and clears dirty prompt on success.
+  linesInput.value = "420";
+  getForm().oninput!();
+  await getForm().onsubmit!({ preventDefault: () => {} });
+  expect(posted.at(-1)).toEqual({
+    path: "/dashboard/selector",
+    action: "save",
+    metered: null,
+    lines: "420",
   });
-  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
-  const actionsAfterSave = getActions();
-  const feedbackAfterSave = getFeedback();
-  expect(actionsAfterSave).not.toBe(actions);
-  expect(actionsAfterSave.children[0]).toBe(feedbackAfterSave);
-  expect(feedbackAfterSave.getAttribute("role")).toBe("status");
-  expect(feedbackAfterSave.textContent).toBe(`Configuración guardada para ${repo}.`);
-  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+  expect(getConfirm().hidden).toBeTrue();
+  expect(textOfNode(getStatus())).toBe(`Configuración guardada para ${repo}.`);
 
-  // Updating form input clears feedback cleanly.
-  const formAfterSave = getForm().children[0] as FakeNode;
-  formAfterSave.oninput!();
-  expect(feedbackAfterSave.textContent).toBe("");
-  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+  // 8. Confirming discard on project switch switches to secondRepo cleanly.
+  getControl("lines").value = "999";
+  getForm().oninput!();
+  projectSelect.value = secondRepo;
+  projectSelect.onchange!();
+  expect(getConfirm().hidden).toBeFalse();
+  const discardSwitchBtn = getButtonByText("Descartar y cambiar");
+  discardSwitchBtn.onclick!();
+  expect(projectSelect.value).toBe(secondRepo);
+  expect(String(getControl("lines").value)).toBe("300");
+
+  // 9. Confirming discard on back navigation invokes healthDetail({ tab: "status" }).
+  getControl("files").value = "25";
+  getForm().oninput!();
+  backBtn.onclick!();
+  expect(getConfirm().hidden).toBeFalse();
+  const discardBackBtn = getButtonByText("Descartar y salir");
+  discardBackBtn.onclick!();
+  expect(healthCalls.length).toBe(2);
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
@@ -8844,17 +9323,42 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
       textContent: text,
       disabled: false,
       checked: false,
+      hidden: false,
       isConnected: true,
+      parentNode: null as any,
       children: [] as any[],
       attrs: new Map<string, string>(),
       setAttribute(k: string, v: string) {
         this.attrs.set(k, v);
       },
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        this.attrs.delete(k);
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter((c: any) => c !== this);
+          this.parentNode = null;
+        }
+      },
       append(...items: any[]) {
         for (const item of items) {
           if (typeof item === "string") this.textContent += item;
-          else if (item) this.children.push(item);
+          else if (item) {
+            item.parentNode = this;
+            this.children.push(item);
+          }
         }
+      },
+      replaceChildren(...items: any[]) {
+        for (const child of this.children) {
+          if (child && typeof child === "object") child.parentNode = null;
+        }
+        this.children = [];
+        this.textContent = "";
+        this.append(...items);
       },
       querySelectorAll(sel: string) {
         const tags = sel.split(",").map((s) => s.trim().toUpperCase());
@@ -10865,7 +11369,34 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   const detailDialog = getEl("detail");
   const detailContent = getEl("detail-content");
   detailDialog.append(detailContent);
-  getEl("modal").append(makeElement("", "form"));
+  const modalDialog = getEl("modal");
+  const modalForm = makeElement("", "form");
+  modalForm.action = "/dashboard/release";
+  const modalTarget = getEl("target");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  modalTarget.value = repo;
+  const modalConfirm = getEl("confirmRepo");
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  modalConfirm.value = repo;
+  const modalCsrf = makeElement("", "input");
+  modalCsrf.name = "csrf";
+  modalCsrf.value = "csrf-1";
+  const modalWarning = getEl("warning");
+  const modalCancel = getEl("cancel");
+  modalCancel.tagName = "BUTTON";
+  modalCancel.type = "button";
+  modalCancel.textContent = "Cancelar";
+  const modalSubmit = getEl("submit");
+  modalSubmit.tagName = "BUTTON";
+  modalSubmit.type = "submit";
+  modalSubmit.textContent = "Encolar release";
+  const modalActions = makeElement("", "div");
+  modalActions.className = "dialog-actions flex";
+  modalActions.append(modalCancel, modalSubmit);
+  modalForm.append(modalTarget, modalConfirm, modalCsrf, modalWarning, modalActions);
+  modalDialog.append(modalForm);
   const noticeEl = getEl("notice");
   const dismissBtn = makeElement("", "button");
   dismissBtn.className = "dismiss";
@@ -10884,7 +11415,9 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     },
     querySelectorAll: (sel: string) => {
       if (sel === 'input[name="csrf"]') {
-        return walk(detailContent).filter((n) => n.tagName === "INPUT" && n.name === "csrf");
+        return [...walk(detailContent), ...walk(modalForm)].filter(
+          (n) => n.tagName === "INPUT" && n.name === "csrf",
+        );
       }
       return [];
     },
@@ -10948,8 +11481,10 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     return {
       renderBatchDetail,
       releaseDetail,
+      confirmMerge,
       confirmReview,
       conflictDialog,
+      resolutionDialog,
       submitMutation,
       getData: () => data,
       clearNotice,
@@ -11251,6 +11786,157 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   expect(
     walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Cerrar"),
   ).toBeTrue();
+
+  // --- 5. confirmMerge: spinner, unavailable recoverable retry, stale + blocked/refused/unknown inline refresh ---
+  const mergePR = {
+    repo,
+    num: 31,
+    title: "Manual merge PR",
+    sha: "9".repeat(40),
+    base: "develop",
+    codexReview: "approved",
+    canMerge: true,
+  };
+  env.confirmMerge(mergePR);
+  const mergeButtons = () => walk(detailContent).filter((n) => n.tagName === "BUTTON");
+  const mergeCancel = mergeButtons().find((b) => textOf(b) === "Cancelar");
+  const mergeSubmit = mergeButtons().find((b) => textOf(b).includes("Confirmar merge"));
+  const mergeStatus = walk(detailContent).find((n) => n.getAttribute("aria-live") === "polite");
+  const mergeAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+  expect(mergeStatus.getAttribute("role")).toBe("status");
+
+  // 5a. unavailable: shows spinner while in flight, keeps submit enabled for retry, no #notice
+  let resolveUnavailable!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((resolve) => {
+      resolveUnavailable = () => resolve(Response.json({ result: "unavailable" }));
+    });
+  const unavailRun = mergeSubmit.onclick();
+  expect(mergeSubmit.disabled).toBeTrue();
+  expect(mergeCancel.disabled).toBeTrue();
+  expect(textOf(mergeStatus)).toContain("Verificando el PR en GitHub…");
+  expect(walk(mergeStatus).some((n) => n.className === "spinner")).toBeTrue();
+  resolveUnavailable();
+  await unavailRun;
+  expect(textOf(mergeAlert)).toContain("No se pudo verificar el PR en GitHub");
+  expect(mergeSubmit.disabled).toBeFalse();
+  expect(mergeCancel.disabled).toBeFalse();
+  expect(noticeEl.hidden).toBeTrue();
+
+  // 5b. stale (409): switches Cancelar -> Cerrar, disables submit, offers Actualizar panel
+  fetchHandler = async () => new Response("", { status: 409 });
+  await mergeSubmit.onclick();
+  expect(textOf(mergeAlert)).toContain("Actualizá el panel antes de continuar");
+  expect(mergeCancel.textContent).toBe("Cerrar");
+  expect(mergeSubmit.disabled).toBeTrue();
+  expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
+  expect(noticeEl.hidden).toBeTrue();
+
+  // 5c. blocked / refused / unknown: shows inline Actualizar panel button and no #notice while open
+  for (const outcome of ["blocked", "refused", "unknown"]) {
+    env.confirmMerge(mergePR);
+    const submitBtn = mergeButtons().find((b) => textOf(b).includes("Confirmar merge"));
+    fetchHandler = async () => Response.json({ result: outcome });
+    await submitBtn.onclick();
+    const alertBox = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+    expect(textOf(alertBox).length).toBeGreaterThan(0);
+    expect(submitBtn.disabled).toBeTrue();
+    expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
+    expect(noticeEl.hidden).toBeTrue();
+  }
+
+  // --- 6. resolutionDialog: action menu (observe) + confirmation view spinner, stale refresh, no duplicate #notice ---
+  const resPR = {
+    repo,
+    num: 42,
+    title: "Blocked PR",
+    sha: "8".repeat(40),
+    base: "develop",
+    resolution: { status: "blocked", batch: "b-res", astra: "", stopped: false },
+  };
+  env.resolutionDialog(resPR);
+  const observeBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n).includes("Pasar a observación"),
+  );
+  const resStatus = walk(detailContent).find((n) => n.getAttribute("aria-live") === "polite");
+  const resAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+  let resolveObserve!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((resolve) => {
+      resolveObserve = () => resolve(new Response("", { status: 409 }));
+    });
+  const observeRun = observeBtn.onclick();
+  expect(textOf(resStatus)).toContain("Pasando el PR a observación…");
+  expect(walk(resStatus).some((n) => n.className === "spinner")).toBeTrue();
+  resolveObserve();
+  await observeRun;
+  expect(textOf(resAlert)).toContain("Actualizá el panel");
+  expect(
+    walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Actualizar panel"),
+  ).toBeTrue();
+  expect(noticeEl.hidden).toBeTrue();
+
+  // Network error while #detail is open suppresses #notice; when closed routes to #notice
+  fetchHandler = async () => {
+    throw new Error("resolve timeout");
+  };
+  await observeBtn.onclick();
+  expect(textOf(resAlert)).toContain("Sin confirmación");
+  expect(noticeEl.hidden).toBeTrue();
+
+  let failClosedResolve!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((_resolve, reject) => {
+      failClosedResolve = () => reject(new Error("offline"));
+    });
+  const closedResolveRun = observeBtn.onclick();
+  detailDialog.close();
+  failClosedResolve();
+  await closedResolveRun;
+  expect(noticeEl.hidden).toBeFalse();
+  expect(noticeEl.firstElementChild.textContent).toContain("Sin confirmación");
+  env.clearNotice();
+
+  // --- 7. Manual release #modal: guards #cancel + #submit + #target, spinner, role="alert", inline refresh closes #modal ---
+  getEl("new").onclick();
+  expect(modalDialog.open).toBeTrue();
+  const modalStatus = walk(modalForm).find((n) => n.getAttribute?.("aria-live") === "polite");
+  const modalAlert = walk(modalForm).find((n) => n.getAttribute?.("role") === "alert");
+  expect(modalStatus).toBeTruthy();
+  expect(modalAlert).toBeTruthy();
+  const initialWarning = modalWarning.textContent;
+  let resolveModalRel!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((resolve) => {
+      resolveModalRel = () =>
+        resolve(
+          Response.json(
+            { result: "blocked", error: "El proyecto está en pausa." },
+            { status: 409 },
+          ),
+        );
+    });
+  const modalRelRun = env.submitMutation(modalForm, modalSubmit, "release");
+  expect(modalCancel.disabled).toBeTrue();
+  expect(modalSubmit.disabled).toBeTrue();
+  expect(modalTarget.disabled).toBeTrue();
+  expect(textOf(modalStatus)).toContain("Encolando la release…");
+  expect(walk(modalStatus).some((n) => n.className === "spinner")).toBeTrue();
+  resolveModalRel();
+  await modalRelRun;
+  expect(modalCancel.disabled).toBeFalse();
+  expect(modalTarget.disabled).toBeFalse();
+  expect(textOf(modalAlert)).toContain("El proyecto está en pausa");
+  expect(modalWarning.textContent).toBe(initialWarning);
+  expect(noticeEl.hidden).toBeTrue();
+  const modalRefreshBtn = walk(modalForm).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Actualizar panel",
+  );
+  expect(modalRefreshBtn).toBeTruthy();
+  const prevModalRefresh = refreshCount;
+  modalRefreshBtn.onclick();
+  expect(modalDialog.open).toBeFalse();
+  expect(refreshCount).toBe(prevModalRefresh + 1);
   expect(reloadCount).toBe(0);
 });
 
@@ -11478,4 +12164,452 @@ test("only the authenticated PR detail includes the current scope explanation", 
   expect(await (await send("/data")).text()).not.toContain(reason);
   db.run("UPDATE metrics SET data=json_set(data,'$.sha',?) WHERE num=37", [base]);
   expect(await (await send(route)).text()).not.toContain(reason);
+});
+
+test("pending Loop rows prioritize automation-selected alternative and pre-select it in confirmation modal", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const now = Date.now();
+  const makeSolution = (
+    key: string,
+    rank: number,
+    insights: string[],
+    verdict: "suggest" | "review" | "reject",
+    title: string,
+    problem: string,
+    automatic?: string,
+  ) => ({
+    key,
+    rank,
+    title,
+    problem,
+    summary: "Resumen " + key,
+    goals: ["g1"],
+    insights,
+    updated: 100 - rank,
+    risk: "HIGH",
+    advice: { verdict, reason: "Detalle " + key },
+    ...(automatic ? { automatic } : {}),
+  });
+
+  const autoNote = "Inicio automático · Astra · Menor riesgo.";
+  const evalNote = "En evaluación · Pendiente de Astra";
+  const waitNote = "En espera · Esperando cupo";
+
+  let currentBoard = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [
+          makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
+          makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto", autoNote),
+          makeSolution("n2", 2, ["i2"], "review", "No-start rank 2", "Problema eval", evalNote),
+          makeSolution("n1", 1, ["i2"], "review", "No-start rank 1", "Problema eval", evalNote),
+          makeSolution("a1", 1, ["i3"], "review", "Advice review", "Problema advice", waitNote),
+          makeSolution("a2", 2, ["i3"], "suggest", "Advice suggest", "Problema advice", waitNote),
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(currentBoard) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  const rows = get("loop-list").children;
+  expect(rows).toHaveLength(3);
+
+  const autoRow = rows.find((r: any) => text(r).includes("Problema auto"));
+  expect(autoRow).toBeDefined();
+  expect(text(autoRow)).toContain("Opción 2 (elegida)");
+  expect(text(autoRow)).toContain(autoNote);
+
+  const autoStartBtn = nodes(autoRow).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Iniciar Problema auto",
+  );
+  autoStartBtn.click();
+  const modalSelect = nodes(get("detail-content")).find(
+    (n) => n.tagName === "SELECT" && n.name === "pick",
+  );
+  expect(modalSelect.value).toBe("k2");
+  expect(text(get("detail-content"))).toContain(autoNote);
+
+  const evalRow = rows.find((r: any) => text(r).includes("Problema eval"));
+  expect(evalRow).toBeDefined();
+  expect(text(evalRow)).toContain("No-start rank 1");
+  expect(text(evalRow)).toContain(evalNote);
+
+  const evalStartBtn = nodes(evalRow).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Iniciar Problema eval",
+  );
+  evalStartBtn.click();
+  const evalSelect = nodes(get("detail-content")).find(
+    (n) => n.tagName === "SELECT" && n.name === "pick",
+  );
+  expect(evalSelect.value).toBe("n1");
+
+  const adviceRow = rows.find((r: any) => text(r).includes("Problema advice"));
+  expect(adviceRow).toBeDefined();
+  expect(text(adviceRow)).toContain("Advice suggest");
+  expect(text(adviceRow)).toContain(waitNote);
+
+  // Close the confirmation modal before testing refresh reconciliation.
+  get("detail").close();
+
+  // If a user checks the rank-1 option before automation selects a lower-ranked option,
+  // refreshing drops the stale pick key instead of keeping the superseded option checked.
+  currentBoard = {
+    ...currentBoard,
+    projects: [
+      {
+        ...currentBoard.projects[0],
+        solutions: [
+          makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
+          makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto"),
+        ],
+      },
+    ],
+  };
+  await h.api.refresh();
+  const beforeCheckbox = nodes(get("loop-list")).find(
+    (n) => n.tagName === "INPUT" && n.type === "checkbox",
+  );
+  beforeCheckbox.checked = true;
+  beforeCheckbox.onchange();
+  expect(get("loop-selection").hidden).toBe(false);
+
+  currentBoard = {
+    ...currentBoard,
+    projects: [
+      {
+        ...currentBoard.projects[0],
+        solutions: [
+          makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
+          makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto", autoNote),
+        ],
+      },
+    ],
+  };
+  await h.api.refresh();
+  const afterCheckbox = nodes(get("loop-list")).find(
+    (n) => n.tagName === "INPUT" && n.type === "checkbox",
+  );
+  expect(afterCheckbox.checked).toBe(false);
+  expect(get("loop-selection").hidden).toBe(true);
+});
+
+test("Service Status expands invalid collapsed quota groups, preserves edits via modalMutation, focuses Cancelar on pause, and renders Próximo cupo once", async () => {
+  const walk = (node: any, visit: (el: any) => void) => {
+    if (!node || typeof node !== "object") return;
+    visit(node);
+    for (const child of node.children ?? []) walk(child, visit);
+  };
+  const findAll = (root: any, pred: (el: any) => boolean) => {
+    const out: any[] = [];
+    walk(root, (el) => {
+      if (pred(el)) out.push(el);
+    });
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  class SubmitterFormData {
+    private entries: [string, string][];
+    constructor(form: any, submitter?: any) {
+      const out: [string, string][] = [];
+      const visit = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          out.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) visit(child);
+      };
+      visit(form);
+      if (submitter?.name) out.push([submitter.name, String(submitter.value ?? "")]);
+      this.entries = out;
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  let fetchCalls = 0;
+  let fetchHandler: (url: string, init?: any) => Promise<Response> = async () =>
+    Response.json({ result: "save" });
+
+  const snap = sampleSnapshot({
+    csrf: "csrf-initial",
+    stopped: [],
+    quota: {
+      limit: 10,
+      used: 2,
+      remaining: 8,
+      paused: false,
+      revision: 3,
+      caps: { [repo]: 4 },
+      counts: { [repo]: 2 },
+      activeRepos: [],
+      nextAt: Date.now() + 3600_000,
+      busySeconds: 30,
+      idleSeconds: 120,
+      singleMinutes: 60,
+      batchSize: 5,
+      parallelBatches: 4,
+      ranges: {
+        busySeconds: [5, 300],
+        idleSeconds: [10, 600],
+        singleMinutes: [0, 1440],
+        batchSize: [1, 10],
+        parallelBatches: [1, 8],
+        loopLimit: [1, 20],
+      },
+    },
+  });
+
+  const h = createPanelHarness(snap, {
+    manualTimers: true,
+    formData: SubmitterFormData,
+    fetchImpl: async (url, init) => {
+      fetchCalls++;
+      return fetchHandler(url, init);
+    },
+  });
+  // Mirror real DOM containment so $("detail").contains(form) is true.
+  const detailEl = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detailEl.append(detailContent);
+  const noticeEl = h.document.getElementById("notice");
+  noticeEl.hidden = true;
+
+  // Open Service Status on the Limits tab.
+  h.elements.get("loop-settings").onclick({ type: "click" });
+  expect(detailEl.open).toBeTrue();
+
+  // 1. Single "Próximo cupo" notice in Limits tab when data.quota.nextAt is present.
+  const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
+  const nextQuotaNotices = findAll(
+    limitsPanel,
+    (el) => el.tagName === "P" && textOf(el).includes("Próximo cupo"),
+  );
+  expect(nextQuotaNotices).toHaveLength(1);
+
+  // 2. Clicking "Pausar" in pauseControls focuses "Cancelar", not "Confirmar pausa".
+  const pausePanel = findAll(detailContent, (el) => el.id === "service-panel-pause")[0];
+  const pauseForm = findAll(pausePanel, (el) => el.tagName === "FORM")[0];
+  const pauseTrigger = findAll(
+    pauseForm,
+    (el) =>
+      el.tagName === "BUTTON" && el.getAttribute("aria-label") === "Pausar Orquestador completo",
+  )[0];
+  const cancelBtn = findAll(
+    pauseForm,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Cancelar",
+  )[0];
+  const confirmBtn = findAll(
+    pauseForm,
+    (el) =>
+      el.tagName === "BUTTON" &&
+      el.getAttribute("aria-label") === "Confirmar pausa de Orquestador completo",
+  )[0];
+  expect(pauseTrigger).toBeDefined();
+  expect(cancelBtn).toBeDefined();
+  expect(confirmBtn).toBeDefined();
+  pauseTrigger.onclick();
+  expect(h.document.activeElement).toBe(cancelBtn);
+  expect(h.document.activeElement).not.toBe(confirmBtn);
+  cancelBtn.onclick();
+
+  // 3. Collapsed quota validation expands <details class="settings-group">, focuses invalid input, and blocks fetch.
+  const reviewForm = findAll(limitsPanel, (el) => el.tagName === "FORM")[0];
+  expect(reviewForm.noValidate).toBeTrue();
+  const quotaGroup = findAll(
+    reviewForm,
+    (el) => el.tagName === "DETAILS" && String(el.className).includes("settings-group"),
+  )[0];
+  expect(quotaGroup.open).toBeFalse();
+  const limitInput = reviewForm.elements.limit;
+  const capInput = reviewForm.elements["cap." + repo];
+  const reviewSubmit = findAll(
+    reviewForm,
+    (el) => el.tagName === "BUTTON" && el.type === "submit",
+  )[0];
+  let reportedInvalid = 0;
+  limitInput.validity = { valid: false };
+  limitInput.value = "0";
+  limitInput.reportValidity = () => {
+    reportedInvalid++;
+    return false;
+  };
+  reviewForm.checkValidity = () => false;
+  reviewForm.onsubmit({ preventDefault() {}, submitter: reviewSubmit });
+  expect(quotaGroup.open).toBeTrue();
+  expect(h.document.activeElement).toBe(limitInput);
+  expect(reportedInvalid).toBe(1);
+  expect(fetchCalls).toBe(0);
+
+  // Also verify collapsed cap.* input expands and receives focus.
+  quotaGroup.open = false;
+  limitInput.validity = { valid: true };
+  limitInput.value = "15";
+  capInput.validity = { valid: false };
+  capInput.value = "-1";
+  let reportedCap = 0;
+  capInput.reportValidity = () => {
+    reportedCap++;
+    return false;
+  };
+  reviewForm.onsubmit({ preventDefault() {}, submitter: reviewSubmit });
+  expect(quotaGroup.open).toBeTrue();
+  expect(h.document.activeElement).toBe(capInput);
+  expect(reportedCap).toBe(1);
+  expect(fetchCalls).toBe(0);
+
+  // Restore validity for submission tests and mirror action attribute.
+  capInput.validity = { valid: true };
+  capInput.value = "7";
+  reviewForm.elements.busySeconds.value = "45";
+  reviewForm.checkValidity = () => true;
+  reviewForm.setAttribute("action", "/dashboard/worker");
+
+  const reviewAlert = findAll(reviewForm, (el) => el.getAttribute("role") === "alert")[0];
+  expect(reviewAlert).toBeDefined();
+
+  // 4. Network error shows one alert inside #detail, leaves #notice hidden, preserves typed fields.
+  fetchHandler = async () => {
+    throw new Error("offline");
+  };
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("No se pudo enviar la solicitud");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements["cap." + repo].value).toBe("7");
+  expect(reviewForm.elements.busySeconds.value).toBe("45");
+  expect(findAll(detailContent, (el) => el.tagName === "FORM")[0]).toBe(reviewForm);
+
+  // 5. Server error (500) shows one alert inside #detail, leaves #notice hidden, preserves typed fields.
+  fetchHandler = async () => Response.json({ error: "Error interno del worker." }, { status: 500 });
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("Error interno del worker.");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements["cap." + repo].value).toBe("7");
+  expect(reviewForm.elements.busySeconds.value).toBe("45");
+
+  // 6. Stale response (409) calls modalMutation.setStale without rebuilding #detail-content or touching #notice.
+  fetchHandler = async () =>
+    Response.json(
+      { result: "stale", snapshot: { ...snap, csrf: "csrf-after-stale" } },
+      { status: 409 },
+    );
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("La configuración cambió en otra pestaña");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements.csrf.value).toBe("csrf-after-stale");
+  expect(
+    findAll(reviewForm, (el) => el.tagName === "BUTTON" && textOf(el) === "Actualizar panel"),
+  ).toHaveLength(1);
+
+  // 7. csrf_mismatch updates hidden csrf input in place, preserves edits, leaves #notice hidden, and retry succeeds.
+  const postedCsrfs: string[] = [];
+  fetchHandler = async (url, init) => {
+    if (url === "/dashboard/data") {
+      return Response.json({ ...snap, csrf: "csrf-rotated" });
+    }
+    const body = init?.body as URLSearchParams | undefined;
+    const sentCsrf = body?.get("csrf") ?? "";
+    postedCsrfs.push(sentCsrf);
+    if (sentCsrf !== "csrf-rotated") {
+      return Response.json({ error: "La sesión cambió.", code: "csrf_mismatch" }, { status: 403 });
+    }
+    return Response.json({
+      result: "save",
+      snapshot: {
+        ...snap,
+        csrf: "csrf-saved",
+        quota: {
+          ...snap.quota,
+          limit: 15,
+          revision: 4,
+        },
+      },
+    });
+  };
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(textOf(reviewAlert)).toContain("La sesión se actualizó");
+  expect(noticeEl.hidden).toBeTrue();
+  expect(reviewForm.elements.csrf.value).toBe("csrf-rotated");
+  expect(reviewForm.elements.limit.value).toBe("15");
+  expect(reviewForm.elements["cap." + repo].value).toBe("7");
+
+  // Retrying immediately uses the rotated CSRF and rebuilds #detail-content with success feedback on the active Limits tab.
+  // Re-attach querySelector for active tab detection in healthDetail.
+  detailContent.querySelector = (sel: string) =>
+    sel === '.service-tab[aria-selected="true"]'
+      ? (findAll(
+          detailContent,
+          (el) =>
+            String(el.className).includes("service-tab") &&
+            el.getAttribute("aria-selected") === "true",
+        )[0] ?? null)
+      : null;
+  await h.api.submitMutation(reviewForm, reviewSubmit, "worker");
+  expect(postedCsrfs).toEqual(["csrf-after-stale", "csrf-rotated"]);
+  expect(h.api.getData().quota.limit).toBe(15);
+  expect(
+    findAll(detailContent, (el) => el.id === "service-tab-limits")[0].getAttribute("aria-selected"),
+  ).toBe("true");
+  expect(findAll(detailContent, (el) => el.role === "status")).toHaveLength(1);
+  expect(textOf(findAll(detailContent, (el) => el.role === "status")[0])).toContain(
+    "Configuración guardada",
+  );
+
+  // 8. pauseControls also uses modalMutation in place on error without touching #notice.
+  noticeEl.hidden = true;
+  const freshPausePanel = findAll(detailContent, (el) => el.id === "service-panel-pause")[0];
+  const freshPauseForm = findAll(freshPausePanel, (el) => el.tagName === "FORM")[0];
+  freshPauseForm.setAttribute("action", "/dashboard/worker");
+  const pauseAlert = findAll(freshPauseForm, (el) => el.getAttribute("role") === "alert")[0];
+  const freshConfirmBtn = findAll(
+    freshPauseForm,
+    (el) =>
+      el.tagName === "BUTTON" &&
+      el.getAttribute("aria-label") === "Confirmar pausa de Orquestador completo",
+  )[0];
+  freshPauseForm.elements.action.value = "stop";
+  fetchHandler = async () => {
+    throw new Error("network down");
+  };
+  await h.api.submitMutation(freshPauseForm, freshConfirmBtn, "worker");
+  expect(textOf(pauseAlert)).toContain("No se pudo enviar la solicitud");
+  expect(noticeEl.hidden).toBeTrue();
 });
