@@ -11,7 +11,7 @@ import {
 import { notifyPolicy } from "./policy";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
-import { feedback, stitchHeaders } from "./stitch";
+import { stitchHeaders, sweepFeedback } from "./stitch";
 
 const repo = "sample-project";
 const sha = "a".repeat(40);
@@ -181,26 +181,25 @@ test("Stitch recognizes pre-rename artifacts and publishes the canonical link on
       ],
     });
   }) as unknown as typeof fetch;
+  const b = {
+    repo: "brave-video-downloader",
+    id: "a",
+    pr: 18,
+    state: "done",
+    attempt: 1,
+    started: 1,
+    base_sha: sha,
+    items: [{ pr: 11, head_sha: sha, paths: [] }],
+  };
+  db.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+  db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
   for (let n = 0; n < 2; n++)
-    await feedback(
-      db,
-      {
-        repo: "brave-video-downloader",
-        id: "a",
-        pr: 18,
-        state: "done",
-        attempt: 1,
-        started: 1,
-        base_sha: sha,
-        items: [{ pr: 11, head_sha: sha, paths: [] }],
-      },
-      "test",
-      "AQ.mock",
-      mock,
-    );
+    await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
+      request: mock,
+    });
   expect(posts).toBe(1);
 });
-test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/429, and never resends unknown or timed-out POSTs", async () => {
+test("Stitch feedback rejects invalid workspaces before requests, retries 401/403/429, and never resends unknown or timed-out POSTs", async () => {
   const doneBatch = (id: string) => ({
     repo: "brave-video-downloader",
     id,
@@ -211,6 +210,11 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
     base_sha: sha,
     items: [{ pr: 11, head_sha: sha, paths: [] }],
   });
+  const seed = (targetDb: Queue["db"], id: string) => {
+    const b = doneBatch(id);
+    targetDb.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+    targetDb.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+  };
   const tasksResponse = () =>
     Response.json({
       tasks: [
@@ -227,23 +231,23 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
       ],
     });
 
-  // Invalid workspace ID fails before creating the feedback table or making requests
+  // Invalid workspace ID skips requests and writes no feedback rows
   const invalidDb = new Queue().db;
+  seed(invalidDb, "bad");
   let invalidCalls = 0;
   const invalidMock = (async () => {
     invalidCalls++;
     return Response.json({});
   }) as unknown as typeof fetch;
-  await expect(
-    feedback(invalidDb, doneBatch("bad"), "../evil", "AQ.mock", invalidMock),
-  ).rejects.toThrow("Invalid workspace ID");
+  await sweepFeedback(invalidDb, ["brave-video-downloader"], () => "../evil", "AQ.mock", {
+    request: invalidMock,
+  });
   expect(invalidCalls).toBe(0);
-  expect(
-    invalidDb.query("SELECT name FROM sqlite_master WHERE type='table' AND name='feedback'").get(),
-  ).toBeNull();
+  expect(invalidDb.query("SELECT * FROM feedback").all()).toHaveLength(0);
 
-  // Retryable statuses (401, 403, 429) delete the claim row so a subsequent call retries and succeeds
+  // Retryable statuses (401, 403, 429) delete the claim row so a subsequent sweep retries and succeeds
   const db = new Queue().db;
+  seed(db, "retry-batch");
   const retryStatuses = [401, 403, 429];
   let postIndex = 0;
   let posts = 0;
@@ -259,19 +263,22 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
     }
     return tasksResponse();
   }) as unknown as typeof fetch;
-  for (const status of retryStatuses) {
-    await expect(
-      feedback(db, doneBatch("retry-batch"), "test", "AQ.mock", retryMock),
-    ).rejects.toThrow("Stitch contexts " + status);
+  for (let i = 0; i < retryStatuses.length; i++) {
+    await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
+      request: retryMock,
+    });
     expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toBeNull();
   }
-  await feedback(db, doneBatch("retry-batch"), "test", "AQ.mock", retryMock);
+  await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
+    request: retryMock,
+  });
   expect(db.query("SELECT state FROM feedback WHERE id=?").get("retry-batch")).toEqual({
     state: "sent",
   });
   expect(posts).toBe(4);
 
   // Non-retryable error marks row as unknown and prevents duplicate POSTs
+  seed(db, "unknown-batch");
   let unknownPosts = 0;
   const unknownMock = (async (_url: string, options: any) => {
     if (options.method === "POST") {
@@ -280,16 +287,19 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
     }
     return tasksResponse();
   }) as unknown as typeof fetch;
-  await expect(
-    feedback(db, doneBatch("unknown-batch"), "test", "AQ.mock", unknownMock),
-  ).rejects.toThrow("Stitch contexts 500");
+  await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
+    request: unknownMock,
+  });
   expect(db.query("SELECT state FROM feedback WHERE id=?").get("unknown-batch")).toEqual({
     state: "unknown",
   });
-  await feedback(db, doneBatch("unknown-batch"), "test", "AQ.mock", unknownMock);
+  await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
+    request: unknownMock,
+  });
   expect(unknownPosts).toBe(1);
 
   // Timeout/network error leaves row in sending state and never resends an ambiguous POST
+  seed(db, "timeout-batch");
   let timeoutPosts = 0;
   const timeoutMock = (async (_url: string, options: any) => {
     if (options.method === "POST") {
@@ -298,12 +308,14 @@ test("Stitch feedback rejects invalid workspaces before writes, retries 401/403/
     }
     return tasksResponse();
   }) as unknown as typeof fetch;
-  await expect(
-    feedback(db, doneBatch("timeout-batch"), "test", "AQ.mock", timeoutMock),
-  ).rejects.toThrow("timeout");
+  await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
+    request: timeoutMock,
+  });
   expect(db.query("SELECT state FROM feedback WHERE id=?").get("timeout-batch")).toEqual({
     state: "sending",
   });
-  await feedback(db, doneBatch("timeout-batch"), "test", "AQ.mock", timeoutMock);
+  await sweepFeedback(db, ["brave-video-downloader"], () => "test", "AQ.mock", {
+    request: timeoutMock,
+  });
   expect(timeoutPosts).toBe(1);
 });
