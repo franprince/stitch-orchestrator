@@ -453,6 +453,7 @@ test("Metrics.poll runs repo syncs with bounded concurrency of 4 and reschedules
     }) as unknown as typeof fetch;
 
     const pollPromise = metrics.poll(repos, () => false, request);
+    const manual = metrics.refresh(repos, () => false, request);
     await Bun.sleep(15);
 
     expect(started).toHaveLength(4);
@@ -470,7 +471,7 @@ test("Metrics.poll runs repo syncs with bounded concurrency of 4 and reschedules
     expect(scheduledDelays).toEqual([]);
 
     for (const r of ["repo-3", "repo-4", "repo-5", "repo-6"]) gates.get(r)!.resolve();
-    await pollPromise;
+    await Promise.all([pollPromise, manual]);
 
     expect(inFlight).toBe(0);
     expect(maxInFlight).toBe(4);

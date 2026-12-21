@@ -3468,7 +3468,7 @@ function healthDetail(options = {}) {
     el(
       "p",
       "",
-      "Los PRs se sincronizan cada cinco minutos. Este panel consulta los datos guardados cada minuto.",
+      "El panel consulta los PRs cada minuto con Loops habilitado y cada cinco minutos en los demás casos.",
     ),
   ];
   const limitsPanel = data.quota
@@ -4011,15 +4011,23 @@ let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
 async function refresh({ manual = false } = {}) {
-  if (refreshing || document.hidden) return;
+  if (document.hidden) return;
   if (document.querySelector("dialog[open]")) {
     pendingRefresh = true;
     return;
   }
   pendingRefresh = false;
+  // A slow or failed dashboard snapshot must not swallow a Loops refresh.
+  if (manual && location.hash === "#loops") {
+    await loopPanel.sync();
+    loopPanel.display();
+    return;
+  }
+  if (refreshing) return;
   const revision = mutationRevision;
   const csrf = data.csrf;
   refreshing = true;
+  const loopRead = location.hash === "#loops" ? loopPanel.load().then(loopPanel.display) : null;
   $("refresh").setAttribute("aria-busy", "true");
   try {
     const releases = location.hash === "#releases";
@@ -4069,10 +4077,7 @@ async function refresh({ manual = false } = {}) {
         lastListData = resolvedListData;
       }
       showStatus();
-      if (location.hash === "#loops") {
-        await (manual ? loopPanel.sync() : loopPanel.load());
-        loopPanel.display();
-      }
+      if (location.hash === "#loops") loopPanel.display();
       if ($("notice").dataset.sync) clearNotice();
       return;
     }
@@ -4099,7 +4104,6 @@ async function refresh({ manual = false } = {}) {
       lastListPayload = null;
     }
     if (csrfChanged) updateCsrf(data.csrf);
-    if (location.hash === "#loops") await (manual ? loopPanel.sync() : loopPanel.load());
     display(prefetchedList);
     // A live update should not drop keyboard focus from a row or chart.
     if (focused && !focused.isConnected) {
@@ -4116,13 +4120,20 @@ async function refresh({ manual = false } = {}) {
     }
     if ($("notice").dataset.sync) clearNotice();
   } catch {
-    notice("No se pudo actualizar el panel. Se muestran los últimos datos disponibles.", true, {
-      label: "Reintentar",
-      onClick: () => refresh(),
-    });
+    notice(
+      location.hash === "#loops"
+        ? "No se pudo actualizar el resumen general. Los loops se consultan por separado."
+        : "No se pudo actualizar el panel. Se muestran los últimos datos disponibles.",
+      true,
+      {
+        label: "Reintentar",
+        onClick: () => refresh(),
+      },
+    );
     $("notice").dataset.sync = "error";
   } finally {
     refreshing = false;
+    await loopRead;
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
   }
 }
