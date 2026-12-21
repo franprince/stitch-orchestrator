@@ -2173,6 +2173,7 @@ function createPanelHarness(
     hash?: string;
     search?: string;
     fetchImpl?: (url: string, init?: any) => Promise<Response>;
+    formData?: any;
     manualTimers?: boolean;
     hasDialog?: () => boolean;
   } = {},
@@ -2488,6 +2489,7 @@ function createPanelHarness(
     "location",
     "history",
     "fetch",
+    "FormData",
     "Option",
     "CSS",
     "setTimeout",
@@ -2520,6 +2522,7 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      submitMutation,
       restoreDetailFocus,
       loopPanel,
       getData: () => data,
@@ -2565,6 +2568,7 @@ function createPanelHarness(
     locationObj,
     historyObj,
     opts.fetchImpl ?? defaultFetch,
+    opts.formData ?? FormData,
     FakeOption,
     { escape: (s: string) => s },
     opts.manualTimers ? fakeSetTimeout : setTimeout,
@@ -4171,6 +4175,286 @@ test("panel.css pins .dialog-actions and .selector-panel .selector-actions as st
     /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
   );
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
+});
+
+test("panel.css styles .selector-feedback as a full-width sticky footer row that collapses without display:none", async () => {
+  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
+  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*flex:\s*0 0 100%;/s);
+  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*margin:\s*0;/s);
+  const emptyRule = css.match(/\.selector-panel \.selector-feedback:empty\s*\{([^}]*)\}/s);
+  expect(emptyRule).not.toBeNull();
+  expect(emptyRule?.[1]).not.toMatch(/display:\s*none/i);
+  expect(css).toMatch(
+    /\.selector-panel \.selector-feedback:not\(:empty\)\s*\{[^}]*background:\s*var\(--inset\);/s,
+  );
+});
+
+test("selectorDetail renders .selector-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
+  type FakeNode = {
+    tag: string;
+    className: string;
+    textContent: string;
+    type: string;
+    name: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    hidden: boolean;
+    isConnected: boolean;
+    children: (FakeNode | string)[];
+    options: { text: string; value: string; disabled: boolean }[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    oninput?: () => void;
+    onsubmit?: (event: {
+      preventDefault: () => void;
+      submitter?: { value: string };
+    }) => Promise<void>;
+    classList: {
+      toggle: (cls: string, force?: boolean) => boolean;
+      contains: (cls: string) => boolean;
+    };
+    setAttribute: (k: string, v: string) => void;
+    getAttribute: (k: string) => string | null;
+    add: (opt: { text: string; value: string; disabled: boolean }) => void;
+    append: (...nodes: (FakeNode | string)[]) => void;
+    replaceChildren: (...nodes: (FakeNode | string)[]) => void;
+    querySelector: (sel: string) => FakeNode | null;
+    readonly selectedOptions: { text: string; value: string; disabled: boolean }[];
+    readonly elements: FakeNode[];
+  };
+
+  function makeNode(tag: string, cls = "", ...kids: (FakeNode | string)[]): FakeNode {
+    const node: FakeNode = {
+      tag,
+      className: cls,
+      textContent: "",
+      type: "",
+      name: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      isConnected: true,
+      children: [],
+      options: [],
+      attrs: new Map(),
+      classList: {
+        toggle(c: string, force?: boolean) {
+          const list = node.className.split(/\s+/).filter(Boolean);
+          const has = list.includes(c);
+          const next = force ?? !has;
+          if (next && !has) list.push(c);
+          if (!next && has) list.splice(list.indexOf(c), 1);
+          node.className = list.join(" ");
+          return next;
+        },
+        contains(c: string) {
+          return node.className.split(/\s+/).includes(c);
+        },
+      },
+      setAttribute(k: string, v: string) {
+        node.attrs.set(k, v);
+      },
+      getAttribute(k: string) {
+        return node.attrs.get(k) ?? null;
+      },
+      add(opt) {
+        if (!node.options.length && !node.value) node.value = opt.value;
+        node.options.push(opt);
+      },
+      append(...items) {
+        for (const item of items) {
+          if (typeof item === "string") {
+            node.textContent += item;
+          } else if (item) {
+            node.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items) {
+        node.children = [];
+        node.textContent = "";
+        node.append(...items);
+      },
+      querySelector(sel: string) {
+        const clsName = sel.startsWith(".") ? sel.slice(1) : sel;
+        const find = (cur: FakeNode): FakeNode | null => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (child.className.split(/\s+/).includes(clsName)) return child;
+            const found = find(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        return find(node);
+      },
+      get selectedOptions() {
+        const match = node.options.find((o) => o.value === node.value);
+        return match ? [match] : [];
+      },
+      get elements() {
+        const out: FakeNode[] = [];
+        const visit = (cur: FakeNode) => {
+          for (const child of cur.children) {
+            if (typeof child === "string") continue;
+            if (["input", "select", "button"].includes(child.tag)) out.push(child);
+            visit(child);
+          }
+        };
+        visit(node);
+        return out;
+      },
+    };
+    node.append(...kids);
+    return node;
+  }
+
+  class FakeOption {
+    disabled = false;
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  class FakeFormData {
+    private pairs: [string, string][];
+    constructor(form: FakeNode) {
+      this.pairs = form.elements
+        .filter((f) => f.name && !f.disabled && (f.type !== "checkbox" || f.checked))
+        .map((f) => [f.name, f.value]);
+    }
+    [Symbol.iterator]() {
+      return this.pairs[Symbol.iterator]();
+    }
+  }
+
+  let shownSection: FakeNode | null = null;
+  let nextPostResult: () => Promise<Record<string, unknown>> = async () => ({
+    ok: true,
+    data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
+  });
+
+  const selectorItem = {
+    repo,
+    mode: "github",
+    revision: 1,
+    models: ["haiku", "codex", "sonnet", "opus"],
+    integrations: ["sonnet", "opus"],
+    bounds: { lines: 5000, files: 200 },
+    defaults: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+    settings: {
+      simple: "haiku",
+      standard: "sonnet",
+      complex: "opus",
+      lines: 300,
+      files: 10,
+      standardBatch: "sonnet",
+      complexBatch: "opus",
+    },
+  };
+
+  const { selectorDetail } = new Function(
+    "data",
+    "reviewModels",
+    "$",
+    "el",
+    "div",
+    "button",
+    "healthDetail",
+    "showDetail",
+    "postForm",
+    "Option",
+    "FormData",
+    `${selectorSource}
+    return { selectorDetail };`,
+  )(
+    { selectors: [structuredClone(selectorItem)] },
+    { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
+    () => ({ value: repo }),
+    (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls: string, _title: string, onclick: () => void, label: string) => {
+      const btn = makeNode("button", cls, label);
+      btn.onclick = onclick;
+      return btn;
+    },
+    () => {},
+    (_title: string, section: FakeNode) => {
+      shownSection = section;
+    },
+    async () => nextPostResult(),
+    FakeOption,
+    FakeFormData,
+  );
+
+  selectorDetail();
+  expect(shownSection).not.toBeNull();
+  const root = shownSection!;
+  const getForm = () => root.children[2] as FakeNode;
+  const getActions = () => root.querySelector(".selector-actions")!;
+  const getFeedback = () => root.querySelector(".selector-feedback")!;
+
+  // Feedback is the first child inside .selector-actions (before reset, preview, save) with role="status".
+  const actions = getActions();
+  const feedback = getFeedback();
+  expect(actions.children[0]).toBe(feedback);
+  expect(actions.children.length).toBe(4);
+  expect(feedback.getAttribute("role")).toBe("status");
+  expect(feedback.textContent).toBe("");
+
+  // Preview state writes simulation summary into .selector-feedback inside .selector-actions.
+  const form = getForm().children[0] as FakeNode;
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "preview" } });
+  expect(actions.children[0]).toBe(feedback);
+  expect(feedback.textContent).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
+  expect(feedback.classList.contains("orange")).toBeFalse();
+
+  // Stale 409 error writes orange error message inside .selector-actions.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(feedback.textContent).toContain("La configuración cambió");
+  expect(feedback.classList.contains("orange")).toBeTrue();
+
+  // Validation 400 error writes orange error message inside .selector-actions.
+  nextPostResult = async () => ({ ok: false, stale: true, status: 400 });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(feedback.textContent).toContain("Revisá los modelos y los umbrales disponibles");
+  expect(feedback.classList.contains("orange")).toBeTrue();
+
+  // Save state re-renders the form and writes confirmation into the new .selector-actions .selector-feedback.
+  nextPostResult = async () => ({
+    ok: true,
+    data: {
+      result: "saved",
+      selector: { ...structuredClone(selectorItem), revision: 2 },
+    },
+  });
+  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  const actionsAfterSave = getActions();
+  const feedbackAfterSave = getFeedback();
+  expect(actionsAfterSave).not.toBe(actions);
+  expect(actionsAfterSave.children[0]).toBe(feedbackAfterSave);
+  expect(feedbackAfterSave.getAttribute("role")).toBe("status");
+  expect(feedbackAfterSave.textContent).toBe(`Configuración guardada para ${repo}.`);
+  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+
+  // Updating form input clears feedback cleanly.
+  const formAfterSave = getForm().children[0] as FakeNode;
+  formAfterSave.oninput!();
+  expect(feedbackAfterSave.textContent).toBe("");
+  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
@@ -9563,4 +9847,191 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Cerrar"),
   ).toBeTrue();
   expect(reloadCount).toBe(0);
+});
+
+test("initial filtered or paginated list load failure renders inline error state with guarded retry and accurate banner copy", async () => {
+  const initial = sampleSnapshot();
+  const example = initial._allRows[0];
+  const rows = Array.from({ length: 25 }, (_, i) => ({
+    ...example,
+    repo,
+    num: 300 + i,
+    state: "OPEN",
+    integrated: false,
+    conflict: false,
+    resolution: { status: "blocked", stopped: false },
+  }));
+  initial._allRows = rows;
+  initial.rows = rows.slice(0, 10);
+  initial.rowsTotal = rows.length;
+  initial.unmergedTotal = rows.length;
+  initial.unblockCount = rows.length;
+
+  let failFetch = true;
+  let fetchCount = 0;
+  const h = createPanelHarness(initial, {
+    hash: "#prs",
+    search: `?repo=${encodeURIComponent(repo)}&page=2`,
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/prs") {
+        fetchCount++;
+        if (failFetch) return new Response("error", { status: 500 });
+        return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
+      }
+      return Response.json(initial);
+    },
+  });
+
+  // Allow the initial display() -> displayList() promise to settle.
+  await new Promise((r) => setTimeout(r, 0));
+  expect(fetchCount).toBe(1);
+
+  // Inline error state is rendered inside #list using .empty and .empty-actions.
+  const listChildren = h.elements.get("list").children;
+  expect(listChildren).toHaveLength(1);
+  const emptyBox = listChildren[0];
+  expect(emptyBox.className).toBe("empty");
+  expect(emptyBox.children[0].tagName).toBe("SVG");
+  expect(emptyBox.children[1].tagName).toBe("H3");
+  expect(emptyBox.children[1].children).toEqual(["No se pudo cargar la lista."]);
+  const actionsBox = emptyBox.children[2];
+  expect(actionsBox.className).toBe("empty-actions flex");
+  const inlineRetry = actionsBox.children[0];
+  expect(inlineRetry.tagName).toBe("BUTTON");
+  expect(inlineRetry.type).toBe("button");
+  expect(inlineRetry.getAttribute("aria-label")).toBe("Reintentar");
+  expect(inlineRetry.children).toEqual(["Reintentar"]);
+
+  // Pagination footer and controls reflect empty/uncommitted state even with page=2 in URL.
+  expect(h.api.getPage()).toBe(2);
+  expect(h.elements.get("count").textContent).toBe("Sin datos");
+  expect(h.elements.get("page").textContent).toBe("–");
+  expect(h.elements.get("prev").disabled).toBeTrue();
+  expect(h.elements.get("next").disabled).toBeTrue();
+  expect(h.elements.get("unblock").hidden).toBeTrue();
+  expect(h.elements.get("unblock").disabled).toBeFalse();
+  expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
+
+  // Banner uses accurate initial-load error copy instead of stale-data copy.
+  const noticeEl = h.elements.get("notice");
+  expect(noticeEl.hidden).toBeFalse();
+  expect(noticeEl.dataset.sync).toBe("error");
+  expect(noticeEl.firstElementChild.textContent).toBe("No se pudo cargar la lista.");
+  expect(noticeEl.querySelector(".notice-action")).not.toBeNull();
+
+  // Guard: clicking the inline retry button after switching to another tab must do nothing.
+  h.location.hash = "#releases";
+  inlineRetry.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(fetchCount).toBe(1);
+
+  // Returning to the failed hash and clicking inline Reintentar recovers the list.
+  h.location.hash = "#prs";
+  failFetch = false;
+  inlineRetry.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(fetchCount).toBe(2);
+  expect(h.elements.get("count").textContent).toContain("de 25 PRs");
+  expect(h.elements.get("page").textContent).toBe("3 / 3");
+  expect(h.elements.get("prev").disabled).toBeFalse();
+  expect(h.elements.get("next").disabled).toBeTrue();
+  expect(h.elements.get("unblock").hidden).toBeFalse();
+  expect(noticeEl.hidden).toBeTrue();
+});
+
+test("submitMutation csrf_mismatch recovery syncs dataEtag for subsequent refresh() calls", async () => {
+  const initial = sampleSnapshot();
+  initial.csrf = "csrf-v1";
+  const seenDataHeaders: Array<string | null> = [];
+  let dataVersion: string | null = 'W/"data-v1"';
+  let currentCsrf = "csrf-v1";
+
+  class FakeFormData {
+    private entries: [string, string][];
+    constructor(form: { fields: () => [string, string][] }) {
+      this.entries = form.fields();
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  const h = createPanelHarness(initial, {
+    manualTimers: true,
+    formData: FakeFormData,
+    fetchImpl: async (url, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined);
+      const u = new URL(url, origin);
+      if (u.pathname === "/dashboard/data") {
+        const ifNoneMatch = headers.get("if-none-match");
+        seenDataHeaders.push(ifNoneMatch);
+        if (dataVersion && ifNoneMatch === dataVersion) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: dataVersion, "Cache-Control": "private, no-cache" },
+          });
+        }
+        const responseHeaders: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Cache-Control": "private, no-cache",
+        };
+        if (dataVersion) responseHeaders.ETag = dataVersion;
+        return new Response(JSON.stringify({ ...initial, csrf: currentCsrf }), {
+          status: 200,
+          headers: responseHeaders,
+        });
+      }
+      if (u.pathname === "/dashboard/worker") {
+        return Response.json(
+          { error: "La sesión cambió.", code: "csrf_mismatch" },
+          { status: 403 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    },
+  });
+
+  // Prime dataEtag with W/"data-v1" via refresh().
+  await h.api.refresh();
+  expect(seenDataHeaders).toEqual([null]);
+  seenDataHeaders.length = 0;
+
+  // Trigger csrf_mismatch recovery where /dashboard/data returns a new ETag W/"data-v2".
+  currentCsrf = "csrf-v2";
+  dataVersion = 'W/"data-v2"';
+  const workerBtn = { disabled: false };
+  const workerForm = {
+    dataset: {} as Record<string, string>,
+    isConnected: true,
+    getAttribute: () => "/dashboard/worker",
+    querySelectorAll: () => [workerBtn],
+    fields: (): [string, string][] => [
+      ["action", "save"],
+      ["revision", "0"],
+      ["csrf", h.api.getData().csrf],
+    ],
+  };
+  await h.api.submitMutation(workerForm, workerBtn, "worker");
+  expect(h.api.getData().csrf).toBe("csrf-v2");
+  expect(seenDataHeaders).toEqual([null]);
+  seenDataHeaders.length = 0;
+
+  // Next refresh() must send the recovered ETag W/"data-v2" rather than stale W/"data-v1".
+  await h.api.refresh();
+  expect(seenDataHeaders).toEqual(['W/"data-v2"']);
+  seenDataHeaders.length = 0;
+
+  // Trigger csrf_mismatch recovery where /dashboard/data omits ETag -> dataEtag resets to null.
+  currentCsrf = "csrf-v3";
+  dataVersion = null;
+  await h.api.submitMutation(workerForm, workerBtn, "worker");
+  expect(h.api.getData().csrf).toBe("csrf-v3");
+  expect(seenDataHeaders).toEqual([null]);
+  seenDataHeaders.length = 0;
+
+  // Next refresh() must not send any If-None-Match header.
+  await h.api.refresh();
+  expect(seenDataHeaders).toEqual([null]);
 });

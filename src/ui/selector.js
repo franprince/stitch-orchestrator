@@ -144,7 +144,7 @@ function selectorDetail() {
       type: "submit",
       value: "save",
     });
-    form.append(feedback, div("selector-actions flex", reset, preview, save));
+    form.append(div("selector-actions flex", feedback, reset, preview, save));
     function update() {
       const paid = Object.values(controls).some((input) => input.value === "astra");
       consent.hidden = !paid;

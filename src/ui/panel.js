@@ -946,6 +946,16 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
   }
   return box;
 }
+function listErrorState(onRetry) {
+  const retry = button("text-link", "Reintentar", onRetry, "Reintentar");
+  retry.type = "button";
+  return div(
+    "empty",
+    icon("warning"),
+    el("h3", "", "No se pudo cargar la lista."),
+    div("empty-actions flex", retry),
+  );
+}
 const filterKeys = ["stage", "state", "eligibility", "base", "review", "level", "model", "verdict"];
 const filterNames = {
   eligibility: "Elegibilidad",
@@ -1539,6 +1549,11 @@ async function displayList(prefetched) {
   } catch (err) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     if (attemptedState.hash !== location.hash) return;
+    const retry = () => {
+      if (seq !== listSeq || location.hash !== (committedListState ?? attemptedState).hash) return;
+      applyListState(attemptedState);
+      display();
+    };
     if (committedListState) {
       applyListState(committedListState);
       if (
@@ -1552,19 +1567,24 @@ async function displayList(prefetched) {
         currentSummary().unassigned,
       );
       unblockBtn.hidden = committedListState.unblockHidden;
+      prevBtn.disabled = page === 0;
+      nextBtn.disabled = page + 1 >= listPages;
+    } else {
+      listEl.replaceChildren(listErrorState(retry));
+      $("count").textContent = "Sin datos";
+      $("page").textContent = "–";
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      unblockBtn.hidden = true;
     }
-    prevBtn.disabled = page === 0;
-    nextBtn.disabled = page + 1 >= listPages;
     unblockBtn.disabled = false;
-    notice("No se pudo actualizar la lista. Se muestran los últimos datos disponibles.", true, {
-      label: "Reintentar",
-      onClick: () => {
-        if (seq !== listSeq || location.hash !== (committedListState ?? attemptedState).hash)
-          return;
-        applyListState(attemptedState);
-        display();
-      },
-    });
+    notice(
+      committedListState
+        ? "No se pudo actualizar la lista. Se muestran los últimos datos disponibles."
+        : "No se pudo cargar la lista.",
+      true,
+      { label: "Reintentar", onClick: retry },
+    );
     $("notice").dataset.sync = "error";
   } finally {
     if (listAbort === controller) listAbort = null;
@@ -3721,6 +3741,7 @@ async function submitMutation(form, submitter, kind) {
       if (kind === "worker") loopPanel.invalidate();
       data = fresh;
       lastPayload = JSON.stringify(data);
+      dataEtag = snapRes.headers?.get?.("etag") || null;
       updateCsrf(data.csrf);
       display();
       const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
