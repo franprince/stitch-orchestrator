@@ -1,14 +1,18 @@
 import { expect, test } from "bun:test";
 import { integrationReady } from "./auto-recovery";
 import { actionsGate, checks, matchesRunPR, workflows } from "./ci";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { type API, GitHubError } from "./github";
-import { batchSummaries, classify, type Row } from "./metrics";
+import type { Board } from "./loop-api";
+import { Loops } from "./loops";
+import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import { inspectWorkflow } from "./onboard";
 import { pcWait } from "./pc-ci";
 import { requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { blockedReview } from "./review-report";
 import { reviewTarget } from "./review-requests";
+import { sweepFeedback } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
 const sha = (c: string) => c.repeat(40);
@@ -32,7 +36,7 @@ jobs:
 `;
 const label = { name: "stitch-ci" };
 
-function sandbox(adjust = false) {
+function sandbox(adjust = false, { fromLoop = false } = {}) {
   const q = new Queue();
   const b: Batch = {
     repo,
@@ -62,7 +66,7 @@ function sandbox(adjust = false) {
     changed_files: 1,
     created_at: new Date().toISOString(),
   };
-  q.replace(repo, [pr]);
+  if (!fromLoop) q.replace(repo, [pr]);
   const config = {
     base,
     workflow,
@@ -116,7 +120,8 @@ function sandbox(adjust = false) {
     if (method) writes.push(method + " " + path);
     if (path === "branches/develop") return { commit: { sha: config.base } };
     if (path === "pulls/23") return structuredClone(pr);
-    if (path === "pulls?state=open&base=develop&per_page=100&page=1") return [pr];
+    if (path === "pulls?state=open&base=develop&per_page=100&page=1")
+      return pr.state === "open" ? [pr] : [];
     if (path === "pulls/23/files?per_page=100") return [file(config.applied)];
     if (path.startsWith("pulls/23/reviews?"))
       return config.changes
@@ -276,19 +281,43 @@ function sandbox(adjust = false) {
     throw Error("Unexpected call " + path);
   };
   const boot = () =>
-    new Worker(
+    new (fromLoop ? Worker : ApprovedWorker)(
       q,
       () => api,
       (async (_: string, options: RequestInit) => {
-        calls.push(JSON.parse(JSON.parse(String(options.body)).text));
+        const body = JSON.parse(String(options.body));
+        if (body.text?.format?.name === "pr_scope") {
+          expect(JSON.parse(body.input).files[0].patch).toContain("+original");
+          return Response.json({
+            status: "completed",
+            model: body.model,
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({ verdict: "allow", reason: "style" }),
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        calls.push(JSON.parse(body.text));
         return Response.json({ claude_code_session_id: "cse_retry" });
       }) as unknown as typeof fetch,
       {
+        OPENAI_API_KEY: "test",
+        NIHONGO_RENSHUU_ROUTINE_ID: "trig_sonnet",
+        NIHONGO_RENSHUU_ROUTINE_TOKEN: "mock",
         NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
         NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "mock",
       },
     );
-  boot().save(b, "awaiting");
+  if (!fromLoop) boot().save(b, "awaiting");
   const latest = () => boot().all()[0];
   const step = async (allow = true) => {
     const w = boot();
@@ -310,6 +339,111 @@ function sandbox(adjust = false) {
     writes,
   };
 }
+
+test("a Loop suggestion reaches review, fresh CI, merge and one Stitch notification without dashboard actions", async () => {
+  const s = sandbox(false, { fromLoop: true });
+  s.pr.state = "absent";
+  s.pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  const worker = s.boot();
+  const { db } = worker.q;
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "accessibility", title: "Accessibility" }],
+    tasks: [],
+    solutions: [
+      {
+        id: "contrast",
+        key: "v1",
+        title: s.pr.title,
+        problem: "Low contrast",
+        summary: "Improve contrast",
+        goals: ["accessibility"],
+        insights: ["a"],
+        risk: "LOW",
+        updated: 1,
+      },
+    ],
+  };
+  const loops = new Loops(
+    db,
+    [repo],
+    {
+      read: async () => structuredClone(board),
+      check: async () => true,
+      start: async (_repo, _board, item) => {
+        s.pr.state = "open";
+        const task = {
+          id: "task",
+          assessment: item.id,
+          title: item.title,
+          goals: item.goals,
+          insights: item.insights,
+          state: "COMPLETED",
+          updated: 2,
+          pr: s.pr.number,
+        };
+        board.tasks.push(task);
+        return task;
+      },
+    },
+    () => false,
+    metrics,
+    undefined,
+    (repos) => worker.listForRepos(repos),
+    { repos: [repo] },
+  );
+  const notifications: string[] = [];
+  const notify = () =>
+    sweepFeedback(db, [repo], () => "w", "fixture", {
+      request: (async (_url: string, opts: RequestInit) => {
+        if (opts.method === "POST") {
+          notifications.push(JSON.parse(String(opts.body)).data);
+          return Response.json({});
+        }
+        return Response.json({
+          tasks: board.tasks.map((t) => ({
+            name: t.id,
+            artifacts: [
+              { pullRequest: { url: "https://github.com/" + fullName(repo) + "/pull/" + t.pr } },
+            ],
+          })),
+        });
+      }) as typeof fetch,
+    });
+  await worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  await loops.tick();
+  const evaluated = new Promise<void>((resolve) => {
+    worker.onWake = resolve;
+  });
+  await worker.tick([repo]);
+  expect(s.calls).toHaveLength(0);
+  await evaluated;
+  await worker.tick([repo]);
+  expect(s.calls[0].items).toEqual([{ pr: s.pr.number, head_sha: source }]);
+  expect((await s.step()).reviewVerdict).toBe("ok");
+  await s.step();
+  expect(s.writes).toContain("POST issues/23/labels");
+  await notify();
+  expect(notifications).toHaveLength(0);
+  expect(s.pr.merged).toBeFalse();
+  s.runs.push(s.run(12));
+  expect((await s.step()).state).toBe("closing");
+  expect((await s.step()).state).toBe("done");
+  expect(s.pr.merged).toBeTrue();
+  await loops.tick();
+  await notify();
+  await notify();
+  expect(board.tasks).toHaveLength(1);
+  expect(notifications).toHaveLength(1);
+  expect(JSON.parse(notifications[0])).toMatchObject({
+    tasks: ["task"],
+    status: "merged",
+    branch: "develop",
+  });
+});
 
 function blockedSource() {
   const s = sandbox();
