@@ -2202,8 +2202,35 @@ function createPanelHarness(
     };
   }
 
+  function setConnected(node: any, connected: boolean) {
+    if (!node || typeof node !== "object") return;
+    node.isConnected = connected;
+    for (const child of node.children ?? []) setConnected(child, connected);
+  }
+
+  function matchAttrSelector(node: any, sel: string): boolean {
+    if (!node || typeof node !== "object") return false;
+    const m = sel.match(/^\[(data-focus-key|aria-label|href)="([^"]*)"\]$/);
+    if (!m) return false;
+    const [, attr, val] = m;
+    if (attr === "data-focus-key") return node.dataset?.focusKey === val;
+    if (attr === "href") return node.href === val || node.getAttribute?.("href") === val;
+    return node.getAttribute?.(attr) === val;
+  }
+
+  function findInTree(root: any, sel: string): any {
+    if (!root || typeof root !== "object") return null;
+    for (const child of root.children ?? []) {
+      if (matchAttrSelector(child, sel)) return child;
+      const found = findInTree(child, sel);
+      if (found) return found;
+    }
+    return null;
+  }
+
   function makeElement(id = "", tag = "div") {
     const attrs = new Map<string, string>();
+    const listeners = new Map<string, { fn: (e?: any) => void; once?: boolean }[]>();
     const options: any[] = [];
     const el: any = {
       id,
@@ -2276,12 +2303,34 @@ function createPanelHarness(
         }
       },
       replaceChildren(...nodes: any[]) {
+        for (const prev of this.children) {
+          if (prev && typeof prev === "object") {
+            prev._parent = null;
+            setConnected(prev, false);
+          }
+        }
         this.children = [...nodes];
         for (const n of nodes) {
-          if (n && typeof n === "object") n._parent = this;
+          if (n && typeof n === "object") {
+            n._parent = this;
+            setConnected(n, this.isConnected);
+          }
         }
         if (id === "list") listRebuilds++;
         if (id === "metrics") metricsRebuilds++;
+      },
+      contains(node: any) {
+        let cur = node;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur._parent ?? null;
+        }
+        return false;
+      },
+      addEventListener(type: string, fn: (e?: any) => void, eventOpts?: { once?: boolean }) {
+        const list = listeners.get(type) ?? [];
+        list.push({ fn, once: eventOpts?.once });
+        listeners.set(type, list);
       },
       setAttribute(k: string, v: string) {
         attrs.set(k, String(v));
@@ -2303,6 +2352,9 @@ function createPanelHarness(
             ) ?? null
           );
         }
+        if (sel && /^\[(data-focus-key|aria-label|href)="[^"]*"\]$/.test(sel)) {
+          return findInTree(this, sel);
+        }
         return makeElement();
       },
       querySelectorAll() {
@@ -2323,6 +2375,13 @@ function createPanelHarness(
       },
       close() {
         this.open = false;
+        this.onclose?.();
+        const list = listeners.get("close");
+        if (list) {
+          const remaining = list.filter((entry) => !entry.once);
+          listeners.set("close", remaining);
+          for (const entry of list) entry.fn();
+        }
       },
     };
     return el;
@@ -2330,12 +2389,21 @@ function createPanelHarness(
 
   const docListeners = new Map<string, ((e: any) => void)[]>();
   const document: any = {
+    body: { tagName: "BODY" },
+    documentElement: { tagName: "HTML" },
     hidden: false,
     activeElement: null,
     getElementById(id: string) {
       idReads++;
       if (id.startsWith("i-")) return null;
-      if (!elements.has(id)) elements.set(id, makeElement(id));
+      if (!elements.has(id)) {
+        const created = makeElement(id);
+        elements.set(id, created);
+        if (id.startsWith("loop-") && id !== "loop-panel" && id !== "loop-settings") {
+          if (!elements.has("loop-panel")) elements.set("loop-panel", makeElement("loop-panel"));
+          elements.get("loop-panel").append(created);
+        }
+      }
       return elements.get(id);
     },
     createElement(tag: string) {
@@ -2345,7 +2413,20 @@ function createPanelHarness(
       return makeElement("", tag);
     },
     querySelector(selector: string) {
-      if (selector === "dialog[open]" && opts.hasDialog?.()) return makeElement("", "dialog");
+      if (selector === "dialog[open]") {
+        if (opts.hasDialog?.()) return makeElement("", "dialog");
+        const detailEl = elements.get("detail");
+        if (detailEl?.open) return detailEl;
+        return null;
+      }
+      if (/^\[(data-focus-key|aria-label|href)="[^"]*"\]$/.test(selector)) {
+        for (const root of elements.values()) {
+          if (matchAttrSelector(root, selector)) return root;
+          const found = findInTree(root, selector);
+          if (found) return found;
+        }
+        return null;
+      }
       return null;
     },
     querySelectorAll() {
@@ -2439,6 +2520,7 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      restoreDetailFocus,
       loopPanel,
       getData: () => data,
       getPage: () => page,
@@ -2666,7 +2748,10 @@ function sampleLoopSolutions() {
   ];
 }
 
-async function loopPanel(solutions = sampleLoopSolutions()) {
+async function loopPanel(
+  solutions = sampleLoopSolutions(),
+  { initialOffline = false, tasks = [] as any[] } = {},
+) {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const board = {
     active: 0,
@@ -2677,13 +2762,13 @@ async function loopPanel(solutions = sampleLoopSolutions()) {
         repo,
         at: Date.now(),
         ready: true,
-        tasks: [],
+        tasks,
         goals: [{ id: "g", title: "Foco" }],
         solutions,
       },
     ],
   };
-  let offline = false;
+  let offline = initialOffline;
   const h = createPanelHarness(snapshot, {
     hash: "#loops",
     manualTimers: true,
@@ -2712,6 +2797,9 @@ async function loopPanel(solutions = sampleLoopSolutions()) {
     solutions,
     disconnect: () => {
       offline = true;
+    },
+    reconnect: () => {
+      offline = false;
     },
   };
 }
@@ -3122,6 +3210,156 @@ test("#loop-search matches visible advisor verdict labels (Sugerida, Revisar, De
     expect(get("loop-count").textContent).toBe("1 sugerencia");
     expect(text(get("loop-list"))).toContain(expectedProblem);
     expect(text(get("loop-list"))).not.toContain("No hay resultados");
+  }
+});
+
+test("pending rows and confirm modal render scope badges, Stitch insight links, option updates, and scope search", async () => {
+  const items = [
+    {
+      key: "opt-small",
+      rank: 1,
+      title: "Solución chica",
+      problem: "Orden del foco",
+      summary: "Mantener el foco.",
+      goals: ["goal-1"],
+      insights: ["ins-1"],
+      updated: 4,
+      risk: "LOW",
+      size: "SMALL",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "opt-large",
+      rank: 2,
+      title: "Solución grande",
+      problem: "Orden del foco",
+      summary: "Reescribir la gestión del foco.",
+      goals: ["goal-1"],
+      insights: ["ins-1"],
+      updated: 4,
+      risk: "HIGH",
+      size: "LARGE",
+      advice: { verdict: "review", reason: "Stitch señala riesgo alto." },
+    },
+    {
+      key: "opt-multi",
+      rank: 1,
+      title: "Optimizar consultas",
+      problem: "Latencia en tabla · Caché expirada",
+      summary: "Unificar lecturas.",
+      goals: ["goal-1"],
+      insights: ["ins-a", "ins-b"],
+      updated: 3,
+      risk: "MEDIUM",
+      size: "MEDIUM",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "opt-unknown",
+      rank: 1,
+      title: "Ajustar espaciado",
+      problem: "Espaciado en tarjetas",
+      summary: "Normalizar padding.",
+      goals: [],
+      insights: [],
+      updated: 2,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(items);
+  const rows = nodes(get("loop-list")).filter((n) => n.className.includes("loop-row"));
+  expect(rows).toHaveLength(3);
+
+  // Row 1: SMALL scope + LOW risk + Ver en Stitch link.
+  expect(text(rows[0])).toContain("Alcance chico");
+  expect(text(rows[0])).toContain("Riesgo bajo");
+  const row0Link = nodes(rows[0]).find(
+    (n) => n.tagName === "A" && n.className.includes("loop-stitch-link"),
+  );
+  expect(row0Link).toBeDefined();
+  expect(text(row0Link)).toContain("Ver en Stitch");
+  expect(row0Link.href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-1",
+  );
+  expect(row0Link.target).toBe("_blank");
+  expect(row0Link.rel).toBe("noopener noreferrer");
+
+  // Row 2: MEDIUM scope + Ver en Stitch link.
+  expect(text(rows[1])).toContain("Alcance medio");
+  expect(text(rows[1])).toContain("Riesgo medio");
+  const row1Link = nodes(rows[1]).find(
+    (n) => n.tagName === "A" && n.className.includes("loop-stitch-link"),
+  );
+  expect(row1Link.href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-a",
+  );
+
+  // Row 3: Missing size -> fallback badge; missing goals/insights -> no Stitch link.
+  expect(text(rows[2])).toContain("Alcance sin evaluar");
+  expect(
+    nodes(rows[2]).find((n) => n.tagName === "A" && n.className.includes("loop-stitch-link")),
+  ).toBeUndefined();
+
+  // Open confirm modal for row 1 (two options with different scope) and switch options.
+  nodes(rows[0])
+    .find((n) => n.className === "loop-name")
+    .click();
+  const detail = get("detail-content");
+  const meta = nodes(detail).find((n) => n.className.includes("loop-choice-meta"));
+  const choiceLinks = () =>
+    nodes(detail).filter((n) => n.tagName === "A" && n.className.includes("loop-choice-link"));
+  expect(text(meta)).toContain("Riesgo bajo");
+  expect(text(meta)).toContain("Alcance chico");
+  expect(choiceLinks()).toHaveLength(1);
+  expect(text(choiceLinks()[0])).toContain("Ver sugerencia en Stitch");
+  expect(choiceLinks()[0].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-1",
+  );
+  expect(choiceLinks()[0].target).toBe("_blank");
+  expect(choiceLinks()[0].rel).toBe("noopener noreferrer");
+
+  const select = nodes(detail).find((n) => n.tagName === "SELECT");
+  select.value = "opt-large";
+  select.onchange();
+  expect(text(meta)).toContain("Riesgo alto");
+  expect(text(meta)).toContain("Alcance grande");
+
+  // Open confirm modal for multi-insight row 2 -> exposes one labeled link per insight.
+  nodes(rows[1])
+    .find((n) => n.className === "loop-name")
+    .click();
+  const multiLinks = nodes(detail).filter(
+    (n) => n.tagName === "A" && n.className.includes("loop-choice-link"),
+  );
+  expect(multiLinks).toHaveLength(2);
+  expect(text(multiLinks[0])).toContain("Ver sugerencia 1 en Stitch");
+  expect(multiLinks[0].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-a",
+  );
+  expect(text(multiLinks[1])).toContain("Ver sugerencia 2 en Stitch");
+  expect(multiLinks[1].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-b",
+  );
+
+  // Open confirm modal for row 3 (missing size and missing insights) -> fallback badge, links hidden.
+  nodes(rows[2])
+    .find((n) => n.className === "loop-name")
+    .click();
+  expect(text(detail)).toContain("Alcance sin evaluar");
+  const linksWrap = nodes(detail).find((n) => n.className.includes("loop-choice-links"));
+  expect(linksWrap.hidden).toBeTrue();
+
+  // Client-side search matches localized scope labels.
+  for (const [query, expectedProblem] of [
+    ["alcance grande", "Orden del foco"],
+    ["alcance medio", "Latencia en tabla"],
+    ["alcance sin evaluar", "Espaciado en tarjetas"],
+  ] as const) {
+    get("loop-search").value = query;
+    get("loop-search").oninput();
+    expect(get("loop-count").textContent).toBe("1 sugerencia");
+    expect(text(get("loop-list"))).toContain(expectedProblem);
   }
 });
 
@@ -7870,6 +8108,532 @@ test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /d
   expect(postedCsrfs).toEqual(["stale-csrf", "fresh-csrf-1", "fresh-csrf-1", "fresh-csrf-2"]);
   expect(modalEl.open).toBeFalse();
   expect(notices.at(-1)?.bad).toBeFalse();
+});
+
+test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups, history toggle, selection actions, checkboxes, and live refreshes", async () => {
+  const historyTasks = [
+    {
+      id: "t1",
+      key: "task-1",
+      title: "Tarea finalizada",
+      state: "COMPLETED",
+      updated: Date.now(),
+      goals: ["g"],
+      insights: ["i-done"],
+      pr: 101,
+      archived: false,
+      archiveKey: "arch-1",
+    },
+  ];
+  const { h, get, nodes } = await loopPanel(sampleLoopSolutions(), { tasks: historyTasks });
+
+  // 1. Verdict pill keeps focus on the matching data-focus-key after display()
+  const suggestPill = nodes(get("loop-advisor")).find(
+    (n) => n.dataset?.focusKey === "loop-verdict:suggest",
+  );
+  expect(suggestPill).toBeTruthy();
+  suggestPill.focus();
+  suggestPill.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-verdict:suggest");
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // Reset verdict to all
+  const allPill = nodes(get("loop-advisor")).find(
+    (n) => n.dataset?.focusKey === "loop-verdict:all",
+  );
+  allPill.focus();
+  allPill.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-verdict:all");
+
+  // 2. Final row checkbox uncheck triggers display() and keeps focus on the same checkbox
+  const pickBox = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  const pickKey = pickBox.dataset?.focusKey;
+  expect(pickKey).toBe("loop-pick:alt");
+  pickBox.focus();
+  pickBox.checked = true;
+  pickBox.onchange();
+  expect(h.document.activeElement.dataset?.focusKey).toBe(pickKey);
+  pickBox.checked = false;
+  pickBox.onchange();
+  expect(h.document.activeElement.dataset?.focusKey).toBe(pickKey);
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // 3. Clearing selection from #loop-selection moves focus to fallback instead of body
+  const pickBox2 = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  pickBox2.checked = true;
+  pickBox2.onchange();
+  const clearBtn = nodes(get("loop-selection")).find(
+    (n) => n.dataset?.focusKey === "loop-selection-clear",
+  );
+  expect(clearBtn).toBeTruthy();
+  clearBtn.focus();
+  clearBtn.click();
+  expect(h.document.activeElement).not.toBe(h.document.body);
+  expect(h.document.activeElement.isConnected).toBeTrue();
+  expect(["loop-selection-bulk", "loop-search"]).toContain(
+    h.document.activeElement.dataset?.focusKey || h.document.activeElement.id,
+  );
+
+  // 4. Sidebar loop button preserves focus on its data-focus-key
+  const sidebarLoop = nodes(get("loop-groups")).find(
+    (n) => n.dataset?.focusKey === `loop-group:${repo}/g`,
+  );
+  expect(sidebarLoop).toBeTruthy();
+  sidebarLoop.focus();
+  sidebarLoop.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe(`loop-group:${repo}/g`);
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // 5. Tab switch and history toggle preserve focus
+  const historyTab = nodes(get("loop-tabs")).find((n) => n.dataset?.focusKey === "loop-tab:2");
+  historyTab.focus();
+  historyTab.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-tab:2");
+
+  const historyToggle = nodes(get("loop-history")).find(
+    (n) => n.dataset?.focusKey === "loop-history-toggle",
+  );
+  expect(historyToggle).toBeTruthy();
+  historyToggle.focus();
+  historyToggle.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-history-toggle");
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  // 6. Live refresh restores focus inside Loops without stealing focus from outside controls
+  await h.api.refresh();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-history-toggle");
+  expect(h.document.activeElement.isConnected).toBeTrue();
+
+  const outsideRefresh = get("refresh");
+  outsideRefresh.focus();
+  await h.api.refresh();
+  expect(h.document.activeElement).toBe(outsideRefresh);
+});
+
+test("Loops empty verdict filter renders inline reset button and initial load failure renders inline retry button", async () => {
+  // 1. Initial load failure (!board && error) renders inline Reintentar button that triggers refresh()
+  const failed = await loopPanel(sampleLoopSolutions(), { initialOffline: true });
+  const retryBtn = failed
+    .nodes(failed.get("loop-list"))
+    .find((n) => n.dataset?.focusKey === "loop-retry");
+  expect(retryBtn).toBeTruthy();
+  expect(failed.text(failed.get("loop-list"))).toContain("Reintentar");
+
+  failed.reconnect();
+  retryBtn.focus();
+  retryBtn.click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(failed.get("loop-count").textContent).toBe("2 sugerencias");
+  expect(failed.h.document.activeElement.isConnected).toBeTrue();
+
+  // 2. Empty verdict filter renders inline Mostrar todas button that clears verdict and resets page
+  const reviewPill = failed
+    .nodes(failed.get("loop-advisor"))
+    .find((n) => n.dataset?.focusKey === "loop-verdict:review");
+  expect(reviewPill).toBeTruthy();
+  reviewPill.click();
+  expect(failed.get("loop-count").textContent).toBe("0 sugerencias");
+  const clearVerdictBtn = failed
+    .nodes(failed.get("loop-list"))
+    .find((n) => n.dataset?.focusKey === "loop-clear-verdict");
+  expect(clearVerdictBtn).toBeTruthy();
+  expect(failed.text(failed.get("loop-list"))).toContain("Mostrar todas");
+
+  clearVerdictBtn.focus();
+  clearVerdictBtn.click();
+  expect(failed.get("loop-count").textContent).toBe("2 sugerencias");
+  expect(failed.h.document.activeElement.dataset?.focusKey).toBe("loop-verdict:all");
+  expect(failed.h.document.activeElement.isConnected).toBeTrue();
+});
+
+test("transient Loops refresh error preserves picks while disabling bulk start and checkboxes until refresh succeeds", async () => {
+  const { h, get, nodes, text, disconnect, reconnect } = await loopPanel();
+  const box = nodes(get("loop-list")).find((n) => n.type === "checkbox");
+  box.checked = true;
+  box.onchange();
+  expect(get("loop-selection").hidden).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+
+  // Transient refresh failure keeps picks intact, disables checkboxes & bulk start
+  disconnect();
+  await h.api.refresh();
+  expect(get("loop-selection").hidden).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+  const startBtnDuringError = nodes(get("loop-selection")).find(
+    (n) => n.dataset?.focusKey === "loop-selection-start",
+  );
+  expect(startBtnDuringError.disabled).toBeTrue();
+  const checkboxesDuringError = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  expect(checkboxesDuringError.every((c) => c.disabled)).toBeTrue();
+  expect(checkboxesDuringError.some((c) => c.checked)).toBeTrue();
+
+  // Clean refresh re-enables the preserved selection
+  reconnect();
+  await h.api.refresh();
+  expect(get("loop-selection").hidden).toBeFalse();
+  expect(text(get("loop-selection"))).toContain("Iniciar selección (1)");
+  const startBtnRecovered = nodes(get("loop-selection")).find(
+    (n) => n.dataset?.focusKey === "loop-selection-start",
+  );
+  expect(startBtnRecovered.disabled).toBeFalse();
+  const checkboxesRecovered = nodes(get("loop-list")).filter((n) => n.type === "checkbox");
+  expect(checkboxesRecovered.some((c) => c.checked && !c.disabled)).toBeTrue();
+});
+
+test("#unblock async target fetch restores focus to #unblock on modal close and on fetch failure", async () => {
+  const targetRow = {
+    repo,
+    num: 77,
+    title: "PR bloqueado",
+    sha: "abc1234567890",
+    conflict: false,
+    resolution: { status: "blocked", batch: "b-1", astra: "" },
+  };
+  let failTargets = false;
+  const snapshot = sampleSnapshot({ repos: [repo], rows: [], batches: [] });
+  const h = createPanelHarness(snapshot, {
+    hash: "#prs",
+    search: "?q=PR",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url.includes("targets=1")) {
+        if (failTargets) return new Response(null, { status: 503 });
+        return Response.json({
+          items: [targetRow],
+          total: 1,
+          page: 0,
+          pages: 1,
+          pageSize: 10,
+          unblockCount: 1,
+          unblockTargets: [targetRow],
+        });
+      }
+      if (url.startsWith("/dashboard/prs")) {
+        return Response.json({
+          items: [targetRow],
+          total: 1,
+          page: 0,
+          pages: 1,
+          pageSize: 10,
+          unblockCount: 1,
+          unblockTargets: [],
+        });
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.displayList();
+  const unblockBtn = h.elements.get("unblock");
+  expect(unblockBtn.hidden).toBeFalse();
+
+  // 1. Fetch failure: disabling #unblock blurs to body, then finally re-enables and restores focus to #unblock
+  failTargets = true;
+  unblockBtn.focus();
+  const origSetDisabled = Object.getOwnPropertyDescriptor(unblockBtn, "disabled");
+  let disabledVal = unblockBtn.disabled;
+  Object.defineProperty(unblockBtn, "disabled", {
+    configurable: true,
+    get: () => disabledVal,
+    set: (v: boolean) => {
+      disabledVal = v;
+      if (v && h.document.activeElement === unblockBtn) {
+        h.document.activeElement = h.document.body;
+      }
+    },
+  });
+  await unblockBtn.onclick();
+  expect(unblockBtn.disabled).toBeFalse();
+  expect(h.document.activeElement).toBe(unblockBtn);
+
+  // 2. Fetch succeeds: opens #detail modal, and closing #detail restores focus to #unblock
+  failTargets = false;
+  unblockBtn.focus();
+  await unblockBtn.onclick();
+  expect(h.elements.get("detail").open).toBeTrue();
+  expect(h.document.activeElement).not.toBe(unblockBtn);
+  h.elements.get("detail").close();
+  h.api.restoreDetailFocus();
+  expect(unblockBtn.disabled).toBeFalse();
+  expect(h.document.activeElement).toBe(unblockBtn);
+  if (origSetDisabled) Object.defineProperty(unblockBtn, "disabled", origSetDisabled);
+});
+
+function nodeText(node: any): string {
+  if (typeof node === "string") return node;
+  if (!node || typeof node !== "object") return "";
+  return (node.textContent || "") + (node.children ?? []).map(nodeText).join("");
+}
+
+test("account menu separates Estado del servicio from Salud pública and aligns help dialog copy", () => {
+  const snap = sampleSnapshot({
+    quota: null,
+    selectors: [
+      {
+        repo,
+        mode: "github",
+        revision: 0,
+        models: ["haiku", "codex"],
+        integrations: ["sonnet", "opus"],
+        bounds: { complexLines: [1, 5000], complexFiles: [1, 100] },
+        defaults: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+        settings: {
+          simple: "haiku",
+          standard: "codex",
+          complex: "codex",
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+          complexLines: 400,
+          complexFiles: 8,
+        },
+      },
+    ],
+  });
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-account");
+  expect(html).toContain(
+    '<button type="button" id="account-service" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>Estado del servicio</button>',
+  );
+  expect(html).toContain(
+    '<a href="/"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg><span>Salud pública</span><svg class="icon" aria-hidden="true"><use href="#i-external"/></svg></a>',
+  );
+  expect(html).toContain(
+    "Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong>",
+  );
+
+  const h = createPanelHarness(snap);
+  const account = h.document.getElementById("account");
+  account.open = true;
+  h.elements.get("account-service").onclick({ type: "click" });
+  expect(account.open).toBeFalse();
+  const detailContent = h.elements.get("detail-content");
+  expect(nodeText(collectNodes(detailContent, (el) => el.id === "detail-title")[0])).toBe(
+    "Estado del servicio",
+  );
+  expect(
+    collectNodes(
+      detailContent,
+      (el) => el.tagName === "BUTTON" && nodeText(el).includes("Selector de modelos"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("canShowReviewAction hides reviewAction for non-inspection blocked PRs across prRow, batch detail, and PR detail", async () => {
+  const blockedBatchId = "b-blocked-1";
+  const inspectBatchId = "b-inspect-1";
+  const makeBatch = (id: string, pr: number, sha: string) => ({
+    id,
+    repo,
+    state: "hold",
+    pr: null,
+    attempt: 1,
+    started: "2026-04-01T12:00:00Z",
+    updated: "2026-04-01T12:05:00Z",
+    reason: "Revisión bloqueada",
+    items: [
+      {
+        pr,
+        sha,
+        currentSha: sha,
+        title: `PR #${pr}`,
+        repo,
+      },
+    ],
+  });
+  const blockedRow = {
+    repo,
+    num: 101,
+    title: "PR bloqueado",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    updated: "2026-04-01T12:05:00Z",
+    batchId: blockedBatchId,
+    resolution: {
+      batch: blockedBatchId,
+      sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      kind: "block",
+      reassess: "block",
+    },
+    reviewAction: { status: "ready" },
+  };
+  const inspectRow = {
+    repo,
+    num: 102,
+    title: "PR con inspección",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    updated: "2026-04-01T12:06:00Z",
+    batchId: inspectBatchId,
+    resolution: {
+      batch: inspectBatchId,
+      sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      kind: "manual",
+      reassess: "inspection",
+    },
+    reviewAction: { status: "ready" },
+  };
+  const blockedBatch = makeBatch(blockedBatchId, 101, blockedRow.sha);
+  const inspectBatch = makeBatch(inspectBatchId, 102, inspectRow.sha);
+
+  const snap = sampleSnapshot({
+    batches: [blockedBatch, inspectBatch],
+    rows: [blockedRow, inspectRow],
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url) => {
+      if (url.startsWith("/dashboard/prs?")) {
+        return Response.json({
+          items: [blockedRow, inspectRow],
+          batches: { [blockedBatchId]: blockedBatch, [inspectBatchId]: inspectBatch },
+          total: 2,
+          unmergedTotal: 2,
+          integratedTotal: 0,
+          page: 0,
+          pages: 1,
+          pageSize: 10,
+        });
+      }
+      if (url.includes(blockedBatchId)) {
+        return Response.json({
+          batch: {
+            ...blockedBatch,
+            items: [{ ...blockedBatch.items[0], prRow: blockedRow }],
+          },
+        });
+      }
+      if (url.includes(inspectBatchId)) {
+        return Response.json({
+          batch: {
+            ...inspectBatch,
+            items: [{ ...inspectBatch.items[0], prRow: inspectRow }],
+          },
+        });
+      }
+      if (url.includes("/dashboard/pr?") && url.includes("pr=101")) {
+        return Response.json({ row: blockedRow, batch: blockedBatch });
+      }
+      if (url.includes("/dashboard/pr?") && url.includes("pr=102")) {
+        return Response.json({ row: inspectRow, batch: inspectBatch });
+      }
+      return Response.json({ error: "unexpected" }, { status: 404 });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const list = h.elements.get("list");
+  const rows = collectNodes(list, (el) => el.className === "pr-row");
+  expect(rows).toHaveLength(2);
+  const hasNewReview = (root: any) =>
+    collectNodes(root, (el) => el.tagName === "BUTTON" && nodeText(el).includes("Nueva revisión"))
+      .length > 0;
+
+  // 1. PR list rows: blocked hides Nueva revisión, inspection+ready shows it.
+  expect(hasNewReview(rows[0])).toBeFalse();
+  expect(hasNewReview(rows[1])).toBeTrue();
+
+  // 2. Batch detail modal: same predicate for both PRs.
+  const detailContent = h.document.getElementById("detail-content");
+  const blockedBatchBtn = collectNodes(rows[0], (el) => el.className === "association")[0];
+  blockedBatchBtn.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("#101");
+  expect(hasNewReview(detailContent)).toBeFalse();
+
+  const inspectBatchBtn = collectNodes(rows[1], (el) => el.className === "association")[0];
+  inspectBatchBtn.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("#102");
+  expect(hasNewReview(detailContent)).toBeTrue();
+
+  // 3. PR detail modal: same predicate for both PRs.
+  const blockedMore = collectNodes(rows[0], (el) => el.className.includes("more"))[0];
+  blockedMore.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("PR bloqueado");
+  expect(hasNewReview(detailContent)).toBeFalse();
+
+  const inspectMore = collectNodes(rows[1], (el) => el.className.includes("more"))[0];
+  inspectMore.onclick();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(detailContent)).toContain("PR con inspección");
+  expect(hasNewReview(detailContent)).toBeTrue();
+});
+
+test("emptyList on #resumen shows Merge manual or Lotes desactivados without pipeline diagram for non-batch repos", async () => {
+  const disabledRepo = "paused-batches-repo";
+  const snap = sampleSnapshot({
+    repos: [repo, disabledRepo],
+    prRepos: [repo, disabledRepo, "stitch-orchestrator"],
+    batchRepos: [repo],
+    batches: [],
+    rows: [
+      {
+        repo: "stitch-orchestrator",
+        num: 401,
+        title: "Self PR",
+        state: "OPEN",
+        draft: false,
+        base: "develop",
+        sha: "cccccccccccccccccccccccccccccccccccccccc",
+        updated: "2026-04-01T12:00:00Z",
+        batchId: null,
+      },
+    ],
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#resumen",
+    fetchImpl: async () =>
+      Response.json({
+        items: [],
+        total: 0,
+        page: 0,
+        pages: 1,
+        pageSize: 6,
+      }),
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const list = h.elements.get("list");
+  // Default "Todos los proyectos" still shows Todavía no hay lotes and the pipeline diagram.
+  expect(nodeText(list)).toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(1);
+
+  // Selecting stitch-orchestrator shows Merge manual, omits .empty-route, and links to unassigned PRs.
+  h.elements.get("repo").value = "stitch-orchestrator";
+  h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(list)).toContain("Merge manual");
+  expect(nodeText(list)).not.toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(0);
+  expect(
+    collectNodes(
+      list,
+      (el) => el.tagName === "BUTTON" && nodeText(el).includes("Ver PRs sin lote"),
+    ),
+  ).toHaveLength(1);
+
+  // Selecting a repo excluded from data.batchRepos shows Lotes desactivados, omits .empty-route, and links to PRs.
+  h.elements.get("repo").value = disabledRepo;
+  h.elements.get("repo").onchange();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(nodeText(list)).toContain("Lotes desactivados");
+  expect(nodeText(list)).not.toContain("Todavía no hay lotes");
+  expect(collectNodes(list, (el) => el.className.includes("empty-route"))).toHaveLength(0);
+  const prsLink = collectNodes(list, (el) => el.tagName === "A" && el.href === "#prs")[0];
+  expect(prsLink).toBeDefined();
+  expect(nodeText(prsLink)).toContain("Ver pull requests");
 });
 
 test("shared modal mutation controller covers recover, release retry, confirmReview, and conflictDialog error/stale/CSRF/network flows", async () => {
