@@ -414,6 +414,14 @@ function clearSearchTimer() {
   clearTimeout(searchTimer);
   searchTimer = null;
 }
+function abortPendingList() {
+  clearSearchTimer();
+  if (listAbort) {
+    listAbort.abort();
+    listAbort = null;
+  }
+  return ++listSeq;
+}
 
 function badge([label, color]) {
   return span("badge " + color, span("dot"), label);
@@ -1275,16 +1283,8 @@ function renderListPage(groups, result, filtered, unassigned) {
       } finally {
         pendingDetailReturnFocus = null;
         if (seq === committedListSeq) unblockBtn.disabled = false;
-        if (
-          !opened &&
-          returnFocus &&
-          !document.querySelector("dialog[open]") &&
-          (!document.activeElement ||
-            document.activeElement === document.body ||
-            document.activeElement === document.documentElement ||
-            document.activeElement === unblockBtn)
-        ) {
-          restoreFocusTarget(returnFocus, { force: true });
+        if (!opened) {
+          restoreFocusIfUnfocused(returnFocus, { activeElement: unblockBtn, force: true });
         }
       }
     };
@@ -1503,12 +1503,7 @@ async function displayList(prefetched) {
       ? prefetched.data
       : undefined;
 
-  clearSearchTimer();
-  if (listAbort) {
-    listAbort.abort();
-    listAbort = null;
-  }
-  const seq = ++listSeq;
+  const seq = abortPendingList();
   const listEl = $("list");
   if (validPrefetched) {
     listEl.removeAttribute("aria-busy");
@@ -1662,6 +1657,17 @@ function restoreFocusTarget(target, { root = document, force = false } = {}) {
     }
   }
   return false;
+}
+function restoreFocusIfUnfocused(target, { activeElement = null, force = false } = {}) {
+  if (!target || document.querySelector("dialog[open]")) return false;
+  const active = document.activeElement;
+  const canRestore =
+    !active ||
+    active === document.body ||
+    active === document.documentElement ||
+    (activeElement ? active === activeElement : !active.isConnected);
+  if (!canRestore) return false;
+  return restoreFocusTarget(target, force ? { force: true } : undefined);
 }
 function restoreDetailFocus() {
   const target = detailReturnFocus;
@@ -2301,18 +2307,29 @@ function createModalMutation(options = {}) {
     setError,
   };
 }
+function wirePrDialogTrigger(control, prefix, r) {
+  control.setAttribute("aria-haspopup", "dialog");
+  control.dataset.focusKey = prefix + ":" + r.repo + "#" + r.num;
+  control.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
+  return control;
+}
+function createDetachedNotifier(node, prefix) {
+  return (message) => {
+    if (!node.isConnected || !$("detail").open) notice(prefix + " · " + message, true);
+  };
+}
 function mergeAction(r) {
-  const action = button(
-    "btn merge-action",
-    "Mergear " + r.repo + " #" + r.num,
-    () => confirmMerge(r),
-    icon("merge"),
-    "Mergear",
+  return wirePrDialogTrigger(
+    button(
+      "btn merge-action",
+      "Mergear " + r.repo + " #" + r.num,
+      () => confirmMerge(r),
+      icon("merge"),
+      "Mergear",
+    ),
+    "merge",
+    r,
   );
-  action.setAttribute("aria-haspopup", "dialog");
-  action.dataset.focusKey = "merge:" + r.repo + "#" + r.num;
-  action.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
-  return action;
 }
 function confirmMerge(r) {
   const pr = r.repo + " #" + r.num;
@@ -2333,9 +2350,7 @@ function confirmMerge(r) {
         unknown:
           "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
       };
-      const notifyDetached = (message) => {
-        if (!submit.isConnected || !$("detail").open) notice(pr + " · " + message, true);
-      };
+      const notifyDetached = createDetachedNotifier(submit, pr);
       try {
         const res = await postForm(
           "/dashboard/orchestrator-merge",
@@ -2420,16 +2435,17 @@ function reviewAction(r) {
   if (status === "paused") return span("review-action muted", icon("pause"), "Revisiones en pausa");
   const label =
     kind === "codex" ? "Pedir a Codex" : error ? "Reintentar revisión" : "Nueva revisión";
-  const action = button(
-    "text-link review-action",
-    label + " de " + r.repo + " #" + r.num,
-    () => confirmReview(r),
-    icon("refresh"),
-    label,
+  const action = wirePrDialogTrigger(
+    button(
+      "text-link review-action",
+      label + " de " + r.repo + " #" + r.num,
+      () => confirmReview(r),
+      icon("refresh"),
+      label,
+    ),
+    "review",
+    r,
   );
-  action.setAttribute("aria-haspopup", "dialog");
-  action.dataset.focusKey = "review:" + r.repo + "#" + r.num;
-  action.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
   if (error) action.title = error;
   return action;
 }
@@ -2444,9 +2460,7 @@ function confirmReview(r) {
     async () => {
       send.disabled = cancel.disabled = true;
       mutation.setSubmitting(codex ? "Enviando solicitud a Codex…" : "Encolando revisión…");
-      const notifyDetached = (message) => {
-        if (!send.isConnected || !$("detail").open) notice(pr + " · " + message, true);
-      };
+      const notifyDetached = createDetachedNotifier(send, pr);
       try {
         const res = await postForm(
           codex ? "/dashboard/codex-review" : "/dashboard/review",
@@ -3825,6 +3839,22 @@ async function submitMutation(form, submitter, kind) {
   const currentRelease = () => $("modal").open && releaseDialog === dialog;
   const currentDetail = () => inDetail && $("detail").open && detailDialog === detailRev;
   const currentModal = () => currentDetail() || (inModal && currentRelease());
+  const applySnapshot = (snapshot, etag) => {
+    if (kind === "worker") loopPanel.invalidate();
+    data = snapshot;
+    lastPayload = JSON.stringify(data);
+    dataEtag = etag;
+    updateCsrf(data.csrf);
+    syncFormCsrf(form, data.csrf);
+    display();
+  };
+  const dispatchModalError = (outcome, message) => {
+    if (outcome === "stale") {
+      modalMutation.setStale(message, { keepSubmit: true });
+    } else {
+      modalMutation.setError(message, { recoverable: true });
+    }
+  };
   let refreshedModal = false;
   form.dataset.busy = "1";
   const guard = guardControls(controls);
@@ -3868,13 +3898,7 @@ async function submitMutation(form, submitter, kind) {
         pendingRefresh = true;
         return;
       }
-      if (kind === "worker") loopPanel.invalidate();
-      data = fresh;
-      lastPayload = JSON.stringify(data);
-      dataEtag = snapRes.headers?.get?.("etag") || null;
-      updateCsrf(data.csrf);
-      syncFormCsrf(form, data.csrf);
-      display();
+      applySnapshot(fresh, snapRes.headers?.get?.("etag") || null);
       const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
       if (currentModal() && modalMutation) {
         modalMutation.setError(message, { recoverable: true });
@@ -3894,15 +3918,7 @@ async function submitMutation(form, submitter, kind) {
     }
     if (result.outcome === "network_error" && result.status === 0) throw Error();
     const payload = result.data;
-    if (payload?.snapshot) {
-      if (kind === "worker") loopPanel.invalidate();
-      data = payload.snapshot;
-      lastPayload = JSON.stringify(data);
-      dataEtag = null;
-      updateCsrf(data.csrf);
-      syncFormCsrf(form, data.csrf);
-      display();
-    }
+    if (payload?.snapshot) applySnapshot(payload.snapshot, null);
     if (kind === "worker") {
       const feedback = workerFeedback(
         payload?.result,
@@ -3919,11 +3935,7 @@ async function submitMutation(form, submitter, kind) {
       }
       const message = feedback?.message || "No se pudieron guardar los cambios. Intentá de nuevo.";
       if (currentDetail() && modalMutation) {
-        if (result.outcome === "stale") {
-          modalMutation.setStale(message, { keepSubmit: true });
-        } else {
-          modalMutation.setError(message, { recoverable: true });
-        }
+        dispatchModalError(result.outcome, message);
       } else {
         notice(message, true);
         if (form.isConnected && $("detail").open)
@@ -3945,11 +3957,7 @@ async function submitMutation(form, submitter, kind) {
           : recoverFeedback(payload?.result, fallback);
       if (feedback) {
         if (!ok && currentDetail() && modalMutation) {
-          if (result.outcome === "stale") {
-            modalMutation.setStale(feedback.message, { keepSubmit: true });
-          } else {
-            modalMutation.setError(feedback.message, { recoverable: true });
-          }
+          dispatchModalError(result.outcome, feedback.message);
         } else {
           notice(feedback.message, feedback.bad);
         }
@@ -3968,11 +3976,7 @@ async function submitMutation(form, submitter, kind) {
       payload?.error ||
       "No se pudo crear la release. Intentá de nuevo.";
     if (currentModal() && modalMutation) {
-      if (result.outcome === "stale") {
-        modalMutation.setStale(message, { keepSubmit: true });
-      } else {
-        modalMutation.setError(message, { recoverable: true });
-      }
+      dispatchModalError(result.outcome, message);
     } else {
       notice(message, true);
     }
@@ -4103,16 +4107,7 @@ async function refresh({ manual = false } = {}) {
     display(prefetchedList);
     // A live update should not drop keyboard focus from a row or chart.
     if (focused && !focused.isConnected) {
-      if (
-        focusTarget &&
-        !document.querySelector("dialog[open]") &&
-        (!document.activeElement ||
-          document.activeElement === document.body ||
-          document.activeElement === document.documentElement ||
-          !document.activeElement.isConnected)
-      ) {
-        restoreFocusTarget(focusTarget);
-      }
+      restoreFocusIfUnfocused(focusTarget);
     }
     if ($("notice").dataset.sync) clearNotice();
   } catch {
@@ -4266,12 +4261,7 @@ $("filters").addEventListener?.("toggle", () => {
 window.addEventListener?.("resize", updateFiltersLayout);
 window.addEventListener?.("scroll", updateFiltersLayout, { passive: true });
 $("search").oninput = () => {
-  clearSearchTimer();
-  if (listAbort) {
-    listAbort.abort();
-    listAbort = null;
-  }
-  listSeq++;
+  abortPendingList();
   searchTimer = setTimeout(() => {
     searchTimer = null;
     page = 0;

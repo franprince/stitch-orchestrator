@@ -195,6 +195,7 @@
           "$",
           "batchDetail",
           "button",
+          "createDetachedNotifier",
           "createModalMutation",
           "div",
           "el",
@@ -207,7 +208,8 @@
           "showDetail",
           "span",
           "verdictLabel",
-          "postForm"
+          "postForm",
+          "wirePrDialogTrigger"
         ]
       },
       "linter": {
@@ -236,7 +238,8 @@
           "reviewModels",
           "showDetail",
           "span",
-          "postForm"
+          "postForm",
+          "wirePrDialogTrigger"
         ]
       },
       "linter": {
