@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { advisorFor, recentSync } from "./loop-advisor";
+import { advisorFor, recentSync, titleKey } from "./loop-advisor";
 import {
   type Board,
   closed,
@@ -11,6 +11,7 @@ import {
   terminal,
   WrongProject,
 } from "./loop-api";
+import { type LoopAutomation, LoopDecisions, type Plan } from "./loop-automation";
 import { classify, type Metrics } from "./metrics";
 import type { Batch } from "./worker";
 
@@ -18,16 +19,17 @@ type Snapshot = { board: Board; at: number; error?: string };
 type Order = {
   repo: string;
   workspace: string;
-  item: Solution;
+  item: Solution & { automatic?: string };
   created: number;
   state: "PENDING" | "UNKNOWN" | "ACCEPTED" | "REFUSED" | "SKIPPED" | "SEEN" | "CANCELLED";
 };
-type Settings = { limit: number; revision: number };
+type Settings = { limit: number; revision: number; manualRepos?: string[] };
 const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
+type AutomaticPlan = { repo: string; githubAt: number; plan: Plan };
 const local = (o: Order): LoopTask => ({
   id: o.item.key,
   title: o.item.title,
@@ -36,11 +38,15 @@ const local = (o: Order): LoopTask => ({
   goals: o.item.goals,
   updated: o.created,
   state: o.state,
+  automatic: o.item.automatic,
 });
 
 export class Loops {
   private boards = new Map<string, Snapshot>();
+  private decisions?: LoopDecisions;
   private running?: Promise<void>;
+  private manualRevision = 0;
+  syncRevision = 0;
   wake = () => {};
   constructor(
     private db: Database,
@@ -50,7 +56,9 @@ export class Loops {
     private metrics?: Metrics,
     private syncConcurrency = 4,
     private batches?: (repos: string[]) => Batch[],
+    private automation?: LoopAutomation,
   ) {
+    if (automation) this.decisions = new LoopDecisions(db, automation);
     db.run(`
       CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_archive (key TEXT PRIMARY KEY, archived INTEGER NOT NULL);
@@ -80,10 +88,51 @@ export class Loops {
   }
 
   // Caller holds the settings transaction and wakes the poller after commit.
-  saveLimit(limit: number, revision: number) {
+  saveLimit(limit: number, revision: number, manualRepos = this.settings().manualRepos) {
     this.db.run("UPDATE loop_settings SET data=? WHERE id=1", [
-      JSON.stringify({ limit, revision: revision + 1 }),
+      JSON.stringify({ limit, revision: revision + 1, manualRepos }),
     ]);
+  }
+
+  canAutomate(repo: string) {
+    return this.repos.includes(repo) && !!this.automation?.repos.includes(repo);
+  }
+
+  // Only a verified workspace artifact can opt a PR into Loop automation.
+  // Neither a branch prefix nor text in a PR is sufficient.
+  loopPRs(repo: string, now = Date.now()): { linked: Set<number>; wait?: string } | undefined {
+    const snapshot = this.boards.get(repo);
+    if (!snapshot || !this.canAutomate(repo) || this.settings().manualRepos?.includes(repo)) return;
+    const linked = new Set<number>();
+    for (const task of snapshot.board.tasks) {
+      if (task.pr && !task.ambiguousPR && task.state === "COMPLETED") linked.add(task.pr);
+    }
+    if (!linked.size) return;
+    // A pause or failed refresh suspends work without handing the PR back to Manual.
+    if (this.stopped(repo) || this.automation?.ready?.(repo) === false)
+      return { linked, wait: "La automatización de Loop está en pausa o sin configurar." };
+    if (snapshot.error || !recentSync(snapshot.at, now))
+      return { linked, wait: "Se espera una sincronización reciente de Stitch." };
+    const github = this.githubFreshness(now);
+    if (!github.fresh.has(repo) || github.errors.has(repo))
+      return { linked, wait: "Se espera una sincronización reciente de GitHub." };
+    return { linked };
+  }
+
+  automaticPRs(repo: string, now = Date.now()) {
+    const project = this.loopPRs(repo, now);
+    return project && !project.wait ? project.linked : new Set<number>();
+  }
+
+  private modes(settings: Settings) {
+    return Object.fromEntries(
+      this.repos
+        .filter((r) => this.canAutomate(r))
+        .map((r) => [
+          r,
+          { enabled: !settings.manualRepos?.includes(r), astra: this.decisions!.available(r) },
+        ]),
+    );
   }
 
   private orders(repo: string, workspace: string): Order[] {
@@ -191,8 +240,15 @@ export class Loops {
       if (ready) {
         for (const o of orders) if (o.state === "PENDING") pending.push(o);
       }
+      const automatic = new Map(
+        orders.filter((o) => o.item.automatic).map((o) => [o.item.id, o.item.automatic]),
+      );
       const all = [
-        ...(board?.tasks ?? []),
+        ...(board?.tasks ?? []).map((t) =>
+          t.assessment && automatic.has(t.assessment)
+            ? { ...t, automatic: automatic.get(t.assessment) }
+            : t,
+        ),
         ...orders
           .filter(
             (o) =>
@@ -246,16 +302,27 @@ export class Loops {
     );
     pending.sort((a, b) => a.created - b.created);
     const active = projects.reduce((n, p) => n + p.tasks.filter(busy).length, 0);
-    return { projects, active, pending, ...settings };
+    return {
+      projects,
+      active,
+      pending,
+      limit: settings.limit,
+      revision: settings.revision,
+      automation: this.modes(settings),
+    };
   }
 
   private withAdvice(
     inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">,
     github: ReturnType<Loops["githubFreshness"]>,
     now: number,
+    actions?: AutomaticPlan[],
   ) {
     const pending = inventory.projects
-      .filter((p) => p.ready && p.solutions.length && github.fresh.has(p.repo))
+      .filter(
+        (p) =>
+          p.ready && p.solutions.length && github.fresh.has(p.repo) && !github.errors.has(p.repo),
+      )
       .map((p) => p.repo);
     const pulls = pending.length
       ? classify(this.metrics?.rowsForRepos(pending) ?? [], this.batches?.(pending) ?? [])
@@ -267,18 +334,57 @@ export class Loops {
       const githubAt = github.stamps.get(p.repo) ?? 0;
       const githubStale = !githubAt || !recentSync(githubAt, now);
       const githubError = github.errors.get(p.repo);
+      const solutions = p.solutions.map((s) => ({ ...s, advice: advise(s) }));
+      const notes = new Map<string, string>();
+      if (
+        inventory.automation[p.repo]?.enabled &&
+        p.ready &&
+        !githubStale &&
+        !githubError &&
+        recentSync(p.at, now) &&
+        solutions.length
+      ) {
+        const board = this.boards.get(p.repo)!.board;
+        const ready = this.automation?.ready?.(p.repo) !== false;
+        for (const options of Map.groupBy(solutions, (s) => s.insights.join("/")).values()) {
+          const first = options[0];
+          if (!ready) {
+            for (const s of options)
+              notes.set(
+                s.key,
+                "Inicio automático en espera. Revisá las pausas, los cupos y las rutinas.",
+              );
+            continue;
+          }
+          if (p.tasks.some((t) => first.insights.some((i) => t.insights.includes(i)))) {
+            for (const s of options) notes.set(s.key, "Inicio manual · Ya hubo un pedido.");
+            continue;
+          }
+          const plan = this.decisions!.plan(p.repo, board, p.tasks, options);
+          if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan });
+          const label = {
+            start: "Inicio automático",
+            ask: "En evaluación",
+            discard: "Descartar",
+            wait: "En espera",
+          }[plan.action];
+          for (const s of options)
+            if (plan.action !== "start" || plan.item === s)
+              notes.set(s.key, label + " · " + plan.reason);
+        }
+      }
       return {
         ...p,
         githubAt,
         githubStale,
         ...(githubError ? { githubError } : {}),
-        solutions: p.solutions.map((s) => ({ ...s, advice: advise(s) })),
+        solutions: solutions.map((s) => ({ ...s, automatic: notes.get(s.key) })),
       };
     });
     return { ...inventory, projects };
   }
 
-  // Keep advice out of reservations, archive changes and the polling loop.
+  // Views describe the worker's choices without sending requests.
   view(withArchive = true) {
     const now = Date.now();
     const github = this.githubFreshness(now);
@@ -386,6 +492,7 @@ export class Loops {
         return "queued";
       })
       .immediate();
+    if (result === "queued" || result === "cancelled") this.manualRevision++;
     if (result === "queued" || result === "saved") this.wake();
     if (!withBoard || result === "invalid" || result === "stale") return { result };
     const board = archivedState
@@ -419,6 +526,7 @@ export class Loops {
           this.move(order, "SKIPPED");
       }
       this.boards.set(repo, { board, at: Date.now() });
+      this.syncRevision++;
       if (!previous || previous.error)
         console.log(
           "Stitch Loop sync",
@@ -431,6 +539,7 @@ export class Loops {
         const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
         console.warn("Stitch Loop sync failed", repo, status ? status[1] : "unknown");
       }
+      this.syncRevision++;
       this.boards.set(repo, {
         board: previous?.board ?? { workspace: "", goals: [], solutions: [], tasks: [] },
         at: previous?.at ?? 0,
@@ -486,19 +595,149 @@ export class Loops {
         [board.workspace, item.id],
       ).changes;
       if (!claimed) continue;
+      if (await this.submit(repo, board, item)) active++;
+      if (this.boards.get(repo)!.error) break;
+    }
+    if (Object.values(snap.automation).some((mode) => mode.enabled))
+      await this.automate(snap.pending.length ? this.snapshot() : snap);
+  }
+
+  private async submit(repo: string, board: Board, item: Solution) {
+    const order = { workspace: board.workspace, item };
+    try {
+      const task = await this.api.start(repo, board, item);
+      board.tasks.unshift(task);
+      const active = busy(task);
+      this.move(order, active ? "ACCEPTED" : "SEEN");
+      return active;
+    } catch (err) {
+      const refused = err instanceof Refused;
+      if (refused) this.move(order, "REFUSED");
+      this.boards.get(repo)!.error = refused
+        ? "Stitch rechazó la solicitud."
+        : "Envío sin confirmar. Revisá la tarea en Stitch.";
+      return !refused;
+    }
+  }
+
+  private async automate(snap: ReturnType<Loops["snapshot"]>) {
+    const actions: AutomaticPlan[] = [];
+    const manualRevision = this.manualRevision;
+    const now = Date.now();
+    this.withAdvice(snap, this.githubFreshness(now), now, actions);
+    // Confirmed manual requests have priority. Use spare slots for suggested
+    // work before waiting for a single billed decision per poll.
+    const priority = { start: 0, discard: 1, ask: 2, wait: 3 };
+    actions.sort((a, b) => priority[a.plan.action] - priority[b.plan.action]);
+    let active = snap.active;
+    let asked = false;
+    const startsByRepo = new Map<string, Solution[]>();
+    for (const { repo, githubAt, plan: initial } of actions) {
+      if (initial.action === "start" && active >= snap.limit) continue;
+      if (initial.action === "ask" && (asked || active >= snap.limit)) break;
+      const snapshot = this.boards.get(repo)!;
+      const { board } = snapshot;
+      const first = initial.options[0];
+      const started = startsByRepo.get(repo) ?? [];
+      const needsContext =
+        initial.action === "ask" ||
+        (initial.action === "start" && initial.item.advice.verdict === "review");
+      // As in a manual bulk start, independent recommendations from this
+      // snapshot can share a goal. Never reuse an outdated Astra context.
+      if (
+        started.some(
+          (s) =>
+            overlaps(s, first) ||
+            (needsContext && s.goals.some((g) => first.goals.includes(g))) ||
+            initial.options.some((o) => titleKey(o.title) === titleKey(s.title)),
+        )
+      )
+        continue;
+      const current = () => {
+        const at = Date.now();
+        const github = this.githubFreshness(at);
+        return (
+          !snapshot.error &&
+          !this.stopped(repo) &&
+          this.canAutomate(repo) &&
+          this.automation?.ready?.(repo) !== false &&
+          this.settings().revision === snap.revision &&
+          recentSync(snapshot.at, at) &&
+          github.fresh.has(repo) &&
+          !github.errors.has(repo) &&
+          github.stamps.get(repo) === githubAt &&
+          this.manualRevision === manualRevision &&
+          !snap.pending.some((o) => o.repo === repo)
+        );
+      };
+      if (!current()) continue;
+      let plan = initial;
+      if (plan.action === "ask") {
+        asked = true;
+        await this.decisions!.ask(repo, plan.question);
+        if (!current()) continue;
+        const project = snap.projects.find((p) => p.repo === repo)!;
+        plan = this.decisions!.plan(repo, board, project.tasks, plan.options);
+      }
       try {
-        const task = await this.api.start(repo, board, item);
-        board.tasks.unshift(task);
-        const taskBusy = busy(task);
-        this.move(order, taskBusy ? "ACCEPTED" : "SEEN");
-        if (taskBusy) active++;
+        if (plan.action === "discard") {
+          await this.dismiss(repo, board, plan, current);
+          continue;
+        }
+        if (
+          plan.action !== "start" ||
+          active >= snap.limit ||
+          !(await this.api.check(repo, board, plan.item)) ||
+          !current()
+        )
+          continue;
+        const { advice: _, ...item } = plan.item;
+        // Automatic work never becomes a pending manual order. Reserve only
+        // after rechecking the policy, capacity and current solution.
+        if (
+          !this.db.run("INSERT OR IGNORE INTO loop_orders VALUES(?,?,?,?,?,'UNKNOWN')", [
+            repo,
+            board.workspace,
+            item.id,
+            JSON.stringify({ ...item, automatic: plan.reason }),
+            Date.now(),
+          ]).changes
+        )
+          continue;
+        started.push(item);
+        startsByRepo.set(repo, started);
+        if (await this.submit(repo, board, item)) active++;
+      } catch {
+        snapshot.error = "No se pudo verificar la solución.";
+      }
+    }
+  }
+
+  private async dismiss(repo: string, board: Board, plan: Plan, current: () => boolean) {
+    if (!this.api.dismiss) return;
+    const first = plan.options[0];
+    for (const s of plan.options) if (!current() || !(await this.api.check(repo, board, s))) return;
+    for (const insight of first.insights) {
+      if (!current()) return;
+      if (!this.decisions!.claimDismissal(repo, board.workspace, insight, plan.reason)) continue;
+      board.solutions = board.solutions.filter((s) => !s.insights.includes(insight));
+      try {
+        await this.api.dismiss(repo, board, insight, plan.reason);
+        this.decisions!.finishDismissal(board.workspace, insight, "SENT");
       } catch (err) {
-        if (err instanceof Refused) this.move(order, "REFUSED");
+        if (err instanceof Refused && err.status === 429) {
+          this.decisions!.finishDismissal(board.workspace, insight, "RETRY");
+          this.boards.get(repo)!.error =
+            "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
+          return;
+        }
+        if (err instanceof Refused)
+          this.decisions!.finishDismissal(board.workspace, insight, "REFUSED");
         this.boards.get(repo)!.error =
           err instanceof Refused
-            ? "Stitch rechazó la solicitud."
-            : "Envío sin confirmar. Revisá la tarea en Stitch.";
-        break;
+            ? "Stitch rechazó el descarte."
+            : "Descarte sin confirmar. Revisá la sugerencia en Stitch.";
+        return;
       }
     }
   }
