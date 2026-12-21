@@ -21,6 +21,7 @@ export type LoopTask = {
   id: string;
   automatic?: string;
   title: string;
+  problem?: string;
   assessment?: string;
   state: string;
   goals: string[];
@@ -29,12 +30,14 @@ export type LoopTask = {
   pr?: number;
   ambiguousPR?: boolean;
 };
+export type WaitingInsight = Pick<LoopTask, "id" | "title" | "goals" | "updated">;
 export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 export const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 export type Board = {
   workspace: string;
   etags?: Map<string, string>;
   goals: Goal[];
+  waiting?: WaitingInsight[];
   solutions: Solution[];
   tasks: LoopTask[];
 };
@@ -285,7 +288,20 @@ export class StitchLoops implements LoopAPI {
       const fallbackTitle =
         a?.title || (row.assessment ? this.assessmentTitles.get(base + "/" + row.assessment) : "");
       if (!t.title && fallbackTitle) row.title = fallbackTitle;
-      for (const k of [...row.insights, ...refs(a?.insights, base + "/insights")]) taken.add(k);
+      row.insights = [...new Set([...row.insights, ...refs(a?.insights, base + "/insights")])];
+      for (const k of row.insights) taken.add(k);
+      const active = row.insights.map((k) => issues.get(k)).filter((i) => i?.state === "ACTIVE");
+      if (active.length) {
+        row.problem = active
+          .map((i) => i.title)
+          .filter(Boolean)
+          .join(" · ");
+        if (!row.goals.length)
+          row.goals = refs(
+            active.flatMap((i) => i.goals ?? []),
+            base + "/goals",
+          );
+      }
       return row;
     });
     const solutions: Solution[] = [];
@@ -293,10 +309,22 @@ export class StitchLoops implements LoopAPI {
       const item = solution(base, a, issues, goals);
       if (item && !item.insights.some((k) => taken.has(k))) solutions.push(item);
     }
+    // Stitch can publish an insight well before any assessment can be started.
+    const covered = new Set([...taken, ...solutions.flatMap((s) => s.insights)]);
+    const waiting: WaitingInsight[] = [];
     const etags = new Map<string, string>();
-    for (const [key, issue] of issues)
+    for (const [key, issue] of issues) {
       if (typeof issue.etag === "string" && issue.etag) etags.set(key, issue.etag);
-    return { workspace, goals, solutions, tasks, etags };
+      if (issue.state === "ACTIVE" && !covered.has(key)) {
+        waiting.push({
+          id: key,
+          title: issue.title || "Sugerencia de Stitch",
+          goals: refs(issue.goals, base + "/goals"),
+          updated: Date.parse(issue.updateTime) || 0,
+        });
+      }
+    }
+    return { workspace, goals, waiting, solutions, tasks, etags };
   }
 
   async check(repo: string, board: Board, item: Solution) {
