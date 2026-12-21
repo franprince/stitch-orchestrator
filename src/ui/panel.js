@@ -1881,12 +1881,20 @@ function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
     disabled: !!disabled,
   });
   if (title) retryBtn.title = title;
+  const actions = div("dialog-actions flex", closeBtn, retryBtn);
+  const mutation = createModalMutation({
+    actions,
+    closeButton: closeBtn,
+    submitButton: retryBtn,
+  });
+  form._modalMutation = mutation;
   form.onsubmit = (event) => {
     event.preventDefault();
     void submitMutation(form, event.submitter || retryBtn, kind);
   };
   form.append(
-    div("dialog-actions flex", closeBtn, retryBtn),
+    mutation.feedback,
+    actions,
     el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
   );
   return form;
@@ -2110,6 +2118,129 @@ function guardControls(controls) {
     },
   };
 }
+function createModalMutation(options = {}) {
+  const {
+    initialError = "",
+    actions: defaultActions = null,
+    closeButton: defaultClose = null,
+    submitButton: defaultSubmit = null,
+    onRefresh = () => {
+      if ($("detail")?.open) $("detail").close();
+      void refresh();
+    },
+  } = options;
+  let state = "idle";
+  let refreshBtn = null;
+  const status = div("modal-status flex");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  const alert = div("modal-alert orange", initialError);
+  alert.setAttribute("role", "alert");
+  const feedback = div("modal-feedback", status, alert);
+
+  function clearRefresh() {
+    if (refreshBtn) {
+      if (typeof refreshBtn.remove === "function") refreshBtn.remove();
+      refreshBtn = null;
+    }
+  }
+
+  function ensureRefresh(targetActions, primary) {
+    if (!targetActions) return;
+    clearRefresh();
+    refreshBtn = button(
+      primary ? "btn primary" : "btn",
+      "Actualizar panel",
+      () => onRefresh(),
+      "Actualizar panel",
+    );
+    refreshBtn.type = "button";
+    targetActions.append(refreshBtn);
+  }
+
+  function setCloseLabel(closeBtn) {
+    if (!closeBtn) return;
+    closeBtn.disabled = false;
+    closeBtn.textContent = "Cerrar";
+    closeBtn.setAttribute("aria-label", "Cerrar");
+  }
+
+  function setIdle(error = "") {
+    state = "idle";
+    clearRefresh();
+    status.replaceChildren();
+    alert.textContent = error;
+    if (defaultSubmit) defaultSubmit.hidden = false;
+  }
+
+  function setSubmitting(message) {
+    state = "submitting";
+    clearRefresh();
+    alert.textContent = "";
+    status.replaceChildren(span("spinner"), span("", message));
+  }
+
+  function setStale(message, opts = {}) {
+    const actions = opts.actions || defaultActions;
+    const closeBtn = opts.closeButton || defaultClose;
+    const submitBtn = opts.submitButton || defaultSubmit;
+    const keepSubmit = Boolean(opts.keepSubmit);
+    const showRefresh = opts.showRefresh !== false;
+    state = "stale";
+    status.replaceChildren();
+    alert.textContent = message;
+    setCloseLabel(closeBtn);
+    if (submitBtn) {
+      if (keepSubmit) {
+        submitBtn.hidden = false;
+      } else {
+        submitBtn.disabled = true;
+        submitBtn.hidden = true;
+      }
+    }
+    if (showRefresh) ensureRefresh(actions, !keepSubmit);
+  }
+
+  function setError(message, opts = {}) {
+    const actions = opts.actions || defaultActions;
+    const closeBtn = opts.closeButton || defaultClose;
+    const submitBtn = opts.submitButton || defaultSubmit;
+    const recoverable = Boolean(opts.recoverable);
+    const showRefresh = opts.showRefresh ?? !recoverable;
+    state = "error";
+    status.replaceChildren();
+    alert.textContent = message;
+    if (recoverable) {
+      if (closeBtn) closeBtn.disabled = false;
+      if (submitBtn) {
+        submitBtn.hidden = false;
+        submitBtn.disabled = false;
+      }
+      if (showRefresh) ensureRefresh(actions, false);
+      else clearRefresh();
+    } else {
+      setCloseLabel(closeBtn);
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.hidden = true;
+      }
+      if (showRefresh) ensureRefresh(actions, true);
+      else clearRefresh();
+    }
+  }
+
+  return {
+    feedback,
+    status,
+    alert,
+    controls: [defaultClose, defaultSubmit].filter(Boolean),
+    getState: () => state,
+    setIdle,
+    setSubmitting,
+    setStale,
+    setError,
+  };
+}
 function mergeAction(r) {
   const action = button(
     "btn merge-action",
@@ -2232,14 +2363,16 @@ function confirmReview(r) {
   const pr = r.repo + " #" + r.num;
   const codex = r.reviewAction.kind === "codex";
   const submit = codex ? "Pedir revisión" : "Encolar revisión";
-  const feedback = el("p", "orange", r.reviewAction.error || "");
-  feedback.setAttribute("role", "alert");
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
   const send = button(
     "btn primary",
     submit,
     async () => {
-      send.disabled = true;
+      send.disabled = cancel.disabled = true;
+      mutation.setSubmitting(codex ? "Enviando solicitud a Codex…" : "Encolando revisión…");
+      const notifyDetached = (message) => {
+        if (!send.isConnected || !$("detail").open) notice(pr + " · " + message, true);
+      };
       try {
         const res = await postForm(
           codex ? "/dashboard/codex-review" : "/dashboard/review",
@@ -2248,17 +2381,20 @@ function confirmReview(r) {
         );
         if (res.reloaded) return;
         if (res.stale) {
-          feedback.textContent =
-            "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
+          const message =
+            "Cambió el PR, la cola o la configuración. Actualizá el panel para ver el estado actual.";
+          mutation.setStale(message);
+          notifyDetached(message);
           return;
         }
         const { csrf, result, commentId } = res.data;
         if (result === "refused" || result === "unavailable") {
-          feedback.textContent =
+          const message =
             result === "refused"
               ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
               : "No se pudo verificar el PR en GitHub. No se publicó ningún comentario.";
-          send.disabled = false;
+          mutation.setError(message, { recoverable: true });
+          notifyDetached(message);
           return;
         }
         updateCsrf(csrf);
@@ -2287,14 +2423,21 @@ function confirmReview(r) {
             "Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.",
           );
       } catch {
-        feedback.textContent =
-          "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
-        notice(feedback.textContent, true);
+        const message = "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
+        mutation.setError(message, { recoverable: false, showRefresh: true });
+        notifyDetached(message);
       }
     },
     icon("play"),
     submit,
   );
+  const actions = div("dialog-actions flex", cancel, send);
+  const mutation = createModalMutation({
+    initialError: r.reviewAction.error || "",
+    actions,
+    closeButton: cancel,
+    submitButton: send,
+  });
   showDetail(
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
@@ -2319,8 +2462,8 @@ function confirmReview(r) {
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)
       ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")]
       : []),
-    feedback,
-    div("dialog-actions flex", cancel, send),
+    mutation.feedback,
+    actions,
   );
 }
 function renderPRDetail(detail) {
@@ -3510,16 +3653,27 @@ async function submitMutation(form, submitter, kind) {
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
   const sentCsrf = body.get("csrf") ?? data.csrf;
-  const controls = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
+  const inDetail = Boolean($("detail")?.contains?.(form));
+  const modalMutation = form._modalMutation || null;
+  const controls = [
+    ...new Set([
+      ...form.querySelectorAll('button[type="submit"], button:not([type])'),
+      ...(inDetail && modalMutation ? modalMutation.controls : []),
+    ]),
+  ];
   const revision = ++mutationRevision;
   const dialog = releaseDialog;
-  const inDetail = Boolean($("detail")?.contains?.(form));
   const detailRev = detailDialog;
   const currentRelease = () => $("modal").open && releaseDialog === dialog;
   const currentDetail = () => inDetail && $("detail").open && detailDialog === detailRev;
   let refreshedModal = false;
   form.dataset.busy = "1";
   const guard = guardControls(controls);
+  if (currentDetail() && modalMutation) {
+    modalMutation.setSubmitting(
+      kind === "recover" ? "Verificando el lote en GitHub…" : "Encolando la release…",
+    );
+  }
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
@@ -3555,7 +3709,11 @@ async function submitMutation(form, submitter, kind) {
       updateCsrf(data.csrf);
       display();
       const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
-      notice(message, true);
+      if (currentDetail() && modalMutation) {
+        modalMutation.setError(message, { recoverable: true });
+      } else {
+        notice(message, true);
+      }
       if (kind === "worker" && form.isConnected && $("detail").open) {
         healthDetail({ feedback: { message, bad: true } });
       }
@@ -3598,7 +3756,17 @@ async function submitMutation(form, submitter, kind) {
         : payload?.reason || payload?.error
           ? { message: payload.reason || payload.error, bad: true }
           : recoverFeedback(payload?.result, fallback);
-      if (feedback) notice(feedback.message, feedback.bad);
+      if (feedback) {
+        if (!ok && currentDetail() && modalMutation) {
+          if (result.outcome === "stale") {
+            modalMutation.setStale(feedback.message, { keepSubmit: true });
+          } else {
+            modalMutation.setError(feedback.message, { recoverable: true });
+          }
+        } else {
+          notice(feedback.message, feedback.bad);
+        }
+      }
       return;
     }
     if (payload?.result === "queued" || payload?.result === "busy") {
@@ -3617,15 +3785,30 @@ async function submitMutation(form, submitter, kind) {
       refreshedModal = true;
     }
     if (currentRelease()) $("warning").textContent = message;
-    notice(message, true);
+    if (currentDetail() && modalMutation) {
+      if (result.outcome === "stale") {
+        modalMutation.setStale(message, { keepSubmit: true });
+      } else {
+        modalMutation.setError(message, { recoverable: true });
+      }
+    } else {
+      notice(message, true);
+    }
   } catch {
     const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
-    notice(message, true);
+    if (currentDetail() && modalMutation) {
+      modalMutation.setError(message, { recoverable: true, showRefresh: true });
+    } else {
+      notice(message, true);
+    }
     if (kind === "worker" && form.isConnected && $("detail").open)
       healthDetail({ feedback: { message, bad: true } });
     if (kind === "release" && currentRelease()) $("warning").textContent = message;
   } finally {
     delete form.dataset.busy;
+    if (modalMutation?.getState() === "submitting") {
+      modalMutation.setIdle();
+    }
     if (
       form.isConnected &&
       !refreshedModal &&
