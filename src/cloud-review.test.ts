@@ -1160,3 +1160,72 @@ test("chunked cloud reads halt remaining chunks on pause and propagate first err
   expect(seenPrs.has(7)).toBeFalse();
   expect(s.posts).toHaveLength(0);
 });
+
+test("successful Loop reassessments promote only the inconclusive tier of future linked reviews", async () => {
+  for (const variant of [
+    "learned",
+    "not linked",
+    "unresolved",
+    "different tier",
+    "expired",
+    "manual",
+  ]) {
+    const s = sandbox();
+    s.env.OPENAI_API_KEY = "private-astra";
+    const original = { ...code, pr: 20, head_sha: "e".repeat(40) };
+    const started = Date.now() - (variant === "expired" ? 31 * 86400000 : 10000);
+    const batch = { repo, base_sha, items: [original], started, attempt: 1, state: "superseded" };
+    s.worker.save(
+      {
+        ...batch,
+        id: "prior",
+        primaryReviews: [
+          {
+            pr: original.pr,
+            head_sha: original.head_sha,
+            sha256: "digest",
+            reviewer: "codex",
+            reasons: variant === "different tier" ? ["large-diff"] : ["code"],
+            primary: {
+              model: "codex",
+              durationMs: 10,
+              verdict: "uncertain",
+              path: "",
+              reason: "unclear",
+            },
+            validation: undefined,
+            verdict: "manual",
+          },
+        ],
+      },
+      "superseded",
+    );
+    s.worker.save(
+      {
+        ...batch,
+        id: "resolved",
+        isolatedFrom: "prior",
+        manual: variant === "manual",
+        astra: {
+          reassess: "manual",
+          proposal: {
+            model: "gpt-6.3-astra",
+            durationMs: 20,
+            verdict: "ok",
+            path: "",
+            reason: "verified",
+          },
+        },
+      },
+      variant === "unresolved" ? "waiting" : "done",
+    );
+    s.worker.loopTargets = () =>
+      variant === "not linked" ? [] : [{ repo, num: code.pr, sha: code.head_sha }];
+    await s.start();
+    expect(s.astra.requests).toHaveLength(variant === "learned" ? 1 : 0);
+    expect(s.posts).toHaveLength(variant === "learned" ? 0 : 1);
+    expect(s.current().selector?.simple).toBe("haiku");
+    expect(s.current().selector?.complex).toBe(variant === "different tier" ? "astra" : "codex");
+    expect(s.worker.selectors.read(repo).settings).toEqual(defaults);
+  }
+});

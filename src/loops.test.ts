@@ -1176,9 +1176,77 @@ test("Astra chooses only among Revisar alternatives and does not change PR revie
   expect(db.query("SELECT name FROM sqlite_master WHERE name='review_selectors'").get()).toBeNull();
 });
 
-test("uncertain, malformed or unavailable Astra stays manual without repeated billing", async () => {
+test("automatic Loops escalate an inconclusive decision after a restart", async () => {
+  const { loops, source, requests, restart } = automaticExample({
+    action: "manual",
+    choice: 0,
+    reason: "Falta información.",
+  });
+  source.solutions[0].risk = "HIGH";
+  await loops.tick();
+  const next = restart();
+  await next.tick();
+  expect(next.view().projects[0].solutions[0]?.automatic ?? "").not.toContain("Revisión manual");
+  expect(requests).toHaveLength(2);
+  expect(JSON.parse(String(requests[0].body)).text.format.schema.properties.action.enum).toEqual([
+    "start",
+    "discard",
+    "defer",
+  ]);
+  expect(JSON.parse(String(requests[1].body)).reasoning).toEqual({ effort: "high" });
+});
+
+test("a useful stronger opinion teaches only that workspace, goal, risk and scope for 30 days", async () => {
+  const s = automaticExample({ action: "defer", choice: 0, reason: "Falta contexto." });
+  s.source.solutions[0].risk = "HIGH";
+  await s.loops.tick();
+  expect(s.requests).toHaveLength(1);
+  const env = { ...s.config.env, ANTHROPIC_API_KEY: "test" };
+  s.config.env = env;
+  let fable = 0;
+  const first = s.config.request!;
+  s.config.request = (async (url: string, init: RequestInit) => {
+    if (url.includes("api.openai.com")) return first(url, init);
+    fable++;
+    expect(url).toBe("https://api.anthropic.com/v1/messages");
+    const body = JSON.parse(String(init.body));
+    expect(body.model).toBe("claude-fable-5-2");
+    expect(body.messages[0].content).not.toContain("Falta contexto.");
+    return Response.json({
+      model: body.model,
+      role: "assistant",
+      stop_reason: "end_turn",
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ action: "start", choice: 1, reason: "Es independiente." }),
+        },
+      ],
+    });
+  }) as typeof fetch;
+  await s.restart().tick();
+  expect(s.started).toEqual(["a"]);
+  s.source.solutions = [{ ...solution("b"), risk: "HIGH" }];
+  const next = s.restart();
+  await next.tick();
+  expect(s.started).toEqual(["a", "b"]);
+  expect(next.view().projects[0].tasks.find((t) => t.assessment === "b")?.automatic).toContain(
+    "Según el historial",
+  );
+  expect(fable).toBe(2);
+  for (const other of [{ risk: "CRITICAL" }, { size: "LARGE" }, { goals: ["different"] }]) {
+    s.source.solutions = [{ ...solution("c" + s.requests.length), risk: "HIGH", ...other }];
+    await s.restart().tick();
+  }
+  s.db.run("UPDATE loop_preferences SET learned=0");
+  s.source.solutions = [{ ...solution("expired"), risk: "HIGH" }];
+  await s.restart().tick();
+  expect(s.requests).toHaveLength(5);
+  expect(fable).toBe(2);
+});
+
+test("malformed or unavailable decisions wait without repeated billing", async () => {
   for (const response of [
-    { action: "manual", choice: 0, reason: "Falta información." },
     { action: "start", choice: 3, reason: "Elección inexistente." },
     { action: "discard", choice: 1, reason: "Inválida." },
     new Error("sensitive upstream error"),
@@ -1191,11 +1259,36 @@ test("uncertain, malformed or unavailable Astra stays manual without repeated bi
     await loops.tick();
     const next = restart();
     await next.tick();
-    expect(next.view().projects[0].solutions[0].automatic).toContain("Revisión manual");
+    expect(next.view().projects[0].solutions[0].automatic).toContain("En espera");
     expect(JSON.stringify(next.view())).not.toContain("sensitive");
     expect(requests).toHaveLength(response === null ? 0 : 1);
     expect(started).toEqual([]);
     expect(discarded).toEqual([]);
+  }
+});
+
+test("a lost receipt cannot trigger a dismissal or teach a preference after a change of context", async () => {
+  for (const result of [
+    null,
+    JSON.stringify({ error: true }),
+    JSON.stringify({
+      action: "manual",
+      choice: 0,
+      reason: "No se pudo confirmar la decisión. Revisá la sugerencia.",
+    }),
+  ]) {
+    const s = automaticExample({ action: "defer", choice: 0, reason: "Revisar." });
+    s.source.solutions[0].risk = "HIGH";
+    await s.loops.tick();
+    s.db.run("UPDATE loop_decisions SET result=?", [result]);
+    s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+    await s.restart().tick();
+    s.source.tasks = [task("different")];
+    await s.restart().tick();
+    expect(s.requests).toHaveLength(1);
+    expect(s.discarded).toEqual([]);
+    expect(s.started).toEqual([]);
+    expect(s.db.query("SELECT 1 FROM loop_preferences").get()).toBeNull();
   }
 });
 
@@ -1338,7 +1431,7 @@ test("a rejected option cannot discard a shared insight from a wider proposal", 
   expect(loops.view().projects[0].solutions[0].automatic).toContain("comparte");
 });
 
-test("a manual decision stays manual as related tasks change, until the solution itself changes", async () => {
+test("a second doubt waits for a new solution and does not rebill as tasks change", async () => {
   const { loops, restart, source, started, requests } = automaticExample({
     action: "manual",
     choice: 0,
@@ -1350,7 +1443,7 @@ test("a manual decision stays manual as related tasks change, until the solution
   await loops.tick();
   source.tasks = [];
   await restart().tick();
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   expect(started).toEqual([]);
   source.solutions[0].key = "a-v2";
   await loops.tick();
@@ -1381,7 +1474,7 @@ test("a manual alternative picked during automatic preflight wins the reservatio
   expect(started).toEqual(["b"]);
 });
 
-test("only batch projects automate and the orchestrator itself stays manual", async () => {
+test("the orchestrator automates alongside configured batch projects", async () => {
   const { db } = new Queue();
   const metrics = new Metrics(db);
   const repos = [ownRepo, "asaichi-coffee", repo];
@@ -1405,8 +1498,8 @@ test("only batch projects automate and the orchestrator itself stays manual", as
     { repos: [repo, ownRepo] },
   );
   await loops.tick();
-  expect(starts).toEqual([repo]);
-  expect(Object.keys(loops.capacity().automation)).toEqual([repo]);
+  expect(starts).toEqual([ownRepo, repo]);
+  expect(Object.keys(loops.capacity().automation)).toEqual([ownRepo, repo]);
 });
 
 test("manual mode disables new starts, paid decisions and discards together", async () => {
@@ -1438,4 +1531,21 @@ test("a GitHub sync that fails during preflight prevents both automatic starts a
     expect(discarded).toEqual([]);
     expect(loops.view().projects[0].solutions[0].advice.verdict).toBe("stale");
   }
+});
+
+test("a stored legacy manual vote can be resolved without repeating the original evaluation", async () => {
+  const s = automaticExample();
+  s.source.solutions[0].risk = "HIGH";
+  s.api.check = async () => false;
+  await s.loops.tick();
+  s.db.run("UPDATE loop_decisions SET result=?", [
+    JSON.stringify({ action: "manual", choice: 0, reason: "Revisar." }),
+  ]);
+  s.api.check = async () => true;
+  const next = s.restart();
+  await next.tick();
+  await next.tick();
+  expect(s.requests).toHaveLength(2);
+  expect(s.started).toEqual(["a"]);
+  expect(next.view().projects[0].tasks[0].automatic).toContain("Segunda opinión");
 });

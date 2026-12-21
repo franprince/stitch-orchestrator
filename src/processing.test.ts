@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { ownRepo } from "./loop-api";
+import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
 import { fullName, Queue } from "./queue";
@@ -255,6 +256,105 @@ test("private snapshot explains the current revision separately from GitHub stat
   expect(status(270)?.reason).toContain("batch-2");
   await sync([pr(279, "src/new.ts", { headRefOid: sha(900) })]);
   expect(status(279)?.status).not.toBe("active");
+});
+
+test("the Manual filter excludes an automated orchestrator Loop PR waiting for review", async () => {
+  const { panel, worker, pr, sync, status } = fixture();
+  const task = {
+    id: "t",
+    title: "Filters",
+    goals: ["goal"],
+    insights: ["idea"],
+    updated: 1,
+    state: "COMPLETED",
+    pr: 95,
+  };
+  const loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: [
+          task,
+          { ...task, id: "other", pr: 94, ambiguousPR: true },
+          { ...task, id: "failed", pr: 93, state: "FAILED" },
+          { ...task, id: "protected", pr: 92 },
+        ],
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error();
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+  panel.loops = loops;
+  await sync(
+    [pr(95, "src/ui/loops.js"), pr(94), pr(93), pr(92, ".github/workflows/ci.yml"), pr(91)],
+    ownRepo,
+  );
+  await loops.tick();
+  expect(status(95, ownRepo)?.status).toBe("eligible");
+  const manual = () => panel.listPRs(new URLSearchParams("loose=1&processing=manual"));
+  expect(
+    manual()
+      .items.map((r) => r.num)
+      .sort(),
+  ).toEqual([91, 92, 93, 94]);
+  for (const n of [94, 93, 92, 91]) expect(status(n, ownRepo)?.status).toBe("manual");
+  const calls: string[] = [];
+  panel.codex.client = (n) => async (path, method) => {
+    expect(n).toBe(95);
+    if (path === "branches/develop") return { commit: { sha: sha(100) } };
+    if (path === "pulls/95")
+      return {
+        number: n,
+        state: "open",
+        draft: false,
+        merged: false,
+        labels: [],
+        head: { sha: sha(n), ref: "stitch/95", repo: { full_name: fullName(ownRepo) } },
+        base: { ref: "develop", sha: sha(100) },
+        changed_files: 1,
+        additions: 1,
+        deletions: 0,
+      };
+    if (path.includes("/files?")) return [{ filename: "src/ui/loops.js", status: "modified" }];
+    if (method === "POST") {
+      calls.push(path);
+      return { id: 123, body: "@codex review" };
+    }
+    return [];
+  };
+  await Promise.all([panel.advanceLoopPRs(), panel.advanceLoopPRs()]);
+  await panel.advanceLoopPRs();
+  expect(calls).toEqual(["issues/95/comments"]);
+  expect(status(95, ownRepo)?.status).toBe("active");
+  expect(manual().processingCounts).toMatchObject({ active: 1, manual: 4 });
+  expect(worker.all()).toHaveLength(0);
+  expect(
+    panel.changeWorker(
+      new URLSearchParams(
+        "action=save&revision=0&limit=6&loopLimit=5&loopRevision=0&loopMode.stitch-orchestrator=manual",
+      ),
+    ),
+  ).toBe("save");
+  expect(status(95, ownRepo)?.status).toBe("manual");
+  expect(manual().total).toBe(5);
+  loops.saveLimit(5, 1, []);
+  panel.metrics.recordSync(ownRepo, "error");
+  expect(loops.automaticPRs(ownRepo).size).toBe(0);
+  expect(status(95, ownRepo)?.status).toBe("blocked");
+  expect(manual().processingCounts).toMatchObject({ blocked: 1, manual: 4 });
+  await panel.advanceLoopPRs();
+  expect(calls).toHaveLength(1);
 });
 
 test("manual projects explain the next step on the current revision", async () => {

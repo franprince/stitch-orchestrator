@@ -144,6 +144,50 @@ test("model errors, extra fields and uncertainty never approve a proposal", asyn
     expect(s.calls).toHaveLength(1);
   }
 });
+test("a linked Loop escalates only a real scope doubt once with the identical patch", async () => {
+  for (const verdict of ["uncertain", "manual", "malformed", "paused"]) {
+    const s = fixture();
+    let active = true;
+    s.worker.loopTargets = () => (active ? [{ repo, num: 378, sha: head }] : []);
+    const wait = Promise.withResolvers<void>();
+    s.hold(wait.promise);
+    s.setResponse(
+      verdict === "malformed"
+        ? "bad"
+        : JSON.stringify({
+            verdict: verdict === "paused" ? "uncertain" : verdict,
+            reason: "context",
+          }),
+    );
+    const finish = s.settle();
+    await s.started;
+    if (verdict === "paused") active = false;
+    wait.resolve();
+    await finish;
+    if (verdict === "uncertain") await s.settle();
+    expect(s.calls).toHaveLength(verdict === "uncertain" ? 2 : 1);
+    if (verdict === "uncertain") {
+      expect(s.calls[1].input).toBe(s.calls[0].input);
+      expect(s.calls[1].reasoning).toEqual({ effort: "high" });
+    }
+    expect(await s.build().plan(repo)).toBeUndefined();
+    expect(s.calls).toHaveLength(verdict === "uncertain" ? 2 : 1);
+  }
+});
+
+test("a later Loop sync can resolve a saved scope doubt for the same evidence", async () => {
+  const s = fixture();
+  s.setResponse(JSON.stringify({ verdict: "uncertain", reason: "scope" }));
+  await s.settle();
+  expect(await s.worker.plan(repo)).toBeUndefined();
+  s.worker.loopTargets = () => [{ repo, num: 378, sha: head }];
+  s.setResponse(JSON.stringify({ verdict: "allow", reason: "display only" }));
+  await s.settle();
+  expect((await s.worker.plan(repo))?.items[0].pr).toBe(378);
+  expect(s.calls).toHaveLength(2);
+  expect(s.calls[1].input).toBe(s.calls[0].input);
+});
+
 test("approval cannot be reused across a new develop or PR revision", async () => {
   const s = fixture();
   await s.settle();
