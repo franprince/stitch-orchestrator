@@ -16,6 +16,12 @@ function createLoopPanel() {
     CANCELED: ["Cancelada", "muted"],
     CLOSED: ["Cerrada", "muted"],
   };
+  const dismissalStates = {
+    SENT: ["Descartada", "muted"],
+    REFUSED: ["Rechazada", "pink"],
+    UNKNOWN: ["Sin confirmar", "orange"],
+  };
+  const dismissalState = (d) => dismissalStates[d.state] || ["Estado pendiente", "muted"];
   const risk = {
     LOW: ["Riesgo bajo", "green"],
     MEDIUM: ["Riesgo medio", "orange"],
@@ -76,6 +82,7 @@ function createLoopPanel() {
     "Tareas en curso",
     "Tareas en historial",
     "Tareas archivadas",
+    "Sugerencias descartadas",
   ];
   const size = 8;
   let board,
@@ -88,10 +95,10 @@ function createLoopPanel() {
     verdict = "",
     tab,
     page = 0,
-    archive = false;
+    historyView = "tasks";
   const picks = new Map();
   let visibleKeys = new Set();
-  const goals = (p, s) => p.goals.filter((g) => s.goals.includes(g.id));
+  const goals = (p, s) => p.goals.filter((g) => (s.goals || []).includes(g.id));
   const description = (p, s) =>
     goals(p, s)
       .map((g) => g.title)
@@ -141,7 +148,7 @@ function createLoopPanel() {
     loop = "";
     verdict = "";
     tab = undefined;
-    archive = false;
+    historyView = "tasks";
     picks.clear();
     $("loop-search").value = "";
     $("loop-search-clear").hidden = true;
@@ -641,6 +648,42 @@ function createLoopPanel() {
     showDetail(t.title, ...body);
   }
 
+  function dismissalDetail(p, d) {
+    const title = d.title || d.insight;
+    const body = [
+      badge(dismissalState(d)),
+      fields(
+        ["Proyecto", p.repo],
+        ["Loop", description(p, d)],
+        ["Fecha", date(d.created)],
+        ["Motivo", d.reason],
+      ),
+    ];
+    if (d.state === "UNKNOWN") {
+      body.push(
+        el(
+          "p",
+          "",
+          "Stitch todavía no confirmó el descarte. Revisá la sugerencia en Stitch antes de tomar otra acción.",
+        ),
+      );
+    }
+    if (d.state === "REFUSED") {
+      body.push(
+        el("p", "", "Stitch rechazó el descarte automático. Revisá la sugerencia en Stitch."),
+      );
+    }
+    const stitchLink = stitchInsightLink(
+      p.repo,
+      d.goals?.[0],
+      d.insight,
+      "text-link related",
+      "Ver sugerencia en Stitch",
+    );
+    if (stitchLink) body.push(stitchLink);
+    showDetail(title, ...body);
+  }
+
   function clean(rows, restore) {
     const action = restore ? "restore" : "archive";
     const title =
@@ -721,12 +764,19 @@ function createLoopPanel() {
     else render();
   }
 
-  function row({ p, t, options }) {
+  function row({ p, t, options, dismissed }) {
     const line = div("loop-row");
     const pending = !!options;
-    const name = pending ? t.problem : t.title;
-    const rowId = t.key || p.repo + ":" + (t.id || t.title);
-    const show = () => (pending ? confirm([{ p, options, selected: t }]) : taskDetail(p, t));
+    const name = pending ? t.problem : dismissed ? t.title || t.insight : t.title;
+    const rowId = dismissed
+      ? "dismissal:" + p.repo + ":" + t.insight
+      : t.key || p.repo + ":" + (t.id || t.title);
+    const show = () =>
+      pending
+        ? confirm([{ p, options, selected: t }])
+        : dismissed
+          ? dismissalDetail(p, t)
+          : taskDetail(p, t);
     const title = button("loop-name", name, show, name);
     title.dataset.focusKey = "loop-row:" + rowId;
     title.dataset.focusFallback = "loop-search";
@@ -756,11 +806,11 @@ function createLoopPanel() {
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
       );
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
-    if (pending) {
+    if (pending || dismissed) {
       const stitchLink = stitchInsightLink(
         p.repo,
         t.goals?.[0],
-        t.insights?.[0],
+        dismissed ? t.insight : t.insights?.[0],
         "loop-stitch-link",
         "Ver en Stitch",
       );
@@ -788,6 +838,12 @@ function createLoopPanel() {
         badge(risk[t.risk] || ["Sin evaluar", "muted"]),
       );
       line.append(info, badges, start);
+    } else if (dismissed) {
+      if (t.reason) info.append(span("loop-solution", t.reason));
+      const more = button("quiet", "Detalles de " + name, show, icon("next"));
+      more.dataset.focusKey = "loop-detail:" + rowId;
+      more.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+      line.append(info, badge(dismissalState(t)), div("loop-result flex", time(t.created), more));
     } else {
       const more = button("quiet", "Detalles de " + name, show, icon("next"));
       more.dataset.focusKey = "loop-detail:" + rowId;
@@ -1028,33 +1084,54 @@ function createLoopPanel() {
       const alerts = [];
       for (const p of projects) {
         if (p.paused) {
-          alerts.push(p.repo + " · En pausa");
+          alerts.push(el("p", "", p.repo + " · En pausa"));
           continue;
         }
-        if (p.error) alerts.push(p.repo + " · " + p.error);
+        if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
         if (p.githubError) {
           const detail =
             p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
-          alerts.push(p.repo + " · Error de sincronización de GitHub" + detail);
+          alerts.push(el("p", "", p.repo + " · Error de sincronización de GitHub" + detail));
         } else if (p.githubStale) {
           alerts.push(
-            p.repo +
-              " · " +
-              (p.githubAt
-                ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
-                : "GitHub sin sincronizar"),
+            el(
+              "p",
+              "",
+              p.repo +
+                " · " +
+                (p.githubAt
+                  ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
+                  : "GitHub sin sincronizar"),
+            ),
           );
         }
+        for (const d of p.dismissalErrors || []) {
+          const alert = el(
+            "p",
+            "loop-alert-dismissal",
+            p.repo + " · " + (d.title || d.insight) + " · " + d.error,
+          );
+          const stitchLink = stitchInsightLink(
+            p.repo,
+            d.goals?.[0],
+            d.insight,
+            "loop-stitch-link",
+            "Ver en Stitch",
+          );
+          if (stitchLink) alert.append(" ", stitchLink);
+          alerts.push(alert);
+        }
       }
-      if (error) alerts.unshift(error);
-      $("loop-alerts").replaceChildren(...alerts.map((s) => el("p", "", s)));
+      if (error) alerts.unshift(el("p", "", error));
+      $("loop-alerts").replaceChildren(...alerts);
       const groups = new Map();
       const lists = [[], [], []],
-        archived = [];
+        archived = [],
+        dismissed = [];
       const pendingAll = new Set();
       const pendingByLoop = new Map();
-      const bucketTotals = [0, 0, 0, 0];
-      const bucketByLoop = [new Map(), new Map(), new Map(), new Map()];
+      const bucketTotals = [0, 0, 0, 0, 0];
+      const bucketByLoop = [new Map(), new Map(), new Map(), new Map(), new Map()];
       const matchesLoop = (p, x) => !loop || goals(p, x).some((g) => p.repo + "/" + g.id === loop);
       for (const p of projects) {
         for (const s of p.solutions) {
@@ -1078,6 +1155,14 @@ function createLoopPanel() {
           }
           if (matchesLoop(p, t))
             (t.archived ? archived : lists[terminal(t) ? 2 : 1]).push({ p, t });
+        }
+        for (const d of p.dismissals || []) {
+          bucketTotals[4]++;
+          for (const g of goals(p, d)) {
+            const loopKey = p.repo + "/" + g.id;
+            bucketByLoop[4].set(loopKey, (bucketByLoop[4].get(loopKey) || 0) + 1);
+          }
+          if (matchesLoop(p, d)) dismissed.push({ p, t: d, dismissed: true });
         }
       }
       bucketTotals[0] = pendingAll.size;
@@ -1104,7 +1189,9 @@ function createLoopPanel() {
       }
       if (tab === undefined && !pending) tab = lists[0].length ? 0 : lists[1].length ? 1 : 2;
       const index = tab ?? 0;
-      const activeBucket = index === 2 && archive ? 3 : index;
+      const isArchived = index === 2 && historyView === "archived";
+      const isDismissed = index === 2 && historyView === "dismissed";
+      const activeBucket = isArchived ? 3 : isDismissed ? 4 : index;
       catalog(projects, {
         label: metrics[activeBucket],
         total: bucketTotals[activeBucket],
@@ -1119,7 +1206,7 @@ function createLoopPanel() {
               tab = i;
               page = 0;
               verdict = "";
-              archive = false;
+              historyView = "tasks";
               picks.clear();
               display();
             },
@@ -1135,19 +1222,30 @@ function createLoopPanel() {
       const rawQuery = $("loop-search").value;
       $("loop-search-clear").hidden = !rawQuery;
       const query = rawQuery.trim().toLowerCase();
-      const matches = (index === 2 && archive ? archived : lists[index]).filter(
-        ({ p, t, options }) =>
+      const sourceList = isArchived ? archived : isDismissed ? dismissed : lists[index];
+      const matches = sourceList.filter(
+        ({ p, t, options, dismissed: isDismissal }) =>
           !query ||
           [
             p.repo,
             description(p, t),
             t.problem,
             t.title,
-            t.pr && "#" + t.pr,
-            ...(!error && t.advice
-              ? [verdicts[t.advice.verdict]?.[0], t.advice.reason, t.advice.pr && "#" + t.advice.pr]
-              : []),
-            ...(options ? options.flatMap((s) => [s.title, scopeInfo(s.size)[0]]) : [state(t)[0]]),
+            ...(isDismissal
+              ? [t.insight, t.reason, dismissalState(t)[0]]
+              : [
+                  t.pr && "#" + t.pr,
+                  ...(!error && t.advice
+                    ? [
+                        verdicts[t.advice.verdict]?.[0],
+                        t.advice.reason,
+                        t.advice.pr && "#" + t.advice.pr,
+                      ]
+                    : []),
+                  ...(options
+                    ? options.flatMap((s) => [s.title, scopeInfo(s.size)[0]])
+                    : [state(t)[0]]),
+                ]),
           ]
             .join(" ")
             .toLowerCase()
@@ -1155,22 +1253,20 @@ function createLoopPanel() {
       );
       $("loop-advisor").hidden = index !== 0 || !lists[0].length || !!error;
       const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
-      items.sort((a, b) => (index === 0 && adviceOrder(a.t, b.t)) || b.t.updated - a.t.updated);
+      items.sort(
+        (a, b) =>
+          (index === 0 && adviceOrder(a.t, b.t)) ||
+          (b.t.updated ?? b.t.created ?? 0) - (a.t.updated ?? a.t.created ?? 0),
+      );
       const history = $("loop-history");
       history.hidden = index !== 2;
       if (index === 2) {
-        const toggle = archive ? "Volver al historial" : "Archivadas (" + archived.length + ")";
-        const eligible = items.filter((x) => x.t.archiveKey).slice(0, 50);
-        const action = (archive ? "Restaurar" : "Archivar") + " (" + eligible.length + ")";
-        const act = button("text-link", action, () => clean(eligible, archive), action);
-        act.disabled = !eligible.length || !!error;
-        act.dataset.focusKey = "loop-history-action";
-        act.dataset.focusFallback = "loop-history-toggle,loop-tab:2";
+        const toggle = isArchived ? "Volver al historial" : "Archivadas (" + archived.length + ")";
         const toggleBtn = button(
           "text-link",
           toggle,
           () => {
-            archive = !archive;
+            historyView = isArchived ? "tasks" : "archived";
             page = 0;
             display();
           },
@@ -1178,7 +1274,33 @@ function createLoopPanel() {
         );
         toggleBtn.dataset.focusKey = "loop-history-toggle";
         toggleBtn.dataset.focusFallback = "loop-tab:2";
-        history.replaceChildren(toggleBtn, act);
+        const dismissedLabel = isDismissed
+          ? "Volver al historial"
+          : "Descartadas (" + dismissed.length + ")";
+        const dismissedBtn = button(
+          "text-link",
+          dismissedLabel,
+          () => {
+            historyView = isDismissed ? "tasks" : "dismissed";
+            page = 0;
+            display();
+          },
+          dismissedLabel,
+        );
+        dismissedBtn.dataset.focusKey = "loop-history-dismissed";
+        dismissedBtn.dataset.focusFallback = "loop-tab:2";
+        const views = div("loop-history-views flex", toggleBtn, dismissedBtn);
+        if (isDismissed) {
+          history.replaceChildren(views);
+        } else {
+          const eligible = items.filter((x) => x.t.archiveKey).slice(0, 50);
+          const action = (isArchived ? "Restaurar" : "Archivar") + " (" + eligible.length + ")";
+          const act = button("text-link", action, () => clean(eligible, isArchived), action);
+          act.disabled = !eligible.length || !!error;
+          act.dataset.focusKey = "loop-history-action";
+          act.dataset.focusFallback = "loop-history-toggle,loop-tab:2";
+          history.replaceChildren(views, act);
+        }
       }
       visibleKeys = new Set(items.map((x) => x.t.key));
       selection({ preserveFocus: false });
@@ -1211,7 +1333,7 @@ function createLoopPanel() {
       page = Math.min(page, pages - 1);
       $("loop-count").textContent =
         items.length +
-        (index === 0
+        (index === 0 || isDismissed
           ? items.length === 1
             ? " sugerencia"
             : " sugerencias"
@@ -1258,13 +1380,15 @@ function createLoopPanel() {
               ? "No hay resultados para esta búsqueda."
               : query || (index === 0 && verdict)
                 ? "No hay resultados para estos filtros."
-                : archive && index === 2
+                : isArchived
                   ? "No hay tareas archivadas."
-                  : [
-                      "No hay sugerencias con soluciones pendientes.",
-                      "No hay tareas en curso.",
-                      "Todavía no hay tareas finalizadas.",
-                    ][index],
+                  : isDismissed
+                    ? "No hay sugerencias descartadas."
+                    : [
+                        "No hay sugerencias con soluciones pendientes.",
+                        "No hay tareas en curso.",
+                        "Todavía no hay tareas finalizadas.",
+                      ][index],
           ...(actions.length ? [div("empty-actions flex", ...actions)] : []),
         );
       }

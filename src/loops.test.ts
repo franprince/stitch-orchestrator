@@ -1665,3 +1665,147 @@ test("an escalated retry can start once and never reuses an old decision when pa
   expect(s.started).toEqual(["a"]);
   expect(s.db.query("SELECT 1 FROM loop_preferences").get()).toBeNull();
 });
+
+test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board.solutions, allow loopPRs, and surface dismissalErrors", async () => {
+  const cases = [
+    {
+      name: "429",
+      error: new Refused("Stitch 429", 429),
+      expectedState: "RETRY" as const,
+      expectedMessage: "Stitch limitó los pedidos",
+    },
+    {
+      name: "403",
+      error: new Refused("Stitch 403", 403),
+      expectedState: "REFUSED" as const,
+      expectedMessage: "Stitch rechazó el descarte.",
+    },
+    {
+      name: "network",
+      error: new Error("lost connection"),
+      expectedState: "UNKNOWN" as const,
+      expectedMessage: "Descarte sin confirmar",
+    },
+  ];
+  for (const tc of cases) {
+    const s = automaticExample();
+    const failing = {
+      ...solution("a"),
+      problem: "Duplicated suggestion " + tc.name,
+      goals: ["goal"],
+    };
+    const healthy = {
+      ...solution("b"),
+      problem: "Independent healthy suggestion",
+      goals: ["goal2"],
+    };
+    s.source.goals = [
+      { id: "goal", title: "Loop A" },
+      { id: "goal2", title: "Loop B" },
+    ];
+    s.source.solutions = [failing, healthy];
+    s.source.tasks = [
+      { ...task("dup", "ACTIVE"), title: "Proposal a", goals: ["goal"] },
+      { ...task("done", "COMPLETED"), pr: 42, title: "Completed work", goals: ["goal3"] },
+    ];
+    s.api.dismiss = async () => {
+      throw tc.error;
+    };
+    await s.loops.tick();
+    const project = s.loops.view().projects[0];
+    expect(project.error).toBeUndefined();
+    expect(project.ready).toBeTrue();
+    expect(s.loops.loopPRs(repo)).toEqual({ linked: new Set([42]) });
+    // Failed suggestion stays in board.solutions until confirmed, while healthy suggestion still started.
+    expect(project.solutions.some((item) => item.insights.includes("a"))).toBeTrue();
+    expect(s.started).toEqual(["b"]);
+    expect(project.dismissalErrors).toHaveLength(1);
+    expect(project.dismissalErrors[0]).toMatchObject({
+      insight: "a",
+      title: "Duplicated suggestion " + tc.name,
+      goals: ["goal"],
+      state: tc.expectedState,
+    });
+    expect(project.dismissalErrors[0].error).toContain(tc.expectedMessage);
+    if (tc.expectedState === "RETRY") {
+      expect(project.dismissals).toEqual([]);
+    } else {
+      expect(project.dismissals).toHaveLength(1);
+      expect(project.dismissals[0]).toMatchObject({
+        insight: "a",
+        title: "Duplicated suggestion " + tc.name,
+        goals: ["goal"],
+        state: tc.expectedState,
+      });
+    }
+  }
+});
+
+test("successful dismissal removes suggestion only after SENT and exposes title, goals, reason, and state in Loops.view()", async () => {
+  const s = automaticExample();
+  s.source.solutions = [{ ...solution("a"), problem: "Redundant card fix", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  let presentDuringDismiss = false;
+  s.api.dismiss = async (_repo, board, insight) => {
+    presentDuringDismiss = board.solutions.some((item) => item.insights.includes(insight));
+  };
+  await s.loops.tick();
+  expect(presentDuringDismiss).toBeTrue();
+  const project = s.loops.view().projects[0];
+  expect(project.error).toBeUndefined();
+  expect(project.ready).toBeTrue();
+  expect(project.solutions).toEqual([]);
+  expect(project.dismissalErrors).toEqual([]);
+  expect(project.dismissals).toHaveLength(1);
+  expect(project.dismissals[0]).toMatchObject({
+    insight: "a",
+    title: "Redundant card fix",
+    goals: ["goal"],
+    state: "SENT",
+  });
+  expect(project.dismissals[0].reason).toContain("mismo título");
+  expect(project.dismissals[0].created).toBeGreaterThan(0);
+});
+
+test("loop_dismissals migration adds title and goals columns idempotently without losing legacy rows", async () => {
+  const { db } = new Queue();
+  db.run(`
+    CREATE TABLE loop_dismissals (
+      workspace TEXT NOT NULL, insight TEXT NOT NULL, repo TEXT NOT NULL,
+      reason TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
+      PRIMARY KEY(workspace, insight)
+    );
+  `);
+  db.run("INSERT INTO loop_dismissals VALUES('w','legacy-1',?,'Motivo previo',12345,'SENT')", [
+    repo,
+  ]);
+  const api: LoopAPI = {
+    read: async () => ({
+      workspace: "w",
+      goals: [{ id: "goal", title: "Loop" }],
+      solutions: [],
+      tasks: [],
+    }),
+    check: async () => true,
+    start: async () => task("x"),
+  };
+  const first = new Loops(db, [repo], api, () => false, new Metrics(db), undefined, undefined, {
+    repos: [repo],
+  });
+  await first.tick();
+  // Re-running constructor on already migrated table must be idempotent.
+  const second = new Loops(db, [repo], api, () => false, new Metrics(db), undefined, undefined, {
+    repos: [repo],
+  });
+  await second.tick();
+  expect(second.view().projects[0].dismissals).toEqual([
+    {
+      insight: "legacy-1",
+      title: "",
+      goals: [],
+      reason: "Motivo previo",
+      created: 12345,
+      state: "SENT",
+    },
+  ]);
+});
