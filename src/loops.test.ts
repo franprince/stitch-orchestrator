@@ -149,7 +149,14 @@ test("Google pagination, discovery of the fifth repo, short IDs and exact soluti
         return Response.json({
           goals: [{ name: ws + "/goals/goal", objective: "Fallback" }],
         });
-      if (path === ws + "/insights") return Response.json({ insights: [insight] });
+      if (path === ws + "/insights")
+        return Response.json({
+          insights: [
+            insight,
+            { ...insight, name: ws + "/insights/wait", title: "Unbounded scans", etag: "private" },
+            { ...insight, name: ws + "/insights/done", state: "RESOLVED" },
+          ],
+        });
       if (path === ws + "/assessments") {
         return u.searchParams.get("pageToken") === "second page"
           ? Response.json({ assessments: [item] })
@@ -184,6 +191,10 @@ test("Google pagination, discovery of the fifth repo, short IDs and exact soluti
   );
   const b = await client.read(ownRepo);
   expect(b.goals[0].title).toBe("Fallback");
+  expect(b.waiting).toEqual([
+    { id: "wait", title: "Unbounded scans", goals: ["goal"], updated: 0 },
+  ]);
+  expect(JSON.stringify(b)).not.toContain("private");
   expect(JSON.stringify(b)).not.toContain("NOT EXPOSED");
   const a = b.solutions[0];
   expect(a.id).toBe("a");
@@ -200,11 +211,37 @@ test("Google pagination, discovery of the fifth repo, short IDs and exact soluti
   expect(await client.check(ownRepo, b, a)).toBeFalse();
   const next = await client.read(ownRepo);
   expect(next.solutions).toHaveLength(0);
+  expect(next.waiting).toEqual(b.waiting);
+  expect(next.tasks[0].problem).toBe("Problem");
   expect(next.tasks[0].pr).toBe(2);
   workspace.repositories[0].config.baseBranch = "main";
   await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
   duplicate = true;
   await expect(client.read(ownRepo)).rejects.toThrow(WrongProject);
+});
+
+test("unassessed insights enter the start queue only after a solution arrives", async () => {
+  const { loops, source, started } = example();
+  const waiting = [{ id: "a", title: "Unbounded scans", goals: ["goal"], updated: 1 }];
+  source.waiting = waiting;
+  source.solutions = [];
+  await loops.tick();
+  expect(loops.view().projects[0].waiting).toEqual(waiting);
+  expect(loops.view().active).toBe(0);
+  expect(loops.change(requestPicks("a"))).toBe("stale");
+  expect(started).toEqual([]);
+  source.waiting = [];
+  source.solutions = [solution("a")];
+  await loops.tick();
+  expect(loops.view().projects[0].waiting).toEqual([]);
+  expect(loops.change(requestPicks("key-a"))).toBe("queued");
+  await loops.tick();
+  expect(started).toEqual(["a"]);
+  source.waiting = waiting;
+  source.solutions = [];
+  await loops.tick();
+  expect(loops.view().projects[0].waiting).toEqual([]);
+  expect(started).toEqual(["a"]);
 });
 
 test("advice follows the project's current PRs without starting or removing solutions", async () => {
@@ -514,7 +551,7 @@ test("local archive only hides confirmed terminal tasks, preserves dedup and fol
     db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
       repo,
       num,
-      JSON.stringify({ repo, num, state, updated: "2026-12-18" }),
+      JSON.stringify({ repo, num, state, draft: false, updated: "2026-12-18" }),
     ]);
   pr(1, "MERGED");
   pr(2, "OPEN");
@@ -544,8 +581,10 @@ test("local archive only hides confirmed terminal tasks, preserves dedup and fol
   expect(next.change(change("archive", key))).toBe("archived");
   pr(1, "OPEN");
   expect(next.view().projects[0].tasks[0].archived).toBeUndefined();
+  expect(next.view().projects[0].tasks[0].readyForReview).toBeTrue();
   expect(next.view().projects[0].solutions).toHaveLength(0);
   db.run("UPDATE fetched SET stamp='2020-01-01'");
+  expect(next.view().projects[0].tasks[0].readyForReview).toBeUndefined();
   pr(1, "CLOSED");
   expect(next.view().projects[0].tasks[0].archiveKey).toBeUndefined();
 });
@@ -899,7 +938,7 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
       q.db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
         repo,
         i,
-        JSON.stringify({ repo, num: i, state, updated: "2026-12-18T00:00:00Z" }),
+        JSON.stringify({ repo, num: i, state, draft: false, updated: "2026-12-18T00:00:00Z" }),
       ]);
     }
   })();
@@ -907,16 +946,16 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
   await loops.tick();
 
   let rowsCalls = 0;
-  let closedKeysCalls = 0;
+  let loopPRStatesCalls = 0;
   const origRows = panel.metrics.rows.bind(panel.metrics);
   panel.metrics.rows = () => {
     rowsCalls++;
     return origRows();
   };
-  const origClosedKeys = panel.metrics.closedKeys.bind(panel.metrics);
-  panel.metrics.closedKeys = (targets) => {
-    closedKeysCalls++;
-    return origClosedKeys(targets);
+  const origLoopPRStates = panel.metrics.loopPRStates.bind(panel.metrics);
+  panel.metrics.loopPRStates = (targets) => {
+    loopPRStatesCalls++;
+    return origLoopPRStates(targets);
   };
 
   let metricsParses = 0;
@@ -931,8 +970,11 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
   try {
     const initial = loops.view();
     expect(rowsCalls).toBe(0);
-    expect(closedKeysCalls).toBe(1);
+    expect(loopPRStatesCalls).toBe(1);
     expect(metricsParses).toBe(0);
+    expect(initial.projects[0].tasks.filter((t) => t.readyForReview).map((t) => t.pr)).toEqual([
+      12,
+    ]);
     expect(initial.projects[0].tasks.map((t) => Boolean(t.archiveKey))).toEqual([
       true,
       true,
@@ -961,7 +1003,7 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
     };
 
     const key = initial.projects[0].tasks[0].archiveKey!;
-    closedKeysCalls = 0;
+    loopPRStatesCalls = 0;
     const archiveRes = await postLoops({
       action: "archive",
       revision: "0",
@@ -973,12 +1015,12 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
     expect(archiveBody.result).toBe("archived");
     expect(archiveBody.csrf).not.toBe(csrf);
     expect(rowsCalls).toBe(0);
-    expect(closedKeysCalls).toBe(1);
+    expect(loopPRStatesCalls).toBe(1);
     expect(metricsParses).toBe(0);
     expect(archiveBody.board).toEqual(loops.view());
     csrf = archiveBody.csrf;
 
-    closedKeysCalls = 0;
+    loopPRStatesCalls = 0;
     const restoreRes = await postLoops({
       action: "restore",
       revision: "0",
@@ -990,7 +1032,7 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
     expect(restoreBody.result).toBe("restored");
     expect(restoreBody.csrf).not.toBe(csrf);
     expect(rowsCalls).toBe(0);
-    expect(closedKeysCalls).toBe(1);
+    expect(loopPRStatesCalls).toBe(1);
     expect(metricsParses).toBe(0);
     expect(restoreBody.board).toEqual(loops.view());
     csrf = restoreBody.csrf;
