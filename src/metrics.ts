@@ -346,26 +346,22 @@ export class Metrics {
       .all(repo, num)
       .map((x) => JSON.parse(x.data) as Row);
   }
-  closedKeys(targets: Iterable<{ repo: string; num: number }>) {
-    const done = new Set<string>();
+  loopPRStates(targets: Iterable<{ repo: string; num: number }>) {
+    const states = new Map<string, "closed" | "review">();
     const seen = new Set<string>();
-    const list: { repo: string; num: number; key: string }[] = [];
+    const stmt = this.db.query<{ state: string; draft: number | null }, [string, number]>(
+      `SELECT json_extract(data, '$.state') AS state, json_extract(data, '$.draft') AS draft
+       FROM metrics WHERE repo = ? AND num = ?`,
+    );
     for (const { repo, num } of targets) {
       const key = repo + "/" + num;
       if (seen.has(key)) continue;
       seen.add(key);
-      list.push({ repo, num, key });
+      const pr = stmt.get(repo, num);
+      if (pr?.state === "MERGED" || pr?.state === "CLOSED") states.set(key, "closed");
+      if (pr?.state === "OPEN" && pr.draft === 0) states.set(key, "review");
     }
-    if (!list.length) return done;
-    const stmt = this.db.query<{ ok: number }, [string, number]>(
-      `SELECT 1 AS ok FROM metrics
-       WHERE repo = ? AND num = ?
-         AND json_extract(data, '$.state') IN ('MERGED', 'CLOSED')`,
-    );
-    for (const { repo, num, key } of list) {
-      if (stmt.get(repo, num)) done.add(key);
-    }
-    return done;
+    return states;
   }
   rowsForRepos(repos: Repo[]) {
     const unique = [...new Set(repos)];
