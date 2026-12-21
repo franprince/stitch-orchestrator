@@ -153,13 +153,20 @@ function createLoopPanel() {
   function updateSyncPoll(fresh) {
     if (!syncPoll) return;
     syncPoll.remaining--;
-    const byRepo = new Map((fresh?.projects || []).map((p) => [p.repo, p]));
-    let done = true;
-    for (const [repo, prevAt] of syncPoll.baseline) {
-      const current = byRepo.get(repo);
-      if (current && !current.paused && (current.at || 0) <= prevAt) {
-        done = false;
-        break;
+    const cycleDone =
+      syncPoll.cycle !== null &&
+      typeof fresh?.syncCycle === "number" &&
+      fresh.syncCycle > syncPoll.cycle;
+    let done = cycleDone;
+    if (!done) {
+      const byRepo = new Map((fresh?.projects || []).map((p) => [p.repo, p]));
+      done = true;
+      for (const [repo, prevAt] of syncPoll.baseline) {
+        const current = byRepo.get(repo);
+        if (current && !current.paused && (current.at || 0) <= prevAt) {
+          done = false;
+          break;
+        }
       }
     }
     if (done || syncPoll.remaining <= 0) syncPoll = null;
@@ -208,6 +215,7 @@ function createLoopPanel() {
         const active = (board?.projects || []).filter((p) => selectedRepo(p) && !p.paused);
         if (result.result === "syncing" && active.length) {
           syncPoll = {
+            cycle: typeof board?.syncCycle === "number" ? board.syncCycle : null,
             baseline: new Map(active.map((p) => [p.repo, p.at || 0])),
             remaining: 15,
           };

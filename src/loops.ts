@@ -48,6 +48,7 @@ export class Loops {
   private running?: Promise<void>;
   private lastManualSync = 0;
   private manualRevision = 0;
+  private syncCycle = 0;
   syncRevision = 0;
   wake = () => {};
   constructor(
@@ -383,7 +384,7 @@ export class Loops {
         solutions: solutions.map((s) => ({ ...s, automatic: notes.get(s.key) })),
       };
     });
-    return { ...inventory, projects };
+    return { ...inventory, projects, syncCycle: this.syncCycle };
   }
 
   // Views describe the worker's choices without sending requests.
@@ -755,6 +756,7 @@ export class Loops {
     if (!this.running)
       this.running = this.run().finally(() => {
         this.running = undefined;
+        this.syncCycle++;
       });
     return this.running;
   }

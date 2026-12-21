@@ -8613,12 +8613,96 @@ test("POST /dashboard/loops action=sync enforces auth/Origin/CSRF, gates cooldow
     coalescedWakes++;
   };
   const inFlight = coalescedLoops.tick();
+  expect(coalescedLoops.view().syncCycle).toBe(0);
   expect(coalescedLoops.requestSync(100_000)).toBe("syncing");
   expect(coalescedWakes).toBe(0);
   expect(coalescedLoops.requestSync(105_000)).toBe("cooldown");
   expect(coalescedWakes).toBe(0);
   release();
   await inFlight;
+  expect(coalescedLoops.view().syncCycle).toBe(1);
+});
+
+test("Clicking #refresh on #loops completes polling via syncCycle when joining an in-flight cycle", async () => {
+  const tOld = Date.now() - 120_000;
+  const tRepoAFresh = Date.now() - 1_000;
+  const snapshot = sampleSnapshot({ loopRepos: [repo, ownRepo], csrf: "csrf-join-1" });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    syncCycle: 3,
+    projects: [
+      {
+        repo,
+        at: tRepoAFresh,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g1", title: "Foco A" }],
+        solutions: [],
+      },
+      {
+        repo: ownRepo,
+        at: tOld,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g2", title: "Foco B" }],
+        solutions: [],
+      },
+    ],
+  };
+  let csrfSeq = 1;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        csrfSeq++;
+        return Response.json({
+          result: "syncing",
+          status: "syncing",
+          board: structuredClone(board),
+          csrf: "csrf-join-" + csrfSeq,
+        });
+      }
+      if (url === "/dashboard/loops") return Response.json(structuredClone(board));
+      return Response.json({ ...snapshot, csrf: "csrf-join-" + csrfSeq });
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+
+  await h.api.refresh();
+  h.timers.clear();
+  // Manual refresh joins an already-running cycle where `repo` already finished its read
+  // (its `at` is already at its final value) while `ownRepo` is still loading.
+  await get("refresh").onclick();
+  expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+
+  // While the joined cycle is still running (syncCycle unchanged, ownRepo still at tOld),
+  // polling continues.
+  const firstPoll = [...h.timers.values()].find((entry) => entry.ms === 4000);
+  expect(firstPoll).toBeDefined();
+  h.timers.clear();
+  firstPoll!.fn();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+
+  // Once `ownRepo` finishes and the joined cycle completes (syncCycle increments),
+  // polling stops even though `repo`'s timestamp did not advance again.
+  board.projects[1].at = Date.now();
+  board.syncCycle = 4;
+  const secondPoll = [...h.timers.values()].find((entry) => entry.ms === 4000);
+  expect(secondPoll).toBeDefined();
+  h.timers.clear();
+  secondPoll!.fn();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
+  expect([...h.timers.values()].some((entry) => entry.ms === 4000)).toBeFalse();
 });
 
 test("Clicking #refresh on #loops sends POST action=sync and polls GET /dashboard/loops while passive refreshes stay on GET", async () => {
