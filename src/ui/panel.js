@@ -641,7 +641,8 @@ function prState(r) {
   return prStates[prStateCode(r)];
 }
 const exclusionLabels = {
-  "restricted-paths": "Ruta restringida",
+  "restricted-paths": "Ruta protegida",
+  "astra-manual": "Revisión solicitada por Astra",
   "too-many-files": "Más de 299 archivos",
   "too-many-lines": "Más de 2500 líneas",
   "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
@@ -660,12 +661,12 @@ function exclusionSummary(e) {
   return [base, detail, extra].filter(Boolean).join(" · ");
 }
 function exclusionDetail(code, e) {
+  if (code === "astra-manual")
+    return "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
   if (code === "restricted-paths") {
     return e.restricted > 1
-      ? "Modifica " +
-          e.restricted +
-          " rutas restringidas o fuera de los directorios permitidos para agrupación automática."
-      : "Toca una ruta restringida o fuera de los directorios permitidos para agrupación automática.";
+      ? "Modifica " + e.restricted + " rutas protegidas o no válidas."
+      : "Toca una ruta protegida o no válida.";
   }
   if (code === "too-many-files")
     return (
@@ -689,6 +690,8 @@ function exclusionDetail(code, e) {
   return "No cumple las reglas de agrupación automática.";
 }
 function waitSummary(e) {
+  if (e.reason === "astra-pending") return "Astra está evaluando el diff";
+  if (e.reason === "astra-unavailable") return "Evaluación sin confirmar";
   if (e.status === "eligible") return "Apto · próximo ciclo";
   if (e.reason === "solo-wait") {
     const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
@@ -702,6 +705,10 @@ function waitSummary(e) {
   return "En espera";
 }
 function waitDetail(e) {
+  if (e.reason === "astra-pending")
+    return "Astra evaluará el diff antes de la revisión configurada.";
+  if (e.reason === "astra-unavailable")
+    return "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.";
   if (e.status === "eligible") return "Este PR es apto para agrupación automática. " + batchRule();
   if (e.reason === "solo-wait") {
     const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
@@ -740,7 +747,7 @@ function eligibilityKind(r) {
 }
 function reason(r) {
   if (r.integrated) return span("muted", "En " + r.base);
-  if (outsideWorker(r.repo)) return span("muted", "Merge manual");
+  if (outsideWorker(r.repo)) return span("muted", r.loopPR ? "Merge automático" : "Merge manual");
   if (r.base !== "develop") return span("muted", "Destino " + r.base);
   if (r.draft) return span("muted", "Borrador");
   if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
@@ -1811,12 +1818,20 @@ function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
     disabled: !!disabled,
   });
   if (title) retryBtn.title = title;
+  const actions = div("dialog-actions flex", closeBtn, retryBtn);
+  const mutation = createModalMutation({
+    actions,
+    closeButton: closeBtn,
+    submitButton: retryBtn,
+  });
+  form._modalMutation = mutation;
   form.onsubmit = (event) => {
     event.preventDefault();
     void submitMutation(form, event.submitter || retryBtn, kind);
   };
   form.append(
-    div("dialog-actions flex", closeBtn, retryBtn),
+    mutation.feedback,
+    actions,
     el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
   );
   return form;
@@ -2040,6 +2055,129 @@ function guardControls(controls) {
     },
   };
 }
+function createModalMutation(options = {}) {
+  const {
+    initialError = "",
+    actions: defaultActions = null,
+    closeButton: defaultClose = null,
+    submitButton: defaultSubmit = null,
+    onRefresh = () => {
+      if ($("detail")?.open) $("detail").close();
+      void refresh();
+    },
+  } = options;
+  let state = "idle";
+  let refreshBtn = null;
+  const status = div("modal-status flex");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  const alert = div("modal-alert orange", initialError);
+  alert.setAttribute("role", "alert");
+  const feedback = div("modal-feedback", status, alert);
+
+  function clearRefresh() {
+    if (refreshBtn) {
+      if (typeof refreshBtn.remove === "function") refreshBtn.remove();
+      refreshBtn = null;
+    }
+  }
+
+  function ensureRefresh(targetActions, primary) {
+    if (!targetActions) return;
+    clearRefresh();
+    refreshBtn = button(
+      primary ? "btn primary" : "btn",
+      "Actualizar panel",
+      () => onRefresh(),
+      "Actualizar panel",
+    );
+    refreshBtn.type = "button";
+    targetActions.append(refreshBtn);
+  }
+
+  function setCloseLabel(closeBtn) {
+    if (!closeBtn) return;
+    closeBtn.disabled = false;
+    closeBtn.textContent = "Cerrar";
+    closeBtn.setAttribute("aria-label", "Cerrar");
+  }
+
+  function setIdle(error = "") {
+    state = "idle";
+    clearRefresh();
+    status.replaceChildren();
+    alert.textContent = error;
+    if (defaultSubmit) defaultSubmit.hidden = false;
+  }
+
+  function setSubmitting(message) {
+    state = "submitting";
+    clearRefresh();
+    alert.textContent = "";
+    status.replaceChildren(span("spinner"), span("", message));
+  }
+
+  function setStale(message, opts = {}) {
+    const actions = opts.actions || defaultActions;
+    const closeBtn = opts.closeButton || defaultClose;
+    const submitBtn = opts.submitButton || defaultSubmit;
+    const keepSubmit = Boolean(opts.keepSubmit);
+    const showRefresh = opts.showRefresh !== false;
+    state = "stale";
+    status.replaceChildren();
+    alert.textContent = message;
+    setCloseLabel(closeBtn);
+    if (submitBtn) {
+      if (keepSubmit) {
+        submitBtn.hidden = false;
+      } else {
+        submitBtn.disabled = true;
+        submitBtn.hidden = true;
+      }
+    }
+    if (showRefresh) ensureRefresh(actions, !keepSubmit);
+  }
+
+  function setError(message, opts = {}) {
+    const actions = opts.actions || defaultActions;
+    const closeBtn = opts.closeButton || defaultClose;
+    const submitBtn = opts.submitButton || defaultSubmit;
+    const recoverable = Boolean(opts.recoverable);
+    const showRefresh = opts.showRefresh ?? !recoverable;
+    state = "error";
+    status.replaceChildren();
+    alert.textContent = message;
+    if (recoverable) {
+      if (closeBtn) closeBtn.disabled = false;
+      if (submitBtn) {
+        submitBtn.hidden = false;
+        submitBtn.disabled = false;
+      }
+      if (showRefresh) ensureRefresh(actions, false);
+      else clearRefresh();
+    } else {
+      setCloseLabel(closeBtn);
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.hidden = true;
+      }
+      if (showRefresh) ensureRefresh(actions, true);
+      else clearRefresh();
+    }
+  }
+
+  return {
+    feedback,
+    status,
+    alert,
+    controls: [defaultClose, defaultSubmit].filter(Boolean),
+    getState: () => state,
+    setIdle,
+    setSubmitting,
+    setStale,
+    setError,
+  };
+}
 function mergeAction(r) {
   const action = button(
     "btn merge-action",
@@ -2162,14 +2300,16 @@ function confirmReview(r) {
   const pr = r.repo + " #" + r.num;
   const codex = r.reviewAction.kind === "codex";
   const submit = codex ? "Pedir revisión" : "Encolar revisión";
-  const feedback = el("p", "orange", r.reviewAction.error || "");
-  feedback.setAttribute("role", "alert");
   const cancel = button("btn", "Cancelar", () => $("detail").close(), "Cancelar");
   const send = button(
     "btn primary",
     submit,
     async () => {
-      send.disabled = true;
+      send.disabled = cancel.disabled = true;
+      mutation.setSubmitting(codex ? "Enviando solicitud a Codex…" : "Encolando revisión…");
+      const notifyDetached = (message) => {
+        if (!send.isConnected || !$("detail").open) notice(pr + " · " + message, true);
+      };
       try {
         const res = await postForm(
           codex ? "/dashboard/codex-review" : "/dashboard/review",
@@ -2178,17 +2318,20 @@ function confirmReview(r) {
         );
         if (res.reloaded) return;
         if (res.stale) {
-          feedback.textContent =
-            "Cambió el PR, la cola o la configuración. Cerrá esta ventana y actualizá el panel.";
+          const message =
+            "Cambió el PR, la cola o la configuración. Actualizá el panel para ver el estado actual.";
+          mutation.setStale(message);
+          notifyDetached(message);
           return;
         }
         const { csrf, result, commentId } = res.data;
         if (result === "refused" || result === "unavailable") {
-          feedback.textContent =
+          const message =
             result === "refused"
               ? "GitHub rechazó el comentario. Revisá los permisos y el cupo antes de reintentar."
               : "No se pudo verificar el PR en GitHub. No se publicó ningún comentario.";
-          send.disabled = false;
+          mutation.setError(message, { recoverable: true });
+          notifyDetached(message);
           return;
         }
         updateCsrf(csrf);
@@ -2217,14 +2360,21 @@ function confirmReview(r) {
             "Revisión en cola para " + pr + ". El worker verificará el commit antes de enviarlo.",
           );
       } catch {
-        feedback.textContent =
-          "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
-        notice(feedback.textContent, true);
+        const message = "Sin confirmación. Actualizá el panel antes de volver a pedir la revisión.";
+        mutation.setError(message, { recoverable: false, showRefresh: true });
+        notifyDetached(message);
       }
     },
     icon("play"),
     submit,
   );
+  const actions = div("dialog-actions flex", cancel, send);
+  const mutation = createModalMutation({
+    initialError: r.reviewAction.error || "",
+    actions,
+    closeButton: cancel,
+    submitButton: send,
+  });
   showDetail(
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
@@ -2249,8 +2399,8 @@ function confirmReview(r) {
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)
       ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")]
       : []),
-    feedback,
-    div("dialog-actions flex", cancel, send),
+    mutation.feedback,
+    actions,
   );
 }
 function renderPRDetail(detail) {
@@ -2313,7 +2463,9 @@ function renderPRDetail(detail) {
         el(
           "p",
           "",
-          "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
+          r.loopPR
+            ? "El worker verifica la revisión y los dos controles de CI para este commit antes de integrar en develop."
+            : "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
         ),
       );
   } else if (!r.batchId) {
@@ -2762,7 +2914,7 @@ function pauseControls() {
         : loopOnly
           ? "¿Pausar " +
             title +
-            "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
+            "? Se detendrán la sincronización, las tareas de Stitch Loop, las revisiones y los merges de este proyecto."
           : "¿Pausar " +
             repo +
             "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
@@ -2871,6 +3023,49 @@ function reviewControls() {
     el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
     capacity,
     capacityNote,
+  );
+  const projects = Object.entries(loops?.automation ?? {});
+  if (projects.length) {
+    const summary = span("");
+    const switches = [];
+    const count = () => {
+      summary.textContent =
+        switches.filter((s) => s.value === "auto").length + " de " + projects.length + " proyectos";
+    };
+    const modes = settingsGroup(
+      "Inicio automático de Loops",
+      summary,
+      el(
+        "p",
+        "settings-note",
+        "El worker inicia sugerencias, informa descartes y pide una segunda opinión si hay dudas. Los PRs de Loop del orquestador se integran en develop tras la revisión y el CI. Se consume cupo de Stitch y Codex. Las consultas a modelos se facturan por API.",
+      ),
+    );
+    for (const [repo, mode] of projects) {
+      const select = el("select");
+      select.name = "loopMode." + repo;
+      select.setAttribute("aria-label", "Inicio de Loops en " + repo);
+      select.add(new Option("Automático", "auto"));
+      select.add(new Option("Manual", "manual"));
+      select.value = mode.enabled ? "auto" : "manual";
+      switches.push(select);
+      select.onchange = count;
+      const name = span("", repo);
+      if (!mode.astra)
+        name.append(el("small", "muted", "Sin Astra ni Fable · evaluación en espera"));
+      modes.append(el("label", "loop-mode", name, select));
+    }
+    count();
+    modes.append(
+      el(
+        "p",
+        "settings-note",
+        "Manual detiene los nuevos inicios, descartes y segundas opiniones automáticas de Loops. También detiene la revisión y el merge automáticos del propio orquestador. Las tareas en curso continúan.",
+      ),
+    );
+    form.append(modes);
+  }
+  form.append(
     el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
     div(
       "settings-grid",
@@ -2915,7 +3110,7 @@ function reviewControls() {
           (waiting === 1 ? "termine una tarea" : "terminen " + waiting + " tareas") +
           " de Stitch."
         : loops
-          ? "El límite de Stitch regula los nuevos envíos de la cola local."
+          ? "El límite de Stitch regula los inicios automáticos y manuales."
           : "";
     capacityNote.textContent =
       (note ? note + " " : "") +
@@ -3395,16 +3590,27 @@ async function submitMutation(form, submitter, kind) {
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
   const sentCsrf = body.get("csrf") ?? data.csrf;
-  const controls = [...form.querySelectorAll('button[type="submit"], button:not([type])')];
+  const inDetail = Boolean($("detail")?.contains?.(form));
+  const modalMutation = form._modalMutation || null;
+  const controls = [
+    ...new Set([
+      ...form.querySelectorAll('button[type="submit"], button:not([type])'),
+      ...(inDetail && modalMutation ? modalMutation.controls : []),
+    ]),
+  ];
   const revision = ++mutationRevision;
   const dialog = releaseDialog;
-  const inDetail = Boolean($("detail")?.contains?.(form));
   const detailRev = detailDialog;
   const currentRelease = () => $("modal").open && releaseDialog === dialog;
   const currentDetail = () => inDetail && $("detail").open && detailDialog === detailRev;
   let refreshedModal = false;
   form.dataset.busy = "1";
   const guard = guardControls(controls);
+  if (currentDetail() && modalMutation) {
+    modalMutation.setSubmitting(
+      kind === "recover" ? "Verificando el lote en GitHub…" : "Encolando la release…",
+    );
+  }
   try {
     const result = await sendMutation(form.getAttribute("action"), body, {
       timeoutMs: kind === "recover" ? 45000 : 15000,
@@ -3440,7 +3646,11 @@ async function submitMutation(form, submitter, kind) {
       updateCsrf(data.csrf);
       display();
       const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
-      notice(message, true);
+      if (currentDetail() && modalMutation) {
+        modalMutation.setError(message, { recoverable: true });
+      } else {
+        notice(message, true);
+      }
       if (kind === "worker" && form.isConnected && $("detail").open) {
         healthDetail({ feedback: { message, bad: true } });
       }
@@ -3483,7 +3693,17 @@ async function submitMutation(form, submitter, kind) {
         : payload?.reason || payload?.error
           ? { message: payload.reason || payload.error, bad: true }
           : recoverFeedback(payload?.result, fallback);
-      if (feedback) notice(feedback.message, feedback.bad);
+      if (feedback) {
+        if (!ok && currentDetail() && modalMutation) {
+          if (result.outcome === "stale") {
+            modalMutation.setStale(feedback.message, { keepSubmit: true });
+          } else {
+            modalMutation.setError(feedback.message, { recoverable: true });
+          }
+        } else {
+          notice(feedback.message, feedback.bad);
+        }
+      }
       return;
     }
     if (payload?.result === "queued" || payload?.result === "busy") {
@@ -3502,15 +3722,30 @@ async function submitMutation(form, submitter, kind) {
       refreshedModal = true;
     }
     if (currentRelease()) $("warning").textContent = message;
-    notice(message, true);
+    if (currentDetail() && modalMutation) {
+      if (result.outcome === "stale") {
+        modalMutation.setStale(message, { keepSubmit: true });
+      } else {
+        modalMutation.setError(message, { recoverable: true });
+      }
+    } else {
+      notice(message, true);
+    }
   } catch {
     const message = "No se pudo enviar la solicitud. Intentá de nuevo.";
-    notice(message, true);
+    if (currentDetail() && modalMutation) {
+      modalMutation.setError(message, { recoverable: true, showRefresh: true });
+    } else {
+      notice(message, true);
+    }
     if (kind === "worker" && form.isConnected && $("detail").open)
       healthDetail({ feedback: { message, bad: true } });
     if (kind === "release" && currentRelease()) $("warning").textContent = message;
   } finally {
     delete form.dataset.busy;
+    if (modalMutation?.getState() === "submitting") {
+      modalMutation.setIdle();
+    }
     if (
       form.isConnected &&
       !refreshedModal &&

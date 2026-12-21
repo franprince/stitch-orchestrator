@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { maxBatchSize } from "../src/batch-limits";
+import { ApprovedWorker } from "../src/fixtures/approved-worker";
 import { Queue } from "../src/queue";
 import { dispatch } from "../src/routine";
-import { Worker } from "../src/worker";
 import { batchInstructions, checkRoutine } from "./batch-routine";
 
 const repo = "brave-video-downloader";
@@ -26,7 +26,7 @@ test("Brave keeps its credential keys but both models receive the current GitHub
     return Response.json({ claude_code_session_id: "cse_test" });
   }) as unknown as typeof fetch;
   for (const count of [1, maxBatchSize]) {
-    const worker = new Worker(new Queue(), undefined, request, {
+    const worker = new ApprovedWorker(new Queue(), undefined, request, {
       BRAVE_VIDEO_DOWNLOADER_ROUTINE_ID: "trig_sonnet",
       BRAVE_VIDEO_DOWNLOADER_ROUTINE_TOKEN: "mock",
       BRAVE_VIDEO_DOWNLOADER_OPUS_ROUTINE_ID: "trig_opus",
