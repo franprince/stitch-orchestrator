@@ -1,3 +1,4 @@
+import { createAnthropicMessage } from "./anthropic-messages";
 import { createOpenAIResponse } from "./openai-responses";
 import { astraKey } from "./review-selector";
 
@@ -103,42 +104,26 @@ export class ConflictModels {
     const model = latestModel(family, catalog.data);
     if (!model || !authorized()) throw Error();
     const input = JSON.stringify(blocks);
-    let resolvedModel: string;
-    let text: string;
-    if (anthropic) {
-      const response = await this.request(url + "messages", {
-        method: "POST",
-        headers: { ...headers, "Content-Type": "application/json" },
-        redirect: "error",
-        signal: AbortSignal.timeout(180000),
-        body: JSON.stringify({
+    const { model: resolvedModel, text } = anthropic
+      ? await createAnthropicMessage({
+          request: this.request,
+          apiKey: key,
           model,
-          system: instructions,
-          max_tokens: 16384,
-          messages: [{ role: "user", content: input }],
-          output_config: { format: { type: "json_schema", schema } },
-        }),
-      });
-      if (!response.ok) throw Error();
-      const data = await response.json();
-      if (data.error || typeof data.model !== "string" || data.model !== model) throw Error();
-      const parts = data.content.filter((p: any) => p.type === "text");
-      if (data.role !== "assistant" || data.stop_reason !== "end_turn" || parts.length !== 1)
-        throw Error();
-      resolvedModel = data.model;
-      text = parts[0].text;
-    } else {
-      ({ model: resolvedModel, text } = await createOpenAIResponse({
-        request: this.request,
-        apiKey: key,
-        model,
-        instructions,
-        input,
-        maxOutputTokens: 16384,
-        schemaName: "resolve_conflicts",
-        schema,
-      }));
-    }
+          instructions,
+          input,
+          maxOutputTokens: 16384,
+          schema,
+        })
+      : await createOpenAIResponse({
+          request: this.request,
+          apiKey: key,
+          model,
+          instructions,
+          input,
+          maxOutputTokens: 16384,
+          schemaName: "resolve_conflicts",
+          schema,
+        });
     const { replacements } = JSON.parse(text);
     if (
       !Array.isArray(replacements) ||
