@@ -1187,7 +1187,12 @@ function createLoopPanel() {
       bucketTotals[0] = pendingAll.size;
       for (const [loopKey, ids] of pendingByLoop) bucketByLoop[0].set(loopKey, ids.size);
       for (const group of groups.values()) {
-        group.options.sort((a, b) => adviceOrder(a, b) || (a.rank ?? 999) - (b.rank ?? 999));
+        group.options.sort(
+          (a, b) =>
+            (b.automatic ? 1 : 0) - (a.automatic ? 1 : 0) ||
+            adviceOrder(a, b) ||
+            (a.rank ?? 999) - (b.rank ?? 999),
+        );
         group.t = group.options[0];
         lists[0].push(group);
       }
