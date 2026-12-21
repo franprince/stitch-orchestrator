@@ -747,7 +747,7 @@ function eligibilityKind(r) {
 }
 function reason(r) {
   if (r.integrated) return span("muted", "En " + r.base);
-  if (outsideWorker(r.repo)) return span("muted", "Merge manual");
+  if (outsideWorker(r.repo)) return span("muted", r.loopPR ? "Merge automático" : "Merge manual");
   if (r.base !== "develop") return span("muted", "Destino " + r.base);
   if (r.draft) return span("muted", "Borrador");
   if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
@@ -2320,7 +2320,9 @@ function renderPRDetail(detail) {
         el(
           "p",
           "",
-          "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
+          r.loopPR
+            ? "El worker verifica la revisión y los dos controles de CI para este commit antes de integrar en develop."
+            : "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
         ),
       );
   } else if (!r.batchId) {
@@ -2769,7 +2771,7 @@ function pauseControls() {
         : loopOnly
           ? "¿Pausar " +
             title +
-            "? Se detendrán la sincronización de PRs y las tareas de Stitch Loop de este proyecto."
+            "? Se detendrán la sincronización, las tareas de Stitch Loop, las revisiones y los merges de este proyecto."
           : "¿Pausar " +
             repo +
             "? Se detendrán sincronización, revisiones, merges y releases de este proyecto.";
@@ -2893,7 +2895,7 @@ function reviewControls() {
       el(
         "p",
         "settings-note",
-        "El worker inicia las sugeridas, consulta a Astra para las que requieren revisión y avisa a Stitch de los descartes. Los inicios consumen cupo. Astra se factura por API.",
+        "El worker inicia sugerencias, informa descartes y pide una segunda opinión si hay dudas. Los PRs de Loop del orquestador se integran en develop tras la revisión y el CI. Se consume cupo de Stitch y Codex. Las consultas a modelos se facturan por API.",
       ),
     );
     for (const [repo, mode] of projects) {
@@ -2906,7 +2908,8 @@ function reviewControls() {
       switches.push(select);
       select.onchange = count;
       const name = span("", repo);
-      if (!mode.astra) name.append(el("small", "muted", "Sin Astra · revisión manual"));
+      if (!mode.astra)
+        name.append(el("small", "muted", "Sin Astra ni Fable · evaluación en espera"));
       modes.append(el("label", "loop-mode", name, select));
     }
     count();
@@ -2914,7 +2917,7 @@ function reviewControls() {
       el(
         "p",
         "settings-note",
-        "Manual detiene los nuevos inicios automáticos, las consultas a Astra y los descartes. Las tareas en curso y los pedidos manuales continúan.",
+        "Manual detiene los nuevos inicios, descartes y segundas opiniones automáticas de Loops. También detiene la revisión y el merge automáticos del propio orquestador. Las tareas en curso continúan.",
       ),
     );
     form.append(modes);

@@ -80,6 +80,7 @@ import {
   inspectionOnly,
   integrationReview,
   largeChange,
+  primaryTier,
   reviewCredentials,
   type Selector,
 } from "./review-model";
@@ -176,7 +177,7 @@ type Plan = Pick<
   | "recoveredFrom"
   | "isolatedFrom"
   | "manual"
-> & { astraBatch?: string; resumeRepair?: number };
+> & { astraBatch?: string; resumeRepair?: number; automaticReview?: boolean };
 type RecoverCode =
   | "requeued"
   | "paused"
@@ -365,6 +366,7 @@ export class Worker {
   private running?: Promise<void>;
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
+  loopTargets?: (repo: Repo) => ReviewRequest[];
 
   async waitForLocalReviews(id?: string) {
     if (id) {
@@ -445,8 +447,17 @@ export class Worker {
   }
 
   private readonly astraScope: AstraScope;
-  protected scope(api: API, repo: Repo, item: Item, base: string): ScopeResult {
-    return this.astraScope.check(api, repo, item, base);
+  protected scope(
+    api: API,
+    repo: Repo,
+    item: Item,
+    base: string,
+    current?: () => boolean,
+  ): ScopeResult {
+    return this.astraScope.check(api, repo, item, base, current);
+  }
+  loopScope(api: API, repo: Repo, item: Item, base: string, current: () => boolean) {
+    return this.scope(api, repo, item, base, current);
   }
   private admitted(
     api: API,
@@ -499,6 +510,8 @@ export class Worker {
       request,
       (r) => this.controls.stopped(r),
       () => this.onWake?.(),
+      (repo, item) =>
+        !!this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha),
     );
     this.selectors = new ReviewSelectors(q.db, env);
     this.conflictModels = new ConflictModels(env, request);
@@ -1007,6 +1020,15 @@ export class Worker {
           j,
         );
     const candidates = jobs.slice(start, end);
+    // GitHub may keep the PR's reported base at an older commit after a merge.
+    // Share the live branch lookup across this pass. Launch checks the decision
+    // against the final base again if develop moves during planning.
+    let branchTip: Promise<string> | undefined;
+    const scopeBase = () => {
+      if (priority) return priority.base_sha;
+      branchTip ??= api("branches/develop").then((branch) => branch.commit.sha);
+      return branchTip;
+    };
     const chunkSize = inspectConcurrency;
     let done = false;
     for (let i = 0; i < candidates.length && !done; i += chunkSize) {
@@ -1016,7 +1038,7 @@ export class Worker {
         chunk.map(async (j) => {
           const source = await inspectSource(api, r, j.num, j.sha);
           if ("reason" in source) return { j, source };
-          if (!this.admitted(api, r, source.item, source.base)) return;
+          if (!this.admitted(api, r, source.item, await scopeBase())) return;
           const branch = rows.find((p) => p.number === j.num)!.head.ref;
           const failure = await sourceCI(api, r, source.item, branch);
           return { j, source, failure };
@@ -1149,12 +1171,13 @@ export class Worker {
     manual: boolean,
     { rows, integrating }: OpenPRs,
     base?: string,
+    automatic = false,
   ) {
     const { repo, num, sha } = request;
     const api = this.client(repo);
     const reject = (message: string) => {
       this.note(repo, { status: "blocked", reason: message }, request);
-      if (manual) this.rejectRequest(request, message);
+      if (manual && !automatic) this.rejectRequest(request, message);
     };
     if (parent && !(await this.priorReady(api, parent)))
       return reject("La integración original no se puede reemplazar.");
@@ -1213,6 +1236,8 @@ export class Worker {
       this.note(repo, { status: "blocked", reason: sourceCIWaiting }, request);
       return;
     }
+    if (automatic && (item.conflict || inspectionOnly(item) || failure))
+      return reject("Se espera un PR sin conflictos, sin inspección obligatoria y con CI válido.");
     return {
       repo,
       base_sha,
@@ -1230,17 +1255,21 @@ export class Worker {
 
   private async nextPlan(r: Repo): Promise<Plan | undefined> {
     const requests = this.requests.pending(r);
+    // These candidates are derived from fresh Loop evidence. Do not persist
+    // them as owner requests that would survive disabling automation.
+    const automatic = this.loopTargets?.(r).filter((target) => target.astraBatch) ?? [];
     const candidates: {
       request: ReviewRequest;
       parent?: Batch;
       manual: boolean;
     }[] = [];
-    if (requests.length) {
+    if (requests.length || automatic.length) {
       const history = this.listForRepos([r]);
-      for (const request of requests) {
+      for (const request of [...requests, ...automatic]) {
         const target = reviewTarget(history, request);
         if (!target) {
-          this.requests.reject(request, "El PR ya no admite una nueva revisión.");
+          if (!automatic.includes(request))
+            this.requests.reject(request, "El PR ya no admite una nueva revisión.");
           continue;
         }
         // Reconciliation records all siblings before we link a new attempt.
@@ -1284,7 +1313,14 @@ export class Worker {
         request.astraBatch !== undefined || (parent && !groupableRecovery(parent, request.sha));
       if (first && isolated) continue;
       inspected++;
-      const plan = await this.individualPlan(request, parent, manual, open, first?.base_sha);
+      const plan = await this.individualPlan(
+        request,
+        parent,
+        manual,
+        open,
+        first?.base_sha,
+        automatic.includes(request),
+      );
       if (!plan) continue;
       const item = plan.items[0];
       if (
@@ -1294,7 +1330,12 @@ export class Worker {
         largeChange(item) ||
         inspectionOnly(item)
       ) {
-        if (!first) return { ...plan, astraBatch: request.astraBatch };
+        if (!first)
+          return {
+            ...plan,
+            astraBatch: request.astraBatch,
+            automaticReview: automatic.includes(request),
+          };
         continue;
       }
       const skip = batchExclusion(items, item);
@@ -1344,13 +1385,16 @@ export class Worker {
   }
 
   // Called inside the same write transaction that reserves the session.
-  private claimSource(b: Batch, item: Item, request?: ReviewRequest) {
+  private claimSource(b: Batch, item: Item, request?: ReviewRequest, automatic = false) {
     const parentId = item.queuedReview?.parent ?? b.isolatedFrom;
 
     if (request) {
       const target = reviewTarget(this.listForRepos([b.repo]), request);
       if (!target || target.parent?.id !== parentId) throw Error("Review target changed");
-      this.requests.claim(request);
+      if (automatic) {
+        if (target.reassess !== "manual" || target.parent?.astra || this.requests.get(request))
+          throw Error("Automatic review target changed");
+      } else this.requests.claim(request);
     }
     if (!parentId) return;
 
@@ -1601,7 +1645,36 @@ export class Worker {
     this.localReviews.set(b.id, job);
   }
 
-  async launch({ astraBatch, resumeRepair, ...plan }: Plan, failedPR?: number) {
+  // A completed escalation is evidence for the same reviewer and tier only.
+  // Adapt this batch's snapshot, leaving the owner's saved selectors intact.
+  private applyLoopHistory(repo: Repo, selector: Selector) {
+    const history = this.listForRepos([repo]);
+    const attempts = new Map(history.map((batch) => [batch.id, batch]));
+    const cutoff = Date.now() - 30 * 86_400_000;
+    for (const batch of history) {
+      if (
+        batch.started < cutoff ||
+        batch.state !== "done" ||
+        batch.manual !== false ||
+        batch.astra?.reassess !== "manual" ||
+        batch.astra.proposal?.verdict !== "ok" ||
+        !batch.isolatedFrom ||
+        batch.items.length !== 1
+      )
+        continue;
+      const item = batch.items[0];
+      const prior = attempts
+        .get(batch.isolatedFrom)
+        ?.primaryReviews?.find(
+          (v) => v.pr === item.pr && v.head_sha === item.head_sha && v.verdict === "manual",
+        );
+      if (!prior || !["haiku", "sonnet", "codex"].includes(prior.reviewer)) continue;
+      const tier = primaryTier(prior.reasons);
+      if (selector[tier] === prior.reviewer) selector[tier] = "astra";
+    }
+  }
+
+  async launch({ astraBatch, resumeRepair, automaticReview, ...plan }: Plan, failedPR?: number) {
     if (this.controls.stopped(plan.repo)) return;
     if (
       !plan.items.every((item) =>
@@ -1624,6 +1697,22 @@ export class Worker {
       started: Date.now(),
       state: "awaiting",
     };
+    if (
+      mode === "github" &&
+      astraBatch === undefined &&
+      !b.manual &&
+      !b.isolatedFrom &&
+      !previous_pr &&
+      !b.items.some((i) => i.queuedReview?.manual) &&
+      !this.selectors.astraUnavailable(b.repo)
+    ) {
+      const linked = this.loopTargets?.(b.repo);
+      if (
+        linked &&
+        b.items.every((i) => linked.some((r) => r.num === i.pr && r.sha === i.head_sha))
+      )
+        this.applyLoopHistory(b.repo, selector);
+    }
     b.review = integrationReview(b, selector);
     const fix = b.sourceFailures?.length || previous_pr;
     // A CI reconstruction reuses the original claims. Only a new review
@@ -1654,6 +1743,15 @@ export class Worker {
       const target = reviewTarget(this.listForRepos([b.repo]), request);
       if (!target) throw Error("Review target changed");
       if (
+        automaticReview &&
+        (target.reassess !== "manual" ||
+          b.items[0].conflict ||
+          inspectionOnly(b.items[0]) ||
+          b.sourceFailures?.length ||
+          b.review.model !== "opus")
+      )
+        return;
+      if (
         inspectionOnly(b.items[0]) !== (target.reassess === "inspection") ||
         b.review.model !== "opus" ||
         (target.reassess && b.items[0].conflict)
@@ -1662,6 +1760,15 @@ export class Worker {
           request,
           "Cambió el alcance del PR o tiene conflictos con develop.",
         );
+      if (automaticReview) {
+        if (
+          !this.loopTargets?.(b.repo).some(
+            (r) => r.num === request.num && r.sha === request.sha && r.astraBatch === astraBatch,
+          )
+        )
+          return;
+        b.manual = false;
+      }
       b.astra = { reassess: target.reassess };
       // Override the primary gate for this attempt only. The GitHub gate
       // reuses Astra's pinned result, while the CLI supports Opus directly.
@@ -1669,7 +1776,10 @@ export class Worker {
       else if (mode === "codex" && target.reassess === "manual")
         selector.simple = selector.standard = selector.complex = "opus";
       const unavailable = this.selectors.astraUnavailable(b.repo);
-      if (unavailable) return this.rejectRequest(request, unavailable);
+      if (unavailable) {
+        if (!automaticReview) this.rejectRequest(request, unavailable);
+        return;
+      }
     }
     try {
       reviewCredentials(b.repo, b.review.model, this.env);
@@ -1684,7 +1794,8 @@ export class Worker {
           { num: item.pr, sha: item.head_sha },
         );
       for (const { request } of claims)
-        if (request) this.rejectRequest(request, "Falta configurar la rutina de Claude.");
+        if (request && !automaticReview)
+          this.rejectRequest(request, "Falta configurar la rutina de Claude.");
       throw error;
     }
     if (mode !== "routine" && !b.items.some(inspectionOnly)) {
@@ -1706,7 +1817,7 @@ export class Worker {
       .transaction(() => {
         // All launch paths reserve the slot before any external call.
         if (!this.hasSlot(b.repo)) throw Error("Review already claimed");
-        for (const { item, request } of claims) this.claimSource(b, item, request);
+        for (const { item, request } of claims) this.claimSource(b, item, request, automaticReview);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.findById(b.recoveredFrom);
           const repair = prior?.state === "retryQueued" && !prior.pr;
@@ -1752,7 +1863,10 @@ export class Worker {
         typeof inputs !== "string" &&
         !this.needsFix(b, inputs.failures) &&
         !this.controls.stopped(b.repo) &&
-        !this.controls.read().paused
+        !this.controls.read().paused &&
+        (b.manual !== false ||
+          !b.astra?.reassess ||
+          this.loopTargets?.(b.repo).some((r) => r.num === item.pr && r.sha === item.head_sha))
       );
     };
     try {
@@ -1770,6 +1884,7 @@ export class Worker {
         evidence,
         item.paths,
         true,
+        b.manual === false && b.astra?.reassess === "manual",
       );
       b.astra = { ...b.astra, sha256, proposal };
       if (proposal.verdict === "uncertain")

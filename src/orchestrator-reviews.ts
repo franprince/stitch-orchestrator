@@ -1,12 +1,24 @@
 import type { Database } from "bun:sqlite";
-import { eligible } from "./candidate";
-import { type API, GitHubError, mergeOrchestratorPR, orchestratorReviewAPI } from "./github";
+import { reviewSchema } from "./astra-review";
+import { eligible, inspectSource } from "./candidate";
+import {
+  type API,
+  GitHubError,
+  mergeOrchestratorPR,
+  orchestratorReviewAPI,
+  refreshOrchestratorPR,
+} from "./github";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { ownRepo } from "./loop-api";
+import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
 import type { Row } from "./metrics";
+import { onlyBrowserGlobals, orchestratorCI } from "./orchestrator-ci";
+import { decision, prepareReview, primaryInstructions } from "./primary-review";
 import type { ReviewControls } from "./quota";
-import { oid } from "./review-patch";
+import { inspectionOnly } from "./review-model";
+import { fromGitHub, oid } from "./review-patch";
 import { rejectionLabel } from "./review-report";
+import type { Worker } from "./worker";
 
 type OrchestratorReviewReceipt = {
   sha: string;
@@ -24,20 +36,51 @@ type OrchestratorActionContext = {
   paused?: boolean;
 };
 
-// Explicit Codex mentions have no batch, integration candidate or recovery path.
+export function loopCandidate(row: Row) {
+  return (
+    row.repo === ownRepo &&
+    row.state === "OPEN" &&
+    row.base === "develop" &&
+    oid.test(row.sha) &&
+    !row.draft &&
+    !row.conflict &&
+    !row.rejected &&
+    row.scope?.status === "ok" &&
+    row.reviewDecision !== "CHANGES_REQUESTED" &&
+    row.codexReview !== "CHANGES_REQUESTED" &&
+    row.codexReview !== "FINDINGS"
+  );
+}
+
+type AutomaticMerge = { base: string; digest: string; branch: string };
+
+// Codex mentions have no batch, integration candidate or recovery path.
 // Reserve the exact revision before the POST. A missing receipt after a crash
 // is ambiguous, so never dispatch it again on restart.
 export class OrchestratorReviews {
   private merging = new Set<number>();
+  refreshPull = refreshOrchestratorPR;
   constructor(
     private db: Database,
     private controls: ReviewControls,
     public client: (pr: number) => API = orchestratorReviewAPI,
     public mergePull = mergeOrchestratorPR,
+    private env: Record<string, string | undefined> = process.env,
+    private request: typeof fetch = fetch,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS orchestrator_reviews(
       num INTEGER, sha TEXT, requested INTEGER NOT NULL, comment_id INTEGER,
       PRIMARY KEY(num,sha)
+    );
+    CREATE TABLE IF NOT EXISTS orchestrator_opinions(
+      num INTEGER, sha TEXT, base TEXT, digest TEXT, model TEXT, verdict TEXT,
+      PRIMARY KEY(num,sha,base)
+    );
+    CREATE TABLE IF NOT EXISTS orchestrator_merges(
+      num INTEGER, sha TEXT, state TEXT, PRIMARY KEY(num,sha)
+    );
+    CREATE TABLE IF NOT EXISTS orchestrator_refreshes(
+      num INTEGER, sha TEXT, base TEXT, requested INTEGER, PRIMARY KEY(num,sha)
     )`);
   }
 
@@ -106,17 +149,40 @@ export class OrchestratorReviews {
     };
   }
 
-  private async check(api: API, num: number, sha: string, action: "review" | "merge") {
+  private opinion(num: number, sha: string, base: string) {
+    return this.db
+      .query<{ digest: string; verdict: string | null; model: string }, [number, string, string]>(
+        "SELECT digest,verdict,model FROM orchestrator_opinions WHERE num=? AND sha=? AND base=?",
+      )
+      .get(num, sha, base);
+  }
+
+  private async check(
+    api: API,
+    num: number,
+    sha: string,
+    action: "review" | "merge",
+    automatic?: AutomaticMerge,
+  ) {
     try {
       const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
       const expected = action === "merge" ? "ok" : undefined;
-      if (feedback.requested || feedback.verdict !== expected) return "stale";
+      if (feedback.requested || (automatic && automatic.digest !== feedback.digest)) return "stale";
+      if (feedback.verdict !== expected) {
+        if (!automatic || action !== "merge") return "stale";
+        const opinion = this.opinion(num, sha, automatic.base);
+        if (opinion?.digest !== feedback.digest || opinion.verdict !== "ok") return "stale";
+      }
       // Re-read the PR last. Neither the dashboard cache nor a review of an
       // earlier revision can authorize a write to the current branch.
       const pr = await api("pulls/" + num);
       if (
         pr.number !== num ||
         !eligible(pr, ownRepo, sha) ||
+        (automatic &&
+          (pr.base.sha !== automatic.base ||
+            pr.head.ref !== automatic.branch ||
+            pr.merged !== false)) ||
         pr.merged ||
         pr.auto_merge ||
         pr.labels.some(rejectionLabel)
@@ -124,34 +190,205 @@ export class OrchestratorReviews {
         return "stale";
       if (action === "merge" && (pr.mergeable !== true || pr.mergeable_state !== "clean"))
         return "blocked";
+      if (automatic && (await api("branches/develop")).commit.sha !== automatic.base)
+        return "stale";
     } catch {
       return "unavailable";
     }
   }
 
-  async merge(num: number, sha: string, authorized: () => boolean) {
+  async merge(num: number, sha: string, authorized: () => boolean, automatic?: AutomaticMerge) {
     if (this.merging.has(num) || this.paused() || !authorized()) return { result: "stale" };
     this.merging.add(num);
+    let reserved = false;
     try {
       const api = this.controls.guard(ownRepo, this.client(num));
-      const error = await this.check(api, num, sha, "merge");
+      if (automatic && !(await orchestratorCI(api, num, sha, automatic.base, automatic.branch)))
+        return { result: "blocked" };
+      const error = await this.check(api, num, sha, "merge", automatic);
       if (error) return { result: error };
       if (!authorized() || this.paused()) return { result: "stale" };
+      if (
+        !this.db.run("INSERT OR IGNORE INTO orchestrator_merges VALUES(?,?,'unknown')", [num, sha])
+          .changes
+      )
+        return { result: "unknown" };
+      reserved = true;
       const receipt = await this.mergePull(num, sha);
-      if (receipt?.merged === false) return { result: "blocked" };
+      if (receipt?.merged === false) {
+        this.db.run("DELETE FROM orchestrator_merges WHERE num=? AND sha=?", [num, sha]);
+        return { result: "blocked" };
+      }
       if (receipt?.merged !== true || !oid.test(receipt.sha)) return { result: "unknown" };
+      this.db.run("UPDATE orchestrator_merges SET state='merged' WHERE num=? AND sha=?", [
+        num,
+        sha,
+      ]);
       return { result: "merged", commit: receipt.sha as string };
     } catch (e) {
       if (e instanceof GitHubError) {
+        if (reserved && [401, 403, 404, 405, 409, 422, 429].includes(e.status))
+          this.db.run("DELETE FROM orchestrator_merges WHERE num=? AND sha=?", [num, sha]);
         if (e.status === 409) return { result: "stale" };
         if (e.status === 405) return { result: "blocked" };
         if ([401, 403, 404, 422, 429].includes(e.status)) return { result: "refused" };
       }
-      // No retries or background tasks. A lost reply can mean a completed merge.
+      // A lost reply can mean a completed merge. Keep the reservation.
       return { result: "unknown" };
     } finally {
       this.merging.delete(num);
     }
+  }
+
+  private async refresh(api: API, row: Row, base: string, current: () => boolean) {
+    const { num, sha } = row;
+    // Do not churn through a queue of updates while GitHub syncs a new head.
+    if (
+      this.db
+        .query("SELECT 1 FROM orchestrator_refreshes WHERE requested>? LIMIT 1")
+        .get(Date.now() - 300000)
+    )
+      return "refreshing";
+    const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+    if (
+      feedback.requested ||
+      feedback.verdict === "block" ||
+      feedback.verdict === "pending" ||
+      feedback.summary?.state === "UNKNOWN"
+    )
+      return "blocked";
+    const pr = await api("pulls/" + num);
+    if (
+      pr.number !== num ||
+      !eligible(pr, ownRepo, sha) ||
+      pr.merged !== false ||
+      pr.mergeable !== true ||
+      pr.auto_merge ||
+      pr.labels.some(rejectionLabel) ||
+      pr.base.sha === base ||
+      (await api("branches/develop")).commit.sha !== base ||
+      !current()
+    )
+      return "stale";
+    if (
+      !this.db.run("INSERT OR IGNORE INTO orchestrator_refreshes VALUES(?,?,?,?)", [
+        num,
+        sha,
+        base,
+        Date.now(),
+      ]).changes
+    )
+      return "unknown";
+    try {
+      await this.refreshPull(num, sha);
+      return "updated";
+    } catch (err) {
+      if (err instanceof GitHubError && [401, 403, 404, 409, 422, 429].includes(err.status)) {
+        this.db.run("DELETE FROM orchestrator_refreshes WHERE num=? AND sha=?", [num, sha]);
+        return "refused";
+      }
+      return "unknown";
+    }
+  }
+
+  async advance(row: Row, authorized: () => boolean, scope: Worker["loopScope"]) {
+    const { num, sha } = row;
+    const current = () => !this.paused() && authorized();
+    if (!loopCandidate(row) || !current()) return "skipped";
+    const action = this.action(row);
+    if (action?.status === "unknown" || row.codexReview === "RUNNING") return "waiting";
+    if (action?.status === "sent" && this.controls.elapsed(ownRepo, action.requested!) < 3600000)
+      return "waiting";
+    if (this.db.query("SELECT 1 FROM orchestrator_merges WHERE num=? AND sha=?").get(num, sha))
+      return "unknown";
+    const api = this.controls.guard(ownRepo, this.client(num));
+    const source = await inspectSource(api, ownRepo, num, sha);
+    if (!source.item || source.item.conflict || inspectionOnly(source.item) || !current())
+      return "blocked";
+    const pr = await api("pulls/" + num);
+    const base = (await api("branches/develop")).commit.sha;
+    if (
+      !oid.test(base) ||
+      !oid.test(pr.base?.sha) ||
+      pr.number !== num ||
+      !eligible(pr, ownRepo, sha) ||
+      pr.head.ref !== source.item.branch ||
+      pr.merged !== false ||
+      pr.auto_merge ||
+      pr.labels.some(rejectionLabel) ||
+      !current()
+    )
+      return "stale";
+    if (source.item.paths.includes("biome.json") && !(await onlyBrowserGlobals(api, base, sha)))
+      return "protected";
+    const allowed = scope(api, ownRepo, source.item, base, current);
+    if (allowed !== "allow") return allowed === "manual" ? "sensitive" : allowed;
+    if (pr.base.sha !== base) return this.refresh(api, row, base, current);
+    if (action?.status === "ready") return (await this.send(num, sha, current)).result;
+    const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
+    if (
+      feedback.requested ||
+      feedback.verdict === "block" ||
+      feedback.verdict === "pending" ||
+      feedback.summary?.state === "UNKNOWN" ||
+      feedback.summary?.state === "FINDINGS"
+    )
+      return "blocked";
+    const existing = this.opinion(num, sha, base);
+    if (existing && existing.verdict !== "ok") return "inconclusive";
+    if (feedback.verdict !== "ok") {
+      // A confirmed, unanswered mention or a comment without findings can get
+      // a second opinion. Never overrule a rejection, malformed summary or pending review.
+      if (
+        !(feedback.verdict === "uncertain" && feedback.ids.length) &&
+        !(feedback.verdict === undefined && action?.status === "sent")
+      )
+        return "waiting";
+      if (!existing) {
+        if (!loopModelAvailable(ownRepo, this.env)) return "unconfigured";
+        const { evidence } = prepareReview(await fromGitHub(api, ownRepo, base, source.item));
+        if (!current()) return "stale";
+        if (
+          !this.db.run("INSERT OR IGNORE INTO orchestrator_opinions VALUES(?,?,?,?,?,NULL)", [
+            num,
+            sha,
+            base,
+            feedback.digest,
+            escalationModel(this.env),
+          ]).changes
+        )
+          return "waiting";
+        const { text } = await loopOpinion(ownRepo, this.env, this.request, true, {
+          instructions: primaryInstructions,
+          input: evidence,
+          schemaName: "pr_review",
+          schema: reviewSchema,
+          maxOutputTokens: 8192,
+        });
+        const { verdict } = decision(
+          text,
+          ["ok", "block", "uncertain"] as const,
+          source.item.paths,
+        );
+        this.db.run("UPDATE orchestrator_opinions SET verdict=? WHERE num=? AND sha=? AND base=?", [
+          verdict,
+          num,
+          sha,
+          base,
+        ]);
+        return "evaluated";
+      }
+      if (existing.verdict !== "ok" || existing.digest !== feedback.digest) return "blocked";
+    }
+    if (
+      row.reviewDecision === "REVIEW_REQUIRED" ||
+      pr.mergeable !== true ||
+      pr.mergeable_state !== "clean"
+    )
+      return "blocked";
+    return (
+      await this.merge(num, sha, current, { base, branch: pr.head.ref, digest: feedback.digest })
+    ).result;
   }
 
   async send(num: number, sha: string, authorized: () => boolean) {
