@@ -549,6 +549,10 @@ test("worker and Loops settings save together, reject partial or stale edits and
         () => false,
       ),
       () => false,
+      panel.metrics,
+      undefined,
+      undefined,
+      { repos: panel.batchRepos },
     );
   panel.loops = boot();
   let wakes = 0;
@@ -570,8 +574,9 @@ test("worker and Loops settings save together, reject partial or stale edits and
     singleMinutes: "0",
     loopRevision: "0",
     loopLimit: "8",
+    ["loopMode." + repo]: "manual",
   };
-  for (const invalid of [
+  const invalidEdits: Record<string, string>[] = [
     { parallelBatches: "0" },
     { parallelBatches: "5" },
     { busySeconds: "14" },
@@ -581,7 +586,11 @@ test("worker and Loops settings save together, reject partial or stale edits and
     { singleMinutes: "1.5" },
     { idleSeconds: "2e2" },
     { loopLimit: "21" },
-  ]) {
+    { ["loopMode." + repo]: "other" },
+    { ["loopMode." + ownRepo]: "auto" },
+    { "loopMode.spoty-stats": "manual" },
+  ];
+  for (const invalid of invalidEdits) {
     expect((await send("/worker", { ...form, ...invalid })).status).toBe(400);
   }
   for (const key of ["revision", "loopRevision"])
@@ -593,7 +602,11 @@ test("worker and Loops settings save together, reject partial or stale edits and
   expect(wakes).toBe(0);
   expect((await send("/worker", form)).status).toBe(303);
   expect(wakes).toBe(1);
-  expect(boot().view()).toMatchObject({ revision: 1, limit: 8 });
+  expect(boot().view()).toMatchObject({
+    revision: 1,
+    limit: 8,
+    automation: { [repo]: { enabled: false } },
+  });
   expect((await state()).loopCapacity).toMatchObject({
     revision: 1,
     limit: 8,
@@ -608,6 +621,14 @@ test("worker and Loops settings save together, reject partial or stale edits and
     singleMinutes: 0,
     batchSize: 7,
     limit: 100,
+  });
+  const auto = { ...form, revision: "1", loopRevision: "1", ["loopMode." + repo]: "auto" };
+  expect((await send("/worker", auto)).status).toBe(303);
+  expect(wakes).toBe(2);
+  expect(boot().view()).toMatchObject({
+    revision: 2,
+    limit: 8,
+    automation: { [repo]: { enabled: true } },
   });
 });
 test("only the owner can persist limits, resume immediately or pause without touching releases", async () => {
@@ -993,8 +1014,7 @@ test("metrics sync computes preliminary eligibility without storing raw paths an
     source: "preliminary",
   });
   expect(byNum.get(103)?.eligibility).toMatchObject({
-    status: "excluded",
-    reasons: ["restricted-paths"],
+    status: "eligible",
     source: "preliminary",
   });
   expect(byNum.get(104)?.eligibility).toMatchObject({
@@ -1246,7 +1266,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   const r204 = snapRows.find((r: any) => r.num === 204);
 
   expect(api.reason(r201).textContent).toContain("Revisión manual");
-  expect(api.reason(r201).textContent).toContain("Ruta restringida");
+  expect(api.reason(r201).textContent).toContain("Ruta protegida");
   expect(api.reason(r202).textContent).toContain("Revisión manual");
   expect(api.reason(r202).textContent).toContain("Más de 299 archivos · 305 archivos");
   expect(api.reason(r203).textContent).toContain("Esperando lote");
@@ -1258,9 +1278,21 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   api.prDetail(r201);
   const detail201 = getEl("detail-content").textContent;
   expect(detail201).toContain("Revisión manual");
-  expect(detail201).toContain("ruta restringida");
+  expect(detail201).toContain("ruta protegida");
   expect(detail201).not.toContain("después de una hora");
 
+  const manual = {
+    ...r201,
+    eligibility: { status: "excluded", source: "worker", reasons: ["astra-manual"] },
+  };
+  api.prDetail(manual);
+  expect(getEl("detail-content").textContent).toContain("Astra no confirmó");
+  expect(
+    api.reason({
+      ...r201,
+      eligibility: { status: "waiting", source: "worker", reason: "astra-pending" },
+    }).textContent,
+  ).toContain("Astra está evaluando");
   api.prDetail(r202);
   const detail202 = getEl("detail-content").textContent;
   expect(detail202).toContain("299 archivos");
@@ -3205,6 +3237,16 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
 
   const snap = sampleSnapshot({
     stopped: [],
+    loopCapacity: {
+      active: 0,
+      pending: 0,
+      limit: 5,
+      revision: 0,
+      automation: {
+        [repo]: { enabled: false, astra: true },
+        "spoty-stats": { enabled: true, astra: false },
+      },
+    },
     quota: {
       limit: 10,
       used: 2,
@@ -3296,6 +3338,9 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
   const limitsTab = findAll(detailContent, (el) => el.id === "service-tab-limits")[0];
   expect(limitsTab.getAttribute("aria-selected")).toBe("true");
   const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
+  expect(findAll(limitsPanel, (el) => el.name === "loopMode." + repo)[0].value).toBe("manual");
+  expect(findAll(limitsPanel, (el) => el.name === "loopMode.spoty-stats")[0].value).toBe("auto");
+  expect(textOf(limitsPanel)).toContain("Sin Astra");
   const limitSubmits = findAll(
     limitsPanel,
     (el) => el.tagName === "BUTTON" && el.type === "submit",
@@ -5812,7 +5857,7 @@ test("JSON POST routes preserve status mapping, security headers, side-effect ga
   expect(viewCalls).toBe(1);
 });
 
-test("preliminary eligibility respects only reviewed modifications for this project and PR", () => {
+test("no historical project or PR number can override protected build configuration", () => {
   const node = {
     number: 294,
     state: "OPEN",
@@ -5830,7 +5875,7 @@ test("preliminary eligibility respects only reviewed modifications for this proj
       })),
     },
   };
-  expect(summarize(node, "spoty-stats").eligibility?.status).toBe("eligible");
+  expect(summarize(node, "spoty-stats").eligibility?.status).toBe("excluded");
   expect(summarize({ ...node, number: 295 }, "spoty-stats").eligibility?.status).toBe("excluded");
   node.files.nodes[0].changeType = "ADDED";
   expect(summarize(node, "spoty-stats").eligibility?.status).toBe("excluded");

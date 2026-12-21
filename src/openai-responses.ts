@@ -5,6 +5,7 @@ type OpenAIResponseParams = {
   instructions: string;
   input: string;
   maxOutputTokens: number;
+  reasoning?: { effort: "high" };
   schemaName: string;
   schema: Record<string, unknown>;
 };
@@ -30,6 +31,7 @@ export async function createOpenAIResponse({
   instructions,
   input,
   maxOutputTokens,
+  reasoning,
   schemaName,
   schema,
 }: OpenAIResponseParams): Promise<OpenAIResponseResult> {
@@ -44,6 +46,7 @@ export async function createOpenAIResponse({
     body: JSON.stringify({
       model,
       store: false,
+      reasoning,
       tools: [],
       max_output_tokens: maxOutputTokens,
       instructions,

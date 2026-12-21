@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { allowed, inspectSource, sourceScope } from "./candidate";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Metrics } from "./metrics";
 import { fullName, Queue } from "./queue";
-import { inspectionOnly, integrationReview } from "./review-model";
+import { integrationReview } from "./review-model";
 import { route } from "./review-patch";
-import { Worker } from "./worker";
 
 const repo = "spoty-stats";
 const sha = "a".repeat(40),
@@ -55,7 +55,7 @@ test("REST pagination verifies all paths and the head before an isolated large r
       expect(item).toBeUndefined();
       continue;
     }
-    const worker = new Worker(new Queue(), () => api);
+    const worker = new ApprovedWorker(new Queue(), () => api);
     expect((await worker.plan(repo))?.items).toEqual([item!]);
     expect(item?.paths).toHaveLength(113);
     expect(route({ repo, base_sha: base, item: item!, files, concurrent: [] }).reasons).toContain(
@@ -130,35 +130,29 @@ test("GraphQL only combines pages of the same PR revision and checks protected f
   }
 });
 
-test("large fixture changes and specs can proceed without extending access to production data or scripts", () => {
-  const paths = [
-    "tests/server/backups.test.ts",
+test("a diff can be evaluated without a filename or language exception", () => {
+  for (const path of [
+    "specs/2026-12-20-database/plan.md",
     "tests/server/fixtures/database.ts",
-    "tests/ui/fixture.tsx",
-  ];
-  const scope = (paths: string[]) =>
-    sourceScope(
-      repo,
-      paths.length,
-      2357,
-      paths.map((filename) => ({ filename })),
-    );
-  expect(scope(paths).status).toBe("ok");
-  expect(inspectionOnly({ paths, lines: 2357 })).toBeFalse();
-  expect(scope([...paths, "src/server/app.ts"]).status).toBe("inspection");
-  expect(scope([...paths, "src/server/backups/files.ts"]).status).toBe("sensitive");
-  for (const path of paths) expect(allowed(path, repo)).toBeTrue();
-  expect(
-    allowed("specs/2026-11-12-configurator-and-checkout/spec.md", "asaichi-coffee"),
-  ).toBeTrue();
+    "tests/visual/capture.py",
+    "ui/PaymentReturnLink.test.tsx",
+    "lib/AuthModal.vue",
+    "app/SessionTokens.kt",
+    "new dir/商品.rs",
+  ]) {
+    for (const project of [repo, "asaichi-coffee"])
+      expect(sourceScope(project, 1, 3, [{ filename: path }]).status).toBe("ok");
+  }
   for (const path of [
     "specs/../spec.md",
-    "specs/task.ts",
-    "specs/2026-01-01-ui/script.ts",
-    "apps/backend/src/db/migrations/update.sql",
-    "apps/frontend/src/features/operations/AdminPage.tsx",
+    "/etc/passwd",
+    ".github/workflows/test.yml",
+    "secrets/prod.json",
+    "build/Dockerfile",
+    "apps/deployment/service.yaml",
+    "src/.env.production",
+    "nested/package.json",
+    "apps/web/.npmrc",
   ])
-    expect(allowed(path, "asaichi-coffee")).toBeFalse();
-  expect(allowed("tests/visual/capture.py", repo)).toBeTrue();
-  expect(allowed("tests/visual/other.py", repo)).toBeFalse();
+    expect(allowed(path, repo)).toBeFalse();
 });

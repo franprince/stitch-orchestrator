@@ -1967,6 +1967,14 @@ dialog .settings-note {
   color: var(--text);
   font-weight: 650;
 }
+.review-controls .settings-group label.loop-mode {
+  grid-template-columns: minmax(0, 1fr) 142px;
+  font-weight: 500;
+}
+.loop-mode small {
+  display: block;
+  margin-top: 3px;
+}
 .review-controls input,
 .review-controls select {
   width: 100%;

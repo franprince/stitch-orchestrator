@@ -11,7 +11,7 @@ export type LoopAdvice = {
 
 export const recentSync = (stamp: number, now: number) => stamp <= now && now - stamp < 15 * 60_000;
 
-const titleKey = (text: string) =>
+export const titleKey = (text: string) =>
   typeof text === "string" ? text.normalize().trim().replace(/\s+/g, " ").toLowerCase() : "";
 const review = (reason: string, pr?: number): LoopAdvice => ({ verdict: "review", reason, pr });
 const stale = (reason: string): LoopAdvice => ({ verdict: "stale", reason });
