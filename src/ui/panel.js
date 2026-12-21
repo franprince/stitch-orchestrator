@@ -1239,7 +1239,10 @@ function renderListPage(groups, result, filtered, unassigned) {
     unblockBtn.onclick = async () => {
       if (listAbort || seq !== committedListSeq || buildListUrl(groups) !== url) return;
       if (targets.length) return unblockDialog(targets);
+      const returnFocus =
+        captureFocusTarget(document.activeElement) || captureFocusTarget(unblockBtn);
       unblockBtn.disabled = true;
+      let opened = false;
       try {
         const full = await fetchListPage(url + "&targets=1", AbortSignal.timeout(15000));
         if (
@@ -1249,13 +1252,30 @@ function renderListPage(groups, result, filtered, unassigned) {
           document.querySelector("dialog[open]")
         )
           return;
-        if (full.unblockTargets?.length) unblockDialog(full.unblockTargets);
-        else void displayList();
+        if (full.unblockTargets?.length) {
+          pendingDetailReturnFocus = returnFocus;
+          unblockDialog(full.unblockTargets);
+          opened = $("detail").open;
+        } else {
+          void displayList();
+        }
       } catch {
         if (seq === committedListSeq)
           notice("No se pudieron cargar los PRs. Intentá de nuevo.", true);
       } finally {
+        pendingDetailReturnFocus = null;
         if (seq === committedListSeq) unblockBtn.disabled = false;
+        if (
+          !opened &&
+          returnFocus &&
+          !document.querySelector("dialog[open]") &&
+          (!document.activeElement ||
+            document.activeElement === document.body ||
+            document.activeElement === document.documentElement ||
+            document.activeElement === unblockBtn)
+        ) {
+          restoreFocusTarget(returnFocus, { force: true });
+        }
       }
     };
   } else {
@@ -1555,9 +1575,19 @@ async function displayList(prefetched) {
 let releaseNotesController = null;
 let detailDialog = 0;
 let detailReturnFocus = null;
+let pendingDetailReturnFocus = null;
 function abortReleaseNotes() {
   releaseNotesController?.abort();
   releaseNotesController = null;
+}
+function isFocusableCandidate(element) {
+  if (!element?.isConnected || element.disabled || element.hidden) return false;
+  let node = element;
+  while (node) {
+    if (node.hidden) return false;
+    node = node._parent || node.parentElement || null;
+  }
+  return true;
 }
 function captureFocusTarget(element) {
   if (!element || element === document.body || element === document.documentElement) return null;
@@ -1566,25 +1596,57 @@ function captureFocusTarget(element) {
     focusKey: element.dataset?.focusKey || "",
     fallbackKey: element.dataset?.focusFallback || "",
     id: element.id || "",
+    href: element.getAttribute?.("href") || "",
     ariaLabel: element.getAttribute?.("aria-label") || "",
   };
+}
+function restoreFocusTarget(target, { root = document, force = false } = {}) {
+  if (!target) return false;
+  const queryRoot = root?.querySelector ? root : document;
+  const resolve = (selector) => queryRoot.querySelector(selector);
+  const inRoot = (element) =>
+    !element ||
+    root === document ||
+    (typeof root?.contains === "function" ? root.contains(element) : true);
+  if (isFocusableCandidate(target.element)) {
+    if (force || document.activeElement !== target.element) {
+      target.element.focus({ preventScroll: true });
+    }
+    return true;
+  }
+  const candidates = [];
+  if (target.focusKey) {
+    candidates.push(resolve(`[data-focus-key="${CSS.escape(target.focusKey)}"]`));
+  }
+  if (target.fallbackKey) {
+    for (const rawKey of target.fallbackKey.split(",")) {
+      const key = rawKey.trim();
+      if (!key) continue;
+      candidates.push(resolve(`[data-focus-key="${CSS.escape(key)}"]`), $(key));
+    }
+  }
+  if (target.id) {
+    const byId = $(target.id);
+    if (inRoot(byId)) candidates.push(byId);
+  }
+  if (target.href) {
+    candidates.push(resolve(`[href="${CSS.escape(target.href)}"]`));
+  }
+  if (target.ariaLabel) {
+    candidates.push(resolve(`[aria-label="${CSS.escape(target.ariaLabel)}"]`));
+  }
+  for (const candidate of candidates) {
+    if (isFocusableCandidate(candidate)) {
+      candidate.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  return false;
 }
 function restoreDetailFocus() {
   const target = detailReturnFocus;
   detailReturnFocus = null;
-  if (!target) return;
-  if (target.element?.isConnected) {
-    target.element.focus({ preventScroll: true });
-    return;
-  }
-  const candidate =
-    (target.focusKey &&
-      document.querySelector(`[data-focus-key="${CSS.escape(target.focusKey)}"]`)) ||
-    (target.fallbackKey &&
-      document.querySelector(`[data-focus-key="${CSS.escape(target.fallbackKey)}"]`)) ||
-    (target.id && $(target.id)) ||
-    (target.ariaLabel && document.querySelector(`[aria-label="${CSS.escape(target.ariaLabel)}"]`));
-  if (candidate?.isConnected) candidate.focus({ preventScroll: true });
+  restoreFocusTarget(target, { force: true });
 }
 function openHelp() {
   const help = $("help");
@@ -1598,7 +1660,8 @@ function showDetail(title, ...content) {
   detailDialog++;
   abortReleaseNotes();
   if (!$("detail").open) {
-    detailReturnFocus = captureFocusTarget(document.activeElement);
+    detailReturnFocus = pendingDetailReturnFocus || captureFocusTarget(document.activeElement);
+    pendingDetailReturnFocus = null;
   }
   $("detail-content").removeAttribute("aria-busy");
   const heading = el("h2", "", title);
@@ -3847,6 +3910,7 @@ async function refresh() {
         ? { groups, url: listUrl, seq: listSeqAtStart, data: resolvedListData }
         : undefined;
     const focused = document.activeElement;
+    const focusTarget = captureFocusTarget(focused);
     if (!dataNotModified) {
       lastPayload = raw;
       dataEtag = nextDataEtag;
@@ -3866,13 +3930,16 @@ async function refresh() {
     display(prefetchedList);
     // A live update should not drop keyboard focus from a row or chart.
     if (focused && !focused.isConnected) {
-      const focusKey = focused.dataset?.focusKey;
-      const attr = focused.hasAttribute("href") ? "href" : "aria-label";
-      const value = focused.getAttribute(attr);
-      const next =
-        (focusKey && document.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)) ||
-        (value && document.querySelector(`[${attr}="${CSS.escape(value)}"]`));
-      next?.focus({ preventScroll: true });
+      if (
+        focusTarget &&
+        !document.querySelector("dialog[open]") &&
+        (!document.activeElement ||
+          document.activeElement === document.body ||
+          document.activeElement === document.documentElement ||
+          !document.activeElement.isConnected)
+      ) {
+        restoreFocusTarget(focusTarget);
+      }
     }
     if ($("notice").dataset.sync) clearNotice();
   } catch {
