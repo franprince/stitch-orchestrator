@@ -4290,7 +4290,7 @@ test("panel.css styles .selector-feedback as a full-width sticky footer row that
   );
 });
 
-test("selectorDetail renders .selector-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
+test("selectorDetail renders .modal-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
   type FakeNode = {
     tag: string;
     className: string;
@@ -4302,6 +4302,7 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
     disabled: boolean;
     hidden: boolean;
     isConnected: boolean;
+    parentNode: FakeNode | null;
     children: (FakeNode | string)[];
     options: { text: string; value: string; disabled: boolean }[];
     attrs: Map<string, string>;
@@ -4318,6 +4319,8 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
     };
     setAttribute: (k: string, v: string) => void;
     getAttribute: (k: string) => string | null;
+    removeAttribute: (k: string) => void;
+    remove: () => void;
     add: (opt: { text: string; value: string; disabled: boolean }) => void;
     append: (...nodes: (FakeNode | string)[]) => void;
     replaceChildren: (...nodes: (FakeNode | string)[]) => void;
@@ -4338,6 +4341,7 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
       disabled: false,
       hidden: false,
       isConnected: true,
+      parentNode: null,
       children: [],
       options: [],
       attrs: new Map(),
@@ -4361,6 +4365,15 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
       getAttribute(k: string) {
         return node.attrs.get(k) ?? null;
       },
+      removeAttribute(k: string) {
+        node.attrs.delete(k);
+      },
+      remove() {
+        if (node.parentNode) {
+          node.parentNode.children = node.parentNode.children.filter((c) => c !== node);
+          node.parentNode = null;
+        }
+      },
       add(opt) {
         if (!node.options.length && !node.value) node.value = opt.value;
         node.options.push(opt);
@@ -4370,11 +4383,15 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
           if (typeof item === "string") {
             node.textContent += item;
           } else if (item) {
+            item.parentNode = node;
             node.children.push(item);
           }
         }
       },
       replaceChildren(...items) {
+        for (const child of node.children) {
+          if (typeof child !== "string") child.parentNode = null;
+        }
         node.children = [];
         node.textContent = "";
         node.append(...items);
@@ -4433,7 +4450,20 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
     }
   }
 
+  const panelSource = uiText("panel.js");
+  const modalMutationHelper = panelSource.slice(
+    panelSource.indexOf("function createModalMutation("),
+    panelSource.indexOf("function mergeAction("),
+  );
+
   let shownSection: FakeNode | null = null;
+  let refreshCount = 0;
+  const detailObj = {
+    open: true,
+    close() {
+      detailObj.open = false;
+    },
+  };
   let nextPostResult: () => Promise<Record<string, unknown>> = async () => ({
     ok: true,
     data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
@@ -4472,20 +4502,24 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
     "$",
     "el",
     "div",
+    "span",
     "button",
     "healthDetail",
     "showDetail",
     "postForm",
+    "refresh",
     "Option",
     "FormData",
-    `${selectorSource}
+    `${modalMutationHelper}
+    ${selectorSource}
     return { selectorDetail };`,
   )(
     { selectors: [structuredClone(selectorItem)] },
     { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
-    () => ({ value: repo }),
+    (id: string) => (id === "detail" ? detailObj : { value: repo }),
     (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
     (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("span", cls, ...kids),
     (cls: string, _title: string, onclick: () => void, label: string) => {
       const btn = makeNode("button", cls, label);
       btn.onclick = onclick;
@@ -4496,6 +4530,9 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
       shownSection = section;
     },
     async () => nextPostResult(),
+    async () => {
+      refreshCount++;
+    },
     FakeOption,
     FakeFormData,
   );
@@ -4505,57 +4542,102 @@ test("selectorDetail renders .selector-feedback inside .selector-actions for pre
   const root = shownSection!;
   const getForm = () => root.children[2] as FakeNode;
   const getActions = () => root.querySelector(".selector-actions")!;
-  const getFeedback = () => root.querySelector(".selector-feedback")!;
+  const getFeedback = () => root.querySelector(".modal-feedback")!;
+  const getStatus = () => root.querySelector(".modal-status")!;
+  const getAlert = () => root.querySelector(".modal-alert")!;
+  const textOfNode = (n: FakeNode | string): string =>
+    typeof n === "string" ? n : n.textContent + n.children.map(textOfNode).join("");
 
-  // Feedback is the first child inside .selector-actions (followed by consent, dirty confirm, reset, preview, save) with role="status".
+  // Feedback is the first child inside .selector-actions (followed by consent, dirty confirm, reset, preview, save) with status + alert regions.
   const actions = getActions();
   const feedback = getFeedback();
+  const status = getStatus();
+  const alert = getAlert();
   expect(actions.children[0]).toBe(feedback);
   expect(actions.children.length).toBe(6);
-  expect(feedback.getAttribute("role")).toBe("status");
-  expect(feedback.textContent).toBe("");
+  expect(status.getAttribute("role")).toBe("status");
+  expect(alert.getAttribute("role")).toBe("alert");
+  expect(textOfNode(status)).toBe("");
+  expect(textOfNode(alert)).toBe("");
 
-  // Preview state writes simulation summary into .selector-feedback inside .selector-actions.
+  // Preview state shows spinner while simulating, then writes simulation summary into role="status".
+  let resolvePreview!: () => void;
+  nextPostResult = () =>
+    new Promise((resolve) => {
+      resolvePreview = () =>
+        resolve({
+          ok: true,
+          data: { result: "preview", counts: { opus: 3, sonnet: 2, changed: 1, forced: 1 } },
+        });
+    });
   const form = getForm().children[0] as FakeNode;
-  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "preview" } });
+  const previewRun = form.onsubmit!({ preventDefault: () => {}, submitter: { value: "preview" } });
+  expect(status.querySelector(".spinner")).not.toBeNull();
+  expect(textOfNode(status)).toContain("Simulando…");
+  resolvePreview();
+  await previewRun;
   expect(actions.children[0]).toBe(feedback);
-  expect(feedback.textContent).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
-  expect(feedback.classList.contains("orange")).toBeFalse();
+  expect(status.querySelector(".spinner")).toBeNull();
+  expect(textOfNode(status)).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
+  expect(textOfNode(alert)).toBe("");
 
-  // Stale 409 error writes orange error message inside .selector-actions.
+  // Stale 409 error writes alert message with role="alert" and offers inline Actualizar panel button.
   nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
   await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
-  expect(feedback.textContent).toContain("La configuración cambió");
-  expect(feedback.classList.contains("orange")).toBeTrue();
+  expect(textOfNode(alert)).toContain("La configuración cambió");
+  expect(textOfNode(status)).toBe("");
+  const refreshBtn = actions.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
+  ) as FakeNode | undefined;
+  expect(refreshBtn).toBeDefined();
+  refreshBtn!.onclick!();
+  expect(detailObj.open).toBeFalse();
+  expect(refreshCount).toBe(1);
+  detailObj.open = true;
 
-  // Validation 400 error writes orange error message inside .selector-actions.
+  // Validation 400 error writes alert message with role="alert" and clears refresh button.
   nextPostResult = async () => ({ ok: false, stale: true, status: 400 });
   await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
-  expect(feedback.textContent).toContain("Revisá los modelos y los umbrales disponibles");
-  expect(feedback.classList.contains("orange")).toBeTrue();
+  expect(textOfNode(alert)).toContain("Revisá los modelos y los umbrales disponibles");
+  expect(
+    actions.children.some(
+      (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
+    ),
+  ).toBeFalse();
 
-  // Save state re-renders the form and writes confirmation into the new .selector-actions .selector-feedback.
-  nextPostResult = async () => ({
-    ok: true,
-    data: {
-      result: "saved",
-      selector: { ...structuredClone(selectorItem), revision: 2 },
-    },
-  });
-  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  // Save state shows spinner while saving, re-renders the form, and writes confirmation into role="status".
+  let resolveSave!: () => void;
+  nextPostResult = () =>
+    new Promise((resolve) => {
+      resolveSave = () =>
+        resolve({
+          ok: true,
+          data: {
+            result: "saved",
+            selector: { ...structuredClone(selectorItem), revision: 2 },
+          },
+        });
+    });
+  const saveRun = form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(status.querySelector(".spinner")).not.toBeNull();
+  expect(textOfNode(status)).toContain("Guardando…");
+  resolveSave();
+  await saveRun;
   const actionsAfterSave = getActions();
   const feedbackAfterSave = getFeedback();
+  const statusAfterSave = getStatus();
+  const alertAfterSave = getAlert();
   expect(actionsAfterSave).not.toBe(actions);
   expect(actionsAfterSave.children[0]).toBe(feedbackAfterSave);
-  expect(feedbackAfterSave.getAttribute("role")).toBe("status");
-  expect(feedbackAfterSave.textContent).toBe(`Configuración guardada para ${repo}.`);
-  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+  expect(statusAfterSave.getAttribute("role")).toBe("status");
+  expect(textOfNode(statusAfterSave)).toBe(`Configuración guardada para ${repo}.`);
+  expect(textOfNode(alertAfterSave)).toBe("");
 
   // Updating form input clears feedback cleanly.
   const formAfterSave = getForm().children[0] as FakeNode;
   formAfterSave.oninput!();
-  expect(feedbackAfterSave.textContent).toBe("");
-  expect(feedbackAfterSave.classList.contains("orange")).toBeFalse();
+  expect(textOfNode(statusAfterSave)).toBe("");
+  expect(textOfNode(alertAfterSave)).toBe("");
 });
 
 test("selectorDetail guards dirty navigation inline, keeps Astra consent in sticky footer, and defaults submit to save", async () => {
@@ -4741,19 +4823,28 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
     },
   });
 
+  const panelSource = uiText("panel.js");
+  const modalMutationHelper = panelSource.slice(
+    panelSource.indexOf("function createModalMutation("),
+    panelSource.indexOf("function mergeAction("),
+  );
+
   const { selectorDetail } = new Function(
     "data",
     "reviewModels",
     "$",
     "el",
     "div",
+    "span",
     "button",
     "healthDetail",
     "showDetail",
     "postForm",
+    "refresh",
     "Option",
     "FormData",
-    `${selectorSource}
+    `${modalMutationHelper}
+    ${selectorSource}
     return { selectorDetail };`,
   )(
     { selectors: [makeItem(repo), makeItem(secondRepo)] },
@@ -4761,6 +4852,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
     () => ({ value: repo }),
     (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
     (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
+    (cls = "", ...kids: (FakeNode | string)[]) => makeNode("span", cls, ...kids),
     (cls: string, _title: string, onclick: () => void, label: string) => {
       const btn = makeNode("button", cls, label);
       btn.onclick = onclick;
@@ -4804,6 +4896,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
         },
       };
     },
+    async () => {},
     FakeOption,
     FakeFormData,
   );
@@ -4814,7 +4907,10 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   const projectSelect = (root.children[1] as FakeNode).children[0] as FakeNode;
   const getForm = () => (root.children[2] as FakeNode).children[0] as FakeNode;
   const getActions = () => root.querySelector(".selector-actions")!;
-  const getFeedback = () => root.querySelector(".selector-feedback")!;
+  const getStatus = () => root.querySelector(".modal-status")!;
+  const getAlert = () => root.querySelector(".modal-alert")!;
+  const textOfNode = (n: FakeNode | string): string =>
+    typeof n === "string" ? n : n.textContent + n.children.map(textOfNode).join("");
   const getConsent = () => root.querySelector(".selector-consent")!;
   const getConfirm = () => root.querySelector(".selector-confirm")!;
   const getControl = (name: string) => getForm().elements.find((e) => e.name === name)!;
@@ -4847,8 +4943,8 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   getForm().oninput!();
   expect(consent.hidden).toBeFalse();
   expect(saveBtn.disabled).toBeTrue();
-  expect(getFeedback().classList.contains("orange")).toBeTrue();
-  expect(getFeedback().textContent).toContain("OpenAI");
+  expect(getAlert().classList.contains("orange")).toBeTrue();
+  expect(textOfNode(getAlert())).toContain("OpenAI");
 
   // Pressing Enter while Save is disabled never submits save or preview.
   await getForm().onsubmit!({ preventDefault: () => {} });
@@ -4859,8 +4955,8 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   meteredCheckbox.checked = true;
   meteredCheckbox.onchange!();
   expect(saveBtn.disabled).toBeFalse();
-  expect(getFeedback().textContent).toBe("");
-  expect(getFeedback().classList.contains("orange")).toBeFalse();
+  expect(textOfNode(getAlert())).toBe("");
+  expect(textOfNode(getStatus())).toBe("");
 
   // 4. Dirty guard on project switch: keeps active repo, shows inline confirm, cancel restores repo & keeps edits.
   const linesInput = getControl("lines");
@@ -4905,7 +5001,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   await previewBtn.onclick!();
   expect(validityCalls).toBe(2);
   expect(posted.at(-1)?.action).toBe("preview");
-  expect(getFeedback().textContent).toContain("Integración · 3 lotes · Opus 1 · Sonnet 2");
+  expect(textOfNode(getStatus())).toContain("Integración · 3 lotes · Opus 1 · Sonnet 2");
 
   // 7. Pressing Enter (form.onsubmit with no submitter) submits action=save and clears dirty prompt on success.
   linesInput.value = "420";
@@ -4918,7 +5014,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
     lines: "420",
   });
   expect(getConfirm().hidden).toBeTrue();
-  expect(getFeedback().textContent).toBe(`Configuración guardada para ${repo}.`);
+  expect(textOfNode(getStatus())).toBe(`Configuración guardada para ${repo}.`);
 
   // 8. Confirming discard on project switch switches to secondRepo cleanly.
   getControl("lines").value = "999";
@@ -8854,17 +8950,42 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
       textContent: text,
       disabled: false,
       checked: false,
+      hidden: false,
       isConnected: true,
+      parentNode: null as any,
       children: [] as any[],
       attrs: new Map<string, string>(),
       setAttribute(k: string, v: string) {
         this.attrs.set(k, v);
       },
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        this.attrs.delete(k);
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter((c: any) => c !== this);
+          this.parentNode = null;
+        }
+      },
       append(...items: any[]) {
         for (const item of items) {
           if (typeof item === "string") this.textContent += item;
-          else if (item) this.children.push(item);
+          else if (item) {
+            item.parentNode = this;
+            this.children.push(item);
+          }
         }
+      },
+      replaceChildren(...items: any[]) {
+        for (const child of this.children) {
+          if (child && typeof child === "object") child.parentNode = null;
+        }
+        this.children = [];
+        this.textContent = "";
+        this.append(...items);
       },
       querySelectorAll(sel: string) {
         const tags = sel.split(",").map((s) => s.trim().toUpperCase());
@@ -10875,7 +10996,34 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   const detailDialog = getEl("detail");
   const detailContent = getEl("detail-content");
   detailDialog.append(detailContent);
-  getEl("modal").append(makeElement("", "form"));
+  const modalDialog = getEl("modal");
+  const modalForm = makeElement("", "form");
+  modalForm.action = "/dashboard/release";
+  const modalTarget = getEl("target");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  modalTarget.value = repo;
+  const modalConfirm = getEl("confirmRepo");
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  modalConfirm.value = repo;
+  const modalCsrf = makeElement("", "input");
+  modalCsrf.name = "csrf";
+  modalCsrf.value = "csrf-1";
+  const modalWarning = getEl("warning");
+  const modalCancel = getEl("cancel");
+  modalCancel.tagName = "BUTTON";
+  modalCancel.type = "button";
+  modalCancel.textContent = "Cancelar";
+  const modalSubmit = getEl("submit");
+  modalSubmit.tagName = "BUTTON";
+  modalSubmit.type = "submit";
+  modalSubmit.textContent = "Encolar release";
+  const modalActions = makeElement("", "div");
+  modalActions.className = "dialog-actions flex";
+  modalActions.append(modalCancel, modalSubmit);
+  modalForm.append(modalTarget, modalConfirm, modalCsrf, modalWarning, modalActions);
+  modalDialog.append(modalForm);
   const noticeEl = getEl("notice");
   const dismissBtn = makeElement("", "button");
   dismissBtn.className = "dismiss";
@@ -10894,7 +11042,9 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     },
     querySelectorAll: (sel: string) => {
       if (sel === 'input[name="csrf"]') {
-        return walk(detailContent).filter((n) => n.tagName === "INPUT" && n.name === "csrf");
+        return [...walk(detailContent), ...walk(modalForm)].filter(
+          (n) => n.tagName === "INPUT" && n.name === "csrf",
+        );
       }
       return [];
     },
@@ -10958,8 +11108,10 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     return {
       renderBatchDetail,
       releaseDetail,
+      confirmMerge,
       confirmReview,
       conflictDialog,
+      resolutionDialog,
       submitMutation,
       getData: () => data,
       clearNotice,
@@ -11261,6 +11413,157 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   expect(
     walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Cerrar"),
   ).toBeTrue();
+
+  // --- 5. confirmMerge: spinner, unavailable recoverable retry, stale + blocked/refused/unknown inline refresh ---
+  const mergePR = {
+    repo,
+    num: 31,
+    title: "Manual merge PR",
+    sha: "9".repeat(40),
+    base: "develop",
+    codexReview: "approved",
+    canMerge: true,
+  };
+  env.confirmMerge(mergePR);
+  const mergeButtons = () => walk(detailContent).filter((n) => n.tagName === "BUTTON");
+  const mergeCancel = mergeButtons().find((b) => textOf(b) === "Cancelar");
+  const mergeSubmit = mergeButtons().find((b) => textOf(b).includes("Confirmar merge"));
+  const mergeStatus = walk(detailContent).find((n) => n.getAttribute("aria-live") === "polite");
+  const mergeAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+  expect(mergeStatus.getAttribute("role")).toBe("status");
+
+  // 5a. unavailable: shows spinner while in flight, keeps submit enabled for retry, no #notice
+  let resolveUnavailable!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((resolve) => {
+      resolveUnavailable = () => resolve(Response.json({ result: "unavailable" }));
+    });
+  const unavailRun = mergeSubmit.onclick();
+  expect(mergeSubmit.disabled).toBeTrue();
+  expect(mergeCancel.disabled).toBeTrue();
+  expect(textOf(mergeStatus)).toContain("Verificando el PR en GitHub…");
+  expect(walk(mergeStatus).some((n) => n.className === "spinner")).toBeTrue();
+  resolveUnavailable();
+  await unavailRun;
+  expect(textOf(mergeAlert)).toContain("No se pudo verificar el PR en GitHub");
+  expect(mergeSubmit.disabled).toBeFalse();
+  expect(mergeCancel.disabled).toBeFalse();
+  expect(noticeEl.hidden).toBeTrue();
+
+  // 5b. stale (409): switches Cancelar -> Cerrar, disables submit, offers Actualizar panel
+  fetchHandler = async () => new Response("", { status: 409 });
+  await mergeSubmit.onclick();
+  expect(textOf(mergeAlert)).toContain("Actualizá el panel antes de continuar");
+  expect(mergeCancel.textContent).toBe("Cerrar");
+  expect(mergeSubmit.disabled).toBeTrue();
+  expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
+  expect(noticeEl.hidden).toBeTrue();
+
+  // 5c. blocked / refused / unknown: shows inline Actualizar panel button and no #notice while open
+  for (const outcome of ["blocked", "refused", "unknown"]) {
+    env.confirmMerge(mergePR);
+    const submitBtn = mergeButtons().find((b) => textOf(b).includes("Confirmar merge"));
+    fetchHandler = async () => Response.json({ result: outcome });
+    await submitBtn.onclick();
+    const alertBox = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+    expect(textOf(alertBox).length).toBeGreaterThan(0);
+    expect(submitBtn.disabled).toBeTrue();
+    expect(mergeButtons().some((b) => textOf(b) === "Actualizar panel")).toBeTrue();
+    expect(noticeEl.hidden).toBeTrue();
+  }
+
+  // --- 6. resolutionDialog: action menu (observe) + confirmation view spinner, stale refresh, no duplicate #notice ---
+  const resPR = {
+    repo,
+    num: 42,
+    title: "Blocked PR",
+    sha: "8".repeat(40),
+    base: "develop",
+    resolution: { status: "blocked", batch: "b-res", astra: "", stopped: false },
+  };
+  env.resolutionDialog(resPR);
+  const observeBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n).includes("Pasar a observación"),
+  );
+  const resStatus = walk(detailContent).find((n) => n.getAttribute("aria-live") === "polite");
+  const resAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+  let resolveObserve!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((resolve) => {
+      resolveObserve = () => resolve(new Response("", { status: 409 }));
+    });
+  const observeRun = observeBtn.onclick();
+  expect(textOf(resStatus)).toContain("Pasando el PR a observación…");
+  expect(walk(resStatus).some((n) => n.className === "spinner")).toBeTrue();
+  resolveObserve();
+  await observeRun;
+  expect(textOf(resAlert)).toContain("Actualizá el panel");
+  expect(
+    walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Actualizar panel"),
+  ).toBeTrue();
+  expect(noticeEl.hidden).toBeTrue();
+
+  // Network error while #detail is open suppresses #notice; when closed routes to #notice
+  fetchHandler = async () => {
+    throw new Error("resolve timeout");
+  };
+  await observeBtn.onclick();
+  expect(textOf(resAlert)).toContain("Sin confirmación");
+  expect(noticeEl.hidden).toBeTrue();
+
+  let failClosedResolve!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((_resolve, reject) => {
+      failClosedResolve = () => reject(new Error("offline"));
+    });
+  const closedResolveRun = observeBtn.onclick();
+  detailDialog.close();
+  failClosedResolve();
+  await closedResolveRun;
+  expect(noticeEl.hidden).toBeFalse();
+  expect(noticeEl.firstElementChild.textContent).toContain("Sin confirmación");
+  env.clearNotice();
+
+  // --- 7. Manual release #modal: guards #cancel + #submit + #target, spinner, role="alert", inline refresh closes #modal ---
+  getEl("new").onclick();
+  expect(modalDialog.open).toBeTrue();
+  const modalStatus = walk(modalForm).find((n) => n.getAttribute?.("aria-live") === "polite");
+  const modalAlert = walk(modalForm).find((n) => n.getAttribute?.("role") === "alert");
+  expect(modalStatus).toBeTruthy();
+  expect(modalAlert).toBeTruthy();
+  const initialWarning = modalWarning.textContent;
+  let resolveModalRel!: () => void;
+  fetchHandler = () =>
+    new Promise<Response>((resolve) => {
+      resolveModalRel = () =>
+        resolve(
+          Response.json(
+            { result: "blocked", error: "El proyecto está en pausa." },
+            { status: 409 },
+          ),
+        );
+    });
+  const modalRelRun = env.submitMutation(modalForm, modalSubmit, "release");
+  expect(modalCancel.disabled).toBeTrue();
+  expect(modalSubmit.disabled).toBeTrue();
+  expect(modalTarget.disabled).toBeTrue();
+  expect(textOf(modalStatus)).toContain("Encolando la release…");
+  expect(walk(modalStatus).some((n) => n.className === "spinner")).toBeTrue();
+  resolveModalRel();
+  await modalRelRun;
+  expect(modalCancel.disabled).toBeFalse();
+  expect(modalTarget.disabled).toBeFalse();
+  expect(textOf(modalAlert)).toContain("El proyecto está en pausa");
+  expect(modalWarning.textContent).toBe(initialWarning);
+  expect(noticeEl.hidden).toBeTrue();
+  const modalRefreshBtn = walk(modalForm).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Actualizar panel",
+  );
+  expect(modalRefreshBtn).toBeTruthy();
+  const prevModalRefresh = refreshCount;
+  modalRefreshBtn.onclick();
+  expect(modalDialog.open).toBeFalse();
+  expect(refreshCount).toBe(prevModalRefresh + 1);
   expect(reloadCount).toBe(0);
 });
 
