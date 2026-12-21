@@ -32,6 +32,15 @@
   overflow: auto;
   scrollbar-width: thin;
 }
+.loop-groups-pin {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  margin: 0 -10px;
+  padding: 4px 10px 6px;
+  border-bottom: 1px solid var(--line);
+}
 #loop-select {
   display: none;
 }
@@ -63,6 +72,11 @@
   margin-top: 6px;
   padding-top: 6px;
 }
+.loop-groups-pin + .loop-group {
+  border-top: 0;
+  margin-top: 6px;
+  padding-top: 0;
+}
 .loop-group summary {
   padding: 9px 6px;
   color: var(--soft);
@@ -71,11 +85,28 @@
   border-radius: 8px;
   overflow-wrap: anywhere;
 }
-.loop-group summary > .icon {
+.loop-group-count {
   margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--soft);
+}
+.loop-group summary > .icon {
+  flex: none;
 }
 .loop-group[open] summary > .icon {
   transform: rotate(180deg);
+}
+.loop-group.is-empty summary,
+.loop-group.is-empty .loop-group-count {
+  color: var(--muted);
+}
+.loop-group.is-empty .project-icon {
+  opacity: 0.5;
+}
+.loop-group.is-empty summary > .icon {
+  opacity: 0.6;
 }
 #loop-panel .project-icon {
   width: 29px;
