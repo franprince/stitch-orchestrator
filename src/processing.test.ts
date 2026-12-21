@@ -675,3 +675,55 @@ test("previousAttempt resolves every BatchReasonCode in es-AR and preserves lega
   expect(status(701)?.reason).not.toContain("Externally merged");
   expect(status(702)?.reason).toContain("dos intentos consecutivos: test-job");
 });
+
+test("Loop review sweeps rotate through live heads and ignore repeated worker wakes", async () => {
+  const { panel, worker, pr, sync } = fixture();
+  const nums = [22, 23, 24, 25, 26];
+  panel.loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: nums.map((n) => ({
+          id: String(n),
+          title: "Task",
+          goals: [],
+          insights: [],
+          updated: 1,
+          state: "COMPLETED",
+          pr: n,
+        })),
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error("unexpected");
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+  await sync(
+    nums.map((n) => pr(n)),
+    ownRepo,
+  );
+  await panel.loops.tick();
+  const checked: number[] = [];
+  panel.codex.advance = async (row) => {
+    checked.push(row.num);
+    return "blocked";
+  };
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  await panel.advanceLoopPRs(now + 100);
+  expect(checked).toHaveLength(2);
+  await panel.advanceLoopPRs(now + 30_000);
+  await panel.advanceLoopPRs(now + 60_000);
+  expect(checked).toHaveLength(6);
+  expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
+});

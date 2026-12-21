@@ -158,7 +158,9 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
-    void panel.metrics.poll(panel.scopes, stopped);
+    const scopes = panel.scopes;
+    if (panel.loops) panel.loops.refreshGitHub = () => panel.metrics.refresh(scopes, stopped);
+    void panel.metrics.poll(scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
     void releases.loadHistory(releaseRepos);
   }
   Bun.serve({
