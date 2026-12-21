@@ -76,6 +76,7 @@ function createLoopPanel() {
     loading,
     error,
     timer,
+    syncPoll = null,
     saving = false;
   let loop = "",
     verdict = "",
@@ -126,6 +127,9 @@ function createLoopPanel() {
       invalidate();
       $("loop-advisor").hidden = $("loop-history").hidden = $("loop-selection").hidden = true;
       $("loop-alerts").replaceChildren();
+    } else if (location.hash !== "#loops") {
+      syncPoll = null;
+      clearTimeout(timer);
     }
     page = 0;
     loop = "";
@@ -142,7 +146,30 @@ function createLoopPanel() {
     generation++;
     board = loading = undefined;
     error = "";
+    syncPoll = null;
     clearTimeout(timer);
+  }
+
+  function updateSyncPoll(fresh) {
+    if (!syncPoll) return;
+    syncPoll.remaining--;
+    const cycleDone =
+      syncPoll.cycle !== null &&
+      typeof fresh?.syncCycle === "number" &&
+      fresh.syncCycle > syncPoll.cycle;
+    let done = cycleDone;
+    if (!done) {
+      const byRepo = new Map((fresh?.projects || []).map((p) => [p.repo, p]));
+      done = true;
+      for (const [repo, prevAt] of syncPoll.baseline) {
+        const current = byRepo.get(repo);
+        if (current && !current.paused && (current.at || 0) <= prevAt) {
+          done = false;
+          break;
+        }
+      }
+    }
+    if (done || syncPoll.remaining <= 0) syncPoll = null;
   }
 
   async function load() {
@@ -161,8 +188,45 @@ function createLoopPanel() {
         if (request !== generation) return;
         board = fresh;
         error = "";
+        updateSyncPoll(fresh);
       } catch {
         if (request !== generation) return;
+        syncPoll = null;
+        error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
+      } finally {
+        if (request === generation) loading = undefined;
+      }
+    })();
+    return loading;
+  }
+
+  async function sync() {
+    if (saving || !data.loopRepos.length) return;
+    clearTimeout(timer);
+    const request = generation;
+    loading = (async () => {
+      try {
+        const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
+        if (r.reloaded) return;
+        const result = r.data;
+        if (request !== generation) return;
+        board = result.board;
+        error = "";
+        const active = (board?.projects || []).filter((p) => selectedRepo(p) && !p.paused);
+        if (result.result === "syncing" && active.length) {
+          syncPoll = {
+            cycle: typeof board?.syncCycle === "number" ? board.syncCycle : null,
+            baseline: new Map(active.map((p) => [p.repo, p.at || 0])),
+            remaining: 15,
+          };
+        } else if (result.result === "cooldown") {
+          notice(
+            "Ya se solicitó una sincronización hace unos segundos. Mostrando los últimos datos disponibles.",
+          );
+        }
+      } catch {
+        if (request !== generation) return;
+        syncPoll = null;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
       } finally {
         if (request === generation) loading = undefined;
@@ -907,17 +971,22 @@ function createLoopPanel() {
       }
       const projects = board.projects.filter(selectedRepo);
       const activeProjects = projects.filter((p) => !p.paused);
+      const pausedCount = projects.length - activeProjects.length;
       const hasGithubMeta = activeProjects.some(
         (p) => p.githubAt !== undefined || p.githubStale !== undefined || p.githubError,
       );
       const githubIssue = (p) => !p.paused && !!(p.githubStale || p.githubError);
-      const at = Math.min(...projects.map((p) => p.at));
+      const at = activeProjects.length ? Math.min(...activeProjects.map((p) => p.at)) : 0;
       let stamp = !projects.length
         ? "Loops desactivados"
-        : at
-          ? "Stitch actualizado " + ago(at)
-          : "Esperando sincronización";
-      if (projects.length && hasGithubMeta) {
+        : !activeProjects.length
+          ? "Loops en pausa"
+          : syncPoll
+            ? "Sincronizando Stitch…"
+            : at
+              ? "Stitch actualizado " + ago(at)
+              : "Esperando sincronización";
+      if (activeProjects.length && hasGithubMeta) {
         const githubAt = Math.min(...activeProjects.map((p) => p.githubAt || 0));
         const githubNote = activeProjects.some((p) => p.githubError)
           ? "GitHub con error"
@@ -930,10 +999,13 @@ function createLoopPanel() {
               : "";
         if (githubNote) stamp += " · " + githubNote;
       }
+      if (activeProjects.length && pausedCount) {
+        stamp += " · " + pausedCount + " en pausa";
+      }
       $("stamp").textContent = stamp;
       $("refresh").classList.toggle(
         "stale-sync",
-        !!error || projects.some((p) => p.error || githubIssue(p)),
+        !!error || activeProjects.some((p) => p.error || githubIssue(p)),
       );
       const queued = board.projects.reduce(
         (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
@@ -1012,7 +1084,7 @@ function createLoopPanel() {
         }
       }
       const pending = projects.some((p) => !p.at && !p.error && !p.paused);
-      if (pending) {
+      if (pending || syncPoll) {
         clearTimeout(timer);
         timer = setTimeout(() => {
           if (location.hash === "#loops" && !document.hidden) void refresh();
@@ -1201,7 +1273,7 @@ function createLoopPanel() {
     page++;
     display();
   };
-  return { display, load, reset, invalidate };
+  return { display, load, sync, reset, invalidate };
 }
 
 globalThis.createLoopPanel = createLoopPanel;

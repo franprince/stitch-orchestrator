@@ -9,7 +9,7 @@ import {
   queryPRs,
 } from "./dashboard-query";
 import { ownRepo, StitchLoops } from "./loop-api";
-import { Loops } from "./loops";
+import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
 import { classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
 import { Queue } from "./queue";
@@ -8433,6 +8433,363 @@ test("submitMutation recovers from 403 csrf_mismatch on /dashboard/worker and /d
   expect(postedCsrfs).toEqual(["stale-csrf", "fresh-csrf-1", "fresh-csrf-1", "fresh-csrf-2"]);
   expect(modalEl.open).toBeFalse();
   expect(notices.at(-1)?.bad).toBeFalse();
+});
+
+test("Loops #stamp filters paused repos, shows paused count and Loops en pausa, and excludes paused errors from .stale-sync", async () => {
+  const now = Date.now();
+  const snapshot = sampleSnapshot({ loopRepos: [repo, "spoty-stats"] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: now - 60_000,
+        ready: true,
+        paused: false,
+        githubAt: now - 60_000,
+        githubStale: false,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: [],
+      },
+      {
+        repo: "spoty-stats",
+        at: 0,
+        ready: false,
+        paused: true,
+        error: "No se pudo actualizar Stitch.",
+        githubAt: 0,
+        githubStale: true,
+        githubError: "HTTP 502",
+        tasks: [],
+        goals: [],
+        solutions: [],
+      },
+    ],
+  };
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+
+  // Mixed active + paused since startup (at: 0): shows active timestamp and paused count, never "Esperando sincronización".
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
+  expect(get("stamp").textContent).toContain("1 en pausa");
+  expect(get("stamp").textContent).not.toContain("Esperando sincronización");
+  expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
+
+  // Selecting only the paused repo shows "Loops en pausa" without .stale-sync.
+  get("repo").value = "spoty-stats";
+  get("repo").onchange();
+  expect(get("stamp").textContent).toBe("Loops en pausa");
+  expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
+
+  // All selected repos paused shows "Loops en pausa" and never highlights #refresh as stale.
+  get("repo").value = "";
+  board.projects[0].paused = true;
+  board.projects[0].ready = false;
+  board.projects[0].error = "Error previo";
+  await h.api.refresh();
+  expect(get("stamp").textContent).toBe("Loops en pausa");
+  expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
+});
+
+test("POST /dashboard/loops action=sync enforces auth/Origin/CSRF, gates cooldown, coalesces in-flight syncs, and wakes asynchronously", async () => {
+  const { panel, send, login } = setup();
+  let resolveRead: (() => void) | undefined;
+  let readCalls = 0;
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo],
+    {
+      read: async () => {
+        readCalls++;
+        if (resolveRead) {
+          await new Promise<void>((resolve) => {
+            const prev = resolveRead;
+            resolveRead = () => {
+              prev?.();
+              resolve();
+            };
+          });
+        }
+        return {
+          workspace: "w",
+          goals: [{ id: "g", title: "goal" }],
+          solutions: [],
+          tasks: [],
+        };
+      },
+      check: async () => true,
+      start: async () => {
+        throw Error("Must not start from sync");
+      },
+    },
+    (r) => panel.worker.controls.stopped(r),
+    panel.metrics,
+  );
+  await panel.loops.tick();
+  expect(readCalls).toBe(1);
+
+  let wakes = 0;
+  panel.loops.wake = () => {
+    wakes++;
+  };
+
+  // Unauthenticated POST rejected.
+  expect((await send("/loops", { action: "sync", csrf: "none" })).status).toBe(403);
+  expect(wakes).toBe(0);
+
+  await login();
+  const snap = await (await send("/data")).json();
+
+  // Passive GET /dashboard/loops does not wake sync.
+  expect((await send("/loops")).status).toBe(200);
+  expect(wakes).toBe(0);
+
+  // Bad Origin and bad CSRF rejected without waking.
+  expect(
+    (await send("/loops", { action: "sync", csrf: snap.csrf }, "https://elsewhere.example")).status,
+  ).toBe(403);
+  expect((await send("/loops", { action: "sync", csrf: "wrong-csrf" })).status).toBe(403);
+  expect(wakes).toBe(0);
+
+  // Valid manual sync wakes once and returns immediate snapshot + syncing status + rotated CSRF.
+  const firstRes = await send("/loops", { action: "sync", csrf: snap.csrf });
+  expect(firstRes.status).toBe(200);
+  const first = await firstRes.json();
+  expect(first.result).toBe("syncing");
+  expect(first.status).toBe("syncing");
+  expect(first.board.projects[0].repo).toBe(repo);
+  expect(first.csrf).not.toBe(snap.csrf);
+  expect(wakes).toBe(1);
+
+  // Immediate repeat within cooldown returns cooldown without waking again.
+  const secondRes = await send("/loops", { action: "sync", csrf: first.csrf });
+  expect(secondRes.status).toBe(200);
+  const second = await secondRes.json();
+  expect(second.result).toBe("cooldown");
+  expect(second.status).toBe("cooldown");
+  expect(second.board.projects[0].repo).toBe(repo);
+  expect(wakes).toBe(1);
+
+  // Direct requestSync() cooldown window and in-flight coalescing.
+  const t0 = Date.now() + LOOP_SYNC_COOLDOWN_MS + 1000;
+  expect(panel.loops.requestSync(t0)).toBe("syncing");
+  expect(wakes).toBe(2);
+  expect(panel.loops.requestSync(t0 + LOOP_SYNC_COOLDOWN_MS - 1)).toBe("cooldown");
+  expect(wakes).toBe(2);
+
+  // Coalesce while tick() is already running: does not call wake(), returns syncing, then cooldown.
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  resolveRead = () => {};
+  const coalescedLoops = new Loops(
+    panel.worker.q.db,
+    [repo],
+    {
+      read: async () => {
+        await blocked;
+        return { workspace: "w", goals: [], solutions: [], tasks: [] };
+      },
+      check: async () => true,
+      start: async () => {
+        throw Error("unused");
+      },
+    },
+    () => false,
+    panel.metrics,
+  );
+  let coalescedWakes = 0;
+  coalescedLoops.wake = () => {
+    coalescedWakes++;
+  };
+  const inFlight = coalescedLoops.tick();
+  expect(coalescedLoops.view().syncCycle).toBe(0);
+  expect(coalescedLoops.requestSync(100_000)).toBe("syncing");
+  expect(coalescedWakes).toBe(0);
+  expect(coalescedLoops.requestSync(105_000)).toBe("cooldown");
+  expect(coalescedWakes).toBe(0);
+  release();
+  await inFlight;
+  expect(coalescedLoops.view().syncCycle).toBe(1);
+});
+
+test("Clicking #refresh on #loops completes polling via syncCycle when joining an in-flight cycle", async () => {
+  const tOld = Date.now() - 120_000;
+  const tRepoAFresh = Date.now() - 1_000;
+  const snapshot = sampleSnapshot({ loopRepos: [repo, ownRepo], csrf: "csrf-join-1" });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    syncCycle: 3,
+    projects: [
+      {
+        repo,
+        at: tRepoAFresh,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g1", title: "Foco A" }],
+        solutions: [],
+      },
+      {
+        repo: ownRepo,
+        at: tOld,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g2", title: "Foco B" }],
+        solutions: [],
+      },
+    ],
+  };
+  let csrfSeq = 1;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        csrfSeq++;
+        return Response.json({
+          result: "syncing",
+          status: "syncing",
+          board: structuredClone(board),
+          csrf: "csrf-join-" + csrfSeq,
+        });
+      }
+      if (url === "/dashboard/loops") return Response.json(structuredClone(board));
+      return Response.json({ ...snapshot, csrf: "csrf-join-" + csrfSeq });
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+
+  await h.api.refresh();
+  h.timers.clear();
+  // Manual refresh joins an already-running cycle where `repo` already finished its read
+  // (its `at` is already at its final value) while `ownRepo` is still loading.
+  await get("refresh").onclick();
+  expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+
+  // While the joined cycle is still running (syncCycle unchanged, ownRepo still at tOld),
+  // polling continues.
+  const firstPoll = [...h.timers.values()].find((entry) => entry.ms === 4000);
+  expect(firstPoll).toBeDefined();
+  h.timers.clear();
+  firstPoll!.fn();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+
+  // Once `ownRepo` finishes and the joined cycle completes (syncCycle increments),
+  // polling stops even though `repo`'s timestamp did not advance again.
+  board.projects[1].at = Date.now();
+  board.syncCycle = 4;
+  const secondPoll = [...h.timers.values()].find((entry) => entry.ms === 4000);
+  expect(secondPoll).toBeDefined();
+  h.timers.clear();
+  secondPoll!.fn();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
+  expect([...h.timers.values()].some((entry) => entry.ms === 4000)).toBeFalse();
+});
+
+test("Clicking #refresh on #loops sends POST action=sync and polls GET /dashboard/loops while passive refreshes stay on GET", async () => {
+  const t0 = Date.now() - 120_000;
+  const snapshot = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-token-1" });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: t0,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: [],
+      },
+    ],
+  };
+  const calls: { method: string; url: string; body?: string }[] = [];
+  let nextSyncResult: "syncing" | "cooldown" = "syncing";
+  let csrfSeq = 1;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = init?.body ? String(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (url === "/dashboard/loops" && method === "POST") {
+        csrfSeq++;
+        return Response.json({
+          result: nextSyncResult,
+          status: nextSyncResult,
+          board: structuredClone(board),
+          csrf: "csrf-token-" + csrfSeq,
+        });
+      }
+      if (url === "/dashboard/loops") return Response.json(structuredClone(board));
+      return Response.json({ ...snapshot, csrf: "csrf-token-" + csrfSeq });
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+
+  // Passive refresh and visibilitychange only call GET /dashboard/loops.
+  await h.api.refresh();
+  for (const fn of h.docListeners.get("visibilitychange") ?? []) fn({});
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(calls.filter((c) => c.url === "/dashboard/loops" && c.method === "POST")).toHaveLength(0);
+  expect(
+    calls.filter((c) => c.url === "/dashboard/loops" && c.method === "GET").length,
+  ).toBeGreaterThan(0);
+
+  // Manual click on #refresh sends POST /dashboard/loops with action=sync and current CSRF.
+  h.timers.clear();
+  await get("refresh").onclick();
+  const postCalls = calls.filter((c) => c.url === "/dashboard/loops" && c.method === "POST");
+  expect(postCalls).toHaveLength(1);
+  const sent = new URLSearchParams(postCalls[0].body);
+  expect(sent.get("action")).toBe("sync");
+  expect(sent.get("csrf")).toBe("csrf-token-1");
+  expect(get("stamp").textContent).toBe("Sincronizando Stitch…");
+
+  // 4-second poll timer is scheduled; advancing board.at completes sync polling via GET.
+  const pollEntry = [...h.timers.values()].find((entry) => entry.ms === 4000);
+  expect(pollEntry).toBeDefined();
+  board.projects[0].at = Date.now();
+  h.timers.clear();
+  pollEntry!.fn();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(calls.filter((c) => c.url === "/dashboard/loops" && c.method === "POST")).toHaveLength(1);
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
+  expect([...h.timers.values()].some((entry) => entry.ms === 4000)).toBeFalse();
+
+  // Subsequent click during cooldown sends rotated CSRF, shows feedback, and avoids extra sync polling.
+  nextSyncResult = "cooldown";
+  h.timers.clear();
+  await get("refresh").onclick();
+  const allPosts = calls.filter((c) => c.url === "/dashboard/loops" && c.method === "POST");
+  expect(allPosts).toHaveLength(2);
+  expect(new URLSearchParams(allPosts[1].body).get("csrf")).toBe("csrf-token-2");
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toContain("sincronización");
+  expect([...h.timers.values()].some((entry) => entry.ms === 4000)).toBeFalse();
 });
 
 test("Loops submitForm awaits in-flight load(), locks controls, and submits when revision matches", async () => {
