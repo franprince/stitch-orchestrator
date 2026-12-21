@@ -31,13 +31,11 @@ function selectorDetail() {
     "← Estado del servicio",
   );
   section.append(back, el("label", "", "Proyecto", projectSelect), editor);
-  function renderSelector() {
+  function renderSelector(savedMessage = "") {
     const item = projects.find((s) => s.repo === projectSelect.value);
     const { repo, mode, settings, models, integrations, revision } = item;
     activeRepo = repo;
     const form = el("form");
-    const feedback = el("p", "selector-feedback");
-    feedback.setAttribute("role", "status");
     const useAPI = Object.assign(el("input"), { type: "checkbox", name: "metered", value: "yes" });
     const consent = el(
       "label",
@@ -212,9 +210,10 @@ function selectorDetail() {
       type: "submit",
       value: "save",
     });
-    form.append(
-      div("selector-actions flex", feedback, consent, dirtyConfirm, reset, preview, save),
-    );
+    const actions = div("selector-actions flex");
+    const mutation = createModalMutation({ actions });
+    actions.append(mutation.feedback, consent, dirtyConfirm, reset, preview, save);
+    form.append(actions);
     function update() {
       const paid = Object.values(controls).some((input) => input.value === "astra");
       consent.hidden = !paid;
@@ -226,16 +225,18 @@ function selectorDetail() {
       preview.disabled = unavailable;
       save.disabled = unavailable || needsConsent;
       if (!isDirty()) clearDirtyConfirm();
-      feedback.className = "selector-feedback";
       if (unavailable) {
-        feedback.classList.toggle("orange", true);
-        feedback.textContent =
-          "Falta configurar un modelo elegido. Seleccioná otro para continuar.";
+        mutation.setError("Falta configurar un modelo elegido. Seleccioná otro para continuar.", {
+          recoverable: true,
+          showRefresh: false,
+        });
       } else if (needsConsent) {
-        feedback.classList.toggle("orange", true);
-        feedback.textContent = "Autorizá el envío de diffs a la API de OpenAI para poder guardar.";
+        mutation.setError("Autorizá el envío de diffs a la API de OpenAI para poder guardar.", {
+          recoverable: true,
+          showRefresh: false,
+        });
       } else {
-        feedback.textContent = "";
+        mutation.setIdle();
       }
     }
     let submitting = false;
@@ -248,28 +249,37 @@ function selectorDetail() {
       const body = new URLSearchParams(new FormData(form));
       for (const [name, value] of Object.entries({ repo, mode, revision, action }))
         body.set(name, value);
+      mutation.setSubmitting(action === "preview" ? "Simulando…" : "Guardando…");
       const fields = [projectSelect, ...form.elements];
       for (const input of fields) input.disabled = true;
-      feedback.className = "selector-feedback";
-      feedback.textContent = action === "preview" ? "Simulando…" : "Guardando…";
-      let message,
-        error = false;
+      let outcome = null;
+      let saved = false;
+      let reloaded = false;
       try {
         const response = await postSelector(body);
-        if (response.reloaded) return;
+        if (response.reloaded) {
+          reloaded = true;
+          return;
+        }
         if (response.stale) {
-          error = true;
-          message =
+          outcome =
             response.status === 409
-              ? "La configuración cambió. Actualizá el panel antes de guardar."
-              : "Revisá los modelos y los umbrales disponibles.";
+              ? {
+                  kind: "stale",
+                  message: "La configuración cambió. Actualizá el panel antes de guardar.",
+                }
+              : {
+                  kind: "error",
+                  message: "Revisá los modelos y los umbrales disponibles.",
+                  showRefresh: false,
+                };
           return;
         }
         const result = response.data;
         if (result.result === "preview") {
           const { opus, sonnet, changed, forced } = result.counts;
           const total = opus + sonnet;
-          message = total
+          const message = total
             ? "Integración · " +
               total +
               (total === 1 ? " lote" : " lotes") +
@@ -283,26 +293,42 @@ function selectorDetail() {
               forced +
               "."
             : "Todavía no hay lotes de este proyecto para simular.";
+          outcome = { kind: "status", message };
         } else {
           Object.assign(item, result.selector);
+          saved = true;
+          projectSelect.disabled = false;
           if (form.isConnected) {
-            renderSelector();
-            editor.querySelector(".selector-feedback").textContent =
-              "Configuración guardada para " + repo + ".";
+            renderSelector("Configuración guardada para " + repo + ".");
           }
           return;
         }
       } catch {
-        error = true;
-        message ||=
-          "No se pudo confirmar la operación. Actualizá el panel para comprobar el resultado.";
+        outcome = {
+          kind: "error",
+          message:
+            "No se pudo confirmar la operación. Actualizá el panel para comprobar el resultado.",
+          showRefresh: true,
+        };
       } finally {
         submitting = false;
-        for (const input of fields) input.disabled = false;
-        update();
-        if (message) {
-          feedback.classList.toggle("orange", error);
-          feedback.textContent = message;
+        if (!reloaded) {
+          if (saved) {
+            projectSelect.disabled = false;
+          } else {
+            for (const input of fields) input.disabled = false;
+            update();
+            if (outcome?.kind === "status") {
+              mutation.setStatus(outcome.message);
+            } else if (outcome?.kind === "stale") {
+              mutation.setStale(outcome.message, { keepSubmit: true });
+            } else if (outcome?.kind === "error") {
+              mutation.setError(outcome.message, {
+                recoverable: true,
+                showRefresh: outcome.showRefresh,
+              });
+            }
+          }
         }
       }
     }
@@ -320,6 +346,7 @@ function selectorDetail() {
     };
     editor.replaceChildren(form);
     update();
+    if (savedMessage) mutation.setStatus(savedMessage);
   }
   projectSelect.onchange = () => {
     const nextRepo = projectSelect.value;
