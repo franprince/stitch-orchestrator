@@ -1,6 +1,5 @@
 import { maxBatchLines, maxSourceFiles } from "./batch-limits";
 import type { Repo } from "./queue";
-import { backendPath } from "./review-model";
 
 const maxCandidateFiles = maxSourceFiles;
 
@@ -9,10 +8,18 @@ type EligibilityReason =
   | "too-many-lines"
   | "too-many-non-backend-lines"
   | "renamed-files"
-  | "restricted-paths";
+  | "restricted-paths"
+  | "astra-manual";
 
 type WaitReason =
-  "integrating" | "solo-wait" | "file-overlap" | "batch-capacity" | "reserved" | "incomplete-files";
+  | "integrating"
+  | "solo-wait"
+  | "file-overlap"
+  | "batch-capacity"
+  | "reserved"
+  | "incomplete-files"
+  | "astra-pending"
+  | "astra-unavailable";
 
 type EligibilitySource = "preliminary" | "worker";
 
@@ -40,7 +47,6 @@ export type EligibilityStatus =
 type EligibilityFile = {
   path: string;
   renamed?: boolean;
-  reviewedEdit?: boolean;
 };
 
 type EligibilityInput = {
@@ -52,67 +58,38 @@ type EligibilityInput = {
   source: EligibilitySource;
 };
 
-// Exact paths whose names overlap protected prefixes. Keep the repository
-// and path together so neither a new sibling nor a different app inherits it.
-const pathExceptions = new Map([
-  [
-    "nihongo-renshuu",
-    ["src/components/game/session-progress.tsx", "src/components/game/session-summary-card.tsx"],
-  ],
-  [
-    "spoty-stats",
-    [
-      "src/components/explore/Sessions.tsx",
-      "src/components/explore/sessions.css",
-      // Groups listening events by time gap. Backend review still applies.
-      "src/server/explore/sessions.ts",
-      "src/components/archive/ScheduledBackups.tsx",
-      "tests/visual/capture.py",
-      "tests/server/backups.test.ts",
-      "tests/server/fixtures/database.ts",
-    ],
-  ],
-  [
-    "asaichi-coffee",
-    [
-      "apps/frontend/src/features/operations/AdminPage.test.tsx",
-      "apps/frontend/src/features/operations/AdminPage.lazy.test.tsx",
-      "apps/frontend/src/__tests__/CheckoutPerformance.test.tsx",
-    ],
-  ],
-]);
-
-export function reviewable(path: string, repo?: Repo) {
-  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
+// This is a boundary for credentials, execution authority and path integrity.
+// Business risk is assessed from the patch. No project or extension allowlist.
+export function reviewable(path: string, _repo?: Repo) {
+  if (!path || path.includes("\\") || /[\p{Cc}\p{Cf}]/u.test(path)) return false;
+  const parts = path.split("/");
   if (
-    repo === "asaichi-coffee" &&
-    /^specs\/(?:INDEX|\d{4}-\d{2}-\d{2}-[a-z0-9-]+\/spec)\.md$/.test(path)
-  )
-    return true;
-  if (backendPath(path) && !repo) return false;
-  if (
-    /database|backup|restore/i.test(path) &&
-    !/^src\/server\/(database|importer\/backup)\.ts$/.test(path)
-  )
-    return false;
-  if (
-    (/^(extension|helper)\//.test(path) || /\.(py|html)$/.test(path)) &&
-    repo !== "brave-video-downloader"
-  )
-    return false;
-  return (
-    /^(src|server|backend|api|app|apps|packages|tests?|e2e|docs|components|lib|extension|helper)\/[\w./()@[\]-]+\.(tsx?|jsx?|css|md|json|py|html)$/.test(
-      path,
-    ) &&
-    !/(^|\/)(auth|oauth|login|sessions?|billing|payments?|checkout|admin|migrations?|security|infra|scripts|deploy|package\.json|.*\.config\.|\.\.)|secret|credential|webhook|middleware|manifest\.json|docker|password|private[-_]?key|token|permissions?|\.env/i.test(
-      path,
+    parts.some(
+      (p) =>
+        !p ||
+        p === "." ||
+        p === ".." ||
+        /^(?:\.git|\.github|\.githooks|\.ssh|\.aws|\.circleci|\.buildkite|\.gitlab|\.husky|infra|deploy|deployment|scripts)$/i.test(
+          p,
+        ),
     )
+  )
+    return false;
+  const name = parts.at(-1)!;
+  return (
+    !/^(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.gitmodules|\.gitattributes|\.gitlab-ci\.yml|Dockerfile(?:\..*)?|(?:docker-)?compose(?:\..*)?\.ya?ml|package\.json|bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|manifest\.json|.*\.config\.[cm]?[jt]s|id_(?:rsa|ed25519)|.*\.(?:pem|p12|pfx|key))$/i.test(
+      name,
+    ) && !/(?:^|[./_-])(?:credentials?|secrets?|private[-_]?key)(?:[./_-]|$)/i.test(path)
   );
 }
+export const allowed = reviewable;
 
-export function allowed(path: string, repo?: Repo) {
-  if (repo && pathExceptions.get(repo)?.includes(path)) return true;
-  return reviewable(path, repo) && !/database|backup|restore/i.test(path);
+// Reject obvious credential material before even a read-only model request.
+// Include deletions and context, which can expose secrets just like additions.
+export function sensitivePatch(text: string) {
+  return /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA)[a-zA-Z0-9_-]{16,}|\b(?:password|access[_-]?token|api[_-]?key|client[_-]?secret)["']?\s*[:=]\s*["'][^"'\n]{8,}["']|\bBearer\s+[a-zA-Z0-9_.-]{20,}/i.test(
+    text,
+  );
 }
 
 export function evaluateEligibility(input: EligibilityInput): EligibilityStatus {
@@ -133,7 +110,7 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
 
   if (files?.length) {
     for (const file of files) {
-      if (!file.reviewedEdit && !reviewable(file.path, repo)) restricted++;
+      if (!reviewable(file.path, repo)) restricted++;
       if (file.renamed) renamed++;
     }
     if (restricted > 0) reasons.push("restricted-paths");

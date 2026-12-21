@@ -8,7 +8,7 @@ const resolutionInstructions = [
   "En reason proponé una corrección concreta y mínima dentro de los archivos del PR, con el símbolo y los cambios necesarios. Si no requiere ajustes, justificá por qué.",
   "La rutina de integración verificará la propuesta antes de aplicarla. No des por corregida una regresión bloqueante.",
 ].join("\n");
-const schema = {
+export const reviewSchema = {
   type: "object",
   properties: {
     verdict: { type: "string", enum: ["ok", "block", "uncertain"] },
@@ -25,6 +25,7 @@ export async function reviewAstra(
   evidence: string,
   paths: string[],
   resolve = false,
+  highEffort = false,
 ) {
   const start = Date.now();
   const { model: resolvedModel, text } = await createOpenAIResponse({
@@ -34,8 +35,9 @@ export async function reviewAstra(
     instructions: resolve ? resolutionInstructions : primaryInstructions,
     input: evidence,
     maxOutputTokens: 8192,
+    ...(highEffort && { reasoning: { effort: "high" } }),
     schemaName: "pr_review",
-    schema,
+    schema: reviewSchema,
   });
   return {
     model: resolvedModel,

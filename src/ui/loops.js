@@ -618,7 +618,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Revisar · En modo automático Astra evalúa las alternativas si no hay una sugerida. Si no puede decidir, la sugerencia queda para revisión manual.",
+        "Revisar · Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
       ),
       el(
         "p",

@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { resolveBatch } from "./auto-recovery";
+import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
 import { batchSummaries } from "./metrics";
 import type { PrimaryReview, ReviewCall } from "./primary-review";
 import { fullName, Queue } from "./queue";
-import { Worker } from "./worker";
+import type { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const base_sha = "b".repeat(40);
@@ -89,7 +90,7 @@ function setup(votes: string[], count = 1) {
       }),
     };
   };
-  const worker = new Worker(
+  const worker = new ApprovedWorker(
     new Queue(),
     () => api,
     request,
@@ -323,7 +324,7 @@ function batchSetup(count: number, cliImpl: ReviewCall, q = new Queue()) {
     routines.push(JSON.parse(JSON.parse(String(o.body)).text));
     return Response.json({ claude_code_session_id: "cse_valid" });
   }) as unknown as typeof fetch;
-  const worker = new Worker(
+  const worker = new ApprovedWorker(
     q,
     () => api,
     request,
