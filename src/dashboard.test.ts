@@ -8,7 +8,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
-import { ownRepo, StitchLoops } from "./loop-api";
+import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
 import { classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
@@ -2804,7 +2804,7 @@ function sampleLoopSolutions() {
 
 async function loopPanel(
   solutions = sampleLoopSolutions(),
-  { initialOffline = false, tasks = [] as any[] } = {},
+  { initialOffline = false, tasks = [] as any[], waiting = [] as WaitingInsight[] } = {},
 ) {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const board = {
@@ -2817,6 +2817,7 @@ async function loopPanel(
         at: Date.now(),
         ready: true,
         tasks,
+        waiting,
         goals: [{ id: "g", title: "Foco" }],
         solutions,
       },
@@ -2857,6 +2858,56 @@ async function loopPanel(
     },
   };
 }
+
+test("Loops counts waiting insights without start controls and keeps review PRs out of history", async () => {
+  const title = "Unbounded scans on batches slow worker and dashboard";
+  const problem = "Five backend modules duplicate bounded concurrency helpers";
+  const waiting = [{ id: "wait", title, goals: ["g"], updated: 42 }];
+  const tasks = [
+    {
+      id: "done",
+      title: "Extract shared concurrency utility",
+      problem,
+      goals: ["g"],
+      insights: ["health"],
+      state: "COMPLETED",
+      updated: 12,
+      pr: 85,
+      readyForReview: true,
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(sampleLoopSolutions(), { waiting, tasks });
+  const list = () => nodes(get("loop-list"));
+  expect(get("loop-count").textContent).toBe("3 sugerencias");
+  expect(get("loop-select").children[1].children[0].text).toBe("Foco (3)");
+  expect(list().filter((n) => n.type === "checkbox")).toHaveLength(2);
+  nodes(get("loop-advisor"))
+    .find((n) => n.dataset?.focusKey === "loop-verdict:waiting")
+    .click();
+  expect(get("loop-count").textContent).toBe("1 sugerencia");
+  expect(text(get("loop-list"))).toContain(title);
+  expect(text(get("loop-list"))).not.toContain("Iniciar");
+  expect(get("loop-selection").hidden).toBeTrue();
+  expect(list().some((n) => n.type === "checkbox")).toBeFalse();
+  expect(list().find((n) => n.tagName === "A").href).toBe(
+    "https://stitch.google.com/loop/franprince/" + repo + "/loops/g/insights/wait",
+  );
+  list()
+    .find((n) => n.className === "loop-name")
+    .click();
+  expect(text(get("detail-content"))).toContain("Todavía no hay una solución disponible");
+  get("loop-tabs").children[2].click();
+  expect(get("loop-metric").textContent).toBe("PRs por revisar");
+  expect(get("loop-select").children[1].children[0].text).toBe("Foco (1)");
+  expect(text(get("loop-list"))).toContain(problem);
+  expect(list().find((n) => n.tagName === "A").href).toEndWith("/pull/85");
+  get("loop-search").value = "shared concurrency";
+  get("loop-search").oninput();
+  expect(text(get("loop-list"))).toContain(problem);
+  get("loop-search-clear").click();
+  get("loop-tabs").children[3].click();
+  expect(get("loop-count").textContent).toBe("0 tareas");
+});
 
 test("Loops highlights the suggested alternative and explains the user's choice before starting", async () => {
   const { get, nodes, text } = await loopPanel();
@@ -5712,7 +5763,7 @@ test("Loops sidebar and tab buttons omit aria-label so counts remain in computed
     expect(btn.getAttribute("aria-label")).toBeNull();
   }
   const tabButtons = nodes(get("loop-tabs")).filter((n) => n.tagName === "BUTTON");
-  expect(tabButtons).toHaveLength(3);
+  expect(tabButtons).toHaveLength(4);
   for (const btn of tabButtons) {
     expect(btn.getAttribute("aria-label")).toBeNull();
   }
@@ -5828,7 +5879,7 @@ test("Loops sidebar, mobile selector, and metric caption stay synced with active
   expect(selectOptions()).toEqual(["Todos los loops (2)", "Loop A (0)", "Loop B (2)"]);
 
   // Historial: non-archived terminal tasks
-  get("loop-tabs").children[2].click();
+  get("loop-tabs").children[3].click();
   expect(get("loop-metric").textContent).toBe("Tareas en historial");
   expect(sidebarRows()).toEqual(["Todos los loops 1", "Loop A 0", "Loop B 1"]);
   expect(selectOptions()).toEqual(["Todos los loops (1)", "Loop A (0)", "Loop B (1)"]);
@@ -6021,7 +6072,7 @@ test("switching loops preserves tab, search, archive, and verdict, resets page, 
   expect(get("loop-count").textContent).toBe("9 tareas");
 
   // 3. Historial + Archivadas via mobile #loop-select: preserve tab, archive, and search
-  get("loop-tabs").children[2].click();
+  get("loop-tabs").children[3].click();
   nodes(get("loop-history"))
     .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivadas"))
     .click();
@@ -6031,7 +6082,7 @@ test("switching loops preserves tab, search, archive, and verdict, resets page, 
 
   get("loop-select").value = repo + "/g2";
   get("loop-select").onchange({ target: get("loop-select") });
-  expect(get("loop-tabs").children[2].getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-tabs").children[3].getAttribute("aria-pressed")).toBe("true");
   expect(get("loop-metric").textContent).toBe("Tareas archivadas");
   expect(get("loop-search").value).toBe("Archivada");
   expect(get("loop-count").textContent).toBe("1 tarea");
@@ -9940,7 +9991,7 @@ test("Loops confirm, taskDetail, and clean modals pin stale and network alerts i
   m.cancelBtn.click();
 
   // 3. clean() archive modal handles network error without writing solely to occluded #notice.
-  get("loop-tabs").children[2].click();
+  get("loop-tabs").children[3].click();
   nodes(get("loop-history"))
     .find((n) => n.tagName === "BUTTON" && text(n).includes("Archivar (1)"))
     .click();
@@ -10161,10 +10212,10 @@ test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups,
   expect(h.document.activeElement.isConnected).toBeTrue();
 
   // 5. Tab switch and history toggle preserve focus
-  const historyTab = nodes(get("loop-tabs")).find((n) => n.dataset?.focusKey === "loop-tab:2");
+  const historyTab = nodes(get("loop-tabs")).find((n) => n.dataset?.focusKey === "loop-tab:3");
   historyTab.focus();
   historyTab.click();
-  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-tab:2");
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-tab:3");
 
   const historyToggle = nodes(get("loop-history")).find(
     (n) => n.dataset?.focusKey === "loop-history-toggle",
