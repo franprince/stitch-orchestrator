@@ -15,19 +15,27 @@ function selectorDetail() {
   if (projects.some((s) => s.repo === $("repo").value)) projectSelect.value = $("repo").value;
   const section = div("selector-panel");
   const editor = div("");
+  let activeRepo = projectSelect.value;
+  let isCurrentDirty = () => false;
+  let requestDiscardConfirm = () => {};
   const back = button(
     "text-link",
     "Volver a Estado del servicio",
-    () => healthDetail({ tab: "status" }),
+    () => {
+      if (isCurrentDirty()) {
+        requestDiscardConfirm({ type: "back", origin: back });
+        return;
+      }
+      healthDetail({ tab: "status" });
+    },
     "← Estado del servicio",
   );
   section.append(back, el("label", "", "Proyecto", projectSelect), editor);
-  function renderSelector() {
+  function renderSelector(savedMessage = "") {
     const item = projects.find((s) => s.repo === projectSelect.value);
     const { repo, mode, settings, models, integrations, revision } = item;
+    activeRepo = repo;
     const form = el("form");
-    const feedback = el("p", "selector-feedback");
-    feedback.setAttribute("role", "status");
     const useAPI = Object.assign(el("input"), { type: "checkbox", name: "metered", value: "yes" });
     const consent = el(
       "label",
@@ -35,7 +43,66 @@ function selectorDetail() {
       useAPI,
       "Autorizo enviar los diffs seleccionados a la API de OpenAI con facturación separada de ChatGPT.",
     );
+    const dirtyMessage = el("p", "", "");
+    const dirtyCancel = Object.assign(el("button", "btn", "Seguir editando"), {
+      type: "button",
+    });
+    const dirtyProceed = Object.assign(el("button", "btn warn", "Descartar"), {
+      type: "button",
+    });
+    const dirtyConfirm = div(
+      "pause-confirm selector-confirm",
+      dirtyMessage,
+      div("pause-confirm-actions flex", dirtyCancel, dirtyProceed),
+    );
+    dirtyConfirm.setAttribute("role", "alert");
+    dirtyConfirm.hidden = true;
+    let pendingDiscard = null;
+    function clearDirtyConfirm() {
+      pendingDiscard = null;
+      dirtyConfirm.hidden = true;
+    }
+    requestDiscardConfirm = (next) => {
+      pendingDiscard = next;
+      if (next.type === "back") {
+        dirtyMessage.textContent =
+          "Hay cambios sin guardar en " +
+          repo +
+          ". Si volvés a Estado del servicio, se van a descartar.";
+        dirtyProceed.textContent = "Descartar y salir";
+      } else {
+        dirtyMessage.textContent =
+          "Hay cambios sin guardar en " +
+          repo +
+          ". Si cambiás a " +
+          next.repo +
+          ", se van a descartar.";
+        dirtyProceed.textContent = "Descartar y cambiar";
+      }
+      dirtyConfirm.hidden = false;
+      dirtyProceed.focus?.();
+    };
+    dirtyCancel.onclick = () => {
+      const origin = pendingDiscard?.origin;
+      projectSelect.value = activeRepo;
+      clearDirtyConfirm();
+      origin?.focus?.();
+    };
+    dirtyProceed.onclick = () => {
+      const next = pendingDiscard;
+      clearDirtyConfirm();
+      if (!next) return;
+      if (next.type === "back") {
+        healthDetail({ tab: "status" });
+      } else {
+        projectSelect.value = next.repo;
+        renderSelector();
+      }
+    };
     const controls = {};
+    const isDirty = () =>
+      Object.entries(controls).some(([k, input]) => String(input.value) !== String(settings[k]));
+    isCurrentDirty = isDirty;
     const labels = {
       ...reviewModels,
       codex: mode === "github" ? "Codex Cloud" : "Codex · Astra",
@@ -90,7 +157,6 @@ function selectorDetail() {
             ? "Codex Cloud usa GitHub sin fijar modelo. Astra usa la clave de OpenAI del servidor. Opus valida los posibles bloqueos."
             : "La CLI local de Codex solicita GPT-6.3 Astra. Opus valida los posibles bloqueos.",
         ),
-        consent,
       );
     } else {
       form.append(
@@ -137,14 +203,17 @@ function selectorDetail() {
     );
     reset.type = "button";
     const preview = Object.assign(el("button", "btn", "Simular lotes"), {
-      type: "submit",
+      type: "button",
       value: "preview",
     });
     const save = Object.assign(el("button", "btn primary", "Guardar"), {
       type: "submit",
       value: "save",
     });
-    form.append(div("selector-actions flex", feedback, reset, preview, save));
+    const actions = div("selector-actions flex");
+    const mutation = createModalMutation({ actions });
+    actions.append(mutation.feedback, consent, dirtyConfirm, reset, preview, save);
+    form.append(actions);
     function update() {
       const paid = Object.values(controls).some((input) => input.value === "astra");
       consent.hidden = !paid;
@@ -152,41 +221,65 @@ function selectorDetail() {
       const unavailable = Object.values(controls).some(
         (input) => input.selectedOptions?.[0]?.disabled,
       );
+      const needsConsent = paid && !useAPI.checked;
       preview.disabled = unavailable;
-      save.disabled = unavailable || (paid && !useAPI.checked);
-      feedback.className = "selector-feedback";
-      feedback.textContent = unavailable
-        ? "Falta configurar un modelo elegido. Seleccioná otro para continuar."
-        : "";
+      save.disabled = unavailable || needsConsent;
+      if (!isDirty()) clearDirtyConfirm();
+      if (unavailable) {
+        mutation.setError("Falta configurar un modelo elegido. Seleccioná otro para continuar.", {
+          recoverable: true,
+          showRefresh: false,
+        });
+      } else if (needsConsent) {
+        mutation.setError("Autorizá el envío de diffs a la API de OpenAI para poder guardar.", {
+          recoverable: true,
+          showRefresh: false,
+        });
+      } else {
+        mutation.setIdle();
+      }
     }
-    form.oninput = update;
-    form.onsubmit = async (event) => {
-      event.preventDefault();
-      const action = event.submitter?.value || "preview";
+    let submitting = false;
+    async function submitSelector(action) {
+      if (submitting) return;
+      if (action === "save" && save.disabled) return;
+      if (action === "preview" && preview.disabled) return;
+      submitting = true;
+      clearDirtyConfirm();
       const body = new URLSearchParams(new FormData(form));
       for (const [name, value] of Object.entries({ repo, mode, revision, action }))
         body.set(name, value);
+      mutation.setSubmitting(action === "preview" ? "Simulando…" : "Guardando…");
       const fields = [projectSelect, ...form.elements];
       for (const input of fields) input.disabled = true;
-      feedback.textContent = action === "preview" ? "Simulando…" : "Guardando…";
-      let message,
-        error = false;
+      let outcome = null;
+      let saved = false;
+      let reloaded = false;
       try {
         const response = await postSelector(body);
-        if (response.reloaded) return;
+        if (response.reloaded) {
+          reloaded = true;
+          return;
+        }
         if (response.stale) {
-          error = true;
-          message =
+          outcome =
             response.status === 409
-              ? "La configuración cambió. Actualizá el panel antes de guardar."
-              : "Revisá los modelos y los umbrales disponibles.";
+              ? {
+                  kind: "stale",
+                  message: "La configuración cambió. Actualizá el panel antes de guardar.",
+                }
+              : {
+                  kind: "error",
+                  message: "Revisá los modelos y los umbrales disponibles.",
+                  showRefresh: false,
+                };
           return;
         }
         const result = response.data;
         if (result.result === "preview") {
           const { opus, sonnet, changed, forced } = result.counts;
           const total = opus + sonnet;
-          message = total
+          const message = total
             ? "Integración · " +
               total +
               (total === 1 ? " lote" : " lotes") +
@@ -200,30 +293,71 @@ function selectorDetail() {
               forced +
               "."
             : "Todavía no hay lotes de este proyecto para simular.";
+          outcome = { kind: "status", message };
         } else {
           Object.assign(item, result.selector);
+          saved = true;
+          projectSelect.disabled = false;
           if (form.isConnected) {
-            renderSelector();
-            editor.querySelector(".selector-feedback").textContent =
-              "Configuración guardada para " + repo + ".";
+            renderSelector("Configuración guardada para " + repo + ".");
           }
           return;
         }
       } catch {
-        error = true;
-        message ||=
-          "No se pudo confirmar la operación. Actualizá el panel para comprobar el resultado.";
+        outcome = {
+          kind: "error",
+          message:
+            "No se pudo confirmar la operación. Actualizá el panel para comprobar el resultado.",
+          showRefresh: true,
+        };
       } finally {
-        for (const input of fields) input.disabled = false;
-        update();
-        feedback.classList.toggle("orange", error);
-        feedback.textContent = message || "";
+        submitting = false;
+        if (!reloaded) {
+          if (saved) {
+            projectSelect.disabled = false;
+          } else {
+            for (const input of fields) input.disabled = false;
+            update();
+            if (outcome?.kind === "status") {
+              mutation.setStatus(outcome.message);
+            } else if (outcome?.kind === "stale") {
+              mutation.setStale(outcome.message, { keepSubmit: true });
+            } else if (outcome?.kind === "error") {
+              mutation.setError(outcome.message, {
+                recoverable: true,
+                showRefresh: outcome.showRefresh,
+              });
+            }
+          }
+        }
       }
+    }
+    preview.onclick = () => {
+      if (submitting || preview.disabled) return;
+      if (typeof form.reportValidity === "function" && !form.reportValidity()) return;
+      return submitSelector("preview");
+    };
+    useAPI.onchange = update;
+    form.oninput = update;
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const action = event.submitter?.value || "save";
+      await submitSelector(action);
     };
     editor.replaceChildren(form);
     update();
+    if (savedMessage) mutation.setStatus(savedMessage);
   }
-  projectSelect.onchange = renderSelector;
+  projectSelect.onchange = () => {
+    const nextRepo = projectSelect.value;
+    if (nextRepo === activeRepo) return;
+    if (isCurrentDirty()) {
+      projectSelect.value = activeRepo;
+      requestDiscardConfirm({ type: "switch", repo: nextRepo, origin: projectSelect });
+      return;
+    }
+    renderSelector();
+  };
   renderSelector();
   showDetail("Selector de modelos", section);
 }
