@@ -282,7 +282,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p>El panel usa la última sincronización de GitHub y las decisiones del worker. Antes de enviar una revisión se vuelven a comprobar los archivos y el CI. Buscá por motivo o usá <code>#270</code> para buscar un número de PR exacto.</p>
   <h3>Clasificación y veredicto</h3>
   <p>La clasificación evalúa cada PR por separado. El borde punteado indica una evaluación preliminar con datos de GitHub hasta que el worker examine el cambio completo.</p>
-  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. En Estado del servicio → Selector de modelos podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
+  <p>Por defecto el modelo y el veredicto corresponden a la rutina del lote. Desde el indicador de estado del worker en la barra superior o en <strong>Cuenta → Estado del servicio → Selector de modelos</strong> podés elegir los revisores por proyecto. Por defecto, Haiku revisa cambios simples y Codex los demás. En la nube solo se pide una revisión de Codex cuando el clasificador lo elige y falta una review para el commit. Opus valida los posibles bloqueos. Si falta evidencia, el lote espera una revisión manual.</p>
   <p>Los filtros se aplican al revisor y al veredicto de cada PR. El lote conserva el resultado de la integración, que puede quedar bloqueada aunque algún PR esté aprobado. El CI, la revisión de GitHub y el merge se muestran aparte.</p>
   <p><strong>Con conflictos</strong> indica que GitHub detectó conflictos con la rama base en la última sincronización. En un PR apto, elegí <strong>Resolver conflictos</strong>, seleccioná un modelo y revisá la propuesta. Solo <strong>Aplicar al PR</strong> actualiza la rama de origen. El nuevo commit debe pasar los controles habituales.</p>
   <p><strong>Nueva revisión</strong> da prioridad al commit seleccionado. Puede compartir lote con PRs compatibles y respeta las pausas, el cupo y los controles de integración.</p>
@@ -323,7 +323,8 @@ export function dashboardPage(
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
           <strong>franprince</strong>
-          <a href="/">${icon("pulse")}Estado del servicio</a>
+          <button type="button" id="account-service" aria-haspopup="dialog">${icon("pulse")}Estado del servicio</button>
+          <a href="/">${icon("pulse")}<span>Salud pública</span>${icon("external")}</a>
           <form action="/dashboard/logout" method="post">${csrf}<button>${icon("logout")}Salir</button></form>
         </div>
       </details>
