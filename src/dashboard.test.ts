@@ -3125,6 +3125,156 @@ test("#loop-search matches visible advisor verdict labels (Sugerida, Revisar, De
   }
 });
 
+test("pending rows and confirm modal render scope badges, Stitch insight links, option updates, and scope search", async () => {
+  const items = [
+    {
+      key: "opt-small",
+      rank: 1,
+      title: "Solución chica",
+      problem: "Orden del foco",
+      summary: "Mantener el foco.",
+      goals: ["goal-1"],
+      insights: ["ins-1"],
+      updated: 4,
+      risk: "LOW",
+      size: "SMALL",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "opt-large",
+      rank: 2,
+      title: "Solución grande",
+      problem: "Orden del foco",
+      summary: "Reescribir la gestión del foco.",
+      goals: ["goal-1"],
+      insights: ["ins-1"],
+      updated: 4,
+      risk: "HIGH",
+      size: "LARGE",
+      advice: { verdict: "review", reason: "Stitch señala riesgo alto." },
+    },
+    {
+      key: "opt-multi",
+      rank: 1,
+      title: "Optimizar consultas",
+      problem: "Latencia en tabla · Caché expirada",
+      summary: "Unificar lecturas.",
+      goals: ["goal-1"],
+      insights: ["ins-a", "ins-b"],
+      updated: 3,
+      risk: "MEDIUM",
+      size: "MEDIUM",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+    {
+      key: "opt-unknown",
+      rank: 1,
+      title: "Ajustar espaciado",
+      problem: "Espaciado en tarjetas",
+      summary: "Normalizar padding.",
+      goals: [],
+      insights: [],
+      updated: 2,
+      risk: "LOW",
+      advice: { verdict: "suggest", reason: "Sin coincidencias." },
+    },
+  ];
+  const { get, nodes, text } = await loopPanel(items);
+  const rows = nodes(get("loop-list")).filter((n) => n.className.includes("loop-row"));
+  expect(rows).toHaveLength(3);
+
+  // Row 1: SMALL scope + LOW risk + Ver en Stitch link.
+  expect(text(rows[0])).toContain("Alcance chico");
+  expect(text(rows[0])).toContain("Riesgo bajo");
+  const row0Link = nodes(rows[0]).find(
+    (n) => n.tagName === "A" && n.className.includes("loop-stitch-link"),
+  );
+  expect(row0Link).toBeDefined();
+  expect(text(row0Link)).toContain("Ver en Stitch");
+  expect(row0Link.href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-1",
+  );
+  expect(row0Link.target).toBe("_blank");
+  expect(row0Link.rel).toBe("noopener noreferrer");
+
+  // Row 2: MEDIUM scope + Ver en Stitch link.
+  expect(text(rows[1])).toContain("Alcance medio");
+  expect(text(rows[1])).toContain("Riesgo medio");
+  const row1Link = nodes(rows[1]).find(
+    (n) => n.tagName === "A" && n.className.includes("loop-stitch-link"),
+  );
+  expect(row1Link.href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-a",
+  );
+
+  // Row 3: Missing size -> fallback badge; missing goals/insights -> no Stitch link.
+  expect(text(rows[2])).toContain("Alcance sin evaluar");
+  expect(
+    nodes(rows[2]).find((n) => n.tagName === "A" && n.className.includes("loop-stitch-link")),
+  ).toBeUndefined();
+
+  // Open confirm modal for row 1 (two options with different scope) and switch options.
+  nodes(rows[0])
+    .find((n) => n.className === "loop-name")
+    .click();
+  const detail = get("detail-content");
+  const meta = nodes(detail).find((n) => n.className.includes("loop-choice-meta"));
+  const choiceLinks = () =>
+    nodes(detail).filter((n) => n.tagName === "A" && n.className.includes("loop-choice-link"));
+  expect(text(meta)).toContain("Riesgo bajo");
+  expect(text(meta)).toContain("Alcance chico");
+  expect(choiceLinks()).toHaveLength(1);
+  expect(text(choiceLinks()[0])).toContain("Ver sugerencia en Stitch");
+  expect(choiceLinks()[0].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-1",
+  );
+  expect(choiceLinks()[0].target).toBe("_blank");
+  expect(choiceLinks()[0].rel).toBe("noopener noreferrer");
+
+  const select = nodes(detail).find((n) => n.tagName === "SELECT");
+  select.value = "opt-large";
+  select.onchange();
+  expect(text(meta)).toContain("Riesgo alto");
+  expect(text(meta)).toContain("Alcance grande");
+
+  // Open confirm modal for multi-insight row 2 -> exposes one labeled link per insight.
+  nodes(rows[1])
+    .find((n) => n.className === "loop-name")
+    .click();
+  const multiLinks = nodes(detail).filter(
+    (n) => n.tagName === "A" && n.className.includes("loop-choice-link"),
+  );
+  expect(multiLinks).toHaveLength(2);
+  expect(text(multiLinks[0])).toContain("Ver sugerencia 1 en Stitch");
+  expect(multiLinks[0].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-a",
+  );
+  expect(text(multiLinks[1])).toContain("Ver sugerencia 2 en Stitch");
+  expect(multiLinks[1].href).toBe(
+    "https://stitch.google.com/loop/franprince/nihongo-renshuu/loops/goal-1/insights/ins-b",
+  );
+
+  // Open confirm modal for row 3 (missing size and missing insights) -> fallback badge, links hidden.
+  nodes(rows[2])
+    .find((n) => n.className === "loop-name")
+    .click();
+  expect(text(detail)).toContain("Alcance sin evaluar");
+  const linksWrap = nodes(detail).find((n) => n.className.includes("loop-choice-links"));
+  expect(linksWrap.hidden).toBeTrue();
+
+  // Client-side search matches localized scope labels.
+  for (const [query, expectedProblem] of [
+    ["alcance grande", "Orden del foco"],
+    ["alcance medio", "Latencia en tabla"],
+    ["alcance sin evaluar", "Espaciado en tarjetas"],
+  ] as const) {
+    get("loop-search").value = query;
+    get("loop-search").oninput();
+    expect(get("loop-count").textContent).toBe("1 sugerencia");
+    expect(text(get("loop-list"))).toContain(expectedProblem);
+  }
+});
+
 test("stale verdict shows Sin verificar without inflating Revisar and drops stale picks on refresh", async () => {
   const { h, get, nodes, text, solutions } = await loopPanel();
   const filters = () => nodes(get("loop-advisor")).filter((n) => n.tagName === "BUTTON");
