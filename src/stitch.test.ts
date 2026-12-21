@@ -4,7 +4,6 @@ import {
   FEEDBACK_BASE_BACKOFF_MS,
   FEEDBACK_MAX_ATTEMPTS,
   FEEDBACK_MAX_PAGES,
-  feedback,
   initFeedbackTable,
   sweepFeedback,
 } from "./stitch";
@@ -506,9 +505,9 @@ test("stopped() aborts before GET /tasks, mid-pagination, and before POST /conte
   expect(db.query("SELECT * FROM feedback").all()).toHaveLength(0);
 });
 
-test("single-batch feedback() respects backoff and PR alias matching", async () => {
-  const db = new Database(":memory:");
-  const b = makeBatch("brave-1", 18, [11], "brave-video-downloader");
+test("sweepFeedback respects backoff, API key auth, and PR alias matching", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("brave-1", 18, [11], "brave-video-downloader"));
   let gets = 0;
   const mockMiss = (async () => {
     gets++;
@@ -516,13 +515,17 @@ test("single-batch feedback() respects backoff and PR alias matching", async () 
   }) as unknown as typeof fetch;
 
   const t0 = 5_000_000;
-  await expect(feedback(db, b, "ws", "AQ.key", mockMiss, () => false, t0)).rejects.toThrow(
-    "No matching Stitch task",
-  );
+  await sweepFeedback(db, ["brave-video-downloader"], () => "ws", "AQ.key", {
+    request: mockMiss,
+    now: t0,
+  });
   expect(gets).toBe(1);
 
-  // Backed off -> no-op without throwing or calling API
-  await feedback(db, b, "ws", "AQ.key", mockMiss, () => false, t0 + 1000);
+  // Backed off -> no-op without calling API
+  await sweepFeedback(db, ["brave-video-downloader"], () => "ws", "AQ.key", {
+    request: mockMiss,
+    now: t0 + 1000,
+  });
   expect(gets).toBe(1);
 
   // After backoff expires -> matches pre-rename alias and posts canonical slug
@@ -550,7 +553,10 @@ test("single-batch feedback() respects backoff and PR alias matching", async () 
     });
   }) as unknown as typeof fetch;
 
-  await feedback(db, b, "ws", "AQ.key", mockHit, () => false, t0 + FEEDBACK_BASE_BACKOFF_MS);
+  await sweepFeedback(db, ["brave-video-downloader"], () => "ws", "AQ.key", {
+    request: mockHit,
+    now: t0 + FEEDBACK_BASE_BACKOFF_MS,
+  });
   expect(postedHeaders["x-goog-api-key"]).toBe("AQ.key");
   const data = JSON.parse(postedBody.data);
   expect(data.sources).toEqual(["https://github.com/franprince/video-downloader-plugin/pull/11"]);

@@ -20,6 +20,7 @@ import { quota } from "./quota";
 import { publishing, Releases } from "./releases";
 import { preliminaryWith } from "./review-report";
 import { indexHistory, reviewTarget } from "./review-requests";
+import { initFeedbackTable } from "./stitch";
 import { type Batch, newerBatchLookup, type RetryCIContext, Worker } from "./worker";
 
 const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
@@ -43,7 +44,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
     new GitHubLogin({ client: "c", key: "k", owner: "1" }),
   );
   // Ensure feedback table exists for pending-feedback plan check.
-  worker.findPendingFeedback(repos);
+  initFeedbackTable(q.db);
   expect(panel.metrics).toBeDefined();
 
   const activePlan = explain(
@@ -105,19 +106,21 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
 
   const feedbackPlan = explain(
     q.db,
-    `SELECT b.data FROM batches b
-     WHERE json_extract(b.data, '$.repo') IN (?,?)
-       AND json_extract(b.data, '$.state') = 'done'
+    `SELECT b.data, coalesce(f.attempts, 0) AS attempts
+     FROM batches b
+     LEFT JOIN feedback f ON f.id = b.id
+     WHERE json_extract(b.data, '$.state') = 'done'
        AND json_extract(b.data, '$.pr') IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.id = b.id)
+       AND json_extract(b.data, '$.pr') != 0
+       AND json_extract(b.data, '$.repo') IN (?,?)
+       AND (f.id IS NULL OR (f.state = 'retry' AND f.next_retry <= ?))
      ORDER BY b.rowid DESC`,
     "nihongo-renshuu",
     "spoty-stats",
+    Date.now(),
   );
   expect(feedbackPlan.join(" ")).toContain("SEARCH b USING INDEX idx_batches_repo_state");
-  expect(feedbackPlan.join(" ")).toContain(
-    "SEARCH f USING COVERING INDEX sqlite_autoindex_feedback_1",
-  );
+  expect(feedbackPlan.join(" ")).toContain("SEARCH f USING INDEX sqlite_autoindex_feedback_1");
 
   const activeReleasesPlan = explain(
     q.db,
@@ -194,7 +197,7 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
   expect(closedKeyPlan.join(" ")).not.toContain("TEMP B-TREE");
 });
 
-test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match baseline byte-for-byte", () => {
+test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", () => {
   const q = new Queue();
   const worker = new Worker(q);
   const releases = new Releases(q.db);
@@ -264,10 +267,6 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     },
   ];
   for (const b of batchFixtures) worker.save({ ...b }, b.state, b.message);
-
-  // Mark one done batch as already having feedback sent.
-  q.db.run("CREATE TABLE IF NOT EXISTS feedback(id TEXT PRIMARY KEY,state TEXT)");
-  q.db.run("INSERT INTO feedback VALUES(?,?)", ["old-nihongo", "sent"]);
 
   // Seed >12 releases per repo plus a disabled repo.
   for (let i = 0; i < 16; i++) {
@@ -521,8 +520,6 @@ test("Dashboard.snapshot(), Worker.budget(), and findPendingFeedback() match bas
     ),
   ).toEqual(expectedQuota);
 
-  // Verify findPendingFeedback returns only enabled, done batches without feedback rows.
-  expect(worker.findPendingFeedback(enabledRepos).map((b) => b.id)).toEqual(["old-spoty"]);
   expect(worker.supersededPRs("nihongo-renshuu")).toEqual(new Set([104]));
   expect(releases.listActive(enabledRepos).map((r) => `${r.repo}:${r.version}`)).toEqual([
     "spoty-stats:v15",
@@ -686,17 +683,10 @@ test("repo-filtered batch queries handle empty lists, deduplicate repos, and pre
   ];
   for (const b of fixtures) worker.save({ ...b }, b.state);
 
-  // Empty repo arrays must short-circuit without querying or creating the feedback table.
+  // Empty repo arrays must short-circuit without querying.
   expect(worker.listForRepos([])).toEqual([]);
   expect(worker.findHeld([])).toEqual([]);
   expect(worker.findWaiting([])).toEqual([]);
-  expect(worker.findPendingFeedback([])).toEqual([]);
-  const feedbackTableBefore = q.db
-    .query<{ name: string }, []>(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'feedback'",
-    )
-    .get();
-  expect(feedbackTableBefore).toBeNull();
 
   // Duplicate repo entries must deduplicate parameters and preserve exact results and ordering.
   const executed: { sql: string; params: any[] }[] = [];
@@ -720,18 +710,13 @@ test("repo-filtered batch queries handle empty lists, deduplicate repos, and pre
   ]);
   expect(worker.findHeld(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting", "nihongo-hold"]);
   expect(worker.findWaiting(dupRepos).map((b) => b.id)).toEqual(["spoty-waiting"]);
-  expect(worker.findPendingFeedback(dupRepos).map((b) => b.id)).toEqual([
-    "spoty-done",
-    "nihongo-done",
-  ]);
 
   (q.db as any).query = origQuery;
 
   // Each query bound only the 2 deduplicated repos and used SQLite expression indexes.
-  expect(executed).toHaveLength(4);
+  expect(executed).toHaveLength(3);
   const expectedIndexes = [
     "idx_batches_repo_started",
-    "idx_batches_repo_state",
     "idx_batches_repo_state",
     "idx_batches_repo_state",
   ];
