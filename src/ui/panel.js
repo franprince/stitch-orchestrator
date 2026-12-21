@@ -689,46 +689,65 @@ function exclusionDetail(code, e) {
   }
   return "No cumple las reglas de agrupación automática.";
 }
-function waitSummary(e) {
-  if (e.reason === "astra-pending") return "Astra está evaluando el diff";
-  if (e.reason === "astra-unavailable") return "Evaluación sin confirmar";
-  if (e.status === "eligible") return "Apto · próximo ciclo";
-  if (e.reason === "solo-wait") {
-    const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
-    return left > 0 ? "En espera · faltan " + left + " min" : "Listo para el próximo ciclo";
+const waitCopy = {
+  "astra-pending": {
+    summary: "Astra está evaluando el diff",
+    detail: "Astra evaluará el diff antes de la revisión configurada.",
+  },
+  "astra-unavailable": {
+    summary: "Evaluación sin confirmar",
+    detail: "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.",
+  },
+  integrating: {
+    summary: "Lote en integración",
+    detail:
+      "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.",
+  },
+  "file-overlap": {
+    summary: "Comparte archivos con otro PR",
+    detail:
+      "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.",
+  },
+  "batch-capacity": {
+    summary: "Sin espacio en el lote actual",
+    detail:
+      "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.",
+  },
+  reserved: {
+    summary: "En recuperación de lote previo",
+    detail: "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.",
+  },
+  "incomplete-files": {
+    summary: "Archivos pendientes de validar",
+    detail:
+      "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.",
+  },
+};
+function waitInfo(e) {
+  if (e.reason === "astra-pending" || e.reason === "astra-unavailable") return waitCopy[e.reason];
+  if (e.status === "eligible") {
+    return {
+      summary: "Apto · próximo ciclo",
+      detail: "Este PR es apto para agrupación automática. " + batchRule(),
+    };
   }
-  if (e.reason === "integrating") return "Lote en integración";
-  if (e.reason === "file-overlap") return "Comparte archivos con otro PR";
-  if (e.reason === "batch-capacity") return "Sin espacio en el lote actual";
-  if (e.reason === "reserved") return "En recuperación de lote previo";
-  if (e.reason === "incomplete-files") return "Archivos pendientes de validar";
-  return "En espera";
-}
-function waitDetail(e) {
-  if (e.reason === "astra-pending")
-    return "Astra evaluará el diff antes de la revisión configurada.";
-  if (e.reason === "astra-unavailable")
-    return "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.";
-  if (e.status === "eligible") return "Este PR es apto para agrupación automática. " + batchRule();
   if (e.reason === "solo-wait") {
     const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
     return left > 0
-      ? "Este PR es apto para agrupación. Está en espera (faltan " +
-          left +
-          " min) por si aparece otro PR compatible antes de revisarlo solo."
-      : "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.";
+      ? {
+          summary: "En espera · faltan " + left + " min",
+          detail:
+            "Este PR es apto para agrupación. Está en espera (faltan " +
+            left +
+            " min) por si aparece otro PR compatible antes de revisarlo solo.",
+        }
+      : {
+          summary: "Listo para el próximo ciclo",
+          detail: "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.",
+        };
   }
-  if (e.reason === "integrating")
-    return "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.";
-  if (e.reason === "file-overlap")
-    return "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.";
-  if (e.reason === "batch-capacity")
-    return "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.";
-  if (e.reason === "reserved")
-    return "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.";
-  if (e.reason === "incomplete-files")
-    return "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.";
-  return batchRule();
+  if (Object.hasOwn(waitCopy, e.reason)) return waitCopy[e.reason];
+  return { summary: "En espera", detail: batchRule() };
 }
 function eligibilityKind(r) {
   if (
@@ -762,12 +781,13 @@ function reason(r) {
     return cell;
   }
   if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
+    const wait = waitInfo(r.eligibility);
     const cell = div(
       "eligibility-cell",
       badge(["Esperando lote", "blue"]),
-      span("eligibility-note", waitSummary(r.eligibility)),
+      span("eligibility-note", wait.summary),
     );
-    cell.title = waitDetail(r.eligibility);
+    cell.title = wait.detail;
     return cell;
   }
   return span("muted", "Sin lote");
@@ -2679,7 +2699,9 @@ function renderPRDetail(detail) {
         ),
       );
     } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
-      content.push(el("p", "", "No hay lote asociado a este SHA. " + waitDetail(r.eligibility)));
+      content.push(
+        el("p", "", "No hay lote asociado a este SHA. " + waitInfo(r.eligibility).detail),
+      );
     } else if (!r.processing || r.processing.status === "eligible") {
       content.push(el("p", "", "No hay lote asociado a este SHA. " + batchRule()));
     }
