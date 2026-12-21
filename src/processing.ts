@@ -31,6 +31,7 @@ type Pull = Row & {
   canMerge: boolean;
   loopPR?: boolean;
   loopBlock?: string;
+  loopManual?: boolean;
   loopReassess?: boolean;
 };
 type Context = {
@@ -213,7 +214,7 @@ export function processingFor({
       case "unknown":
         return manual("Actualización sin confirmar. Revisá la rama del PR en GitHub.");
     }
-    if (row.loopBlock) return blocked(row.loopBlock);
+    if (row.loopBlock) return row.loopManual ? manual(row.loopBlock) : blocked(row.loopBlock);
     if (repo === ownRepo && row.loopPR) {
       if (row.reviewAction?.status === "unknown")
         return blocked("Pedido a Codex sin confirmar. No se repetirá.");
