@@ -108,6 +108,7 @@
           "date",
           "div",
           "el",
+          "externalLink",
           "fetchDashboard",
           "fields",
           "githubRepo",

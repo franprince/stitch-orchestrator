@@ -34,10 +34,8 @@ function externalLink(href, ...content) {
   return a;
 }
 function githubLink(repo, path, className, ...content) {
-  const a = el("a", className, ...content);
-  a.href = githubBase(repo) + path;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
+  const a = externalLink(githubBase(repo) + path, ...content);
+  a.className = className;
   return a;
 }
 function safeGitHubUrl(repo, url) {
