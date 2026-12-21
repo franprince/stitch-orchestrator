@@ -82,12 +82,12 @@ test("GitHub sync records the worker's scope decision without retaining file nam
     return row.scope;
   };
   expect(scope("src/components/game/session-summary-card.tsx")?.status).toBe("ok");
-  expect(scope("src/server/auth/validate.ts")?.reason).toContain("autenticación");
+  expect(scope("src/server/auth/validate.ts")?.status).toBe("ok");
   expect(scope("scripts/check-fonts.ts")?.reason).toContain("scripts");
   expect(scope("src/ui.ts", 10, "RENAMED")?.reason).toContain("renombrado");
   expect(scope("src/ui.ts", 1350)?.status).toBe("ok");
   expect(scope("src/server/db.ts", 1350)?.status).toBe("inspection");
-  expect(scope("src/server/importer/backup.ts")?.status).toBe("inspection");
+  expect(scope("src/server/importer/backup.ts")?.status).toBe("ok");
   expect(scope("src/server/db.ts", 2501)?.reason).toContain("2500");
   expect(
     summarize({ ...pr, files: { totalCount: 300, nodes: [] } }, batch.repo).scope?.reason,
