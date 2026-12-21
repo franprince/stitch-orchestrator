@@ -1239,7 +1239,8 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
     "setTimeout",
     "clearTimeout",
     "fetch",
-    code + "\nreturn { reason, prDetail: pr => renderPRDetail({pr}), displayList, data, $ };",
+    code +
+      "\nreturn { reason, prDetail: (pr,scopeDecision) => renderPRDetail({pr,scopeDecision}), displayList, data, $ };",
   );
   const api = fn(
     doc,
@@ -1285,7 +1286,15 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
     ...r201,
     eligibility: { status: "excluded", source: "worker", reasons: ["astra-manual"] },
   };
-  api.prDetail(manual);
+  api.prDetail(manual, {
+    model: "Astra",
+    base: "a".repeat(40),
+    updated: Date.now(),
+    verdict: "manual",
+    reason: "El diff cambia los permisos.",
+  });
+  expect(getEl("detail-content").textContent).toContain("El diff cambia los permisos.");
+  expect(getEl("detail-content").textContent).toContain("develop aaaaaaa");
   expect(getEl("detail-content").textContent).toContain("Astra no confirmó");
   expect(
     api.reason({
@@ -11006,4 +11015,43 @@ test("submitMutation csrf_mismatch recovery syncs dataEtag for subsequent refres
   // Next refresh() must not send any If-None-Match header.
   await h.api.refresh();
   expect(seenDataHeaders).toEqual([null]);
+});
+
+test("only the authenticated PR detail includes the current scope explanation", async () => {
+  const { panel, send, login } = setup();
+  const db = panel.worker.q.db;
+  const sha = "a".repeat(40),
+    base = "b".repeat(40),
+    reason = "Se alteran los permisos de los usuarios.";
+  const route = "/pr?repo=" + repo + "&num=37";
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    37,
+    JSON.stringify({
+      repo,
+      num: 37,
+      sha,
+      state: "OPEN",
+      base: "develop",
+      scope: { status: "ok" },
+      updated: new Date().toISOString(),
+      title: "PR",
+    }),
+  ]);
+  db.run("INSERT INTO astra_scope VALUES('d','manual',?,NULL)", [Date.now()]);
+  db.run("INSERT INTO astra_scope_details VALUES('d',?,37,?,?,?,'Astra',?)", [
+    repo,
+    sha,
+    base,
+    Date.now(),
+    reason,
+  ]);
+  expect((await send(route)).status).toBe(401);
+  await login();
+  expect(await (await send(route)).json()).toMatchObject({
+    scopeDecision: { verdict: "manual", model: "Astra", reason, base },
+  });
+  expect(await (await send("/data")).text()).not.toContain(reason);
+  db.run("UPDATE metrics SET data=json_set(data,'$.sha',?) WHERE num=37", [base]);
+  expect(await (await send(route)).text()).not.toContain(reason);
 });

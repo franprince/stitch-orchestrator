@@ -1217,6 +1217,7 @@ test("a useful stronger opinion teaches only that workspace, goal, risk and scop
       role: "assistant",
       stop_reason: "end_turn",
       content: [
+        { type: "thinking", thinking: "private" },
         {
           type: "text",
           text: JSON.stringify({ action: "start", choice: 1, reason: "Es independiente." }),
@@ -1548,4 +1549,119 @@ test("a stored legacy manual vote can be resolved without repeating the original
   expect(s.requests).toHaveLength(2);
   expect(s.started).toEqual(["a"]);
   expect(next.view().projects[0].tasks[0].automatic).toContain("Segunda opinión");
+});
+
+test("a failed legacy second opinion gets one fresh high-effort assessment across restarts", async () => {
+  const s = automaticExample({ action: "defer", choice: 0, reason: "No alcanza." });
+  s.source.solutions[0].risk = "HIGH";
+  await s.loops.tick();
+  await s.loops.tick();
+  s.db.run(
+    "UPDATE loop_decisions SET result=?,created=0,evidence='older' WHERE key LIKE 'strong:%'",
+    [JSON.stringify({ error: true })],
+  );
+  s.config.env = { ...s.config.env, ANTHROPIC_API_KEY: "test" };
+  await s.restart().tick();
+  expect(s.requests).toHaveLength(3);
+  expect(JSON.parse(String(s.requests[2].body)).reasoning).toEqual({ effort: "high" });
+  expect(s.db.query("SELECT count(*) n FROM loop_decisions").get()).toEqual({ n: 3 });
+  s.source.tasks = [task("different")];
+  await s.restart().tick();
+  expect(s.requests).toHaveLength(3);
+  expect(s.discarded).toEqual([]);
+  expect(s.started).toEqual([]);
+});
+test("confirmed escalation rejection gets a bounded fallback, unknown submissions never replay", async () => {
+  for (const failure of ["rejected", "transport", "ambiguous", "pending"]) {
+    const s = automaticExample({ action: "defer", choice: 0, reason: "Revisar." });
+    s.source.solutions[0].risk = "HIGH";
+    await s.loops.tick();
+    s.config.env = { ...s.config.env, ANTHROPIC_API_KEY: "test" };
+    const original = s.config.request!;
+    let attempts = 0;
+    s.config.request = (async (url: string, init: RequestInit) => {
+      if (url.includes("api.openai.com")) return original(url, init);
+      attempts++;
+      if (failure === "transport") throw Error("private diagnostic");
+      return new Response("private diagnostic", { status: failure === "ambiguous" ? 504 : 429 });
+    }) as typeof fetch;
+    await s.restart().tick();
+    if (failure === "pending")
+      s.db.run("UPDATE loop_decisions SET result=NULL WHERE key LIKE 'strong:%'");
+    await s.restart().tick();
+    expect(s.requests).toHaveLength(1);
+    s.db.run("UPDATE loop_decisions SET created=0");
+    await s.restart().tick();
+    await s.restart().tick();
+    expect(attempts).toBe(1);
+    expect(s.requests).toHaveLength(failure === "rejected" ? 2 : 1);
+    expect(JSON.stringify(s.db.query("SELECT result FROM loop_decisions").all())).not.toContain(
+      "private diagnostic",
+    );
+    expect(s.started).toEqual([]);
+  }
+});
+
+test("ambiguous Fable output never becomes a decision or a paid retry", async () => {
+  for (const other of [{ type: "tool_use" }, { type: "text", text: "{}" }]) {
+    const s = automaticExample({ action: "defer", choice: 0, reason: "Revisar." });
+    s.source.solutions[0].risk = "HIGH";
+    await s.loops.tick();
+    s.config.env = { ...s.config.env, ANTHROPIC_API_KEY: "test" };
+    let attempts = 0;
+    s.config.request = (async (_url: string, _init: RequestInit) => {
+      attempts++;
+      return Response.json({
+        model: "claude-fable-5-2",
+        role: "assistant",
+        stop_reason: "end_turn",
+        content: [
+          other,
+          { type: "text", text: JSON.stringify({ action: "start", choice: 1, reason: "Vale." }) },
+        ],
+      });
+    }) as typeof fetch;
+    await s.restart().tick();
+    s.db.run("UPDATE loop_decisions SET created=0");
+    await s.restart().tick();
+    expect(attempts).toBe(1);
+    expect(s.started).toEqual([]);
+    expect(
+      s.db
+        .query(
+          "SELECT json_extract(result,'$.failure') failure FROM loop_decisions WHERE key LIKE 'strong:%'",
+        )
+        .get(),
+    ).toEqual({ failure: "invalid_response" });
+  }
+});
+
+test("an escalated retry can start once and never reuses an old decision when paused", async () => {
+  const s = automaticExample({ action: "defer", choice: 0, reason: "Revisar." });
+  s.source.solutions[0].risk = "HIGH";
+  await s.loops.tick();
+  await s.loops.tick();
+  s.db.run("UPDATE loop_decisions SET result=?,created=0 WHERE key LIKE 'strong:%'", [
+    JSON.stringify({ error: true }),
+  ]);
+  s.loops.saveLimit(1, s.loops.settings().revision, [repo]);
+  await s.restart().tick();
+  expect(s.requests).toHaveLength(2);
+  s.loops.saveLimit(1, s.loops.settings().revision, []);
+  const original = s.config.request!;
+  s.config.request = (async (url: string, init: RequestInit) => {
+    const res = await original(url, init);
+    const obj = await res.json();
+    obj.output[0].content[0].text = JSON.stringify({
+      action: "start",
+      choice: 1,
+      reason: "Ya se puede revisar.",
+    });
+    return Response.json(obj);
+  }) as typeof fetch;
+  await s.restart().tick();
+  await s.restart().tick();
+  expect(s.requests).toHaveLength(3);
+  expect(s.started).toEqual(["a"]);
+  expect(s.db.query("SELECT 1 FROM loop_preferences").get()).toBeNull();
 });
