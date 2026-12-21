@@ -306,7 +306,11 @@ function selectorDetail() {
         }
       }
     }
-    preview.onclick = () => submitSelector("preview");
+    preview.onclick = () => {
+      if (submitting || preview.disabled) return;
+      if (typeof form.reportValidity === "function" && !form.reportValidity()) return;
+      return submitSelector("preview");
+    };
     useAPI.onchange = update;
     form.oninput = update;
     form.onsubmit = async (event) => {

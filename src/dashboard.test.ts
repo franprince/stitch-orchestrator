@@ -4582,6 +4582,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
       submitter?: { value: string };
     }) => Promise<void>;
     focus: () => void;
+    reportValidity?: () => boolean;
     classList: {
       toggle: (cls: string, force?: boolean) => boolean;
       contains: (cls: string) => boolean;
@@ -4888,8 +4889,21 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   getForm().oninput!();
   expect(getConfirm().hidden).toBeTrue();
 
-  // 6. Clicking "Simular lotes" runs action=preview and displays simulation summary.
+  // 6. Clicking "Simular lotes" runs form.reportValidity() first; invalid thresholds block preview submission.
+  let validityCalls = 0;
+  let formValid = false;
+  getForm().reportValidity = () => {
+    validityCalls++;
+    return formValid;
+  };
+  const postedBeforeInvalidPreview = posted.length;
   await previewBtn.onclick!();
+  expect(validityCalls).toBe(1);
+  expect(posted.length).toBe(postedBeforeInvalidPreview);
+
+  formValid = true;
+  await previewBtn.onclick!();
+  expect(validityCalls).toBe(2);
   expect(posted.at(-1)?.action).toBe("preview");
   expect(getFeedback().textContent).toContain("Integración · 3 lotes · Opus 1 · Sonnet 2");
 
