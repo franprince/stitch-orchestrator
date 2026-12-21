@@ -73,12 +73,11 @@ function conflictPreview(r, { model, branch, base, blocks }) {
 function conflictDialog(r) {
   const pr = r.repo + " #" + r.num;
   const panel = div("resolution-panel");
-  const feedback = el("p", "orange");
-  feedback.setAttribute("role", "status");
   const close = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
   const actions = (...buttons) => div("dialog-actions flex", ...buttons);
   const heading = link(r.repo, r.num, pr + " · " + r.title, icon("external"));
   const current = () => panel.isConnected && $("detail").open;
+  const mutation = createModalMutation({ closeButton: close });
   function choose(error) {
     const models = r.conflictFix.models;
     const select = conflictModelSelect(models);
@@ -109,7 +108,7 @@ function conflictDialog(r) {
     } else {
       submit.disabled = select.disabled = true;
     }
-    feedback.textContent = error || "";
+    mutation.setIdle(error || "");
     panel.replaceChildren(
       heading,
       span("resolution-meta", "Commit " + r.sha.slice(0, 7) + " → develop"),
@@ -124,9 +123,9 @@ function conflictDialog(r) {
         : el(
             "p",
             "orange",
-            "Configurá ANTHROPIC_API_KEY u OPENAI_API_KEY en el servidor para generar una propuesta.",
+            "No hay ningún proveedor de IA configurado en el servidor. Pedile al administrador que habilite un modelo para generar propuestas.",
           ),
-      feedback,
+      mutation.feedback,
       actions(close, submit),
     );
   }
@@ -146,21 +145,44 @@ function conflictDialog(r) {
       icon("merge"),
       "Aplicar al PR",
     );
-    feedback.textContent = "";
-    panel.replaceChildren(heading, conflictPreview(r, proposal), feedback, actions(discard, apply));
+    mutation.setIdle("");
+    panel.replaceChildren(
+      heading,
+      conflictPreview(r, proposal),
+      mutation.feedback,
+      actions(discard, apply),
+    );
     $("detail").scrollTop = 0;
   }
 
   async function send(action, params = {}) {
     if (!current()) return;
     for (const control of panel.querySelectorAll("button,input,select")) control.disabled = true;
+    if (action !== "status") {
+      const loadingLabels = {
+        propose: "Generando propuesta…",
+        apply: "Aplicando propuesta al PR…",
+        discard: "Descartando propuesta…",
+      };
+      mutation.setSubmitting(loadingLabels[action] || "Consultando la propuesta…");
+    }
     try {
       const response = await postForm(
         "/dashboard/conflicts",
         { repo: r.repo, pr: r.num, sha: r.sha, action, ...params },
-        { timeoutMs: 15000 },
+        { timeoutMs: 15000, staleStatuses: [400, 409] },
       );
       if (response.reloaded) return;
+      if (response.stale) {
+        if (!current()) return;
+        const actionRow = actions(close);
+        mutation.setStale(
+          "El PR, los conflictos o la propuesta cambiaron. Actualizá el panel para ver el estado actual.",
+          { actions: actionRow, closeButton: close },
+        );
+        panel.replaceChildren(heading, mutation.feedback, actionRow);
+        return;
+      }
       const state = response.data;
       if (r.conflictFix.result !== state.result) {
         r.conflictFix.result = state.result;
@@ -171,6 +193,7 @@ function conflictDialog(r) {
       if (state.result === "ready" || state.result === "error") return choose(state.error);
       if (state.result === "proposed") return preview(state);
       if (state.result === "applied") {
+        mutation.setIdle("");
         const commit = link(
           r.repo,
           r.num,
@@ -192,11 +215,15 @@ function conflictDialog(r) {
         return;
       }
       if (state.result === "unknown") {
-        feedback.textContent =
-          "GitHub no confirmó la actualización. Revisá la rama antes de volver a intentarlo.";
-        panel.replaceChildren(heading, feedback, actions(close));
+        const actionRow = actions(close);
+        mutation.setError(
+          "GitHub no confirmó la actualización. Revisá la rama antes de volver a intentarlo.",
+          { recoverable: false, showRefresh: true, actions: actionRow, closeButton: close },
+        );
+        panel.replaceChildren(heading, mutation.feedback, actionRow);
         return;
       }
+      mutation.setIdle("");
       const text =
         state.result === "preparing"
           ? "Preparando la propuesta con " + reviewModels[state.family] + "…"
@@ -209,17 +236,21 @@ function conflictDialog(r) {
       );
       setTimeout(() => send("status"), 1500);
     } catch {
-      close.disabled = false;
-      feedback.textContent =
-        "No se pudo confirmar el estado. Actualizá el panel y revisá el PR antes de repetir la acción.";
-      panel.replaceChildren(heading, feedback, actions(close));
+      if (!current()) return;
+      const actionRow = actions(close);
+      mutation.setError(
+        "No se pudo confirmar el estado. Actualizá el panel y revisá el PR antes de repetir la acción.",
+        { recoverable: false, showRefresh: true, actions: actionRow, closeButton: close },
+      );
+      panel.replaceChildren(heading, mutation.feedback, actionRow);
     }
   }
   showDetail("Resolver conflictos", panel);
   $("detail").addEventListener("close", () => refresh(), { once: true });
   if (r.conflictFix.result === "ready") choose();
   else {
-    panel.append(heading, el("p", "", "Consultando la propuesta…"));
+    mutation.setSubmitting("Consultando la propuesta…");
+    panel.append(heading, mutation.feedback);
     send("status");
   }
 }
