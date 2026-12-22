@@ -260,6 +260,49 @@ test("production follows semantic release and verifies Vercel, not preview", asy
       technicalDetail: "Deployment failed on edge",
     },
   });
+  const vercelBlankDesc = await monitor(x, async (p) =>
+    p.endsWith("/status")
+      ? {
+          statuses: [{ context: "Vercel", state: "failure", description: "   " }],
+        }
+      : api(p),
+  );
+  expect(vercelBlankDesc).toEqual({
+    state: "failed",
+    detail: "Falló el despliegue de Vercel.",
+    reason: {
+      code: "production_vercel_failed",
+      params: {
+        target: "status",
+        vercelState: "failure",
+      },
+    },
+  });
+  expect("technicalDetail" in vercelBlankDesc).toBe(false);
+  expect("runUrl" in vercelBlankDesc).toBe(false);
+  const vercelMissingDesc = await monitor(x, async (p) =>
+    p === "deployments/5/statuses"
+      ? [
+          {
+            state: "failure",
+            creator: { login: "vercel[bot]" },
+          },
+        ]
+      : api(p),
+  );
+  expect(vercelMissingDesc).toEqual({
+    state: "failed",
+    detail: "Falló el despliegue de Vercel en producción.",
+    runUrl: "https://github.com/franprince/nihongo-renshuu/actions/runs/51",
+    reason: {
+      code: "production_vercel_failed",
+      params: {
+        target: "production",
+        vercelState: "failure",
+      },
+    },
+  });
+  expect("technicalDetail" in vercelMissingDesc).toBe(false);
   for (const [conclusion, expectedText] of [
     ["failure", "Falló el workflow ci.yml."],
     ["cancelled", "Se canceló el workflow ci.yml."],
