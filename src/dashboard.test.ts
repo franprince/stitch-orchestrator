@@ -11802,6 +11802,181 @@ test("only the authenticated PR detail includes the current scope explanation", 
   expect(await (await send(route)).text()).not.toContain(reason);
 });
 
+test("PR table and detail modal show manual fallback controls and copy for handed-off Loop PRs while keeping transient waits automatic", async () => {
+  const reviewRow = {
+    repo: "stitch-orchestrator",
+    num: 501,
+    title: "Sensitive Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "1".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopManual: true,
+    loopBlock: "La evaluación del diff no autorizó el procesamiento automático.",
+    processing: {
+      status: "manual",
+      reason: "La evaluación del diff no autorizó el procesamiento automático.",
+    },
+    reviewAction: { kind: "codex", status: "ready" },
+    canMerge: false,
+  };
+  const mergeRow = {
+    repo: "stitch-orchestrator",
+    num: 502,
+    title: "Protected biome Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "2".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopManual: true,
+    loopBlock: "El cambio de biome.json supera las declaraciones globales de la interfaz.",
+    processing: {
+      status: "manual",
+      reason: "El cambio de biome.json supera las declaraciones globales de la interfaz.",
+    },
+    codexReview: "APPROVED",
+    canMerge: true,
+  };
+  const transientRow = {
+    repo: "stitch-orchestrator",
+    num: 503,
+    title: "Refreshing Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "3".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopBlock: "Esperando la actualización de la rama con develop y el nuevo CI.",
+    processing: {
+      status: "blocked",
+      reason: "Esperando la actualización de la rama con develop y el nuevo CI.",
+    },
+    canMerge: false,
+  };
+  const manualReasonRow = {
+    repo: "stitch-orchestrator",
+    num: 504,
+    title: "Inconclusive Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "4".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopManual: true,
+    loopBlock: "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
+    processing: {
+      status: "manual",
+      reason: "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
+    },
+    codexReview: "COMMENTED",
+    canMerge: false,
+  };
+  const rows = [reviewRow, mergeRow, manualReasonRow, transientRow];
+  const snap = sampleSnapshot({
+    repos: [repo],
+    prRepos: [repo, "stitch-orchestrator"],
+    batchRepos: [repo],
+    batches: [],
+    rows,
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url: string) => {
+      if (url.includes("/pr?")) {
+        const num = Number(new URL(url, "https://stitch.test").searchParams.get("num"));
+        const pr = rows.find((r) => r.num === num);
+        return Response.json({ pr, batch: null, scopeDecision: null });
+      }
+      return Response.json({
+        items: rows,
+        total: rows.length,
+        page: 0,
+        pages: 1,
+        pageSize: 10,
+        processingCounts: { "": 4, eligible: 0, active: 0, blocked: 1, manual: 3, closed: 0 },
+      });
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const list = h.elements.get("list");
+  const prRows = collectNodes(
+    list,
+    (el) =>
+      el.className.split(" ").includes("pr-row") && !el.className.split(" ").includes("columns"),
+  );
+  expect(prRows).toHaveLength(4);
+
+  // Handed-off PR #501 (review ready) exposes "Pedir a Codex" instead of "Merge automático".
+  expect(nodeText(prRows[0])).toContain("Pedir a Codex");
+  expect(nodeText(prRows[0])).not.toContain("Merge automático");
+
+  // Handed-off PR #502 (Codex approved) exposes the manual "Mergear" button.
+  expect(nodeText(prRows[1])).toContain("Mergear");
+  expect(nodeText(prRows[1])).not.toContain("Merge automático");
+
+  // Handed-off PR #504 (no reviewAction/canMerge) shows "Merge manual" instead of "Merge automático".
+  expect(nodeText(prRows[2])).toContain("Merge manual");
+  expect(nodeText(prRows[2])).not.toContain("Merge automático");
+
+  // Transient wait PR #503 stays in "Merge automático".
+  expect(nodeText(prRows[3])).toContain("Merge automático");
+
+  // Inspect PR detail modal for each row.
+  const openDetail = async (rowEl: any) => {
+    const moreBtn = collectNodes(
+      rowEl,
+      (el) => el.tagName === "BUTTON" && el.className.split(" ").includes("more"),
+    )[0];
+    expect(moreBtn).toBeDefined();
+    moreBtn.onclick();
+    await new Promise((r) => setTimeout(r, 0));
+    return nodeText(h.elements.get("detail-content"));
+  };
+
+  const reviewDetail = await openDetail(prRows[0]);
+  expect(reviewDetail).toContain("La evaluación del diff no autorizó el procesamiento automático.");
+  expect(reviewDetail).toContain("Pedir a Codex");
+  expect(reviewDetail).toContain("El merge requiere tu confirmación.");
+  expect(reviewDetail).not.toContain("El worker verifica la revisión y los dos controles de CI");
+
+  const mergeDetail = await openDetail(prRows[1]);
+  expect(mergeDetail).toContain(
+    "El cambio de biome.json supera las declaraciones globales de la interfaz.",
+  );
+  expect(mergeDetail).toContain("Mergear");
+  expect(mergeDetail).toContain("El merge requiere tu confirmación.");
+  expect(mergeDetail).not.toContain("El worker verifica la revisión y los dos controles de CI");
+
+  const manualReasonDetail = await openDetail(prRows[2]);
+  expect(manualReasonDetail).toContain(
+    "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
+  );
+  expect(manualReasonDetail).toContain("El merge requiere tu confirmación.");
+  expect(manualReasonDetail).not.toContain(
+    "El worker verifica la revisión y los dos controles de CI",
+  );
+
+  const transientDetail = await openDetail(prRows[3]);
+  expect(transientDetail).toContain(
+    "Esperando la actualización de la rama con develop y el nuevo CI.",
+  );
+  expect(transientDetail).toContain("El worker verifica la revisión y los dos controles de CI");
+  expect(transientDetail).not.toContain("El merge requiere tu confirmación.");
+  expect(transientDetail).not.toContain("Pedir a Codex");
+  expect(transientDetail).not.toContain("Mergear");
+});
+
 test("pending Loop rows prioritize automation-selected alternative and pre-select it in confirmation modal", async () => {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const now = Date.now();

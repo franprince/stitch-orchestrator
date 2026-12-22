@@ -237,8 +237,13 @@ export class Dashboard {
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
       const loopPR = automatic && loopCandidate(row);
+      const commitBlock =
+        loopPR && !project?.wait && !codexPaused
+          ? this.loopBlocks.get(row.num + ":" + row.sha)
+          : undefined;
+      const loopManual = Boolean(commitBlock?.manual);
       const canMerge =
-        !loopPR &&
+        (!loopPR || loopManual) &&
         active &&
         row.repo === ownRepo &&
         !row.conflict &&
@@ -262,10 +267,7 @@ export class Dashboard {
         !requestMap?.has(reviewRequestKey(row));
       const loopReassess = needsOpinion && !project?.wait && !resolution.astra;
       const loopBlock = loopPR
-        ? (project?.wait ??
-          (codexPaused
-            ? "Las revisiones están en pausa."
-            : this.loopBlocks.get(row.num + ":" + row.sha)))
+        ? (project?.wait ?? (codexPaused ? "Las revisiones están en pausa." : commitBlock?.reason))
         : needsOpinion
           ? (project?.wait ?? resolution.astra)
           : undefined;
@@ -299,6 +301,7 @@ export class Dashboard {
         ...row,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
+        ...(loopManual && { loopManual: true }),
         ...(loopReassess && { loopReassess: true }),
         conflictFix,
         resolution:
@@ -306,7 +309,9 @@ export class Dashboard {
             ? undefined
             : resolution,
         reviewAction:
-          updating || (loopPR && reviewAction?.status === "ready") ? undefined : reviewAction,
+          updating || (loopPR && !loopManual && reviewAction?.status === "ready")
+            ? undefined
+            : reviewAction,
         canMerge,
       };
     });
@@ -392,7 +397,7 @@ export class Dashboard {
     if (row?.reviewAction?.status !== "ready") return { result: "stale" };
     return this.codex.send(row.num, sha, authorized);
   }
-  private loopBlocks = new Map<string, string>();
+  private loopBlocks = new Map<string, { reason: string; manual: boolean }>();
   private loopRevision = 0;
   private advancing = false;
   private loopChecked = new Map<string, number>();
@@ -420,11 +425,13 @@ export class Dashboard {
       const live = new Set(rows.map(keyFor));
       for (const key of this.loopChecked.keys()) if (!live.has(key)) this.loopChecked.delete(key);
       const blocks = new Map([...this.loopBlocks].filter(([key]) => live.has(key)));
-      rows.sort(
-        (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
-      );
+      const candidates = rows
+        .filter((row) => !blocks.get(keyFor(row))?.manual)
+        .sort(
+          (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
+        );
       let sent = false;
-      for (const row of rows.slice(0, 2)) {
+      for (const row of candidates.slice(0, 2)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
         const current = () => {
@@ -454,29 +461,41 @@ export class Dashboard {
           }
           if (result === "sent" || result === "evaluated" || result === "updated") sent = true;
           if (result === "sensitive")
-            blocks.set(key, "La evaluación del diff no autorizó el procesamiento automático.");
+            blocks.set(key, {
+              reason: "La evaluación del diff no autorizó el procesamiento automático.",
+              manual: true,
+            });
           if (result === "refreshing" || result === "updated")
-            blocks.set(key, "Esperando la actualización de la rama con develop y el nuevo CI.");
+            blocks.set(key, {
+              reason: "Esperando la actualización de la rama con develop y el nuevo CI.",
+              manual: false,
+            });
           if (result === "protected")
-            blocks.set(
-              key,
-              "El cambio de biome.json supera las declaraciones globales de la interfaz.",
-            );
+            blocks.set(key, {
+              reason: "El cambio de biome.json supera las declaraciones globales de la interfaz.",
+              manual: true,
+            });
           if (result === "inconclusive")
-            blocks.set(
-              key,
-              "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
-            );
+            blocks.set(key, {
+              reason: "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
+              manual: true,
+            });
           if (result === "unconfigured")
-            blocks.set(key, "Falta una clave para la segunda opinión.");
+            blocks.set(key, {
+              reason: "Falta una clave para la segunda opinión.",
+              manual: true,
+            });
           if (["blocked", "unavailable", "refused", "unknown"].includes(result))
-            blocks.set(
-              key,
-              "Falta confirmar la revisión o los controles de GitHub para este commit.",
-            );
+            blocks.set(key, {
+              reason: "Falta confirmar la revisión o los controles de GitHub para este commit.",
+              manual: true,
+            });
         } catch {
           console.warn("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), "unavailable");
-          blocks.set(key, "No se pudo verificar la revisión automática. Se consultará de nuevo.");
+          blocks.set(key, {
+            reason: "No se pudo verificar la revisión automática. Se consultará de nuevo.",
+            manual: false,
+          });
         }
       }
       this.loopBlocks = blocks;

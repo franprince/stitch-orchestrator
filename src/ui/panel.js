@@ -747,7 +747,8 @@ function eligibilityKind(r) {
 }
 function reason(r) {
   if (r.integrated) return span("muted", "En " + r.base);
-  if (outsideWorker(r.repo)) return span("muted", r.loopPR ? "Merge automático" : "Merge manual");
+  if (outsideWorker(r.repo))
+    return span("muted", r.loopPR && !r.loopManual ? "Merge automático" : "Merge manual");
   if (r.base !== "develop") return span("muted", "Destino " + r.base);
   if (r.draft) return span("muted", "Borrador");
   if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
@@ -2623,7 +2624,7 @@ function renderPRDetail(detail) {
         el(
           "p",
           "",
-          r.loopPR
+          r.loopPR && !r.loopManual
             ? "El worker verifica la revisión y los dos controles de CI para este commit antes de integrar en develop."
             : "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
         ),
