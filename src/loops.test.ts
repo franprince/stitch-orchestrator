@@ -1743,3 +1743,267 @@ test("automatic view attaches automatic note only to the lower-ranked chosen alt
   expect(waiting.find((x) => x.id === "a")?.automatic).toContain("En espera");
   expect(waiting.find((x) => x.id === "b")?.automatic).toContain("En espera");
 });
+
+test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches snapshot() across all states", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const repos = [repo, "asaichi-coffee", "spoty-stats"];
+  let failRepo = "";
+  const paused = new Set<string>(["asaichi-coffee"]);
+  const boards: Record<string, Board> = {
+    [repo]: {
+      workspace: "w1",
+      goals: [{ id: "g1", title: "Goal 1" }],
+      solutions: [],
+      tasks: [
+        task("active-board", "ACTIVE"),
+        task("pending-board", "PENDING"),
+        task("matched-accepted", "COMPLETED"),
+        task("failed-board", "FAILED"),
+      ],
+    },
+    "asaichi-coffee": {
+      workspace: "w2",
+      goals: [{ id: "g2", title: "Goal 2" }],
+      solutions: [],
+      tasks: [task("paused-active", "QUEUED")],
+    },
+    "spoty-stats": {
+      workspace: "w3",
+      goals: [{ id: "g3", title: "Goal 3" }],
+      solutions: [],
+      tasks: [task("err-active", "BLOCKED")],
+    },
+  };
+  const loops = new Loops(
+    db,
+    repos,
+    {
+      read: async (r) => {
+        if (r === failRepo) throw new Error("Stitch 500");
+        return structuredClone(boards[r]);
+      },
+      check: async () => true,
+      start: async () => task("started"),
+    },
+    (r) => paused.has(r),
+    metrics,
+    4,
+    undefined,
+    { repos: [repo], env: { OPENAI_API_KEY: "test-key" } },
+  );
+
+  // Sync spoty-stats first, then trigger an error on it while retaining its board.
+  await loops.tick();
+  failRepo = "spoty-stats";
+  await loops.tick();
+
+  // Seed active, pending, accepted (matched + unmatched), unknown, and historical orders.
+  const insertOrder = (r: string, workspace: string, assessment: string, state: string) => {
+    db.run("INSERT OR REPLACE INTO loop_orders VALUES(?,?,?,?,?,?)", [
+      r,
+      workspace,
+      assessment,
+      JSON.stringify(solution(assessment)),
+      Date.now(),
+      state,
+    ]);
+  };
+  insertOrder(repo, "w1", "matched-accepted", "ACCEPTED"); // already in board.tasks -> not double-counted
+  insertOrder(repo, "w1", "unmatched-accepted", "ACCEPTED"); // active +1
+  insertOrder(repo, "w1", "unknown-order", "UNKNOWN"); // active +1
+  insertOrder(repo, "w1", "pending-order-1", "PENDING"); // pending +1
+  insertOrder(repo, "w1", "pending-order-2", "PENDING"); // pending +1
+  insertOrder(repo, "w1", "seen-order", "SEEN");
+  insertOrder(repo, "w1", "skipped-order", "SKIPPED");
+  insertOrder(repo, "w1", "refused-order", "REFUSED");
+  insertOrder(repo, "w1", "cancelled-order", "CANCELLED");
+  insertOrder("spoty-stats", "w3", "err-pending", "PENDING"); // pending +1 (errored repo with retained board)
+  insertOrder("asaichi-coffee", "w2", "paused-order", "PENDING"); // board never synced (paused) -> ignored
+
+  const plan = db
+    .query<{ detail: string }, []>(
+      "EXPLAIN QUERY PLAN SELECT repo, workspace, assessment, state FROM loop_orders WHERE state IN ('PENDING', 'ACCEPTED', 'UNKNOWN')",
+    )
+    .all()
+    .map((r) => r.detail)
+    .join(" ");
+  expect(plan).toContain("idx_loop_orders_state_repo_workspace");
+  expect(plan).not.toContain("SCAN loop_orders");
+
+  // Compare Loops.capacity() directly against full snapshot() computation.
+  const full = (loops as any).snapshot();
+  const expectedPending = full.projects.reduce(
+    (n: number, p: any) => n + p.tasks.filter((t: any) => t.state === "PENDING").length,
+    0,
+  );
+  const cap = loops.capacity();
+  expect(cap).toEqual({
+    limit: full.limit,
+    revision: full.revision,
+    automation: full.automation,
+    active: full.active,
+    pending: expectedPending,
+  });
+  expect(cap.active).toBe(4); // active-board + unmatched-accepted + unknown-order + err-active
+  expect(cap.pending).toBe(4); // pending-board + pending-order-1 + pending-order-2 + err-pending
+});
+
+test("Loops.view() memoizes by viewVersion(now) and invalidates on every state and time-threshold transition", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const baseTime = Date.now();
+  metrics.recordSync(repo, "ok", new Date(baseTime - 60_000).toISOString());
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [
+    repo,
+    new Date(baseTime - 60_000).toISOString(),
+  ]);
+
+  let paused = false;
+  let automationReady = true;
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: [{ ...solution("a"), risk: "HIGH" }],
+    tasks: [task("done", "COMPLETED")],
+  };
+  const loops = new Loops(
+    db,
+    [repo],
+    {
+      read: async () => structuredClone(board),
+      check: async () => true,
+      start: async () => task("a"),
+    },
+    () => paused,
+    metrics,
+    4,
+    undefined,
+    {
+      repos: [repo],
+      ready: () => automationReady,
+      env: { OPENAI_API_KEY: "test-key" },
+      request: (async () => new Response("{}", { status: 500 })) as unknown as typeof fetch,
+    },
+  );
+  await loops.tick();
+  const now = Date.now();
+
+  let snapshotCalls = 0;
+  const origSnapshot = (loops as any).snapshot.bind(loops);
+  (loops as any).snapshot = (...args: any[]) => {
+    snapshotCalls++;
+    return origSnapshot(...args);
+  };
+  let planCalls = 0;
+  const decisions = (loops as any).decisions;
+  const origPlan = decisions.plan.bind(decisions);
+  decisions.plan = (...args: any[]) => {
+    planCalls++;
+    return origPlan(...args);
+  };
+
+  // First view computes; second view with unchanged state returns cached instance without running snapshot/plan.
+  const v1 = loops.view(true, now);
+  expect(snapshotCalls).toBe(1);
+  expect(planCalls).toBe(1);
+  const v2 = loops.view(true, now);
+  expect(v2).toBe(v1);
+  expect(snapshotCalls).toBe(1);
+  expect(planCalls).toBe(1);
+
+  const expectInvalidates = (mutate: () => void, at = now) => {
+    const prevKey = loops.viewVersion(at);
+    const prevSnaps = snapshotCalls;
+    mutate();
+    expect(loops.viewVersion(at)).not.toBe(prevKey);
+    loops.view(true, at);
+    expect(snapshotCalls).toBe(prevSnaps + 1);
+  };
+
+  // 1. loop_orders mutation
+  expectInvalidates(() => {
+    db.run("INSERT INTO loop_orders VALUES(?,?,?,?,?,?)", [
+      repo,
+      "w",
+      "other-ord",
+      JSON.stringify(solution("other-ord")),
+      now,
+      "PENDING",
+    ]);
+  });
+
+  // 2. loop_settings mutation
+  expectInvalidates(() => {
+    loops.saveLimit(7, loops.settings().revision);
+  });
+
+  // 3. loop_archive mutation
+  expectInvalidates(() => {
+    db.run("INSERT INTO loop_archive VALUES(?,?)", ["arch-key-1", now]);
+  });
+
+  // 4. loop_dismissals mutation
+  expectInvalidates(() => {
+    db.run("INSERT INTO loop_dismissals VALUES(?,?,?,?,?,'SENT')", [
+      "w",
+      "ins-1",
+      repo,
+      "reason",
+      now,
+    ]);
+  });
+
+  // 5. loop_decisions mutation + 5-minute retry cooldown expiry
+  const decisionCreated = now - 60_000;
+  expectInvalidates(() => {
+    db.run("INSERT INTO loop_decisions VALUES(?,?,?,?,?)", [
+      "strong:test-key",
+      repo,
+      decisionCreated,
+      "ev",
+      JSON.stringify({ error: true, failure: "http_429" }),
+    ]);
+  });
+  const keyInCooldown = loops.viewVersion(decisionCreated + 4 * 60_000);
+  const keyAfterCooldown = loops.viewVersion(decisionCreated + 5 * 60_000 + 1);
+  expect(keyAfterCooldown).not.toBe(keyInCooldown);
+
+  // 6. syncRevision mutation
+  expectInvalidates(() => {
+    loops.syncRevision++;
+  });
+
+  // 7. pause state mutation
+  expectInvalidates(() => {
+    paused = true;
+  });
+  paused = false;
+
+  // 8. automation readiness mutation
+  expectInvalidates(() => {
+    automationReady = false;
+  });
+  automationReady = true;
+
+  // 9. githubSyncing transition
+  let finishGithub!: () => void;
+  loops.refreshGitHub = () =>
+    new Promise<void>((resolve) => {
+      finishGithub = resolve;
+    });
+  expectInvalidates(() => {
+    loops.requestSync(now + 30_000);
+  });
+  finishGithub();
+  await Bun.sleep(0);
+
+  // 10. 15-minute recentSync boundary for Stitch and GitHub timestamps
+  const freshKey = loops.viewVersion(now);
+  const staleKey = loops.viewVersion(now + 15 * 60_000 + 1);
+  expect(staleKey).not.toBe(freshKey);
+  const snapsBeforeExpiry = snapshotCalls;
+  const staleView = loops.view(true, now + 15 * 60_000 + 1);
+  expect(snapshotCalls).toBe(snapsBeforeExpiry + 1);
+  expect(staleView.projects[0].githubStale).toBeTrue();
+});

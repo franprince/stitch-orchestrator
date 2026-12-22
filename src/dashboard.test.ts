@@ -5781,7 +5781,8 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
   expect(snapshot.loopRepos).toEqual([ownRepo]);
   expect(JSON.stringify(snapshot)).not.toContain("private solution");
   const resp = await send("/loops");
-  expect(resp.headers.get("cache-control")).toContain("no-store");
+  expect(resp.headers.get("cache-control")).toBe("private, no-cache");
+  expect(resp.headers.get("etag")).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
   const text = await resp.text();
   expect(text).toContain("private solution");
   expect(text).not.toContain("private-workspace");
@@ -12320,4 +12321,246 @@ test("Loops can refresh without /data and a slow GET cannot replace a newer manu
   expect(get("refresh").classList.contains("stale-sync")).toBeFalse();
   expect(posts).toBe(1);
   expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
+});
+
+test("GET /dashboard/loops returns ETag 304 without running snapshot or plan and /dashboard/data calls capacity() once", async () => {
+  const { panel, send, login } = setup();
+  const now = Date.now();
+  panel.metrics.recordSync(repo, "ok", new Date(now - 60_000).toISOString());
+  panel.worker.q.db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [
+    repo,
+    new Date(now - 60_000).toISOString(),
+  ]);
+  panel.loops = new Loops(
+    panel.worker.q.db,
+    [repo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [{ id: "g1", title: "Goal" }],
+        solutions: [
+          {
+            id: "s1",
+            key: "k1",
+            title: "Solution 1",
+            problem: "Problem",
+            summary: "Summary",
+            goals: ["g1"],
+            insights: ["i1"],
+            rank: 1,
+            risk: "HIGH",
+            size: "SMALL",
+            updated: now,
+          },
+        ],
+        tasks: [],
+      }),
+      check: async () => true,
+      start: async () => {
+        throw new Error("unused");
+      },
+    },
+    (r) => panel.worker.controls.stopped(r),
+    panel.metrics,
+    4,
+    (rs) => panel.worker.listForRepos(rs),
+    { repos: [repo], env: { OPENAI_API_KEY: "test-key" } },
+  );
+  await panel.loops.tick();
+
+  // Unauthenticated conditional GET /dashboard/loops still returns 401 private, no-store.
+  const unauth = await panel.handle(
+    new Request(origin + "/dashboard/loops", {
+      headers: { "If-None-Match": 'W/"anything"' },
+    }),
+  );
+  expect(unauth.status).toBe(401);
+  expect(unauth.headers.get("cache-control")).toBe("private, no-store");
+
+  await login();
+
+  let snapshotCalls = 0;
+  const origSnapshot = (panel.loops as any).snapshot.bind(panel.loops);
+  (panel.loops as any).snapshot = (...args: any[]) => {
+    snapshotCalls++;
+    return origSnapshot(...args);
+  };
+  let planCalls = 0;
+  const decisions = (panel.loops as any).decisions;
+  const origPlan = decisions.plan.bind(decisions);
+  decisions.plan = (...args: any[]) => {
+    planCalls++;
+    return origPlan(...args);
+  };
+
+  // First GET /dashboard/loops returns 200 with weak ETag and private, no-cache.
+  const res200 = await send("/loops");
+  expect(res200.status).toBe(200);
+  expect(res200.headers.get("cache-control")).toBe("private, no-cache");
+  const etag = res200.headers.get("etag")!;
+  expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/);
+  expect((await res200.json()).projects[0].repo).toBe(repo);
+  expect(snapshotCalls).toBe(1);
+  expect(planCalls).toBe(1);
+
+  // Second GET with matching If-None-Match returns 304 with empty body and 0 snapshot/plan calls.
+  const res304 = await send("/loops", undefined, origin, { "If-None-Match": etag });
+  expect(res304.status).toBe(304);
+  expect(res304.headers.get("cache-control")).toBe("private, no-cache");
+  expect(res304.headers.get("etag")).toBe(etag);
+  expect(await res304.text()).toBe("");
+  expect(snapshotCalls).toBe(1);
+  expect(planCalls).toBe(1);
+
+  // Mutating loop_settings invalidates ETag and returns 200 with fresh data.
+  panel.loops.saveLimit(8, panel.loops.settings().revision);
+  const resAfter = await send("/loops", undefined, origin, { "If-None-Match": etag });
+  expect(resAfter.status).toBe(200);
+  expect(resAfter.headers.get("etag")).not.toBe(etag);
+  expect((await resAfter.json()).limit).toBe(8);
+  expect(snapshotCalls).toBe(2);
+
+  // A /dashboard/data cache miss invokes Loops.capacity() exactly once.
+  let capacityCalls = 0;
+  const origCapacity = panel.loops.capacity.bind(panel.loops);
+  panel.loops.capacity = () => {
+    capacityCalls++;
+    return origCapacity();
+  };
+  const dataRes = await send("/data");
+  expect(dataRes.status).toBe(200);
+  const dataBody = await dataRes.json();
+  expect(dataBody.loopCapacity.limit).toBe(8);
+  expect(capacityCalls).toBe(1);
+});
+
+test("src/ui/loops.js sends If-None-Match, skips DOM rebuild on 304, clears ETag on mutations/sync, and deduplicates 60s auto refresh", async () => {
+  const snap = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-etag-1" });
+  let etag = 'W/"loops-v1"';
+  let board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      {
+        repo,
+        at: Date.now() - 10_000,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g1", title: "Foco" }],
+        solutions: [
+          {
+            id: "s1",
+            key: "k1",
+            title: "Proposal 1",
+            problem: "Problem",
+            summary: "Summary",
+            goals: ["g1"],
+            insights: ["i1"],
+            rank: 1,
+            risk: "LOW",
+            size: "SMALL",
+            updated: Date.now(),
+            advice: { verdict: "suggest", reason: "Ok" },
+          },
+        ],
+      },
+    ],
+  };
+  const loopGets: Array<string | null> = [];
+  let dataGets = 0;
+  const dataEtag = 'W/"data-v1"';
+
+  const h = createPanelHarness(snap, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const headers = new Headers(init?.headers as HeadersInit | undefined);
+      const inm = headers.get("if-none-match");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        etag = 'W/"loops-v2"';
+        board = { ...board, syncCycle: board.syncCycle + 1, githubSyncing: true };
+        return Response.json({
+          result: "syncing",
+          status: "syncing",
+          board: structuredClone(board),
+          csrf: "csrf-etag-2",
+        });
+      }
+      if (url === "/dashboard/loops") {
+        loopGets.push(inm);
+        if (inm && inm === etag) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: etag, "Cache-Control": "private, no-cache" },
+          });
+        }
+        return Response.json(structuredClone(board), {
+          headers: { ETag: etag, "Cache-Control": "private, no-cache" },
+        });
+      }
+      dataGets++;
+      if (inm && inm === dataEtag) {
+        return new Response(null, {
+          status: 304,
+          headers: { ETag: dataEtag, "Cache-Control": "private, no-cache" },
+        });
+      }
+      return Response.json(snap, {
+        headers: { ETag: dataEtag, "Cache-Control": "private, no-cache" },
+      });
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+
+  // Initial load sends no If-None-Match and renders DOM.
+  await h.api.refresh();
+  expect(loopGets).toEqual([null]);
+  const initialListNode = get("loop-list").children[0];
+  expect(initialListNode).toBeDefined();
+
+  // Spy on #loop-list.replaceChildren to confirm 304 does NOT rebuild the Loops DOM.
+  let rebuilds = 0;
+  const origReplace = get("loop-list").replaceChildren.bind(get("loop-list"));
+  get("loop-list").replaceChildren = (...nodes: any[]) => {
+    rebuilds++;
+    return origReplace(...nodes);
+  };
+
+  // Timer-driven poll sends If-None-Match, gets 304, skips DOM rebuild, and reschedules 20s timer.
+  const poll20 = [...h.timers.values()].find((t) => t.ms === 20_000);
+  expect(poll20).toBeDefined();
+  h.timers.clear();
+  poll20!.fn();
+  await Bun.sleep(0);
+  expect(loopGets).toEqual([null, 'W/"loops-v1"']);
+  expect(rebuilds).toBe(0);
+  expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
+
+  // Automatic 60-second refresh while #loops timer is active skips duplicate /dashboard/loops fetch.
+  const loopGetsBeforeAuto = loopGets.length;
+  const dataGetsBeforeAuto = dataGets;
+  await h.api.refresh({ auto: true });
+  expect(dataGets).toBe(dataGetsBeforeAuto + 1);
+  expect(loopGets.length).toBe(loopGetsBeforeAuto);
+  expect(rebuilds).toBe(0);
+
+  // Manual sync clears stored ETag so the next conditional GET sends no stale If-None-Match.
+  await get("refresh").onclick();
+  expect(rebuilds).toBeGreaterThan(0);
+  const poll4 = [...h.timers.values()].find((t) => t.ms === 4000);
+  expect(poll4).toBeDefined();
+  h.timers.clear();
+  poll4!.fn();
+  await Bun.sleep(0);
+  expect(loopGets[loopGets.length - 1]).toBeNull();
+
+  // invalidate() also clears stored ETag so subsequent load sends no If-None-Match.
+  h.api.loopPanel.invalidate();
+  await h.api.loopPanel.load();
+  expect(loopGets[loopGets.length - 1]).toBeNull();
 });
