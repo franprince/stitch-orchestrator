@@ -78,6 +78,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     loseRef: false,
     loseLabel: false,
     changedAtPush: false,
+    resolvedAtPush: false,
     external: false,
     job: "success",
     hostedJob: {} as Record<string, unknown>,
@@ -208,6 +209,10 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     if (path === "git/commits" && method === "POST") {
       commits.push(data);
       if (config.changedAtPush) pr.head.sha = sha("1");
+      if (config.resolvedAtPush) {
+        pr.mergeable = true;
+        pr.mergeable_state = "clean";
+      }
       return {
         sha: commits.length === 1 ? corrected : sha("2"),
         tree: { sha: data.tree },
@@ -560,6 +565,18 @@ test("a rejected Loop PR with overlapping edits needs a separately approved reso
     expect(s.pr.merged).toBeFalse();
     expect(s.boot().scopeDecision(repo, 23, source)?.verdict).toBe("manual");
   }
+});
+
+test("a conflict resolved after preparing the commit prevents the branch update", async () => {
+  const s = await rejectedLoop(false, true);
+  await s.boot().tick([repo]);
+  await s.step();
+  await Bun.sleep(0);
+  s.config.resolvedAtPush = true;
+  await s.step();
+  expect(s.writes).toEqual(["POST git/commits"]);
+  expect(s.pr.head.sha).toBe(source);
+  expect(s.pr.merged).toBeFalse();
 });
 
 test("only one independent proposal can follow a verified refusal and the result still needs fresh scope", async () => {
