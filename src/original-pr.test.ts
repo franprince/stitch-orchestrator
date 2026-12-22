@@ -84,9 +84,14 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     resultTree: tree,
     proposed: "adjusted",
     applied: "original",
+    linked: false,
+    rejectSource: false,
+    rejectCandidate: false,
+    scopeHeads: [] as string[],
     mergedHead: source,
     mergedBase: base,
     ancestor: true,
+    unrelated: "",
     result: sha("e"),
   };
   const writes: string[] = [],
@@ -165,11 +170,28 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
         parents: [{ sha: config.mergedBase }, { sha: config.mergedHead }],
         tree: { sha: config.merge },
       };
+    if (
+      path === "compare/" + sha("1") + "..." + sha("3") + "?per_page=1" ||
+      path === "compare/" + sha("3") + "..." + base + "?per_page=1"
+    ) {
+      const older = path.slice(8, 48);
+      return {
+        base_commit: { sha: older },
+        merge_base_commit: { sha: older },
+        status: config.unrelated === older ? "diverged" : "ahead",
+      };
+    }
     if (path === "compare/" + sha("1") + "..." + base + "?per_page=1")
       return {
         base_commit: { sha: sha("1") },
         merge_base_commit: { sha: config.ancestor ? sha("1") : sha("9") },
         status: config.ancestor ? "ahead" : "diverged",
+      };
+    if (path === "compare/" + base + "..." + config.result + "?per_page=1")
+      return {
+        base_commit: { sha: base },
+        merge_base_commit: { sha: base },
+        files: [file(config.proposed)],
       };
     if (path === "compare/" + base + "..." + pr.head.sha + "?per_page=1")
       return {
@@ -280,14 +302,23 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     }
     throw Error("Unexpected call " + path);
   };
-  const boot = () =>
-    new (fromLoop ? Worker : ApprovedWorker)(
+  const boot = () => {
+    const w = new (fromLoop ? Worker : ApprovedWorker)(
       q,
       () => api,
       (async (_: string, options: RequestInit) => {
         const body = JSON.parse(String(options.body));
         if (body.text?.format?.name === "pr_scope") {
-          expect(JSON.parse(body.input).files[0].patch).toContain("+original");
+          const input = JSON.parse(body.input);
+          const evidence = input.candidate ?? input;
+          config.scopeHeads.push(evidence.head_sha);
+          if (input.candidate) {
+            expect(input.rejected).toMatchObject({ head: source, reason: "missing validation" });
+            expect(evidence.files[0].patch).toContain("+adjusted");
+          } else expect(evidence.files[0].patch).toContain("+" + config.applied);
+          const rejected = input.candidate
+            ? config.rejectCandidate
+            : evidence.head_sha === source && config.rejectSource;
           return Response.json({
             status: "completed",
             model: body.model,
@@ -299,7 +330,11 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
                 content: [
                   {
                     type: "output_text",
-                    text: JSON.stringify({ verdict: "allow", reason: "style" }),
+                    text: JSON.stringify(
+                      rejected
+                        ? { verdict: "manual", reason: "missing validation" }
+                        : { verdict: "allow", reason: "style" },
+                    ),
                   },
                 ],
               },
@@ -317,6 +352,9 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
         NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "mock",
       },
     );
+    w.loopTargets = () => (config.linked ? [{ repo, num: 23, sha: pr.head.sha }] : []);
+    return w;
+  };
   if (!fromLoop) boot().save(b, "awaiting");
   const latest = () => boot().all()[0];
   const step = async (allow = true) => {
@@ -339,6 +377,89 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     writes,
   };
 }
+
+async function rejectedLoop(recovery = false) {
+  const s = sandbox(true, { fromLoop: true });
+  s.pr.created_at = new Date(Date.now() - 7200000).toISOString();
+  s.config.rejectSource = true;
+  const w = s.boot();
+  if (recovery)
+    w.save(
+      {
+        repo,
+        id: "prior",
+        attempt: 1,
+        started: Date.now() - 60000,
+        state: "recovering",
+        base_sha: base,
+        items: [{ pr: 23, head_sha: sha("9"), paths: ["src/style.css"], lines: 2 }],
+        recovery: [{ pr: 23, sha: source, status: "queued", reason: "new commit" }],
+        recoveryChecked: Date.now(),
+      },
+      "recovering",
+    );
+  await w.tick([repo]);
+  await Bun.sleep(0);
+  await w.tick([repo]);
+  expect(w.scopeDecision(repo, 23, source)?.verdict).toBe("manual");
+  expect(s.calls).toEqual([]);
+  s.config.linked = true;
+  return s;
+}
+
+test("a Loop scope refusal only produces a corrected source, requiring a new review after restart", async () => {
+  for (const recovery of [false, true]) {
+    const s = await rejectedLoop(recovery);
+    await s.boot().tick([repo]);
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0]).toMatchObject({
+      mode: "batch",
+      scope_finding: "missing validation",
+      items: [{ pr: 23, head_sha: source }],
+    });
+    expect(s.latest().review?.model).toBe("opus");
+    expect(s.latest().isolatedFrom).toBe(recovery ? "prior" : undefined);
+    const checking = await s.step();
+    expect(batchSummaries([checking])[0].verdict).toBe("pending");
+    expect(s.writes).toEqual([]);
+    await Bun.sleep(0);
+    s.config.loseRef = true;
+    await expect(s.step()).rejects.toThrow("ref response lost");
+    expect((await s.step()).state).toBe("superseded");
+    expect(s.writes).toEqual(["POST git/commits", "PATCH git/refs/heads/" + branch]);
+    expect(s.pr.head.sha).toBe(corrected);
+    expect(s.boot().scopeDecision(repo, 23, source)?.verdict).toBe("manual");
+    await s.boot().tick([repo]);
+    await Bun.sleep(0);
+    expect(s.config.scopeHeads).toEqual([source, s.config.result, corrected]);
+    await s.boot().tick([repo]);
+    expect(s.calls).toHaveLength(2);
+    expect(s.calls[1].items).toEqual([{ pr: 23, head_sha: corrected }]);
+    expect(s.calls[1].scope_finding).toBeUndefined();
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("an unchanged, rejected, stale or disabled repair cannot update a branch or trigger another session", async () => {
+  for (const scenario of ["same", "manual", "base", "review", "unlinked", "sameTree", "drift"]) {
+    const s = await rejectedLoop();
+    await s.boot().tick([repo]);
+    if (scenario === "same") s.config.proposed = "original";
+    if (scenario === "manual") s.config.rejectCandidate = true;
+    if (scenario === "sameTree") s.config.merge = tree;
+    await s.step();
+    await Bun.sleep(0);
+    if (scenario === "base") s.config.base = sha("1");
+    if (scenario === "review") s.config.changes = true;
+    if (scenario === "unlinked") s.config.linked = false;
+    if (scenario === "drift") s.config.result = sha("2");
+    await s.step();
+    await s.boot().tick([repo]);
+    expect(s.calls).toHaveLength(1);
+    expect(s.writes).toEqual([]);
+    expect(s.pr.head.sha).toBe(source);
+  }
+});
 
 test("a Loop suggestion reaches review, fresh CI, merge and one Stitch notification without dashboard actions", async () => {
   const s = sandbox(false, { fromLoop: true });
@@ -739,6 +860,30 @@ test("persistent lag refreshes the PR with the reviewed tree and waits for a new
   expect((await s.step()).state).toBe("closing");
   expect((await s.step()).state).toBe("done");
   expect(s.calls).toEqual([]);
+});
+
+test("a lagging PR with an intermediate test merge requires both ancestry proofs and fresh CI", async () => {
+  for (const unrelated of ["", sha("1"), sha("3")]) {
+    const s = sandbox(true);
+    s.pr.base.sha = s.config.fork = sha("1");
+    s.config.mergedBase = sha("3");
+    s.config.unrelated = unrelated;
+    await s.step();
+    expect(s.writes).toEqual([]);
+    await s.step();
+    if (unrelated) {
+      expect(s.writes).toEqual([]);
+      continue;
+    }
+    expect(s.commits).toMatchObject([{ tree, parents: [source, base] }]);
+    s.pr.base.sha = base;
+    await s.step();
+    expect(s.writes).toEqual(["POST git/commits", "PATCH git/refs/heads/" + branch]);
+    s.config.mergedBase = base;
+    await s.step();
+    expect(s.writes.at(-1)).toBe("POST issues/23/labels");
+    expect(s.pr.merged).toBeFalse();
+  }
 });
 
 test("stale metadata cannot authorize changes after drift or failed verification", async () => {

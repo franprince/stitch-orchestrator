@@ -194,6 +194,14 @@ export class Dashboard {
           planning.set(key, { status: "waiting", source: "worker", reason: "astra-backoff" });
         if (decision?.verdict === "allow")
           planning.set(key, { status: "eligible", source: "worker" });
+        if (decision?.verdict === "manual")
+          planning.set(key, {
+            status: "excluded",
+            source: "worker",
+            reasons: ["astra-manual"],
+            astraReason: decision.reason,
+            astraModel: decision.model,
+          });
       }
     }
     const controls = this.worker.controls;

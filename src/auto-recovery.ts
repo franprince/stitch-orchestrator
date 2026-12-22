@@ -369,6 +369,8 @@ async function assess(
   const item = source.item;
   const sha = item.head_sha;
   const same = includesRevision(b, pr, sha);
+  if (same && b.scopeRepair)
+    return { pr, sha, status: "waiting", reason: b.message || "Se espera un cambio en el PR." };
   const reassess = same && !inspectionOnly(item) && (await obsoleteInspection(api, b, item));
   if (
     inspectionOnly(item) ||

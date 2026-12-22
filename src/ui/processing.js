@@ -11,11 +11,9 @@ let requestedProcessing = "";
 function processingInfo(r) {
   const { status, reason } = r.processing;
   const [label, , color, symbol] = processingStates[status];
-  return div(
-    "processing-info " + color,
-    el("strong", "flex", icon(symbol), label),
-    span("processing-reason", reason),
-  );
+  const detail = span("processing-reason", reason);
+  detail.title = reason;
+  return div("processing-info " + color, el("strong", "flex", icon(symbol), label), detail);
 }
 
 function setProcessing(status) {
@@ -138,8 +136,14 @@ function processingOptions(source, groups, visible) {
   const { activeRepos = [], parallelBatches = 0 } = data.quota ?? {};
   $("processing-title").textContent = loose ? "PRs sin lote" : "PRs sin integrar";
   $("processing-capacity").hidden = !data.quota || (groups && !!data.turns?.length);
+  const pc = data.turns?.filter((turn) => turn.status === "pc").length;
   $("processing-capacity").textContent =
-    "Global · " + activeRepos.length + "/" + parallelBatches + " lotes activos · 1 por proyecto";
+    "Global · " +
+    activeRepos.length +
+    "/" +
+    parallelBatches +
+    " lotes activos · 1 por proyecto" +
+    (pc ? " · " + pc + " en CI de respaldo" : "");
   const counts = new Map();
   let total = 0;
   if (Array.isArray(source)) {

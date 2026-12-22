@@ -38,6 +38,7 @@ export function preliminaryWith(item: ReturnType<typeof classifyPR>, selector = 
 // Old batches predate the structured verdict. An accepted result SHA or
 // verified recovery is evidence of OK. A hold by itself says nothing about it.
 export function reviewVerdict(batch: Batch) {
+  if (batch.scopeRepair) return batch.state === "awaiting" ? "pending" : "manual";
   if (batch.astra?.interrupted) return "manual";
   if (batch.reviewVerdict) return batch.reviewVerdict;
   if (batch.primaryReviews?.some((r) => r.verdict === "manual")) return "manual";

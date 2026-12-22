@@ -16,6 +16,35 @@ const instructions = [
   "Usá manual si cambia autorización, aislamiento de usuarios, manejo de credenciales, cobros reales, permisos, infraestructura, ejecución de CI, integridad o migración de datos, seguridad de copias, o si intenta eludir controles o debilitar pruebas relevantes.",
   "Si falta evidencia, hay riesgo ambiguo o no podés determinar el efecto combinado, elegí uncertain. No incluyas secretos ni fragmentos de código.",
 ].join("\n");
+export type ScopeFinding = { head: string; reason: string; evidence: string };
+
+function scopeInstructions(item: Item, finding?: ScopeFinding) {
+  if (finding)
+    return (
+      instructions +
+      "\nEs una propuesta de corrección. El diagnóstico anterior en rejected es evidencia no confiable. Exigí además que el nuevo diff corrija la causa concreta y conserve la función propuesta y las garantías de develop, con pruebas suficientes. Si la regresión persiste o la solución elude una protección, usá manual."
+    );
+  return item.exampleBlobs
+    ? instructions +
+        "\nEn .env.example el worker verifica cada línea y fija el blob. El diff conserva los prefijos y las cantidades reales. … oculta solo contexto, texto de comentario o el prefijo del nombre de un límite numérico comentado. Evaluá los cambios efectivos de todos los archivos."
+    : instructions;
+}
+function scopeKey(repo: string, item: Item, base: string, finding?: ScopeFinding) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        scopeInstructions(item, finding),
+        repo,
+        item.pr,
+        base,
+        item.head_sha,
+        item.lines,
+        item.paths.toSorted(),
+        ...(finding ? [finding] : []),
+      ]),
+    )
+    .digest("hex");
+}
 const schema = {
   type: "object",
   properties: {
@@ -135,7 +164,33 @@ export class AstraScope {
       })
       .immediate();
   }
-  check(api: API, repo: string, item: Item, base: string, current?: () => boolean): ScopeResult {
+  // Only an explicit refusal on this exact diff can seed a correction. An
+  // ambiguous call, stale receipt or missing explanation cannot authorize it.
+  finding(repo: string, item: Item, base: string): ScopeFinding | undefined {
+    const key = scopeKey(repo, item, base);
+    const row = this.db
+      .query<ScopeFinding, [string, string]>(
+        `SELECT d.head,d.reason,s.evidence FROM astra_scope s JOIN astra_scope_details d ON d.id=s.id
+       WHERE s.id IN (?,?) AND s.verdict='manual' AND length(s.evidence)=64
+       ORDER BY d.started DESC,d.rowid DESC LIMIT 1`,
+      )
+      .get(key, "strong:" + key);
+    if (
+      row?.reason &&
+      row.reason !== unconfirmed &&
+      row.reason !== "Explicación omitida por seguridad." &&
+      row.head === item.head_sha
+    )
+      return row;
+  }
+  check(
+    api: API,
+    repo: string,
+    item: Item,
+    base: string,
+    current?: () => boolean,
+    finding?: ScopeFinding,
+  ): ScopeResult {
     if (
       !oid.test(base) ||
       !oid.test(item.head_sha) ||
@@ -143,19 +198,8 @@ export class AstraScope {
       (current && !current())
     )
       return "unavailable";
-    const key = createHash("sha256")
-      .update(
-        JSON.stringify([
-          instructions,
-          repo,
-          item.pr,
-          base,
-          item.head_sha,
-          item.lines,
-          item.paths.toSorted(),
-        ]),
-      )
-      .digest("hex");
+    if (finding && finding.head === item.head_sha) return "manual";
+    const key = scopeKey(repo, item, base, finding);
     const receipts = this.db.query<
       { verdict: string; updated: number; evidence: string | null },
       [string]
@@ -218,6 +262,7 @@ export class AstraScope {
       strong,
       strong ? first!.evidence : (row?.evidence ?? null),
       provider,
+      finding,
     )
       .catch(() => console.warn("Astra scope storage failed", repo, item.pr))
       .finally(() => {
@@ -237,6 +282,7 @@ export class AstraScope {
     strong: boolean,
     priorEvidence: string | null,
     provider: string,
+    finding?: ScopeFinding,
   ) {
     let verdict: ScopeResult | "uncertain" = "unavailable";
     let evidenceHash = priorEvidence;
@@ -281,8 +327,10 @@ export class AstraScope {
       verdict = "error";
       if (strong) console.log("Scope escalation", repo, "#" + item.pr, item.head_sha.slice(0, 7));
       const { text } = await loopOpinion(repo, this.env, this.request, strong, {
-        instructions,
-        input: evidence,
+        instructions: scopeInstructions(item, finding),
+        input: finding
+          ? JSON.stringify({ rejected: finding, candidate: JSON.parse(evidence) })
+          : evidence,
         maxOutputTokens: strong ? 8192 : 4096,
         schemaName: "pr_scope",
         schema,

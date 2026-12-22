@@ -35,19 +35,35 @@ export function originalOpen(b: Batch, p: any, sha: string) {
 
 // Compare the actual trees, including modes and deletions. Comparing the
 // source tip to the routine's commit would misclassify changes in develop.
-export async function mergeTree(api: API, p: any, base: string) {
+async function testMerge(api: API, p: any) {
   if (p.mergeable === false && p.mergeable_state === "dirty") return "conflict";
   if (p.mergeable !== true || !oid.test(p.merge_commit_sha)) return "waiting";
   const m = await api("git/commits/" + p.merge_commit_sha);
   if (
     m.sha !== p.merge_commit_sha ||
     m.parents?.length !== 2 ||
-    m.parents[0].sha !== base ||
+    !oid.test(m.parents[0].sha) ||
     m.parents[1].sha !== p.head.sha ||
     !oid.test(m.tree?.sha)
   )
     return "waiting";
-  return m.tree.sha as string;
+  return { base: m.parents[0].sha as string, tree: m.tree.sha as string };
+}
+
+export async function mergeTree(api: API, p: any, base: string) {
+  const merge = await testMerge(api, p);
+  if (typeof merge === "string") return merge;
+  return merge.base === base ? merge.tree : "waiting";
+}
+
+async function ancestor(api: API, older: string, newer: string) {
+  if (older === newer) return true;
+  const history = await api("compare/" + older + "..." + newer + "?per_page=1");
+  return (
+    history.status === "ahead" &&
+    history.base_commit?.sha === older &&
+    history.merge_base_commit?.sha === older
+  );
 }
 
 export async function prepareOriginal(api: API, b: Batch, result: any) {
@@ -67,20 +83,24 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   if (lagging) {
     if ((await api("branches/develop")).commit.sha !== b.base_sha) return "Inputs changed";
     if (b.pendingBase !== p.base.sha) return { waitingForBase: p.base.sha as string };
-    const history = await api("compare/" + p.base.sha + "..." + b.base_sha + "?per_page=1");
-    if (
-      history.status !== "ahead" ||
-      history.base_commit?.sha !== p.base.sha ||
-      history.merge_base_commit?.sha !== p.base.sha
-    )
-      return "Inputs changed";
+    if (!(await ancestor(api, p.base.sha, b.base_sha))) return "Inputs changed";
   }
   // A stale test merge can establish which inputs GitHub saw, never
   // which tree to publish. Only the already reviewed result supplies that.
-  const current = await mergeTree(api, p, p.base.sha);
+  const current = await testMerge(api, p);
   if (current === "waiting" || (lagging && current === "conflict")) return "waiting";
+  // GitHub may refresh the test merge before refreshing the PR's base. Only
+  // accept an intermediate parent proven to be on the same path to develop.
+  if (
+    current !== "conflict" &&
+    current.base !== p.base.sha &&
+    (!lagging ||
+      !(await ancestor(api, p.base.sha, current.base)) ||
+      !(await ancestor(api, current.base, b.base_sha)))
+  )
+    return "waiting";
   const direct: OriginalPR = { branch: p.head.ref, tree, result: result.sha };
-  if (!lagging && current === tree) {
+  if (!lagging && current !== "conflict" && current.tree === tree) {
     if (b.sourceFailures?.length || b.previous_pr === item.pr)
       return "La corrección de CI no modificó el resultado del PR.";
     return { direct, head: item.head_sha, observedBase: b.base_sha };

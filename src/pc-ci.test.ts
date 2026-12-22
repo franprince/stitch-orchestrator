@@ -298,6 +298,30 @@ test("manual CI rejects active, stale, paused, superseded or unapproved requests
     expect(s.writes).toEqual([]);
   }
 });
+test("integration fallback suspends planning until the candidate finishes, unrelated integrations still block", async () => {
+  const s = make();
+  await s.worker.step(s.b);
+  s.b.recoveryChecked = Date.now();
+  s.worker.save(s.b, "waiting", pcWait);
+  let planned = 0;
+  const worker = new Worker(s.q, () => async (path) => {
+    if (path.startsWith("pulls?state=open")) {
+      planned++;
+      return [{ ...s.candidate, number: 77 }];
+    }
+    throw Error("Unexpected lookup " + path);
+  });
+  await worker.tick([repo]);
+  expect(planned).toBe(0);
+  expect(worker.projectCIWait(repo)?.pr).toBe(3);
+  s.worker.save(s.b, "done");
+  await worker.tick([repo]);
+  expect(planned).toBe(1);
+  expect(worker.planningNote(repo)).toMatchObject({
+    status: "blocked",
+    reason: expect.stringContaining("#77"),
+  });
+});
 test("private unstarted jobs wait for the PC across restarts and a fresh run still needs every job", async () => {
   const s = make();
   await s.worker.step(s.b);
