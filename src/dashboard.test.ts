@@ -9477,6 +9477,7 @@ test("POST /dashboard/loops action=sync enforces auth/Origin/CSRF, gates cooldow
   const first = await firstRes.json();
   expect(first.result).toBe("syncing");
   expect(first.status).toBe("syncing");
+  expect(first.cooldownMs).toBe(0);
   expect(first.board.projects[0].repo).toBe(repo);
   expect(first.board.githubSyncing).toBeTrue();
   finishGitHub();
@@ -9491,6 +9492,8 @@ test("POST /dashboard/loops action=sync enforces auth/Origin/CSRF, gates cooldow
   const second = await secondRes.json();
   expect(second.result).toBe("cooldown");
   expect(second.status).toBe("cooldown");
+  expect(second.cooldownMs).toBeGreaterThan(0);
+  expect(second.cooldownMs).toBeLessThanOrEqual(LOOP_SYNC_COOLDOWN_MS);
   expect(second.board.projects[0].repo).toBe(repo);
   expect(wakes).toBe(1);
 
@@ -9498,6 +9501,9 @@ test("POST /dashboard/loops action=sync enforces auth/Origin/CSRF, gates cooldow
   const t0 = Date.now() + LOOP_SYNC_COOLDOWN_MS + 1000;
   expect(panel.loops.requestSync(t0)).toBe("syncing");
   expect(wakes).toBe(2);
+  expect(panel.loops.syncCooldownRemainingMs(t0)).toBe(LOOP_SYNC_COOLDOWN_MS);
+  expect(panel.loops.syncCooldownRemainingMs(t0 + LOOP_SYNC_COOLDOWN_MS - 1)).toBe(1);
+  expect(panel.loops.syncCooldownRemainingMs(t0 + LOOP_SYNC_COOLDOWN_MS)).toBe(0);
   expect(panel.loops.requestSync(t0 + LOOP_SYNC_COOLDOWN_MS - 1)).toBe("cooldown");
   expect(wakes).toBe(2);
 
@@ -9695,7 +9701,7 @@ test("Clicking #refresh on #loops sends POST action=sync and polls GET /dashboar
   expect(get("stamp").textContent).toContain("Stitch actualizado");
   expect([...h.timers.values()].some((entry) => entry.ms === 4000)).toBeFalse();
 
-  // Subsequent click during cooldown sends rotated CSRF, shows feedback, and avoids extra sync polling.
+  // Subsequent click during cooldown sends rotated CSRF, shows neutral info feedback, and avoids extra sync polling.
   nextSyncResult = "cooldown";
   h.timers.clear();
   await get("refresh").onclick();
@@ -9703,8 +9709,177 @@ test("Clicking #refresh on #loops sends POST action=sync and polls GET /dashboar
   expect(allPosts).toHaveLength(2);
   expect(new URLSearchParams(allPosts[1].body).get("csrf")).toBe("csrf-token-2");
   expect(get("notice").hidden).toBeFalse();
-  expect(get("notice").firstElementChild.textContent).toContain("sincronización");
+  expect(get("notice").classList.contains("info")).toBeTrue();
+  expect(get("notice").classList.contains("bad")).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "Ya se sincronizó recién. Mostrando los últimos datos disponibles.",
+  );
+  expect(get("refresh").disabled).toBeFalse();
   expect([...h.timers.values()].some((entry) => entry.ms === 4000)).toBeFalse();
+});
+
+test("Loops cooldown shows neutral info countdown, disables #refresh until expiry, and cleans up on tab switch", async () => {
+  const t0 = Date.now() - 120_000;
+  const snapshot = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-cd-1" });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: t0,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: [],
+      },
+    ],
+  };
+  let nextCooldownMs = 3_000;
+  let csrfSeq = 1;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        csrfSeq++;
+        return Response.json({
+          result: "cooldown",
+          status: "cooldown",
+          cooldownMs: nextCooldownMs,
+          board: structuredClone(board),
+          csrf: "csrf-cd-" + csrfSeq,
+        });
+      }
+      if (url === "/dashboard/loops") return Response.json(structuredClone(board));
+      return Response.json({ ...snapshot, csrf: "csrf-cd-" + csrfSeq });
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+
+  await h.api.refresh();
+  h.timers.clear();
+
+  // Trigger cooldown with 3 seconds remaining.
+  await get("refresh").onclick();
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").classList.contains("info")).toBeTrue();
+  expect(get("notice").classList.contains("bad")).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "Ya se sincronizó recién. Podés volver a actualizar en 3 s.",
+  );
+  expect(get("notice-status").textContent).toBe(
+    "Ya se sincronizó recién. Podés volver a actualizar en 3 s.",
+  );
+  expect(get("notice-alert").textContent).toBe("");
+  expect(get("refresh").disabled).toBeTrue();
+  expect(get("refresh").title).toBe("Esperá 3 s para volver a actualizar");
+
+  // Tick down 3 -> 2 -> 1 -> 0 (expired).
+  const tickOnce = () => {
+    const entry = [...h.timers.entries()].find(([, t]) => t.ms === 1000);
+    expect(entry).toBeDefined();
+    h.timers.delete(entry![0]);
+    entry![1].fn();
+  };
+  tickOnce();
+  expect(get("refresh").disabled).toBeTrue();
+  expect(get("refresh").title).toBe("Esperá 2 s para volver a actualizar");
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "Ya se sincronizó recién. Podés volver a actualizar en 2 s.",
+  );
+
+  tickOnce();
+  expect(get("refresh").disabled).toBeTrue();
+  expect(get("refresh").title).toBe("Esperá 1 s para volver a actualizar");
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "Ya se sincronizó recién. Podés volver a actualizar en 1 s.",
+  );
+
+  tickOnce();
+  expect(get("refresh").disabled).toBeFalse();
+  expect(get("refresh").title).toBe("Actualizar loops");
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").classList.contains("info")).toBeFalse();
+  expect([...h.timers.values()].some((entry) => entry.ms === 1000)).toBeFalse();
+
+  // Leaving #loops during an active cooldown clears timer, re-enables #refresh, and clears Loops notice.
+  nextCooldownMs = 12_000;
+  h.timers.clear();
+  await get("refresh").onclick();
+  expect(get("refresh").disabled).toBeTrue();
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").classList.contains("info")).toBeTrue();
+
+  h.location.hash = "#resumen";
+  h.window.onhashchange({ oldURL: origin + "/dashboard#loops" });
+  expect(get("refresh").disabled).toBeFalse();
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").classList.contains("info")).toBeFalse();
+  expect([...h.timers.values()].some((entry) => entry.ms === 1000)).toBeFalse();
+});
+
+test("Loops GitHub-only polling during cooldown renders Sincronizando GitHub…", async () => {
+  const t0 = Date.now() - 120_000;
+  const snapshot = sampleSnapshot({ loopRepos: [repo], csrf: "csrf-gh-1" });
+  let githubSyncing = false;
+  const makeBoard = () => ({
+    active: 0,
+    limit: 5,
+    revision: 0,
+    githubSyncing,
+    projects: [
+      {
+        repo,
+        at: t0,
+        ready: true,
+        paused: false,
+        tasks: [],
+        goals: [{ id: "g", title: "Foco" }],
+        solutions: [],
+      },
+    ],
+  });
+  let csrfSeq = 1;
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url === "/dashboard/loops" && method === "POST") {
+        csrfSeq++;
+        githubSyncing = true;
+        return Response.json({
+          result: "cooldown",
+          status: "cooldown",
+          cooldownMs: 10_000,
+          board: makeBoard(),
+          csrf: "csrf-gh-" + csrfSeq,
+        });
+      }
+      if (url === "/dashboard/loops") return Response.json(makeBoard());
+      return Response.json({ ...snapshot, csrf: "csrf-gh-" + csrfSeq });
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+
+  await h.api.refresh();
+  h.timers.clear();
+
+  await get("refresh").onclick();
+  expect(get("stamp").textContent).toBe("Sincronizando GitHub…");
+
+  githubSyncing = false;
+  const poll = [...h.timers.values()].find((entry) => entry.ms === 4000);
+  expect(poll).toBeDefined();
+  h.timers.clear();
+  poll!.fn();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("stamp").textContent).toContain("Stitch actualizado");
 });
 
 test("Loops submitForm awaits in-flight load(), locks controls, and submits when revision matches", async () => {

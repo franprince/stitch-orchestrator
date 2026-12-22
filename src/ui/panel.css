@@ -298,9 +298,13 @@ h1 {
   height: 15px;
   margin-top: 2px;
 }
-#refresh:hover,
+#refresh:not(:disabled):hover,
 #refresh[aria-busy] {
   color: white;
+}
+#refresh:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 #refresh.stale-sync {
   color: var(--orange);
@@ -2339,6 +2343,10 @@ dialog .pink {
 #notice.bad {
   color: var(--orange);
   background: #302024;
+}
+#notice.info {
+  color: var(--blue);
+  background: #192338;
 }
 
 @media (max-width: 1210px) {

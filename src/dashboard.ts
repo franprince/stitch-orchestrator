@@ -1006,10 +1006,12 @@ export class Dashboard {
       if (!this.loops) return respond("", 503);
       const loops = this.loops;
       if (form.get("action") === "sync") {
-        const status = loops.requestSync();
+        const now = Date.now();
+        const status = loops.requestSync(now);
+        const cooldownMs = status === "cooldown" ? loops.syncCooldownRemainingMs(now) : 0;
         return actionResponse(session, headers, status, {
           rotate: true,
-          body: () => ({ result: status, status, board: loops.view() }),
+          body: () => ({ result: status, status, cooldownMs, board: loops.view() }),
         });
       }
       const change = loops.mutate(form);

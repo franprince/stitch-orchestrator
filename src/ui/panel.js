@@ -3703,9 +3703,14 @@ function display(prefetchedList, keepList = false) {
 function clearNotice() {
   const box = $("notice");
   box.hidden = true;
+  box.classList.toggle("bad", false);
+  box.classList.toggle("info", false);
   if (box.firstElementChild) box.firstElementChild.textContent = "";
   box.querySelector(".notice-action")?.remove?.();
-  delete box.dataset.sync;
+  if (box.dataset) {
+    delete box.dataset.sync;
+    delete box.dataset.scope;
+  }
   const statusRegion = $("notice-status");
   const alertRegion = $("notice-alert");
   if (statusRegion) statusRegion.textContent = "";
@@ -3713,9 +3718,15 @@ function clearNotice() {
 }
 function notice(message, bad = false, action = null) {
   const box = $("notice");
+  const isInfo = bad === "info";
+  const isBad = !isInfo && Boolean(bad);
   box.hidden = false;
-  box.classList.toggle("bad", bad);
-  delete box.dataset.sync;
+  box.classList.toggle("bad", isBad);
+  box.classList.toggle("info", isInfo);
+  if (box.dataset) {
+    delete box.dataset.sync;
+    delete box.dataset.scope;
+  }
   box.firstElementChild.textContent = message;
   box.querySelector(".notice-action")?.remove();
   if (action) {
@@ -3724,8 +3735,8 @@ function notice(message, bad = false, action = null) {
   }
   const statusRegion = $("notice-status");
   const alertRegion = $("notice-alert");
-  const activeRegion = bad ? alertRegion : statusRegion;
-  const otherRegion = bad ? statusRegion : alertRegion;
+  const activeRegion = isBad ? alertRegion : statusRegion;
+  const otherRegion = isBad ? statusRegion : alertRegion;
   if (otherRegion) otherRegion.textContent = "";
   if (activeRegion) {
     if (activeRegion.textContent === message) {
@@ -4330,6 +4341,7 @@ window.onhashchange = ({ oldURL } = {}) => {
     return;
   }
   loopPanel.reset({ reload: location.hash === "#loops" });
+  if (location.hash !== "#loops" && $("notice")?.dataset?.scope === "loops") clearNotice();
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
   $("search").value = "";
