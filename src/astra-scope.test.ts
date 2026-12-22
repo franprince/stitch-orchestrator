@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { pcWait } from "./pc-ci";
 import { fullName, Queue } from "./queue";
 import { Worker } from "./worker";
 
@@ -204,6 +205,43 @@ test("a later Loop sync can resolve a saved scope doubt for the same evidence", 
   expect((await s.worker.plan(repo))?.items[0].pr).toBe(378);
   expect(s.calls).toHaveLength(2);
   expect(s.calls[1].input).toBe(s.calls[0].input);
+});
+
+test("an integration waiting on PC drains deferred scope calls without starting another batch", async () => {
+  const s = fixture();
+  const w = s.worker;
+  w.q.replace(repo, [s.pull]);
+  w.save(
+    {
+      repo,
+      id: "waiting",
+      started: Date.now(),
+      attempt: 1,
+      base_sha: base,
+      items: [{ pr: 1, head_sha: "c".repeat(40), paths: ["app.ts"] }],
+      session: "approved",
+      reviewVerdict: "ok",
+      state: "waiting",
+      pr: 435,
+      head: "d".repeat(40),
+      pc: { run: 1, attempt: 1, checkIds: [2] },
+      recoveryChecked: Date.now(),
+    },
+    "waiting",
+    pcWait,
+  );
+  w.recordEligibility(repo, 378, head, {
+    source: "worker",
+    status: "waiting",
+    reason: "astra-pending",
+  });
+  w.q.db.run("UPDATE pr_eligibility SET updated=0");
+  await w.tick([repo]);
+  await Bun.sleep(0);
+  await s.build().tick([repo]);
+  expect(w.eligibility().get(repo + ":378:" + head)?.status).toBe("eligible");
+  expect(s.calls).toHaveLength(1);
+  expect(w.all().map((b) => b.id)).toEqual(["waiting"]);
 });
 
 test("approval cannot be reused across a new develop or PR revision", async () => {

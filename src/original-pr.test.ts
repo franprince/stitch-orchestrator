@@ -87,6 +87,9 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     linked: false,
     rejectSource: false,
     rejectCandidate: false,
+    declined: false,
+    alternative: "propose",
+    opinions: 0,
     scopeHeads: [] as string[],
     mergedHead: source,
     mergedBase: base,
@@ -158,7 +161,8 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
           message:
             "Stitch-Result: " +
             current.id +
-            " ok\nClaude-Session: https://claude.ai/code/" +
+            (config.declined ? " blocked\nCannot preserve both requirements.\n" : " ok\n") +
+            "Claude-Session: https://claude.ai/code/" +
             current.session!.replace("cse_", "session_"),
         },
       };
@@ -308,6 +312,31 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
       () => api,
       (async (_: string, options: RequestInit) => {
         const body = JSON.parse(String(options.body));
+        if (body.text?.format?.name === "alternative_repair") {
+          config.opinions++;
+          expect(JSON.parse(body.input).refusal).toBe("Cannot preserve both requirements.");
+          return Response.json({
+            status: "completed",
+            model: body.model,
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({
+                      verdict: config.alternative,
+                      path: "src/style.css",
+                      reason: "Validate before caching.",
+                    }),
+                  },
+                ],
+              },
+            ],
+          });
+        }
         if (body.text?.format?.name === "pr_scope") {
           const input = JSON.parse(body.input);
           const evidence = input.candidate ?? input;
@@ -437,6 +466,32 @@ test("a Loop scope refusal only produces a corrected source, requiring a new rev
     expect(s.calls[1].items).toEqual([{ pr: 23, head_sha: corrected }]);
     expect(s.calls[1].scope_finding).toBeUndefined();
     expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("only one independent proposal can follow a verified refusal and the result still needs fresh scope", async () => {
+  for (const outcome of ["propose", "manual", "malformed", "second-refusal", "unlinked"]) {
+    const s = await rejectedLoop();
+    s.config.declined = true;
+    await s.boot().tick([repo]);
+    await s.step();
+    expect(s.latest().message).toBe(blockedReview);
+    if (outcome === "unlinked") s.config.linked = false;
+    if (outcome === "manual" || outcome === "malformed") s.config.alternative = outcome;
+    await s.boot().tick([repo]);
+    if (outcome === "propose" || outcome === "second-refusal") {
+      expect(s.calls).toHaveLength(2);
+      expect(s.calls[1].astra_resolution.proposal).toBe("Validate before caching.");
+      s.config.declined = outcome === "second-refusal";
+      s.config.rejectCandidate = true;
+      await s.step();
+      await Bun.sleep(0);
+      await s.step();
+    } else expect(s.calls).toHaveLength(1);
+    await s.boot().tick([repo]);
+    expect(s.config.opinions).toBe(outcome === "unlinked" ? 0 : 1);
+    expect(s.writes).toEqual([]);
+    expect(s.boot().scopeDecision(repo, 23, source)?.verdict).toBe("manual");
   }
 });
 
@@ -979,6 +1034,50 @@ test("a failure arriving before the label cannot be hidden by starting another r
   // Even a different patch cannot be a repair when it produces the same tree.
   expect((await s.step()).state).toBe("hold");
   expect(s.writes).toEqual([]);
+});
+
+test("wait for a published correction to appear on the PR without another write or review", async () => {
+  const s = sandbox(true);
+  await s.step();
+  s.pr.head.sha = source;
+  expect((await s.step()).state).toBe("checking");
+  expect(s.writes).toHaveLength(2);
+  s.pr.head.sha = corrected;
+  await s.step();
+  expect(s.writes.at(-1)).toBe("POST issues/23/labels");
+  expect(s.calls).toEqual([]);
+});
+
+test("recover a delayed publication only with the exact result, review, current base and tree", async () => {
+  for (const guard of ["ok", "tree", "review", "changed", "observing"]) {
+    const s = sandbox(true);
+    const b = await s.step();
+    delete b.publishingSince;
+    b.recovery = [
+      {
+        pr: 23,
+        sha: source,
+        status: guard === "observing" ? "observing" : "queued",
+        reason: "checking",
+      },
+    ];
+    b.recoveryChecked = Date.now();
+    const w = s.boot();
+    w.save(b, guard === "observing" ? "observing" : "recovering", "Inputs changed", {
+      code: "inputs_changed",
+    });
+    if (guard === "tree") s.config.merge = sha("8");
+    if (guard === "review") s.config.changes = true;
+    if (guard === "changed") s.config.result = sha("2");
+    await w.tick([repo]);
+    expect(s.latest().state === "checking").toBe(guard === "ok");
+    expect(s.writes).toHaveLength(2);
+    if (guard === "ok") {
+      await s.step();
+      expect(s.writes.at(-1)).toBe("POST issues/23/labels");
+    }
+    expect(s.calls).toEqual([]);
+  }
 });
 
 test("publish only the approved tree without force and recover lost write receipts after restart", async () => {
