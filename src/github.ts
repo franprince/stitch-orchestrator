@@ -199,22 +199,25 @@ export function githubCli(repo: Repo, timeout = 30000): API {
   return async (path, method = "GET", body) => {
     const args = ["gh", "api", "--method", method, repoPath(repo, path)];
     if (body) args.push("--input", "-");
+    const signal = AbortSignal.timeout(timeout);
     const proc = Bun.spawn(args, {
       stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
       stdout: "pipe",
       stderr: "inherit",
-      timeout,
+      signal,
       killSignal: "SIGKILL",
     });
-    const output = await new Response(proc.stdout).text();
-    if (await proc.exited)
-      throw Error(
-        method +
-          " " +
-          path.split("?")[0] +
-          (proc.signalCode ? " gh api killed or timed out" : " gh api failed"),
-      );
-    return output.trim() ? JSON.parse(output) : null;
+    const label = method + " " + path.split("?")[0] + " gh api";
+    try {
+      // A child of gh may keep the pipe open even after gh exits.
+      const stdout = proc.stdout.pipeThrough(new TransformStream(), { signal });
+      const [output, code] = await Promise.all([new Response(stdout).text(), proc.exited]);
+      if (code) throw Error(label + " failed");
+      return output.trim() ? JSON.parse(output) : null;
+    } catch (error) {
+      if (signal.aborted || proc.signalCode) throw Error(label + " killed or timed out");
+      throw error;
+    }
   };
 }
 

@@ -191,11 +191,28 @@ test("an exhausted REST quota suspends requests across repos until GitHub's rese
   expect(await first("pulls/1")).toEqual({ ok: true });
 });
 
-test("githubCli kills a hung gh process", async () => {
+function runInsteadOfGh(command: string[]) {
   const spawn = Bun.spawn;
-  const spy = spyOn(Bun, "spawn").mockImplementation(((_args: string[], opts: any) =>
-    spawn(["sleep", "30"], opts)) as any);
+  // githubCli uses the (command, options) overload.
+  const cli: { spawn: (...args: Parameters<typeof spawn>) => ReturnType<typeof spawn> } = Bun;
+  const spy = spyOn(cli, "spawn").mockImplementation((_args, opts) => spawn(command, opts));
   spies.push(spy);
+  return spy;
+}
+
+test("githubCli kills a hung gh process", async () => {
+  const spy = runInsteadOfGh(["sleep", "30"]);
+  await expect(githubCli("spoty-stats", 100)("pulls?state=open")).rejects.toThrow(
+    "GET pulls gh api killed or timed out",
+  );
+  const result = spy.mock.results[0];
+  if (result.type !== "return") throw Error("Expected a subprocess");
+  await result.value.exited;
+  expect(result.value.signalCode).toBe("SIGKILL");
+});
+
+test("githubCli bounds the stdout read when a child inherits the pipe after gh exits", async () => {
+  runInsteadOfGh(["sh", "-c", "sleep 1 & exit 0"]);
   await expect(githubCli("spoty-stats", 100)("pulls?state=open")).rejects.toThrow(
     "GET pulls gh api killed or timed out",
   );
