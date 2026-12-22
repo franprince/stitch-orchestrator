@@ -52,6 +52,39 @@ type MonitorResult = {
   reason?: ReleaseReason;
   runUrl?: string;
 };
+function monitorReasonResult(
+  state: "failed" | "blocked",
+  reason: ReleaseReason,
+  extra?: Pick<MonitorResult, "runUrl" | "technicalDetail">,
+): MonitorResult {
+  return {
+    state,
+    detail: formatReleaseReason({ state, reason }),
+    reason,
+    ...extra,
+  };
+}
+function vercelFailureResult(
+  target: "status" | "production",
+  entry: { state?: unknown; description?: unknown } | null | undefined,
+  extra?: Pick<MonitorResult, "runUrl">,
+): MonitorResult | null {
+  if (entry?.state !== "failure" && entry?.state !== "error") return null;
+  const trimmed = typeof entry.description === "string" ? entry.description.trim() : "";
+  const technicalDetail = trimmed || undefined;
+  const reason: ReleaseReason = {
+    code: "production_vercel_failed",
+    params: {
+      target,
+      vercelState: entry.state,
+      ...(technicalDetail ? { technicalDetail } : {}),
+    },
+  };
+  return monitorReasonResult("failed", reason, {
+    ...extra,
+    ...(technicalDetail ? { technicalDetail } : {}),
+  });
+}
 export const publishing = (release: Release) =>
   ["creating", "checking", "merging"].includes(release.state);
 function findSuccessfulRun(runs: any[], file: string | undefined) {
@@ -95,8 +128,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
         conclusion: failedRun.conclusion,
       },
     };
-    const detail = formatReleaseReason({ state: "failed", reason });
-    return { state: "failed", detail, reason, runUrl };
+    return monitorReasonResult("failed", reason, { runUrl });
   }
   if (x.repo === "asaichi-coffee") {
     const smoke = runs.find(
@@ -122,12 +154,7 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
         code: "production_missing_jobs",
         params: { workflow: file, jobs: missing },
       };
-      return {
-        state: "blocked",
-        detail: formatReleaseReason({ state: "blocked", reason }),
-        reason,
-        runUrl,
-      };
+      return monitorReasonResult("blocked", reason, { runUrl });
     }
     return { state: "done", runUrl };
   }
@@ -145,34 +172,12 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
       code: "production_unexpected_commit",
       params: { sha: String(tip.sha).slice(0, 7) },
     };
-    return {
-      state: "blocked",
-      detail: formatReleaseReason({ state: "blocked", reason }),
-      reason,
-    };
+    return monitorReasonResult("blocked", reason);
   }
   const statuses = await api("commits/" + tip.sha + "/status");
   const vercel = statuses.statuses.find((s: any) => s.context === "Vercel");
-  if (["failure", "error"].includes(vercel?.state)) {
-    const technicalDetail =
-      typeof vercel.description === "string" && vercel.description.trim()
-        ? vercel.description.trim()
-        : undefined;
-    const reason: ReleaseReason = {
-      code: "production_vercel_failed",
-      params: {
-        target: "status",
-        vercelState: vercel.state,
-        ...(technicalDetail ? { technicalDetail } : {}),
-      },
-    };
-    return {
-      state: "failed",
-      detail: formatReleaseReason({ state: "failed", reason }),
-      ...(technicalDetail ? { technicalDetail } : {}),
-      reason,
-    };
-  }
+  const vercelFailure = vercelFailureResult("status", vercel);
+  if (vercelFailure) return vercelFailure;
   const releaseRun = runs.find(
     (r: any) => r.path === ".github/workflows/release.yml" && r.conclusion === "success",
   );
@@ -183,27 +188,8 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const prod = deployments.find((d: any) => d.sha === tip.sha && d.environment === "Production");
   if (!prod) return { state: "monitoring", runUrl };
   const [latest] = await api("deployments/" + prod.id + "/statuses");
-  if (["error", "failure"].includes(latest?.state)) {
-    const technicalDetail =
-      typeof latest.description === "string" && latest.description.trim()
-        ? latest.description.trim()
-        : undefined;
-    const reason: ReleaseReason = {
-      code: "production_vercel_failed",
-      params: {
-        target: "production",
-        vercelState: latest.state,
-        ...(technicalDetail ? { technicalDetail } : {}),
-      },
-    };
-    return {
-      state: "failed",
-      runUrl,
-      detail: formatReleaseReason({ state: "failed", reason }),
-      ...(technicalDetail ? { technicalDetail } : {}),
-      reason,
-    };
-  }
+  const prodFailure = vercelFailureResult("production", latest, { runUrl });
+  if (prodFailure) return prodFailure;
   return latest?.state === "success" && latest.creator?.login === "vercel[bot]"
     ? { state: "done", runUrl }
     : { state: "monitoring", runUrl };
