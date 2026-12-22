@@ -97,7 +97,7 @@ test("a verified numeric example keeps its scope decision through a long project
       sha(num),
       sha(42),
       old,
-      "Astra",
+      num === 4 ? "Fable" : "Astra",
       "scope",
     ]);
   }
@@ -114,6 +114,7 @@ test("a verified numeric example keeps its scope decision through a long project
   expect(row(2).eligibility).toMatchObject({ status: "waiting", reason: "astra-backoff" });
   for (const num of [2, 3]) expect(status(num)?.status).toBe("eligible");
   for (const num of [4, 5, 6, 7]) expect(status(num)?.status).toBe("manual");
+  expect(status(4)?.reason).toContain("Fable solicitó revisión manual");
 });
 
 test("an approved result waiting for GitHub reports validation, not another review", async () => {
@@ -144,6 +145,35 @@ test("an approved PC retry stays active on the exact head until the fallback end
   save(344, "waiting", { ...fields, message: "CI timeout" });
   expect(status(344)?.status).toBe("blocked");
   expect(panel.snapshot("csrf").currentBatches[0].waitingOnPC).toBeUndefined();
+});
+
+test("an integration on backup CI queues its siblings without consuming a review slot", async () => {
+  const { pr, sync, save, status, panel, worker } = fixture();
+  await sync([pr(1), pr(2), pr(3)]);
+  const fields = {
+    pr: 435,
+    head: sha(435),
+    session: "verified",
+    reviewVerdict: "ok" as const,
+    pc: { run: 42, attempt: 1, checkIds: [7] },
+    message: pcWait,
+  };
+  save(1, "waiting", fields);
+  const snapshot = panel.snapshot("csrf");
+  expect(snapshot.quota.activeRepos).toEqual([]);
+  expect(snapshot.turns[0]).toMatchObject({ status: "pc", eligible: 2 });
+  expect(status(2)).toMatchObject({
+    status: "eligible",
+    reason: expect.stringMatching(/PC.*#435/),
+  });
+  expect(worker.projectCIWait(repo)?.pr).toBe(435);
+  expect(worker.projectCIWait(other)).toBeUndefined();
+  save(1, "waiting", { ...fields, reviewVerdict: "unknown" });
+  expect(worker.projectCIWait(repo)).toBeUndefined();
+  save(1, "waiting", { ...fields, started: Date.now() - 7200001 });
+  expect(worker.projectCIWait(repo)).toBeUndefined();
+  save(1, "done", fields);
+  expect(worker.projectCIWait(repo)).toBeUndefined();
 });
 
 test("free global slots do not let a project start a second batch or bypass PC CI", async () => {

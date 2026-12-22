@@ -204,6 +204,10 @@ test("numeric template documentation stays pinned and redacted through review an
   expect(evidence).not.toContain("DATABASE_URL");
   expect(evidence).not.toContain("SERVICE_URL");
   expect(evidence).not.toContain("IMAGE_TRANSCODE");
+  expect(evidence).not.toContain("Optional max");
+  expect(JSON.parse(evidence).files[0].patch).toBe(
+    "@@ -1,2 +1,4 @@\n …\n+# …\n+# …_CONCURRENCY=2\n …",
+  );
   expect(evidence).toContain(file.sha);
   expect(() => prepareReview({ ...source, concurrent: [{ ...file }] })).toThrow();
   const batch: Batch = {

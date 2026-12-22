@@ -264,7 +264,9 @@ export function processingFor({
     if (batch && activeReasons[batch.state]) {
       if (stop) return blocked(stop);
       const reason =
-        batch.state === "awaiting" && batch.reviewVerdict === "ok" && batch.message
+        batch.state === "awaiting" &&
+        (batch.reviewVerdict === "ok" || batch.scopeRepair) &&
+        batch.message
           ? batch.message
           : activeReasons[batch.state];
       return { status: "active", reason };
@@ -286,7 +288,9 @@ export function processingFor({
       if (row.eligibility.reasons.includes("astra-manual"))
         return manual(
           row.eligibility.astraReason
-            ? "Astra solicitó revisión manual: " + row.eligibility.astraReason
+            ? (row.eligibility.astraModel ?? "Astra") +
+                " solicitó revisión manual: " +
+                row.eligibility.astraReason
             : "Astra no confirmó que el diff pueda procesarse automáticamente.",
         );
     }
@@ -306,9 +310,9 @@ export function processingFor({
     if (!queued && row.reviewAction?.error) return blocked(row.reviewAction.error);
     if (stop) return blocked(stop);
     if (limit) return blocked(limit);
+    if (pcReason) return eligible(pcReason);
     const note = worker.planningNote(row);
     if (note?.status === "blocked") return note;
-    if (pcReason) return eligible(pcReason);
     if (active)
       return eligible("Espera a que termine el lote " + active.id.slice(0, 7) + " del proyecto.");
     if (!queued && note?.until)

@@ -32,6 +32,7 @@ export type EligibilityStatus =
       restricted?: number;
       renamed?: number;
       astraReason?: string;
+      astraModel?: string;
       source: EligibilitySource;
     }
   | {
@@ -99,6 +100,23 @@ export function examplePath(path: string) {
   );
 }
 
+const numericSetting =
+  /^[A-Z][A-Z0-9_]{0,48}_(CONCURRENCY|LIMIT|TIMEOUT_MS|TTL_MS|MAX_BYTES|SIZE)=(\d{1,9})$/;
+
+// Expose the position and kind of every verified change, without ever sending
+// hunk headings, unchanged settings, free-form comments or variable names.
+export function redactedExamplePatch(patch: string) {
+  return patch
+    .split("\n")
+    .map((line, index) => {
+      if (!index) return /^@@ -\d+,\d+ \+\d+,\d+ @@/.exec(line)?.[0];
+      if (line.startsWith(" ")) return " …";
+      const setting = numericSetting.exec(line.slice(3));
+      return setting ? "+# …_" + setting[1] + "=" + setting[2] : "+# …";
+    })
+    .join("\n");
+}
+
 export function numericExample(file: {
   filename: string;
   status?: string;
@@ -133,12 +151,7 @@ export function numericExample(file: {
     )
       return false;
     const comment = line.slice(3);
-    if (
-      /^[A-Z][A-Z0-9_]{0,48}_(CONCURRENCY|LIMIT|TIMEOUT_MS|TTL_MS|MAX_BYTES|SIZE)=\d{1,9}$/.test(
-        comment,
-      )
-    )
-      settings++;
+    if (numericSetting.test(comment)) settings++;
     else if (!/^[\p{L}\p{N} .,()–-]{1,160}$/u.test(comment)) return false;
   }
   return settings > 0 && added === file.additions && lines.length - added === Number(header[1]);

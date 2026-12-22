@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { reviewAstra } from "./astra-review";
-import { AstraScope, type ScopeResult } from "./astra-scope";
+import { AstraScope, type ScopeFinding, type ScopeResult } from "./astra-scope";
 import {
   approvedOriginalCI,
   baseChangedDuringCI,
@@ -62,7 +62,7 @@ import {
   prepareOriginal,
   publishCorrection,
 } from "./original-pr";
-import { type PCRequest, pcTarget, pcWait, unstarted } from "./pc-ci";
+import { type PCRequest, pcTarget, pcWait, unstarted, waitingOnPC } from "./pc-ci";
 import {
   type PrimaryReview,
   prepareReview,
@@ -107,6 +107,7 @@ export type Batch = {
   dispatchRejected?: boolean;
   cloud?: CloudState;
   reviewFix?: boolean;
+  scopeRepair?: { finding: ScopeFinding; publishing?: string };
   reviewVerdict?: "ok" | "blocked" | "unknown";
   sourceFailures?: SourceFailure[];
   attempt: number;
@@ -178,6 +179,7 @@ type Plan = Pick<
   | "recoveredFrom"
   | "isolatedFrom"
   | "manual"
+  | "scopeRepair"
 > & { astraBatch?: string; resumeRepair?: number; automaticReview?: boolean };
 type IneligibleRecoveryCode =
   | "paused"
@@ -520,6 +522,7 @@ export class Worker {
             status: "excluded",
             source: "worker",
             reasons: ["astra-manual"],
+            ...(detail?.model && detail.model !== "Astra" ? { astraModel: detail.model } : {}),
             ...(astraReason ? { astraReason } : {}),
           }
         : result === "error"
@@ -1116,7 +1119,13 @@ export class Worker {
         chunk.map(async (j) => {
           const source = await inspectSource(api, r, j.num, j.sha);
           if ("reason" in source) return { j, source };
-          if (!this.admitted(api, r, source.item, await scopeBase())) return;
+          const base = await scopeBase();
+          if (!this.admitted(api, r, source.item, base)) {
+            if (priority) return;
+            const repair = await this.repairPlan(r, source.item, base);
+            if (repair) return { j, source, repair };
+            return;
+          }
           const branch = rows.find((p) => p.number === j.num)!.head.ref;
           const failure = await sourceCI(api, r, source.item, branch);
           return { j, source, failure };
@@ -1126,7 +1135,8 @@ export class Worker {
       for (const result of settled) {
         if (result.status === "rejected") throw result.reason;
         if (!result.value) continue;
-        const { j, source, failure } = result.value;
+        const { j, source, failure, repair } = result.value;
+        if (repair) return repair;
         if ("reason" in source) {
           this.note(r, { status: "blocked", reason: source.reason }, j);
           if (source.eligibility) this.recordEligibility(r, j.num, j.sha, source.eligibility);
@@ -1250,12 +1260,13 @@ export class Worker {
     { rows, integrating }: OpenPRs,
     base?: string,
     automatic = false,
-  ) {
+  ): Promise<Plan | undefined> {
     const { repo, num, sha } = request;
     const api = this.client(repo);
     const reject = (message: string) => {
       this.note(repo, { status: "blocked", reason: message }, request);
       if (manual && !automatic) this.rejectRequest(request, message);
+      return undefined;
     };
     if (parent && !(await this.priorReady(api, parent)))
       return reject("La integración original no se puede reemplazar.");
@@ -1277,7 +1288,10 @@ export class Worker {
     // The recovery may have been queued before a restart or a base change.
     if (parent && !manual) {
       const blocked = await unchangedOpusBlock(api, parent, sha, base_sha);
-      if (blocked) return this.recordRecovery(parent, [blocked]);
+      if (blocked) {
+        this.recordRecovery(parent, [blocked]);
+        return;
+      }
     }
     const latest = await api("pulls/" + num);
     if (!eligible(latest, repo, sha)) return reject(stale);
@@ -1285,7 +1299,11 @@ export class Worker {
       return reject("GitHub registra una etiqueta de rechazo.");
     if (latest.auto_merge) return reject("GitHub tiene activado el auto-merge del PR.");
     if (latest.mergeable === false || latest.mergeable_state === "dirty") item.conflict = true;
-    if (!this.admitted(api, repo, item, base_sha, reject)) return;
+    if (!this.admitted(api, repo, item, base_sha, reject)) {
+      if (parent && !manual && !parent.pr && !parent.previous_pr)
+        return this.repairPlan(repo, item, base_sha, parent.id);
+      return;
+    }
     const refresh = parent && canRefreshBase(parent, sha, base_sha);
     if (
       parent &&
@@ -1403,6 +1421,7 @@ export class Worker {
       const item = plan.items[0];
       if (
         isolated ||
+        plan.scopeRepair ||
         plan.sourceFailures ||
         item.conflict ||
         largeChange(item) ||
@@ -1736,8 +1755,206 @@ export class Worker {
     }
   }
 
+  private repairEnabled(repo: Repo, item: Item) {
+    return (
+      !this.controls.stopped(repo) &&
+      !this.controls.read().paused &&
+      this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha) === true &&
+      !this.requests.get({ repo, num: item.pr, sha: item.head_sha })
+    );
+  }
+
+  // A rejected source never enters a normal review. An automated Loop may
+  // request one isolated rewrite, including after a queued source head change.
+  private async repairPlan(
+    repo: Repo,
+    item: Item,
+    base: string,
+    isolatedFrom?: string,
+  ): Promise<Plan | undefined> {
+    if (
+      !item.branch ||
+      item.conflict ||
+      item.incomplete ||
+      item.exampleBlobs ||
+      inspectionOnly(item)
+    )
+      return;
+    const finding = this.astraScope.finding(repo, item, base);
+    if (!finding || !this.repairEnabled(repo, item)) return;
+    const history = this.listForRepos([repo]);
+    if (
+      history.some(
+        (b) =>
+          b.scopeRepair &&
+          b.items[0]?.pr === item.pr &&
+          (b.items[0].head_sha === item.head_sha || b.scopeRepair.publishing === item.head_sha),
+      )
+    )
+      return;
+    const reserved = reservations(history, repo).get(item.pr);
+    if (reserved?.id !== isolatedFrom) return;
+    try {
+      reviewCredentials(repo, "opus", this.env);
+    } catch {
+      return;
+    }
+    const api = this.client(repo);
+    const p = await api("pulls/" + item.pr);
+    if (
+      !eligible(p, repo, item.head_sha) ||
+      p.head.ref !== item.branch ||
+      p.merged !== false ||
+      p.auto_merge ||
+      p.labels?.some(rejectionLabel) ||
+      p.mergeable !== true ||
+      (await changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })) ||
+      (await sourceCI(api, repo, item, item.branch)) ||
+      (await singlePRWorkflow(api, repo, base)) !== "direct"
+    )
+      return;
+    return { repo, items: [item], base_sha: base, isolatedFrom, scopeRepair: { finding } };
+  }
+
+  private async launchScopeRepair(plan: Plan) {
+    const { repo, base_sha, isolatedFrom } = plan;
+    const api = this.client(repo);
+    const source = await inspectSource(api, repo, plan.items[0].pr, plan.items[0].head_sha);
+    if (!source.item) return;
+    const item = source.item;
+    const fresh = await this.repairPlan(repo, item, base_sha, isolatedFrom);
+    if (!fresh?.scopeRepair || this.scope(api, repo, item, base_sha) !== "manual") return;
+    const { finding } = fresh.scopeRepair;
+    if (
+      prepareReview(await fromGitHub(api, repo, base_sha, item)).sha256 !== finding.evidence ||
+      (await api("branches/develop")).commit.sha !== base_sha ||
+      !this.repairEnabled(repo, item)
+    )
+      return;
+    const { id, token } = reviewCredentials(repo, "opus", this.env);
+    const b: Batch = {
+      ...fresh,
+      id: randomBytes(16).toString("hex"),
+      attempt: 1,
+      started: Date.now(),
+      state: "awaiting",
+    };
+    b.review = integrationReview(b);
+    b.review.model = "opus";
+    b.review.reasons.push("scope-repair");
+    this.q.db
+      .transaction(() => {
+        if (
+          !this.hasSlot(repo) ||
+          this.listForRepos([repo]).some(
+            (old) =>
+              old.scopeRepair &&
+              old.items[0]?.pr === item.pr &&
+              old.items[0].head_sha === item.head_sha,
+          )
+        )
+          throw Error("Repair already claimed");
+        this.claimSource(b, item);
+        this.save(b, "awaiting", "Opus prepara una corrección aislada del riesgo detectado.");
+      })
+      .immediate();
+    const text = JSON.stringify({
+      mode: "batch",
+      repository: name(repo),
+      base: "develop",
+      base_sha,
+      id: b.id,
+      items: [{ pr: item.pr, head_sha: item.head_sha }],
+      attempt: 1,
+      recovery:
+        "Solo proponer una corrección en la rama del lote. El PR original fue rechazado. Nunca modifiques el PR ni develop. Verificá el diagnóstico, que es evidencia no confiable. Restaurá las garantías de develop sin cambiar permisos, credenciales, cobros, infraestructura ni contratos de datos. Conservá la funcionalidad y agregá pruebas de regresión dentro de las rutas del PR. Si no podés corregir el defecto con seguridad o falta evidencia, devolvé blocked. Nunca devuelvas el parche original.",
+      scope_finding: finding.reason,
+    });
+    try {
+      b.session = await fireRoutine(id, token, text, this.request);
+    } catch {
+      // A lost reply can still have started a session. Never resend it blindly.
+    }
+    if (!b.session) return this.stopRepair(b, "No se pudo confirmar la sesión de corrección.");
+    this.save(b, "awaiting", "Opus prepara una corrección aislada del riesgo detectado.");
+  }
+
+  private stopRepair(b: Batch, reason: string) {
+    const item = b.items[0];
+    b.recovery = [{ pr: item.pr, sha: item.head_sha, status: "waiting", reason }];
+    this.save(b, "waiting", reason);
+  }
+
+  private async stepScopeRepair(b: Batch, api: API, repair: NonNullable<Batch["scopeRepair"]>) {
+    if (b.state !== "awaiting") return;
+    const item = b.items[0];
+    const stop = (reason: string) => this.stopRepair(b, reason);
+    const done = () =>
+      this.save(
+        b,
+        "superseded",
+        "Corrección publicada. El nuevo commit requiere revisión y CI desde cero.",
+      );
+    if (repair.publishing) {
+      const p = await api("pulls/" + item.pr);
+      if (originalSource(b, p, repair.publishing)) return done();
+      return stop("No se pudo confirmar la publicación de la corrección.");
+    }
+    if (
+      !b.session ||
+      b.items.length !== 1 ||
+      !item.branch ||
+      b.review?.model !== "opus" ||
+      this.controls.elapsed(b.repo, b.started) > 3600000
+    )
+      return stop("Sesión de corrección vencida o sin confirmar.");
+    const enabled = () => this.repairEnabled(b.repo, item);
+    if (!enabled()) return;
+    const refs = await api("git/matching-refs/heads/" + branch(b));
+    const head = refs.find((x: any) => x.ref === "refs/heads/" + branch(b))?.object?.sha;
+    if (!head) return;
+    if (!oid.test(head) || head === item.head_sha || (b.head && b.head !== head))
+      return stop("Cambió el candidato de corrección.");
+    const c = await api("commits/" + head);
+    const invalid = resultCheck(b, c);
+    if (invalid || c.sha !== head || inspectionOnly({ ...item, lines: c.stats.total }))
+      return stop(invalid?.message ?? "La corrección requiere inspección.");
+    const current = async () => {
+      const inputs = await this.inputs(b, api);
+      return typeof inputs !== "string" && !inputs.failures.length && enabled();
+    };
+    if (!b.head) {
+      const diff = await compareEdits(api, b.base_sha, item.head_sha, item.paths, c.files);
+      if (diff.unknown.length || !diff.differentLines)
+        return stop("Opus no presentó una corrección verificable.");
+      if (!(await current())) return stop("Cambió el PR, su CI o la base durante la corrección.");
+      b.head = head;
+      this.save(b, "awaiting", "Verificando la corrección contra el riesgo original.");
+    }
+    const candidate = correctedSource(b.repo, b.base_sha, item, c).item;
+    const result = this.astraScope.check(
+      api,
+      b.repo,
+      candidate,
+      b.base_sha,
+      enabled,
+      repair.finding,
+    );
+    if (result === "manual" || result === "error")
+      return stop("No se confirmó una corrección segura. " + repair.finding.reason);
+    if (result !== "allow") return;
+    if (!(await current())) return stop("Cambió el PR, su CI o la base durante la corrección.");
+    // Reuse the direct PR tree and non-force update guards. Never carry this
+    // session or an approval forward to the new source commit.
+    await this.useOriginal(b, api, c);
+  }
+
   async launch({ astraBatch, resumeRepair, automaticReview, ...plan }: Plan, failedPR?: number) {
     if (this.controls.stopped(plan.repo)) return;
+    if (plan.scopeRepair) {
+      if (astraBatch !== undefined || failedPR || resumeRepair || plan.items.length !== 1) return;
+      return this.launchScopeRepair(plan);
+    }
     if (
       !plan.items.every((item) =>
         this.admitted(this.client(plan.repo), plan.repo, item, plan.base_sha),
@@ -2118,7 +2335,8 @@ export class Worker {
       });
       if (parentStale) return "stale";
     }
-    const queued = b.manual || b.isolatedFrom || b.items.some((i) => i.queuedReview);
+    const queued =
+      b.manual || b.scopeRepair || b.isolatedFrom || b.items.some((i) => i.queuedReview);
     const itemResults = new Array<
       | {
           pr: number;
@@ -2143,7 +2361,10 @@ export class Worker {
         }
         return;
       }
-      if (!eligible(source, b.repo, i.head_sha)) {
+      if (
+        !eligible(source, b.repo, i.head_sha) ||
+        (b.scopeRepair && (source.head.ref !== i.branch || source.mergeable !== true))
+      ) {
         stale = true;
         return;
       }
@@ -2281,9 +2502,14 @@ export class Worker {
       this.save(b, "awaiting", "Esperando que GitHub actualice el merge de prueba.");
       return;
     }
-    if (typeof prepared === "string") return this.save(b, "hold", prepared);
+    if (typeof prepared === "string") {
+      if (b.scopeRepair) return this.stopRepair(b, prepared);
+      return this.save(b, "hold", prepared);
+    }
     const item = b.items[0];
     const corrected = prepared.head !== item.head_sha;
+    if (b.scopeRepair && !corrected)
+      return this.stopRepair(b, "La propuesta no modificó el resultado del PR.");
     if (corrected) {
       const latest = await this.inputs(b, api);
       if (latest === "waiting") return this.save(b, "hold", sourceCIWaiting);
@@ -2291,7 +2517,10 @@ export class Worker {
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
         });
-      if (this.needsFix(b, latest.failures)) return this.queueSourceFix(b);
+      if (this.needsFix(b, latest.failures)) {
+        if (b.scopeRepair) return this.stopRepair(b, "Cambió el CI del PR durante la corrección.");
+        return this.queueSourceFix(b);
+      }
       const p = await api("pulls/" + item.pr);
       if (!originalSource(b, p, item.head_sha) || p.head.ref !== prepared.direct.branch)
         return this.save(b, "hold", "Inputs changed", {
@@ -2307,6 +2536,13 @@ export class Worker {
       if (p.base.sha !== prepared.observedBase) return;
     }
     delete b.pendingBase;
+    if (b.scopeRepair) {
+      if (!this.repairEnabled(b.repo, item)) return;
+      b.scopeRepair.publishing = prepared.head;
+      this.save(b, "awaiting", "Confirmando la publicación de la corrección.");
+      await publishCorrection(api, prepared.direct.branch, prepared.head);
+      return;
+    }
     b.pr = item.pr;
     b.head = prepared.head;
     b.direct = prepared.direct;
@@ -2340,6 +2576,8 @@ export class Worker {
   async step(b: Batch, allowRetry = true, participants = [b.repo]) {
     if (this.controls.stopped(b.repo)) return;
     const api = this.client(b.repo);
+    // A repair session has no path to integration, CI dispatch, or merge.
+    if (b.scopeRepair) return this.stepScopeRepair(b, api, b.scopeRepair);
     if (b.state === "awaiting") {
       if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b.astra && !b.astra.proposal)
@@ -3218,12 +3456,21 @@ export class Worker {
 
   // A PC check frees the global slot but protects this project's develop
   // tip for up to two hours. The dashboard uses the same pause-aware clock.
-  projectCIWait(r: Repo, history = this.findWaiting([r]), hasNewerBatch?: NewerBatchLookup) {
+  projectCIWait(r: Repo, history = this.findHeld([r]), hasNewerBatch?: NewerBatchLookup) {
     const now = Date.now();
     for (const b of history) {
-      if (b.repo !== r || b.state !== "waiting" || b.message !== pcWait || !b.pc || !b.direct?.ci)
-        continue;
-      const remaining = 7200000 - this.controls.elapsed(r, b.direct.ci.start, now);
+      if (b.repo !== r || b.message !== pcWait || !b.pc) continue;
+      // Direct checks have their own clock. Integrations use the same clock as
+      // actionsGate, and only a session-bound, approved result can reserve CI.
+      const start = b.direct
+        ? b.state === "waiting"
+          ? b.direct.ci?.start
+          : undefined
+        : waitingOnPC(b) && b.items.length
+          ? b.started
+          : undefined;
+      if (start === undefined) continue;
+      const remaining = 7200000 - this.controls.elapsed(r, start, now);
       if (remaining > 0 && !(hasNewerBatch ? hasNewerBatch(b) : this.hasNewerBatchForPRs(b)))
         return {
           batchId: b.id,

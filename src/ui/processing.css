@@ -264,6 +264,12 @@
 .processing-reason {
   color: var(--soft);
 }
+.pr-row .processing-reason {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+}
 .pr-review-inline {
   margin-top: 3px;
   flex-wrap: wrap;

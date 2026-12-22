@@ -242,6 +242,7 @@ const reviewReasons = {
   backend: "Código de backend",
   "ci-retry": "Reintento de CI",
   "source-ci-failure": "Falló el CI del PR de origen",
+  "scope-repair": "Corrección de un riesgo detectado en la revisión de alcance",
   "isolated-recovery": "Recuperación individual",
   "grouped-recovery": "Recuperación en lote",
   conflict: "Conflicto de merge",
@@ -711,7 +712,10 @@ const exclusionLabels = {
 };
 function exclusionSummary(e) {
   const primary = e.reasons?.[0];
-  const base = exclusionLabels[primary] || "Excluido de lotes";
+  const base =
+    primary === "astra-manual" && e.astraModel
+      ? "Revisión solicitada por " + e.astraModel
+      : exclusionLabels[primary] || "Excluido de lotes";
   let detail = "";
   if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
   else if (primary === "too-many-lines" && e.lines) detail = e.lines + " líneas";
@@ -725,7 +729,7 @@ function exclusionDetail(code, e) {
     return "No se pudo confirmar la evaluación de Astra por un error del proveedor. Podés reintentarla manualmente.";
   if (code === "astra-manual")
     return e.astraReason
-      ? "Astra solicitó revisión manual: " + e.astraReason
+      ? (e.astraModel ?? "Astra") + " solicitó revisión manual: " + e.astraReason
       : "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
   if (code === "restricted-paths") {
     return e.restricted > 1

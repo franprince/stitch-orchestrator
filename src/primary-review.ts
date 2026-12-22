@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { examplePath } from "./eligibility";
+import { examplePath, redactedExamplePatch } from "./eligibility";
 import { runCLI } from "./review-cli";
 import { defaults } from "./review-model";
 import { type Patch, route, type Source } from "./review-patch";
@@ -49,8 +49,7 @@ export function prepareReview(source: Source, attempt = 1, selector = defaults) 
     ...(examplePath(filename)
       ? {
           sha,
-          patch:
-            "Solo se agregan comentarios sobre límites numéricos. Sin cambios de configuración.",
+          patch: redactedExamplePatch(patch),
         }
       : { patch }),
     status,
