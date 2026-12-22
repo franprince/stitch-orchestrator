@@ -323,6 +323,7 @@ export function recoveryUsed(
 type ResolveBatchOptions = {
   concurrency?: number;
   base?: () => Promise<string>;
+  changedHeads?: ReadonlyMap<number, string>;
 };
 
 // Isolation and escalation add nothing if Opus already blocked this PR
@@ -358,9 +359,12 @@ async function assess(
   history: Batch[],
   pr: number,
   getBase: () => Promise<string>,
+  observed?: { previous: Resolution; head: string },
 ): Promise<Resolution> {
   const original = b.items.find((i) => i.pr === pr)!;
-  const source = await inspectSource(api, b.repo, pr);
+  const source = await inspectSource(api, b.repo, pr, observed?.head);
+  if (observed && (!source.item || source.item.head_sha === observed.previous.sha))
+    return observed.previous;
   if ("reason" in source) return { pr, status: source.status, reason: source.reason };
   const item = source.item;
   const sha = item.head_sha;
@@ -471,7 +475,14 @@ export async function resolveBatch(
   );
   return mapWithConcurrency(b.items, concurrency, async ({ pr }) => {
     const previous = b.recovery?.find((x) => x.pr === pr);
-    if (previous && ["sent", "skipped", "observing", "discarded"].includes(previous.status))
+    const head = options.changedHeads?.get(pr);
+    const observed =
+      previous?.status === "observing" && head && ready ? { previous, head } : undefined;
+    if (
+      previous &&
+      !observed &&
+      ["sent", "skipped", "observing", "discarded"].includes(previous.status)
+    )
       return previous;
     const next = newer.find((x) => x.repo === b.repo && x.items.some((i) => i.pr === pr));
     if (next)
@@ -487,6 +498,6 @@ export async function resolveBatch(
         status: "waiting" as const,
         reason: "La integración original no se puede reemplazar.",
       };
-    return assess(api, b, history, pr, getBase);
+    return assess(api, b, history, pr, getBase, observed);
   });
 }

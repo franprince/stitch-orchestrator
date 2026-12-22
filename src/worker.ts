@@ -84,7 +84,7 @@ import {
   reviewCredentials,
   type Selector,
 } from "./review-model";
-import { correctedSource, fromGitHub, type Patch } from "./review-patch";
+import { correctedSource, fromGitHub, oid, type Patch } from "./review-patch";
 import {
   blockedReview,
   classifyPR,
@@ -858,14 +858,47 @@ export class Worker {
     return Number.isInteger(raw) && raw > 0 ? raw : inspectConcurrency;
   }
 
+  // Only an exact failed scope request can release its own revision.
+  // Operator holds and unconfirmed operations survive new commits.
+  private changedScopeHeads(batch: Batch) {
+    const heads = new Map<number, string>();
+    if (
+      batch.pr ||
+      batch.previous_pr ||
+      recheckExisting(batch) ||
+      (batch.cloud && batch.cloud.phase !== "review") ||
+      (batch.astra &&
+        (batch.astra.interrupted || !batch.astra.proposal || batch.reviewVerdict !== "blocked"))
+    )
+      return heads;
+    for (const row of batch.recovery ?? []) {
+      if (row.status !== "observing" || !row.sha || !oid.test(row.sha)) continue;
+      const scopeFailure =
+        row.reason === "Astra requiere revisión manual del diff." ||
+        row.reason.startsWith("Astra requiere revisión manual del diff: ") ||
+        row.reason === "No se pudo confirmar la evaluación de Astra.";
+      if (!scopeFailure) continue;
+      const current = this.q.db
+        .query<{ sha: string }, [Repo, number, string, string, string]>(
+          `SELECT j.sha FROM jobs j JOIN review_requests r ON r.repo=j.repo AND r.num=j.num
+         WHERE j.repo=? AND j.num=? AND r.sha=? AND r.astraBatch=? AND r.error=?
+           AND j.active=1 AND j.draft=0 AND j.state='queued' AND j.sha!=r.sha`,
+        )
+        .get(batch.repo, row.pr, row.sha, batch.id, row.reason);
+      if (current && oid.test(current.sha) && !includesRevision(batch, row.pr, current.sha))
+        heads.set(row.pr, current.sha);
+    }
+    return heads;
+  }
+
   private async reconcileHolds(enabled: Repo[]) {
     const now = Date.now();
     const due = this.findHeld(enabled).filter(
       (b) =>
-        b.state !== "observing" &&
         b.items.length > 0 &&
         !this.controls.stopped(b.repo) &&
-        !(b.recoveryChecked && now - b.recoveryChecked < 5 * 60000),
+        !(b.recoveryChecked && now - b.recoveryChecked < 5 * 60000) &&
+        (b.state !== "observing" || this.changedScopeHeads(b).size > 0),
     );
     if (!due.length) return;
     const concurrency = this.reconcileConcurrency();
@@ -909,6 +942,7 @@ export class Worker {
       const rows = await resolveBatch(limitedClient(b.repo), b, history, {
         concurrency,
         base: () => baseFor(b.repo),
+        changedHeads: this.changedScopeHeads(b),
       });
       if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
     };

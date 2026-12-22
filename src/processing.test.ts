@@ -77,6 +77,45 @@ function fixture() {
   return { panel, worker, pr, sync, save, row, status };
 }
 
+test("a verified numeric example keeps its scope decision through a long project wait", async () => {
+  const { pr, sync, save, status, worker, row } = fixture();
+  const template = "web/.env.example";
+  const old = Date.now() - 600_000;
+  for (const [num, verdict] of [
+    [2, "backoff"],
+    [3, "allow"],
+    [4, "manual"],
+    [5, "allow"],
+    [6, "allow"],
+  ] as const) {
+    const id = sha(num);
+    worker.q.db.run("INSERT INTO astra_scope VALUES(?,?,?,?)", [id, verdict, old, "a".repeat(64)]);
+    worker.q.db.run("INSERT INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+      id,
+      repo,
+      num,
+      sha(num),
+      sha(42),
+      old,
+      "Astra",
+      "scope",
+    ]);
+  }
+  await sync([
+    pr(1),
+    pr(2, template),
+    pr(3, template),
+    pr(4, template),
+    pr(5, template, { headRefOid: sha(99) }),
+    pr(6, "web/.env"),
+    pr(7, template),
+  ]);
+  save(1, "checking");
+  expect(row(2).eligibility).toMatchObject({ status: "waiting", reason: "astra-backoff" });
+  for (const num of [2, 3]) expect(status(num)?.status).toBe("eligible");
+  for (const num of [4, 5, 6, 7]) expect(status(num)?.status).toBe("manual");
+});
+
 test("an approved result waiting for GitHub reports validation, not another review", async () => {
   const { pr, sync, save, status } = fixture();
   await sync([pr(23)]);
