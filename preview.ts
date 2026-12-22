@@ -122,7 +122,7 @@ function addPR(
       reviewed,
       codexReview: repo === ownRepo && num === 206 ? "CLEAN" : undefined,
       conflict,
-      scope: sourceScope(repo, 1, lines, [{ filename }]),
+      scope: sourceScope(1, lines, [{ filename }]),
       preliminary: classifyPR({
         paths: [filename],
         lines,
@@ -340,7 +340,7 @@ addPR(1, 402, now - 42 * minute, "OPEN", true, false, false, "develop", {
 });
 addPR(2, 403, now - 65 * minute, "OPEN", true, false, false, "develop", {
   status: "excluded",
-  reasons: ["renamed-files", "too-many-non-backend-lines"],
+  reasons: ["renamed-files"],
   files: 12,
   lines: 1480,
   renamed: 2,
@@ -584,6 +584,7 @@ const loops = new Loops(
   { repos: loopRepos },
 );
 panel.loops = loops;
+loops.wake = () => void loops.tick();
 await loops.tick();
 const csrf = crypto.randomUUID();
 const server = Bun.serve({
@@ -671,6 +672,10 @@ const server = Bun.serve({
         );
       }
       if (pathname === "/dashboard/loops") {
+        if (form.get("action") === "sync") {
+          const status = loops.requestSync();
+          return Response.json({ result: status, status, csrf, board: loops.view() });
+        }
         const result = loops.change(form);
         if (result === "invalid" || result === "stale") return new Response(null, { status: 409 });
         await loops.tick();
@@ -776,7 +781,7 @@ const server = Bun.serve({
       const repo = q.get("repo") ?? "";
       const rawNum = q.get("num") ?? "";
       const detail =
-        repos.includes(repo as Repo) && /^[1-9]\d*$/.test(rawNum)
+        loopRepos.includes(repo) && /^[1-9]\d*$/.test(rawNum)
           ? panel.prDetail(repo, Number(rawNum))
           : null;
       return Response.json(detail, { status: detail ? 200 : 404 });

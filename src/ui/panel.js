@@ -34,10 +34,8 @@ function externalLink(href, ...content) {
   return a;
 }
 function githubLink(repo, path, className, ...content) {
-  const a = el("a", className, ...content);
-  a.href = githubBase(repo) + path;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
+  const a = externalLink(githubBase(repo) + path, ...content);
+  a.className = className;
   return a;
 }
 function safeGitHubUrl(repo, url) {
@@ -69,7 +67,62 @@ const localDate = new Intl.DateTimeFormat("es-AR", {
   dateStyle: "medium",
   timeStyle: "short",
 });
+const localTime = new Intl.DateTimeFormat("es-AR", {
+  timeZone,
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
 const date = (stamp) => (stamp ? localDate.format(new Date(stamp)) : "Sin registro");
+const timeOfDay = (stamp) => (stamp ? localTime.format(new Date(stamp)) : "");
+function githubRestRetryAt() {
+  return data.githubRetryAt > Date.now() ? data.githubRetryAt : 0;
+}
+function syncGithubRetryAt(retryAt) {
+  if (typeof retryAt === "number" && retryAt > (data.githubRetryAt || 0)) {
+    data.githubRetryAt = retryAt;
+    showStatus();
+  }
+}
+function githubRateLimitMessage(retryAt, detail) {
+  const effective = retryAt > 0 ? retryAt : githubRestRetryAt();
+  const until = effective > 0 ? "hasta las " + timeOfDay(effective) : "temporalmente";
+  return (
+    "GitHub limitó las consultas REST " +
+    until +
+    ". " +
+    (detail ? detail + " " : "") +
+    "Intentá de nuevo tras el reinicio."
+  );
+}
+function githubRestCallout(retryAt, bodyText) {
+  const box = div(
+    "github-limit-callout",
+    el(
+      "p",
+      "github-limit-title",
+      "Límite de consultas REST de GitHub activo hasta las " + timeOfDay(retryAt),
+    ),
+    el(
+      "p",
+      "github-limit-body",
+      bodyText ||
+        "La sincronización GraphQL sigue activa, pero las revisiones automáticas y las acciones manuales de PR (merge, Codex y descarte) esperan el reinicio.",
+    ),
+  );
+  box.setAttribute("role", "status");
+  box.title = date(retryAt) + " · Buenos Aires";
+  return box;
+}
+function githubRestQueuedNote(retryAt) {
+  return el(
+    "p",
+    "orange",
+    "Podés encolar la acción ahora, pero la ejecución con GitHub REST esperará el reinicio de cuota a las " +
+      timeOfDay(retryAt) +
+      ".",
+  );
+}
 function ago(stamp) {
   const minutes = Math.max(0, Math.floor((Date.now() - new Date(stamp).getTime()) / 60000));
   if (minutes < 1) return "ahora";
@@ -414,6 +467,14 @@ function clearSearchTimer() {
   clearTimeout(searchTimer);
   searchTimer = null;
 }
+function abortPendingList() {
+  clearSearchTimer();
+  if (listAbort) {
+    listAbort.abort();
+    listAbort = null;
+  }
+  return ++listSeq;
+}
 
 function badge([label, color]) {
   return span("badge " + color, span("dot"), label);
@@ -643,9 +704,9 @@ function prState(r) {
 const exclusionLabels = {
   "restricted-paths": "Ruta protegida",
   "astra-manual": "Revisión solicitada por Astra",
+  "astra-error": "Error al consultar Astra",
   "too-many-files": "Más de 299 archivos",
   "too-many-lines": "Más de 2500 líneas",
-  "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
   "renamed-files": "Archivo renombrado",
 };
 function exclusionSummary(e) {
@@ -653,16 +714,19 @@ function exclusionSummary(e) {
   const base = exclusionLabels[primary] || "Excluido de lotes";
   let detail = "";
   if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
-  else if ((primary === "too-many-lines" || primary === "too-many-non-backend-lines") && e.lines)
-    detail = e.lines + " líneas";
+  else if (primary === "too-many-lines" && e.lines) detail = e.lines + " líneas";
   else if (primary === "restricted-paths" && e.restricted > 1) detail = e.restricted + " archivos";
   else if (primary === "renamed-files" && e.renamed > 1) detail = e.renamed + " archivos";
   const extra = e.reasons?.length > 1 ? "+" + (e.reasons.length - 1) + " más" : "";
   return [base, detail, extra].filter(Boolean).join(" · ");
 }
 function exclusionDetail(code, e) {
+  if (code === "astra-error")
+    return "No se pudo confirmar la evaluación de Astra por un error del proveedor. Podés reintentarla manualmente.";
   if (code === "astra-manual")
-    return "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
+    return e.astraReason
+      ? "Astra solicitó revisión manual: " + e.astraReason
+      : "Astra no confirmó que el cambio pueda procesarse automáticamente. Revisá el diff en GitHub.";
   if (code === "restricted-paths") {
     return e.restricted > 1
       ? "Modifica " + e.restricted + " rutas protegidas o no válidas."
@@ -677,11 +741,6 @@ function exclusionDetail(code, e) {
     return (
       "Supera el máximo de 2500 líneas modificadas" + (e.lines ? " (" + e.lines + " líneas)." : ".")
     );
-  if (code === "too-many-non-backend-lines")
-    return (
-      "Supera el máximo de 1250 líneas para cambios sin código de backend" +
-      (e.lines ? " (" + e.lines + " líneas)." : ".")
-    );
   if (code === "renamed-files") {
     return e.renamed > 1
       ? "Incluye " + e.renamed + " archivos renombrados, que no se agrupan automáticamente."
@@ -689,46 +748,65 @@ function exclusionDetail(code, e) {
   }
   return "No cumple las reglas de agrupación automática.";
 }
-function waitSummary(e) {
-  if (e.reason === "astra-pending") return "Astra está evaluando el diff";
-  if (e.reason === "astra-unavailable") return "Evaluación sin confirmar";
-  if (e.status === "eligible") return "Apto · próximo ciclo";
-  if (e.reason === "solo-wait") {
-    const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
-    return left > 0 ? "En espera · faltan " + left + " min" : "Listo para el próximo ciclo";
+const waitCopy = {
+  "astra-pending": {
+    summary: "Astra está evaluando el diff",
+    detail: "Astra evaluará el diff antes de la revisión configurada.",
+  },
+  "astra-unavailable": {
+    summary: "Evaluación sin confirmar",
+    detail: "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.",
+  },
+  integrating: {
+    summary: "Lote en integración",
+    detail:
+      "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.",
+  },
+  "file-overlap": {
+    summary: "Comparte archivos con otro PR",
+    detail:
+      "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.",
+  },
+  "batch-capacity": {
+    summary: "Sin espacio en el lote actual",
+    detail:
+      "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.",
+  },
+  reserved: {
+    summary: "En recuperación de lote previo",
+    detail: "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.",
+  },
+  "incomplete-files": {
+    summary: "Archivos pendientes de validar",
+    detail:
+      "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.",
+  },
+};
+function waitInfo(e) {
+  if (e.reason === "astra-pending" || e.reason === "astra-unavailable") return waitCopy[e.reason];
+  if (e.status === "eligible") {
+    return {
+      summary: "Apto · próximo ciclo",
+      detail: "Este PR es apto para agrupación automática. " + batchRule(),
+    };
   }
-  if (e.reason === "integrating") return "Lote en integración";
-  if (e.reason === "file-overlap") return "Comparte archivos con otro PR";
-  if (e.reason === "batch-capacity") return "Sin espacio en el lote actual";
-  if (e.reason === "reserved") return "En recuperación de lote previo";
-  if (e.reason === "incomplete-files") return "Archivos pendientes de validar";
-  return "En espera";
-}
-function waitDetail(e) {
-  if (e.reason === "astra-pending")
-    return "Astra evaluará el diff antes de la revisión configurada.";
-  if (e.reason === "astra-unavailable")
-    return "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.";
-  if (e.status === "eligible") return "Este PR es apto para agrupación automática. " + batchRule();
   if (e.reason === "solo-wait") {
     const left = e.until ? Math.ceil((e.until - Date.now()) / 60000) : 0;
     return left > 0
-      ? "Este PR es apto para agrupación. Está en espera (faltan " +
-          left +
-          " min) por si aparece otro PR compatible antes de revisarlo solo."
-      : "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.";
+      ? {
+          summary: "En espera · faltan " + left + " min",
+          detail:
+            "Este PR es apto para agrupación. Está en espera (faltan " +
+            left +
+            " min) por si aparece otro PR compatible antes de revisarlo solo.",
+        }
+      : {
+          summary: "Listo para el próximo ciclo",
+          detail: "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.",
+        };
   }
-  if (e.reason === "integrating")
-    return "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.";
-  if (e.reason === "file-overlap")
-    return "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.";
-  if (e.reason === "batch-capacity")
-    return "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.";
-  if (e.reason === "reserved")
-    return "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.";
-  if (e.reason === "incomplete-files")
-    return "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.";
-  return batchRule();
+  if (Object.hasOwn(waitCopy, e.reason)) return waitCopy[e.reason];
+  return { summary: "En espera", detail: batchRule() };
 }
 function eligibilityKind(r) {
   if (
@@ -747,27 +825,31 @@ function eligibilityKind(r) {
 }
 function reason(r) {
   if (r.integrated) return span("muted", "En " + r.base);
-  if (outsideWorker(r.repo)) return span("muted", r.loopPR ? "Merge automático" : "Merge manual");
+  if (outsideWorker(r.repo))
+    return span("muted", r.loopPR && !r.loopManual ? "Merge automático" : "Merge manual");
   if (r.base !== "develop") return span("muted", "Destino " + r.base);
   if (r.draft) return span("muted", "Borrador");
   if (!data.batchRepos.includes(r.repo)) return span("muted", "Lotes desactivados");
   if (r.state !== "OPEN") return span("muted", "Sin asociación");
   if (r.eligibility?.status === "excluded") {
+    const providerError =
+      r.eligibility.reasons.length === 1 && r.eligibility.reasons[0] === "astra-error";
     const cell = div(
       "eligibility-cell",
-      badge(["Revisión manual", "orange"]),
+      badge(providerError ? ["Error de Astra", "pink"] : ["Revisión manual", "orange"]),
       span("eligibility-note", exclusionSummary(r.eligibility)),
     );
     cell.title = r.eligibility.reasons.map((c) => exclusionDetail(c, r.eligibility)).join(" ");
     return cell;
   }
   if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
+    const wait = waitInfo(r.eligibility);
     const cell = div(
       "eligibility-cell",
       badge(["Esperando lote", "blue"]),
-      span("eligibility-note", waitSummary(r.eligibility)),
+      span("eligibility-note", wait.summary),
     );
-    cell.title = waitDetail(r.eligibility);
+    cell.title = wait.detail;
     return cell;
   }
   return span("muted", "Sin lote");
@@ -1275,16 +1357,8 @@ function renderListPage(groups, result, filtered, unassigned) {
       } finally {
         pendingDetailReturnFocus = null;
         if (seq === committedListSeq) unblockBtn.disabled = false;
-        if (
-          !opened &&
-          returnFocus &&
-          !document.querySelector("dialog[open]") &&
-          (!document.activeElement ||
-            document.activeElement === document.body ||
-            document.activeElement === document.documentElement ||
-            document.activeElement === unblockBtn)
-        ) {
-          restoreFocusTarget(returnFocus, { force: true });
+        if (!opened) {
+          restoreFocusIfUnfocused(returnFocus, { activeElement: unblockBtn, force: true });
         }
       }
     };
@@ -1373,24 +1447,6 @@ async function fetchListPage(url, signal, options) {
   return result;
 }
 let pendingListState = null;
-function applyListState(state) {
-  if (state.hash !== location.hash)
-    history.replaceState(null, "", "/dashboard" + location.search + state.hash);
-  page = state.page;
-  listPages = state.pages;
-  loose = state.loose;
-  category = state.category;
-  processingFilter = state.processingFilter;
-  const repoEl = $("repo");
-  if (repoEl.value !== state.repo) {
-    repoEl.value = state.repo;
-    $("repo-label").textContent = state.repo || "Todos los proyectos";
-  }
-  $("search").value = state.search;
-  $("order").value = state.order;
-  for (const id of filterKeys) $(id).value = state.filters[id] || "";
-  updatePressed();
-}
 function syncListToolbar(groups, integrated, unassigned) {
   const search = $("search");
   const order = $("order");
@@ -1503,12 +1559,7 @@ async function displayList(prefetched) {
       ? prefetched.data
       : undefined;
 
-  clearSearchTimer();
-  if (listAbort) {
-    listAbort.abort();
-    listAbort = null;
-  }
-  const seq = ++listSeq;
+  const seq = abortPendingList();
   const listEl = $("list");
   if (validPrefetched) {
     listEl.removeAttribute("aria-busy");
@@ -1549,23 +1600,15 @@ async function displayList(prefetched) {
   } catch (err) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     if (attemptedState.hash !== location.hash) return;
+    const keepRows = committedListState?.hash === attemptedState.hash;
     const retry = () => {
-      if (seq !== listSeq || location.hash !== (committedListState ?? attemptedState).hash) return;
-      applyListState(attemptedState);
-      display();
+      if (seq !== listSeq || location.hash !== attemptedState.hash) return;
+      page = attemptedState.page;
+      void displayList();
     };
-    if (committedListState) {
-      applyListState(committedListState);
-      if (
-        committedListState.repo !== attemptedState.repo ||
-        committedListState.hash !== attemptedState.hash
-      )
-        display(undefined, true);
-      syncListToolbar(
-        overview() && !loose,
-        location.hash === integratedHash,
-        currentSummary().unassigned,
-      );
+    if (keepRows) {
+      page = committedListState.page;
+      listPages = committedListState.pages;
       unblockBtn.hidden = committedListState.unblockHidden;
       prevBtn.disabled = page === 0;
       nextBtn.disabled = page + 1 >= listPages;
@@ -1579,7 +1622,7 @@ async function displayList(prefetched) {
     }
     unblockBtn.disabled = false;
     notice(
-      committedListState
+      keepRows
         ? "No se pudo actualizar la lista. Se muestran los últimos datos disponibles."
         : "No se pudo cargar la lista.",
       true,
@@ -1596,6 +1639,7 @@ let releaseNotesController = null;
 let detailDialog = 0;
 let detailReturnFocus = null;
 let pendingDetailReturnFocus = null;
+let detailBeforeClose = null;
 function abortReleaseNotes() {
   releaseNotesController?.abort();
   releaseNotesController = null;
@@ -1663,6 +1707,17 @@ function restoreFocusTarget(target, { root = document, force = false } = {}) {
   }
   return false;
 }
+function restoreFocusIfUnfocused(target, { activeElement = null, force = false } = {}) {
+  if (!target || document.querySelector("dialog[open]")) return false;
+  const active = document.activeElement;
+  const canRestore =
+    !active ||
+    active === document.body ||
+    active === document.documentElement ||
+    (activeElement ? active === activeElement : !active.isConnected);
+  if (!canRestore) return false;
+  return restoreFocusTarget(target, force ? { force: true } : undefined);
+}
 function restoreDetailFocus() {
   const target = detailReturnFocus;
   detailReturnFocus = null;
@@ -1676,8 +1731,12 @@ function openHelp() {
   guide.tabIndex = -1;
   guide.focus({ preventScroll: true });
 }
+function setDetailBeforeClose(fn) {
+  detailBeforeClose = typeof fn === "function" ? fn : null;
+}
 function showDetail(title, ...content) {
   detailDialog++;
+  setDetailBeforeClose(null);
   abortReleaseNotes();
   if (!$("detail").open) {
     detailReturnFocus = pendingDetailReturnFocus || captureFocusTarget(document.activeElement);
@@ -2160,6 +2219,7 @@ function createModalMutation(options = {}) {
     actions: defaultActions = null,
     closeButton: defaultClose = null,
     submitButton: defaultSubmit = null,
+    onLock = null,
     closeDialog = () => {
       if ($("detail")?.open) $("detail").close();
     },
@@ -2171,6 +2231,7 @@ function createModalMutation(options = {}) {
   const initialCloseText = defaultClose?.textContent ?? "";
   const initialCloseLabel = defaultClose?.getAttribute?.("aria-label") ?? null;
   let state = "idle";
+  let locked = false;
   let refreshBtn = null;
   const status = div("modal-status flex");
   status.setAttribute("role", "status");
@@ -2215,6 +2276,7 @@ function createModalMutation(options = {}) {
 
   function setIdle(error = "") {
     state = "idle";
+    locked = false;
     clearRefresh();
     status.replaceChildren();
     alert.textContent = error;
@@ -2224,6 +2286,7 @@ function createModalMutation(options = {}) {
 
   function setStatus(message = "") {
     state = "idle";
+    locked = false;
     clearRefresh();
     alert.textContent = "";
     if (message) status.replaceChildren(message);
@@ -2234,6 +2297,7 @@ function createModalMutation(options = {}) {
 
   function setSubmitting(message) {
     state = "submitting";
+    locked = false;
     clearRefresh();
     alert.textContent = "";
     status.replaceChildren(span("spinner"), span("", message));
@@ -2246,6 +2310,7 @@ function createModalMutation(options = {}) {
     const keepSubmit = Boolean(opts.keepSubmit);
     const showRefresh = opts.showRefresh !== false;
     state = "stale";
+    locked = !keepSubmit;
     status.replaceChildren();
     alert.textContent = message;
     setCloseLabel(closeBtn);
@@ -2257,6 +2322,7 @@ function createModalMutation(options = {}) {
         submitBtn.hidden = true;
       }
     }
+    if (locked) onLock?.();
     if (showRefresh) ensureRefresh(actions, !keepSubmit);
   }
 
@@ -2267,6 +2333,7 @@ function createModalMutation(options = {}) {
     const recoverable = Boolean(opts.recoverable);
     const showRefresh = opts.showRefresh ?? !recoverable;
     state = "error";
+    locked = !recoverable;
     status.replaceChildren();
     alert.textContent = message;
     if (recoverable) {
@@ -2283,6 +2350,7 @@ function createModalMutation(options = {}) {
         submitBtn.disabled = true;
         submitBtn.hidden = true;
       }
+      onLock?.();
       if (showRefresh) ensureRefresh(actions, true);
       else clearRefresh();
     }
@@ -2294,6 +2362,7 @@ function createModalMutation(options = {}) {
     alert,
     controls: [defaultClose, defaultSubmit].filter(Boolean),
     getState: () => state,
+    isLocked: () => locked,
     setIdle,
     setStatus,
     setSubmitting,
@@ -2301,18 +2370,29 @@ function createModalMutation(options = {}) {
     setError,
   };
 }
+function wirePrDialogTrigger(control, prefix, r) {
+  control.setAttribute("aria-haspopup", "dialog");
+  control.dataset.focusKey = prefix + ":" + r.repo + "#" + r.num;
+  control.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
+  return control;
+}
+function createDetachedNotifier(node, prefix) {
+  return (message) => {
+    if (!node.isConnected || !$("detail").open) notice(prefix + " · " + message, true);
+  };
+}
 function mergeAction(r) {
-  const action = button(
-    "btn merge-action",
-    "Mergear " + r.repo + " #" + r.num,
-    () => confirmMerge(r),
-    icon("merge"),
-    "Mergear",
+  return wirePrDialogTrigger(
+    button(
+      "btn merge-action",
+      "Mergear " + r.repo + " #" + r.num,
+      () => confirmMerge(r),
+      icon("merge"),
+      "Mergear",
+    ),
+    "merge",
+    r,
   );
-  action.setAttribute("aria-haspopup", "dialog");
-  action.dataset.focusKey = "merge:" + r.repo + "#" + r.num;
-  action.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
-  return action;
 }
 function confirmMerge(r) {
   const pr = r.repo + " #" + r.num;
@@ -2333,9 +2413,7 @@ function confirmMerge(r) {
         unknown:
           "GitHub no confirmó el resultado. Revisá Integrados tras la próxima sincronización antes de volver a intentarlo.",
       };
-      const notifyDetached = (message) => {
-        if (!submit.isConnected || !$("detail").open) notice(pr + " · " + message, true);
-      };
+      const notifyDetached = createDetachedNotifier(submit, pr);
       try {
         const res = await postForm(
           "/dashboard/orchestrator-merge",
@@ -2348,8 +2426,15 @@ function confirmMerge(r) {
           notifyDetached(errors.stale);
           return;
         }
-        const { result, commit } = res.data;
+        const { result, commit, retryAt } = res.data;
         if (result !== "merged") {
+          if (result === "rate_limited") {
+            syncGithubRetryAt(retryAt);
+            const message = githubRateLimitMessage(retryAt, "No se envió el merge.");
+            mutation.setError(message, { recoverable: true });
+            notifyDetached(message);
+            return;
+          }
           const message = errors[result] || errors.unknown;
           if (result === "unavailable") {
             mutation.setError(message, { recoverable: true });
@@ -2394,6 +2479,7 @@ function confirmMerge(r) {
     closeButton: cancel,
     submitButton: submit,
   });
+  const retryAt = githubRestRetryAt();
   showDetail(
     "Mergear en develop",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
@@ -2402,6 +2488,14 @@ function confirmMerge(r) {
       ["Codex", codexStates[r.codexReview]],
       ["Destino", r.base],
     ),
+    ...(retryAt > 0
+      ? [
+          githubRestCallout(
+            retryAt,
+            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+          ),
+        ]
+      : []),
     el(
       "p",
       "",
@@ -2420,16 +2514,17 @@ function reviewAction(r) {
   if (status === "paused") return span("review-action muted", icon("pause"), "Revisiones en pausa");
   const label =
     kind === "codex" ? "Pedir a Codex" : error ? "Reintentar revisión" : "Nueva revisión";
-  const action = button(
-    "text-link review-action",
-    label + " de " + r.repo + " #" + r.num,
-    () => confirmReview(r),
-    icon("refresh"),
-    label,
+  const action = wirePrDialogTrigger(
+    button(
+      "text-link review-action",
+      label + " de " + r.repo + " #" + r.num,
+      () => confirmReview(r),
+      icon("refresh"),
+      label,
+    ),
+    "review",
+    r,
   );
-  action.setAttribute("aria-haspopup", "dialog");
-  action.dataset.focusKey = "review:" + r.repo + "#" + r.num;
-  action.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
   if (error) action.title = error;
   return action;
 }
@@ -2444,9 +2539,7 @@ function confirmReview(r) {
     async () => {
       send.disabled = cancel.disabled = true;
       mutation.setSubmitting(codex ? "Enviando solicitud a Codex…" : "Encolando revisión…");
-      const notifyDetached = (message) => {
-        if (!send.isConnected || !$("detail").open) notice(pr + " · " + message, true);
-      };
+      const notifyDetached = createDetachedNotifier(send, pr);
       try {
         const res = await postForm(
           codex ? "/dashboard/codex-review" : "/dashboard/review",
@@ -2461,7 +2554,14 @@ function confirmReview(r) {
           notifyDetached(message);
           return;
         }
-        const { csrf, result, commentId } = res.data;
+        const { csrf, result, commentId, retryAt } = res.data;
+        if (result === "rate_limited") {
+          syncGithubRetryAt(retryAt);
+          const message = githubRateLimitMessage(retryAt, "No se publicó ningún comentario.");
+          mutation.setError(message, { recoverable: true });
+          notifyDetached(message);
+          return;
+        }
         if (result === "refused" || result === "unavailable") {
           const message =
             result === "refused"
@@ -2512,10 +2612,19 @@ function confirmReview(r) {
     closeButton: cancel,
     submitButton: send,
   });
+  const retryAt = githubRestRetryAt();
   showDetail(
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
+    ...(retryAt > 0 && codex
+      ? [
+          githubRestCallout(
+            retryAt,
+            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+          ),
+        ]
+      : []),
     ...(r.reviewAction.previous
       ? [
           el(
@@ -2533,6 +2642,7 @@ function confirmReview(r) {
         ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
         : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
     ),
+    ...(retryAt > 0 && !codex ? [githubRestQueuedNote(retryAt)] : []),
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)
       ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")]
       : []),
@@ -2540,12 +2650,79 @@ function confirmReview(r) {
     actions,
   );
 }
+function retryScopeAction(r) {
+  const feedback = el("p", "muted");
+  feedback.setAttribute("role", "alert");
+  feedback.hidden = true;
+  const label = "Reintentar evaluación de Astra";
+  const btn = button(
+    "btn",
+    label + " de " + r.repo + " #" + r.num,
+    async () => {
+      btn.disabled = true;
+      btn.textContent = "Reintentando…";
+      feedback.hidden = true;
+      feedback.textContent = "";
+      try {
+        const res = await postForm(
+          "/dashboard/retry-scope",
+          { repo: r.repo, pr: r.num, sha: r.sha },
+          { timeoutMs: 15000, staleStatuses: [400, 409] },
+        );
+        if (res.reloaded) return;
+        if (res.stale) {
+          feedback.textContent =
+            "Cambió el estado del PR o la evaluación. Actualizá el panel para ver el estado actual.";
+          feedback.hidden = false;
+          btn.textContent = label;
+          btn.disabled = false;
+          return;
+        }
+        const nextEligibility = { status: "waiting", source: "worker", reason: "astra-pending" };
+        if (r.eligibility?.status === "excluded" && r.eligibility.reasons?.includes("astra-error"))
+          r.eligibility = nextEligibility;
+        const cached = data.rows?.find(
+          (x) => x.repo === r.repo && x.num === r.num && x.sha === r.sha,
+        );
+        if (
+          cached?.eligibility?.status === "excluded" &&
+          cached.eligibility.reasons?.includes("astra-error")
+        )
+          cached.eligibility = nextEligibility;
+        if (btn.isConnected) $("detail").close();
+        display();
+        void refresh();
+        notice(
+          "Evaluación de Astra reencolada para " +
+            r.repo +
+            " #" +
+            r.num +
+            ". El worker volverá a comprobar este commit.",
+        );
+      } catch {
+        feedback.textContent =
+          "Sin confirmación. Actualizá el panel antes de volver a reintentar la evaluación.";
+        feedback.hidden = false;
+        btn.textContent = label;
+        btn.disabled = false;
+      }
+    },
+    icon("refresh"),
+    label,
+  );
+  btn.dataset.focusKey = "retry-scope:" + r.repo + "#" + r.num;
+  return div("scope-retry", btn, feedback);
+}
 function renderPRDetail(detail) {
   const r = detail.pr;
   const batch = detail.batch;
   const item = itemFor(batch, r);
   const kind = eligibilityKind(r);
   const detailInfo = item?.classification ?? r.preliminary;
+  const providerErrorOnly =
+    r.eligibility?.status === "excluded" &&
+    r.eligibility.reasons.length === 1 &&
+    r.eligibility.reasons[0] === "astra-error";
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
@@ -2557,9 +2734,11 @@ function renderPRDetail(detail) {
             [
               "Elegibilidad",
               badge(
-                r.eligibility.status === "excluded"
-                  ? ["Revisión manual", "orange"]
-                  : ["Esperando lote", "blue"],
+                providerErrorOnly
+                  ? ["Error de Astra", "pink"]
+                  : r.eligibility.status === "excluded"
+                    ? ["Revisión manual", "orange"]
+                    : ["Esperando lote", "blue"],
               ),
             ],
           ]
@@ -2590,9 +2769,11 @@ function renderPRDetail(detail) {
     const label =
       decision.verdict === "allow"
         ? "Admite revisión"
-        : decision.verdict === "uncertain"
-          ? "Sin conclusión"
-          : "Revisión manual";
+        : decision.verdict === "error"
+          ? "Error del proveedor"
+          : decision.verdict === "uncertain"
+            ? "Sin conclusión"
+            : "Revisión manual";
     content.push(
       el("h3", "", "Última evaluación del alcance"),
       el(
@@ -2609,6 +2790,13 @@ function renderPRDetail(detail) {
       el("p", "", decision.reason),
     );
   }
+  const canRetryScope =
+    r.state === "OPEN" &&
+    decision?.verdict !== "manual" &&
+    decision?.verdict !== "allow" &&
+    (decision?.verdict === "error" ||
+      (r.eligibility?.status === "excluded" && r.eligibility.reasons.includes("astra-error")));
+  if (canRetryScope) content.push(retryScopeAction(r));
   if (r.conflictFix) content.push(conflictAction(r));
   if (r.resolution) content.push(resolutionAction(r));
   if (canShowReviewAction(r)) content.push(reviewAction(r));
@@ -2623,7 +2811,7 @@ function renderPRDetail(detail) {
         el(
           "p",
           "",
-          r.loopPR
+          r.loopPR && !r.loopManual
             ? "El worker verifica la revisión y los dos controles de CI para este commit antes de integrar en develop."
             : "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
         ),
@@ -2679,7 +2867,9 @@ function renderPRDetail(detail) {
         ),
       );
     } else if (r.eligibility?.status === "waiting" || r.eligibility?.status === "eligible") {
-      content.push(el("p", "", "No hay lote asociado a este SHA. " + waitDetail(r.eligibility)));
+      content.push(
+        el("p", "", "No hay lote asociado a este SHA. " + waitInfo(r.eligibility).detail),
+      );
     } else if (!r.processing || r.processing.status === "eligible") {
       content.push(el("p", "", "No hay lote asociado a este SHA. " + batchRule()));
     }
@@ -2708,7 +2898,13 @@ async function prDetail(r) {
     "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
     renderPRDetail,
     () => {
-      renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+      if (r.sha) renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+      else
+        showDetail(
+          r.repo + " #" + r.num,
+          el("p", "", "No se pudo cargar el detalle del PR."),
+          link(r.repo, r.num, "Ver #" + r.num + " en GitHub", icon("external")),
+        );
     },
   );
 }
@@ -3002,15 +3198,22 @@ function pauseControls() {
       })
     : null;
   const actions = div("pause-feedback-actions flex");
-  const mutation = createModalMutation({ actions });
-  form._modalMutation = mutation;
-  form.append(action);
-  if (limitInput) form.append(limitInput);
-  form.append(mutation.feedback, actions);
+  const actionButtons = [];
   const closeConfirmations = () => {
     for (const box of form.querySelectorAll(".pause-confirm")) box.hidden = true;
     for (const btn of form.querySelectorAll(".pause-trigger")) btn.hidden = false;
   };
+  const mutation = createModalMutation({
+    actions,
+    onLock: () => {
+      closeConfirmations();
+      for (const btn of actionButtons) btn.disabled = true;
+    },
+  });
+  form._modalMutation = mutation;
+  form.append(action);
+  if (limitInput) form.append(limitInput);
+  form.append(mutation.feedback, actions);
   const appendRow = ({
     title,
     paused,
@@ -3032,6 +3235,7 @@ function pauseControls() {
       submitProps(resume, "resume");
       if (disabled && resumeTitle) resume.title = resumeTitle;
       resume.setAttribute("aria-label", "Reanudar " + title);
+      actionButtons.push(resume);
       header.append(resume);
       row.append(header);
     } else {
@@ -3044,6 +3248,7 @@ function pauseControls() {
       const confirm = Object.assign(el("button", "btn warn", "Confirmar pausa"), {
         type: "submit",
       });
+      actionButtons.push(trigger, cancel, confirm);
       submitProps(confirm, "pause");
       confirm.setAttribute("aria-label", "Confirmar pausa de " + title);
       const confirmBox = div(
@@ -3111,6 +3316,7 @@ function pauseControls() {
   for (const repo of data.prRepos) appendRepoRow(repo);
   form.onsubmit = (event) => {
     event.preventDefault();
+    if (mutation.isLocked()) return;
     const submitter = event.submitter;
     if (!submitter) return;
     if (submitter.dataset.action === "pause" || submitter.dataset.action === "resume") {
@@ -3353,6 +3559,7 @@ function reviewControls() {
   form.append(quota, div("modal-footer", mutation.feedback, actions));
   form.onsubmit = (event) => {
     event.preventDefault();
+    if (mutation.isLocked()) return;
     if (typeof form.checkValidity === "function" && !form.checkValidity()) {
       const invalid = firstInvalidControl(form);
       if (invalid) {
@@ -3433,9 +3640,13 @@ function healthDetail(options = {}) {
       : [];
   const onboarding = onboardingEntries();
   const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
-  const alert = onboarding.some(([, info]) => info.error);
+  const retryAt = githubRestRetryAt();
+  const alert = onboarding.some(([, info]) => info.error) || retryAt > 0;
+  const workerLabel = $("worker-label").textContent;
+  const workerValue =
+    retryAt > 0 && workerLabel === "Límite de GitHub" ? span("orange", workerLabel) : workerLabel;
   const statusPanel = [
-    fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
     ...(data.selectors?.length
       ? [
           div(
@@ -3464,11 +3675,12 @@ function healthDetail(options = {}) {
         ]
       : []),
     el("h3", "", "Sincronización con GitHub"),
+    ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
     syncStatusList(),
     el(
       "p",
       "",
-      "Los PRs se sincronizan cada cinco minutos. Este panel consulta los datos guardados cada minuto.",
+      "El panel consulta los PRs cada minuto con Loops habilitado y cada cinco minutos en los demás casos.",
     ),
   ];
   const limitsPanel = data.quota
@@ -3508,7 +3720,7 @@ function healthDetail(options = {}) {
       ? tab
       : activeTab && tabs.some((entry) => entry.id === activeTab)
         ? activeTab
-        : !data.worker.healthy || hasSyncError
+        : !data.worker.healthy || hasSyncError || retryAt > 0
           ? "status"
           : data.stopped?.length || data.quota?.paused
             ? "pause"
@@ -3543,7 +3755,7 @@ function healthDetail(options = {}) {
     btn.setAttribute("aria-controls", "service-panel-" + entry.id);
     if (entry.alert) {
       const dot = span("tab-dot");
-      dot.setAttribute("aria-label", "Alerta de alta");
+      dot.setAttribute("aria-label", retryAt > 0 ? "Alerta activa" : "Alerta de alta");
       btn.append(dot);
     }
     btn.onclick = () => selectTab(entry.id);
@@ -3617,6 +3829,8 @@ function showStatus(repos = visibleRepos()) {
   ].join("\n");
   const { healthy, state, updated } = data.worker;
   const onboardingAlert = hasOnboardingAlert();
+  const retryAt = githubRestRetryAt();
+  const githubLimited = retryAt > 0;
   $("worker-label").textContent =
     state === "unconfigured"
       ? "Sin configuración"
@@ -3630,21 +3844,27 @@ function showStatus(repos = visibleRepos()) {
             ? "Pausa parcial"
             : data.quota?.paused
               ? "Revisiones en pausa"
-              : data.quota?.remaining === 0
-                ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
-                : onboardingAlert
-                  ? "Alerta de alta"
-                  : "Worker activo";
+              : githubLimited
+                ? "Límite de GitHub"
+                : data.quota?.remaining === 0
+                  ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+                  : onboardingAlert
+                    ? "Alerta de alta"
+                    : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
     "limited",
     state === "paused" ||
       !!data.stopped?.length ||
       !!data.quota?.paused ||
+      githubLimited ||
       data.quota?.remaining === 0 ||
       onboardingAlert,
   );
-  $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
+  $("worker").title =
+    "Límites y estado del servicio · Último ciclo · " +
+    date(updated) +
+    (githubLimited ? " · Límite REST de GitHub hasta las " + timeOfDay(retryAt) : "");
 }
 function display(prefetchedList, keepList = false) {
   $("batch-rule").textContent = batchRule();
@@ -3703,9 +3923,14 @@ function display(prefetchedList, keepList = false) {
 function clearNotice() {
   const box = $("notice");
   box.hidden = true;
+  box.classList.toggle("bad", false);
+  box.classList.toggle("info", false);
   if (box.firstElementChild) box.firstElementChild.textContent = "";
   box.querySelector(".notice-action")?.remove?.();
-  delete box.dataset.sync;
+  if (box.dataset) {
+    delete box.dataset.sync;
+    delete box.dataset.scope;
+  }
   const statusRegion = $("notice-status");
   const alertRegion = $("notice-alert");
   if (statusRegion) statusRegion.textContent = "";
@@ -3713,9 +3938,15 @@ function clearNotice() {
 }
 function notice(message, bad = false, action = null) {
   const box = $("notice");
+  const isInfo = bad === "info";
+  const isBad = !isInfo && Boolean(bad);
   box.hidden = false;
-  box.classList.toggle("bad", bad);
-  delete box.dataset.sync;
+  box.classList.toggle("bad", isBad);
+  box.classList.toggle("info", isInfo);
+  if (box.dataset) {
+    delete box.dataset.sync;
+    delete box.dataset.scope;
+  }
   box.firstElementChild.textContent = message;
   box.querySelector(".notice-action")?.remove();
   if (action) {
@@ -3724,8 +3955,8 @@ function notice(message, bad = false, action = null) {
   }
   const statusRegion = $("notice-status");
   const alertRegion = $("notice-alert");
-  const activeRegion = bad ? alertRegion : statusRegion;
-  const otherRegion = bad ? statusRegion : alertRegion;
+  const activeRegion = isBad ? alertRegion : statusRegion;
+  const otherRegion = isBad ? statusRegion : alertRegion;
   if (otherRegion) otherRegion.textContent = "";
   if (activeRegion) {
     if (activeRegion.textContent === message) {
@@ -3825,6 +4056,22 @@ async function submitMutation(form, submitter, kind) {
   const currentRelease = () => $("modal").open && releaseDialog === dialog;
   const currentDetail = () => inDetail && $("detail").open && detailDialog === detailRev;
   const currentModal = () => currentDetail() || (inModal && currentRelease());
+  const applySnapshot = (snapshot, etag) => {
+    if (kind === "worker") loopPanel.invalidate();
+    data = snapshot;
+    lastPayload = JSON.stringify(data);
+    dataEtag = etag;
+    updateCsrf(data.csrf);
+    syncFormCsrf(form, data.csrf);
+    display();
+  };
+  const dispatchModalError = (outcome, message) => {
+    if (outcome === "stale") {
+      modalMutation.setStale(message);
+    } else {
+      modalMutation.setError(message, { recoverable: true });
+    }
+  };
   let refreshedModal = false;
   form.dataset.busy = "1";
   const guard = guardControls(controls);
@@ -3868,13 +4115,7 @@ async function submitMutation(form, submitter, kind) {
         pendingRefresh = true;
         return;
       }
-      if (kind === "worker") loopPanel.invalidate();
-      data = fresh;
-      lastPayload = JSON.stringify(data);
-      dataEtag = snapRes.headers?.get?.("etag") || null;
-      updateCsrf(data.csrf);
-      syncFormCsrf(form, data.csrf);
-      display();
+      applySnapshot(fresh, snapRes.headers?.get?.("etag") || null);
       const message = "La sesión se actualizó. Revisá los valores y volvé a enviar.";
       if (currentModal() && modalMutation) {
         modalMutation.setError(message, { recoverable: true });
@@ -3894,15 +4135,7 @@ async function submitMutation(form, submitter, kind) {
     }
     if (result.outcome === "network_error" && result.status === 0) throw Error();
     const payload = result.data;
-    if (payload?.snapshot) {
-      if (kind === "worker") loopPanel.invalidate();
-      data = payload.snapshot;
-      lastPayload = JSON.stringify(data);
-      dataEtag = null;
-      updateCsrf(data.csrf);
-      syncFormCsrf(form, data.csrf);
-      display();
-    }
+    if (payload?.snapshot) applySnapshot(payload.snapshot, null);
     if (kind === "worker") {
       const feedback = workerFeedback(
         payload?.result,
@@ -3919,11 +4152,7 @@ async function submitMutation(form, submitter, kind) {
       }
       const message = feedback?.message || "No se pudieron guardar los cambios. Intentá de nuevo.";
       if (currentDetail() && modalMutation) {
-        if (result.outcome === "stale") {
-          modalMutation.setStale(message, { keepSubmit: true });
-        } else {
-          modalMutation.setError(message, { recoverable: true });
-        }
+        dispatchModalError(result.outcome, message);
       } else {
         notice(message, true);
         if (form.isConnected && $("detail").open)
@@ -3945,11 +4174,7 @@ async function submitMutation(form, submitter, kind) {
           : recoverFeedback(payload?.result, fallback);
       if (feedback) {
         if (!ok && currentDetail() && modalMutation) {
-          if (result.outcome === "stale") {
-            modalMutation.setStale(feedback.message, { keepSubmit: true });
-          } else {
-            modalMutation.setError(feedback.message, { recoverable: true });
-          }
+          dispatchModalError(result.outcome, feedback.message);
         } else {
           notice(feedback.message, feedback.bad);
         }
@@ -3968,11 +4193,7 @@ async function submitMutation(form, submitter, kind) {
       payload?.error ||
       "No se pudo crear la release. Intentá de nuevo.";
     if (currentModal() && modalMutation) {
-      if (result.outcome === "stale") {
-        modalMutation.setStale(message, { keepSubmit: true });
-      } else {
-        modalMutation.setError(message, { recoverable: true });
-      }
+      dispatchModalError(result.outcome, message);
     } else {
       notice(message, true);
     }
@@ -4000,6 +4221,7 @@ async function submitMutation(form, submitter, kind) {
     if (
       form.isConnected &&
       !refreshedModal &&
+      !modalMutation?.isLocked?.() &&
       (kind === "worker" || currentRelease() || currentDetail())
     ) {
       guard.release();
@@ -4010,16 +4232,29 @@ let lastPayload = JSON.stringify(data);
 let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
-async function refresh({ manual = false } = {}) {
-  if (refreshing || document.hidden) return;
+async function refresh({ manual = false, auto = false } = {}) {
+  if (document.hidden) return;
   if (document.querySelector("dialog[open]")) {
     pendingRefresh = true;
     return;
   }
   pendingRefresh = false;
+  // A slow or failed dashboard snapshot must not swallow a Loops refresh.
+  if (manual && location.hash === "#loops") {
+    await loopPanel.sync();
+    loopPanel.display();
+    return;
+  }
+  if (refreshing) return;
   const revision = mutationRevision;
   const csrf = data.csrf;
   refreshing = true;
+  const shouldLoadLoops = location.hash === "#loops" && !(auto && loopPanel.polling());
+  const loopRead = shouldLoadLoops
+    ? loopPanel.load().then((changed) => {
+        if (changed !== false) loopPanel.display();
+      })
+    : null;
   $("refresh").setAttribute("aria-busy", "true");
   try {
     const releases = location.hash === "#releases";
@@ -4068,11 +4303,7 @@ async function refresh({ manual = false } = {}) {
         lastListUrl = listUrl;
         lastListData = resolvedListData;
       }
-      showStatus();
-      if (location.hash === "#loops") {
-        await (manual ? loopPanel.sync() : loopPanel.load());
-        loopPanel.display();
-      }
+      if (location.hash !== "#loops") showStatus();
       if ($("notice").dataset.sync) clearNotice();
       return;
     }
@@ -4099,30 +4330,27 @@ async function refresh({ manual = false } = {}) {
       lastListPayload = null;
     }
     if (csrfChanged) updateCsrf(data.csrf);
-    if (location.hash === "#loops") await (manual ? loopPanel.sync() : loopPanel.load());
     display(prefetchedList);
     // A live update should not drop keyboard focus from a row or chart.
     if (focused && !focused.isConnected) {
-      if (
-        focusTarget &&
-        !document.querySelector("dialog[open]") &&
-        (!document.activeElement ||
-          document.activeElement === document.body ||
-          document.activeElement === document.documentElement ||
-          !document.activeElement.isConnected)
-      ) {
-        restoreFocusTarget(focusTarget);
-      }
+      restoreFocusIfUnfocused(focusTarget);
     }
     if ($("notice").dataset.sync) clearNotice();
   } catch {
-    notice("No se pudo actualizar el panel. Se muestran los últimos datos disponibles.", true, {
-      label: "Reintentar",
-      onClick: () => refresh(),
-    });
+    notice(
+      location.hash === "#loops"
+        ? "No se pudo actualizar el resumen general. Los loops se consultan por separado."
+        : "No se pudo actualizar el panel. Se muestran los últimos datos disponibles.",
+      true,
+      {
+        label: "Reintentar",
+        onClick: () => refresh(),
+      },
+    );
     $("notice").dataset.sync = "error";
   } finally {
     refreshing = false;
+    await loopRead;
     setTimeout(() => $("refresh").removeAttribute("aria-busy"), 500);
   }
 }
@@ -4200,7 +4428,16 @@ for (const dialog of document.querySelectorAll("dialog")) {
     }
   });
 }
+$("detail").addEventListener?.("cancel", (event) => {
+  if (
+    detailBeforeClose &&
+    detailBeforeClose({ reason: "cancel", origin: document.activeElement }) === false
+  ) {
+    event.preventDefault();
+  }
+});
 $("detail").onclose = () => {
+  setDetailBeforeClose(null);
   detailSeq++;
   if (detailAbort) {
     detailAbort.abort();
@@ -4209,7 +4446,17 @@ $("detail").onclose = () => {
   $("detail-content").removeAttribute("aria-busy");
 };
 for (const b of document.querySelectorAll("dialog .dismiss"))
-  b.onclick = () => b.closest("dialog").close();
+  b.onclick = () => {
+    const dialog = b.closest("dialog");
+    if (
+      dialog?.id === "detail" &&
+      detailBeforeClose &&
+      detailBeforeClose({ reason: "dismiss", origin: b }) === false
+    ) {
+      return;
+    }
+    dialog.close();
+  };
 for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => openHelp();
 $("notice").querySelector(".dismiss").onclick = clearNotice;
 function mode(unassigned) {
@@ -4266,12 +4513,8 @@ $("filters").addEventListener?.("toggle", () => {
 window.addEventListener?.("resize", updateFiltersLayout);
 window.addEventListener?.("scroll", updateFiltersLayout, { passive: true });
 $("search").oninput = () => {
-  clearSearchTimer();
-  if (listAbort) {
-    listAbort.abort();
-    listAbort = null;
-  }
-  listSeq++;
+  $("search-clear").hidden = !$("search").value;
+  abortPendingList();
   searchTimer = setTimeout(() => {
     searchTimer = null;
     page = 0;
@@ -4319,6 +4562,7 @@ window.onhashchange = ({ oldURL } = {}) => {
     return;
   }
   loopPanel.reset({ reload: location.hash === "#loops" });
+  if (location.hash !== "#loops" && $("notice")?.dataset?.scope === "loops") clearNotice();
   const filter = location.hash === "#prs" ? category : "";
   resetFilters();
   $("search").value = "";
@@ -4397,7 +4641,7 @@ if (recoverResult) {
 hydrateFromUrl(params);
 display();
 syncUrl();
-setInterval(() => refresh(), 60000);
+setInterval(() => refresh({ auto: true }), 60000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });

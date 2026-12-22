@@ -1,6 +1,6 @@
 import { changesRequested } from "./candidate";
 import { isOpenDevelopPR, latestRun, matchesRunPR } from "./ci";
-import { type API, GitHubError } from "./github";
+import { type API, isGitHubRefusal } from "./github";
 import { singlePRWorkflow } from "./onboard";
 import { mergeTree, prepareLabel, requestCI } from "./original-pr";
 import { approvedBatch, batchBranch, pcWait } from "./pc-ci";
@@ -99,7 +99,7 @@ export async function retryRun(
   try {
     return (await requestCI(api, b.pr!)) ? "sent" : "unknown";
   } catch (error) {
-    if (error instanceof GitHubError && [401, 403, 404, 422, 429].includes(error.status)) {
+    if (isGitHubRefusal(error)) {
       release();
       return "refused";
     }

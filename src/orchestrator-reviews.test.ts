@@ -3,6 +3,7 @@ import {
   type API,
   GitHubError,
   github,
+  githubRetryAt,
   mergeOrchestratorPR,
   orchestratorReviewAPI,
 } from "./github";
@@ -581,5 +582,114 @@ test("only globals changes for browser scripts are automatic in biome.json", asy
     };
     await manual.advance(linked, authorized, allowScope);
     expect(state.writes).toEqual(change === "globals" ? [[num, sha]] : []);
+  }
+});
+
+test("merge and send return rate_limited with retryAt on active lockout or 429 without leaving SQLite reservations", async () => {
+  const previousToken = process.env.GITHUB_TOKEN;
+  try {
+    // 1. Active lockout before merge/send prevents API calls and SQLite reservations.
+    process.env.GITHUB_TOKEN = "orch-rate-limit-active-" + Date.now();
+    const resetSec = Math.floor(Date.now() / 1000) + 600;
+    const limitedApi = orchestratorReviewAPI(
+      1,
+      (async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+        })) as unknown as typeof fetch,
+    );
+    await limitedApi("pulls/1").catch(() => {});
+    const expectedRetryAt = githubRetryAt();
+    expect(expectedRetryAt).toBeGreaterThan(Date.now());
+
+    const q1 = new Queue();
+    let clientCalls = 0;
+    let mergeCalls = 0;
+    const reviews1 = new OrchestratorReviews(q1.db, new ReviewControls(q1.db));
+    reviews1.client = () => async () => {
+      clientCalls++;
+      return pr;
+    };
+    reviews1.mergePull = async () => {
+      mergeCalls++;
+      return { merged: true, sha: other };
+    };
+    expect(await reviews1.merge(num, sha, () => true)).toEqual({
+      result: "rate_limited",
+      retryAt: expectedRetryAt,
+    });
+    expect(await reviews1.send(num, sha, () => true)).toEqual({
+      result: "rate_limited",
+      retryAt: expectedRetryAt,
+    });
+    expect(clientCalls).toBe(0);
+    expect(mergeCalls).toBe(0);
+    expect(q1.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+    expect(q1.db.query("SELECT * FROM orchestrator_reviews").all()).toEqual([]);
+
+    // 2. Fresh 429 during pre-flight check or write clears reservations and returns rate_limited.
+    process.env.GITHUB_TOKEN = "orch-rate-limit-fresh-" + Date.now();
+    expect(githubRetryAt()).toBe(0);
+
+    const q2 = new Queue();
+    const reviews2 = new OrchestratorReviews(q2.db, new ReviewControls(q2.db));
+    reviews2.client = () => async (path) => {
+      throw new GitHubError(429, "GET", path);
+    };
+    expect(await reviews2.merge(num, sha, () => true)).toEqual({
+      result: "rate_limited",
+      retryAt: 0,
+    });
+    expect(await reviews2.send(num, sha, () => true)).toEqual({
+      result: "rate_limited",
+      retryAt: 0,
+    });
+    expect(q2.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+    expect(q2.db.query("SELECT * FROM orchestrator_reviews").all()).toEqual([]);
+
+    // 3. Fresh 429 on PUT merge or POST comment deletes the SQLite reservation row.
+    const q3 = new Queue();
+    const reviews3 = new OrchestratorReviews(q3.db, new ReviewControls(q3.db));
+    reviews3.client =
+      () =>
+      async (path, method = "GET") => {
+        if (method === "POST") throw new GitHubError(429, method, path);
+        if (path === "pulls/" + num) return { ...pr, mergeable: true, mergeable_state: "clean" };
+        if (path.includes("/reviews?"))
+          return [
+            {
+              id: 1,
+              user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+              state: "APPROVED",
+              commit_id: sha,
+            },
+          ];
+        return [];
+      };
+    reviews3.mergePull = async () => {
+      throw new GitHubError(429, "PUT", "pulls/" + num + "/merge");
+    };
+    expect(await reviews3.merge(num, sha, () => true)).toEqual({
+      result: "rate_limited",
+      retryAt: 0,
+    });
+    expect(q3.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+
+    reviews3.client =
+      () =>
+      async (path, method = "GET") => {
+        if (method === "POST") throw new GitHubError(429, method, path);
+        if (path === "pulls/" + num) return pr;
+        return [];
+      };
+    expect(await reviews3.send(num, sha, () => true)).toEqual({
+      result: "rate_limited",
+      retryAt: 0,
+    });
+    expect(q3.db.query("SELECT * FROM orchestrator_reviews").all()).toEqual([]);
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
   }
 });

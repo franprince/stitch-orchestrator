@@ -17,6 +17,12 @@ function createLoopPanel() {
     CANCELED: ["Cancelada", "muted"],
     CLOSED: ["Cerrada", "muted"],
   };
+  const dismissalStates = {
+    SENT: ["Descartada", "muted"],
+    REFUSED: ["Rechazada", "pink"],
+    UNKNOWN: ["Sin confirmar", "orange"],
+  };
+  const dismissalState = (d) => dismissalStates[d.state] || ["Estado pendiente", "muted"];
   const risk = {
     LOW: ["Riesgo bajo", "green"],
     MEDIUM: ["Riesgo medio", "orange"],
@@ -47,10 +53,8 @@ function createLoopPanel() {
   function stitchInsightLink(repo, goalId, insightId, className, label) {
     const href = stitchInsightUrl(repo, goalId, insightId);
     if (!href) return null;
-    const a = el("a", className, label, icon("external"));
-    a.href = href;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
+    const a = externalLink(href, label, icon("external"));
+    a.className = className;
     return a;
   }
   const verdicts = {
@@ -64,12 +68,72 @@ function createLoopPanel() {
   const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3 };
   const adviceOrder = (a, b) =>
     error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
-  function recommendation(p, s) {
+  async function retryConsultation(p, s, btn) {
+    if (saving || !board) return;
+    saving = true;
+    const label = "Reintentar consulta";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Reintentando…";
+    }
+    try {
+      const body = new URLSearchParams({
+        action: "retry",
+        revision: String(board.revision),
+        pick: s.key,
+        confirm: "retry:" + s.key,
+      });
+      const r = await postForm("/dashboard/loops", body, {
+        timeoutMs: 15000,
+        staleStatuses: [400, 409],
+      });
+      if (r.reloaded) return;
+      if (r.stale) {
+        notice("Cambió el estado del panel. Actualizá los loops antes de volver a intentar.", true);
+        void refresh();
+        return;
+      }
+      board = r.data.board;
+      notice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
+      if (location.hash === "#loops") display();
+    } catch {
+      if (btn?.isConnected) {
+        btn.textContent = label;
+        btn.disabled = false;
+      }
+      notice(
+        "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
+        true,
+      );
+    } finally {
+      saving = false;
+    }
+  }
+  function recommendation(p, s, allowRetry = false) {
     const { verdict, reason, pr } = s.advice;
     const [label, color, symbol] = verdicts[verdict];
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
-    if (s.automatic) note.append(el("div", "loop-meta", s.automatic));
+    if (s.automatic) {
+      const meta = el(
+        "div",
+        s.retryConsultation ? "loop-meta flex pink" : "loop-meta",
+        s.automatic,
+      );
+      if (allowRetry && !error && p.ready && s.retryConsultation) {
+        const retryBtn = button(
+          "text-link loop-consult-retry",
+          "Reintentar consulta de " + s.problem,
+          () => void retryConsultation(p, s, retryBtn),
+          icon("refresh"),
+          "Reintentar consulta",
+        );
+        retryBtn.type = "button";
+        retryBtn.dataset.focusKey = "loop-retry-consult:" + s.key;
+        meta.append(retryBtn);
+      }
+      note.append(meta);
+    }
     return note;
   }
   const tabs = ["Pendientes", "En curso", "Por revisar", "Historial"];
@@ -79,28 +143,62 @@ function createLoopPanel() {
     "PRs por revisar",
     "Tareas en historial",
     "Tareas archivadas",
+    "Sugerencias descartadas",
   ];
   const size = 8;
   let board,
+    boardEtag = null,
     loading,
     error,
     timer,
+    cooldownTimer = null,
+    cooldownRemainingMs = 0,
+    cooldownUntil = 0,
+    cooldownNotice = false,
+    pollScheduled = false,
     syncPoll = null,
+    syncing = false,
     saving = false;
   let loop = "",
     verdict = "",
     tab,
     page = 0,
-    archive = false;
+    historyView = "tasks";
   const picks = new Map();
   let visibleKeys = new Set();
-  const goals = (p, s) => p.goals.filter((g) => s.goals.includes(g.id));
+  const goals = (p, s) => p.goals.filter((g) => (s.goals || []).includes(g.id));
   const description = (p, s) =>
     goals(p, s)
       .map((g) => g.title)
       .join(" · ") || "Sin loop asociado";
+  const prBadge = (t) => {
+    const info = t.prStatus;
+    if (info?.stale) return ["Sin verificar", "muted"];
+    if (info?.conflict) return ["Con conflictos", "orange"];
+    if (info?.rejected) return ["Cambios pedidos", "pink"];
+    if (info?.waitingOnPC || ["checking", "merging", "closing"].includes(info?.batchStage))
+      return ["Validando CI", "blue"];
+    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+      return ["En revisión", "purple"];
+    return ["Listo para revisar", "green"];
+  };
+  const prCue = (t) => {
+    if (!t.readyForReview) return "";
+    const info = t.prStatus;
+    const base = info?.base || "develop";
+    if (info?.stale) return "Último estado de GitHub sin confirmar";
+    if (info?.conflict) return "Conflictos con " + base;
+    if (info?.rejected) return "Cambios pedidos en revisión";
+    if (info?.waitingOnPC) return "CI de respaldo en curso";
+    if (["checking", "merging", "closing"].includes(info?.batchStage))
+      return "Checks de CI en curso";
+    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+      return "Revisión automática en curso";
+    return "Abierto hacia " + base;
+  };
+  const openPR = (p, t) => prDetail({ repo: p.repo, num: t.pr });
   const state = (t) =>
-    t.readyForReview ? ["Por revisar", "green"] : labels[t.state] || ["Estado pendiente", "muted"];
+    t.readyForReview ? prBadge(t) : labels[t.state] || ["Estado pendiente", "muted"];
   const terminal = (t) =>
     ["COMPLETED", "FAILED", "REFUSED", "SKIPPED", "CANCELLED", "CANCELED", "CLOSED"].includes(
       t.state,
@@ -132,32 +230,152 @@ function createLoopPanel() {
     return result;
   }
 
+  function loopNotice(message, tone = false, action = null) {
+    notice(message, tone, action);
+    const box = $("notice");
+    if (box?.dataset) box.dataset.scope = "loops";
+  }
+  function clearLoopNotice() {
+    if ($("notice")?.dataset?.scope === "loops") clearNotice();
+  }
+  function cooldownSeconds() {
+    return cooldownRemainingMs > 0 ? Math.ceil(cooldownRemainingMs / 1000) : 0;
+  }
+  function applyRefreshCooldown() {
+    const seconds = cooldownSeconds();
+    const btn = $("refresh");
+    if (location.hash === "#loops" && seconds > 0) {
+      btn.disabled = true;
+      btn.title = "Esperá " + seconds + " s para volver a actualizar";
+    } else {
+      btn.disabled = false;
+      if (location.hash === "#loops") btn.title = "Actualizar loops";
+    }
+  }
+  function clearCooldown({ dismissNotice = false } = {}) {
+    clearTimeout(cooldownTimer);
+    cooldownTimer = null;
+    cooldownRemainingMs = 0;
+    cooldownUntil = 0;
+    $("refresh").disabled = false;
+    if (location.hash === "#loops") $("refresh").title = "Actualizar loops";
+    if (dismissNotice && cooldownNotice) {
+      cooldownNotice = false;
+      clearLoopNotice();
+    } else {
+      cooldownNotice = false;
+    }
+  }
+  function startCooldown(ms) {
+    clearTimeout(cooldownTimer);
+    cooldownTimer = null;
+    const remaining = typeof ms === "number" && Number.isFinite(ms) ? Math.max(0, ms) : 0;
+    if (remaining <= 0) {
+      cooldownRemainingMs = 0;
+      cooldownUntil = 0;
+      cooldownNotice = false;
+      applyRefreshCooldown();
+      loopNotice("Ya se sincronizó recién. Mostrando los últimos datos disponibles.", "info");
+      return;
+    }
+    cooldownRemainingMs = remaining;
+    cooldownUntil = Date.now() + remaining;
+    cooldownNotice = true;
+    const renderNotice = (seconds) => {
+      const text = "Ya se sincronizó recién. Podés volver a actualizar en " + seconds + " s.";
+      const box = $("notice");
+      if (cooldownNotice && !box.hidden && box.dataset.scope === "loops") {
+        box.firstElementChild.textContent = text;
+      }
+    };
+    const schedule = () => {
+      const step = cooldownRemainingMs % 1000 || 1000;
+      cooldownTimer = setTimeout(() => {
+        if (location.hash !== "#loops") {
+          clearCooldown({ dismissNotice: true });
+          return;
+        }
+        cooldownRemainingMs = Math.min(
+          Math.max(0, cooldownRemainingMs - step),
+          Math.max(0, cooldownUntil - Date.now()),
+        );
+        const seconds = cooldownSeconds();
+        if (seconds <= 0) {
+          clearCooldown({ dismissNotice: true });
+          return;
+        }
+        applyRefreshCooldown();
+        renderNotice(seconds);
+        schedule();
+      }, step);
+    };
+    const seconds = cooldownSeconds();
+    applyRefreshCooldown();
+    loopNotice("Ya se sincronizó recién. Podés volver a actualizar en " + seconds + " s.", "info");
+    schedule();
+  }
+
   function reset({ reload = false } = {}) {
     if (reload && !saving) {
       invalidate();
       $("loop-advisor").hidden = $("loop-history").hidden = $("loop-selection").hidden = true;
+      if ($("loop-review-banner")) $("loop-review-banner").hidden = true;
       $("loop-alerts").replaceChildren();
     } else if (location.hash !== "#loops") {
       syncPoll = null;
-      clearTimeout(timer);
+      clearPoll();
+      clearCooldown();
+      clearLoopNotice();
     }
     page = 0;
     loop = "";
     verdict = "";
     tab = undefined;
-    archive = false;
+    historyView = "tasks";
     picks.clear();
     $("loop-search").value = "";
     $("loop-search-clear").hidden = true;
+  }
+
+  function clearPoll() {
+    clearTimeout(timer);
+    timer = undefined;
+    pollScheduled = false;
+  }
+
+  function schedulePoll() {
+    clearPoll();
+    if (!board) return;
+    const projects = board.projects.filter(selectedRepo);
+    const pending = projects.some((p) => !p.at && !p.error && !p.paused);
+    pollScheduled = true;
+    timer = setTimeout(
+      () => {
+        pollScheduled = false;
+        timer = undefined;
+        if (
+          location.hash === "#loops" &&
+          !document.hidden &&
+          !document.querySelector("dialog[open]")
+        ) {
+          void load().then((changed) => {
+            if (changed !== false) display();
+          });
+        }
+      },
+      pending || syncPoll ? 4000 : 20_000,
+    );
   }
 
   let generation = 0;
   function invalidate() {
     generation++;
     board = loading = undefined;
+    boardEtag = null;
     error = "";
     syncPoll = null;
-    clearTimeout(timer);
+    clearPoll();
+    clearCooldown();
   }
 
   function updateSyncPoll(fresh) {
@@ -179,70 +397,116 @@ function createLoopPanel() {
         }
       }
     }
-    if (done || syncPoll.remaining <= 0) syncPoll = null;
+    if ((done || syncPoll.githubOnly) && !fresh.githubSyncing) syncPoll = null;
+    else if (syncPoll.remaining <= 0) {
+      syncPoll = null;
+      loopNotice(
+        "La sincronización sigue pendiente. El panel volverá a consultar los datos automáticamente.",
+        true,
+      );
+    }
   }
 
-  async function load() {
-    if (loading) return loading;
+  function runBoardRequest(
+    executor,
+    { coalesce = false, bumpGeneration = false, onStart, onFinally } = {},
+  ) {
+    if (coalesce && loading) return loading;
     if (saving || !data.loopRepos.length) return;
-    clearTimeout(timer);
-    const request = generation;
+    clearPoll();
+    onStart?.();
+    const request = bumpGeneration ? ++generation : generation;
     loading = (async () => {
       try {
-        const res = await fetchDashboard("/dashboard/loops", {
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!res) return;
-        if (!res.ok) throw Error();
-        const fresh = await res.json();
-        if (request !== generation) return;
-        board = fresh;
-        error = "";
-        updateSyncPoll(fresh);
+        return await executor(() => request === generation);
       } catch {
-        if (request !== generation) return;
+        if (request !== generation) return false;
         syncPoll = null;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
+        return true;
       } finally {
+        onFinally?.();
         if (request === generation) loading = undefined;
       }
     })();
     return loading;
   }
 
+  async function load() {
+    return runBoardRequest(
+      async (isCurrent) => {
+        const fetchOpts =
+          board && boardEtag
+            ? { signal: AbortSignal.timeout(15000), headers: { "If-None-Match": boardEtag } }
+            : { signal: AbortSignal.timeout(15000) };
+        const res = await fetchDashboard("/dashboard/loops", fetchOpts);
+        if (!res) return false;
+        if (res.status === 304) {
+          if (!isCurrent()) return false;
+          const nextEtag = res.headers?.get?.("etag");
+          if (nextEtag) boardEtag = nextEtag;
+          const hadError = Boolean(error);
+          error = "";
+          const wasSyncing = Boolean(syncPoll);
+          updateSyncPoll(board);
+          schedulePoll();
+          return hadError || (wasSyncing && !syncPoll);
+        }
+        if (!res.ok) throw Error();
+        const fresh = await res.json();
+        if (!isCurrent()) return false;
+        boardEtag = res.headers?.get?.("etag") || null;
+        board = fresh;
+        error = "";
+        updateSyncPoll(fresh);
+        return true;
+      },
+      { coalesce: true },
+    );
+  }
+
   async function sync() {
-    if (saving || !data.loopRepos.length) return;
-    clearTimeout(timer);
-    const request = generation;
-    loading = (async () => {
-      try {
+    if (syncing) return loading;
+    return runBoardRequest(
+      async (isCurrent) => {
         const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
         if (r.reloaded) return;
         const result = r.data;
-        if (request !== generation) return;
+        if (!isCurrent()) return;
         board = result.board;
         error = "";
         const active = (board?.projects || []).filter((p) => selectedRepo(p) && !p.paused);
-        if (result.result === "syncing" && active.length) {
+        if (result.result === "cooldown" && syncPoll) {
+          updateSyncPoll(board);
+        } else if ((result.result === "syncing" || board?.githubSyncing) && active.length) {
+          if (result.result === "syncing") clearCooldown({ dismissNotice: true });
           syncPoll = {
+            githubOnly: result.result === "cooldown",
             cycle: typeof board?.syncCycle === "number" ? board.syncCycle : null,
             baseline: new Map(active.map((p) => [p.repo, p.at || 0])),
             remaining: 15,
           };
         } else if (result.result === "cooldown") {
-          notice(
-            "Ya se solicitó una sincronización hace unos segundos. Mostrando los últimos datos disponibles.",
-          );
+          startCooldown(result.cooldownMs);
+        } else if (result.result === "syncing") {
+          clearCooldown({ dismissNotice: true });
         }
-      } catch {
-        if (request !== generation) return;
-        syncPoll = null;
-        error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
-      } finally {
-        if (request === generation) loading = undefined;
-      }
-    })();
-    return loading;
+      },
+      {
+        coalesce: false,
+        // Ignore an older GET even if it arrives after the sync response.
+        bumpGeneration: true,
+        onStart() {
+          boardEtag = null;
+          syncing = true;
+          $("refresh").setAttribute("aria-busy", "true");
+        },
+        onFinally() {
+          syncing = false;
+          $("refresh").removeAttribute("aria-busy");
+        },
+      },
+    );
   }
 
   function submitForm(action, confirm, fields, label) {
@@ -304,6 +568,14 @@ function createLoopPanel() {
       if (isCurrent()) recovery.focus?.({ preventScroll: true });
     }
 
+    function enterStaleRecovery() {
+      enterRecovery(
+        "stale",
+        "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
+        "Actualizar panel",
+      );
+    }
+
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (saving || modalState !== "idle" || !isCurrent()) return;
@@ -335,11 +607,7 @@ function createLoopPanel() {
             return;
           }
           if (board.revision !== rev) {
-            enterRecovery(
-              "stale",
-              "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
-              "Actualizar panel",
-            );
+            enterStaleRecovery();
             return;
           }
         }
@@ -351,15 +619,13 @@ function createLoopPanel() {
         });
         if (r.reloaded) return;
         if (r.stale) {
-          enterRecovery(
-            "stale",
-            "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
-            "Actualizar panel",
-          );
-          if (!isCurrent()) notice(feedback.textContent, true);
+          boardEtag = null;
+          enterStaleRecovery();
+          if (!isCurrent()) loopNotice(feedback.textContent, true);
           return;
         }
         const result = r.data;
+        boardEtag = null;
         board = result.board;
         picks.clear();
         if (isCurrent()) $("detail").close();
@@ -367,7 +633,7 @@ function createLoopPanel() {
           tab = 1;
           page = 0;
         }
-        notice(
+        loopNotice(
           {
             queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
             saved: "Configuración de Loops guardada.",
@@ -383,7 +649,7 @@ function createLoopPanel() {
           "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a enviar.",
           "Comprobar estado",
         );
-        if (!isCurrent()) notice(feedback.textContent, true);
+        if (!isCurrent()) loopNotice(feedback.textContent, true);
       } finally {
         saving = false;
       }
@@ -407,6 +673,10 @@ function createLoopPanel() {
     const entries = [];
     let form;
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
+    function detailTitle(fallback = false) {
+      const first = $("detail-content").children[0];
+      return first?.id === "detail-title" ? first : fallback ? $("detail-title") : null;
+    }
 
     function updateModal() {
       if (saving) return;
@@ -418,10 +688,7 @@ function createLoopPanel() {
       }
       const nextTitle = modalTitle(count);
       confirmInput.value = String(count);
-      const heading =
-        $("detail-content").children[0]?.id === "detail-title"
-          ? $("detail-content").children[0]
-          : $("detail-title");
+      const heading = detailTitle(true);
       if (heading) heading.textContent = nextTitle;
       form?.setSubmitLabel?.(nextTitle);
       let rejectCount = 0;
@@ -508,11 +775,7 @@ function createLoopPanel() {
       updateModal();
       if (entries.length) {
         display();
-        const nextFocus =
-          entries[0].removeBtn ||
-          ($("detail-content").children[0]?.id === "detail-title"
-            ? $("detail-content").children[0]
-            : null);
+        const nextFocus = entries[0].removeBtn || detailTitle(false);
         nextFocus?.focus?.({ preventScroll: true });
       }
     }
@@ -604,12 +867,14 @@ function createLoopPanel() {
   }
 
   function taskDetail(p, t) {
+    const cue = prCue(t);
     const body = [
       badge(state(t)),
       fields(
         ["Proyecto", p.repo],
         ["Loop", description(p, t)],
         ["Actualización", date(t.updated)],
+        ...(cue ? [["Estado del PR", cue]] : []),
         t.state === "AWAITING_SOLUTION"
           ? ["Solución", t.advice.reason]
           : [
@@ -618,6 +883,15 @@ function createLoopPanel() {
             ],
       ),
     ];
+    if (t.pr) {
+      const viewPR = button(
+        "btn loop-detail-pr",
+        "Ver detalle del PR #" + t.pr,
+        () => void openPR(p, t),
+        "Ver PR",
+      );
+      body.push(viewPR);
+    }
     if (t.problem && t.title !== t.problem) body.push(el("p", "", t.title));
     if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
     if (t.state === "PENDING") body.push(submitForm("cancel", t.id, [], "Quitar de la cola"));
@@ -646,6 +920,42 @@ function createLoopPanel() {
     );
     if (stitchLink) body.push(stitchLink);
     showDetail(t.problem || t.title, ...body);
+  }
+
+  function dismissalDetail(p, d) {
+    const title = d.title || d.insight;
+    const body = [
+      badge(dismissalState(d)),
+      fields(
+        ["Proyecto", p.repo],
+        ["Loop", description(p, d)],
+        ["Fecha", date(d.created)],
+        ["Motivo", d.reason],
+      ),
+    ];
+    if (d.state === "UNKNOWN") {
+      body.push(
+        el(
+          "p",
+          "",
+          "Stitch todavía no confirmó el descarte. Revisá la sugerencia en Stitch antes de tomar otra acción.",
+        ),
+      );
+    }
+    if (d.state === "REFUSED") {
+      body.push(
+        el("p", "", "Stitch rechazó el descarte automático. Revisá la sugerencia en Stitch."),
+      );
+    }
+    const stitchLink = stitchInsightLink(
+      p.repo,
+      d.goals?.[0],
+      d.insight,
+      "text-link related",
+      "Ver sugerencia en Stitch",
+    );
+    if (stitchLink) body.push(stitchLink);
+    showDetail(title, ...body);
   }
 
   function clean(rows, restore) {
@@ -728,12 +1038,19 @@ function createLoopPanel() {
     else render();
   }
 
-  function row({ p, t, options }) {
+  function row({ p, t, options, dismissed }) {
     const line = div("loop-row");
     const pending = !!options;
-    const name = t.problem || t.title;
-    const rowId = t.key || p.repo + ":" + (t.id || t.title);
-    const show = () => (pending ? confirm([{ p, options, selected: t }]) : taskDetail(p, t));
+    const name = dismissed ? t.title || t.insight : t.problem || t.title;
+    const rowId = dismissed
+      ? "dismissal:" + p.repo + ":" + t.insight
+      : t.key || p.repo + ":" + (t.id || t.title);
+    const show = () =>
+      pending
+        ? confirm([{ p, options, selected: t }])
+        : dismissed
+          ? dismissalDetail(p, t)
+          : taskDetail(p, t);
     const title = button("loop-name", name, show, name);
     title.dataset.focusKey = "loop-row:" + rowId;
     title.dataset.focusFallback = "loop-search";
@@ -749,7 +1066,7 @@ function createLoopPanel() {
       pick.onchange = () => {
         if (pick.checked && picks.size >= 50) {
           pick.checked = false;
-          return notice("Seleccioná hasta 50 tareas por vez.", true);
+          return loopNotice("Seleccioná hasta 50 tareas por vez.", true);
         }
         if (pick.checked) picks.set(t.key, { p, options, selected: t });
         else picks.delete(t.key);
@@ -763,15 +1080,18 @@ function createLoopPanel() {
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
       );
     const meta = div("loop-meta flex", span("", p.repo), span("", description(p, t)));
-    if (pending || t.state === "AWAITING_SOLUTION") {
+    if (pending || dismissed || t.state === "AWAITING_SOLUTION") {
       const stitchLink = stitchInsightLink(
         p.repo,
         t.goals?.[0],
-        t.insights?.[0],
+        dismissed ? t.insight : t.insights?.[0],
         "loop-stitch-link",
         "Ver en Stitch",
       );
       if (stitchLink) meta.append(stitchLink);
+    } else if (t.readyForReview) {
+      const cue = prCue(t);
+      if (cue) meta.append(span("loop-pr-cue", cue));
     } else if (t.automatic) {
       meta.append(span("", "Inicio automático"));
     }
@@ -784,7 +1104,7 @@ function createLoopPanel() {
           options.length > 1 ? " · " + options.length + " soluciones" : "",
         ),
       );
-      if (!error) info.append(recommendation(p, t));
+      if (!error) info.append(recommendation(p, t, true));
       const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
       start.disabled = title.disabled;
       start.dataset.focusKey = "loop-start:" + rowId;
@@ -795,6 +1115,12 @@ function createLoopPanel() {
         badge(risk[t.risk] || ["Sin evaluar", "muted"]),
       );
       line.append(info, badges, start);
+    } else if (dismissed) {
+      if (t.reason) info.append(span("loop-solution", t.reason));
+      const more = button("quiet", "Detalles de " + name, show, icon("next"));
+      more.dataset.focusKey = "loop-detail:" + rowId;
+      more.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+      line.append(info, badge(dismissalState(t)), div("loop-result flex", time(t.created), more));
     } else {
       const more = button("quiet", "Detalles de " + name, show, icon("next"));
       more.dataset.focusKey = "loop-detail:" + rowId;
@@ -804,7 +1130,21 @@ function createLoopPanel() {
         prLink.dataset.focusKey = "loop-pr:" + rowId;
         prLink.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
       }
-      line.append(info, badge(state(t)), div("loop-result flex", prLink || time(t.updated), more));
+      const actions = [];
+      if (t.readyForReview && t.pr) {
+        line.classList.add("is-review");
+        const viewPR = button(
+          "btn loop-pr-btn",
+          "Ver detalle del PR #" + t.pr,
+          () => void openPR(p, t),
+          "Ver PR",
+        );
+        viewPR.dataset.focusKey = "loop-pr-detail:" + rowId;
+        viewPR.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+        actions.push(viewPR);
+      }
+      actions.push(prLink || time(t.updated), more);
+      line.append(info, badge(state(t)), div("loop-result flex", ...actions));
     }
     return line;
   }
@@ -905,10 +1245,13 @@ function createLoopPanel() {
       return b;
     };
     select.replaceChildren(new Option(all + " (" + counts.total + ")", ""));
-    nav.replaceChildren(entry("", all, span("", counts.total)));
+    nav.replaceChildren(div("loop-groups-pin", entry("", all, span("", counts.total))));
     for (const p of projects) {
-      const group = el("details", "loop-group");
-      const opt = Object.assign(el("optgroup"), { label: p.repo });
+      const projectCount = counts.byProject?.get(p.repo) || 0;
+      const group = el("details", "loop-group" + (projectCount === 0 ? " is-empty" : ""));
+      const opt = Object.assign(el("optgroup"), {
+        label: p.repo + " (" + projectCount + ")",
+      });
       const key = p.repo;
       const active = p.goals.some((g) => loop === p.repo + "/" + g.id);
       const header = el(
@@ -916,6 +1259,7 @@ function createLoopPanel() {
         "flex",
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
         span("", p.repo),
+        span("loop-group-count", projectCount),
         icon("down"),
       );
       header.dataset.focusKey = "loop-project:" + p.repo;
@@ -947,7 +1291,7 @@ function createLoopPanel() {
     if (location.hash !== "#loops") return;
     withFocusPreserved($("loop-panel"), () => {
       $("loop-settings").disabled = !board || !!error;
-      $("refresh").title = "Actualizar loops";
+      applyRefreshCooldown();
       $("stamp").textContent = "Consultando Stitch…";
       if (!data.loopRepos.length || (!board && error)) {
         $("stamp").textContent = "Actualizar";
@@ -967,7 +1311,9 @@ function createLoopPanel() {
       }
       if (!board) {
         status("Cargando los loops…");
-        void load().then(display);
+        void load().then((changed) => {
+          if (changed !== false) display();
+        });
         return;
       }
       const projects = board.projects.filter(selectedRepo);
@@ -978,14 +1324,19 @@ function createLoopPanel() {
       );
       const githubIssue = (p) => !p.paused && !!(p.githubStale || p.githubError);
       const at = activeProjects.length ? Math.min(...activeProjects.map((p) => p.at)) : 0;
+      const stale = !!at && Date.now() - at > 6 * 60_000;
       let stamp = !projects.length
         ? "Loops desactivados"
         : !activeProjects.length
           ? "Loops en pausa"
           : syncPoll
-            ? "Sincronizando Stitch…"
+            ? syncPoll.githubOnly
+              ? "Sincronizando GitHub…"
+              : "Sincronizando Stitch…"
             : at
-              ? "Stitch actualizado " + ago(at)
+              ? (stale || error || activeProjects.some((p) => p.error)
+                  ? "Última sincronización de Stitch "
+                  : "Stitch actualizado ") + ago(at)
               : "Esperando sincronización";
       if (activeProjects.length && hasGithubMeta) {
         const githubAt = Math.min(...activeProjects.map((p) => p.githubAt || 0));
@@ -1006,7 +1357,7 @@ function createLoopPanel() {
       $("stamp").textContent = stamp;
       $("refresh").classList.toggle(
         "stale-sync",
-        !!error || activeProjects.some((p) => p.error || githubIssue(p)),
+        stale || !!error || activeProjects.some((p) => p.error || githubIssue(p)),
       );
       const queued = board.projects.reduce(
         (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
@@ -1033,37 +1384,72 @@ function createLoopPanel() {
             : " · Inicio manual"
           : " · Inicio automático en " + automated + " proyectos");
       const alerts = [];
+      if (board.githubRetryAt > Date.now())
+        alerts.push(
+          el(
+            "p",
+            "",
+            "GitHub limitó las consultas de revisión hasta " +
+              date(board.githubRetryAt) +
+              ". Stitch sigue sincronizando.",
+          ),
+        );
       for (const p of projects) {
         if (p.paused) {
-          alerts.push(p.repo + " · En pausa");
+          alerts.push(el("p", "", p.repo + " · En pausa"));
           continue;
         }
-        if (p.error) alerts.push(p.repo + " · " + p.error);
+        if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
+        else if (p.at && Date.now() - p.at > 6 * 60_000)
+          alerts.push(el("p", "", p.repo + " · Stitch desactualizado (" + ago(p.at) + ")"));
         if (p.githubError) {
           const detail =
             p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
-          alerts.push(p.repo + " · Error de sincronización de GitHub" + detail);
+          alerts.push(el("p", "", p.repo + " · Error de sincronización de GitHub" + detail));
         } else if (p.githubStale) {
           alerts.push(
-            p.repo +
-              " · " +
-              (p.githubAt
-                ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
-                : "GitHub sin sincronizar"),
+            el(
+              "p",
+              "",
+              p.repo +
+                " · " +
+                (p.githubAt
+                  ? "GitHub desactualizado (" + ago(p.githubAt) + ")"
+                  : "GitHub sin sincronizar"),
+            ),
           );
         }
+        for (const d of p.dismissalErrors || []) {
+          const alert = el(
+            "p",
+            "loop-alert-dismissal",
+            p.repo + " · " + (d.title || d.insight) + " · " + d.error,
+          );
+          const stitchLink = stitchInsightLink(
+            p.repo,
+            d.goals?.[0],
+            d.insight,
+            "loop-stitch-link",
+            "Ver en Stitch",
+          );
+          if (stitchLink) alert.append(" ", stitchLink);
+          alerts.push(alert);
+        }
       }
-      if (error) alerts.unshift(error);
-      $("loop-alerts").replaceChildren(...alerts.map((s) => el("p", "", s)));
+      if (error) alerts.unshift(el("p", "", error));
+      $("loop-alerts").replaceChildren(...alerts);
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];
+      const dismissed = [];
       const pendingAll = new Set();
       const pendingByLoop = new Map();
       const bucketTotals = metrics.map(() => 0);
       const bucketByLoop = metrics.map(() => new Map());
+      const bucketByProject = metrics.map(() => new Map());
       const matchesLoop = (p, x) => !loop || goals(p, x).some((g) => p.repo + "/" + g.id === loop);
       for (const p of projects) {
+        const projectPending = new Set();
         const waiting = (p.waiting ?? []).map((i) => ({
           ...i,
           insights: [i.id],
@@ -1076,31 +1462,42 @@ function createLoopPanel() {
         for (const s of [...p.solutions, ...waiting]) {
           const id = p.repo + "/" + s.insights.join("/");
           pendingAll.add(id);
+          projectPending.add(id);
           for (const g of goals(p, s)) {
             const loopKey = p.repo + "/" + g.id;
             if (!pendingByLoop.has(loopKey)) pendingByLoop.set(loopKey, new Set());
             pendingByLoop.get(loopKey).add(id);
           }
-          if (!matchesLoop(p, s)) continue;
           if (s.state === "AWAITING_SOLUTION") {
-            lists[0].push({ p, t: s });
+            if (matchesLoop(p, s)) lists[0].push({ p, t: s });
             continue;
           }
           if (!groups.has(id)) groups.set(id, { p, options: [] });
           groups.get(id).options.push(s);
         }
+        bucketByProject[0].set(p.repo, projectPending.size);
         for (const t of p.tasks) {
           const bucket = t.archived ? 4 : t.readyForReview ? 2 : terminal(t) ? 3 : 1;
           bucketTotals[bucket]++;
+          bucketByProject[bucket].set(p.repo, (bucketByProject[bucket].get(p.repo) || 0) + 1);
           for (const g of goals(p, t)) {
             const loopKey = p.repo + "/" + g.id;
             bucketByLoop[bucket].set(loopKey, (bucketByLoop[bucket].get(loopKey) || 0) + 1);
           }
           if (matchesLoop(p, t)) (t.archived ? archived : lists[bucket]).push({ p, t });
         }
+        for (const d of p.dismissals || []) {
+          bucketTotals[5]++;
+          for (const g of goals(p, d)) {
+            const loopKey = p.repo + "/" + g.id;
+            bucketByLoop[5].set(loopKey, (bucketByLoop[5].get(loopKey) || 0) + 1);
+          }
+          if (matchesLoop(p, d)) dismissed.push({ p, t: d, dismissed: true });
+        }
       }
       bucketTotals[0] = pendingAll.size;
       for (const [loopKey, ids] of pendingByLoop) bucketByLoop[0].set(loopKey, ids.size);
+      const allPendingGroups = [];
       for (const group of groups.values()) {
         group.options.sort(
           (a, b) =>
@@ -1109,33 +1506,32 @@ function createLoopPanel() {
             (a.rank ?? 999) - (b.rank ?? 999),
         );
         group.t = group.options[0];
-        lists[0].push(group);
+        allPendingGroups.push(group);
+        if (group.options.some((s) => matchesLoop(group.p, s))) lists[0].push(group);
       }
       if (!error) {
         for (const k of picks.keys()) {
-          const group = lists[0].find((x) => x.t.key === k && x.p.ready);
+          const group = allPendingGroups.find((x) => x.t.key === k && x.p.ready);
           if (!group || group.t.advice.verdict !== picks.get(k).selected.advice.verdict)
             picks.delete(k);
           else picks.set(k, { ...group, selected: group.t });
         }
       }
       const pending = projects.some((p) => !p.at && !p.error && !p.paused);
-      if (pending || syncPoll) {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          if (location.hash === "#loops" && !document.hidden) void refresh();
-        }, 4000);
-      }
+      schedulePoll();
       if (tab === undefined && !pending) {
         const first = lists.findIndex((list) => list.length);
         tab = first < 0 ? 3 : first;
       }
       const index = tab ?? 0;
-      const activeBucket = index === 3 && archive ? 4 : index;
+      const isArchived = index === 3 && historyView === "archived";
+      const isDismissed = index === 3 && historyView === "dismissed";
+      const activeBucket = isArchived ? 4 : isDismissed ? 5 : index;
       catalog(projects, {
         label: metrics[activeBucket],
         total: bucketTotals[activeBucket],
         byLoop: bucketByLoop[activeBucket],
+        byProject: bucketByProject[activeBucket],
       });
       $("loop-tabs").replaceChildren(
         ...tabs.map((name, i) => {
@@ -1146,7 +1542,7 @@ function createLoopPanel() {
               tab = i;
               page = 0;
               verdict = "";
-              archive = false;
+              historyView = "tasks";
               picks.clear();
               display();
             },
@@ -1162,42 +1558,86 @@ function createLoopPanel() {
       const rawQuery = $("loop-search").value;
       $("loop-search-clear").hidden = !rawQuery;
       const query = rawQuery.trim().toLowerCase();
-      const matches = (index === 3 && archive ? archived : lists[index]).filter(
-        ({ p, t, options }) =>
+      const sourceList = isArchived ? archived : isDismissed ? dismissed : lists[index];
+      const matches = sourceList.filter(
+        ({ p, t, options, dismissed: isDismissal }) =>
           !query ||
           [
             p.repo,
             description(p, t),
             t.problem,
             t.title,
-            t.pr && "#" + t.pr,
-            ...(!error && t.advice
-              ? [verdicts[t.advice.verdict]?.[0], t.advice.reason, t.advice.pr && "#" + t.advice.pr]
-              : []),
-            ...(options ? options.flatMap((s) => [s.title, scopeInfo(s.size)[0]]) : [state(t)[0]]),
+            ...(isDismissal
+              ? [t.insight, t.reason, dismissalState(t)[0]]
+              : [
+                  t.pr && "#" + t.pr,
+                  ...(!error && t.advice
+                    ? [
+                        verdicts[t.advice.verdict]?.[0],
+                        t.advice.reason,
+                        t.advice.pr && "#" + t.advice.pr,
+                      ]
+                    : []),
+                  ...(options
+                    ? options.flatMap((s) => [s.title, scopeInfo(s.size)[0]])
+                    : [state(t)[0], prCue(t)]),
+                ]),
           ]
             .join(" ")
             .toLowerCase()
             .includes(query),
       );
+      const reviewBanner = $("loop-review-banner");
+      if (reviewBanner) {
+        const staleRepos = activeProjects.filter((p) => p.githubStale || p.githubError);
+        const showBanner = index === 2 && staleRepos.length > 0;
+        reviewBanner.hidden = !showBanner;
+        if (showBanner) {
+          const allErrors = staleRepos.every((p) => p.githubError);
+          const knownStamps = staleRepos.map((p) => p.githubAt || 0).filter((ts) => ts > 0);
+          const oldest = knownStamps.length ? Math.min(...knownStamps) : 0;
+          const prefix = allErrors
+            ? "Error al sincronizar GitHub"
+            : oldest
+              ? "GitHub desactualizado " + ago(oldest)
+              : "GitHub sin sincronizar";
+          const syncBtn = button(
+            "text-link loop-review-sync",
+            syncing ? "Sincronizando…" : "Sincronizar ahora",
+            () => void sync().then(display),
+            syncing ? "Sincronizando…" : "Sincronizar ahora",
+          );
+          syncBtn.disabled = syncing;
+          syncBtn.dataset.focusKey = "loop-review-sync";
+          syncBtn.dataset.focusFallback = "loop-tab:2,loop-search";
+          reviewBanner.replaceChildren(
+            div(
+              "loop-review-banner-copy flex",
+              icon("warning"),
+              span("", prefix + " · Mostrando el último estado conocido de los PRs."),
+            ),
+            syncBtn,
+          );
+        } else {
+          reviewBanner.replaceChildren();
+        }
+      }
       $("loop-advisor").hidden = index !== 0 || !lists[0].length || !!error;
       const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
-      items.sort((a, b) => (index === 0 && adviceOrder(a.t, b.t)) || b.t.updated - a.t.updated);
+      items.sort(
+        (a, b) =>
+          (index === 0 && adviceOrder(a.t, b.t)) ||
+          (b.t.updated ?? b.t.created ?? 0) - (a.t.updated ?? a.t.created ?? 0),
+      );
       const history = $("loop-history");
       history.hidden = index !== 3;
       if (index === 3) {
-        const toggle = archive ? "Volver al historial" : "Archivadas (" + archived.length + ")";
-        const eligible = items.filter((x) => x.t.archiveKey).slice(0, 50);
-        const action = (archive ? "Restaurar" : "Archivar") + " (" + eligible.length + ")";
-        const act = button("text-link", action, () => clean(eligible, archive), action);
-        act.disabled = !eligible.length || !!error;
-        act.dataset.focusKey = "loop-history-action";
-        act.dataset.focusFallback = "loop-history-toggle,loop-tab:3";
+        const toggle = isArchived ? "Volver al historial" : "Archivadas (" + archived.length + ")";
         const toggleBtn = button(
           "text-link",
           toggle,
           () => {
-            archive = !archive;
+            historyView = isArchived ? "tasks" : "archived";
             page = 0;
             display();
           },
@@ -1205,7 +1645,33 @@ function createLoopPanel() {
         );
         toggleBtn.dataset.focusKey = "loop-history-toggle";
         toggleBtn.dataset.focusFallback = "loop-tab:3";
-        history.replaceChildren(toggleBtn, act);
+        const dismissedLabel = isDismissed
+          ? "Volver al historial"
+          : "Descartadas (" + dismissed.length + ")";
+        const dismissedBtn = button(
+          "text-link",
+          dismissedLabel,
+          () => {
+            historyView = isDismissed ? "tasks" : "dismissed";
+            page = 0;
+            display();
+          },
+          dismissedLabel,
+        );
+        dismissedBtn.dataset.focusKey = "loop-history-dismissed";
+        dismissedBtn.dataset.focusFallback = "loop-tab:3";
+        const views = div("loop-history-views flex", toggleBtn, dismissedBtn);
+        if (isDismissed) {
+          history.replaceChildren(views);
+        } else {
+          const eligible = items.filter((x) => x.t.archiveKey).slice(0, 50);
+          const action = (isArchived ? "Restaurar" : "Archivar") + " (" + eligible.length + ")";
+          const act = button("text-link", action, () => clean(eligible, isArchived), action);
+          act.disabled = !eligible.length || !!error;
+          act.dataset.focusKey = "loop-history-action";
+          act.dataset.focusFallback = "loop-history-toggle,loop-tab:3";
+          history.replaceChildren(views, act);
+        }
       }
       visibleKeys = new Set(items.map((x) => x.t.key));
       selection({ preserveFocus: false });
@@ -1238,13 +1704,17 @@ function createLoopPanel() {
       page = Math.min(page, pages - 1);
       $("loop-count").textContent =
         items.length +
-        (index === 0
+        (index === 0 || isDismissed
           ? items.length === 1
             ? " sugerencia"
             : " sugerencias"
-          : items.length === 1
-            ? " tarea"
-            : " tareas");
+          : index === 2
+            ? items.length === 1
+              ? " PR"
+              : " PRs"
+            : items.length === 1
+              ? " tarea"
+              : " tareas");
       $("loop-page").textContent = page + 1 + " de " + pages;
       $("loop-prev").disabled = page === 0;
       $("loop-next").disabled = page + 1 >= pages;
@@ -1285,14 +1755,16 @@ function createLoopPanel() {
               ? "No hay resultados para esta búsqueda."
               : query || (index === 0 && verdict)
                 ? "No hay resultados para estos filtros."
-                : archive && index === 3
+                : isArchived
                   ? "No hay tareas archivadas."
-                  : [
-                      "No hay sugerencias pendientes.",
-                      "No hay tareas en curso.",
-                      "No hay PRs por revisar.",
-                      "Todavía no hay tareas finalizadas.",
-                    ][index],
+                  : isDismissed
+                    ? "No hay sugerencias descartadas."
+                    : [
+                        "No hay sugerencias pendientes.",
+                        "No hay tareas en curso.",
+                        "No hay PRs por revisar.",
+                        "Todavía no hay tareas finalizadas.",
+                      ][index],
           ...(actions.length ? [div("empty-actions flex", ...actions)] : []),
         );
       }
@@ -1319,7 +1791,14 @@ function createLoopPanel() {
     page++;
     display();
   };
-  return { display, load, sync, reset, invalidate };
+  return {
+    display,
+    load,
+    sync,
+    reset,
+    invalidate,
+    polling: () => pollScheduled || Boolean(loading),
+  };
 }
 
 globalThis.createLoopPanel = createLoopPanel;

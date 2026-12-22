@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { GitHubError, github, githubCli } from "./github";
+import { GitHubError, github, githubCli, isGitHubRefusal } from "./github";
 import { ownRepo } from "./loop-api";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -128,4 +128,107 @@ test("githubCli maps fullName, pipes JSON body only when present, handles empty 
 
   mockSpawn("", 1);
   await expect(api("pulls?state=open&page=2")).rejects.toThrow("GET pulls gh api failed");
+});
+
+test("isGitHubRefusal matches baseline statuses, optional extras, and rejects non-refusals", () => {
+  for (const status of [401, 403, 404, 422, 429]) {
+    expect(isGitHubRefusal(new GitHubError(status, "PUT", "pulls/1/merge"))).toBeTrue();
+  }
+  for (const status of [400, 405, 409, 500, 502, 503]) {
+    expect(isGitHubRefusal(new GitHubError(status, "PUT", "pulls/1/merge"))).toBeFalse();
+  }
+  expect(isGitHubRefusal(new GitHubError(405, "PUT", "pulls/1/merge"), [405, 409])).toBeTrue();
+  expect(isGitHubRefusal(new GitHubError(409, "PUT", "pulls/1/merge"), [409])).toBeTrue();
+  expect(isGitHubRefusal(new GitHubError(502, "PUT", "pulls/1/merge"), [405, 409])).toBeFalse();
+  expect(isGitHubRefusal(new Error("boom"))).toBeFalse();
+  expect(isGitHubRefusal({ status: 403 })).toBeFalse();
+  expect(isGitHubRefusal(null)).toBeFalse();
+});
+
+test("GitHub revalidates GETs, keeps responses isolated and never falls back on an error", async () => {
+  process.env.GITHUB_TOKEN = "conditional-test";
+  const checks: (string | null)[] = [];
+  const replies = [
+    Response.json({ number: 7 }, { headers: { etag: '"v1"' } }),
+    new Response(null, { status: 304 }),
+    new Response(null, { status: 403 }),
+    Response.json({ number: 8 }, { headers: { etag: '"v2"' } }),
+    Response.json({ ok: true }),
+    Response.json({ number: 9 }),
+  ];
+  spies.push(
+    spyOn(globalThis, "fetch").mockImplementation((async (_url, init) => {
+      checks.push(new Headers(init?.headers).get("if-none-match"));
+      return replies.shift()!;
+    }) as typeof fetch),
+  );
+  const api = github("brave-video-downloader");
+  const first = await api("pulls/7");
+  first.number = 99;
+  expect((await api("pulls/7")).number).toBe(7);
+  await expect(api("pulls/7")).rejects.toThrow("HTTP 403");
+  expect((await api("pulls/7")).number).toBe(8);
+  await api("pulls/7", "PATCH", { draft: false });
+  process.env.GITHUB_TOKEN = "different-test";
+  await api("pulls/7");
+  expect(checks).toEqual([null, '"v1"', '"v1"', '"v1"', null, null]);
+});
+
+test("an exhausted REST quota suspends requests across repos until GitHub's reset", async () => {
+  process.env.GITHUB_TOKEN = "rate-test";
+  let now = 1_800_000_000_000;
+  spies.push(spyOn(Date, "now").mockImplementation(() => now));
+  let requests = 0;
+  spies.push(
+    spyOn(globalThis, "fetch").mockImplementation((async (_url) => {
+      requests++;
+      if (requests === 1)
+        return new Response(null, {
+          status: 403,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(now / 1000 + 180) },
+        });
+      if (requests === 2)
+        return new Response(null, { status: 429, headers: { "retry-after": "20" } });
+      return Response.json({ ok: true });
+    }) as typeof fetch),
+  );
+  const first = github("brave-video-downloader");
+  const other = github("spoty-stats");
+  await expect(first("pulls/1")).rejects.toThrow("HTTP 403");
+  now += 120000;
+  await expect(other("pulls/2")).rejects.toThrow("HTTP 429");
+  expect(requests).toBe(1);
+  now += 62000;
+  await expect(other("pulls/2")).rejects.toThrow("HTTP 429");
+  await expect(first("pulls/1")).rejects.toThrow("HTTP 429");
+  expect(requests).toBe(2);
+  now += 22000;
+  expect(await first("pulls/1")).toEqual({ ok: true });
+});
+
+function runInsteadOfGh(command: string[]) {
+  const spawn = Bun.spawn;
+  // githubCli uses the (command, options) overload.
+  const cli: { spawn: (...args: Parameters<typeof spawn>) => ReturnType<typeof spawn> } = Bun;
+  const spy = spyOn(cli, "spawn").mockImplementation((_args, opts) => spawn(command, opts));
+  spies.push(spy);
+  return spy;
+}
+
+test("githubCli kills a hung gh process", async () => {
+  const spy = runInsteadOfGh(["sleep", "30"]);
+  await expect(githubCli("spoty-stats", 100)("pulls?state=open")).rejects.toThrow(
+    "GET pulls gh api killed or timed out",
+  );
+  const result = spy.mock.results[0];
+  if (result.type !== "return") throw Error("Expected a subprocess");
+  await result.value.exited;
+  expect(result.value.signalCode).toBe("SIGKILL");
+});
+
+test("githubCli bounds the stdout read when a child inherits the pipe after gh exits", async () => {
+  runInsteadOfGh(["sh", "-c", "sleep 1 & exit 0"]);
+  await expect(githubCli("spoty-stats", 100)("pulls?state=open")).rejects.toThrow(
+    "GET pulls gh api killed or timed out",
+  );
 });

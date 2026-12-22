@@ -47,17 +47,17 @@ function resolutionAction(r) {
     : status === "manual"
       ? "Reevaluar con Astra"
       : "Resolver bloqueo";
-  const control = button(
-    "text-link review-action",
-    label + (status === "manual" ? " · " : " de ") + r.repo + " #" + r.num,
-    () => resolutionDialog(r),
-    icon(resume ? "play" : "stitch"),
-    label,
+  return wirePrDialogTrigger(
+    button(
+      "text-link review-action",
+      label + (status === "manual" ? " · " : " de ") + r.repo + " #" + r.num,
+      () => resolutionDialog(r),
+      icon(resume ? "play" : "stitch"),
+      label,
+    ),
+    "resolution",
+    r,
   );
-  control.setAttribute("aria-haspopup", "dialog");
-  control.dataset.focusKey = "resolution:" + r.repo + "#" + r.num;
-  control.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
-  return control;
 }
 
 function resolutionDialog(r, confirm) {
@@ -70,10 +70,9 @@ function resolutionDialog(r, confirm) {
     "Commit " + r.sha.slice(0, 7) + (batch ? " · Lote " + batch.slice(0, 7) : ""),
   );
   const panel = div("resolution-panel", id, meta);
-  const notifyDetached = (message) => {
-    if (!panel.isConnected || !$("detail").open) notice(pr + " · " + message, true);
-  };
+  const notifyDetached = createDetachedNotifier(panel, pr);
   const send = async (action, mutation) => {
+    if (mutation.isLocked?.()) return;
     const loadingLabels = {
       astra: "Encolando resolución con Astra…",
       reevaluate: "Encolando reevaluación con Astra…",
@@ -99,14 +98,24 @@ function resolutionDialog(r, confirm) {
       if (response.stale) {
         const message =
           "Cambió el PR, la cola o la configuración. Actualizá el panel antes de continuar.";
-        guard.release();
         restore = false;
-        mutation.setStale(message, { keepSubmit: true });
+        mutation.setStale(message);
         notifyDetached(message);
         return;
       }
       restore = false;
-      const { result } = response.data;
+      const { result, retryAt } = response.data;
+      if (result === "rate_limited") {
+        if (typeof syncGithubRetryAt === "function") syncGithubRetryAt(retryAt);
+        const message =
+          typeof githubRateLimitMessage === "function"
+            ? githubRateLimitMessage(retryAt, "El PR no se cerró ni pasó a observación.")
+            : "GitHub limitó las consultas REST temporalmente. El PR no se cerró ni pasó a observación. Intentá de nuevo tras el reinicio.";
+        guard.release();
+        mutation.setError(message, { recoverable: true });
+        notifyDetached(message);
+        return;
+      }
       const messages = {
         queued: manual ? "Reevaluación con Astra en cola." : "Resolución con Astra en cola.",
         observing: "En observación hasta que lo retomes.",
@@ -121,9 +130,8 @@ function resolutionDialog(r, confirm) {
     } catch {
       const message =
         "Sin confirmación. Actualizá el panel y revisá GitHub antes de repetir la acción.";
-      mutation.setError(message, { recoverable: true, showRefresh: true });
-      guard.release();
       restore = false;
+      mutation.setError(message, { recoverable: false, showRefresh: true });
       notifyDetached(message);
     } finally {
       if (restore) guard.release();
@@ -158,30 +166,52 @@ function resolutionDialog(r, confirm) {
         "Retomar",
       ],
     }[action];
+    let mutation;
     const cancel = button(
       "btn",
       "Cancelar",
-      () => (resume || manual ? $("detail").close() : resolutionDialog(r)),
+      () =>
+        mutation?.isLocked?.() || resume || manual ? $("detail").close() : resolutionDialog(r),
       "Cancelar",
     );
-    let mutation;
     const submit = button(
       "btn " + (action === "discard" ? "discard" : "primary"),
       label,
       () => send(action, mutation),
       label,
     );
+    const retryAt =
+      typeof githubRestRetryAt === "function"
+        ? githubRestRetryAt()
+        : typeof data !== "undefined" && data.githubRetryAt > Date.now()
+          ? data.githubRetryAt
+          : 0;
     if ((resume || manual) && r.processing?.reason)
       panel.append(el("p", "orange", r.processing.reason));
+    if (retryAt > 0 && action === "discard" && typeof githubRestCallout === "function")
+      panel.append(
+        githubRestCallout(
+          retryAt,
+          "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+        ),
+      );
     panel.append(el("p", "", detail));
+    if (
+      retryAt > 0 &&
+      (action === "astra" || action === "reevaluate" || action === "resume") &&
+      typeof githubRestQueuedNote === "function"
+    )
+      panel.append(githubRestQueuedNote(retryAt));
     if (manual && astra) {
       panel.append(el("p", "orange", astra), div("dialog-actions flex", cancel));
       return showDetail(title, panel);
     }
+    let consent = null;
     if (action === "astra" || manual) {
-      const consent = Object.assign(el("input"), { type: "checkbox" });
+      consent = Object.assign(el("input"), { type: "checkbox" });
       submit.disabled = true;
       consent.onchange = () => {
+        if (mutation?.isLocked?.()) return;
         submit.disabled = !consent.checked;
       };
       panel.append(
@@ -199,6 +229,9 @@ function resolutionDialog(r, confirm) {
       actions,
       closeButton: cancel,
       submitButton: submit,
+      onLock: () => {
+        if (consent) consent.disabled = true;
+      },
     });
     panel.append(mutation.feedback, actions);
     return showDetail(title, panel);
@@ -206,10 +239,14 @@ function resolutionDialog(r, confirm) {
 
   const close = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
   const actions = div("dialog-actions flex", close);
+  const optionButtons = [];
   const mutation = createModalMutation({
     initialError: error || "",
     actions,
     closeButton: close,
+    onLock: () => {
+      for (const btn of optionButtons) btn.disabled = true;
+    },
   });
   function option(symbol, label, description, run, disabled = false) {
     const control = button(
@@ -221,6 +258,7 @@ function resolutionDialog(r, confirm) {
       icon("next"),
     );
     control.disabled = disabled;
+    optionButtons.push(control);
     return control;
   }
   const options = div(

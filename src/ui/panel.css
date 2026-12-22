@@ -298,9 +298,13 @@ h1 {
   height: 15px;
   margin-top: 2px;
 }
-#refresh:hover,
+#refresh:not(:disabled):hover,
 #refresh[aria-busy] {
   color: white;
+}
+#refresh:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 #refresh.stale-sync {
   color: var(--orange);
@@ -2161,6 +2165,25 @@ code {
 .fields dd a {
   justify-content: flex-end;
 }
+.github-limit-callout {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--orange) 35%, var(--border));
+  background: color-mix(in srgb, var(--orange) 10%, var(--inset));
+}
+.github-limit-title {
+  color: var(--orange);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.github-limit-body {
+  margin-top: 4px;
+  color: var(--soft);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
 .sync-list {
   display: grid;
   gap: 8px;
@@ -2339,6 +2362,10 @@ dialog .pink {
 #notice.bad {
   color: var(--orange);
   background: #302024;
+}
+#notice.info {
+  color: var(--blue);
+  background: #192338;
 }
 
 @media (max-width: 1210px) {
@@ -3380,6 +3407,10 @@ dialog .selector-consent:not([hidden]) {
   display: flex;
   align-items: flex-start;
   color: var(--orange);
+}
+dialog .selector-consent:has(input:disabled) {
+  opacity: 0.55;
+  cursor: default;
 }
 .selector-panel .selector-actions .selector-consent {
   flex: 0 0 100%;

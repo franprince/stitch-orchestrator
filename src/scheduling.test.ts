@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { allowed } from "./candidate";
+import { reviewable } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { fullName, Queue } from "./queue";
 import { quota } from "./quota";
@@ -102,14 +102,14 @@ test("ordinary backend goes to Opus even on tiny patches, protected files stay o
     "app/api/report.ts",
     "backend/metrics.ts",
   ]) {
-    expect(allowed(path, repos[1])).toBeTrue();
+    expect(reviewable(path)).toBeTrue();
     expect(classifyReview([{ paths: [path], lines: 12 }], 1)).toMatchObject({
       model: "opus",
       reasons: ["backend"],
     });
   }
   for (const path of ["src/server/.env", "src/server/credentials.json", "src/server/secrets.ts"])
-    expect(allowed(path, repos[1])).toBeFalse();
+    expect(reviewable(path)).toBeFalse();
   expect(inspectionOnly({ paths: ["src/server/foo.ts"], lines: 1251 })).toBeTrue();
 });
 test("isolate data PRs, validate their result and stop before any GitHub mutation", async () => {

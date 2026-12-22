@@ -30,9 +30,18 @@ type Question = {
   doubt: boolean;
   retry?: boolean;
 };
+export type DismissalRecord = {
+  insight: string;
+  title: string;
+  goals: string[];
+  reason: string;
+  created: number;
+  state: "SENT" | "REFUSED" | "UNKNOWN";
+};
 export type Plan = {
   options: Option[];
   reason: string;
+  retryable?: boolean;
 } & (
   | { action: "start"; item: Option }
   | { action: "ask"; question: Question }
@@ -130,6 +139,8 @@ function question(
 }
 
 export class LoopDecisions {
+  private active = new Set<string>();
+  private retryCooldownStmt;
   constructor(
     private db: Database,
     private config: LoopAutomation,
@@ -144,25 +155,93 @@ export class LoopDecisions {
       CREATE TABLE IF NOT EXISTS loop_dismissals (
         workspace TEXT NOT NULL, insight TEXT NOT NULL, repo TEXT NOT NULL,
         reason TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '', goals TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY(workspace, insight)
       );
     `);
+    const columns = new Set(
+      db
+        .query<{ name: string }, []>("PRAGMA table_info(loop_dismissals)")
+        .all()
+        .map((c) => c.name),
+    );
+    if (!columns.has("title"))
+      db.run("ALTER TABLE loop_dismissals ADD COLUMN title TEXT NOT NULL DEFAULT ''");
+    if (!columns.has("goals"))
+      db.run("ALTER TABLE loop_dismissals ADD COLUMN goals TEXT NOT NULL DEFAULT '[]'");
+    this.retryCooldownStmt = db.query<{ count: number; earliest: number | null }, [number]>(
+      "SELECT COUNT(*) AS count, MIN(created) AS earliest FROM loop_decisions WHERE key LIKE 'strong:%' AND result IS NOT NULL AND created > ?",
+    );
+  }
+
+  retryCooldownKey(now = Date.now()): string {
+    const row = this.retryCooldownStmt.get(now - 5 * 60_000);
+    return row?.count ? `${row.count}:${row.earliest ?? 0}` : "0";
   }
 
   available(repo: string) {
     return loopModelAvailable(repo, this.config.env ?? {});
   }
 
-  claimDismissal(repo: string, workspace: string, insight: string, reason: string) {
+  claimDismissal(
+    repo: string,
+    workspace: string,
+    insight: string,
+    reason: string,
+    title = "",
+    goals: readonly string[] = [],
+  ) {
     return (
-      this.db.run("INSERT OR IGNORE INTO loop_dismissals VALUES(?,?,?,?,?,'UNKNOWN')", [
-        workspace,
-        insight,
-        repo,
-        reason,
-        Date.now(),
-      ]).changes > 0
+      this.db.run(
+        "INSERT OR IGNORE INTO loop_dismissals(workspace,insight,repo,reason,created,state,title,goals) VALUES(?,?,?,?,?,'UNKNOWN',?,?)",
+        [workspace, insight, repo, reason, Date.now(), title, JSON.stringify(goals)],
+      ).changes > 0
     );
+  }
+
+  allDismissals(): Map<string, DismissalRecord[]> {
+    const grouped = new Map<string, DismissalRecord[]>();
+    const rows = this.db
+      .query<
+        {
+          workspace: string;
+          insight: string;
+          repo: string;
+          reason: string;
+          created: number;
+          state: string;
+          title: string;
+          goals: string;
+        },
+        []
+      >(
+        "SELECT workspace,insight,repo,reason,created,state,title,goals FROM loop_dismissals ORDER BY created DESC,rowid DESC",
+      )
+      .all();
+    for (const row of rows) {
+      let goals: string[] = [];
+      try {
+        const parsed = JSON.parse(row.goals);
+        if (Array.isArray(parsed)) goals = parsed.filter((g): g is string => typeof g === "string");
+      } catch {
+        goals = [];
+      }
+      const state: DismissalRecord["state"] =
+        row.state === "SENT" || row.state === "REFUSED" ? row.state : "UNKNOWN";
+      const record: DismissalRecord = {
+        insight: row.insight,
+        title: row.title || "",
+        goals,
+        reason: row.reason,
+        created: row.created,
+        state,
+      };
+      const key = row.repo + "\0" + row.workspace;
+      const list = grouped.get(key);
+      if (list) list.push(record);
+      else grouped.set(key, [record]);
+    }
+    return grouped;
   }
 
   finishDismissal(workspace: string, insight: string, state: "SENT" | "REFUSED" | "RETRY") {
@@ -182,8 +261,11 @@ export class LoopDecisions {
 
   // One choice per suggestion, in the same order as the dashboard. Never offer
   // rejected alternatives to a model, or let a rejected alternative veto a good one.
-  plan(repo: string, board: Board, tasks: LoopTask[], options: Option[]): Plan {
-    const wait = (reason: string): Plan => ({ options, action: "wait", reason });
+  plan(repo: string, board: Board, tasks: LoopTask[], options: Option[], now = Date.now()): Plan {
+    const wait = (reason: string, retryable = false): Plan =>
+      retryable
+        ? { options, action: "wait", reason, retryable: true }
+        : { options, action: "wait", reason };
     for (const insight of options[0].insights) {
       const receipt = this.db
         .query<{ state: string }, [string, string]>(
@@ -213,7 +295,11 @@ export class LoopDecisions {
     const retryKey = "retry:strong:" + key;
     const retried = read.get(retryKey);
     const row = retried ?? strong ?? first;
-    if (row && !row.result) return wait("Consulta sin confirmar. No se repetirá el envío.");
+    const rowKey = retried ? retryKey : strong ? "strong:" + key : key;
+    if (row && !row.result) {
+      if (this.active.has(rowKey)) return wait("Consulta en curso.");
+      return wait("Consulta sin confirmar. Podés reintentarla manualmente.", true);
+    }
     const recorded = row?.result ? JSON.parse(row.result) : undefined;
     // Old completed escalations stored only {error:true}. A NULL receipt
     // always means delivery is unknown. New attempts distinguish a rejected
@@ -232,14 +318,14 @@ export class LoopDecisions {
           "http_422",
           "http_429",
         ].includes(recorded.failure));
-    if (retry && Date.now() - strong.created < 5 * 60_000)
+    if (retry && now - strong.created < 5 * 60_000)
       return wait("Segunda opinión fallida. Se reintentará tras cinco minutos.");
     if (
       (recorded?.error && !retry) ||
       (recorded?.action === "manual" &&
         recorded.reason === "No se pudo confirmar la decisión. Revisá la sugerencia.")
     )
-      return wait("No se pudo confirmar la consulta.");
+      return wait("No se pudo confirmar la consulta. Podés reintentarla manualmente.", true);
     const ranked = options.toSorted((a, b) => (a.rank ?? 999) - (b.rank ?? 999));
     const item = ranked.find((s) => s.advice.verdict === "suggest");
     if (!row && item) return { options, item, action: "start", reason: "Sugerida por el asesor" };
@@ -287,7 +373,7 @@ export class LoopDecisions {
       !first &&
       !!this.db
         .query("SELECT 1 FROM loop_preferences WHERE profile=? AND learned>?")
-        .get(q.profile, Date.now() - 30 * 86_400_000);
+        .get(q.profile, now - 30 * 86_400_000);
     q.strong = !!first || q.learned || !hasAstra(repo, this.config.env ?? {});
     if (q.strong) q.key = "strong:" + key;
     return { options, action: "ask", question: q, reason: "Pendiente de " + this.label(q) };
@@ -302,6 +388,49 @@ export class LoopDecisions {
     );
   }
 
+  retry(repo: string, workspace: string, optionKeys: string[]): boolean {
+    if (!optionKeys.length) return false;
+    const key = createHash("sha256")
+      .update(JSON.stringify([repo, workspace, [...optionKeys].sort()]))
+      .digest("hex");
+    const isFailed = (row: { result: string | null } | null) => {
+      if (!row) return false;
+      if (!row.result) return true;
+      const recorded = JSON.parse(row.result);
+      return (
+        recorded?.error === true ||
+        (recorded?.action === "manual" &&
+          recorded.reason === "No se pudo confirmar la decisión. Revisá la sugerencia.")
+      );
+    };
+    return this.db
+      .transaction(() => {
+        const read = this.db.query<{ result: string | null }, [string, string]>(
+          "SELECT result FROM loop_decisions WHERE key=? AND repo=?",
+        );
+        const first = read.get(key, repo);
+        const strongKey = "strong:" + key;
+        const strong = read.get(strongKey, repo);
+        const retryKey = "retry:strong:" + key;
+        const retried = read.get(retryKey, repo);
+        const row = retried ?? strong ?? first;
+        const rowKey = retried ? retryKey : strong ? strongKey : key;
+        if (!row || this.active.has(rowKey) || !isFailed(row)) return false;
+        const keys = [rowKey];
+        if (rowKey === retryKey && strong && !this.active.has(strongKey) && isFailed(strong))
+          keys.push(strongKey);
+        let deleted = 0;
+        for (const k of keys) {
+          deleted += this.db.run("DELETE FROM loop_decisions WHERE key=? AND repo=?", [
+            k,
+            repo,
+          ]).changes;
+        }
+        return deleted > 0;
+      })
+      .immediate();
+  }
+
   async ask(repo: string, q: Question) {
     if (
       !this.db.run("INSERT OR IGNORE INTO loop_decisions VALUES(?,?,?,?,NULL)", [
@@ -312,6 +441,7 @@ export class LoopDecisions {
       ]).changes
     )
       return;
+    this.active.add(q.key);
     let decision: Decision | undefined;
     let failure: string | undefined;
     try {
@@ -333,6 +463,8 @@ export class LoopDecisions {
       decision = parseDecision(JSON.parse(text), q.options.length);
     } catch (error) {
       failure ??= modelFailure(error);
+    } finally {
+      this.active.delete(q.key);
     }
     this.db
       .transaction(() => {

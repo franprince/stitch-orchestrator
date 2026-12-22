@@ -122,38 +122,111 @@ export class GitHubError extends Error {
   }
 }
 
+const refusalStatuses = [401, 403, 404, 422, 429];
+
+export function isGitHubRefusal(error: unknown, extra: readonly number[] = []): boolean {
+  return (
+    error instanceof GitHubError &&
+    (refusalStatuses.includes(error.status) || extra.includes(error.status))
+  );
+}
+
+// Share the REST limit across repositories. GraphQL dashboard syncs have their
+// own quota and must keep running while REST waits for GitHub's reset.
+let restToken: string | undefined;
+let retryAt = 0;
+const validators = new Map<string, { etag: string; json: string }>();
+
+export function githubRetryAt() {
+  return restToken === process.env.GITHUB_TOKEN && retryAt > Date.now() ? retryAt : 0;
+}
+
+function observeQuota(res: Response) {
+  const now = Date.now();
+  const exhausted = res.headers?.get("x-ratelimit-remaining") === "0";
+  const reset = Number(res.headers?.get("x-ratelimit-reset")) * 1000;
+  const after = Number(res.headers?.get("retry-after")) * 1000;
+  const limited = res.status === 429 || (res.status === 403 && (exhausted || after > 0));
+  if (!limited && !exhausted) return;
+  const until = Math.max(
+    exhausted && Number.isFinite(reset) ? reset : 0,
+    limited && Number.isFinite(after) && after > 0 ? now + after : 0,
+  );
+  const next = until > now ? until + 1000 : now + 60_000;
+  if (next > retryAt) {
+    retryAt = next;
+    console.warn("GitHub REST quota exhausted until", new Date(next).toISOString());
+  }
+}
+
 function repository(repo: Repo, request?: typeof fetch): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
-    const res = await (request ?? fetch)("https://api.github.com/" + repoPath(repo, path), {
+    if (restToken !== token) {
+      restToken = token;
+      retryAt = 0;
+      validators.clear();
+    }
+    if (githubRetryAt()) throw new GitHubError(429, method, path);
+    const key = repoPath(repo, path);
+    const revalidate =
+      method === "GET" && /^(pulls[/?]|branches\/develop$|issues\/\d+\/comments)/.test(path);
+    const cached = revalidate ? validators.get(key) : undefined;
+    const res = await (request ?? fetch)("https://api.github.com/" + key, {
       method,
       headers: {
         Authorization: "Bearer " + token,
         "Content-Type": "application/json",
+        ...(cached && { "If-None-Match": cached.etag }),
       },
       redirect: "error",
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(30000),
     });
+    if (restToken === token) observeQuota(res);
+    // Reuse evidence only when GitHub has just confirmed that it is current.
+    if (cached && res.status === 304) return JSON.parse(cached.json);
     if (!res.ok) throw new GitHubError(res.status, method, path);
+    const etag = revalidate && res.headers?.get("etag");
+    if (etag && res.status === 200) {
+      const json = await res.text();
+      const result = JSON.parse(json);
+      if (restToken === token && json.length <= 128 * 1024) {
+        validators.delete(key);
+        if (validators.size >= 128) validators.delete(validators.keys().next().value!);
+        validators.set(key, { etag, json });
+      }
+      return result;
+    }
     return res.status === 204 ? null : res.json();
   };
 }
 
-export function githubCli(repo: Repo): API {
+export function githubCli(repo: Repo, timeout = 30000): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return async (path, method = "GET", body) => {
     const args = ["gh", "api", "--method", method, repoPath(repo, path)];
     if (body) args.push("--input", "-");
+    const signal = AbortSignal.timeout(timeout);
     const proc = Bun.spawn(args, {
       stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
       stdout: "pipe",
       stderr: "inherit",
+      signal,
+      killSignal: "SIGKILL",
     });
-    const output = await new Response(proc.stdout).text();
-    if (await proc.exited) throw Error(method + " " + path.split("?")[0] + " gh api failed");
-    return output.trim() ? JSON.parse(output) : null;
+    const label = method + " " + path.split("?")[0] + " gh api";
+    try {
+      // A child of gh may keep the pipe open even after gh exits.
+      const stdout = proc.stdout.pipeThrough(new TransformStream(), { signal });
+      const [output, code] = await Promise.all([new Response(stdout).text(), proc.exited]);
+      if (code) throw Error(label + " failed");
+      return output.trim() ? JSON.parse(output) : null;
+    } catch (error) {
+      if (signal.aborted || proc.signalCode) throw Error(label + " killed or timed out");
+      throw error;
+    }
   };
 }
 

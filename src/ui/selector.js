@@ -63,13 +63,26 @@ function selectorDetail() {
       dirtyConfirm.hidden = true;
     }
     requestDiscardConfirm = (next) => {
-      pendingDiscard = next;
+      const origin =
+        !dirtyConfirm.hidden &&
+        pendingDiscard?.origin &&
+        (!next.origin ||
+          next.origin === dirtyCancel ||
+          next.origin === dirtyProceed ||
+          dirtyConfirm.contains?.(next.origin))
+          ? pendingDiscard.origin
+          : next.origin;
+      pendingDiscard = { ...next, origin };
       if (next.type === "back") {
         dirtyMessage.textContent =
           "Hay cambios sin guardar en " +
           repo +
           ". Si volvés a Estado del servicio, se van a descartar.";
         dirtyProceed.textContent = "Descartar y salir";
+      } else if (next.type === "close") {
+        dirtyMessage.textContent =
+          "Hay cambios sin guardar en " + repo + ". Si cerrás el selector, se van a descartar.";
+        dirtyProceed.textContent = "Descartar y cerrar";
       } else {
         dirtyMessage.textContent =
           "Hay cambios sin guardar en " +
@@ -80,7 +93,7 @@ function selectorDetail() {
         dirtyProceed.textContent = "Descartar y cambiar";
       }
       dirtyConfirm.hidden = false;
-      dirtyProceed.focus?.();
+      dirtyCancel.focus?.();
     };
     dirtyCancel.onclick = () => {
       const origin = pendingDiscard?.origin;
@@ -94,6 +107,9 @@ function selectorDetail() {
       if (!next) return;
       if (next.type === "back") {
         healthDetail({ tab: "status" });
+      } else if (next.type === "close") {
+        if (typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
+        $("detail")?.close?.();
       } else {
         projectSelect.value = next.repo;
         renderSelector();
@@ -211,10 +227,10 @@ function selectorDetail() {
       value: "save",
     });
     const actions = div("selector-actions flex");
-    const mutation = createModalMutation({ actions });
+    const mutation = createModalMutation({ actions, submitButton: save });
     actions.append(mutation.feedback, consent, dirtyConfirm, reset, preview, save);
     form.append(actions);
-    function update() {
+    function syncButtons() {
       const paid = Object.values(controls).some((input) => input.value === "astra");
       consent.hidden = !paid;
       if (!paid) useAPI.checked = false;
@@ -224,7 +240,17 @@ function selectorDetail() {
       const needsConsent = paid && !useAPI.checked;
       preview.disabled = unavailable;
       save.disabled = unavailable || needsConsent;
+      return { unavailable, needsConsent };
+    }
+    function update() {
       if (!isDirty()) clearDirtyConfirm();
+      if (mutation.isLocked?.()) {
+        preview.disabled = true;
+        save.disabled = true;
+        save.hidden = true;
+        return;
+      }
+      const { unavailable, needsConsent } = syncButtons();
       if (unavailable) {
         mutation.setError("Falta configurar un modelo elegido. Seleccioná otro para continuar.", {
           recoverable: true,
@@ -238,10 +264,12 @@ function selectorDetail() {
       } else {
         mutation.setIdle();
       }
+      preview.disabled = unavailable;
+      save.disabled = unavailable || needsConsent;
     }
     let submitting = false;
     async function submitSelector(action) {
-      if (submitting) return;
+      if (submitting || mutation.isLocked?.()) return;
       if (action === "save" && save.disabled) return;
       if (action === "preview" && preview.disabled) return;
       submitting = true;
@@ -271,6 +299,7 @@ function selectorDetail() {
               : {
                   kind: "error",
                   message: "Revisá los modelos y los umbrales disponibles.",
+                  recoverable: true,
                   showRefresh: false,
                 };
           return;
@@ -308,6 +337,7 @@ function selectorDetail() {
           kind: "error",
           message:
             "No se pudo confirmar la operación. Actualizá el panel para comprobar el resultado.",
+          recoverable: false,
           showRefresh: true,
         };
       } finally {
@@ -316,17 +346,24 @@ function selectorDetail() {
           if (saved) {
             projectSelect.disabled = false;
           } else {
-            for (const input of fields) input.disabled = false;
-            update();
+            const locked =
+              outcome?.kind === "stale" ||
+              (outcome?.kind === "error" && outcome.recoverable === false);
+            for (const input of fields) {
+              if (locked && (input === save || input === preview)) continue;
+              input.disabled = false;
+            }
+            if (!locked) update();
             if (outcome?.kind === "status") {
               mutation.setStatus(outcome.message);
             } else if (outcome?.kind === "stale") {
-              mutation.setStale(outcome.message, { keepSubmit: true });
+              mutation.setStale(outcome.message);
             } else if (outcome?.kind === "error") {
               mutation.setError(outcome.message, {
-                recoverable: true,
+                recoverable: outcome.recoverable !== false,
                 showRefresh: outcome.showRefresh,
               });
+              if (!locked) syncButtons();
             }
           }
         }
@@ -360,6 +397,13 @@ function selectorDetail() {
   };
   renderSelector();
   showDetail("Selector de modelos", section);
+  if (typeof setDetailBeforeClose === "function") {
+    setDetailBeforeClose(({ origin } = {}) => {
+      if (!isCurrentDirty()) return true;
+      requestDiscardConfirm({ type: "close", origin });
+      return false;
+    });
+  }
 }
 
 globalThis.selectorDetail = selectorDetail;

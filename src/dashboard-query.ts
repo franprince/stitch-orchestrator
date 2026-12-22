@@ -25,6 +25,9 @@ type ReviewAction = {
   previous?: { sha: string; commentId: number; requested: number };
 };
 export type ClassifiedRow = ReturnType<typeof classify>[number] & {
+  loopPR?: boolean;
+  loopBlock?: string;
+  loopManual?: boolean;
   conflictFix?: { result?: string; [key: string]: unknown };
   resolution?: ReturnType<BlockResolutions["action"]>;
   reviewAction?: ReviewAction;

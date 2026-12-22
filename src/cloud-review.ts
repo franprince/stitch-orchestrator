@@ -1,14 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { reviewAstra } from "./astra-review";
-import { createLimiter, mapWithConcurrency } from "./auto-recovery";
 import { inspectConcurrency } from "./batch-limits";
+import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { fullName } from "./queue";
 import { fromGitHub, oid, type Source } from "./review-patch";
 import { astraKey, independentRoutine } from "./review-selector";
-import { fireRoutine } from "./routine";
+import { fireRoutine, isRejected } from "./routine";
 import type { Batch } from "./worker";
 
 type Settings = Record<string, string | undefined>;
@@ -130,7 +130,13 @@ async function send(
   await ctx.beforeSend(item);
   b.cloud.phase = "sending";
   ctx.save();
-  await fn();
+  try {
+    await fn();
+  } catch (error) {
+    if (!isRejected(error)) throw error;
+    // No session was created. The job stays pending for the next cycle.
+    console.warn("Review dispatch rejected", b.repo, b.id, error.message);
+  }
   b.cloud.phase = "review";
   ctx.save();
 }

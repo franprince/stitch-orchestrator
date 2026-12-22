@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { maxBatchSize } from "./batch-limits";
 import { checks, workflows } from "./ci";
+import { createAbortingLimiter, mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { description, fold, markdown, plain } from "./pr-markdown";
 import { fullName, type Repo, slug } from "./queue";
@@ -70,57 +71,6 @@ function change(sha: string, title: string, pr?: number, body?: string, batch?: 
 }
 
 const maxConcurrency = 8;
-
-function createLimiter(concurrency: number) {
-  let active = 0;
-  let aborted = false;
-  let abortError: unknown;
-  const queue: Array<{
-    fn: () => Promise<any>;
-    resolve: (value: any) => void;
-    reject: (reason: any) => void;
-  }> = [];
-
-  const drain = () => {
-    while (active < concurrency && queue.length > 0) {
-      const task = queue.shift()!;
-      if (aborted) {
-        task.reject(abortError);
-        continue;
-      }
-      active++;
-      Promise.resolve()
-        .then(task.fn)
-        .then(
-          (value) => {
-            active--;
-            task.resolve(value);
-            drain();
-          },
-          (err) => {
-            active--;
-            if (!aborted) {
-              aborted = true;
-              abortError = err;
-            }
-            task.reject(err);
-            while (queue.length > 0) queue.shift()!.reject(abortError);
-          },
-        );
-    }
-  };
-
-  return {
-    run<T>(fn: () => Promise<T>): Promise<T> {
-      if (aborted) return Promise.reject(abortError);
-      return new Promise<T>((resolve, reject) => {
-        queue.push({ fn, resolve, reject });
-        drain();
-      });
-    },
-    isAborted: () => aborted,
-  };
-}
 
 async function getPull(api: API, n: number) {
   try {
@@ -192,7 +142,7 @@ export function comparison(main: string, head: string, page = 1) {
 export async function buildNotes(x: Candidate, api: API, first?: any): Promise<Notes> {
   const { repo, main, dev, sha } = x;
   if (![main, dev, sha].every((s) => shaPattern.test(s))) throw Error("Invalid release range");
-  const limiter = createLimiter(maxConcurrency);
+  const limiter = createAbortingLimiter(maxConcurrency);
   const diff = first ?? (await api(comparison(main, sha)));
   const total = diff.ahead_by;
   if (
@@ -257,27 +207,12 @@ export async function buildNotes(x: Candidate, api: API, first?: any): Promise<N
     return pending;
   };
   const entries = spine.reverse();
-  const results: Change[][] = new Array(entries.length);
-  let next = 0;
-  let failure: unknown;
-  let failed = false;
-  const workers = Array.from({ length: Math.min(maxConcurrency, entries.length) }, async () => {
-    while (!failed && !limiter.isAborted()) {
-      const i = next++;
-      if (i >= entries.length) return;
-      try {
-        results[i] = await explain(repo, entries[i], fetchPull);
-      } catch (err) {
-        if (!failed) {
-          failed = true;
-          failure = err;
-        }
-        return;
-      }
-    }
-  });
-  await Promise.all(workers);
-  if (failed) throw failure;
+  const results = await mapWithConcurrency(
+    entries,
+    maxConcurrency,
+    (entry) => explain(repo, entry, fetchPull),
+    limiter.isAborted,
+  );
   const changes = results.flat();
   const files: FileChange[] = diff.files.map(
     ({ filename, previous_filename, status, additions, deletions }: FileChange) => {

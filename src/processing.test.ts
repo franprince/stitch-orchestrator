@@ -675,3 +675,359 @@ test("previousAttempt resolves every BatchReasonCode in es-AR and preserves lega
   expect(status(701)?.reason).not.toContain("Externally merged");
   expect(status(702)?.reason).toContain("dos intentos consecutivos: test-job");
 });
+
+test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-merge, allow manual review/merge, and reset on a new SHA", async () => {
+  const { panel, worker, pr, sync, status } = fixture();
+  const cases = [
+    { num: 801, result: "sensitive", snippet: "evaluación del diff" },
+    { num: 802, result: "protected", snippet: "biome.json" },
+    { num: 803, result: "inconclusive", snippet: "segunda opinión" },
+    { num: 804, result: "unconfigured", snippet: "Falta una clave" },
+    { num: 805, result: "blocked", snippet: "controles de GitHub" },
+    { num: 806, result: "unavailable", snippet: "controles de GitHub" },
+    { num: 807, result: "refused", snippet: "controles de GitHub" },
+    { num: 808, result: "unknown", snippet: "controles de GitHub" },
+  ] as const;
+  const loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: cases.map((c) => ({
+          id: "t-" + c.num,
+          title: "Loop " + c.num,
+          goals: ["goal"],
+          insights: ["idea"],
+          updated: 1,
+          state: "COMPLETED",
+          pr: c.num,
+        })),
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error();
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+  panel.loops = loops;
+  await sync(
+    cases.map((c) => pr(c.num, "src/ui/loops.js")),
+    ownRepo,
+  );
+  await loops.tick();
+
+  const advanceCalls: string[] = [];
+  const resultsByNum = new Map<number, string>(cases.map((c) => [c.num, c.result]));
+  panel.codex.advance = async (row) => {
+    advanceCalls.push(`${row.num}:${row.sha}`);
+    return resultsByNum.get(row.num) ?? "waiting";
+  };
+
+  let now = Date.now();
+  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+    await panel.advanceLoopPRs(now);
+    now += 30_000;
+  }
+  expect(advanceCalls).toHaveLength(cases.length);
+
+  const rowOf = (num: number) =>
+    panel
+      .listPRs(new URLSearchParams("repo=" + ownRepo + "&pageSize=50"))
+      .items.find((r) => r.num === num);
+
+  for (const c of cases) {
+    const row = rowOf(c.num);
+    expect(row?.loopPR).toBe(true);
+    expect(row?.loopManual).toBe(true);
+    expect(row?.processing).toMatchObject({
+      status: "manual",
+      reason: expect.stringContaining(c.snippet),
+    });
+    expect(row?.reviewAction).toMatchObject({ kind: "codex", status: "ready" });
+    expect(row?.canMerge).toBe(false);
+  }
+
+  // Subsequent advanceLoopPRs ticks must not re-advance or auto-merge handed-off commits.
+  const approvedReview = (num: number, head = sha(num)) => ({
+    reviewDecision: "APPROVED",
+    reviews: {
+      totalCount: 1,
+      nodes: [
+        {
+          state: "APPROVED",
+          author: { login: "chatgpt-codex-connector", __typename: "Bot" },
+          commit: { oid: head },
+        },
+      ],
+    },
+  });
+  await sync(
+    [
+      pr(801, "src/ui/loops.js", approvedReview(801)),
+      pr(802, "src/ui/loops.js", { ...approvedReview(802), reviewDecision: "REVIEW_REQUIRED" }),
+    ],
+    ownRepo,
+  );
+  expect(rowOf(801)?.canMerge).toBe(true);
+  // Existing safety gates remain enforced (REVIEW_REQUIRED blocks manual merge).
+  expect(rowOf(802)?.canMerge).toBe(false);
+
+  advanceCalls.length = 0;
+  await panel.advanceLoopPRs(now);
+  now += 30_000;
+  expect(advanceCalls).toEqual([]);
+  expect(rowOf(801)?.loopManual).toBe(true);
+  expect(rowOf(801)?.canMerge).toBe(true);
+
+  // Manual Codex review via orchestratorAction succeeds on an eligible handed-off commit
+  // and rejects a stale SHA.
+  const sentReviews: Array<[number, string]> = [];
+  panel.codex.send = async (num, head) => {
+    sentReviews.push([num, head]);
+    return { result: "sent", commentId: 42 };
+  };
+  expect(
+    await panel.orchestratorAction(
+      "review",
+      new URLSearchParams({ repo: ownRepo, pr: "803", sha: sha(999) }),
+      () => true,
+    ),
+  ).toEqual({ result: "stale" });
+  expect(
+    await panel.orchestratorAction(
+      "review",
+      new URLSearchParams({ repo: ownRepo, pr: "803", sha: sha(803) }),
+      () => true,
+    ),
+  ).toEqual({ result: "sent", commentId: 42 });
+  expect(sentReviews).toEqual([[803, sha(803)]]);
+
+  // Manual merge via orchestratorAction succeeds on an eligible handed-off commit
+  // and rejects a stale SHA.
+  const mergedPRs: Array<[number, string]> = [];
+  panel.codex.merge = async (num, head) => {
+    mergedPRs.push([num, head]);
+    return { result: "merged", commit: sha(777) };
+  };
+  expect(
+    await panel.orchestratorAction(
+      "merge",
+      new URLSearchParams({ repo: ownRepo, pr: "801", sha: sha(999), confirm: "develop" }),
+      () => true,
+    ),
+  ).toEqual({ result: "stale" });
+  expect(
+    await panel.orchestratorAction(
+      "merge",
+      new URLSearchParams({ repo: ownRepo, pr: "801", sha: sha(801), confirm: "develop" }),
+      () => true,
+    ),
+  ).toEqual({ result: "merged", commit: sha(777) });
+  expect(mergedPRs).toEqual([[801, sha(801)]]);
+
+  // Pushing a new commit SHA clears the prior commit block and restores automatic Loop behavior.
+  const nextSha = sha(950);
+  await sync([pr(802, "src/ui/loops.js", { headRefOid: nextSha })], ownRepo);
+  const resetRow = rowOf(802);
+  expect(resetRow?.loopPR).toBe(true);
+  expect(resetRow?.loopManual).toBeUndefined();
+  expect(resetRow?.loopBlock).toBeUndefined();
+  expect(resetRow?.reviewAction).toBeUndefined();
+  expect(resetRow?.canMerge).toBe(false);
+  expect(status(802, ownRepo)?.status).toBe("eligible");
+
+  resultsByNum.set(802, "sent");
+  await panel.advanceLoopPRs(now);
+  expect(advanceCalls).toEqual([`802:${nextSha}`]);
+  // Handed-off PR #804 (still on its blocked SHA) remains handed off after another PR sends.
+  expect(rowOf(804)?.loopManual).toBe(true);
+});
+
+test("transient Loop PR waits stay blocked without triggering manual fallback", async () => {
+  const { panel, worker, pr, sync } = fixture();
+  const loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: [
+          {
+            id: "t-refreshing",
+            title: "Refreshing",
+            goals: ["goal"],
+            insights: ["idea"],
+            updated: 1,
+            state: "COMPLETED",
+            pr: 811,
+          },
+          {
+            id: "t-updated",
+            title: "Updated",
+            goals: ["goal"],
+            insights: ["idea"],
+            updated: 1,
+            state: "COMPLETED",
+            pr: 812,
+          },
+          {
+            id: "t-error",
+            title: "Transient error",
+            goals: ["goal"],
+            insights: ["idea"],
+            updated: 1,
+            state: "COMPLETED",
+            pr: 813,
+          },
+        ],
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error();
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+  panel.loops = loops;
+  const approved = (num: number) => ({
+    reviewDecision: "APPROVED",
+    reviews: {
+      totalCount: 1,
+      nodes: [
+        {
+          state: "APPROVED",
+          author: { login: "chatgpt-codex-connector", __typename: "Bot" },
+          commit: { oid: sha(num) },
+        },
+      ],
+    },
+  });
+  await sync(
+    [
+      pr(811, "src/ui/loops.js", approved(811)),
+      pr(812, "src/ui/loops.js", approved(812)),
+      pr(813, "src/ui/loops.js", approved(813)),
+    ],
+    ownRepo,
+  );
+  await loops.tick();
+
+  panel.codex.advance = async (row) => {
+    if (row.num === 811) return "refreshing";
+    if (row.num === 812) return "updated";
+    throw new Error("temporary network failure");
+  };
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  await panel.advanceLoopPRs(now + 30_000);
+
+  const rowOf = (num: number) =>
+    panel
+      .listPRs(new URLSearchParams("repo=" + ownRepo + "&pageSize=50"))
+      .items.find((r) => r.num === num);
+
+  for (const num of [811, 812, 813]) {
+    const row = rowOf(num);
+    expect(row?.loopPR).toBe(true);
+    expect(row?.loopManual).toBeUndefined();
+    expect(row?.processing?.status).toBe("blocked");
+    expect(row?.canMerge).toBe(false);
+    expect(row?.reviewAction).toBeUndefined();
+  }
+  expect(
+    await panel.orchestratorAction(
+      "merge",
+      new URLSearchParams({ repo: ownRepo, pr: "811", sha: sha(811), confirm: "develop" }),
+      () => true,
+    ),
+  ).toEqual({ result: "stale" });
+  expect(
+    await panel.orchestratorAction(
+      "review",
+      new URLSearchParams({ repo: ownRepo, pr: "813", sha: sha(813) }),
+      () => true,
+    ),
+  ).toEqual({ result: "stale" });
+
+  // Global pause (codexPaused) must stay blocked without manual fallback.
+  worker.controls.change(new URLSearchParams("action=pause&revision=0"), panel.batchRepos);
+  expect(rowOf(811)?.loopManual).toBeUndefined();
+  expect(rowOf(811)?.processing).toMatchObject({
+    status: "blocked",
+    reason: "Las revisiones están en pausa.",
+  });
+  expect(rowOf(811)?.canMerge).toBe(false);
+  worker.controls.change(new URLSearchParams("action=resume&revision=1&limit=6"), panel.batchRepos);
+
+  // Sync error wait (project?.wait) must stay blocked without manual fallback.
+  panel.metrics.recordSync(ownRepo, "error");
+  expect(rowOf(811)?.loopManual).toBeUndefined();
+  expect(rowOf(811)?.processing?.status).toBe("blocked");
+  expect(rowOf(811)?.canMerge).toBe(false);
+});
+
+test("Loop review sweeps rotate through live heads and ignore repeated worker wakes", async () => {
+  const { panel, worker, pr, sync } = fixture();
+  const nums = [22, 23, 24, 25, 26];
+  panel.loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: nums.map((n) => ({
+          id: String(n),
+          title: "Task",
+          goals: [],
+          insights: [],
+          updated: 1,
+          state: "COMPLETED",
+          pr: n,
+        })),
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error("unexpected");
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+  await sync(
+    nums.map((n) => pr(n)),
+    ownRepo,
+  );
+  await panel.loops.tick();
+  const checked: number[] = [];
+  panel.codex.advance = async (row) => {
+    checked.push(row.num);
+    return "waiting";
+  };
+  const now = Date.now();
+  await panel.advanceLoopPRs(now);
+  await panel.advanceLoopPRs(now + 100);
+  expect(checked).toHaveLength(2);
+  await panel.advanceLoopPRs(now + 30_000);
+  await panel.advanceLoopPRs(now + 60_000);
+  expect(checked).toHaveLength(6);
+  expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
+});

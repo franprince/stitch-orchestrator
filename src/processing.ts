@@ -31,6 +31,7 @@ type Pull = Row & {
   canMerge: boolean;
   loopPR?: boolean;
   loopBlock?: string;
+  loopManual?: boolean;
   loopReassess?: boolean;
 };
 type Context = {
@@ -213,7 +214,7 @@ export function processingFor({
       case "unknown":
         return manual("Actualización sin confirmar. Revisá la rama del PR en GitHub.");
     }
-    if (row.loopBlock) return blocked(row.loopBlock);
+    if (row.loopBlock) return row.loopManual ? manual(row.loopBlock) : blocked(row.loopBlock);
     if (repo === ownRepo && row.loopPR) {
       if (row.reviewAction?.status === "unknown")
         return blocked("Pedido a Codex sin confirmar. No se repetirá.");
@@ -271,8 +272,18 @@ export function processingFor({
           ? "GitHub registra cambios solicitados."
           : "El PR tiene una etiqueta de rechazo.",
       );
-    if (row.eligibility?.status === "excluded" && row.eligibility.reasons.includes("astra-manual"))
-      return manual("Astra no confirmó que el diff pueda procesarse automáticamente.");
+    if (row.eligibility?.status === "excluded") {
+      if (row.eligibility.reasons.includes("astra-error"))
+        return blocked(
+          "No se pudo confirmar la evaluación de Astra por un error del proveedor. Podés reintentarla manualmente.",
+        );
+      if (row.eligibility.reasons.includes("astra-manual"))
+        return manual(
+          row.eligibility.astraReason
+            ? "Astra solicitó revisión manual: " + row.eligibility.astraReason
+            : "Astra no confirmó que el diff pueda procesarse automáticamente.",
+        );
+    }
     if (scope?.status === "sensitive") return manual(scope.reason);
     if (scope?.status === "waiting") return blocked(scope.reason);
     const previous = project.held.get(row.num);
