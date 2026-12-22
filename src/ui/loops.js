@@ -922,10 +922,13 @@ function createLoopPanel() {
       return b;
     };
     select.replaceChildren(new Option(all + " (" + counts.total + ")", ""));
-    nav.replaceChildren(entry("", all, span("", counts.total)));
+    nav.replaceChildren(div("loop-groups-pin", entry("", all, span("", counts.total))));
     for (const p of projects) {
-      const group = el("details", "loop-group");
-      const opt = Object.assign(el("optgroup"), { label: p.repo });
+      const projectCount = counts.byProject?.get(p.repo) || 0;
+      const group = el("details", "loop-group" + (projectCount === 0 ? " is-empty" : ""));
+      const opt = Object.assign(el("optgroup"), {
+        label: p.repo + " (" + projectCount + ")",
+      });
       const key = p.repo;
       const active = p.goals.some((g) => loop === p.repo + "/" + g.id);
       const header = el(
@@ -933,6 +936,7 @@ function createLoopPanel() {
         "flex",
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
         span("", p.repo),
+        span("loop-group-count", projectCount),
         icon("down"),
       );
       header.dataset.focusKey = "loop-project:" + p.repo;
@@ -1090,8 +1094,10 @@ function createLoopPanel() {
       const pendingByLoop = new Map();
       const bucketTotals = metrics.map(() => 0);
       const bucketByLoop = metrics.map(() => new Map());
+      const bucketByProject = metrics.map(() => new Map());
       const matchesLoop = (p, x) => !loop || goals(p, x).some((g) => p.repo + "/" + g.id === loop);
       for (const p of projects) {
+        const projectPending = new Set();
         const waiting = (p.waiting ?? []).map((i) => ({
           ...i,
           insights: [i.id],
@@ -1104,22 +1110,24 @@ function createLoopPanel() {
         for (const s of [...p.solutions, ...waiting]) {
           const id = p.repo + "/" + s.insights.join("/");
           pendingAll.add(id);
+          projectPending.add(id);
           for (const g of goals(p, s)) {
             const loopKey = p.repo + "/" + g.id;
             if (!pendingByLoop.has(loopKey)) pendingByLoop.set(loopKey, new Set());
             pendingByLoop.get(loopKey).add(id);
           }
-          if (!matchesLoop(p, s)) continue;
           if (s.state === "AWAITING_SOLUTION") {
-            lists[0].push({ p, t: s });
+            if (matchesLoop(p, s)) lists[0].push({ p, t: s });
             continue;
           }
           if (!groups.has(id)) groups.set(id, { p, options: [] });
           groups.get(id).options.push(s);
         }
+        bucketByProject[0].set(p.repo, projectPending.size);
         for (const t of p.tasks) {
           const bucket = t.archived ? 4 : t.readyForReview ? 2 : terminal(t) ? 3 : 1;
           bucketTotals[bucket]++;
+          bucketByProject[bucket].set(p.repo, (bucketByProject[bucket].get(p.repo) || 0) + 1);
           for (const g of goals(p, t)) {
             const loopKey = p.repo + "/" + g.id;
             bucketByLoop[bucket].set(loopKey, (bucketByLoop[bucket].get(loopKey) || 0) + 1);
@@ -1129,6 +1137,7 @@ function createLoopPanel() {
       }
       bucketTotals[0] = pendingAll.size;
       for (const [loopKey, ids] of pendingByLoop) bucketByLoop[0].set(loopKey, ids.size);
+      const allPendingGroups = [];
       for (const group of groups.values()) {
         group.options.sort(
           (a, b) =>
@@ -1137,11 +1146,12 @@ function createLoopPanel() {
             (a.rank ?? 999) - (b.rank ?? 999),
         );
         group.t = group.options[0];
-        lists[0].push(group);
+        allPendingGroups.push(group);
+        if (group.options.some((s) => matchesLoop(group.p, s))) lists[0].push(group);
       }
       if (!error) {
         for (const k of picks.keys()) {
-          const group = lists[0].find((x) => x.t.key === k && x.p.ready);
+          const group = allPendingGroups.find((x) => x.t.key === k && x.p.ready);
           if (!group || group.t.advice.verdict !== picks.get(k).selected.advice.verdict)
             picks.delete(k);
           else picks.set(k, { ...group, selected: group.t });
@@ -1170,6 +1180,7 @@ function createLoopPanel() {
         label: metrics[activeBucket],
         total: bucketTotals[activeBucket],
         byLoop: bucketByLoop[activeBucket],
+        byProject: bucketByProject[activeBucket],
       });
       $("loop-tabs").replaceChildren(
         ...tabs.map((name, i) => {
