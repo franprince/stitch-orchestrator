@@ -2160,6 +2160,7 @@ function createModalMutation(options = {}) {
     actions: defaultActions = null,
     closeButton: defaultClose = null,
     submitButton: defaultSubmit = null,
+    onLock = null,
     closeDialog = () => {
       if ($("detail")?.open) $("detail").close();
     },
@@ -2171,6 +2172,7 @@ function createModalMutation(options = {}) {
   const initialCloseText = defaultClose?.textContent ?? "";
   const initialCloseLabel = defaultClose?.getAttribute?.("aria-label") ?? null;
   let state = "idle";
+  let locked = false;
   let refreshBtn = null;
   const status = div("modal-status flex");
   status.setAttribute("role", "status");
@@ -2215,6 +2217,7 @@ function createModalMutation(options = {}) {
 
   function setIdle(error = "") {
     state = "idle";
+    locked = false;
     clearRefresh();
     status.replaceChildren();
     alert.textContent = error;
@@ -2224,6 +2227,7 @@ function createModalMutation(options = {}) {
 
   function setStatus(message = "") {
     state = "idle";
+    locked = false;
     clearRefresh();
     alert.textContent = "";
     if (message) status.replaceChildren(message);
@@ -2234,6 +2238,7 @@ function createModalMutation(options = {}) {
 
   function setSubmitting(message) {
     state = "submitting";
+    locked = false;
     clearRefresh();
     alert.textContent = "";
     status.replaceChildren(span("spinner"), span("", message));
@@ -2246,6 +2251,7 @@ function createModalMutation(options = {}) {
     const keepSubmit = Boolean(opts.keepSubmit);
     const showRefresh = opts.showRefresh !== false;
     state = "stale";
+    locked = !keepSubmit;
     status.replaceChildren();
     alert.textContent = message;
     setCloseLabel(closeBtn);
@@ -2257,6 +2263,7 @@ function createModalMutation(options = {}) {
         submitBtn.hidden = true;
       }
     }
+    if (locked) onLock?.();
     if (showRefresh) ensureRefresh(actions, !keepSubmit);
   }
 
@@ -2267,6 +2274,7 @@ function createModalMutation(options = {}) {
     const recoverable = Boolean(opts.recoverable);
     const showRefresh = opts.showRefresh ?? !recoverable;
     state = "error";
+    locked = !recoverable;
     status.replaceChildren();
     alert.textContent = message;
     if (recoverable) {
@@ -2283,6 +2291,7 @@ function createModalMutation(options = {}) {
         submitBtn.disabled = true;
         submitBtn.hidden = true;
       }
+      onLock?.();
       if (showRefresh) ensureRefresh(actions, true);
       else clearRefresh();
     }
@@ -2294,6 +2303,7 @@ function createModalMutation(options = {}) {
     alert,
     controls: [defaultClose, defaultSubmit].filter(Boolean),
     getState: () => state,
+    isLocked: () => locked,
     setIdle,
     setStatus,
     setSubmitting,
@@ -3002,15 +3012,22 @@ function pauseControls() {
       })
     : null;
   const actions = div("pause-feedback-actions flex");
-  const mutation = createModalMutation({ actions });
-  form._modalMutation = mutation;
-  form.append(action);
-  if (limitInput) form.append(limitInput);
-  form.append(mutation.feedback, actions);
+  const actionButtons = [];
   const closeConfirmations = () => {
     for (const box of form.querySelectorAll(".pause-confirm")) box.hidden = true;
     for (const btn of form.querySelectorAll(".pause-trigger")) btn.hidden = false;
   };
+  const mutation = createModalMutation({
+    actions,
+    onLock: () => {
+      closeConfirmations();
+      for (const btn of actionButtons) btn.disabled = true;
+    },
+  });
+  form._modalMutation = mutation;
+  form.append(action);
+  if (limitInput) form.append(limitInput);
+  form.append(mutation.feedback, actions);
   const appendRow = ({
     title,
     paused,
@@ -3032,6 +3049,7 @@ function pauseControls() {
       submitProps(resume, "resume");
       if (disabled && resumeTitle) resume.title = resumeTitle;
       resume.setAttribute("aria-label", "Reanudar " + title);
+      actionButtons.push(resume);
       header.append(resume);
       row.append(header);
     } else {
@@ -3044,6 +3062,7 @@ function pauseControls() {
       const confirm = Object.assign(el("button", "btn warn", "Confirmar pausa"), {
         type: "submit",
       });
+      actionButtons.push(trigger, cancel, confirm);
       submitProps(confirm, "pause");
       confirm.setAttribute("aria-label", "Confirmar pausa de " + title);
       const confirmBox = div(
@@ -3111,6 +3130,7 @@ function pauseControls() {
   for (const repo of data.prRepos) appendRepoRow(repo);
   form.onsubmit = (event) => {
     event.preventDefault();
+    if (mutation.isLocked()) return;
     const submitter = event.submitter;
     if (!submitter) return;
     if (submitter.dataset.action === "pause" || submitter.dataset.action === "resume") {
@@ -3353,6 +3373,7 @@ function reviewControls() {
   form.append(quota, div("modal-footer", mutation.feedback, actions));
   form.onsubmit = (event) => {
     event.preventDefault();
+    if (mutation.isLocked()) return;
     if (typeof form.checkValidity === "function" && !form.checkValidity()) {
       const invalid = firstInvalidControl(form);
       if (invalid) {
@@ -3920,7 +3941,7 @@ async function submitMutation(form, submitter, kind) {
       const message = feedback?.message || "No se pudieron guardar los cambios. Intentá de nuevo.";
       if (currentDetail() && modalMutation) {
         if (result.outcome === "stale") {
-          modalMutation.setStale(message, { keepSubmit: true });
+          modalMutation.setStale(message);
         } else {
           modalMutation.setError(message, { recoverable: true });
         }
@@ -4000,6 +4021,7 @@ async function submitMutation(form, submitter, kind) {
     if (
       form.isConnected &&
       !refreshedModal &&
+      !modalMutation?.isLocked?.() &&
       (kind === "worker" || currentRelease() || currentDetail())
     ) {
       guard.release();
