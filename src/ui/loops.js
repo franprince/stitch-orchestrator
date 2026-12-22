@@ -47,10 +47,8 @@ function createLoopPanel() {
   function stitchInsightLink(repo, goalId, insightId, className, label) {
     const href = stitchInsightUrl(repo, goalId, insightId);
     if (!href) return null;
-    const a = el("a", className, label, icon("external"));
-    a.href = href;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
+    const a = externalLink(href, label, icon("external"));
+    a.className = className;
     return a;
   }
   const verdicts = {
@@ -190,48 +188,56 @@ function createLoopPanel() {
     }
   }
 
-  async function load() {
-    if (loading) return loading;
+  function runBoardRequest(
+    executor,
+    { coalesce = false, bumpGeneration = false, onStart, onFinally } = {},
+  ) {
+    if (coalesce && loading) return loading;
     if (saving || !data.loopRepos.length) return;
     clearTimeout(timer);
-    const request = generation;
+    onStart?.();
+    const request = bumpGeneration ? ++generation : generation;
     loading = (async () => {
       try {
-        const res = await fetchDashboard("/dashboard/loops", {
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!res) return;
-        if (!res.ok) throw Error();
-        const fresh = await res.json();
-        if (request !== generation) return;
-        board = fresh;
-        error = "";
-        updateSyncPoll(fresh);
+        await executor(() => request === generation);
       } catch {
         if (request !== generation) return;
         syncPoll = null;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
       } finally {
+        onFinally?.();
         if (request === generation) loading = undefined;
       }
     })();
     return loading;
   }
 
+  async function load() {
+    return runBoardRequest(
+      async (isCurrent) => {
+        const res = await fetchDashboard("/dashboard/loops", {
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res) return;
+        if (!res.ok) throw Error();
+        const fresh = await res.json();
+        if (!isCurrent()) return;
+        board = fresh;
+        error = "";
+        updateSyncPoll(fresh);
+      },
+      { coalesce: true },
+    );
+  }
+
   async function sync() {
     if (syncing) return loading;
-    if (saving || !data.loopRepos.length) return;
-    clearTimeout(timer);
-    syncing = true;
-    $("refresh").setAttribute("aria-busy", "true");
-    // Ignore an older GET even if it arrives after the sync response.
-    const request = ++generation;
-    loading = (async () => {
-      try {
+    return runBoardRequest(
+      async (isCurrent) => {
         const r = await postForm("/dashboard/loops", { action: "sync" }, { timeoutMs: 15000 });
         if (r.reloaded) return;
         const result = r.data;
-        if (request !== generation) return;
+        if (!isCurrent()) return;
         board = result.board;
         error = "";
         const active = (board?.projects || []).filter((p) => selectedRepo(p) && !p.paused);
@@ -249,17 +255,21 @@ function createLoopPanel() {
             "Ya se solicitó una sincronización hace unos segundos. Mostrando los últimos datos disponibles.",
           );
         }
-      } catch {
-        if (request !== generation) return;
-        syncPoll = null;
-        error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
-      } finally {
-        syncing = false;
-        $("refresh").removeAttribute("aria-busy");
-        if (request === generation) loading = undefined;
-      }
-    })();
-    return loading;
+      },
+      {
+        coalesce: false,
+        // Ignore an older GET even if it arrives after the sync response.
+        bumpGeneration: true,
+        onStart() {
+          syncing = true;
+          $("refresh").setAttribute("aria-busy", "true");
+        },
+        onFinally() {
+          syncing = false;
+          $("refresh").removeAttribute("aria-busy");
+        },
+      },
+    );
   }
 
   function submitForm(action, confirm, fields, label) {
@@ -321,6 +331,14 @@ function createLoopPanel() {
       if (isCurrent()) recovery.focus?.({ preventScroll: true });
     }
 
+    function enterStaleRecovery() {
+      enterRecovery(
+        "stale",
+        "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
+        "Actualizar panel",
+      );
+    }
+
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (saving || modalState !== "idle" || !isCurrent()) return;
@@ -352,11 +370,7 @@ function createLoopPanel() {
             return;
           }
           if (board.revision !== rev) {
-            enterRecovery(
-              "stale",
-              "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
-              "Actualizar panel",
-            );
+            enterStaleRecovery();
             return;
           }
         }
@@ -368,11 +382,7 @@ function createLoopPanel() {
         });
         if (r.reloaded) return;
         if (r.stale) {
-          enterRecovery(
-            "stale",
-            "Cambió la selección o la configuración. Actualizá el panel antes de continuar.",
-            "Actualizar panel",
-          );
+          enterStaleRecovery();
           if (!isCurrent()) notice(feedback.textContent, true);
           return;
         }
@@ -424,6 +434,10 @@ function createLoopPanel() {
     const entries = [];
     let form;
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
+    function detailTitle(fallback = false) {
+      const first = $("detail-content").children[0];
+      return first?.id === "detail-title" ? first : fallback ? $("detail-title") : null;
+    }
 
     function updateModal() {
       if (saving) return;
@@ -435,10 +449,7 @@ function createLoopPanel() {
       }
       const nextTitle = modalTitle(count);
       confirmInput.value = String(count);
-      const heading =
-        $("detail-content").children[0]?.id === "detail-title"
-          ? $("detail-content").children[0]
-          : $("detail-title");
+      const heading = detailTitle(true);
       if (heading) heading.textContent = nextTitle;
       form?.setSubmitLabel?.(nextTitle);
       let rejectCount = 0;
@@ -525,11 +536,7 @@ function createLoopPanel() {
       updateModal();
       if (entries.length) {
         display();
-        const nextFocus =
-          entries[0].removeBtn ||
-          ($("detail-content").children[0]?.id === "detail-title"
-            ? $("detail-content").children[0]
-            : null);
+        const nextFocus = entries[0].removeBtn || detailTitle(false);
         nextFocus?.focus?.({ preventScroll: true });
       }
     }
