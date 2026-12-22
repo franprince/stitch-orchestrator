@@ -1,6 +1,6 @@
 import { maxBatchFiles, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import { type Item, reviewable } from "./candidate";
-import { sensitivePatch } from "./eligibility";
+import { numericExample, sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { classifyReview, defaults, primaryTier } from "./review-model";
 
@@ -235,7 +235,8 @@ export function route(source: Source, attempt = 1, selector = defaults) {
   for (const f of [...files, ...concurrent]) {
     if (
       !paths.includes(f.filename) ||
-      !reviewable(f.filename) ||
+      (!reviewable(f.filename) &&
+        !(files.includes(f) && numericExample(f) && item.exampleBlobs?.[f.filename] === f.sha)) ||
       f.previous_filename ||
       !Number.isSafeInteger(f.additions) ||
       !Number.isSafeInteger(f.deletions) ||

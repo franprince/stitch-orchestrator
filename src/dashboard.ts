@@ -301,6 +301,9 @@ export class Dashboard {
         ...row,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
+        ...(commitBlock?.retryAt &&
+          !commitBlock.failed &&
+          !loopManual && { loopRetryAt: commitBlock.retryAt }),
         ...(loopManual && { loopManual: true }),
         ...(loopReassess && { loopReassess: true }),
         conflictFix,
@@ -407,7 +410,10 @@ export class Dashboard {
     if (row?.reviewAction?.status !== "ready") return { result: "stale" };
     return this.codex.send(row.num, sha, authorized);
   }
-  private loopBlocks = new Map<string, { reason: string; manual: boolean }>();
+  private loopBlocks = new Map<
+    string,
+    { reason: string; manual: boolean; retryAt?: number; failed?: boolean }
+  >();
   private loopRevision = 0;
   private advancing = false;
   private loopChecked = new Map<string, number>();
@@ -436,7 +442,10 @@ export class Dashboard {
       for (const key of this.loopChecked.keys()) if (!live.has(key)) this.loopChecked.delete(key);
       const blocks = new Map([...this.loopBlocks].filter(([key]) => live.has(key)));
       const candidates = rows
-        .filter((row) => !blocks.get(keyFor(row))?.manual)
+        .filter((row) => {
+          const block = blocks.get(keyFor(row));
+          return block?.retryAt !== undefined ? now >= block.retryAt : !block?.manual;
+        })
         .sort(
           (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
         );
@@ -479,6 +488,7 @@ export class Dashboard {
             blocks.set(key, {
               reason: "Esperando la actualización de la rama con develop y el nuevo CI.",
               manual: false,
+              retryAt: now + 30_000,
             });
           if (result === "protected")
             blocks.set(key, {
@@ -495,7 +505,30 @@ export class Dashboard {
               reason: "Falta una clave para la segunda opinión.",
               manual: true,
             });
-          if (["blocked", "unavailable", "refused", "unknown"].includes(result))
+          if (result === "unavailable" || result === "backoff")
+            blocks.set(key, {
+              reason:
+                result === "backoff"
+                  ? "El proveedor limitó las consultas. El worker reintentará la evaluación automáticamente."
+                  : "Falta confirmar el diff. El worker volverá a consultar GitHub.",
+              manual: false,
+              retryAt: now + 5 * 60_000,
+            });
+          if (result === "checking")
+            blocks.set(key, {
+              reason: "Se volverán a verificar la base y los dos controles de CI en GitHub.",
+              manual: false,
+              retryAt: now + 60_000,
+            });
+          if (result === "ci_failed")
+            blocks.set(key, {
+              reason:
+                "Falta un resultado válido y exitoso de ambos controles de CI. Se volverá a consultar GitHub.",
+              manual: false,
+              retryAt: now + 5 * 60_000,
+              failed: true,
+            });
+          if (["blocked", "refused", "unknown"].includes(result))
             blocks.set(key, {
               reason: "Falta confirmar la revisión o los controles de GitHub para este commit.",
               manual: true,
@@ -505,12 +538,14 @@ export class Dashboard {
               reason:
                 "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
               manual: true,
+              retryAt: now + 5 * 60_000,
             });
         } catch {
           console.warn("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), "unavailable");
           blocks.set(key, {
             reason: "No se pudo verificar la revisión automática. Se consultará de nuevo.",
             manual: false,
+            retryAt: now + 60_000,
           });
         }
       }

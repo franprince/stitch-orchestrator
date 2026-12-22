@@ -21,10 +21,10 @@ export async function orchestratorCI(
   base: string,
   branch: string,
 ) {
-  if (!oid.test(base) || !oid.test(head)) return false;
+  if (!oid.test(base) || !oid.test(head)) return "ci_failed";
   const runs = await api(runList(head));
   if (!Array.isArray(runs?.workflow_runs) || runs.total_count !== runs.workflow_runs.length)
-    return false;
+    return "ci_failed";
   for (const [workflow, name] of required) {
     const run = runs.workflow_runs
       .filter((r: { path?: string }) => r.path === ".github/workflows/" + workflow)
@@ -33,17 +33,18 @@ export async function orchestratorCI(
       !Number.isSafeInteger(run?.id) ||
       run.id < 1 ||
       run.event !== "pull_request" ||
-      run.status !== "completed" ||
-      run.conclusion !== "success" ||
       run.head_repository?.full_name !== fullName(ownRepo) ||
       run.head_sha !== head ||
       run.head_branch !== branch ||
       !matchesRunPR(run, num, base, head)
     )
-      return false;
+      return "ci_failed";
+    if (["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status))
+      return "checking";
+    if (run.status !== "completed" || run.conclusion !== "success") return "ci_failed";
     const response = await api("actions/runs/" + run.id + "/jobs?per_page=100");
     if (!Array.isArray(response?.jobs) || response.jobs.length !== response.total_count)
-      return false;
+      return "ci_failed";
     const jobs = response.jobs.filter((j: { name?: string }) => j.name === name);
     if (
       jobs.length !== 1 ||
@@ -52,9 +53,9 @@ export async function orchestratorCI(
       jobs[0].status !== "completed" ||
       jobs[0].conclusion !== "success"
     )
-      return false;
+      return "ci_failed";
   }
-  return true;
+  return "passed";
 }
 
 // Several browser scripts share global declarations. Compare both pinned

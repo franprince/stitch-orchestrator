@@ -14,6 +14,7 @@ import { githubFeedback, postCodexReview } from "./github-review";
 import { ownRepo } from "./loop-api";
 import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
 import type { Row } from "./metrics";
+import { ModelHTTPError } from "./openai-responses";
 import { onlyBrowserGlobals, orchestratorCI } from "./orchestrator-ci";
 import { decision, prepareReview, primaryInstructions } from "./primary-review";
 import type { ReviewControls } from "./quota";
@@ -212,8 +213,10 @@ export class OrchestratorReviews {
     let reserved = false;
     try {
       const api = this.controls.guard(ownRepo, this.client(num));
-      if (automatic && !(await orchestratorCI(api, num, sha, automatic.base, automatic.branch)))
-        return { result: "blocked" };
+      if (automatic) {
+        const ci = await orchestratorCI(api, num, sha, automatic.base, automatic.branch);
+        if (ci !== "passed") return { result: ci };
+      }
       const error = await this.check(api, num, sha, "merge", automatic);
       if (error === "rate_limited") return { result: "rate_limited", retryAt: githubRetryAt() };
       if (error) return { result: error };
@@ -351,15 +354,25 @@ export class OrchestratorReviews {
           ]).changes
         )
           return "waiting";
-        const { text } = await loopOpinion(ownRepo, this.env, this.request, true, {
-          instructions: primaryInstructions,
-          input: evidence,
-          schemaName: "pr_review",
-          schema: reviewSchema,
-          maxOutputTokens: 8192,
-        });
+        let reply: Awaited<ReturnType<typeof loopOpinion>>;
+        try {
+          reply = await loopOpinion(ownRepo, this.env, this.request, true, {
+            instructions: primaryInstructions,
+            input: evidence,
+            schemaName: "pr_review",
+            schema: reviewSchema,
+            maxOutputTokens: 8192,
+          });
+        } catch (error) {
+          if (!(error instanceof ModelHTTPError && error.status === 429)) throw error;
+          this.db.run(
+            "DELETE FROM orchestrator_opinions WHERE num=? AND sha=? AND base=? AND digest=? AND verdict IS NULL",
+            [num, sha, base, feedback.digest],
+          );
+          return "backoff";
+        }
         const { verdict } = decision(
-          text,
+          reply.text,
           ["ok", "block", "uncertain"] as const,
           source.item.paths,
         );
@@ -373,12 +386,8 @@ export class OrchestratorReviews {
       }
       if (existing.verdict !== "ok" || existing.digest !== feedback.digest) return "blocked";
     }
-    if (
-      row.reviewDecision === "REVIEW_REQUIRED" ||
-      pr.mergeable !== true ||
-      pr.mergeable_state !== "clean"
-    )
-      return "blocked";
+    if (row.reviewDecision === "REVIEW_REQUIRED" || pr.mergeable === false) return "blocked";
+    if (pr.mergeable !== true || pr.mergeable_state === "unknown") return "checking";
     return (
       await this.merge(num, sha, current, { base, branch: pr.head.ref, digest: feedback.digest })
     ).result;

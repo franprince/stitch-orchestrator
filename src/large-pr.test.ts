@@ -1,10 +1,12 @@
 import { expect, test } from "bun:test";
 import { inspectSource, reviewable, sourceScope } from "./candidate";
 import { ApprovedWorker } from "./fixtures/approved-worker";
-import { Metrics } from "./metrics";
+import { classify, Metrics, summarize } from "./metrics";
+import { prepareReview } from "./primary-review";
 import { fullName, Queue } from "./queue";
 import { integrationReview } from "./review-model";
 import { route } from "./review-patch";
+import { type Batch, resultError } from "./worker";
 
 const repo = "spoty-stats";
 const sha = "a".repeat(40),
@@ -154,4 +156,95 @@ test("a diff can be evaluated without a filename or language exception", () => {
     "apps/web/.npmrc",
   ])
     expect(reviewable(path)).toBeFalse();
+});
+
+test("numeric template documentation stays pinned and redacted through review and integration", async () => {
+  const filename = "apps/backend/.env.example";
+  const file = {
+    filename,
+    sha: "c".repeat(40),
+    status: "modified",
+    additions: 2,
+    deletions: 0,
+    patch:
+      "@@ -1,2 +1,4 @@ DATABASE_URL=example\n # existing\n+# Optional max concurrent image transcodes (1–8, default 2).\n+# IMAGE_TRANSCODE_CONCURRENCY=2\n SERVICE_URL=example",
+  };
+  const api = async (path: string) =>
+    path.includes("/files") ? [file] : { ...pull, changed_files: 1, additions: 2, deletions: 0 };
+  const { item } = await inspectSource(api, repo, 298);
+  expect(item?.exampleBlobs).toEqual({ [filename]: file.sha });
+  const summary = (path: string) =>
+    summarize(
+      {
+        number: 298,
+        headRefOid: sha,
+        baseRefName: "develop",
+        state: "OPEN",
+        isDraft: false,
+        files: { nodes: [{ path, changeType: "MODIFIED" }], totalCount: 1 },
+        additions: 2,
+        deletions: 0,
+        labels: { nodes: [] },
+        reviews: { totalCount: 0 },
+        commits: { totalCount: 1 },
+      },
+      repo,
+    );
+  const planned = new Map([
+    [repo + ":298:" + sha, { status: "eligible", source: "worker" } as const],
+  ]);
+  expect(classify([summary(filename)], [])[0].scope?.status).toBe("sensitive");
+  expect(classify([summary(filename)], [], planned)[0].scope?.status).toBe("ok");
+  expect(classify([summary(".env")], [], planned)[0].scope?.status).toBe("sensitive");
+  expect(classify([{ ...summary(filename), sha: base }], [], planned)[0].scope?.status).toBe(
+    "sensitive",
+  );
+  const source = { repo, base_sha: base, item: item!, files: [file], concurrent: [] };
+  const evidence = prepareReview(source).evidence;
+  expect(evidence).not.toContain("DATABASE_URL");
+  expect(evidence).not.toContain("SERVICE_URL");
+  expect(evidence).not.toContain("IMAGE_TRANSCODE");
+  expect(evidence).toContain(file.sha);
+  expect(() => prepareReview({ ...source, concurrent: [{ ...file }] })).toThrow();
+  const batch: Batch = {
+    repo,
+    id: "example",
+    base_sha: base,
+    state: "awaiting",
+    attempt: 1,
+    started: Date.now(),
+    items: [item!],
+    review: integrationReview({ items: [item!], attempt: 1 }),
+  };
+  const commit = {
+    parents: [{ sha: base }],
+    commit: { message: "Stitch-Result: example ok" },
+    files: [file],
+    stats: { total: 2 },
+  };
+  expect(resultError(batch, commit)).toBeUndefined();
+  expect(resultError(batch, { ...commit, files: [{ ...file, sha: base }] })).toBeString();
+  expect(
+    resultError({ ...batch, items: [{ ...item!, exampleBlobs: undefined }] }, commit),
+  ).toBeString();
+  for (const variant of [
+    { status: "added" },
+    { deletions: 1 },
+    { sha: "" },
+    { previous_filename: "public.txt" },
+    { filename: ".env" },
+    { filename: ".github/.env.example" },
+    { filename: "secrets/.env.example" },
+    { patch: file.patch.replace("+# IMAGE", "+IMAGE") },
+    { patch: file.patch.replace("IMAGE", "SECRET") },
+    { patch: file.patch.replace("=2", "=arbitrary") },
+    { patch: file.patch.replace("Optional", "token") },
+    { patch: file.patch.replace("+# Optional", "-# Optional") },
+    { patch: file.patch.replace("+1,4", "+1,6") },
+  ]) {
+    const bad = { ...file, ...variant };
+    expect(sourceScope(1, 2, [bad]).status).toBe("sensitive");
+    expect(() => prepareReview({ ...source, files: [bad] })).toThrow();
+    expect(resultError(batch, { ...commit, files: [bad] })).toBeString();
+  }
 });

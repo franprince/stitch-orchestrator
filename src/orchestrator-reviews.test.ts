@@ -403,7 +403,10 @@ test("automatic orchestrator merges require both successful PR jobs and revalida
         state.reviews.push({ id: 4, state: "CHANGES_REQUESTED", user: { login: "owner" } });
       if (variant === "pause") controls.change(new URLSearchParams("action=pause&revision=0"), []);
     };
-    await manual.advance(linked, () => live, allowScope);
+    const result = await manual.advance(linked, () => live, allowScope);
+    if (variant === "new run") expect(result).toBe("checking");
+    if (["missing", "skipped", "wrong PR", "wrong base", "other head"].includes(variant))
+      expect(result).toBe("ci_failed");
     expect({ variant, writes: state.writes }).toEqual({
       variant,
       writes: variant === "ok" ? [[num, sha]] : [],
@@ -496,7 +499,7 @@ test("only a confirmed unanswered mention can escalate after one hour of active 
 });
 
 test("a comment without findings can escalate once, never overriding a negative or uncertain opinion", async () => {
-  for (const verdict of ["ok", "block", "uncertain", "lost", "changes"]) {
+  for (const verdict of ["ok", "block", "uncertain", "lost", "changes", "limited"]) {
     const { manual, state, controls, ok } = automatic();
     state.reviews = [{ ...ok, state: "COMMENTED" }];
     const db = new Queue().db;
@@ -511,6 +514,7 @@ test("a comment without findings can escalate once, never overriding a negative 
         (async (_url: string, init: RequestInit) => {
           calls++;
           if (verdict === "lost") throw Error("lost");
+          if (verdict === "limited" && calls === 1) return new Response(null, { status: 429 });
           const body = JSON.parse(String(init.body));
           expect(body.reasoning.effort).toBe("high");
           expect(JSON.parse(body.input).head_sha).toBe(sha);
@@ -526,7 +530,7 @@ test("a comment without findings can escalate once, never overriding a negative 
                   {
                     type: "output_text",
                     text: JSON.stringify({
-                      verdict: verdict === "changes" ? "ok" : verdict,
+                      verdict: verdict === "changes" || verdict === "limited" ? "ok" : verdict,
                       path: "src/ui/loops.js",
                       reason: "Reviewed.",
                     }),
@@ -540,14 +544,16 @@ test("a comment without findings can escalate once, never overriding a negative 
     const candidate = { ...linked, codexReview: "COMMENTED" as const };
     if (verdict === "lost")
       await expect(boot().advance(candidate, authorized, allowScope)).rejects.toThrow();
+    else if (verdict === "limited")
+      expect(await boot().advance(candidate, authorized, allowScope)).toBe("backoff");
     else await boot().advance(candidate, authorized, allowScope);
     expect(state.writes).toEqual([]);
     if (verdict === "changes")
       state.reviews.push({ id: 5, user: { login: "owner" }, state: "CHANGES_REQUESTED" });
     await boot().advance(candidate, authorized, allowScope);
     await boot().advance(candidate, authorized, allowScope);
-    expect(calls).toBe(1);
-    expect(state.writes).toEqual(verdict === "ok" ? [[num, sha]] : []);
+    expect(calls).toBe(verdict === "limited" ? 2 : 1);
+    expect(state.writes).toEqual(verdict === "ok" || verdict === "limited" ? [[num, sha]] : []);
   }
 });
 

@@ -684,7 +684,6 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
     { num: 803, result: "inconclusive", snippet: "segunda opinión" },
     { num: 804, result: "unconfigured", snippet: "Falta una clave" },
     { num: 805, result: "blocked", snippet: "controles de GitHub" },
-    { num: 806, result: "unavailable", snippet: "controles de GitHub" },
     { num: 807, result: "refused", snippet: "controles de GitHub" },
     { num: 808, result: "unknown", snippet: "controles de GitHub" },
   ] as const;
@@ -851,7 +850,7 @@ test("blocked Loop PR commits fall back to manual mode, stay blocked from auto-m
   expect(rowOf(804)?.loopManual).toBe(true);
 });
 
-test("transient Loop PR waits stay blocked without triggering manual fallback", async () => {
+test("transient Loop PR waits stay active without triggering manual fallback", async () => {
   const { panel, worker, pr, sync } = fixture();
   const loops = new Loops(
     worker.q.db,
@@ -944,7 +943,7 @@ test("transient Loop PR waits stay blocked without triggering manual fallback", 
     const row = rowOf(num);
     expect(row?.loopPR).toBe(true);
     expect(row?.loopManual).toBeUndefined();
-    expect(row?.processing?.status).toBe("blocked");
+    expect(row?.processing?.status).toBe("active");
     expect(row?.canMerge).toBe(false);
     expect(row?.reviewAction).toBeUndefined();
   }
@@ -980,9 +979,8 @@ test("transient Loop PR waits stay blocked without triggering manual fallback", 
   expect(rowOf(811)?.canMerge).toBe(false);
 });
 
-test("Loop review sweeps rotate through live heads and ignore repeated worker wakes", async () => {
-  const { panel, worker, pr, sync } = fixture();
-  const nums = [22, 23, 24, 25, 26];
+async function linkedPRs(nums: number[]) {
+  const { panel, worker, pr, sync, status } = fixture();
   panel.loops = new Loops(
     worker.q.db,
     [ownRepo],
@@ -1017,6 +1015,26 @@ test("Loop review sweeps rotate through live heads and ignore repeated worker wa
     ownRepo,
   );
   await panel.loops.tick();
+  return { panel, status };
+}
+test("temporary scope and CI waits automatically advance the unchanged Loop head", async () => {
+  for (const reason of ["unavailable", "backoff", "checking", "ci_failed"] as const) {
+    const { panel, status } = await linkedPRs([22]);
+    let calls = 0;
+    panel.codex.advance = async () => (++calls === 1 ? reason : "sent");
+    const now = Date.now();
+    await panel.advanceLoopPRs(now);
+    expect(status(22, ownRepo)?.status).toBe(reason === "ci_failed" ? "blocked" : "active");
+    await panel.advanceLoopPRs(now + 30_000);
+    expect(calls).toBe(1);
+    await panel.advanceLoopPRs(now + 300_000);
+    expect(calls).toBe(2);
+    expect(status(22, ownRepo)?.status).toBe("eligible");
+  }
+});
+test("Loop review sweeps rotate through live heads and ignore repeated worker wakes", async () => {
+  const nums = [22, 23, 24, 25, 26];
+  const { panel } = await linkedPRs(nums);
   const checked: number[] = [];
   panel.codex.advance = async (row) => {
     checked.push(row.num);

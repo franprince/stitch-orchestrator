@@ -7,7 +7,7 @@ const base = "a".repeat(40);
 const head = "b".repeat(40);
 const path = "apps/frontend/src/__tests__/PaymentReturnLink.test.tsx";
 
-function fixture(key = "test") {
+function fixture(key = "test", fallback?: string) {
   let wait: Promise<void> | undefined;
   const started = Promise.withResolvers<void>();
   const pull = {
@@ -31,9 +31,10 @@ function fixture(key = "test") {
     deletions: 1,
   };
   const branch = { sha: base };
+  const extras: (typeof pull)[] = [];
   const calls: any[] = [];
   const api = async (p: string) => {
-    if (p.startsWith("pulls?")) return [pull];
+    if (p.startsWith("pulls?")) return [pull, ...extras];
     if (p === "pulls/378") return pull;
     if (p === "pulls/378/files?per_page=100") return [file];
     if (p === "branches/develop") return { commit: branch };
@@ -48,11 +49,20 @@ function fixture(key = "test") {
   };
   const q = new Queue();
   let response = JSON.stringify({ verdict: "allow", reason: "display" });
+  let limited = false;
   const request = async (_url: unknown, opts: any) => {
     const body = JSON.parse(opts.body);
     calls.push(body);
     started.resolve();
     await wait;
+    if (limited) return new Response(null, { status: 429 });
+    if (body.messages)
+      return Response.json({
+        role: "assistant",
+        model: body.model,
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: response }],
+      });
     return Response.json({
       status: "completed",
       model: body.model,
@@ -66,17 +76,25 @@ function fixture(key = "test") {
       ],
     });
   };
-  const build = () => new Worker(q, () => api, request as typeof fetch, { OPENAI_API_KEY: key });
-  const worker = build();
-  const settle = async () => {
-    const wake = new Promise<void>((resolve) => {
-      worker.onWake = resolve;
+  const build = (alternate = fallback) =>
+    new Worker(q, () => api, request as typeof fetch, {
+      OPENAI_API_KEY: key,
+      ANTHROPIC_API_KEY: alternate,
     });
-    expect(await worker.plan(repo)).toBeUndefined();
+  const worker = build();
+  const settle = async (planner = worker) => {
+    const wake = new Promise<void>((resolve) => {
+      planner.onWake = resolve;
+    });
+    expect(await planner.plan(repo)).toBeUndefined();
     await wake;
   };
   return {
     worker,
+    extras,
+    rateLimit(value: boolean) {
+      limited = value;
+    },
     branch,
     started: started.promise,
     hold: (delay: Promise<void>) => {
@@ -351,4 +369,133 @@ test("timed-out in-flight sent rows surface as error and can be retried, while c
   expect(restarted.retryAstraScope(repo, 378, head)).toBe(false);
   expect(await restarted.plan(repo)).toBeUndefined();
   expect(s.calls).toHaveLength(2);
+});
+
+test("a rate limit pauses paid calls across restarts and resumes the same PR without a click", async () => {
+  const s = fixture();
+  s.rateLimit(true);
+  await s.settle();
+  const restarted = s.build();
+  expect(await restarted.plan(repo)).toBeUndefined();
+  expect(restarted.eligibility().get(repo + ":378:" + head)).toMatchObject({
+    status: "waiting",
+    reason: "astra-backoff",
+  });
+  expect(restarted.planningNote({ repo, num: 378, sha: head })?.status).toBe("eligible");
+  expect(s.calls).toHaveLength(1);
+  s.branch.sha = "c".repeat(40);
+  expect(await restarted.plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(1);
+  s.branch.sha = base;
+  s.rateLimit(false);
+  s.worker.q.db.run("UPDATE scope_backoff SET until=0");
+  s.worker.q.db.run("UPDATE astra_scope SET updated=0");
+  await s.settle(restarted);
+  expect(s.calls[1].input).toBe(s.calls[0].input);
+  expect((await restarted.plan(repo))?.items[0].head_sha).toBe(head);
+});
+
+test("one independent assessment after a 429 is bound to the original evidence, with no bypass on denial", async () => {
+  for (const result of ["allow", "manual", "changed"]) {
+    const s = fixture("test", "fallback");
+    s.rateLimit(true);
+    await s.settle();
+    s.rateLimit(false);
+    if (result === "changed") s.file.patch = "@@ -1 +1 @@\n-old\n+different";
+    s.setResponse(JSON.stringify({ verdict: result, reason: "decision" }));
+    await s.settle(s.build());
+    const plan = await s.build().plan(repo);
+    expect(s.calls).toHaveLength(result === "changed" ? 1 : 2);
+    if (result !== "changed") expect(s.calls[1].messages[0].content).toEqual(s.calls[0].input);
+    expect(Boolean(plan)).toBe(result === "allow");
+    if (result === "manual") {
+      s.worker.q.db.run("UPDATE scope_backoff SET until=0");
+      s.worker.q.db.run("UPDATE astra_scope SET updated=0");
+      const withoutFallback = s.build("");
+      expect(await withoutFallback.plan(repo)).toBeUndefined();
+      expect(withoutFallback.eligibility().get(repo + ":378:" + head)).toMatchObject({
+        status: "excluded",
+        reasons: ["astra-manual"],
+      });
+    }
+  }
+});
+
+test("another PR can use the configured backup without calling the rate-limited provider", async () => {
+  const s = fixture("test", "fallback");
+  s.rateLimit(true);
+  await s.settle();
+  s.rateLimit(false);
+  s.pull.head.sha = "c".repeat(40);
+  await s.settle();
+  expect(s.calls).toHaveLength(1);
+  await s.settle(s.build());
+  expect(s.calls).toHaveLength(2);
+  expect(JSON.parse(s.calls[1].messages[0].content).head_sha).toBe(s.pull.head.sha);
+  expect((await s.build().plan(repo))?.items[0].head_sha).toBe(s.pull.head.sha);
+});
+
+test("a scope error with a configured alternate waits before a single independent assessment", async () => {
+  const s = fixture("test", "fallback");
+  s.setResponse("invalid");
+  await s.settle();
+  expect(await s.build().plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(1);
+  s.worker.q.db.run("UPDATE astra_scope SET updated=0");
+  await s.settle(s.build());
+  expect(await s.build().plan(repo)).toBeUndefined();
+  expect(s.calls).toHaveLength(2);
+  expect(s.calls[1].messages[0].content).toBe(s.calls[0].input);
+});
+
+test("upgrade recovers old failed scope calls without changing an explicit manual verdict", async () => {
+  for (const reason of [
+    null,
+    "No se pudo confirmar la evaluación del modelo.",
+    "Requiere control de permisos.",
+  ]) {
+    const s = fixture("test", "fallback");
+    s.setResponse(JSON.stringify({ verdict: "manual", reason: reason ?? "before details" }));
+    await s.settle();
+    const db = s.worker.q.db;
+    // Recreate the DB schema from before automatic recovery.
+    db.run("DROP TABLE scope_backoff");
+    if (reason === null) db.run("DELETE FROM astra_scope_details");
+    s.setResponse(JSON.stringify({ verdict: "allow", reason: "ready for review" }));
+    const restart = s.build();
+    if (reason?.startsWith("Requiere")) {
+      expect(await restart.plan(repo)).toBeUndefined();
+      expect(s.calls).toHaveLength(1);
+    } else {
+      await s.settle(restart);
+      expect(s.calls[1].messages[0].content).toEqual(s.calls[0].input);
+      expect((await s.build().plan(repo))?.items[0].pr).toBe(378);
+      expect(s.calls).toHaveLength(2);
+    }
+  }
+});
+
+test("only an untracked draft integration can coexist with normal worker planning", async () => {
+  for (const scenario of ["draft", "tracked", "published"]) {
+    const s = fixture();
+    s.extras.push({
+      ...s.pull,
+      number: 432,
+      draft: scenario !== "published",
+      head: { ...s.pull.head, ref: "claude/stitch-review" },
+    });
+    if (scenario === "tracked")
+      s.worker.q.db.run("INSERT INTO batches VALUES(?,?)", [
+        "review",
+        JSON.stringify({ id: "review", repo, state: "checking", pr: 432, items: [] }),
+      ]);
+    if (scenario === "draft") {
+      await s.settle();
+      expect((await s.worker.plan(repo))?.items.map((i) => i.pr)).toEqual([378]);
+    } else {
+      expect(await s.worker.plan(repo)).toBeUndefined();
+      expect(s.calls).toHaveLength(0);
+      expect(s.worker.planningNote(repo)?.reason).toContain("#432");
+    }
+  }
 });

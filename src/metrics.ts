@@ -164,8 +164,19 @@ export function classify(rows: Row[], history: Batch[], planning?: Map<string, E
         eligibility = r.eligibility;
       }
     }
+    // GraphQL cannot tell whether a protected template changed only in
+    // comments. Only a complete REST inspection of this head can clear it.
+    const inspected =
+      b?.items.some((i) => i.pr === r.num && i.head_sha === r.sha && i.exampleBlobs) ||
+      (eligibility?.source === "worker" &&
+        (eligibility.status === "eligible" ||
+          (eligibility.status === "waiting" &&
+            !["reserved", "integrating", "incomplete-files"].includes(eligibility.reason))));
     return {
       ...r,
+      ...(r.scope?.status === "sensitive" &&
+        r.scope.templateOnly &&
+        inspected && { scope: { status: "ok" as const } }),
       conflict: !integrated && r.state === "OPEN" && r.conflict === true,
       preliminary: b ? undefined : r.preliminary,
       eligibility,

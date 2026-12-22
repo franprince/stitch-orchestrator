@@ -132,6 +132,7 @@ function sandbox(items = [code]) {
       expect(new Headers(args.headers).get("Authorization")).toBe("Bearer private-astra");
       expect(args.redirect).toBe("error");
       if (astra.verdict === "timeout") throw Error("timeout");
+      if (astra.verdict === "limited") return new Response(null, { status: 429 });
       const text = JSON.stringify({
         verdict: astra.verdict,
         path: code.paths[0],
@@ -861,6 +862,29 @@ test("custom complex threshold selects Astra without a Codex mention and passes 
   });
   expect(JSON.stringify(summary)).not.toContain("private");
   expect(JSON.stringify(s.current())).not.toContain("private-astra");
+});
+test("a primary Astra 429 waits across restarts and rechecks live inputs before resending", async () => {
+  for (const stale of [true, false]) {
+    const s = sandbox();
+    s.env.OPENAI_API_KEY = "private-astra";
+    selectModels(s, { standard: "astra", metered: "yes" });
+    s.astra.verdict = "limited";
+    await s.start();
+    const batch = s.current();
+    expect(batch.cloud?.phase).toBe("review");
+    expect(batch.cloud?.jobs[0].retryAt).toBeGreaterThan(Date.now());
+    await s.poll();
+    expect(s.astra.requests).toHaveLength(1);
+    expect(s.calls).toHaveLength(0);
+    const latest = s.current();
+    latest.cloud!.jobs[0].retryAt = 1;
+    s.worker.save(latest, "awaiting");
+    s.astra.verdict = "ok";
+    s.signals.stale = stale;
+    await s.poll();
+    expect(s.astra.requests).toHaveLength(stale ? 1 : 2);
+    expect(s.calls.map((c) => c.mode)).toEqual(stale ? [] : ["batch"]);
+  }
 });
 test("Astra preflight and ambiguous submission never fall back or double charge", async () => {
   for (const missing of [true, false]) {

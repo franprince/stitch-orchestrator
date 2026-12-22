@@ -749,6 +749,10 @@ function exclusionDetail(code, e) {
   return "No cumple las reglas de agrupación automática.";
 }
 const waitCopy = {
+  "astra-backoff": {
+    summary: "Reintento automático pendiente",
+    detail: "El proveedor limitó las consultas. El worker volverá a evaluar el mismo diff.",
+  },
   "astra-pending": {
     summary: "Astra está evaluando el diff",
     detail: "Astra evaluará el diff antes de la revisión configurada.",
@@ -2771,9 +2775,11 @@ function renderPRDetail(detail) {
         ? "Admite revisión"
         : decision.verdict === "error"
           ? "Error del proveedor"
-          : decision.verdict === "uncertain"
-            ? "Sin conclusión"
-            : "Revisión manual";
+          : decision.verdict === "backoff" || decision.verdict === "unconfirmed"
+            ? "Reintento automático pendiente"
+            : decision.verdict === "uncertain"
+              ? "Sin conclusión"
+              : "Revisión manual";
     content.push(
       el("h3", "", "Última evaluación del alcance"),
       el(
