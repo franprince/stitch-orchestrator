@@ -1,3 +1,4 @@
+import { createAnthropicMessage } from "./anthropic-messages";
 import { createOpenAIResponse, InvalidModelResponse, ModelHTTPError } from "./openai-responses";
 import { astraKey } from "./review-selector";
 
@@ -51,44 +52,13 @@ export async function loopOpinion(
       model: "gpt-6.3-astra",
       ...(strong && { reasoning: { effort: "high" } }),
     });
-  const model = "claude-fable-5-2";
-  const response = await request("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "x-api-key": key,
-      "anthropic-version": "2026-10-21",
-      "Content-Type": "application/json",
-    },
-    redirect: "error",
-    signal: AbortSignal.timeout(180000),
-    body: JSON.stringify({
-      model,
-      system: params.instructions,
-      max_tokens: params.maxOutputTokens,
-      messages: [{ role: "user", content: params.input }],
-      output_config: { format: { type: "json_schema", schema: params.schema } },
-    }),
+  return createAnthropicMessage({
+    request,
+    apiKey: key,
+    model: "claude-fable-5-2",
+    instructions: params.instructions,
+    input: params.input,
+    maxOutputTokens: params.maxOutputTokens,
+    schema: params.schema,
   });
-  if (!response.ok) throw new ModelHTTPError(response.status, "Fable");
-  const result = await response.json();
-  // Reasoning blocks are not the decision. Accept exactly one final text
-  // block and fail closed on tools, refusals, or unexpected content.
-  const output = Array.isArray(result?.content)
-    ? result.content.filter(
-        (block: { type?: string }) =>
-          block?.type !== "thinking" && block?.type !== "redacted_thinking",
-      )
-    : [];
-  if (
-    !result ||
-    result.error ||
-    result.model !== model ||
-    result.role !== "assistant" ||
-    result.stop_reason !== "end_turn" ||
-    output.length !== 1 ||
-    output[0]?.type !== "text" ||
-    typeof output[0].text !== "string"
-  )
-    throw new InvalidModelResponse("Invalid Loop review");
-  return { model, text: output[0].text as string };
 }
