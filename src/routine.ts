@@ -9,6 +9,17 @@ export const isTriggerId = (value: unknown): value is string =>
 const isSessionId = (value: unknown): value is string =>
   typeof value === "string" && sessionIdPattern.test(value);
 
+// Documented rejections: Claude did not create a session, so firing again is safe.
+const rejectedStatuses = new Set([400, 401, 403, 404, 429]);
+
+class RoutineError extends Error {
+  readonly rejected: boolean;
+  constructor(status: number) {
+    super("Routine HTTP " + status);
+    this.rejected = rejectedStatuses.has(status);
+  }
+}
+
 export async function fireRoutine(
   id: string,
   token: string,
@@ -28,7 +39,7 @@ export async function fireRoutine(
     },
     body: JSON.stringify({ text }),
   });
-  if (!res.ok) throw Error("Routine HTTP " + res.status);
+  if (!res.ok) throw new RoutineError(res.status);
   const session = (await res.json())?.claude_code_session_id;
   return isSessionId(session) ? session : undefined;
 }
@@ -61,7 +72,8 @@ export async function dispatch(
     return session;
   } catch (err) {
     // A timeout may follow a successful fire. Never retry it blindly.
-    q.finish(repo, num, sha, "unknown");
+    const rejected = err instanceof RoutineError && err.rejected;
+    q.finish(repo, num, sha, rejected ? "queued" : "unknown");
     throw err;
   }
 }

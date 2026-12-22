@@ -190,3 +190,13 @@ test("an exhausted REST quota suspends requests across repos until GitHub's rese
   now += 22000;
   expect(await first("pulls/1")).toEqual({ ok: true });
 });
+
+test("githubCli kills a hung gh process", async () => {
+  const spawn = Bun.spawn;
+  const spy = spyOn(Bun, "spawn").mockImplementation(((_args: string[], opts: any) =>
+    spawn(["sleep", "30"], opts)) as any);
+  spies.push(spy);
+  await expect(githubCli("spoty-stats", 100)("pulls?state=open")).rejects.toThrow(
+    "GET pulls gh api killed or timed out",
+  );
+});

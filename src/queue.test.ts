@@ -146,3 +146,35 @@ test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentia
   );
   expect(q2.list()[0].state).toBe("unknown");
 });
+
+test("rejected dispatch frees the queue and can be retried", async () => {
+  for (const status of [400, 401, 403, 404, 429]) {
+    const q = new Queue();
+    q.replace(repo, [p]);
+    const mock = (async () => new Response("{}", { status })) as unknown as typeof fetch;
+    await expect(dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).rejects.toThrow(
+      "Routine HTTP " + status,
+    );
+    expect(q.list()[0].state).toBe("queued");
+    q.claim(repo, 1, sha);
+  }
+});
+
+test("server errors and malformed success stay unknown", async () => {
+  for (const status of [200, 500, 503]) {
+    const q = new Queue();
+    q.replace(repo, [p]);
+    const mock = (async () => new Response("{}", { status })) as unknown as typeof fetch;
+    await expect(dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).rejects.toThrow();
+    expect(q.list()[0].state).toBe("unknown");
+  }
+});
+
+test("freshness requires a recent sync of every repo", () => {
+  const q = new Queue();
+  q.replace(repo, []);
+  expect(q.fresh([repo, "spoty-stats"], 1000)).toBe(false);
+  q.replace("spoty-stats", []);
+  expect(q.fresh([repo, "spoty-stats"], 1000)).toBe(true);
+  expect(q.fresh([repo, "spoty-stats"], 1000, Date.now() + 5000)).toBe(false);
+});

@@ -194,7 +194,7 @@ function repository(repo: Repo, request?: typeof fetch): API {
   };
 }
 
-export function githubCli(repo: Repo): API {
+export function githubCli(repo: Repo, timeout = 30000): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
   return async (path, method = "GET", body) => {
     const args = ["gh", "api", "--method", method, repoPath(repo, path)];
@@ -203,9 +203,17 @@ export function githubCli(repo: Repo): API {
       stdin: body ? new Blob([JSON.stringify(body)]) : "ignore",
       stdout: "pipe",
       stderr: "inherit",
+      timeout,
+      killSignal: "SIGKILL",
     });
     const output = await new Response(proc.stdout).text();
-    if (await proc.exited) throw Error(method + " " + path.split("?")[0] + " gh api failed");
+    if (await proc.exited)
+      throw Error(
+        method +
+          " " +
+          path.split("?")[0] +
+          (proc.signalCode ? " gh api killed or timed out" : " gh api failed"),
+      );
     return output.trim() ? JSON.parse(output) : null;
   };
 }
