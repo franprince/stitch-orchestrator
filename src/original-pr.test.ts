@@ -436,6 +436,48 @@ async function rejectedLoop(recovery = false) {
   return s;
 }
 
+test("busy projects persist an isolated repair turn and revalidate permissions at dispatch", async () => {
+  for (const guard of ["active", "disabled", "new-base", "changes-requested"]) {
+    const s = await rejectedLoop();
+    const w = s.boot();
+    const integration: Batch = {
+      id: "backup",
+      repo,
+      base_sha: base,
+      head: sha("6"),
+      pr: 333,
+      started: Date.now(),
+      session: "verified",
+      reviewVerdict: "ok",
+      pc: { run: 42, attempt: 1, checkIds: [2] },
+      recoveryChecked: Date.now(),
+      attempt: 1,
+      state: "waiting",
+      items: [{ pr: 332, head_sha: sha("7"), paths: ["src/demo.ts"] }],
+    };
+    w.save(integration, "waiting", pcWait);
+    w.q.db.run("UPDATE pr_eligibility SET updated=0");
+    await w.tick([repo]);
+    expect(s.calls).toEqual([]);
+    w.q.db.run("UPDATE pr_eligibility SET updated=0");
+    expect(
+      s
+        .boot()
+        .eligibility()
+        .get(repo + ":23:" + source),
+    ).toMatchObject({ status: "waiting", reason: "scope-repair" });
+    expect(w.scopeDecision(repo, 23, source)?.verdict).toBe("manual");
+    w.save(integration, "done");
+    if (guard === "disabled") s.config.linked = false;
+    if (guard === "new-base") s.config.base = sha("3");
+    if (guard === "changes-requested") s.config.changes = true;
+    await s.boot().tick([repo]);
+    expect(s.calls).toHaveLength(guard === "active" ? 1 : 0);
+    if (guard === "active") expect(s.calls[0].scope_finding).toBe("missing validation");
+    expect(s.writes).toEqual([]);
+  }
+});
+
 test("a Loop scope refusal only produces a corrected source, requiring a new review after restart", async () => {
   for (const recovery of [false, true]) {
     const s = await rejectedLoop(recovery);

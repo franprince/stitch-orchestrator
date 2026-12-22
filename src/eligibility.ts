@@ -16,6 +16,7 @@ type WaitReason =
   | "file-overlap"
   | "batch-capacity"
   | "reserved"
+  | "scope-repair"
   | "incomplete-files"
   | "astra-pending"
   | "astra-backoff"
