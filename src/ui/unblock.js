@@ -82,6 +82,7 @@ async function runUnblock(tasks, current, report, options = {}) {
   const queue = tasks.slice();
   let sessionExpired = false;
   let stopped = false;
+  let aborted = false;
   while (current() && (queue.length || pending.length)) {
     if (shouldStop()) {
       stopped = true;
@@ -123,17 +124,28 @@ async function runUnblock(tasks, current, report, options = {}) {
       if (state.result === "preparing" || state.result === "applying")
         pending.push({ task, after: Date.now() + 1500 });
     } catch {
+      aborted = true;
       report(task, {
         result: "error",
+        aborted: true,
         error: "Sin confirmación. Revisá el panel y GitHub antes de repetir.",
       });
       for (const other of queue)
-        report(other, { result: "error", error: "Sin enviar. Actualizá el panel." });
+        report(other, {
+          result: "error",
+          aborted: true,
+          error: "Sin enviar. Actualizá el panel.",
+        });
       for (const other of pending)
-        report(other.task, { result: "error", error: "Consultá el estado desde el PR." });
+        report(other.task, {
+          result: "error",
+          aborted: true,
+          error: "Consultá el estado desde el PR.",
+        });
       break;
     }
   }
+  if (aborted) return { sessionExpired, aborted: true };
   return stopped ? { sessionExpired, stopped: true } : { sessionExpired };
 }
 
@@ -443,7 +455,10 @@ function unblockDialog(rows) {
             ? "muted"
             : "orange";
         if (state.result === "proposed") proposals.push({ r: task.r, state });
-        if (!["preparing", "applying", "stopped"].includes(state.result)) {
+        if (
+          !state.aborted &&
+          !["preparing", "applying", "stopped", "session_expired"].includes(state.result)
+        ) {
           done.add(task);
           updateProgress();
         }
@@ -473,16 +488,27 @@ function unblockDialog(rows) {
       footer.replaceChildren(close, signIn);
       return;
     }
-    progress.textContent = outcome?.stopped
-      ? "Envío detenido (" +
+    if (outcome?.aborted) {
+      progress.className = "orange";
+      progress.setAttribute("role", "alert");
+      progress.textContent =
+        "Envío interrumpido por un error de red (" +
         done.size +
         " de " +
         total +
-        "). Los PRs ya procesados conservaron su resultado."
-      : done.size +
-        " de " +
-        total +
-        " · Consultá el resultado de cada PR antes de repetir una acción.";
+        "). Revisá el panel y GitHub antes de repetir los pendientes.";
+    } else {
+      progress.textContent = outcome?.stopped
+        ? "Envío detenido (" +
+          done.size +
+          " de " +
+          total +
+          "). Los PRs ya procesados conservaron su resultado."
+        : done.size +
+          " de " +
+          total +
+          " · Consultá el resultado de cada PR antes de repetir una acción.";
+    }
     if (!proposals.length) {
       footer.replaceChildren(close);
       return;
