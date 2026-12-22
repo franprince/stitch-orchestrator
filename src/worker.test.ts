@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { eligible, reviewable } from "./candidate";
+import { eligible, reviewable, writablePR } from "./candidate";
 import { evaluateEligibility } from "./eligibility";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Queue, targets } from "./queue";
@@ -37,6 +37,22 @@ test("only develop and exact source commits", () => {
   expect(new Set(Object.values(targets))).toEqual(new Set(["develop"]));
   expect(eligible({ ...pull("one"), base: { ref: "main" } }, repo, "one")).toBeFalse();
   expect(eligible(pull("stale"), repo, "one")).toBeFalse();
+});
+test("writablePR enforces number, eligibility, merged mode, auto_merge and rejection labels", () => {
+  const base = { ...pull("one"), number: 7, merged: false, auto_merge: null, labels: [] };
+  expect(writablePR(base, repo, 7, "one")).toBeTrue();
+  expect(writablePR({ ...base, number: 8 }, repo, 7, "one")).toBeFalse();
+  expect(writablePR({ ...base, draft: true }, repo, 7, "one")).toBeFalse();
+  expect(writablePR({ ...base, merged: true }, repo, 7, "one")).toBeFalse();
+  expect(writablePR({ ...base, merged: undefined }, repo, 7, "one")).toBeFalse();
+  expect(
+    writablePR({ ...base, merged: undefined }, repo, 7, "one", { strictMerged: false }),
+  ).toBeTrue();
+  expect(
+    writablePR({ ...base, merged: true }, repo, 7, "one", { strictMerged: false }),
+  ).toBeFalse();
+  expect(writablePR({ ...base, auto_merge: {} }, repo, 7, "one")).toBeFalse();
+  expect(writablePR({ ...base, labels: [{ name: "rejected" }] }, repo, 7, "one")).toBeFalse();
 });
 test("reject unexpected files, parent, blocked verdict and risky paths", () => {
   const c = {
