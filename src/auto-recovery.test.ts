@@ -188,6 +188,61 @@ test("a rejected scope request is tied to its revision and cannot lift an operat
   }
 });
 
+test("a fresh Loop head can recheck a stale scope hold while another batch owns the project", async () => {
+  for (const mode of [
+    "fresh",
+    "moved",
+    "old",
+    "operator",
+    "unlinked",
+    "wrong receipt",
+    "protected",
+  ]) {
+    const s = sandbox();
+    const pr = 21;
+    const sha = s.source(pr, "a").head.sha;
+    const parent = s.original([pr], "rejected", blockedReview);
+    const reason = "Astra requiere revisión manual del diff.";
+    const request = {
+      repo,
+      num: pr,
+      sha,
+      astraBatch: mode === "wrong receipt" ? "other" : parent.id,
+    };
+    s.worker.requests.enqueue(request);
+    s.worker.requests.reject(request, reason);
+    s.worker.setResolution(parent, {
+      pr,
+      sha,
+      status: "observing",
+      reason: mode === "operator" ? "En observación hasta que lo retomes desde el panel." : reason,
+    });
+    s.source(22, "d");
+    const busy = s.original([22], "busy");
+    s.worker.save(busy, "awaiting");
+    // The dashboard has refreshed independently. The jobs table still points at a.
+    s.source(pr, mode === "moved" ? "c" : "b", mode === "protected" ? [".env"] : ["src/app.ts"]);
+    const w = s.boot();
+    w.loopTargets = () =>
+      mode === "unlinked" ? [] : [{ repo, num: pr, sha: mode === "old" ? sha : hash("b") }];
+    await w.tick([repo]);
+    const row = w.all().find((b) => b.id === parent.id)?.recovery?.[0];
+    expect(row).toMatchObject(
+      mode === "fresh" ? { status: "queued", sha: hash("b") } : { status: "observing", sha },
+    );
+    expect(s.calls).toEqual([]);
+    expect(s.writes).toEqual([]);
+    expect(w.requests.get(request)?.error).toBe(reason);
+    if (mode === "fresh") {
+      w.save(busy, "done");
+      s.prs.get(22).state = "closed";
+      await s.boot().tick([repo]);
+      expect(s.calls).toHaveLength(1);
+      expect(s.calls[0].items).toEqual([{ pr, head_sha: hash("b") }]);
+    }
+  }
+});
+
 test("compatible stale approvals share a fresh review after develop moves", async () => {
   const s = sandbox();
   for (const [pr, letter] of [
