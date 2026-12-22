@@ -892,11 +892,20 @@ export class Worker {
         .query<{ sha: string }, [Repo, number, string, string, string]>(
           `SELECT j.sha FROM jobs j JOIN review_requests r ON r.repo=j.repo AND r.num=j.num
          WHERE j.repo=? AND j.num=? AND r.sha=? AND r.astraBatch=? AND r.error=?
-           AND j.active=1 AND j.draft=0 AND j.state='queued' AND j.sha!=r.sha`,
+           AND j.active=1 AND j.draft=0
+           AND ((j.state='queued' AND j.sha!=r.sha) OR (j.state='hold' AND j.sha=r.sha))`,
         )
         .get(batch.repo, row.pr, row.sha, batch.id, row.reason);
-      if (current && oid.test(current.sha) && !includesRevision(batch, row.pr, current.sha))
-        heads.set(row.pr, current.sha);
+      if (!current) continue;
+      // The jobs table may still hold the old revision until another batch
+      // finishes CI. A fresh Loop link can suggest a new SHA for resolveBatch
+      // to verify on GitHub. It cannot claim a job or authorize a review.
+      const head =
+        current.sha === row.sha
+          ? this.loopTargets?.(batch.repo).find((r) => r.num === row.pr)?.sha
+          : current.sha;
+      if (head && head !== row.sha && oid.test(head) && !includesRevision(batch, row.pr, head))
+        heads.set(row.pr, head);
     }
     return heads;
   }
