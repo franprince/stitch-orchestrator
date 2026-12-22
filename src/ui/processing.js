@@ -166,7 +166,10 @@ function processingOptions(source, groups, visible) {
   for (const option of options.children) {
     const status = option.dataset.status;
     const count = status ? counts.get(status) || 0 : (visible ?? total);
-    option.hidden = loose && (status === "active" || status === "closed");
+    option.hidden =
+      loose &&
+      (status === "closed" ||
+        (status === "active" && count === 0 && processingFilter !== "active"));
     option.lastElementChild.textContent = count;
     option.title = groups ? "Ver en Pull requests" : "Filtrar por procesamiento";
     if (groups) option.removeAttribute("aria-pressed");
