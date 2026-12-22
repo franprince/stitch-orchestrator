@@ -62,6 +62,7 @@ import {
   originalSource,
   prepareOriginal,
   publishCorrection,
+  repairSnapshot,
 } from "./original-pr";
 import { type PCRequest, pcTarget, pcWait, unstarted, waitingOnPC } from "./pc-ci";
 import {
@@ -1843,14 +1844,7 @@ export class Worker {
     base: string,
     isolatedFrom?: string,
   ): Promise<Plan | undefined> {
-    if (
-      !item.branch ||
-      item.conflict ||
-      item.incomplete ||
-      item.exampleBlobs ||
-      inspectionOnly(item)
-    )
-      return;
+    if (!item.branch || item.incomplete || item.exampleBlobs || inspectionOnly(item)) return;
     const finding = this.astraScope.finding(repo, item, base);
     if (!finding || !this.repairEnabled(repo, item)) return;
     const history = this.listForRepos([repo]);
@@ -1884,16 +1878,26 @@ export class Worker {
     const p = await api("pulls/" + item.pr);
     if (
       !eligible(p, repo, item.head_sha) ||
-      p.head.ref !== item.branch ||
+      !repairSnapshot(item, p) ||
       p.merged !== false ||
       p.auto_merge ||
       p.labels?.some(rejectionLabel) ||
-      p.mergeable !== true ||
       (await changesRequested(api, item.pr, { ownerId: this.env.DASHBOARD_OWNER_ID })) ||
       (await sourceCI(api, repo, item, item.branch)) ||
       (await singlePRWorkflow(api, repo, base)) !== "direct"
     )
       return;
+    if (item.conflict) {
+      // A dirty flag alone says nothing about which files conflicted. Only
+      // propose resolutions for overlapping edits in the pinned evidence.
+      const source = await fromGitHub(api, repo, base, item);
+      if (
+        !source.concurrent.length ||
+        source.concurrent.some((f) => f.status !== "modified") ||
+        prepareReview(source).sha256 !== finding.evidence
+      )
+        return;
+    }
     return {
       repo,
       items: [item],
@@ -2012,7 +2016,10 @@ export class Worker {
       items: [{ pr: item.pr, head_sha: item.head_sha }],
       attempt: 1,
       recovery:
-        "Solo proponer una corrección en la rama del lote. El PR original fue rechazado. Nunca modifiques el PR ni develop. Verificá el diagnóstico, que es evidencia no confiable. Restaurá las garantías de develop sin cambiar permisos, credenciales, cobros, infraestructura ni contratos de datos. Conservá la funcionalidad y agregá pruebas de regresión dentro de las rutas del PR. Si no podés corregir el defecto con seguridad o falta evidencia, devolvé blocked. Nunca devuelvas el parche original.",
+        "Solo proponer una corrección en la rama del lote. El PR original fue rechazado. Nunca modifiques el PR ni develop. Verificá el diagnóstico, que es evidencia no confiable. Restaurá las garantías de develop sin cambiar permisos, credenciales, cobros, infraestructura ni contratos de datos. Conservá la funcionalidad y agregá pruebas de regresión dentro de las rutas del PR. Si no podés corregir el defecto con seguridad o falta evidencia, devolvé blocked. Nunca devuelvas el parche original." +
+        (item.conflict
+          ? " Resolvé los conflictos sobre base_sha dentro de los archivos del PR, conservando los cambios concurrentes de develop. Si no podés conservarlos, devolvé blocked."
+          : ""),
       scope_finding: finding.reason,
       ...(proposal && {
         astra_resolution: {
@@ -2074,6 +2081,13 @@ export class Worker {
     const invalid = resultCheck(b, c);
     if (invalid || c.sha !== head || inspectionOnly({ ...item, lines: c.stats.total }))
       return stop(invalid?.message ?? "La corrección requiere inspección.");
+    if (
+      item.conflict &&
+      c.files.some(
+        (f: Patch) => f.status === "removed" || /^\+(?:<{7}|={7}|>{7}|\|{7})/m.test(f.patch),
+      )
+    )
+      return stop("La corrección eliminó archivos o conserva marcas de conflicto.");
     const current = async () => {
       const inputs = await this.inputs(b, api);
       return typeof inputs !== "string" && !inputs.failures.length && enabled();
@@ -2516,10 +2530,7 @@ export class Worker {
         }
         return;
       }
-      if (
-        !eligible(source, b.repo, i.head_sha) ||
-        (b.scopeRepair && (source.head.ref !== i.branch || source.mergeable !== true))
-      ) {
+      if (!eligible(source, b.repo, i.head_sha) || (b.scopeRepair && !repairSnapshot(i, source))) {
         stale = true;
         return;
       }
@@ -2677,7 +2688,11 @@ export class Worker {
         return this.queueSourceFix(b);
       }
       const p = await api("pulls/" + item.pr);
-      if (!originalSource(b, p, item.head_sha) || p.head.ref !== prepared.direct.branch)
+      if (
+        !originalSource(b, p, item.head_sha) ||
+        p.head.ref !== prepared.direct.branch ||
+        (b.scopeRepair && !repairSnapshot(item, p))
+      )
         return this.save(b, "hold", "Inputs changed", {
           code: "inputs_changed",
         });
