@@ -4,6 +4,7 @@ import { inspectConcurrency } from "./batch-limits";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { type CloudPlan, githubFeedback, githubPlan, requestCodex } from "./github-review";
+import { ModelHTTPError } from "./openai-responses";
 import { decision, type PrimaryReview, prepareReview } from "./primary-review";
 import { fullName } from "./queue";
 import { fromGitHub, oid, type Source } from "./review-patch";
@@ -21,6 +22,7 @@ type Prefetch = {
   validatingReply?: Awaited<ReturnType<typeof result>>;
 };
 type Job = CloudPlan & {
+  retryAt?: number;
   commentId?: number;
   task?: Task;
   primary?: PrimaryReview["primary"];
@@ -208,8 +210,17 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
         job.primary = b.astra.proposal;
       } else {
         await send(ctx, b, item, async () => {
-          job.primary = await reviewAstra(ctx.request, keyValue, plan.evidence, item.paths);
+          try {
+            job.primary = await reviewAstra(ctx.request, keyValue, plan.evidence, item.paths);
+            delete job.retryAt;
+          } catch (err) {
+            // Only a confirmed refusal can release the durable sending claim.
+            // The next pass rechecks the pinned diff and beforeSend guards.
+            if (!(err instanceof ModelHTTPError && err.status === 429)) throw err;
+            job.retryAt = Date.now() + 5 * 60_000;
+          }
         });
+        if (!job.primary) return;
       }
     } else {
       if (!job.task) {
@@ -333,7 +344,9 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     ctx.save();
   }
   const pending = b.cloud.jobs.filter(
-    (job) => !b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
+    (job) =>
+      (!job.retryAt || job.retryAt <= Date.now()) &&
+      !b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
   );
   if (initialized) {
     for (const job of pending) {

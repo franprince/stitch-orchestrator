@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { examplePath } from "./eligibility";
 import { runCLI } from "./review-cli";
 import { defaults } from "./review-model";
 import { type Patch, route, type Source } from "./review-patch";
@@ -41,9 +42,17 @@ export function decision<V extends string>(text: string, allowed: readonly V[], 
 export function prepareReview(source: Source, attempt = 1, selector = defaults) {
   const { model, reasons } = route(source, attempt, selector);
   const { item, files, concurrent, base_sha, repo } = source;
-  const pick = ({ filename, patch, status, additions, deletions }: Patch) => ({
+  const pick = ({ filename, patch, status, additions, deletions, sha }: Patch) => ({
     filename,
-    patch,
+    // Never forward the context, hunk heading or free text of an env template.
+    // route() checked the comment-only diff and pinned the entire blob.
+    ...(examplePath(filename)
+      ? {
+          sha,
+          patch:
+            "Solo se agregan comentarios sobre límites numéricos. Sin cambios de configuración.",
+        }
+      : { patch }),
     status,
     additions,
     deletions,

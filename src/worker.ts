@@ -48,7 +48,7 @@ import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import { ConflictModels } from "./conflict-model";
-import { type EligibilityStatus, sensitivePatch } from "./eligibility";
+import { type EligibilityStatus, numericExample, sensitivePatch } from "./eligibility";
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
 import { integrationBody, noteInstruction, type Proposal } from "./integration-notes";
@@ -316,7 +316,12 @@ function resultCheck(
       reason: { code: "empty_result" },
     };
   for (const f of c.files) {
-    if (!paths.delete(f.filename) || !reviewable(f.filename) || f.previous_filename)
+    if (
+      !paths.delete(f.filename) ||
+      f.previous_filename ||
+      (!reviewable(f.filename) &&
+        !(numericExample(f) && b.items.some((i) => i.exampleBlobs?.[f.filename] === f.sha)))
+    )
       return {
         message: "Archivo inesperado o renombrado en el resultado.",
         reason: { code: "unexpected_file" },
@@ -488,7 +493,14 @@ export class Worker {
     reject?: (reason: string) => void,
   ) {
     const result = this.scope(api, repo, item, base);
-    if (result === "allow") return true;
+    if (result === "allow") {
+      if (item.exampleBlobs)
+        this.recordEligibility(repo, item.pr, item.head_sha, {
+          status: "eligible",
+          source: "worker",
+        });
+      return true;
+    }
     const detail =
       result === "manual" ? this.astraScope.latest(repo, item.pr, item.head_sha) : null;
     const astraReason = detail?.verdict === "manual" && detail.reason ? detail.reason : undefined;
@@ -515,13 +527,18 @@ export class Worker {
           : {
               status: "waiting",
               source: "worker",
-              reason: result === "pending" ? "astra-pending" : "astra-unavailable",
+              reason:
+                result === "pending"
+                  ? "astra-pending"
+                  : result === "backoff"
+                    ? "astra-backoff"
+                    : "astra-unavailable",
             },
     );
     this.note(
       repo,
       {
-        status: "blocked",
+        status: result === "pending" || result === "backoff" ? "eligible" : "blocked",
         reason:
           result === "manual"
             ? astraReason
@@ -531,7 +548,9 @@ export class Worker {
               ? "No se pudo confirmar la evaluación de Astra. Podés reintentarla manualmente."
               : result === "pending"
                 ? "Astra está evaluando el diff."
-                : "No se pudo confirmar la evaluación del diff. Se volverá a intentar.",
+                : result === "backoff"
+                  ? "El proveedor limitó las consultas. El worker reintentará la evaluación automáticamente."
+                  : "No se pudo confirmar la evaluación del diff. Se volverá a intentar.",
       },
       { num: item.pr, sha: item.head_sha },
     );
@@ -939,6 +958,12 @@ export class Worker {
 
   private async openPRs(r: Repo, api: API): Promise<OpenPRs> {
     const replaced = this.supersededPRs(r);
+    // Drafts created outside the worker are not integration attempts. Keep
+    // reserving every published integration and any draft tied to a real batch.
+    const tracked = this.q.db.query(
+      `SELECT 1 FROM batches WHERE json_extract(data,'$.repo')=?
+       AND (id=? OR json_extract(data,'$.pr')=?) LIMIT 1`,
+    );
     const integrations: number[] = [];
     const rows = await collect(r, async (n) => {
       const page = await api("pulls?state=open&base=develop&per_page=100&page=" + n);
@@ -946,6 +971,8 @@ export class Worker {
         if (
           p.head.repo?.full_name === name(r) &&
           p.head.ref.startsWith("claude/stitch-") &&
+          (p.draft !== true ||
+            tracked.get(r, p.head.ref.slice("claude/stitch-".length), p.number)) &&
           !replaced.has(p.number)
         )
           integrations.push(p.number);

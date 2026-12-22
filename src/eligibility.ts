@@ -18,6 +18,7 @@ type WaitReason =
   | "reserved"
   | "incomplete-files"
   | "astra-pending"
+  | "astra-backoff"
   | "astra-unavailable";
 
 type EligibilitySource = "preliminary" | "worker";
@@ -88,6 +89,59 @@ export function sensitivePatch(text: string) {
   return /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA)[a-zA-Z0-9_-]{16,}|\b(?:password|access[_-]?token|api[_-]?key|client[_-]?secret)["']?\s*[:=]\s*["'][^"'\n]{8,}["']|\bBearer\s+[a-zA-Z0-9_.-]{20,}/i.test(
     text,
   );
+}
+
+// An example file is still protected. The only exception is a small addition
+// of documentation for numeric limits, with no change to any active setting.
+export function examplePath(path: string) {
+  return (
+    /(^|\/)\.env\.example$/.test(path) && reviewable(path.replace(/\.env\.example$/, "example.txt"))
+  );
+}
+
+export function numericExample(file: {
+  filename: string;
+  status?: string;
+  sha?: string;
+  patch?: string;
+  additions?: number;
+  deletions?: number;
+  previous_filename?: unknown;
+}) {
+  if (
+    !examplePath(file.filename) ||
+    file.status !== "modified" ||
+    file.previous_filename ||
+    !file.sha ||
+    !/^[a-f0-9]{40}$/.test(file.sha) ||
+    !file.patch ||
+    file.deletions !== 0 ||
+    sensitivePatch(file.patch)
+  )
+    return false;
+  const lines = file.patch.split("\n");
+  const header = /^@@ -\d+,(\d+) \+\d+,(\d+) @@/.exec(lines.shift() ?? "");
+  if (!header || lines.length !== Number(header[2])) return false;
+  let settings = 0;
+  let added = 0;
+  for (const line of lines) {
+    if (line.startsWith(" ")) continue;
+    if (
+      !line.startsWith("+# ") ||
+      ++added > 10 ||
+      /password|token|secret|credential|api[_ -]?key|private[_ -]?key/i.test(line)
+    )
+      return false;
+    const comment = line.slice(3);
+    if (
+      /^[A-Z][A-Z0-9_]{0,48}_(CONCURRENCY|LIMIT|TIMEOUT_MS|TTL_MS|MAX_BYTES|SIZE)=\d{1,9}$/.test(
+        comment,
+      )
+    )
+      settings++;
+    else if (!/^[\p{L}\p{N} .,()–-]{1,160}$/u.test(comment)) return false;
+  }
+  return settings > 0 && added === file.additions && lines.length - added === Number(header[1]);
 }
 
 export function evaluateEligibility(input: EligibilityInput): EligibilityStatus {

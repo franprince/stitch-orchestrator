@@ -1,6 +1,12 @@
 import { filePageSize, maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import type { PreviousPC } from "./ci";
-import { type EligibilityStatus, evaluateEligibility, reviewable } from "./eligibility";
+import {
+  type EligibilityStatus,
+  evaluateEligibility,
+  examplePath,
+  numericExample,
+  reviewable,
+} from "./eligibility";
 import type { API } from "./github";
 import { fullName as name, type Repo } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
@@ -13,6 +19,7 @@ export type Item = ReviewInput & {
   pr: number;
   head_sha: string;
   branch?: string;
+  exampleBlobs?: Record<string, string>;
   // In a mixed batch, each queued PR has its own claim and CI history.
   queuedReview?: { manual: boolean; parent?: string; previousPC?: PreviousPC };
   classification?: ReturnType<typeof classifyPR>;
@@ -50,7 +57,7 @@ export function writablePR(
   );
 }
 
-type Exclusion = { status: "sensitive" | "waiting"; reason: string };
+type Exclusion = { status: "sensitive" | "waiting"; reason: string; templateOnly?: boolean };
 export type SourceScope =
   Exclusion | { status: "ok"; reason?: never } | { status: "inspection"; reason: string };
 
@@ -81,6 +88,8 @@ type ChangedFile = {
   status?: string;
   sha?: string;
   patch?: string;
+  additions?: number;
+  deletions?: number;
 };
 
 // Both the REST planner and GraphQL dashboard evaluate this same file list.
@@ -107,8 +116,24 @@ export function sourceScope(count: number, lines: number, files: ChangedFile[]):
         status: "sensitive",
         reason: "Incluye un archivo renombrado. Separá el cambio de nombre.",
       };
-    if (reviewable(file.filename)) continue;
-    return { status: "sensitive", reason: protectedReason(file.filename) };
+    if (reviewable(file.filename) || numericExample(file)) continue;
+    // GraphQL lacks the patch. Only a later inspection of this same revision
+    // can clear a preliminary template warning, never another protected path.
+    const templateOnly =
+      examplePath(file.filename) &&
+      files.every(
+        (f) =>
+          typeof f?.filename === "string" &&
+          !f.previous_filename &&
+          (reviewable(f.filename) ||
+            (examplePath(f.filename) && f.status === "modified" && f.patch === undefined)),
+      ) &&
+      !inspectionOnly({ paths: files.map((f) => f.filename), lines });
+    return {
+      status: "sensitive",
+      reason: protectedReason(file.filename),
+      ...(templateOnly && { templateOnly: true }),
+    };
   }
   const paths = files.map((f) => f.filename);
   if (inspectionOnly({ paths, lines }))
@@ -212,12 +237,16 @@ export async function inspectSource(
     };
   }
   const paths: string[] = files.map((f) => f.filename);
+  const examples = files.filter(numericExample);
   return {
     item: {
       pr,
       head_sha: sha,
       branch: p.head.ref,
       paths,
+      ...(examples.length && {
+        exampleBlobs: Object.fromEntries(examples.map((f) => [f.filename, f.sha!])),
+      }),
       lines,
       conflict: p.mergeable === false || p.mergeable_state === "dirty",
       incomplete: files.some((f) => typeof f.patch !== "string" || f.status === "removed"),
