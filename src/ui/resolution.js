@@ -106,7 +106,18 @@ function resolutionDialog(r, confirm) {
         return;
       }
       restore = false;
-      const { result } = response.data;
+      const { result, retryAt } = response.data;
+      if (result === "rate_limited") {
+        if (typeof syncGithubRetryAt === "function") syncGithubRetryAt(retryAt);
+        const message =
+          typeof githubRateLimitMessage === "function"
+            ? githubRateLimitMessage(retryAt, "El PR no se cerró ni pasó a observación.")
+            : "GitHub limitó las consultas REST temporalmente. El PR no se cerró ni pasó a observación. Intentá de nuevo tras el reinicio.";
+        guard.release();
+        mutation.setError(message, { recoverable: true });
+        notifyDetached(message);
+        return;
+      }
       const messages = {
         queued: manual ? "Reevaluación con Astra en cola." : "Resolución con Astra en cola.",
         observing: "En observación hasta que lo retomes.",
@@ -171,9 +182,28 @@ function resolutionDialog(r, confirm) {
       () => send(action, mutation),
       label,
     );
+    const retryAt =
+      typeof githubRestRetryAt === "function"
+        ? githubRestRetryAt()
+        : typeof data !== "undefined" && data.githubRetryAt > Date.now()
+          ? data.githubRetryAt
+          : 0;
     if ((resume || manual) && r.processing?.reason)
       panel.append(el("p", "orange", r.processing.reason));
+    if (retryAt > 0 && action === "discard" && typeof githubRestCallout === "function")
+      panel.append(
+        githubRestCallout(
+          retryAt,
+          "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+        ),
+      );
     panel.append(el("p", "", detail));
+    if (
+      retryAt > 0 &&
+      (action === "astra" || action === "reevaluate" || action === "resume") &&
+      typeof githubRestQueuedNote === "function"
+    )
+      panel.append(githubRestQueuedNote(retryAt));
     if (manual && astra) {
       panel.append(el("p", "orange", astra), div("dialog-actions flex", cancel));
       return showDetail(title, panel);

@@ -196,8 +196,13 @@
           "batchDetail",
           "button",
           "createModalMutation",
+          "data",
           "div",
           "el",
+          "githubRateLimitMessage",
+          "githubRestCallout",
+          "githubRestQueuedNote",
+          "githubRestRetryAt",
           "guardControls",
           "icon",
           "link",
@@ -206,6 +211,7 @@
           "refresh",
           "showDetail",
           "span",
+          "syncGithubRetryAt",
           "verdictLabel",
           "postForm"
         ]
@@ -258,12 +264,14 @@
           "conflictPreview",
           "div",
           "el",
+          "githubRateLimitMessage",
           "icon",
           "link",
           "refresh",
           "reviewModels",
           "showDetail",
           "span",
+          "syncGithubRetryAt",
           "postForm"
         ]
       },

@@ -435,7 +435,16 @@ function unblockDialog(rows) {
       current,
       (task, state) => {
         const status = states.get(task);
-        status.textContent = state.error || messages[state.result] || "Revisá el estado del PR.";
+        if (state.result === "rate_limited" && typeof syncGithubRetryAt === "function")
+          syncGithubRetryAt(state.retryAt);
+        status.textContent =
+          state.error ||
+          (state.result === "rate_limited"
+            ? typeof githubRateLimitMessage === "function"
+              ? githubRateLimitMessage(state.retryAt, "No se cerró el PR.")
+              : "GitHub limitó las consultas REST. No se cerró el PR."
+            : messages[state.result]) ||
+          "Revisá el estado del PR.";
         status.className = ["proposed", "applied", "queued", "discarded"].includes(state.result)
           ? "green"
           : ["preparing", "applying"].includes(state.result) ||
