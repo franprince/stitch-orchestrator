@@ -63,13 +63,26 @@ function selectorDetail() {
       dirtyConfirm.hidden = true;
     }
     requestDiscardConfirm = (next) => {
-      pendingDiscard = next;
+      const origin =
+        !dirtyConfirm.hidden &&
+        pendingDiscard?.origin &&
+        (!next.origin ||
+          next.origin === dirtyCancel ||
+          next.origin === dirtyProceed ||
+          dirtyConfirm.contains?.(next.origin))
+          ? pendingDiscard.origin
+          : next.origin;
+      pendingDiscard = { ...next, origin };
       if (next.type === "back") {
         dirtyMessage.textContent =
           "Hay cambios sin guardar en " +
           repo +
           ". Si volvés a Estado del servicio, se van a descartar.";
         dirtyProceed.textContent = "Descartar y salir";
+      } else if (next.type === "close") {
+        dirtyMessage.textContent =
+          "Hay cambios sin guardar en " + repo + ". Si cerrás el selector, se van a descartar.";
+        dirtyProceed.textContent = "Descartar y cerrar";
       } else {
         dirtyMessage.textContent =
           "Hay cambios sin guardar en " +
@@ -80,7 +93,7 @@ function selectorDetail() {
         dirtyProceed.textContent = "Descartar y cambiar";
       }
       dirtyConfirm.hidden = false;
-      dirtyProceed.focus?.();
+      dirtyCancel.focus?.();
     };
     dirtyCancel.onclick = () => {
       const origin = pendingDiscard?.origin;
@@ -94,6 +107,9 @@ function selectorDetail() {
       if (!next) return;
       if (next.type === "back") {
         healthDetail({ tab: "status" });
+      } else if (next.type === "close") {
+        if (typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
+        $("detail")?.close?.();
       } else {
         projectSelect.value = next.repo;
         renderSelector();
@@ -360,6 +376,13 @@ function selectorDetail() {
   };
   renderSelector();
   showDetail("Selector de modelos", section);
+  if (typeof setDetailBeforeClose === "function") {
+    setDetailBeforeClose(({ origin } = {}) => {
+      if (!isCurrentDirty()) return true;
+      requestDiscardConfirm({ type: "close", origin });
+      return false;
+    });
+  }
 }
 
 globalThis.selectorDetail = selectorDetail;

@@ -147,6 +147,7 @@
           "el",
           "healthDetail",
           "reviewModels",
+          "setDetailBeforeClose",
           "showDetail",
           "postForm"
         ]

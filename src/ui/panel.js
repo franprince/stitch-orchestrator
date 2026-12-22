@@ -1589,6 +1589,7 @@ let releaseNotesController = null;
 let detailDialog = 0;
 let detailReturnFocus = null;
 let pendingDetailReturnFocus = null;
+let detailBeforeClose = null;
 function abortReleaseNotes() {
   releaseNotesController?.abort();
   releaseNotesController = null;
@@ -1669,8 +1670,12 @@ function openHelp() {
   guide.tabIndex = -1;
   guide.focus({ preventScroll: true });
 }
+function setDetailBeforeClose(fn) {
+  detailBeforeClose = typeof fn === "function" ? fn : null;
+}
 function showDetail(title, ...content) {
   detailDialog++;
+  setDetailBeforeClose(null);
   abortReleaseNotes();
   if (!$("detail").open) {
     detailReturnFocus = pendingDetailReturnFocus || captureFocusTarget(document.activeElement);
@@ -4206,7 +4211,16 @@ for (const dialog of document.querySelectorAll("dialog")) {
     }
   });
 }
+$("detail").addEventListener?.("cancel", (event) => {
+  if (
+    detailBeforeClose &&
+    detailBeforeClose({ reason: "cancel", origin: document.activeElement }) === false
+  ) {
+    event.preventDefault();
+  }
+});
 $("detail").onclose = () => {
+  setDetailBeforeClose(null);
   detailSeq++;
   if (detailAbort) {
     detailAbort.abort();
@@ -4215,7 +4229,17 @@ $("detail").onclose = () => {
   $("detail-content").removeAttribute("aria-busy");
 };
 for (const b of document.querySelectorAll("dialog .dismiss"))
-  b.onclick = () => b.closest("dialog").close();
+  b.onclick = () => {
+    const dialog = b.closest("dialog");
+    if (
+      dialog?.id === "detail" &&
+      detailBeforeClose &&
+      detailBeforeClose({ reason: "dismiss", origin: b }) === false
+    ) {
+      return;
+    }
+    dialog.close();
+  };
 for (const b of document.querySelectorAll("[data-help]")) b.onclick = () => openHelp();
 $("notice").querySelector(".dismiss").onclick = clearNotice;
 function mode(unassigned) {
