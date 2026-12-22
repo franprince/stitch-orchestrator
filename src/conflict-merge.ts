@@ -1,9 +1,9 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createLimiter, mapWithConcurrency } from "./auto-recovery";
 import { inspectConcurrency } from "./batch-limits";
 import { allowed, changesRequested, eligible, sourceScope } from "./candidate";
+import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { Conflict, ConflictModels, Family } from "./conflict-model";
 import { blobHash, blobLimit, readBlob } from "./equivalence";
 import type { API } from "./github";
