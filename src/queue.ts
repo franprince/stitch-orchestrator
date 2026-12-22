@@ -29,6 +29,7 @@ type Job = {
   created: string;
   session: string | null;
   draft: number;
+  active: number;
 };
 
 export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) {

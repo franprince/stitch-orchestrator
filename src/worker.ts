@@ -95,7 +95,7 @@ import {
 } from "./review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 import { astraKey, ReviewSelectors } from "./review-selector";
-import { fireRoutine } from "./routine";
+import { fireRoutine, isRejected } from "./routine";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -105,6 +105,7 @@ export type Batch = {
   selector?: Selector;
   primaryReviews?: PrimaryReview[];
   localDispatchPending?: boolean;
+  dispatchRejected?: boolean;
   cloud?: CloudState;
   reviewFix?: boolean;
   reviewVerdict?: "ok" | "blocked" | "unknown";
@@ -1920,6 +1921,19 @@ export class Worker {
     try {
       session = await fireRoutine(id, token, text, this.request);
     } catch (error) {
+      if (isRejected(error)) {
+        console.warn("Routine dispatch rejected", b.repo, b.id, (error as Error).message);
+        delete b.localDispatchPending;
+        // Reviewed batches resume through reviewSources. The others need a marker.
+        if (b.primaryReviews && !b.reviewFix) {
+          if (b.cloud) b.cloud.phase = "review";
+        } else b.dispatchRejected = true;
+        return this.save(
+          b,
+          "awaiting",
+          "Claude rechazó el envío. Se reintentará en el próximo ciclo.",
+        );
+      }
       if (!b.localDispatchPending) throw error;
       return this.save(b, "hold", "Envío remoto sin confirmar. Revisar antes de repetir.");
     }
@@ -1931,6 +1945,25 @@ export class Worker {
     } else if (b.cloud || b.localDispatchPending) {
       this.save(b, "hold", "Claude no confirmó el ID de sesión.");
     }
+  }
+  // Claude rejected the previous request, so no session exists. Clear the
+  // marker before sending again: a lost response must not be repeated.
+  private async retryRejected(b: Batch, api: API) {
+    const { superseded, checkpoint } = this.reviewSession(b);
+    try {
+      if (this.controls.elapsed(b.repo, b.started) > 3600000)
+        return checkpoint("hold", "No result after 1h", { code: "result_timeout" });
+      const inputs = await this.inputs(b, api);
+      if (inputs === "waiting" || this.controls.stopped(b.repo)) return;
+      if (inputs === "stale")
+        return checkpoint("hold", "Inputs changed", { code: "inputs_changed" });
+      delete b.dispatchRejected;
+      checkpoint("awaiting");
+    } catch (error) {
+      if (error === superseded) return;
+      throw error;
+    }
+    await this.continueReview(b);
   }
   async fresh(b: Batch, api: API) {
     return (await this.inputs(b, api, false)) !== "stale";
@@ -2195,6 +2228,7 @@ export class Worker {
     if (this.controls.stopped(b.repo)) return;
     const api = this.client(b.repo);
     if (b.state === "awaiting") {
+      if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b.astra && !b.astra.proposal)
         return this.pauseResolution(b, "Envío a Astra sin confirmar. Revisar antes de repetir.");
       if (b.cloud && b.cloud.phase !== "integration") {

@@ -46,7 +46,10 @@ if (action === "sync") {
     hostname: "127.0.0.1",
     port: Number(process.env.PORT || 3180),
     fetch(req) {
-      const path = new URL(req.url).pathname;
+      const { hostname, pathname: path } = new URL(req.url);
+      // Stops a website from reading the private queue through DNS rebinding.
+      if (!["127.0.0.1", "localhost"].includes(hostname))
+        return new Response("Forbidden", { status: 403 });
       if (path === "/health") {
         // Also catches a poll that stopped running after a successful one.
         const ok = healthy && q.fresh(repos, 2 * pollMs);
@@ -65,7 +68,13 @@ if (action === "sync") {
   });
 } else if (action === "list") {
   for (const j of q.list())
-    console.log(j.repo, j.num, j.sha, j.draft ? "draft" : j.state, j.session || "");
+    console.log(
+      j.repo,
+      j.num,
+      j.sha,
+      (j.draft ? "draft" : j.state) + (j.active ? "" : " (outdated)"),
+      j.session || "",
+    );
 } else if (
   action === "review" &&
   repos.includes(repo) &&

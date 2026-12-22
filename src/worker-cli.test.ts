@@ -16,7 +16,7 @@ const items = ["app/style.css", "src/game.ts"].map((path, i) => ({
   lines: 2,
 }));
 
-function setup(votes: string[], count = 1) {
+function setup(votes: string[], count = 1, mode = "codex") {
   const calls: string[] = [];
   const inputs: string[] = [];
   const routines: any[] = [];
@@ -95,7 +95,7 @@ function setup(votes: string[], count = 1) {
     () => api,
     request,
     {
-      NIHONGO_RENSHUU_REVIEW_MODE: "codex",
+      NIHONGO_RENSHUU_REVIEW_MODE: mode,
       NIHONGO_RENSHUU_ROUTINE_ID: "trig_test",
       NIHONGO_RENSHUU_ROUTINE_TOKEN: "fake",
       NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
@@ -543,6 +543,57 @@ test("an ambiguous local handoff never repeats the remote POST, including after 
     expect(inFlight.localDispatchPending).toBeTrue();
     // Simulate a worker resuming from the durable state immediately before the POST.
     worker.save(inFlight, "awaiting");
+    await worker.step(worker.all()[0]);
+    expect(worker.all()[0].state).toBe("hold");
+    expect(sent).toBe(1);
+  }
+});
+
+test("a rejected handoff is retried until Claude accepts it", async () => {
+  for (const mode of ["codex", "routine"]) {
+    const { worker, plan } = setup(["ok"], 1, mode);
+    const statuses = [401, 429, 200];
+    let sent = 0;
+    worker.request = Object.assign(
+      async () => {
+        const status = statuses[sent++];
+        return Response.json(status === 200 ? { claude_code_session_id: "cse_valid" } : {}, {
+          status,
+        });
+      },
+      { preconnect: fetch.preconnect },
+    );
+    await worker.launch(plan);
+    await worker.waitForLocalReviews();
+    for (let i = 0; i < 4 && !worker.all()[0].session; i++) await worker.step(worker.all()[0]);
+    expect(sent).toBe(3);
+    expect(worker.all()[0]).toMatchObject({ state: "awaiting", session: "cse_valid" });
+    expect(worker.all()[0].dispatchRejected).toBeUndefined();
+  }
+});
+
+test("a rejected routine stops after an hour, changed inputs or an ambiguous retry", async () => {
+  for (const outcome of ["timeout", "stale", "lost"]) {
+    const { worker, plan, changes } = setup([], 1, "routine");
+    let sent = 0;
+    worker.request = Object.assign(
+      async () => {
+        if (++sent > 1) throw Error("lost");
+        return Response.json({}, { status: 401 });
+      },
+      { preconnect: fetch.preconnect },
+    );
+    await worker.launch(plan);
+    const [b] = worker.all();
+    expect(b).toMatchObject({ state: "awaiting", dispatchRejected: true });
+    if (outcome === "timeout") worker.save({ ...b, started: Date.now() - 3600001 }, "awaiting");
+    if (outcome === "stale") changes.base = "d".repeat(40);
+    if (outcome === "lost") {
+      await expect(worker.step(worker.all()[0])).rejects.toThrow("lost");
+      expect(worker.all()[0].dispatchRejected).toBeUndefined();
+      expect(sent).toBe(2);
+      continue;
+    }
     await worker.step(worker.all()[0]);
     expect(worker.all()[0].state).toBe("hold");
     expect(sent).toBe(1);

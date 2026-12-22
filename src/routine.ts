@@ -20,6 +20,8 @@ class RoutineError extends Error {
   }
 }
 
+export const isRejected = (error: unknown) => error instanceof RoutineError && error.rejected;
+
 export async function fireRoutine(
   id: string,
   token: string,
@@ -41,7 +43,10 @@ export async function fireRoutine(
   });
   if (!res.ok) throw new RoutineError(res.status);
   const session = (await res.json())?.claude_code_session_id;
-  return isSessionId(session) ? session : undefined;
+  if (isSessionId(session)) return session;
+  // The session may exist. Keep the only clue needed to find it.
+  console.warn("Unexpected routine session ID", JSON.stringify(session)?.slice(0, 200));
+  return undefined;
 }
 
 export async function dispatch(
@@ -72,8 +77,7 @@ export async function dispatch(
     return session;
   } catch (err) {
     // A timeout may follow a successful fire. Never retry it blindly.
-    const rejected = err instanceof RoutineError && err.rejected;
-    q.finish(repo, num, sha, rejected ? "queued" : "unknown");
+    q.finish(repo, num, sha, isRejected(err) ? "queued" : "unknown");
     throw err;
   }
 }

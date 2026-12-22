@@ -9,6 +9,8 @@
 bun --version
 ```
 
+- **Git**: `2.45` or later. `tools/git-diff.ts` passes `--no-lazy-fetch` to isolate reviewed repositories, and older releases reject it, which also fails two tests in `tools/review-local.test.ts`.
+
 > Older Bun releases (for example `1.2.x`) do not include `Bun.YAML.parse`, which is required by `src/onboard.test.ts`.
 
 ## Local Checks (CI Parity)
