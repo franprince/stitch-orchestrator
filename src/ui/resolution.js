@@ -47,17 +47,17 @@ function resolutionAction(r) {
     : status === "manual"
       ? "Reevaluar con Astra"
       : "Resolver bloqueo";
-  const control = button(
-    "text-link review-action",
-    label + (status === "manual" ? " · " : " de ") + r.repo + " #" + r.num,
-    () => resolutionDialog(r),
-    icon(resume ? "play" : "stitch"),
-    label,
+  return wirePrDialogTrigger(
+    button(
+      "text-link review-action",
+      label + (status === "manual" ? " · " : " de ") + r.repo + " #" + r.num,
+      () => resolutionDialog(r),
+      icon(resume ? "play" : "stitch"),
+      label,
+    ),
+    "resolution",
+    r,
   );
-  control.setAttribute("aria-haspopup", "dialog");
-  control.dataset.focusKey = "resolution:" + r.repo + "#" + r.num;
-  control.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
-  return control;
 }
 
 function resolutionDialog(r, confirm) {
@@ -70,9 +70,7 @@ function resolutionDialog(r, confirm) {
     "Commit " + r.sha.slice(0, 7) + (batch ? " · Lote " + batch.slice(0, 7) : ""),
   );
   const panel = div("resolution-panel", id, meta);
-  const notifyDetached = (message) => {
-    if (!panel.isConnected || !$("detail").open) notice(pr + " · " + message, true);
-  };
+  const notifyDetached = createDetachedNotifier(panel, pr);
   const send = async (action, mutation) => {
     if (mutation.isLocked?.()) return;
     const loadingLabels = {
