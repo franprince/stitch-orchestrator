@@ -502,7 +502,8 @@ export class Dashboard {
             });
           if (result === "error")
             blocks.set(key, {
-              reason: "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+              reason:
+                "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
               manual: true,
             });
         } catch {

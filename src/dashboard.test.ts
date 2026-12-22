@@ -6478,7 +6478,7 @@ test("only a same-origin owner can queue Loop tasks or update settings, includin
   expect(snapshot.loopRepos).toEqual([ownRepo]);
   expect(JSON.stringify(snapshot)).not.toContain("private solution");
   const resp = await send("/loops");
-  expect(resp.headers.get("cache-control")).toContain("no-store");
+  expect(resp.headers.get("cache-control")).toBe("private, no-cache");
   const text = await resp.text();
   expect(text).toContain("private solution");
   expect(text).not.toContain("private-workspace");
@@ -9485,7 +9485,7 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   const batchSubmitBtn = batchForm.querySelectorAll('button[type="submit"]')[0];
   expect(batchSubmitBtn.disabled).toBeFalse();
 
-  // 2a. Rejection (409) keeps detail open, restores button disabled state, rotates CSRF, and shows reason
+  // 2a. Rejection (409) keeps detail open, locks stale submission, rotates CSRF, and shows reason
   nextFetch = async (url: string) => {
     if (url === "/dashboard/batch-recover") {
       return Response.json(
@@ -9519,7 +9519,7 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   expect(requests[0].body.get("id")).toBe("held-eligible");
   expect(timeouts).toContain(45000);
   expect(detailDialog.open).toBeTrue();
-  expect(batchSubmitBtn.disabled).toBeFalse();
+  expect(batchSubmitBtn.disabled).toBeTrue();
   expect(api.getData().csrf).toBe("csrf-2");
   const batchAlert = walk(batchForm).find((n) => n.getAttribute("role") === "alert");
   expect(batchAlert).toBeTruthy();
@@ -9538,7 +9538,15 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     }
     return Response.json(queryBatches([], [], new URLSearchParams()));
   };
-  await api.submitMutation(batchForm, batchSubmitBtn, "recover");
+  api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
+  const refreshed = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/batch-recover",
+  );
+  await api.submitMutation(
+    refreshed,
+    refreshed.querySelectorAll('button[type="submit"]')[0],
+    "recover",
+  );
   expect(detailDialog.open).toBeFalse();
   expect(api.getData().csrf).toBe("csrf-3");
   expect(document.getElementById("notice").firstElementChild.textContent).toContain(
@@ -9557,7 +9565,7 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   const relSubmitBtn = relForm.querySelectorAll('button[type="submit"]')[0];
   expect(relSubmitBtn.disabled).toBeFalse();
 
-  // 3a. Release blocked (409) keeps detail open and restores button disabled state
+  // 3a. Release blocked (409) keeps detail open and requires a refresh
   nextFetch = async () =>
     Response.json(
       {
@@ -9569,7 +9577,7 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     );
   await api.submitMutation(relForm, relSubmitBtn, "release");
   expect(detailDialog.open).toBeTrue();
-  expect(relSubmitBtn.disabled).toBeFalse();
+  expect(relSubmitBtn.disabled).toBeTrue();
   expect(locationObj.hash).toBe("#releases");
 
   // 3b. Release queued (200) closes detail modal and keeps #releases
@@ -9579,11 +9587,16 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
       snapshot: { ...baseData, csrf: "csrf-3" },
     });
   let relPrevented = false;
-  relForm.onsubmit({
+  api.getData().stopped = [];
+  api.releaseDetail(baseData.releases[0]);
+  const freshRelease = walk(detailContent).find(
+    (n) => n.tagName === "FORM" && n.action === "/dashboard/release",
+  );
+  freshRelease.onsubmit({
     preventDefault() {
       relPrevented = true;
     },
-    submitter: relSubmitBtn,
+    submitter: freshRelease.querySelectorAll('button[type="submit"]')[0],
   });
   await new Promise((r) => setTimeout(r, 10));
   expect(relPrevented).toBeTrue();
@@ -12985,7 +12998,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   resolveModalRel();
   await modalRelRun;
   expect(modalCancel.disabled).toBeFalse();
-  expect(modalTarget.disabled).toBeFalse();
+  expect(modalTarget.disabled).toBeTrue();
   expect(textOf(modalAlert)).toContain("El proyecto está en pausa");
   expect(modalWarning.textContent).toBe(initialWarning);
   expect(noticeEl.hidden).toBeTrue();

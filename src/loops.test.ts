@@ -1821,9 +1821,10 @@ test("loop_dismissals migration adds title and goals columns idempotently withou
       PRIMARY KEY(workspace, insight)
     );
   `);
-  db.run("INSERT INTO loop_dismissals VALUES('w','legacy-1',?,'Motivo previo',12345,'SENT')", [
-    repo,
-  ]);
+  db.run(
+    "INSERT INTO loop_dismissals(workspace,insight,repo,reason,created,state) VALUES('w','legacy-1',?,'Motivo previo',12345,'SENT')",
+    [repo],
+  );
   const api: LoopAPI = {
     read: async () => ({
       workspace: "w",
@@ -2310,13 +2311,10 @@ test("Loops.view() memoizes by viewVersion(now) and invalidates on every state a
 
   // 4. loop_dismissals mutation
   expectInvalidates(() => {
-    db.run("INSERT INTO loop_dismissals VALUES(?,?,?,?,?,'SENT')", [
-      "w",
-      "ins-1",
-      repo,
-      "reason",
-      now,
-    ]);
+    db.run(
+      "INSERT INTO loop_dismissals(workspace,insight,repo,reason,created,state) VALUES(?,?,?,?,?,'SENT')",
+      ["w", "ins-1", repo, "reason", now],
+    );
   });
 
   // 5. loop_decisions mutation + 5-minute retry cooldown expiry

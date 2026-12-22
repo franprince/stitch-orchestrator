@@ -4,8 +4,8 @@ import { inspectSource, writablePR } from "./candidate";
 import {
   type API,
   GitHubError,
-  isGitHubRefusal,
   githubRetryAt,
+  isGitHubRefusal,
   mergeOrchestratorPR,
   orchestratorReviewAPI,
   refreshOrchestratorPR,
@@ -241,7 +241,8 @@ export class OrchestratorReviews {
       if (e instanceof GitHubError) {
         if (reserved && isGitHubRefusal(e, [405, 409]))
           this.db.run("DELETE FROM orchestrator_merges WHERE num=? AND sha=?", [num, sha]);
-        if (e.status === 429) return { result: "rate_limited", retryAt: githubRetryAt() };
+        if (e instanceof GitHubError && e.status === 429)
+          return { result: "rate_limited", retryAt: githubRetryAt() };
         if (e.status === 409) return { result: "stale" };
         if (e.status === 405) return { result: "blocked" };
         if (isGitHubRefusal(e)) return { result: "refused" };
@@ -410,7 +411,8 @@ export class OrchestratorReviews {
       // Only a definitive refusal is safe to retry by hand.
       if (isGitHubRefusal(e)) {
         this.db.run("DELETE FROM orchestrator_reviews WHERE num=? AND sha=?", [num, sha]);
-        if (e.status === 429) return { result: "rate_limited", retryAt: githubRetryAt() };
+        if (e instanceof GitHubError && e.status === 429)
+          return { result: "rate_limited", retryAt: githubRetryAt() };
         return { result: "refused" };
       }
       return { result: "unknown" };
