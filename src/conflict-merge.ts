@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspectConcurrency } from "./batch-limits";
-import { allowed, changesRequested, eligible, sourceScope } from "./candidate";
+import { changesRequested, eligible, reviewable, sourceScope } from "./candidate";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import type { Conflict, ConflictModels, Family } from "./conflict-model";
 import { blobHash, blobLimit, readBlob } from "./equivalence";
@@ -157,7 +157,7 @@ export async function prepareConflict(
     throw new ConflictError(
       "GitHub no confirmó la base de la comparación con develop. Actualizá el panel.",
     );
-  checkScope(repo, pr.changed_files, pr.additions + pr.deletions, comparison.files);
+  checkScope(pr.changed_files, pr.additions + pr.deletions, comparison.files);
   // The merge base is already a proven ancestor of develop. For any other
   // lagging SHA, rule out a rewritten or unrelated branch before proceeding.
   if (reportedBase !== base && reportedBase !== fork) {
@@ -171,7 +171,7 @@ export async function prepareConflict(
     // A different merge base can change the diff even with the same file count.
     let lines = 0;
     for (const file of comparison.files) lines += file.additions + file.deletions;
-    checkScope(repo, pr.changed_files, lines, comparison.files);
+    checkScope(pr.changed_files, lines, comparison.files);
   }
   const [original, head, develop] = await Promise.all(
     [fork, sha, base].map((ref) => tree(api, ref)),
@@ -185,7 +185,7 @@ export async function prepareConflict(
     throw new ConflictError(
       "Los archivos del PR no coinciden con la comparación de GitHub. Actualizá el panel.",
     );
-  if (changed.some((p) => !allowed(p, repo)))
+  if (changed.some((p) => !reviewable(p)))
     throw new ConflictError("El PR incluye un archivo protegido. Requiere revisión manual.");
 
   const changes: Change[] = [];
@@ -300,7 +300,7 @@ export async function prepareConflict(
 
 // Check the actual diff against develop before moving a ref. A tree update
 // must not drop a sibling path or silently publish a different replacement.
-async function verifyCandidate(api: API, repo: string, proposal: Proposal, commit: string) {
+async function verifyCandidate(api: API, proposal: Proposal, commit: string) {
   const { base, changes } = proposal;
   const diff = await api("compare/" + base + "..." + commit + "?per_page=1");
   const expected = new Map(
@@ -324,7 +324,7 @@ async function verifyCandidate(api: API, repo: string, proposal: Proposal, commi
     expected.delete(file.filename);
     lines += file.additions + file.deletions;
   }
-  checkScope(repo, changes.length, lines, diff.files);
+  checkScope(changes.length, lines, diff.files);
 }
 
 export async function applyConflict(api: API, target: Target, proposal: Proposal) {
@@ -348,7 +348,7 @@ export async function applyConflict(api: API, target: Target, proposal: Proposal
     commit.parents[1].sha !== base
   )
     throw Error();
-  await verifyCandidate(api, target.repo, proposal, commit.sha);
+  await verifyCandidate(api, proposal, commit.sha);
   await current(api, target, proposal);
   // Only the final non-forced ref update is visible on the PR. A lost
   // response is ambiguous, so never retry it in the background.

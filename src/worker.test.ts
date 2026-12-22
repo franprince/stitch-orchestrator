@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { allowed, eligible } from "./candidate";
+import { eligible, reviewable } from "./candidate";
 import { evaluateEligibility } from "./eligibility";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { Queue, targets } from "./queue";
@@ -63,7 +63,7 @@ test("reject unexpected files, parent, blocked verdict and risky paths", () => {
     ".github/workflows/ci.yml",
     "apps/a/package.json",
   ])
-    expect(allowed(f)).toBeFalse();
+    expect(reviewable(f)).toBeFalse();
 });
 test("no passing by omission or spoofed checks", () => {
   expect(status(repo, [])).toBe("waiting");
@@ -184,9 +184,8 @@ test("failed check schedules one reconstruction, second failure stops", async ()
   expect(retries).toBe(1);
 });
 test("source extensions do not depend on a repository exception", () => {
-  expect(allowed("helper/bvd/render.py", "brave-video-downloader")).toBeTrue();
-  expect(allowed("extension/manifest.json", "brave-video-downloader")).toBeFalse();
-  expect(allowed("helper/bvd/render.py", "spoty-stats")).toBeTrue();
+  expect(reviewable("helper/bvd/render.py")).toBeTrue();
+  expect(reviewable("extension/manifest.json")).toBeFalse();
 });
 test("external fork workflow runs cannot bypass failing batch CI or block passing batch merges", async () => {
   const spoty = "spoty-stats";
@@ -554,7 +553,6 @@ test("paginate reviews past 100 external entries and fail closed on cap overflow
 test("shared eligibility evaluator covers every exclusion reason and valid threshold", () => {
   expect(
     evaluateEligibility({
-      repo,
       fileCount: 2,
       lines: 120,
       files: [{ path: "src/a.ts" }, { path: "package.json" }],
@@ -572,7 +570,6 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
 
   expect(
     evaluateEligibility({
-      repo,
       fileCount: 300,
       lines: 300,
       files: [{ path: "src/a.ts" }],
@@ -589,7 +586,6 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
 
   expect(
     evaluateEligibility({
-      repo,
       fileCount: 4,
       lines: 2501,
       files: [{ path: "src/server/api.ts" }],
@@ -607,7 +603,6 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
   // Large non-backend PRs up to 2500 lines are eligible for isolated Opus review
   expect(
     evaluateEligibility({
-      repo,
       fileCount: 2,
       lines: 1251,
       files: [{ path: "src/ui.ts" }, { path: "src/view.ts" }],
@@ -619,7 +614,6 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
   // Backend PRs are allowed up to 2500 lines
   expect(
     evaluateEligibility({
-      repo,
       fileCount: 2,
       lines: 1400,
       files: [{ path: "src/server/api.ts" }, { path: "src/view.ts" }],
@@ -630,7 +624,6 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
 
   expect(
     evaluateEligibility({
-      repo,
       fileCount: 2,
       lines: 80,
       files: [{ path: "src/new.ts", renamed: true }, { path: ".github/workflows/ci.yml" }],
@@ -649,7 +642,6 @@ test("shared eligibility evaluator covers every exclusion reason and valid thres
 
   expect(
     evaluateEligibility({
-      repo,
       fileCount: 2,
       lines: 50,
       files: [{ path: "src/a.ts" }],

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { allowed } from "../src/candidate";
+import { reviewable } from "../src/candidate";
 import { runCLI } from "../src/review-cli";
 import { git, gitDiff } from "./git-diff";
 
@@ -13,16 +13,6 @@ export {
 const sha = /^[a-f0-9]{40}$/;
 const usage =
   "bun --no-env-file tools/review-local.ts [--json] preview|codex|sonnet|opus|haiku|fable REPO BASE_SHA PR:HEAD_SHA [PR:HEAD_SHA]";
-// These two browser-cache files in the historical #238 match today's
-// session exclusion. Pin both revisions instead of relaxing the worker rule.
-function historicalReaderCache(base: string, head: string, file: string) {
-  return (
-    base === "240f5a5cb013e85f3d0d1b7706e34debe4cae30f" &&
-    head === "140863e3943a8116f53c0ec5b506513dd0d7426a" &&
-    (file === "src/features/reader/__tests__/session-cache.test.ts" ||
-      file === "src/features/reader/lib/session-cache.ts")
-  );
-}
 
 // Only the original patches and the concurrent changes in develop are evidence.
 // Never show a reviewer another model's commit, comments or verdict.
@@ -40,8 +30,7 @@ export function reviewInput(repo: string, base: string, items: string[]) {
     if (!files.length) throw Error("PR sin cambios");
     if (paths.size + files.length > 30) throw Error("Lote de más de 30 archivos");
     for (const file of files) {
-      const permitted = allowed(file, "nihongo-renshuu") || historicalReaderCache(base, head, file);
-      if (!permitted || paths.has(file))
+      if (!reviewable(file) || paths.has(file))
         throw Error("Ruta excluida o compartida entre PRs: " + file);
       paths.add(file);
     }

@@ -1090,12 +1090,7 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
       rejected: false,
       eligibility: {
         status: "excluded",
-        reasons: [
-          "too-many-files",
-          "too-many-lines",
-          "too-many-non-backend-lines",
-          "renamed-files",
-        ],
+        reasons: ["too-many-files", "too-many-lines", "renamed-files"],
         files: 305,
         lines: 2700,
         renamed: 2,
@@ -1306,7 +1301,6 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   const detail202 = getEl("detail-content").textContent;
   expect(detail202).toContain("299 archivos");
   expect(detail202).toContain("2500 líneas");
-  expect(detail202).toContain("1250 líneas");
   expect(detail202).toContain("renombrados");
   expect(detail202).not.toContain("después de una hora");
 

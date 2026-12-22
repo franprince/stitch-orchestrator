@@ -652,7 +652,6 @@ const exclusionLabels = {
   "astra-error": "Error al consultar Astra",
   "too-many-files": "Más de 299 archivos",
   "too-many-lines": "Más de 2500 líneas",
-  "too-many-non-backend-lines": "Más de 1250 líneas sin backend",
   "renamed-files": "Archivo renombrado",
 };
 function exclusionSummary(e) {
@@ -660,8 +659,7 @@ function exclusionSummary(e) {
   const base = exclusionLabels[primary] || "Excluido de lotes";
   let detail = "";
   if (primary === "too-many-files" && e.files) detail = e.files + " archivos";
-  else if ((primary === "too-many-lines" || primary === "too-many-non-backend-lines") && e.lines)
-    detail = e.lines + " líneas";
+  else if (primary === "too-many-lines" && e.lines) detail = e.lines + " líneas";
   else if (primary === "restricted-paths" && e.restricted > 1) detail = e.restricted + " archivos";
   else if (primary === "renamed-files" && e.renamed > 1) detail = e.renamed + " archivos";
   const extra = e.reasons?.length > 1 ? "+" + (e.reasons.length - 1) + " más" : "";
@@ -687,11 +685,6 @@ function exclusionDetail(code, e) {
   if (code === "too-many-lines")
     return (
       "Supera el máximo de 2500 líneas modificadas" + (e.lines ? " (" + e.lines + " líneas)." : ".")
-    );
-  if (code === "too-many-non-backend-lines")
-    return (
-      "Supera el máximo de 1250 líneas para cambios sin código de backend" +
-      (e.lines ? " (" + e.lines + " líneas)." : ".")
     );
   if (code === "renamed-files") {
     return e.renamed > 1

@@ -121,7 +121,7 @@ function setup() {
         sha: pull.head.sha,
         state: "OPEN",
         base: "develop",
-        scope: sourceScope(repo, files.length, pull.additions + pull.deletions, files),
+        scope: sourceScope(files.length, pull.additions + pull.deletions, files),
         updated: "2026-12-18",
       }),
     ]);
