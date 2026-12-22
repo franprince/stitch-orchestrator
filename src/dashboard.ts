@@ -237,8 +237,13 @@ export class Dashboard {
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
       const loopPR = automatic && loopCandidate(row);
+      const commitBlock =
+        loopPR && !project?.wait && !codexPaused
+          ? this.loopBlocks.get(row.num + ":" + row.sha)
+          : undefined;
+      const loopManual = Boolean(commitBlock?.manual);
       const canMerge =
-        !loopPR &&
+        (!loopPR || loopManual) &&
         active &&
         row.repo === ownRepo &&
         !row.conflict &&
@@ -262,10 +267,7 @@ export class Dashboard {
         !requestMap?.has(reviewRequestKey(row));
       const loopReassess = needsOpinion && !project?.wait && !resolution.astra;
       const loopBlock = loopPR
-        ? (project?.wait ??
-          (codexPaused
-            ? "Las revisiones están en pausa."
-            : this.loopBlocks.get(row.num + ":" + row.sha)))
+        ? (project?.wait ?? (codexPaused ? "Las revisiones están en pausa." : commitBlock?.reason))
         : needsOpinion
           ? (project?.wait ?? resolution.astra)
           : undefined;
@@ -299,6 +301,7 @@ export class Dashboard {
         ...row,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
+        ...(loopManual && { loopManual: true }),
         ...(loopReassess && { loopReassess: true }),
         conflictFix,
         resolution:
@@ -306,7 +309,9 @@ export class Dashboard {
             ? undefined
             : resolution,
         reviewAction:
-          updating || (loopPR && reviewAction?.status === "ready") ? undefined : reviewAction,
+          updating || (loopPR && !loopManual && reviewAction?.status === "ready")
+            ? undefined
+            : reviewAction,
         canMerge,
       };
     });
@@ -365,6 +370,16 @@ export class Dashboard {
     if (!row?.resolution || (form.get("cause") === "review" && row.conflict)) return "stale";
     return this.resolutions.resolve(history, row, form, authorized);
   }
+  retryScope(form: URLSearchParams) {
+    const target = parsePrTarget(form);
+    if (!target || !this.scopes.includes(target.repo)) return "invalid";
+    const { repo, num, sha } = target;
+    const row = this.metrics.pullRows(repo, num)[0];
+    if (!row || row.sha !== sha || row.state !== "OPEN") return "stale";
+    if (!this.worker.retryAstraScope(repo, num, sha)) return "stale";
+    if (repo === ownRepo && this.loopBlocks.delete(num + ":" + sha)) this.loopRevision++;
+    return "retried";
+  }
   async orchestratorAction(
     action: "review" | "merge",
     form: URLSearchParams,
@@ -392,7 +407,7 @@ export class Dashboard {
     if (row?.reviewAction?.status !== "ready") return { result: "stale" };
     return this.codex.send(row.num, sha, authorized);
   }
-  private loopBlocks = new Map<string, string>();
+  private loopBlocks = new Map<string, { reason: string; manual: boolean }>();
   private loopRevision = 0;
   private advancing = false;
   private loopChecked = new Map<string, number>();
@@ -420,11 +435,13 @@ export class Dashboard {
       const live = new Set(rows.map(keyFor));
       for (const key of this.loopChecked.keys()) if (!live.has(key)) this.loopChecked.delete(key);
       const blocks = new Map([...this.loopBlocks].filter(([key]) => live.has(key)));
-      rows.sort(
-        (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
-      );
+      const candidates = rows
+        .filter((row) => !blocks.get(keyFor(row))?.manual)
+        .sort(
+          (a, b) => (this.loopChecked.get(keyFor(a)) ?? 0) - (this.loopChecked.get(keyFor(b)) ?? 0),
+        );
       let sent = false;
-      for (const row of rows.slice(0, 2)) {
+      for (const row of candidates.slice(0, 2)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
         const current = () => {
@@ -454,29 +471,47 @@ export class Dashboard {
           }
           if (result === "sent" || result === "evaluated" || result === "updated") sent = true;
           if (result === "sensitive")
-            blocks.set(key, "La evaluación del diff no autorizó el procesamiento automático.");
+            blocks.set(key, {
+              reason: "La evaluación del diff no autorizó el procesamiento automático.",
+              manual: true,
+            });
           if (result === "refreshing" || result === "updated")
-            blocks.set(key, "Esperando la actualización de la rama con develop y el nuevo CI.");
+            blocks.set(key, {
+              reason: "Esperando la actualización de la rama con develop y el nuevo CI.",
+              manual: false,
+            });
           if (result === "protected")
-            blocks.set(
-              key,
-              "El cambio de biome.json supera las declaraciones globales de la interfaz.",
-            );
+            blocks.set(key, {
+              reason: "El cambio de biome.json supera las declaraciones globales de la interfaz.",
+              manual: true,
+            });
           if (result === "inconclusive")
-            blocks.set(
-              key,
-              "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
-            );
+            blocks.set(key, {
+              reason: "La segunda opinión no confirmó la aprobación. Se espera un nuevo commit.",
+              manual: true,
+            });
           if (result === "unconfigured")
-            blocks.set(key, "Falta una clave para la segunda opinión.");
+            blocks.set(key, {
+              reason: "Falta una clave para la segunda opinión.",
+              manual: true,
+            });
           if (["blocked", "unavailable", "refused", "unknown"].includes(result))
-            blocks.set(
-              key,
-              "Falta confirmar la revisión o los controles de GitHub para este commit.",
-            );
+            blocks.set(key, {
+              reason: "Falta confirmar la revisión o los controles de GitHub para este commit.",
+              manual: true,
+            });
+          if (result === "error")
+            blocks.set(key, {
+              reason:
+                "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+              manual: true,
+            });
         } catch {
           console.warn("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), "unavailable");
-          blocks.set(key, "No se pudo verificar la revisión automática. Se consultará de nuevo.");
+          blocks.set(key, {
+            reason: "No se pudo verificar la revisión automática. Se consultará de nuevo.",
+            manual: false,
+          });
         }
       }
       this.loopBlocks = blocks;
@@ -536,7 +571,7 @@ export class Dashboard {
     if (result === "start" || loopChanged) loops?.wake();
     return result;
   }
-  private stateVersion(now = Date.now()) {
+  private stateVersionInfo(now = Date.now()) {
     const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
     const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
     const lastTickFresh = this.lastTick > 0 && now - this.lastTick < 5 * 60_000 ? 1 : 0;
@@ -545,7 +580,7 @@ export class Dashboard {
       ? `${this.loops!.repos.join(",")}|${loopCapacity.limit}:${loopCapacity.revision}:${loopCapacity.active}:${loopCapacity.pending}`
       : "";
     const eligibilityBucket = Math.floor(now / 300_000);
-    return [
+    const version = [
       dataVersion,
       totalChanges,
       this.worker.planningRevision,
@@ -565,6 +600,10 @@ export class Dashboard {
       eligibilityBucket,
       dayKey(now),
     ].join("|");
+    return { version, loopCapacity };
+  }
+  private stateVersion(now = Date.now()) {
+    return this.stateVersionInfo(now).version;
   }
   private computeState() {
     // GitHub also syncs Loop projects outside the worker's allowlist.
@@ -692,7 +731,7 @@ export class Dashboard {
     this.cachedState = { version, state };
     return state;
   }
-  private computeBaseSnapshot(version: string) {
+  private computeBaseSnapshot(version: string, loopCapacity = this.loops?.capacity()) {
     const {
       prRepos,
       enabled,
@@ -756,7 +795,7 @@ export class Dashboard {
       quota,
       stopped,
       loopRepos: this.loops?.repos ?? [],
-      loopCapacity: this.loops?.capacity(),
+      loopCapacity,
       onboarding: this.onboarding,
       stamps,
       sync,
@@ -769,16 +808,19 @@ export class Dashboard {
       releases,
     };
   }
-  snapshot(csrf: string) {
-    const version = this.stateVersion();
+  snapshot(
+    csrf: string,
+    state: ReturnType<Dashboard["stateVersionInfo"]> = this.stateVersionInfo(),
+  ) {
+    const { version, loopCapacity } = state;
     let base: ReturnType<Dashboard["computeBaseSnapshot"]>;
     if (this.cachedSnapshot?.version === version) {
       base = this.cachedSnapshot.base;
     } else {
-      base = this.computeBaseSnapshot(version);
+      base = this.computeBaseSnapshot(version, loopCapacity);
       this.cachedSnapshot = { version, base };
     }
-    return { ...base, csrf };
+    return { ...base, githubRetryAt: githubRetryAt(), csrf };
   }
   listBatches(params: URLSearchParams) {
     const { rows, batches, stopped, byPR, latest } = this.loadState();
@@ -843,8 +885,9 @@ export class Dashboard {
     if (req.method === "GET" && path === "/dashboard/loops") {
       if (!session) return respond("", 401);
       if (!this.loops) return respond("", 503);
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json(this.loops.view(), { headers });
+      const version = this.loops.viewVersion(now);
+      const etag = weakEtag(path, version);
+      return conditionalJson(etag, () => this.loops!.view(true, now));
     }
     if (req.method === "GET" && path === "/dashboard/release-notes") {
       if (!session) return respond("", 401);
@@ -887,9 +930,9 @@ export class Dashboard {
       const refresh = path === "/dashboard/data";
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
-        const version = this.stateVersion();
-        const etag = weakEtag(path, version, session.csrf);
-        return conditionalJson(etag, () => this.snapshot(session.csrf));
+        const state = this.stateVersionInfo();
+        const etag = weakEtag(path, state.version, String(githubRetryAt()), session.csrf);
+        return conditionalJson(etag, () => this.snapshot(session.csrf, state));
       }
       const data = this.snapshot(session.csrf);
       // A no-referrer policy on a form navigation can turn its Origin into
@@ -953,6 +996,15 @@ export class Dashboard {
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
       form.get("csrf") === session.csrf;
+    if (path === "/dashboard/retry-scope") {
+      const result = this.retryScope(form);
+      return actionResponse(session, headers, result, {
+        rotate: true,
+        onSuccess: () => {
+          if (result === "retried") this.wake();
+        },
+      });
+    }
     if (path === "/dashboard/retry-ci") {
       const batch = form.get("batch") ?? "";
       const head = form.get("head") ?? "";
@@ -991,14 +1043,16 @@ export class Dashboard {
       });
     }
     if (path === "/dashboard/review" || path === "/dashboard/resolve") {
-      const result =
+      const outcome =
         path === "/dashboard/review"
           ? this.requestReview(form)
           : await this.resolveBlock(form, authorized);
-      return actionResponse(session, headers, result, {
-        rotate: true,
+      const response = typeof outcome === "string" ? { result: outcome } : outcome;
+      return actionResponse(session, headers, response.result, {
+        rotate: response.result !== "rate_limited",
+        body: () => response,
         onSuccess: () => {
-          if (result === "queued" || result === "resumed") this.wake();
+          if (response.result === "queued" || response.result === "resumed") this.wake();
         },
       });
     }
@@ -1006,10 +1060,12 @@ export class Dashboard {
       if (!this.loops) return respond("", 503);
       const loops = this.loops;
       if (form.get("action") === "sync") {
-        const status = loops.requestSync();
+        const now = Date.now();
+        const status = loops.requestSync(now);
+        const cooldownMs = status === "cooldown" ? loops.syncCooldownRemainingMs(now) : 0;
         return actionResponse(session, headers, status, {
           rotate: true,
-          body: () => ({ result: status, status, board: loops.view() }),
+          body: () => ({ result: status, status, cooldownMs, board: loops.view() }),
         });
       }
       const change = loops.mutate(form);

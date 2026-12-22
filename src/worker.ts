@@ -5,10 +5,8 @@ import {
   approvedOriginalCI,
   baseChangedDuringCI,
   canRefreshBase,
-  createLimiter,
   groupableRecovery,
   integrationReady,
-  mapWithConcurrency,
   type Resolution,
   recheckExisting,
   recoveryState,
@@ -27,7 +25,6 @@ import {
   maxBatchSize,
 } from "./batch-limits";
 import {
-  allowed,
   changesRequested,
   eligible,
   type Item,
@@ -49,6 +46,7 @@ import {
 } from "./ci";
 import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
+import { createLimiter, mapWithConcurrency } from "./concurrency";
 import { ConflictModels } from "./conflict-model";
 import { type EligibilityStatus, sensitivePatch } from "./eligibility";
 import { proveTest } from "./equivalence";
@@ -318,7 +316,7 @@ function resultCheck(
       reason: { code: "empty_result" },
     };
   for (const f of c.files) {
-    if (!paths.delete(f.filename) || !reviewable(f.filename, b.repo) || f.previous_filename)
+    if (!paths.delete(f.filename) || !reviewable(f.filename) || f.previous_filename)
       return {
         message: "Archivo inesperado o renombrado en el resultado.",
         reason: { code: "unexpected_file" },
@@ -459,6 +457,17 @@ export class Worker {
   scopeDecision(repo: Repo, pr: number, head: string) {
     return this.astraScope.latest(repo, pr, head);
   }
+  retryAstraScope(repo: Repo, pr: number, head: string) {
+    if (!this.astraScope.retry(repo, pr, head)) return false;
+    this.recordEligibility(repo, pr, head, {
+      status: "waiting",
+      source: "worker",
+      reason: "astra-pending",
+    });
+    const notes = this.notes.get(repo);
+    if (notes?.delete(pr + ":" + head)) this._planningRevision++;
+    return true;
+  }
   protected scope(
     api: API,
     repo: Repo,
@@ -480,18 +489,34 @@ export class Worker {
   ) {
     const result = this.scope(api, repo, item, base);
     if (result === "allow") return true;
-    if (result === "manual") reject?.("Astra requiere revisión manual del diff.");
+    const detail =
+      result === "manual" ? this.astraScope.latest(repo, item.pr, item.head_sha) : null;
+    const astraReason = detail?.verdict === "manual" && detail.reason ? detail.reason : undefined;
+    if (result === "manual")
+      reject?.(
+        astraReason
+          ? "Astra requiere revisión manual del diff: " + astraReason
+          : "Astra requiere revisión manual del diff.",
+      );
+    if (result === "error") reject?.("No se pudo confirmar la evaluación de Astra.");
     this.recordEligibility(
       repo,
       item.pr,
       item.head_sha,
       result === "manual"
-        ? { status: "excluded", source: "worker", reasons: ["astra-manual"] }
-        : {
-            status: "waiting",
+        ? {
+            status: "excluded",
             source: "worker",
-            reason: result === "pending" ? "astra-pending" : "astra-unavailable",
-          },
+            reasons: ["astra-manual"],
+            ...(astraReason ? { astraReason } : {}),
+          }
+        : result === "error"
+          ? { status: "excluded", source: "worker", reasons: ["astra-error"] }
+          : {
+              status: "waiting",
+              source: "worker",
+              reason: result === "pending" ? "astra-pending" : "astra-unavailable",
+            },
     );
     this.note(
       repo,
@@ -499,10 +524,14 @@ export class Worker {
         status: "blocked",
         reason:
           result === "manual"
-            ? "Astra requiere revisión manual del diff."
-            : result === "pending"
-              ? "Astra está evaluando el diff."
-              : "No se pudo confirmar la evaluación del diff. Se volverá a intentar.",
+            ? astraReason
+              ? "Astra requiere revisión manual del diff: " + astraReason
+              : "Astra requiere revisión manual del diff."
+            : result === "error"
+              ? "No se pudo confirmar la evaluación de Astra. Podés reintentarla manualmente."
+              : result === "pending"
+                ? "Astra está evaluando el diff."
+                : "No se pudo confirmar la evaluación del diff. Se volverá a intentar.",
       },
       { num: item.pr, sha: item.head_sha },
     );
@@ -1843,12 +1872,7 @@ export class Worker {
     };
     try {
       const source = await fromGitHub(api, b.repo, b.base_sha, item);
-      const { sha256, evidence } = prepareReview(
-        source,
-        b.attempt,
-        b.selector,
-        b.astra?.reassess === "inspection",
-      );
+      const { sha256, evidence } = prepareReview(source, b.attempt, b.selector);
       if (!(await ready())) throw Error("Review interrupted");
       const proposal = await reviewAstra(
         this.request,
@@ -2315,7 +2339,7 @@ export class Worker {
         if (
           b.proof ||
           missing.length !== 1 ||
-          !allowed(missing[0], b.repo) ||
+          !reviewable(missing[0]) ||
           resultError(b, c, missing[0])
         )
           return this.holdUnknownVerdict(b, head, check.message, check.reason);
@@ -2793,7 +2817,7 @@ export class Worker {
     const original = await api("commits/" + branch(b));
     let resolved = proof;
     if (resolved) {
-      if (!allowed(resolved.path, b.repo))
+      if (!reviewable(resolved.path))
         return {
           ok: false,
           code: "invalid-path",
@@ -2816,7 +2840,7 @@ export class Worker {
     } else {
       const returned = new Set(original.files?.map((f: any) => f.filename));
       const missing = b.items.flatMap((i) => i.paths).filter((path) => !returned.has(path));
-      if (missing.length !== 1 || !allowed(missing[0], b.repo))
+      if (missing.length !== 1 || !reviewable(missing[0]))
         return {
           ok: false,
           code: "missing-proof",

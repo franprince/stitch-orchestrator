@@ -1,4 +1,5 @@
 import { changesRequested, eligible } from "./candidate";
+import { GitHubError, githubRetryAt } from "./github";
 import type { Metrics, Row } from "./metrics";
 import { rejectionLabel } from "./review-report";
 import {
@@ -123,20 +124,28 @@ export class BlockResolutions {
     }
     if (action !== "discard" || form.get("confirm") !== "close") return "invalid";
     if (current.stopped) return "stale";
-
-    // Reserve before the first await. A crash or lost PATCH response must
-    // neither resume automatic recovery nor trigger a second close.
-    this.worker.setResolution(parent, {
-      pr,
-      sha,
-      status: "observing",
-      reason: uncertain,
-    });
+    const limited = githubRetryAt();
+    if (limited) return { result: "rate_limited", retryAt: limited };
     const key = parent.id + "/" + pr;
+    if (this.closing.has(key)) return "stale";
+
     this.closing.add(key);
+    let patchStarted = false;
+    const reserveObserving = () => {
+      const latest = this.worker.findById(parent.id) ?? parent;
+      this.worker.setResolution(latest, {
+        pr,
+        sha,
+        status: "observing",
+        reason: uncertain,
+      });
+    };
     try {
       const api = this.worker.client(repo);
-      if (await changesRequested(api, pr)) return "unconfirmed";
+      if (await changesRequested(api, pr)) {
+        reserveObserving();
+        return "unconfirmed";
+      }
       const path = "pulls/" + pr;
       const p = await api(path);
       if (
@@ -147,8 +156,16 @@ export class BlockResolutions {
         p.labels?.some(rejectionLabel) ||
         this.worker.controls.stopped(repo) ||
         !authorized()
-      )
+      ) {
+        reserveObserving();
         return "unconfirmed";
+      }
+      const retryAt = githubRetryAt();
+      if (retryAt) return { result: "rate_limited", retryAt };
+      // Reserve before PATCH. A crash or lost PATCH response must
+      // neither resume automatic recovery nor trigger a second close.
+      reserveObserving();
+      patchStarted = true;
       const closed = await api(path, "PATCH", { state: "closed" });
       if (
         closed.number !== pr ||
@@ -170,7 +187,10 @@ export class BlockResolutions {
         })
         .immediate();
       return "discarded";
-    } catch {
+    } catch (e) {
+      if (!patchStarted && ((e instanceof GitHubError && e.status === 429) || githubRetryAt()))
+        return { result: "rate_limited", retryAt: githubRetryAt() };
+      if (!patchStarted) reserveObserving();
       return "unconfirmed";
     } finally {
       this.closing.delete(key);

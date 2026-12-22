@@ -2,6 +2,7 @@ import { inspectConcurrency, maxAutoMergeLines } from "./batch-limits";
 import { changesRequested, includesRevision, inspectSource } from "./candidate";
 import { isOpenDevelopPR } from "./ci";
 import { retryWait } from "./ci-retry";
+import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { pcWait } from "./pc-ci";
 import { fullName } from "./queue";
@@ -323,64 +324,6 @@ type ResolveBatchOptions = {
   concurrency?: number;
   base?: () => Promise<string>;
 };
-
-export function createLimiter(concurrency: number) {
-  const limit = Math.max(1, Math.floor(concurrency));
-  let active = 0;
-  const queue: (() => void)[] = [];
-  const acquire = () => {
-    if (active < limit) {
-      active++;
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => queue.push(resolve));
-  };
-  const release = () => {
-    const next = queue.shift();
-    if (next) next();
-    else active--;
-  };
-  return async <T>(fn: () => Promise<T>): Promise<T> => {
-    await acquire();
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  };
-}
-
-export async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  if (!items.length) return [];
-  const limit = Math.max(1, Math.floor(concurrency));
-  const results = new Array<R>(items.length);
-  let next = 0;
-  let failed = false;
-  let firstError: unknown;
-  const worker = async () => {
-    while (!failed) {
-      const i = next++;
-      if (i >= items.length) return;
-      try {
-        results[i] = await fn(items[i], i);
-      } catch (error) {
-        if (!failed) {
-          failed = true;
-          firstError = error;
-        }
-        return;
-      }
-    }
-  };
-  const count = Math.min(limit, items.length);
-  await Promise.all(Array.from({ length: count }, () => worker()));
-  if (failed) throw firstError;
-  return results;
-}
 
 // Isolation and escalation add nothing if Opus already blocked this PR
 // alone against the same base. A manual request can still retry it.

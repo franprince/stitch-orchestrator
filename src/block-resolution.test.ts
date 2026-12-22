@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { sourceScope } from "./candidate";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
-import type { API } from "./github";
+import { type API, GitHubError, githubRetryAt, orchestratorReviewAPI } from "./github";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
@@ -121,7 +121,7 @@ function setup() {
         sha: pull.head.sha,
         state: "OPEN",
         base: "develop",
-        scope: sourceScope(repo, files.length, pull.additions + pull.deletions, files),
+        scope: sourceScope(files.length, pull.additions + pull.deletions, files),
         updated: "2026-12-18",
       }),
     ]);
@@ -587,5 +587,69 @@ test("only a linked Loop with an inconclusive vote gets one automatic Astra and 
     }
     expect(s.worker.requests.pending(repo)).toEqual([]);
     expect(s.writes).toEqual([]);
+  }
+});
+
+test("discard returns rate_limited without trapping the PR in observing during active lockout or pre-PATCH 429", async () => {
+  const previousToken = process.env.GITHUB_TOKEN;
+  try {
+    // 1. Active lockout before discard leaves resolution as blocked and skips REST calls.
+    process.env.GITHUB_TOKEN = "discard-rate-limit-active-" + Date.now();
+    const resetSec = Math.floor(Date.now() / 1000) + 600;
+    const limitedApi = orchestratorReviewAPI(
+      1,
+      (async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+        })) as unknown as typeof fetch,
+    );
+    await limitedApi("pulls/1").catch(() => {});
+    const expectedRetryAt = githubRetryAt();
+    expect(expectedRetryAt).toBeGreaterThan(Date.now());
+
+    const s1 = setup();
+    let apiCalls = 0;
+    const origClient = s1.worker.client;
+    s1.worker.client = (r) => {
+      const baseApi = origClient.call(s1.worker, r);
+      return async (path, method, body) => {
+        apiCalls++;
+        return baseApi(path, method, body);
+      };
+    };
+    const res1 = await s1.send("discard", { confirm: "close" });
+    expect(res1.status).toBe(200);
+    expect(await res1.json()).toMatchObject({
+      result: "rate_limited",
+      retryAt: expectedRetryAt,
+    });
+    expect(apiCalls).toBe(0);
+    expect(s1.writes).toEqual([]);
+    expect(s1.data().rows[0].resolution?.status).toBe("blocked");
+
+    // 2. Fresh pre-PATCH 429 during GET pulls/:pr leaves resolution as blocked (not observing).
+    process.env.GITHUB_TOKEN = "discard-rate-limit-fresh-" + Date.now();
+    expect(githubRetryAt()).toBe(0);
+
+    const s2 = setup();
+    const baseClient2 = s2.worker.client(repo);
+    s2.worker.client =
+      () =>
+      async (path, method = "GET", body) => {
+        if (path === "pulls/" + pr && method === "GET") throw new GitHubError(429, "GET", path);
+        return baseClient2(path, method, body);
+      };
+    const res2 = await s2.send("discard", { confirm: "close" });
+    expect(res2.status).toBe(200);
+    expect(await res2.json()).toMatchObject({
+      result: "rate_limited",
+      retryAt: 0,
+    });
+    expect(s2.writes).toEqual([]);
+    expect(s2.data().rows[0].resolution?.status).toBe("blocked");
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
   }
 });

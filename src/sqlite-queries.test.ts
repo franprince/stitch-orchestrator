@@ -487,6 +487,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     repos: enabledRepos,
     publish: ["nihongo-renshuu"],
     releases: baselineReleases,
+    githubRetryAt: 0,
     csrf: "csrf-token",
   };
   const actualSnapshot = panel.snapshot("csrf-token");

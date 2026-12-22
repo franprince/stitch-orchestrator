@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { type SourceScope, sourceScope } from "./candidate";
+import { mapWithConcurrency } from "./concurrency";
 import { type EligibilityStatus, evaluateEligibility } from "./eligibility";
 import { codexBot, codexSummary } from "./github-review";
 import { waitingOnPC } from "./pc-ci";
@@ -55,7 +56,7 @@ function preliminary(p: any) {
   });
 }
 
-function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefined {
+function preliminaryEligibility(p: any): EligibilityStatus | undefined {
   const fileCount = p.files?.totalCount;
   const lines =
     typeof p.additions === "number" && typeof p.deletions === "number"
@@ -67,7 +68,6 @@ function preliminaryEligibility(p: any, repo: Repo): EligibilityStatus | undefin
   const complete =
     !!validNodes && validNodes.length === fileCount && validNodes.length === rawNodes?.length;
   return evaluateEligibility({
-    repo,
     fileCount,
     lines,
     files: validNodes?.map((f) => ({
@@ -104,7 +104,6 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
     scope:
       p.state === "OPEN"
         ? sourceScope(
-            repo,
             p.files?.totalCount,
             p.additions + p.deletions,
             p.files?.nodes?.map((f: { path: string; changeType: string }) => ({
@@ -116,7 +115,7 @@ export function summarize(p: any, repo: Repo, prev?: Row): Row {
         : undefined,
     conflict: p.state === "OPEN" && p.mergeable === "CONFLICTING",
     preliminary: preliminary(p),
-    eligibility: preliminaryEligibility(p, repo),
+    eligibility: preliminaryEligibility(p),
     reviewDecision: p.reviewDecision,
     codexReview,
     reviewed:
@@ -286,19 +285,6 @@ function primarySummary(batch: Batch, pr: number) {
 const repoSyncConcurrency = 4;
 const moreFilesConcurrency = 4;
 
-async function runBounded<T>(items: T[], limit: number, task: (item: T) => Promise<void>) {
-  if (!items.length) return;
-  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
-  let next = 0;
-  const workers = Array.from({ length: width }, async () => {
-    while (next < items.length) {
-      const item = items[next++];
-      await task(item);
-    }
-  });
-  await Promise.all(workers);
-}
-
 export class Metrics {
   constructor(public db: Database) {
     db.run(`
@@ -362,6 +348,60 @@ export class Metrics {
       if (pr?.state === "OPEN" && pr.draft === 0) states.set(key, "review");
     }
     return states;
+  }
+  loopPRRows(targets: Iterable<{ repo: string; num: number }>): Row[] {
+    const rows: Row[] = [];
+    const seen = new Set<string>();
+    const stmt = this.db.query<
+      {
+        state: string | null;
+        draft: number | null;
+        sha: string | null;
+        base: string | null;
+        conflict: number | null;
+        rejected: number | null;
+        reviewed: number | null;
+        codexReview: Row["codexReview"] | null;
+        reviewDecision: Row["reviewDecision"] | null;
+      },
+      [string, number]
+    >(
+      `SELECT
+         json_extract(data, '$.state') AS state,
+         json_extract(data, '$.draft') AS draft,
+         json_extract(data, '$.sha') AS sha,
+         json_extract(data, '$.base') AS base,
+         json_extract(data, '$.conflict') AS conflict,
+         json_extract(data, '$.rejected') AS rejected,
+         json_extract(data, '$.reviewed') AS reviewed,
+         json_extract(data, '$.codexReview') AS codexReview,
+         json_extract(data, '$.reviewDecision') AS reviewDecision
+       FROM metrics WHERE repo = ? AND num = ?`,
+    );
+    for (const { repo, num } of targets) {
+      const key = repo + "/" + num;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const pr = stmt.get(repo, num);
+      if (!pr?.state) continue;
+      rows.push({
+        repo: repo as Repo,
+        num,
+        title: "",
+        sha: pr.sha ?? "",
+        base: pr.base ?? "",
+        updated: "",
+        state: pr.state,
+        draft: pr.draft === 1,
+        conflict: pr.conflict === 1,
+        reviewed: pr.reviewed === 1,
+        codexReview: pr.codexReview ?? undefined,
+        reviewDecision: pr.reviewDecision ?? null,
+        modified: false,
+        rejected: pr.rejected === 1,
+      });
+    }
+    return rows;
   }
   rowsForRepos(repos: Repo[]) {
     const unique = [...new Set(repos)];
@@ -490,35 +530,40 @@ export class Metrics {
       });
       let moreFilesError: unknown;
       let hasMoreFilesError = false;
-      await runBounded(moreFilesPRs, moreFilesConcurrency, async (p) => {
-        const files = p.files;
-        let page = files.pageInfo;
-        try {
-          while (page?.hasNextPage && page.endCursor && files.nodes.length < files.totalCount) {
-            if (hasMoreFilesError || stopped(repo)) return;
-            const { pullRequest: next } = await graphql(moreFiles, {
-              num: p.number,
-              cursor: page.endCursor,
-            });
-            if (hasMoreFilesError || stopped(repo)) return;
-            if (
-              !next ||
-              next.headRefOid !== p.headRefOid ||
-              next.baseRefOid !== p.baseRefOid ||
-              next.files?.totalCount !== files.totalCount ||
-              !next.files.nodes?.length
-            )
-              break;
-            files.nodes.push(...next.files.nodes);
-            page = next.files.pageInfo;
+      await mapWithConcurrency(
+        moreFilesPRs,
+        moreFilesConcurrency,
+        async (p) => {
+          const files = p.files;
+          let page = files.pageInfo;
+          try {
+            while (page?.hasNextPage && page.endCursor && files.nodes.length < files.totalCount) {
+              if (hasMoreFilesError || stopped(repo)) return;
+              const { pullRequest: next } = await graphql(moreFiles, {
+                num: p.number,
+                cursor: page.endCursor,
+              });
+              if (hasMoreFilesError || stopped(repo)) return;
+              if (
+                !next ||
+                next.headRefOid !== p.headRefOid ||
+                next.baseRefOid !== p.baseRefOid ||
+                next.files?.totalCount !== files.totalCount ||
+                !next.files.nodes?.length
+              )
+                break;
+              files.nodes.push(...next.files.nodes);
+              page = next.files.pageInfo;
+            }
+          } catch (error) {
+            if (!hasMoreFilesError) {
+              hasMoreFilesError = true;
+              moreFilesError = error;
+            }
           }
-        } catch (error) {
-          if (!hasMoreFilesError) {
-            hasMoreFilesError = true;
-            moreFilesError = error;
-          }
-        }
-      });
+        },
+        () => hasMoreFilesError || stopped(repo),
+      );
       if (hasMoreFilesError) throw moreFilesError;
       if (pauseIfStopped()) return;
       const old = this.db.prepare("SELECT data FROM metrics WHERE repo=? AND num=?");
@@ -562,15 +607,17 @@ export class Metrics {
     request: typeof fetch = fetch,
   ) {
     if (this.refreshing) return this.refreshing;
-    this.refreshing = runBounded(repos, repoSyncConcurrency, async (r) => {
+    this.refreshing = mapWithConcurrency(repos, repoSyncConcurrency, async (r) => {
       try {
         await this.sync(r, request, stopped);
       } catch (error) {
         console.error("Dashboard sync failed", r, sanitizeSyncError(error));
       }
-    }).finally(() => {
-      this.refreshing = undefined;
-    });
+    })
+      .then(() => undefined)
+      .finally(() => {
+        this.refreshing = undefined;
+      });
     return this.refreshing;
   }
 

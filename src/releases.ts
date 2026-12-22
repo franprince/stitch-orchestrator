@@ -7,6 +7,7 @@ import {
   missingJobs,
   workflows,
 } from "./ci";
+import { mapWithConcurrency } from "./concurrency";
 import { type API, changesRequested, github } from "./github";
 import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
@@ -68,26 +69,6 @@ async function branchesMoved(
   return false;
 }
 const defaultConcurrency = 4;
-
-async function runBounded<T>(items: T[], limit: number, task: (item: T) => Promise<void>) {
-  if (!items.length) return [];
-  const width = Math.max(1, Math.min(Math.floor(limit) || 1, items.length));
-  let cursor = 0;
-  const results: PromiseSettledResult<void>[] = new Array(items.length);
-  const workers = Array.from({ length: width }, async () => {
-    while (cursor < items.length) {
-      const index = cursor++;
-      try {
-        await task(items[index]);
-        results[index] = { status: "fulfilled", value: undefined };
-      } catch (reason) {
-        results[index] = { status: "rejected", reason };
-      }
-    }
-  });
-  await Promise.allSettled(workers);
-  return results;
-}
 
 export async function gate(x: Release, api: API): Promise<GateResult> {
   if (!x.pr) return { state: "blocked" };
@@ -285,7 +266,7 @@ export class Releases {
        LIMIT ?`,
     );
     const uniqueRepos = [...new Set(repos)];
-    await runBounded(uniqueRepos, concurrency, async (repo) => {
+    await mapWithConcurrency(uniqueRepos, concurrency, async (repo) => {
       for (const row of query.all(repo, 12)) {
         if (this.controls.stopped(repo)) break;
         const x = JSON.parse(row.data) as Release;
@@ -591,7 +572,7 @@ export class Releases {
       if (items) items.push(x);
       else byRepo.set(x.repo, [x]);
     }
-    await runBounded([...byRepo.values()], concurrency, async (items) => {
+    await mapWithConcurrency([...byRepo.values()], concurrency, async (items) => {
       for (const x of items) {
         try {
           await this.step(x, now.getTime());

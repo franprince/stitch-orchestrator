@@ -24,7 +24,7 @@ const schema = {
   required: ["verdict", "reason"],
   additionalProperties: false,
 };
-export type ScopeResult = "allow" | "manual" | "pending" | "unavailable";
+export type ScopeResult = "allow" | "manual" | "error" | "pending" | "unavailable";
 type ScopeDecision = {
   verdict: string;
   base: string;
@@ -66,12 +66,55 @@ export class AstraScope {
   // For display only. The admission path always checks the exact evidence key.
   latest(repo: string, pr: number, head: string) {
     return this.db
-      .query<ScopeDecision, [string, number, string]>(
-        `SELECT verdict,base,model,reason,updated FROM astra_scope_details d
+      .query<ScopeDecision, [string, number, string, number]>(
+        `SELECT CASE WHEN s.verdict='sent' THEN 'error' ELSE s.verdict END AS verdict,
+         base,model,reason,updated FROM astra_scope_details d
        JOIN astra_scope s ON s.id=d.id WHERE repo=? AND num=? AND head=?
+       AND (s.verdict!='sent' OR s.updated<=?)
        ORDER BY started DESC,d.rowid DESC LIMIT 1`,
       )
-      .get(repo, pr, head);
+      .get(repo, pr, head, Date.now() - retryMs);
+  }
+  retry(repo: string, pr: number, head: string): boolean {
+    if (!oid.test(head)) return false;
+    const cutoff = Date.now() - retryMs;
+    return this.db
+      .transaction(() => {
+        const latest = this.db
+          .query<
+            { id: string; verdict: string; updated: number },
+            [string, number, string, number]
+          >(
+            `SELECT d.id, s.verdict, s.updated FROM astra_scope_details d
+             JOIN astra_scope s ON s.id=d.id
+             WHERE d.repo=? AND d.num=? AND d.head=?
+               AND (s.verdict!='sent' OR s.updated<=?)
+             ORDER BY d.started DESC, d.rowid DESC LIMIT 1`,
+          )
+          .get(repo, pr, head, cutoff);
+        if (!latest || this.active.has(latest.id)) return false;
+        const retryable =
+          latest.verdict === "error" || (latest.verdict === "sent" && latest.updated <= cutoff);
+        if (!retryable) return false;
+        const deleted = this.db.run(
+          `DELETE FROM astra_scope
+           WHERE id IN (
+             SELECT d.id FROM astra_scope_details d
+             JOIN astra_scope s ON s.id=d.id
+             WHERE d.repo=? AND d.num=? AND d.head=?
+               AND (s.verdict='error' OR (s.verdict='sent' AND s.updated<=?))
+           )`,
+          [repo, pr, head, cutoff],
+        ).changes;
+        if (!deleted) return false;
+        this.db.run(
+          `DELETE FROM astra_scope_details
+           WHERE repo=? AND num=? AND head=? AND id NOT IN (SELECT id FROM astra_scope)`,
+          [repo, pr, head],
+        );
+        return true;
+      })
+      .immediate();
   }
   check(api: API, repo: string, item: Item, base: string, current?: () => boolean): ScopeResult {
     if (
@@ -106,9 +149,10 @@ export class AstraScope {
     if (strong && (!first.evidence || !canEscalate())) return "manual";
     const id = strong ? "strong:" + key : key;
     const row = strong ? receipts.get(id) : first;
-    if (row?.verdict === "allow" || row?.verdict === "manual") return row.verdict;
+    if (row?.verdict === "allow" || row?.verdict === "manual" || row?.verdict === "error")
+      return row.verdict;
     if (this.active.has(id)) return "pending";
-    if (row?.verdict === "sent") return Date.now() - row.updated < retryMs ? "pending" : "manual";
+    if (row?.verdict === "sent") return Date.now() - row.updated < retryMs ? "pending" : "error";
     if (row && Date.now() - row.updated < retryMs) return "unavailable";
     if (this.active.size >= 3) return "pending";
     try {
@@ -169,15 +213,29 @@ export class AstraScope {
       if (this.stopped(repo) || (current && !current())) return;
       // Once the paid call starts, an ambiguous failure must not trigger more
       // calls for this revision on each poll.
-      if (
-        !this.db.run(
-          "UPDATE astra_scope SET verdict='sent', evidence=? WHERE id=? AND updated=? AND verdict='pending'",
-          [sha256, id, now],
-        ).changes
-      )
-        return;
+      const claimed = this.db
+        .transaction(() => {
+          const updated = this.db.run(
+            "UPDATE astra_scope SET verdict='sent', evidence=? WHERE id=? AND updated=? AND verdict='pending'",
+            [sha256, id, now],
+          );
+          if (!updated.changes) return false;
+          this.db.run("INSERT OR REPLACE INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+            id,
+            repo,
+            item.pr,
+            item.head_sha,
+            base,
+            now,
+            model,
+            reason,
+          ]);
+          return true;
+        })
+        .immediate();
+      if (!claimed) return;
       phase = "sent";
-      verdict = "manual";
+      verdict = "error";
       if (strong)
         console.log("Loop scope escalation", repo, "#" + item.pr, item.head_sha.slice(0, 7));
       const { text } = await loopOpinion(repo, this.env, this.request, strong, {
@@ -201,7 +259,8 @@ export class AstraScope {
       reason = safeReason(result.reason);
       failure = undefined;
       if (result.verdict === "allow") verdict = "allow";
-      if (!strong && result.verdict === "uncertain") verdict = "uncertain";
+      else if (!strong && result.verdict === "uncertain") verdict = "uncertain";
+      else verdict = "manual";
     } catch (error) {
       failure ??= phase === "sent" ? modelFailure(error) : "evidence_unavailable";
     } finally {

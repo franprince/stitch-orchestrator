@@ -7,17 +7,17 @@ function conflictAction(r) {
     unknown: "Verificar corrección",
   };
   const label = labels[r.conflictFix.result] || "Resolver conflictos";
-  const control = button(
-    "text-link review-action",
-    label + " de " + r.repo + " #" + r.num,
-    () => conflictDialog(r),
-    icon("merge"),
-    label,
+  return wirePrDialogTrigger(
+    button(
+      "text-link review-action",
+      label + " de " + r.repo + " #" + r.num,
+      () => conflictDialog(r),
+      icon("merge"),
+      label,
+    ),
+    "conflict",
+    r,
   );
-  control.setAttribute("aria-haspopup", "dialog");
-  control.dataset.focusKey = "conflict:" + r.repo + "#" + r.num;
-  control.dataset.focusFallback = "pr:" + r.repo + "#" + r.num;
-  return control;
 }
 
 function conflictModelSelect(models) {

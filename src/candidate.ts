@@ -1,13 +1,13 @@
 import { filePageSize, maxAutoMergeLines, maxBatchLines, maxSourceFiles } from "./batch-limits";
 import type { PreviousPC } from "./ci";
-import { allowed, type EligibilityStatus, evaluateEligibility, reviewable } from "./eligibility";
+import { type EligibilityStatus, evaluateEligibility, reviewable } from "./eligibility";
 import type { API } from "./github";
 import { fullName as name, type Repo } from "./queue";
 import { inspectionOnly, type ReviewInput } from "./review-model";
-import type { classifyPR } from "./review-report";
+import { type classifyPR, rejectionLabel } from "./review-report";
 import type { Batch } from "./worker";
 
-export { allowed, reviewable };
+export { reviewable };
 
 export type Item = ReviewInput & {
   pr: number;
@@ -31,6 +31,22 @@ export function eligible(p: any, r: Repo, sha: string) {
     p.head.repo?.full_name === name(r) &&
     p.head.ref.startsWith("stitch/") &&
     p.head.sha === sha
+  );
+}
+export function writablePR(
+  p: any,
+  r: Repo,
+  num: number,
+  sha: string,
+  options?: { strictMerged?: boolean },
+) {
+  const strictMerged = options?.strictMerged ?? true;
+  return (
+    p.number === num &&
+    eligible(p, r, sha) &&
+    (strictMerged ? p.merged === false : !p.merged) &&
+    !p.auto_merge &&
+    !p.labels.some(rejectionLabel)
   );
 }
 
@@ -68,12 +84,7 @@ type ChangedFile = {
 };
 
 // Both the REST planner and GraphQL dashboard evaluate this same file list.
-export function sourceScope(
-  repo: Repo,
-  count: number,
-  lines: number,
-  files: ChangedFile[],
-): SourceScope {
+export function sourceScope(count: number, lines: number, files: ChangedFile[]): SourceScope {
   const limit = sizeLimit(count, lines);
   if (limit) return limit;
   if (
@@ -96,7 +107,7 @@ export function sourceScope(
         status: "sensitive",
         reason: "Incluye un archivo renombrado. Separá el cambio de nombre.",
       };
-    if (reviewable(file.filename, repo)) continue;
+    if (reviewable(file.filename)) continue;
     return { status: "sensitive", reason: protectedReason(file.filename) };
   }
   const paths = files.map((f) => f.filename);
@@ -137,7 +148,6 @@ export async function inspectSource(
     return {
       ...limit,
       eligibility: evaluateEligibility({
-        repo: r,
         fileCount: p.changed_files,
         lines,
         complete: false,
@@ -174,7 +184,7 @@ export async function inspectSource(
       };
   }
 
-  const scope = sourceScope(r, p.changed_files, lines, files);
+  const scope = sourceScope(p.changed_files, lines, files);
   if (scope.status === "waiting" || scope.status === "sensitive") {
     const validFiles =
       Array.isArray(files) &&
@@ -185,7 +195,6 @@ export async function inspectSource(
       ...scope,
       eligibility: validFiles
         ? evaluateEligibility({
-            repo: r,
             fileCount: p.changed_files,
             lines,
             files: files.map((f) => ({

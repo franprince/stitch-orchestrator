@@ -122,6 +122,15 @@ export class GitHubError extends Error {
   }
 }
 
+const refusalStatuses = [401, 403, 404, 422, 429];
+
+export function isGitHubRefusal(error: unknown, extra: readonly number[] = []): boolean {
+  return (
+    error instanceof GitHubError &&
+    (refusalStatuses.includes(error.status) || extra.includes(error.status))
+  );
+}
+
 // Share the REST limit across repositories. GraphQL dashboard syncs have their
 // own quota and must keep running while REST waits for GitHub's reset.
 let restToken: string | undefined;

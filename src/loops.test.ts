@@ -584,8 +584,11 @@ test("local archive only hides confirmed terminal tasks, preserves dedup and fol
   expect(next.view().projects[0].tasks[0].readyForReview).toBeTrue();
   expect(next.view().projects[0].solutions).toHaveLength(0);
   db.run("UPDATE fetched SET stamp='2020-01-01'");
-  expect(next.view().projects[0].tasks[0].readyForReview).toBeUndefined();
+  expect(next.view().projects[0].tasks[0].readyForReview).toBeTrue();
+  expect(next.view().projects[0].tasks[0].prStatus?.stale).toBeTrue();
+  expect(next.view().projects[0].tasks[0].archiveKey).toBeUndefined();
   pr(1, "CLOSED");
+  expect(next.view().projects[0].tasks[0].readyForReview).toBeUndefined();
   expect(next.view().projects[0].tasks[0].archiveKey).toBeUndefined();
 });
 
@@ -1708,6 +1711,264 @@ test("an escalated retry can start once and never reuses an old decision when pa
   expect(s.db.query("SELECT 1 FROM loop_preferences").get()).toBeNull();
 });
 
+test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board.solutions, allow loopPRs, and surface dismissalErrors", async () => {
+  const cases = [
+    {
+      name: "429",
+      error: new Refused("Stitch 429", 429),
+      expectedState: "RETRY" as const,
+      expectedMessage: "Stitch limitó los pedidos",
+    },
+    {
+      name: "403",
+      error: new Refused("Stitch 403", 403),
+      expectedState: "REFUSED" as const,
+      expectedMessage: "Stitch rechazó el descarte.",
+    },
+    {
+      name: "network",
+      error: new Error("lost connection"),
+      expectedState: "UNKNOWN" as const,
+      expectedMessage: "Descarte sin confirmar",
+    },
+  ];
+  for (const tc of cases) {
+    const s = automaticExample();
+    const failing = {
+      ...solution("a"),
+      problem: "Duplicated suggestion " + tc.name,
+      goals: ["goal"],
+    };
+    const healthy = {
+      ...solution("b"),
+      problem: "Independent healthy suggestion",
+      goals: ["goal2"],
+    };
+    s.source.goals = [
+      { id: "goal", title: "Loop A" },
+      { id: "goal2", title: "Loop B" },
+    ];
+    s.source.solutions = [failing, healthy];
+    s.source.tasks = [
+      { ...task("dup", "ACTIVE"), title: "Proposal a", goals: ["goal"] },
+      { ...task("done", "COMPLETED"), pr: 42, title: "Completed work", goals: ["goal3"] },
+    ];
+    s.api.dismiss = async () => {
+      throw tc.error;
+    };
+    await s.loops.tick();
+    const project = s.loops.view().projects[0];
+    expect(project.error).toBeUndefined();
+    expect(project.ready).toBeTrue();
+    expect(s.loops.loopPRs(repo)).toEqual({ linked: new Set([42]) });
+    // Failed suggestion stays in board.solutions until confirmed, while healthy suggestion still started.
+    expect(project.solutions.some((item) => item.insights.includes("a"))).toBeTrue();
+    expect(s.started).toEqual(["b"]);
+    expect(project.dismissalErrors).toHaveLength(1);
+    expect(project.dismissalErrors[0]).toMatchObject({
+      insight: "a",
+      title: "Duplicated suggestion " + tc.name,
+      goals: ["goal"],
+      state: tc.expectedState,
+    });
+    expect(project.dismissalErrors[0].error).toContain(tc.expectedMessage);
+    if (tc.expectedState === "RETRY") {
+      expect(project.dismissals).toEqual([]);
+    } else {
+      expect(project.dismissals).toHaveLength(1);
+      expect(project.dismissals[0]).toMatchObject({
+        insight: "a",
+        title: "Duplicated suggestion " + tc.name,
+        goals: ["goal"],
+        state: tc.expectedState,
+      });
+    }
+  }
+});
+
+test("successful dismissal removes suggestion only after SENT and exposes title, goals, reason, and state in Loops.view()", async () => {
+  const s = automaticExample();
+  s.source.solutions = [{ ...solution("a"), problem: "Redundant card fix", goals: ["goal"] }];
+  s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
+  let presentDuringDismiss = false;
+  s.api.dismiss = async (_repo, board, insight) => {
+    presentDuringDismiss = board.solutions.some((item) => item.insights.includes(insight));
+  };
+  await s.loops.tick();
+  expect(presentDuringDismiss).toBeTrue();
+  const project = s.loops.view().projects[0];
+  expect(project.error).toBeUndefined();
+  expect(project.ready).toBeTrue();
+  expect(project.solutions).toEqual([]);
+  expect(project.dismissalErrors).toEqual([]);
+  expect(project.dismissals).toHaveLength(1);
+  expect(project.dismissals[0]).toMatchObject({
+    insight: "a",
+    title: "Redundant card fix",
+    goals: ["goal"],
+    state: "SENT",
+  });
+  expect(project.dismissals[0].reason).toContain("mismo título");
+  expect(project.dismissals[0].created).toBeGreaterThan(0);
+});
+
+test("loop_dismissals migration adds title and goals columns idempotently without losing legacy rows", async () => {
+  const { db } = new Queue();
+  db.run(`
+    CREATE TABLE loop_dismissals (
+      workspace TEXT NOT NULL, insight TEXT NOT NULL, repo TEXT NOT NULL,
+      reason TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
+      PRIMARY KEY(workspace, insight)
+    );
+  `);
+  db.run(
+    "INSERT INTO loop_dismissals(workspace,insight,repo,reason,created,state) VALUES('w','legacy-1',?,'Motivo previo',12345,'SENT')",
+    [repo],
+  );
+  const api: LoopAPI = {
+    read: async () => ({
+      workspace: "w",
+      goals: [{ id: "goal", title: "Loop" }],
+      solutions: [],
+      tasks: [],
+    }),
+    check: async () => true,
+    start: async () => task("x"),
+  };
+  const first = new Loops(db, [repo], api, () => false, new Metrics(db), undefined, undefined, {
+    repos: [repo],
+  });
+  await first.tick();
+  // Re-running constructor on already migrated table must be idempotent.
+  const second = new Loops(db, [repo], api, () => false, new Metrics(db), undefined, undefined, {
+    repos: [repo],
+  });
+  await second.tick();
+  expect(second.view().projects[0].dismissals).toEqual([
+    {
+      insight: "legacy-1",
+      title: "",
+      goals: [],
+      reason: "Motivo previo",
+      created: 12345,
+      state: "SENT",
+    },
+  ]);
+});
+
+test("manual retry clears failed or timed-out Loop consultations, wakes the poller, and never overrides confirmed decisions", async () => {
+  for (const mode of ["error", "timeout"] as const) {
+    const s = automaticExample(new Error("upstream 503"));
+    s.source.solutions[0].risk = "HIGH";
+    await s.loops.tick();
+    if (mode === "timeout") {
+      s.db.run("UPDATE loop_decisions SET result=NULL");
+    }
+    const stalled = s.restart();
+    await stalled.tick();
+    // No automatic second call without operator click.
+    expect(s.requests).toHaveLength(1);
+    const viewBefore = stalled.view();
+    const sol = viewBefore.projects[0].solutions[0] as {
+      key: string;
+      automatic?: string;
+      retryConsultation?: boolean;
+    };
+    expect(sol.retryConsultation).toBe(true);
+    expect(sol.automatic).toContain("Podés reintentarla manualmente.");
+
+    let woke = 0;
+    stalled.wake = () => {
+      woke++;
+    };
+    // Reject invalid confirmation or stale revision.
+    expect(
+      stalled.mutate(
+        new URLSearchParams({
+          action: "retry",
+          revision: String(viewBefore.revision),
+          pick: sol.key,
+          confirm: "wrong",
+        }),
+      ).result,
+    ).toBe("invalid");
+    expect(
+      stalled.mutate(
+        new URLSearchParams({
+          action: "retry",
+          revision: String(viewBefore.revision + 1),
+          pick: sol.key,
+          confirm: "retry:" + sol.key,
+        }),
+      ).result,
+    ).toBe("stale");
+    expect(woke).toBe(0);
+
+    // Valid manual retry clears the failed row and wakes the poller.
+    const retried = stalled.mutate(
+      new URLSearchParams({
+        action: "retry",
+        revision: String(viewBefore.revision),
+        pick: sol.key,
+        confirm: "retry:" + sol.key,
+      }),
+    );
+    expect(retried.result).toBe("retried");
+    expect(woke).toBe(1);
+    expect(
+      (retried.board?.projects[0].solutions[0] as { retryConsultation?: boolean } | undefined)
+        ?.retryConsultation,
+    ).toBeUndefined();
+
+    // Now the next tick performs one fresh paid call and starts the task.
+    s.config.request = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      return Response.json({
+        status: "completed",
+        model: body.model,
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  action: "start",
+                  choice: 1,
+                  reason: "Aprobada en reintento.",
+                }),
+              },
+            ],
+          },
+        ],
+      });
+    }) as typeof fetch;
+    await stalled.tick();
+    expect(s.started).toEqual(["a"]);
+  }
+
+  // Confirmed decisions cannot be cleared via action=retry.
+  const confirmed = automaticExample({ action: "defer", choice: 0, reason: "Duda real." });
+  confirmed.source.solutions[0].risk = "HIGH";
+  await confirmed.loops.tick();
+  await confirmed.loops.tick();
+  const v = confirmed.loops.view();
+  const sol = v.projects[0].solutions[0] as { key: string; retryConsultation?: boolean };
+  expect(sol.retryConsultation).toBeUndefined();
+  expect(
+    confirmed.loops.mutate(
+      new URLSearchParams({
+        action: "retry",
+        revision: String(v.revision),
+        pick: sol.key,
+        confirm: "retry:" + sol.key,
+      }),
+    ).result,
+  ).toBe("stale");
+});
+
 test("automatic view attaches automatic note only to the lower-ranked chosen alternative on start and to all options on non-start", async () => {
   const s = automaticExample({ action: "start", choice: 2, reason: "Alternativa más segura." });
   s.source.solutions = [
@@ -1742,4 +2003,370 @@ test("automatic view attaches automatic note only to the lower-ranked chosen alt
   const waiting = deferred.loops.view().projects[0].solutions;
   expect(waiting.find((x) => x.id === "a")?.automatic).toContain("En espera");
   expect(waiting.find((x) => x.id === "b")?.automatic).toContain("En espera");
+});
+
+test("Loops.view() attaches classified PR status metadata and retains stale or errored open PRs without archiveKey", async () => {
+  const sha = (n: number) => String(n).padStart(40, "a");
+  const history: Batch[] = [
+    {
+      id: "batch-ci",
+      repo,
+      base_sha: sha(0),
+      items: [{ pr: 30, head_sha: sha(30), paths: ["src/a.ts"], lines: 10 }],
+      attempt: 1,
+      started: Date.now(),
+      state: "checking",
+      pr: 300,
+      head: sha(30),
+    },
+    {
+      id: "batch-review",
+      repo,
+      base_sha: sha(0),
+      items: [{ pr: 40, head_sha: sha(40), paths: ["src/b.ts"], lines: 10 }],
+      attempt: 1,
+      started: Date.now(),
+      state: "awaiting",
+    },
+  ];
+  const { loops, source, db } = example(history);
+  const insertPR = (num: number, extra: Record<string, unknown> = {}) =>
+    db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        sha: sha(num),
+        base: "develop",
+        state: "OPEN",
+        draft: false,
+        conflict: false,
+        rejected: false,
+        reviewed: false,
+        updated: new Date().toISOString(),
+        ...extra,
+      }),
+    ]);
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  insertPR(10, { conflict: true });
+  insertPR(20, { rejected: true, reviewDecision: "CHANGES_REQUESTED" });
+  insertPR(30);
+  insertPR(40);
+  insertPR(50);
+  insertPR(60, { state: "CLOSED" });
+
+  source.solutions = [];
+  source.tasks = [
+    { ...task("conflict", "COMPLETED"), pr: 10 },
+    { ...task("rejected", "COMPLETED"), pr: 20 },
+    { ...task("ci", "COMPLETED"), pr: 30 },
+    { ...task("review", "COMPLETED"), pr: 40 },
+    { ...task("ready", "COMPLETED"), pr: 50 },
+    { ...task("closed", "COMPLETED"), pr: 60 },
+  ];
+  await loops.tick();
+
+  const freshTasks = loops.view().projects[0].tasks;
+  expect(freshTasks[0]).toMatchObject({
+    readyForReview: true,
+    prStatus: { conflict: true, base: "develop" },
+  });
+  expect(freshTasks[0].prStatus?.stale).toBeUndefined();
+  expect(freshTasks[1]).toMatchObject({
+    readyForReview: true,
+    prStatus: { rejected: true, base: "develop" },
+  });
+  expect(freshTasks[2]).toMatchObject({
+    readyForReview: true,
+    prStatus: { batchStage: "checking", base: "develop" },
+  });
+  expect(freshTasks[3]).toMatchObject({
+    readyForReview: true,
+    prStatus: { batchStage: "awaiting", base: "develop" },
+  });
+  expect(freshTasks[4]).toMatchObject({
+    readyForReview: true,
+    prStatus: { base: "develop" },
+  });
+  expect(freshTasks[5].readyForReview).toBeUndefined();
+  expect(freshTasks[5].archiveKey).toBeDefined();
+
+  // When GitHub sync reports an error, open PRs stay in readyForReview marked stale,
+  // while closed PRs lose archiveKey until sync recovers.
+  db.run("INSERT OR REPLACE INTO sync_status VALUES(?,?,?,?)", [
+    repo,
+    "error",
+    new Date().toISOString(),
+    "HTTP 503",
+  ]);
+  const erroredTasks = loops.view().projects[0].tasks;
+  expect(erroredTasks[0].readyForReview).toBeTrue();
+  expect(erroredTasks[0].prStatus?.stale).toBeTrue();
+  expect(erroredTasks[0].archiveKey).toBeUndefined();
+  expect(erroredTasks[4].readyForReview).toBeTrue();
+  expect(erroredTasks[4].prStatus?.stale).toBeTrue();
+  expect(erroredTasks[5].archiveKey).toBeUndefined();
+});
+
+test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches snapshot() across all states", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const repos = [repo, "asaichi-coffee", "spoty-stats"];
+  let failRepo = "";
+  const paused = new Set<string>(["asaichi-coffee"]);
+  const boards: Record<string, Board> = {
+    [repo]: {
+      workspace: "w1",
+      goals: [{ id: "g1", title: "Goal 1" }],
+      solutions: [],
+      tasks: [
+        task("active-board", "ACTIVE"),
+        task("pending-board", "PENDING"),
+        task("matched-accepted", "COMPLETED"),
+        task("failed-board", "FAILED"),
+      ],
+    },
+    "asaichi-coffee": {
+      workspace: "w2",
+      goals: [{ id: "g2", title: "Goal 2" }],
+      solutions: [],
+      tasks: [task("paused-active", "QUEUED")],
+    },
+    "spoty-stats": {
+      workspace: "w3",
+      goals: [{ id: "g3", title: "Goal 3" }],
+      solutions: [],
+      tasks: [task("err-active", "BLOCKED")],
+    },
+  };
+  const loops = new Loops(
+    db,
+    repos,
+    {
+      read: async (r) => {
+        if (r === failRepo) throw new Error("Stitch 500");
+        return structuredClone(boards[r]);
+      },
+      check: async () => true,
+      start: async () => task("started"),
+    },
+    (r) => paused.has(r),
+    metrics,
+    4,
+    undefined,
+    { repos: [repo], env: { OPENAI_API_KEY: "test-key" } },
+  );
+
+  // Sync spoty-stats first, then trigger an error on it while retaining its board.
+  await loops.tick();
+  failRepo = "spoty-stats";
+  await loops.tick();
+
+  // Seed active, pending, accepted (matched + unmatched), unknown, and historical orders.
+  const insertOrder = (r: string, workspace: string, assessment: string, state: string) => {
+    db.run("INSERT OR REPLACE INTO loop_orders VALUES(?,?,?,?,?,?)", [
+      r,
+      workspace,
+      assessment,
+      JSON.stringify(solution(assessment)),
+      Date.now(),
+      state,
+    ]);
+  };
+  insertOrder(repo, "w1", "matched-accepted", "ACCEPTED"); // already in board.tasks -> not double-counted
+  insertOrder(repo, "w1", "unmatched-accepted", "ACCEPTED"); // active +1
+  insertOrder(repo, "w1", "unknown-order", "UNKNOWN"); // active +1
+  insertOrder(repo, "w1", "pending-order-1", "PENDING"); // pending +1
+  insertOrder(repo, "w1", "pending-order-2", "PENDING"); // pending +1
+  insertOrder(repo, "w1", "seen-order", "SEEN");
+  insertOrder(repo, "w1", "skipped-order", "SKIPPED");
+  insertOrder(repo, "w1", "refused-order", "REFUSED");
+  insertOrder(repo, "w1", "cancelled-order", "CANCELLED");
+  insertOrder("spoty-stats", "w3", "err-pending", "PENDING"); // pending +1 (errored repo with retained board)
+  insertOrder("asaichi-coffee", "w2", "paused-order", "PENDING"); // board never synced (paused) -> ignored
+
+  const plan = db
+    .query<{ detail: string }, []>(
+      "EXPLAIN QUERY PLAN SELECT repo, workspace, assessment, state FROM loop_orders WHERE state IN ('PENDING', 'ACCEPTED', 'UNKNOWN')",
+    )
+    .all()
+    .map((r) => r.detail)
+    .join(" ");
+  expect(plan).toContain("idx_loop_orders_state_repo_workspace");
+  expect(plan).not.toContain("SCAN loop_orders");
+
+  // Compare Loops.capacity() directly against full snapshot() computation.
+  const full = (loops as any).snapshot();
+  const expectedPending = full.projects.reduce(
+    (n: number, p: any) => n + p.tasks.filter((t: any) => t.state === "PENDING").length,
+    0,
+  );
+  const cap = loops.capacity();
+  expect(cap).toEqual({
+    limit: full.limit,
+    revision: full.revision,
+    automation: full.automation,
+    active: full.active,
+    pending: expectedPending,
+  });
+  expect(cap.active).toBe(4); // active-board + unmatched-accepted + unknown-order + err-active
+  expect(cap.pending).toBe(4); // pending-board + pending-order-1 + pending-order-2 + err-pending
+});
+
+test("Loops.view() memoizes by viewVersion(now) and invalidates on every state and time-threshold transition", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const baseTime = Date.now();
+  metrics.recordSync(repo, "ok", new Date(baseTime - 60_000).toISOString());
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [
+    repo,
+    new Date(baseTime - 60_000).toISOString(),
+  ]);
+
+  let paused = false;
+  let automationReady = true;
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: [{ ...solution("a"), risk: "HIGH" }],
+    tasks: [task("done", "COMPLETED")],
+  };
+  const loops = new Loops(
+    db,
+    [repo],
+    {
+      read: async () => structuredClone(board),
+      check: async () => true,
+      start: async () => task("a"),
+    },
+    () => paused,
+    metrics,
+    4,
+    undefined,
+    {
+      repos: [repo],
+      ready: () => automationReady,
+      env: { OPENAI_API_KEY: "test-key" },
+      request: (async () => new Response("{}", { status: 500 })) as unknown as typeof fetch,
+    },
+  );
+  await loops.tick();
+  const now = Date.now();
+
+  let snapshotCalls = 0;
+  const origSnapshot = (loops as any).snapshot.bind(loops);
+  (loops as any).snapshot = (...args: any[]) => {
+    snapshotCalls++;
+    return origSnapshot(...args);
+  };
+  let planCalls = 0;
+  const decisions = (loops as any).decisions;
+  const origPlan = decisions.plan.bind(decisions);
+  decisions.plan = (...args: any[]) => {
+    planCalls++;
+    return origPlan(...args);
+  };
+
+  // First view computes; second view with unchanged state returns cached instance without running snapshot/plan.
+  const v1 = loops.view(true, now);
+  expect(snapshotCalls).toBe(1);
+  expect(planCalls).toBe(1);
+  const v2 = loops.view(true, now);
+  expect(v2).toBe(v1);
+  expect(snapshotCalls).toBe(1);
+  expect(planCalls).toBe(1);
+
+  const expectInvalidates = (mutate: () => void, at = now) => {
+    const prevKey = loops.viewVersion(at);
+    const prevSnaps = snapshotCalls;
+    mutate();
+    expect(loops.viewVersion(at)).not.toBe(prevKey);
+    loops.view(true, at);
+    expect(snapshotCalls).toBe(prevSnaps + 1);
+  };
+
+  // 1. loop_orders mutation
+  expectInvalidates(() => {
+    db.run("INSERT INTO loop_orders VALUES(?,?,?,?,?,?)", [
+      repo,
+      "w",
+      "other-ord",
+      JSON.stringify(solution("other-ord")),
+      now,
+      "PENDING",
+    ]);
+  });
+
+  // 2. loop_settings mutation
+  expectInvalidates(() => {
+    loops.saveLimit(7, loops.settings().revision);
+  });
+
+  // 3. loop_archive mutation
+  expectInvalidates(() => {
+    db.run("INSERT INTO loop_archive VALUES(?,?)", ["arch-key-1", now]);
+  });
+
+  // 4. loop_dismissals mutation
+  expectInvalidates(() => {
+    db.run(
+      "INSERT INTO loop_dismissals(workspace,insight,repo,reason,created,state) VALUES(?,?,?,?,?,'SENT')",
+      ["w", "ins-1", repo, "reason", now],
+    );
+  });
+
+  // 5. loop_decisions mutation + 5-minute retry cooldown expiry
+  const decisionCreated = now - 60_000;
+  expectInvalidates(() => {
+    db.run("INSERT INTO loop_decisions VALUES(?,?,?,?,?)", [
+      "strong:test-key",
+      repo,
+      decisionCreated,
+      "ev",
+      JSON.stringify({ error: true, failure: "http_429" }),
+    ]);
+  });
+  const keyInCooldown = loops.viewVersion(decisionCreated + 4 * 60_000);
+  const keyAfterCooldown = loops.viewVersion(decisionCreated + 5 * 60_000 + 1);
+  expect(keyAfterCooldown).not.toBe(keyInCooldown);
+
+  // 6. syncRevision mutation
+  expectInvalidates(() => {
+    loops.syncRevision++;
+  });
+
+  // 7. pause state mutation
+  expectInvalidates(() => {
+    paused = true;
+  });
+  paused = false;
+
+  // 8. automation readiness mutation
+  expectInvalidates(() => {
+    automationReady = false;
+  });
+  automationReady = true;
+
+  // 9. githubSyncing transition
+  let finishGithub!: () => void;
+  loops.refreshGitHub = () =>
+    new Promise<void>((resolve) => {
+      finishGithub = resolve;
+    });
+  expectInvalidates(() => {
+    loops.requestSync(now + 30_000);
+  });
+  finishGithub();
+  await Bun.sleep(0);
+
+  // 10. 15-minute recentSync boundary for Stitch and GitHub timestamps
+  const freshKey = loops.viewVersion(now);
+  const staleKey = loops.viewVersion(now + 15 * 60_000 + 1);
+  expect(staleKey).not.toBe(freshKey);
+  const snapsBeforeExpiry = snapshotCalls;
+  const staleView = loops.view(true, now + 15 * 60_000 + 1);
+  expect(snapshotCalls).toBe(snapsBeforeExpiry + 1);
+  expect(staleView.projects[0].githubStale).toBeTrue();
 });

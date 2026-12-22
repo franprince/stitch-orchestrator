@@ -1,5 +1,5 @@
 // Standalone read-only entry point. No queue, service, GitHub client or routine.
-import { allowed } from "../src/candidate";
+import { reviewable } from "../src/candidate";
 import { reviewPR } from "../src/primary-review";
 import { oid, type Patch, route, type Source } from "../src/review-patch";
 import { git, gitDiff } from "./git-diff";
@@ -29,7 +29,7 @@ export function fromGit(
       const filename = raw[i + 1];
       const status = raw[i].split(" ").at(-1);
       if (
-        !allowed(filename, repo) ||
+        !reviewable(filename) ||
         !/^:(100644|100755|000000) (100644|100755|000000) /.test(raw[i]) ||
         !["A", "D", "M"].includes(status!) ||
         files.length >= 30

@@ -38,13 +38,8 @@ export function decision<V extends string>(text: string, allowed: readonly V[], 
   };
 }
 
-export function prepareReview(
-  source: Source,
-  attempt = 1,
-  selector = defaults,
-  inspection = false,
-) {
-  const { model, reasons } = route(source, attempt, selector, inspection);
+export function prepareReview(source: Source, attempt = 1, selector = defaults) {
+  const { model, reasons } = route(source, attempt, selector);
   const { item, files, concurrent, base_sha, repo } = source;
   const pick = ({ filename, patch, status, additions, deletions }: Patch) => ({
     filename,

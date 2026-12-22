@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { integrationReady, resolveBatch } from "./auto-recovery";
-import { allowed } from "./candidate";
+import { reviewable } from "./candidate";
 import { isOpenDevelopPR } from "./ci";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import { batchSummaries } from "./metrics";
@@ -752,10 +752,8 @@ test("split a historical mixed batch, using the new head and latest base, withou
 test("retry a superseded CI attempt with a new practice UI revision without a project exception", async () => {
   const { worker, source, original, calls } = sandbox();
   const path = "src/components/game/session-progress.tsx";
-  expect(allowed(path, repo)).toBeTrue();
-  for (const project of ["spoty-stats", "brave-video-downloader"])
-    expect(allowed(path, project)).toBeTrue();
-  expect(allowed("src/components/game/session-secret.tsx", repo)).toBeFalse();
+  expect(reviewable(path)).toBeTrue();
+  expect(reviewable("src/components/game/session-secret.tsx")).toBeFalse();
   source(250, "a");
   const b = original([250], "failed");
   worker.save({ ...b, attempt: 2 }, "hold", b.message);

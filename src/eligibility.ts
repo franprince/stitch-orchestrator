@@ -1,15 +1,14 @@
 import { maxBatchLines, maxSourceFiles } from "./batch-limits";
-import type { Repo } from "./queue";
 
 const maxCandidateFiles = maxSourceFiles;
 
 type EligibilityReason =
   | "too-many-files"
   | "too-many-lines"
-  | "too-many-non-backend-lines"
   | "renamed-files"
   | "restricted-paths"
-  | "astra-manual";
+  | "astra-manual"
+  | "astra-error";
 
 type WaitReason =
   | "integrating"
@@ -31,6 +30,7 @@ export type EligibilityStatus =
       lines?: number;
       restricted?: number;
       renamed?: number;
+      astraReason?: string;
       source: EligibilitySource;
     }
   | {
@@ -50,7 +50,6 @@ type EligibilityFile = {
 };
 
 type EligibilityInput = {
-  repo: Repo;
   fileCount: number;
   lines: number;
   files?: EligibilityFile[];
@@ -60,7 +59,7 @@ type EligibilityInput = {
 
 // This is a boundary for credentials, execution authority and path integrity.
 // Business risk is assessed from the patch. No project or extension allowlist.
-export function reviewable(path: string, _repo?: Repo) {
+export function reviewable(path: string) {
   if (!path || path.includes("\\") || /[\p{Cc}\p{Cf}]/u.test(path)) return false;
   const parts = path.split("/");
   if (
@@ -82,7 +81,6 @@ export function reviewable(path: string, _repo?: Repo) {
     ) && !/(?:^|[./_-])(?:credentials?|secrets?|private[-_]?key)(?:[./_-]|$)/i.test(path)
   );
 }
-export const allowed = reviewable;
 
 // Reject obvious credential material before even a read-only model request.
 // Include deletions and context, which can expose secrets just like additions.
@@ -93,7 +91,7 @@ export function sensitivePatch(text: string) {
 }
 
 export function evaluateEligibility(input: EligibilityInput): EligibilityStatus {
-  const { repo, fileCount, lines, files, complete = false, source } = input;
+  const { fileCount, lines, files, complete = false, source } = input;
   const reasons: EligibilityReason[] = [];
   const validCount = Number.isSafeInteger(fileCount) && fileCount >= 1;
   const validLines = Number.isSafeInteger(lines) && lines >= 0;
@@ -110,7 +108,7 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityStatus 
 
   if (files?.length) {
     for (const file of files) {
-      if (!reviewable(file.path, repo)) restricted++;
+      if (!reviewable(file.path)) restricted++;
       if (file.renamed) renamed++;
     }
     if (restricted > 0) reasons.push("restricted-paths");
