@@ -388,7 +388,12 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
         NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "mock",
       },
     );
-    w.loopTargets = () => (config.linked ? [{ repo, num: 23, sha: pr.head.sha }] : []);
+    w.loopTargets = (_, repair) => {
+      if (!config.linked) return [];
+      if (pr.mergeable_state === "dirty" && (repair?.num !== 23 || repair.sha !== pr.head.sha))
+        return [];
+      return [{ repo, num: 23, sha: pr.head.sha }];
+    };
     return w;
   };
   if (!fromLoop) boot().save(b, "awaiting");
