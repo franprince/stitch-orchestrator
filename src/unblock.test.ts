@@ -1003,3 +1003,272 @@ test("stopping mid-batch preserves already-ready conflict proposals for review a
     "Aplicar propuestas",
   ]);
 });
+
+test("runUnblock marks active, queued, and pending reports as aborted on thrown network errors", async () => {
+  const { task } = fixture();
+  let calls = 0;
+  const run = new Function(
+    "data",
+    "fetch",
+    "setTimeout",
+    `
+    const updateCsrf = (token) => { data.csrf = token; };
+    ${postFormSource}
+    ${uiText("classification.js")}
+    ${uiText("unblock.js")}
+    return runUnblock;
+  `,
+  )(
+    { csrf: "initial" },
+    async () => {
+      calls++;
+      if (calls === 1) return Response.json({ csrf: "next", result: "preparing" });
+      throw Error("network down");
+    },
+    queueMicrotask,
+  );
+
+  const reports = new Map<number, { result: string; aborted?: boolean; error?: string }>();
+  const outcome = await run(
+    [task(11), task(12), task(13)],
+    () => true,
+    (
+      { r }: { r: { num: number } },
+      state: { result: string; aborted?: boolean; error?: string },
+    ) => {
+      reports.set(r.num, state);
+    },
+  );
+
+  expect(outcome).toEqual({ sessionExpired: false, aborted: true });
+  expect(reports.get(12)).toMatchObject({ result: "error", aborted: true });
+  expect(reports.get(12)?.error).toContain("Sin confirmación");
+  expect(reports.get(13)).toMatchObject({ result: "error", aborted: true });
+  expect(reports.get(13)?.error).toContain("Sin enviar");
+  expect(reports.get(11)).toMatchObject({ result: "error", aborted: true });
+  expect(reports.get(11)?.error).toContain("Consultá el estado desde el PR");
+});
+
+test("execute excludes session_expired PRs from done count and renders alert banner", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const calls: string[] = [];
+
+  const send = async (
+    path: string,
+    { body, headers }: { body: URLSearchParams; headers?: Record<string, string> },
+  ) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "astra/13") panel.sessions.delete(sid);
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: {
+          cookie: "__Host-stitch=" + sid,
+          origin,
+          ...(headers ?? {}),
+        },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const rows = [12, 13, 14].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+  const rowsDom = h.findAll(root, (n) => n.className === "unblock-summary");
+  const status12 = rowsDom[0]!.children[1] as { textContent: string };
+  const status13 = rowsDom[1]!.children[1] as { textContent: string };
+  const status14 = rowsDom[2]!.children[1] as { textContent: string };
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+
+  expect(calls).toEqual(["astra/12", "astra/13"]);
+  expect(progress.className).toBe("orange");
+  expect(progress.getAttribute("role")).toBe("alert");
+  expect(progress.textContent).toContain("Tu sesión venció (1 de 3)");
+  expect(status12.textContent).toBe("Astra en cola");
+  expect(status13.textContent).toContain("Tu sesión venció");
+  expect(status14.textContent).toContain("Sin enviar");
+  expect(h.findAll(footer, (n) => n.tag === "a").map((a) => a.textContent)).toEqual([
+    "Iniciar sesión",
+  ]);
+});
+
+test("execute excludes aborted PRs on mid-batch network error, renders alert banner, and preserves ready proposals", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const calls: string[] = [];
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "status/11") {
+      return Response.json({
+        csrf: data.csrf,
+        result: "proposed",
+        id: "prop-11",
+        changes: [],
+        blocks: [],
+      });
+    }
+    if (key === "astra/12") throw Error("network reset");
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const pr11 = {
+    ...data.rows.find((r) => r.num === 11)!,
+    conflictFix: { ...data.rows.find((r) => r.num === 11)!.conflictFix!, result: "proposed" },
+  };
+  const rows = [pr11, data.rows.find((r) => r.num === 12)!, data.rows.find((r) => r.num === 13)!];
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const progress = h.findAll(root, (n) => n.tag === "p")[0]!;
+  const rowsDom = h.findAll(root, (n) => n.className === "unblock-summary");
+  const status11 = rowsDom[0]!.children[1] as { textContent: string };
+  const status12 = rowsDom[1]!.children[1] as { textContent: string };
+  const status13 = rowsDom[2]!.children[1] as { textContent: string };
+  const footer = h.findAll(root, (n) => n.className.includes("dialog-actions"))[0]!;
+
+  expect(calls).toEqual(["status/11", "astra/12"]);
+  expect(progress.className).toBe("orange");
+  expect(progress.getAttribute("role")).toBe("alert");
+  expect(progress.textContent).toBe(
+    "Envío interrumpido por un error de red (1 de 3). Revisá el panel y GitHub antes de repetir los pendientes.",
+  );
+  expect(status11.textContent).toBe("Propuesta lista");
+  expect(status12.textContent).toContain("Sin confirmación");
+  expect(status13.textContent).toContain("Sin enviar");
+  expect(h.findAll(root, (n) => n.className === "unblock-proposal")).toHaveLength(1);
+  expect(h.findAll(footer, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+    "Aplicar propuestas",
+  ]);
+});
+
+test("execute reports 0 de N when the first PR throws a network error, while normal stale errors still count as processed", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+
+  // Case 1: Network error on very first PR -> 0 de 2
+  const hAbort = dialogHarness(async () => {
+    throw Error("offline");
+  }, data);
+  hAbort.client.unblockDialog([
+    data.rows.find((r) => r.num === 12)!,
+    data.rows.find((r) => r.num === 13)!,
+  ]);
+  const rootAbort = hAbort.getPanel();
+  for (const g of hAbort.findAll(rootAbort, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = hAbort.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  hAbort
+    .findAll(rootAbort, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.();
+  for (const consent of hAbort.findAll(rootAbort, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (hAbort
+    .findAll(rootAbort, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const abortProgress = hAbort.findAll(rootAbort, (n) => n.tag === "p")[0]!;
+  const abortFooter = hAbort.findAll(rootAbort, (n) => n.className.includes("dialog-actions"))[0]!;
+  expect(abortProgress.className).toBe("orange");
+  expect(abortProgress.getAttribute("role")).toBe("alert");
+  expect(abortProgress.textContent).toBe(
+    "Envío interrumpido por un error de red (0 de 2). Revisá el panel y GitHub antes de repetir los pendientes.",
+  );
+  expect(hAbort.findAll(abortFooter, (n) => n.tag === "button").map((b) => b.textContent)).toEqual([
+    "Cerrar",
+  ]);
+
+  // Case 2: Normal per-PR stale 409 error -> still increments done and finishes batch (2 de 2)
+  const hStale = dialogHarness(async (path, { body }) => {
+    if (body.get("pr") === "12") return new Response("stale", { status: 409 });
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  }, data);
+  hStale.client.unblockDialog([
+    data.rows.find((r) => r.num === 12)!,
+    data.rows.find((r) => r.num === 13)!,
+  ]);
+  const rootStale = hStale.getPanel();
+  for (const g of hStale.findAll(rootStale, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = hStale.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  hStale
+    .findAll(rootStale, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.();
+  for (const consent of hStale.findAll(rootStale, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  await (hStale
+    .findAll(rootStale, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>);
+
+  const staleProgress = hStale.findAll(rootStale, (n) => n.tag === "p")[0]!;
+  expect(staleProgress.getAttribute("role")).toBe("status");
+  expect(staleProgress.textContent).toContain("2 de 2");
+});
