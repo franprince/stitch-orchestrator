@@ -181,6 +181,21 @@ export class Dashboard {
     const planning = rows.length
       ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
       : undefined;
+    // A project can wait for CI longer than the five-minute planning cache.
+    // A scope receipt is only created after inspecting the pinned patch. Keep
+    // reporting that inspection while the worker waits to plan against develop.
+    if (planning) {
+      for (const row of rows) {
+        if (row.scope?.status !== "sensitive" || !row.scope.templateOnly) continue;
+        const key = reviewRequestKey(row);
+        if (planning.has(key)) continue;
+        const decision = this.worker.scopeDecision(row.repo, row.num, row.sha);
+        if (decision?.verdict === "backoff")
+          planning.set(key, { status: "waiting", source: "worker", reason: "astra-backoff" });
+        if (decision?.verdict === "allow")
+          planning.set(key, { status: "eligible", source: "worker" });
+      }
+    }
     const controls = this.worker.controls;
     const controlState = preloadedControls ?? controls.read();
     const { paused, caps } = controlState;
