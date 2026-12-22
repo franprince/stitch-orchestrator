@@ -4117,7 +4117,7 @@ test("paginate clamps bounds, ignores in-flight clicks, and displayList manages 
   expect(h.elements.get("unblock").disabled).toBeFalse();
 });
 
-test("a failed tab and project change restores the last view until retry", async () => {
+test("a failed tab and project change keeps the selected tab and filters with an inline error state until retry", async () => {
   const initial = sampleSnapshot();
   let failed = true;
   const h = createPanelHarness(initial, {
@@ -4136,23 +4136,30 @@ test("a failed tab and project change restores the last view until retry", async
   h.elements.get("repo").value = repo;
   h.api.display();
   await new Promise((r) => setTimeout(r, 0));
-  expect(h.location.hash).toBe("#prs");
-  expect(h.elements.get("repo").value).toBe("");
-  expect(h.listRebuilds).toBe(renders);
-  expect(h.metricsRebuilds).toBeGreaterThan(metrics + 1);
-  failed = false;
-  h.elements.get("notice").querySelector(".notice-action").click();
-  await new Promise((r) => setTimeout(r, 0));
   expect(h.location.hash).toBe("#prs-integrados");
   expect(h.elements.get("repo").value).toBe(repo);
   expect(h.listRebuilds).toBe(renders + 1);
+  expect(h.metricsRebuilds).toBe(metrics + 1);
+  expect(h.elements.get("list").children).toHaveLength(1);
+  expect(h.elements.get("list").children[0].className).toBe("empty");
+  expect(h.elements.get("count").textContent).toBe("Sin datos");
+  expect(h.elements.get("page").textContent).toBe("–");
+  const noticeEl = h.elements.get("notice");
+  expect(noticeEl.firstElementChild.textContent).toBe("No se pudo cargar la lista.");
+  failed = false;
+  noticeEl.querySelector(".notice-action").click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(h.location.hash).toBe("#prs-integrados");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.listRebuilds).toBe(renders + 2);
 });
 
-test("displayList rolls back committed state on error and provides a working Reintentar action", async () => {
+test("displayList preserves search, repo, order, and filters on error and provides a working Reintentar action", async () => {
   const initial = sampleSnapshot();
   const example = initial._allRows[0];
   const rows = Array.from({ length: 15 }, (_, i) => ({
     ...example,
+    repo,
     num: 200 + i,
     state: "OPEN",
     integrated: false,
@@ -4167,12 +4174,14 @@ test("displayList rolls back committed state on error and provides a working Rei
 
   let failFetch = false;
   let fetchCount = 0;
+  const requestedParams: URLSearchParams[] = [];
   const h = createPanelHarness(initial, {
     hash: "#prs",
     fetchImpl: async (url) => {
       const u = new URL(url, origin);
       if (u.pathname === "/dashboard/prs") {
         fetchCount++;
+        requestedParams.push(u.searchParams);
         if (failFetch) return new Response("error", { status: 500 });
         return Response.json(queryPRs(rows, initial._allBatches, u.searchParams));
       }
@@ -4184,23 +4193,33 @@ test("displayList rolls back committed state on error and provides a working Rei
   expect(h.api.getPage()).toBe(0);
   expect(h.elements.get("search").value).toBe("");
   expect(h.elements.get("unblock").hidden).toBeFalse();
+  const renders = h.listRebuilds;
 
-  // Trigger a failing fetch after changing search and page.
+  // Trigger a failing fetch after changing search, repo, order, filter dropdown, and page.
   failFetch = true;
   h.elements.get("search").value = "205";
+  h.elements.get("repo").value = repo;
+  h.elements.get("order").value = "old";
+  h.elements.get("state").value = "open";
   h.api.setPage(1);
   await h.api.displayList();
 
-  // State rolled back to committed page 0 and empty search; controls restored.
+  // Toolbar inputs and active filter chips remain intact while pagination reflects the kept rows.
+  expect(h.elements.get("search").value).toBe("205");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.elements.get("order").value).toBe("old");
+  expect(h.elements.get("state").value).toBe("open");
+  expect(h.elements.get("filter-bar").hidden).toBeFalse();
+  expect(h.elements.get("filter-chips").children).toHaveLength(1);
+  expect(h.listRebuilds).toBe(renders);
   expect(h.api.getPage()).toBe(0);
-  expect(h.elements.get("search").value).toBe("");
   expect(h.elements.get("prev").disabled).toBeTrue();
   expect(h.elements.get("next").disabled).toBeFalse();
   expect(h.elements.get("unblock").hidden).toBeFalse();
   expect(h.elements.get("unblock").disabled).toBeFalse();
   expect(h.elements.get("list").getAttribute("aria-busy")).toBeNull();
 
-  // Notice displays a Reintentar button that repeats the failed fetch.
+  // Notice displays a Reintentar button that repeats the failed fetch with preserved inputs.
   const retryBtn = h.elements.get("notice").querySelector(".notice-action");
   expect(retryBtn).not.toBeNull();
   expect(retryBtn.getAttribute("aria-label")).toBe("Reintentar");
@@ -4210,9 +4229,34 @@ test("displayList rolls back committed state on error and provides a working Rei
   retryBtn.click();
   await new Promise((r) => setTimeout(r, 0));
   expect(fetchCount).toBe(2);
+  const retryParams = requestedParams.at(-1);
+  expect(retryParams?.get("q")).toBe("205");
+  expect(retryParams?.get("repo")).toBe(repo);
+  expect(retryParams?.get("order")).toBe("old");
+  expect(retryParams?.get("state")).toBe("open");
+  expect(retryParams?.get("page")).toBe("1");
   expect(h.elements.get("search").value).toBe("205");
+  expect(h.elements.get("repo").value).toBe(repo);
+  expect(h.elements.get("order").value).toBe("old");
+  expect(h.elements.get("state").value).toBe("open");
   expect(h.elements.get("notice").hidden).toBeTrue();
   expect(h.elements.get("notice").querySelector(".notice-action")).toBeNull();
+
+  // Editing #search after an error invalidates any stale Reintentar callback.
+  failFetch = true;
+  h.elements.get("search").value = "206";
+  await h.api.displayList();
+  expect(fetchCount).toBe(3);
+  const staleRetryBtn = h.elements.get("notice").querySelector(".notice-action");
+  expect(staleRetryBtn).not.toBeNull();
+
+  h.elements.get("search").value = "207";
+  h.elements.get("search").oninput();
+  h.api.resetFilters();
+  failFetch = false;
+  staleRetryBtn.click();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(fetchCount).toBe(3);
 });
 
 test("batchDetail and prDetail open #detail immediately with aria-busy loading state and clear it on completion", async () => {
@@ -5392,6 +5436,32 @@ test("#search input debounces displayList() by 150ms and cancels pending timers 
   h.window.onhashchange();
   expect(h.timers.size).toBe(0);
   expect(h.api.getSearchTimer()).toBeNull();
+});
+
+test("#search oninput toggles #search-clear immediately before the 150ms debounce fires", async () => {
+  const h = createPanelHarness(sampleSnapshot(), {
+    hash: "#resumen",
+    manualTimers: true,
+  });
+
+  h.resetListRebuilds();
+  const search = h.elements.get("search");
+  const searchClear = h.elements.get("search-clear");
+  expect(searchClear.hidden).toBeTrue();
+
+  // Typing shows #search-clear immediately without waiting for the 150ms debounce.
+  search.value = "k";
+  search.oninput();
+  expect(searchClear.hidden).toBeFalse();
+  expect(h.listRebuilds).toBe(0);
+  expect(h.timers.size).toBe(1);
+
+  // Clearing the input hides #search-clear immediately without waiting for the 150ms debounce.
+  search.value = "";
+  search.oninput();
+  expect(searchClear.hidden).toBeTrue();
+  expect(h.listRebuilds).toBe(0);
+  expect(h.timers.size).toBe(1);
 });
 
 test("dashboard client assets harden release notes, refresh, and state fallbacks", async () => {

@@ -1374,24 +1374,6 @@ async function fetchListPage(url, signal, options) {
   return result;
 }
 let pendingListState = null;
-function applyListState(state) {
-  if (state.hash !== location.hash)
-    history.replaceState(null, "", "/dashboard" + location.search + state.hash);
-  page = state.page;
-  listPages = state.pages;
-  loose = state.loose;
-  category = state.category;
-  processingFilter = state.processingFilter;
-  const repoEl = $("repo");
-  if (repoEl.value !== state.repo) {
-    repoEl.value = state.repo;
-    $("repo-label").textContent = state.repo || "Todos los proyectos";
-  }
-  $("search").value = state.search;
-  $("order").value = state.order;
-  for (const id of filterKeys) $(id).value = state.filters[id] || "";
-  updatePressed();
-}
 function syncListToolbar(groups, integrated, unassigned) {
   const search = $("search");
   const order = $("order");
@@ -1550,23 +1532,15 @@ async function displayList(prefetched) {
   } catch (err) {
     if (err?.name === "AbortError" || seq !== listSeq) return;
     if (attemptedState.hash !== location.hash) return;
+    const keepRows = committedListState?.hash === attemptedState.hash;
     const retry = () => {
-      if (seq !== listSeq || location.hash !== (committedListState ?? attemptedState).hash) return;
-      applyListState(attemptedState);
-      display();
+      if (seq !== listSeq || location.hash !== attemptedState.hash) return;
+      page = attemptedState.page;
+      void displayList();
     };
-    if (committedListState) {
-      applyListState(committedListState);
-      if (
-        committedListState.repo !== attemptedState.repo ||
-        committedListState.hash !== attemptedState.hash
-      )
-        display(undefined, true);
-      syncListToolbar(
-        overview() && !loose,
-        location.hash === integratedHash,
-        currentSummary().unassigned,
-      );
+    if (keepRows) {
+      page = committedListState.page;
+      listPages = committedListState.pages;
       unblockBtn.hidden = committedListState.unblockHidden;
       prevBtn.disabled = page === 0;
       nextBtn.disabled = page + 1 >= listPages;
@@ -1580,7 +1554,7 @@ async function displayList(prefetched) {
     }
     unblockBtn.disabled = false;
     notice(
-      committedListState
+      keepRows
         ? "No se pudo actualizar la lista. Se muestran los últimos datos disponibles."
         : "No se pudo cargar la lista.",
       true,
@@ -4278,6 +4252,7 @@ $("filters").addEventListener?.("toggle", () => {
 window.addEventListener?.("resize", updateFiltersLayout);
 window.addEventListener?.("scroll", updateFiltersLayout, { passive: true });
 $("search").oninput = () => {
+  $("search-clear").hidden = !$("search").value;
   clearSearchTimer();
   if (listAbort) {
     listAbort.abort();
