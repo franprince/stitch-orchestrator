@@ -570,7 +570,7 @@ export class Dashboard {
     if (result === "start" || loopChanged) loops?.wake();
     return result;
   }
-  private stateVersion(now = Date.now()) {
+  private stateVersionInfo(now = Date.now()) {
     const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
     const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
     const lastTickFresh = this.lastTick > 0 && now - this.lastTick < 5 * 60_000 ? 1 : 0;
@@ -579,7 +579,7 @@ export class Dashboard {
       ? `${this.loops!.repos.join(",")}|${loopCapacity.limit}:${loopCapacity.revision}:${loopCapacity.active}:${loopCapacity.pending}`
       : "";
     const eligibilityBucket = Math.floor(now / 300_000);
-    return [
+    const version = [
       dataVersion,
       totalChanges,
       this.worker.planningRevision,
@@ -599,6 +599,10 @@ export class Dashboard {
       eligibilityBucket,
       dayKey(now),
     ].join("|");
+    return { version, loopCapacity };
+  }
+  private stateVersion(now = Date.now()) {
+    return this.stateVersionInfo(now).version;
   }
   private computeState() {
     // GitHub also syncs Loop projects outside the worker's allowlist.
@@ -726,7 +730,7 @@ export class Dashboard {
     this.cachedState = { version, state };
     return state;
   }
-  private computeBaseSnapshot(version: string) {
+  private computeBaseSnapshot(version: string, loopCapacity = this.loops?.capacity()) {
     const {
       prRepos,
       enabled,
@@ -790,7 +794,7 @@ export class Dashboard {
       quota,
       stopped,
       loopRepos: this.loops?.repos ?? [],
-      loopCapacity: this.loops?.capacity(),
+      loopCapacity,
       onboarding: this.onboarding,
       stamps,
       sync,
@@ -803,13 +807,16 @@ export class Dashboard {
       releases,
     };
   }
-  snapshot(csrf: string) {
-    const version = this.stateVersion();
+  snapshot(
+    csrf: string,
+    state: ReturnType<Dashboard["stateVersionInfo"]> = this.stateVersionInfo(),
+  ) {
+    const { version, loopCapacity } = state;
     let base: ReturnType<Dashboard["computeBaseSnapshot"]>;
     if (this.cachedSnapshot?.version === version) {
       base = this.cachedSnapshot.base;
     } else {
-      base = this.computeBaseSnapshot(version);
+      base = this.computeBaseSnapshot(version, loopCapacity);
       this.cachedSnapshot = { version, base };
     }
     return { ...base, githubRetryAt: githubRetryAt(), csrf };
@@ -877,8 +884,9 @@ export class Dashboard {
     if (req.method === "GET" && path === "/dashboard/loops") {
       if (!session) return respond("", 401);
       if (!this.loops) return respond("", 503);
-      headers.set("Content-Type", "application/json; charset=utf-8");
-      return Response.json(this.loops.view(), { headers });
+      const version = this.loops.viewVersion(now);
+      const etag = weakEtag(path, version);
+      return conditionalJson(etag, () => this.loops!.view(true, now));
     }
     if (req.method === "GET" && path === "/dashboard/release-notes") {
       if (!session) return respond("", 401);
@@ -921,9 +929,9 @@ export class Dashboard {
       const refresh = path === "/dashboard/data";
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
-        const version = this.stateVersion();
-        const etag = weakEtag(path, version, String(githubRetryAt()), session.csrf);
-        return conditionalJson(etag, () => this.snapshot(session.csrf));
+        const state = this.stateVersionInfo();
+        const etag = weakEtag(path, state.version, String(githubRetryAt()), session.csrf);
+        return conditionalJson(etag, () => this.snapshot(session.csrf, state));
       }
       const data = this.snapshot(session.csrf);
       // A no-referrer policy on a form navigation can turn its Origin into

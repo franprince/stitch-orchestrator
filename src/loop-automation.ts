@@ -140,6 +140,7 @@ function question(
 
 export class LoopDecisions {
   private active = new Set<string>();
+  private retryCooldownStmt;
   constructor(
     private db: Database,
     private config: LoopAutomation,
@@ -168,6 +169,14 @@ export class LoopDecisions {
       db.run("ALTER TABLE loop_dismissals ADD COLUMN title TEXT NOT NULL DEFAULT ''");
     if (!columns.has("goals"))
       db.run("ALTER TABLE loop_dismissals ADD COLUMN goals TEXT NOT NULL DEFAULT '[]'");
+    this.retryCooldownStmt = db.query<{ count: number; earliest: number | null }, [number]>(
+      "SELECT COUNT(*) AS count, MIN(created) AS earliest FROM loop_decisions WHERE key LIKE 'strong:%' AND result IS NOT NULL AND created > ?",
+    );
+  }
+
+  retryCooldownKey(now = Date.now()): string {
+    const row = this.retryCooldownStmt.get(now - 5 * 60_000);
+    return row?.count ? `${row.count}:${row.earliest ?? 0}` : "0";
   }
 
   available(repo: string) {
@@ -252,7 +261,7 @@ export class LoopDecisions {
 
   // One choice per suggestion, in the same order as the dashboard. Never offer
   // rejected alternatives to a model, or let a rejected alternative veto a good one.
-  plan(repo: string, board: Board, tasks: LoopTask[], options: Option[]): Plan {
+  plan(repo: string, board: Board, tasks: LoopTask[], options: Option[], now = Date.now()): Plan {
     const wait = (reason: string, retryable = false): Plan =>
       retryable
         ? { options, action: "wait", reason, retryable: true }
@@ -309,7 +318,7 @@ export class LoopDecisions {
           "http_422",
           "http_429",
         ].includes(recorded.failure));
-    if (retry && Date.now() - strong.created < 5 * 60_000)
+    if (retry && now - strong.created < 5 * 60_000)
       return wait("Segunda opinión fallida. Se reintentará tras cinco minutos.");
     if (
       (recorded?.error && !retry) ||
@@ -364,7 +373,7 @@ export class LoopDecisions {
       !first &&
       !!this.db
         .query("SELECT 1 FROM loop_preferences WHERE profile=? AND learned>?")
-        .get(q.profile, Date.now() - 30 * 86_400_000);
+        .get(q.profile, now - 30 * 86_400_000);
     q.strong = !!first || q.learned || !hasAstra(repo, this.config.env ?? {});
     if (q.strong) q.key = "strong:" + key;
     return { options, action: "ask", question: q, reason: "Pendiente de " + this.label(q) };

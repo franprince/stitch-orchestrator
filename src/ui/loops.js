@@ -147,6 +147,7 @@ function createLoopPanel() {
   ];
   const size = 8;
   let board,
+    boardEtag = null,
     loading,
     error,
     timer,
@@ -154,6 +155,7 @@ function createLoopPanel() {
     cooldownRemainingMs = 0,
     cooldownUntil = 0,
     cooldownNotice = false,
+    pollScheduled = false,
     syncPoll = null,
     syncing = false,
     saving = false;
@@ -321,7 +323,7 @@ function createLoopPanel() {
       $("loop-alerts").replaceChildren();
     } else if (location.hash !== "#loops") {
       syncPoll = null;
-      clearTimeout(timer);
+      clearPoll();
       clearCooldown();
       clearLoopNotice();
     }
@@ -335,13 +337,44 @@ function createLoopPanel() {
     $("loop-search-clear").hidden = true;
   }
 
+  function clearPoll() {
+    clearTimeout(timer);
+    timer = undefined;
+    pollScheduled = false;
+  }
+
+  function schedulePoll() {
+    clearPoll();
+    if (!board) return;
+    const projects = board.projects.filter(selectedRepo);
+    const pending = projects.some((p) => !p.at && !p.error && !p.paused);
+    pollScheduled = true;
+    timer = setTimeout(
+      () => {
+        pollScheduled = false;
+        timer = undefined;
+        if (
+          location.hash === "#loops" &&
+          !document.hidden &&
+          !document.querySelector("dialog[open]")
+        ) {
+          void load().then((changed) => {
+            if (changed !== false) display();
+          });
+        }
+      },
+      pending || syncPoll ? 4000 : 20_000,
+    );
+  }
+
   let generation = 0;
   function invalidate() {
     generation++;
     board = loading = undefined;
+    boardEtag = null;
     error = "";
     syncPoll = null;
-    clearTimeout(timer);
+    clearPoll();
     clearCooldown();
   }
 
@@ -380,16 +413,17 @@ function createLoopPanel() {
   ) {
     if (coalesce && loading) return loading;
     if (saving || !data.loopRepos.length) return;
-    clearTimeout(timer);
+    clearPoll();
     onStart?.();
     const request = bumpGeneration ? ++generation : generation;
     loading = (async () => {
       try {
-        await executor(() => request === generation);
+        return await executor(() => request === generation);
       } catch {
-        if (request !== generation) return;
+        if (request !== generation) return false;
         syncPoll = null;
         error = "No se pudieron actualizar los loops. Volvé a intentar con Actualizar.";
+        return true;
       } finally {
         onFinally?.();
         if (request === generation) loading = undefined;
@@ -401,16 +435,31 @@ function createLoopPanel() {
   async function load() {
     return runBoardRequest(
       async (isCurrent) => {
-        const res = await fetchDashboard("/dashboard/loops", {
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!res) return;
+        const fetchOpts =
+          board && boardEtag
+            ? { signal: AbortSignal.timeout(15000), headers: { "If-None-Match": boardEtag } }
+            : { signal: AbortSignal.timeout(15000) };
+        const res = await fetchDashboard("/dashboard/loops", fetchOpts);
+        if (!res) return false;
+        if (res.status === 304) {
+          if (!isCurrent()) return false;
+          const nextEtag = res.headers?.get?.("etag");
+          if (nextEtag) boardEtag = nextEtag;
+          const hadError = Boolean(error);
+          error = "";
+          const wasSyncing = Boolean(syncPoll);
+          updateSyncPoll(board);
+          schedulePoll();
+          return hadError || (wasSyncing && !syncPoll);
+        }
         if (!res.ok) throw Error();
         const fresh = await res.json();
-        if (!isCurrent()) return;
+        if (!isCurrent()) return false;
+        boardEtag = res.headers?.get?.("etag") || null;
         board = fresh;
         error = "";
         updateSyncPoll(fresh);
+        return true;
       },
       { coalesce: true },
     );
@@ -448,6 +497,7 @@ function createLoopPanel() {
         // Ignore an older GET even if it arrives after the sync response.
         bumpGeneration: true,
         onStart() {
+          boardEtag = null;
           syncing = true;
           $("refresh").setAttribute("aria-busy", "true");
         },
@@ -569,11 +619,13 @@ function createLoopPanel() {
         });
         if (r.reloaded) return;
         if (r.stale) {
+          boardEtag = null;
           enterStaleRecovery();
           if (!isCurrent()) loopNotice(feedback.textContent, true);
           return;
         }
         const result = r.data;
+        boardEtag = null;
         board = result.board;
         picks.clear();
         if (isCurrent()) $("detail").close();
@@ -1259,7 +1311,9 @@ function createLoopPanel() {
       }
       if (!board) {
         status("Cargando los loops…");
-        void load().then(display);
+        void load().then((changed) => {
+          if (changed !== false) display();
+        });
         return;
       }
       const projects = board.projects.filter(selectedRepo);
@@ -1464,18 +1518,7 @@ function createLoopPanel() {
         }
       }
       const pending = projects.some((p) => !p.at && !p.error && !p.paused);
-      clearTimeout(timer);
-      timer = setTimeout(
-        () => {
-          if (
-            location.hash === "#loops" &&
-            !document.hidden &&
-            !document.querySelector("dialog[open]")
-          )
-            void load().then(display);
-        },
-        pending || syncPoll ? 4000 : 20_000,
-      );
+      schedulePoll();
       if (tab === undefined && !pending) {
         const first = lists.findIndex((list) => list.length);
         tab = first < 0 ? 3 : first;
@@ -1748,7 +1791,14 @@ function createLoopPanel() {
     page++;
     display();
   };
-  return { display, load, sync, reset, invalidate };
+  return {
+    display,
+    load,
+    sync,
+    reset,
+    invalidate,
+    polling: () => pollScheduled || Boolean(loading),
+  };
 }
 
 globalThis.createLoopPanel = createLoopPanel;

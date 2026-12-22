@@ -4232,7 +4232,7 @@ let lastPayload = JSON.stringify(data);
 let lastListPayload = null;
 let refreshing = false;
 let pendingRefresh = false;
-async function refresh({ manual = false } = {}) {
+async function refresh({ manual = false, auto = false } = {}) {
   if (document.hidden) return;
   if (document.querySelector("dialog[open]")) {
     pendingRefresh = true;
@@ -4249,7 +4249,12 @@ async function refresh({ manual = false } = {}) {
   const revision = mutationRevision;
   const csrf = data.csrf;
   refreshing = true;
-  const loopRead = location.hash === "#loops" ? loopPanel.load().then(loopPanel.display) : null;
+  const shouldLoadLoops = location.hash === "#loops" && !(auto && loopPanel.polling());
+  const loopRead = shouldLoadLoops
+    ? loopPanel.load().then((changed) => {
+        if (changed !== false) loopPanel.display();
+      })
+    : null;
   $("refresh").setAttribute("aria-busy", "true");
   try {
     const releases = location.hash === "#releases";
@@ -4298,8 +4303,7 @@ async function refresh({ manual = false } = {}) {
         lastListUrl = listUrl;
         lastListData = resolvedListData;
       }
-      showStatus();
-      if (location.hash === "#loops") loopPanel.display();
+      if (location.hash !== "#loops") showStatus();
       if ($("notice").dataset.sync) clearNotice();
       return;
     }
@@ -4637,7 +4641,7 @@ if (recoverResult) {
 hydrateFromUrl(params);
 display();
 syncUrl();
-setInterval(() => refresh(), 60000);
+setInterval(() => refresh({ auto: true }), 60000);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });

@@ -84,6 +84,10 @@ export class Loops {
   private lastManualSync = 0;
   private manualRevision = 0;
   private syncCycle = 0;
+  private activeOrdersStmt;
+  private dataVersionStmt;
+  private totalChangesStmt;
+  private cachedView?: { key: string; value: ReturnType<Loops["withAdvice"]> };
   refreshGitHub?: () => Promise<void>;
   private githubSyncing?: Promise<void>;
   syncRevision = 0;
@@ -107,8 +111,18 @@ export class Loops {
         item TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
         PRIMARY KEY(workspace,assessment)
       );
+      CREATE INDEX IF NOT EXISTS idx_loop_orders_state_repo_workspace
+        ON loop_orders(state, repo, workspace);
     `);
     db.run("INSERT OR IGNORE INTO loop_settings VALUES(1,?)", [JSON.stringify(initial)]);
+    this.activeOrdersStmt = db.query<
+      { repo: string; workspace: string; assessment: string; state: Order["state"] },
+      []
+    >(
+      "SELECT repo, workspace, assessment, state FROM loop_orders WHERE state IN ('PENDING', 'ACCEPTED', 'UNKNOWN')",
+    );
+    this.dataVersionStmt = db.query<{ data_version: number }, []>("PRAGMA data_version");
+    this.totalChangesStmt = db.query<{ changes: number }, []>("SELECT total_changes() AS changes");
   }
 
   settings(): Settings {
@@ -119,12 +133,43 @@ export class Loops {
   }
 
   capacity() {
-    const { projects, active, pending: _, ...settings } = this.snapshot();
-    const pending = projects.reduce(
-      (n, p) => n + p.tasks.filter((t) => t.state === "PENDING").length,
-      0,
-    );
-    return { ...settings, active, pending };
+    const settings = this.settings();
+    const grouped = new Map<
+      string,
+      { repo: string; workspace: string; assessment: string; state: Order["state"] }[]
+    >();
+    for (const row of this.activeOrdersStmt.all()) {
+      const key = row.repo + "\0" + row.workspace;
+      const list = grouped.get(key);
+      if (list) list.push(row);
+      else grouped.set(key, [row]);
+    }
+    let active = 0;
+    let pending = 0;
+    for (const repo of this.repos) {
+      const board = this.boards.get(repo)?.board;
+      if (!board) continue;
+      const assessments = new Set<string>();
+      for (const t of board.tasks) {
+        if (t.assessment) assessments.add(t.assessment);
+        if (busy(t)) active++;
+        else if (t.state === "PENDING") pending++;
+      }
+      const orders = grouped.get(repo + "\0" + board.workspace);
+      if (!orders) continue;
+      for (const o of orders) {
+        if (o.state === "PENDING") pending++;
+        else if (o.state === "UNKNOWN") active++;
+        else if (o.state === "ACCEPTED" && !assessments.has(o.assessment)) active++;
+      }
+    }
+    return {
+      limit: settings.limit,
+      revision: settings.revision,
+      automation: this.modes(settings),
+      active,
+      pending,
+    };
   }
 
   // Caller holds the settings transaction and wakes the poller after commit.
@@ -450,7 +495,7 @@ export class Loops {
             for (const s of options) notes.set(s.key, "Inicio manual · Ya hubo un pedido.");
             continue;
           }
-          const plan = this.decisions!.plan(p.repo, board!, p.tasks, options);
+          const plan = this.decisions!.plan(p.repo, board!, p.tasks, options, now);
           if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan });
           const label = {
             start: "Inicio automático",
@@ -488,12 +533,48 @@ export class Loops {
     };
   }
 
+  viewVersion(now = Date.now()) {
+    const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
+    const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+    const githubStamps = new Map<string, number>();
+    for (const row of this.metrics?.stamps() ?? []) {
+      if (!this.repos.includes(row.repo)) continue;
+      const parsed = Date.parse(row.stamp);
+      githubStamps.set(row.repo, Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
+    }
+    const repoState = this.repos
+      .map((repo) => {
+        const snap = this.boards.get(repo);
+        const paused = this.stopped(repo) ? 1 : 0;
+        const ready = this.automation?.ready?.(repo) === false ? 0 : 1;
+        const available = this.decisions ? (this.decisions.available(repo) ? 1 : 0) : 0;
+        const stitchFresh = snap && snap.at > 0 && recentSync(snap.at, now) ? 1 : 0;
+        const githubAt = githubStamps.get(repo) ?? 0;
+        const githubFresh = githubAt > 0 && recentSync(githubAt, now) ? 1 : 0;
+        return `${repo}:${paused}:${ready}:${available}:${stitchFresh}:${githubFresh}:${snap?.error ?? ""}`;
+      })
+      .join(",");
+    return [
+      dataVersion,
+      totalChanges,
+      this.syncRevision,
+      this.syncCycle,
+      this.githubSyncing ? 1 : 0,
+      githubRetryAt(),
+      this.decisions?.retryCooldownKey(now) ?? "",
+      repoState,
+    ].join("|");
+  }
+
   // Views describe the worker's choices without sending requests.
-  view(withArchive = true) {
-    const now = Date.now();
+  view(withArchive = true, now = Date.now()) {
+    const key = `${withArchive ? 1 : 0}|${this.viewVersion(now)}`;
+    if (this.cachedView?.key === key) return this.cachedView.value;
     const github = this.githubFreshness(now);
     const { pending: _, ...inventory } = this.snapshot(withArchive, now, github.fresh);
-    return this.withAdvice(inventory, github, now);
+    const value = this.withAdvice(inventory, github, now);
+    this.cachedView = { key, value };
+    return value;
   }
 
   private runChange(form: URLSearchParams, withBoard: boolean) {
