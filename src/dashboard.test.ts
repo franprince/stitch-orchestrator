@@ -6562,6 +6562,91 @@ test("dashboard markup configures ARIA groups, Loops live region, persistent not
   expect(page).toContain('<h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>');
 });
 
+test("Loops imports only checked apps, reloads stale choices and keeps preview-only tasks disabled", async () => {
+  const snapshot = { ...sampleSnapshot({ loopRepos: [repo] }), canImportLoops: true };
+  let imported = false;
+  let lists = 0;
+  const submissions: URLSearchParams[] = [];
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          submissions.push(new URLSearchParams(options.body));
+          if (submissions.length === 1) return new Response(null, { status: 409 });
+          imported = true;
+          return Response.json({ result: "imported", csrf: "next" });
+        }
+        lists++;
+        return Response.json({
+          apps: [
+            { repo: "new-app", branch: "", key: "pick-" + lists, status: "available" },
+            { repo: "other-app", branch: "develop", key: "other", status: "available" },
+            { repo, status: "added" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops")
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 0,
+          projects: imported
+            ? [
+                {
+                  repo: "new-app",
+                  at: Date.now(),
+                  ready: true,
+                  readOnly: true,
+                  tasks: [],
+                  goals: [{ id: "g", title: "Foco" }],
+                  solutions: sampleLoopSolutions(),
+                },
+              ]
+            : [],
+        });
+      return Response.json(
+        imported
+          ? {
+              ...snapshot,
+              csrf: "next",
+              loopRepos: [repo, "new-app"],
+              prRepos: [...snapshot.prRepos, "new-app"],
+            }
+          : snapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  expect(lists).toBe(0);
+  expect(get("loop-import").hidden).toBeFalse();
+  await get("loop-import").onclick();
+  for (const attempt of [1, 2]) {
+    const [pick, other, existing] = dialog().querySelectorAll("input");
+    expect(existing.disabled).toBeTrue();
+    expect(other.disabled).toBeFalse();
+    const [, retry, submit] = dialog().querySelectorAll("button");
+    expect(submit.disabled).toBeTrue();
+    pick.checked = true;
+    pick.onchange();
+    expect(submit.disabled).toBeFalse();
+    await submit.onclick();
+    expect(submissions.at(-1)?.getAll("pick")).toEqual(["pick-" + attempt]);
+    expect(submissions.at(-1)?.get("confirm")).toBe("import:1");
+    expect(submissions.at(-1)?.get("csrf")).toBe(snapshot.csrf);
+    if (attempt === 1) {
+      expect(retry.hidden).toBeFalse();
+      await retry.onclick();
+    }
+  }
+  expect(get("detail").open).toBeFalse();
+  expect(get("loop-list").querySelectorAll("input")[0].disabled).toBeTrue();
+  expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
+});
+
 test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {
   const { get, nodes } = await loopPanel();
   const sidebarButtons = nodes(get("loop-groups")).filter((n) => n.tagName === "BUTTON");

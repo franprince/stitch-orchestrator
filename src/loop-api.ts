@@ -35,6 +35,7 @@ export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
 export const terminal = new Set(["FAILED", "COMPLETED", "REFUSED", "SKIPPED", ...closed]);
 export type Board = {
   workspace: string;
+  readOnly?: boolean;
   etags?: Map<string, string>;
   goals: Goal[];
   waiting?: WaitingInsight[];
@@ -155,6 +156,7 @@ export class StitchLoops implements LoopAPI {
     private workspace: (repo: string) => string,
     private stopped: (repo: string) => boolean,
     private request: typeof fetch = fetch,
+    private imported: (repo: string) => string | undefined = () => undefined,
   ) {}
 
   private async call(repo: string, path: string, body?: Record<string, string>) {
@@ -188,24 +190,36 @@ export class StitchLoops implements LoopAPI {
     throw Error("Incomplete Stitch results");
   }
 
-  private async verify(repo: string, base: string) {
+  async workspaces() {
+    return this.list("*", "", "workspaces");
+  }
+
+  async workspaceBranch(repo: string, workspace: string) {
+    if (!valid(workspace)) throw new WrongProject();
+    const base = "workspaces/" + workspace;
     const ws = await this.call(repo, base + "?fields=" + masks.workspaces).catch((error) => {
       if (repo === ownRepo) this.ownWorkspace = "";
       throw error;
     });
-    if (
-      ws.name !== base ||
-      !matches(repo, ws) ||
-      ws.repositories[0].config?.baseBranch !== "develop"
-    ) {
+    if (ws.name !== base || !matches(repo, ws)) {
       if (repo === ownRepo) this.ownWorkspace = "";
       throw new WrongProject();
     }
+    const branch = ws.repositories[0].config?.baseBranch;
+    return typeof branch === "string" ? branch : "";
+  }
+
+  private async verify(repo: string, workspace: string, allowReadOnly = false) {
+    if ((await this.workspaceBranch(repo, workspace)) === "develop") return true;
+    if (allowReadOnly) return false;
+    if (repo === ownRepo) this.ownWorkspace = "";
+    throw new WrongProject();
   }
 
   async read(repo: string): Promise<Board> {
     const configured = this.workspace(repo);
-    let workspace = configured;
+    const imported = !configured && this.imported(repo);
+    let workspace = configured || imported || "";
     // The orchestrator can have a Loop workspace without being a worker target.
     if (!workspace && repo === ownRepo) {
       if (this.ownWorkspace) {
@@ -221,7 +235,7 @@ export class StitchLoops implements LoopAPI {
     if (!valid(workspace)) throw new WrongProject();
     const base = "workspaces/" + workspace;
     const [verifyRes, loopsRes, insightsRes, jobsRes] = await Promise.allSettled([
-      this.verify(repo, base),
+      this.verify(repo, workspace, !!imported),
       this.list(repo, base + "/", "goals"),
       (async () => {
         const insights = await this.list(repo, base + "/", "insights", 'state="ACTIVE"');
@@ -324,12 +338,20 @@ export class StitchLoops implements LoopAPI {
         });
       }
     }
-    return { workspace, goals, waiting, solutions, tasks, etags };
+    return {
+      workspace,
+      goals,
+      waiting,
+      solutions,
+      tasks,
+      etags,
+      ...(!verifyRes.value && { readOnly: true }),
+    };
   }
 
   async check(repo: string, board: Board, item: Solution) {
     const base = "workspaces/" + board.workspace;
-    await this.verify(repo, base);
+    await this.verify(repo, board.workspace);
     const [a, ...issues] = await Promise.all([
       this.call(repo, base + "/assessments/" + item.id + "?fields=" + masks.assessments),
       ...item.insights.map((k) =>
@@ -345,6 +367,7 @@ export class StitchLoops implements LoopAPI {
   }
 
   async dismiss(repo: string, board: Board, insight: string, reason: string) {
+    if (board.readOnly) throw new WrongProject();
     const etag = board.etags?.get(insight);
     if (!valid(insight) || !valid(board.workspace)) throw new WrongProject();
     const name = "workspaces/" + board.workspace + "/insights/" + insight;
@@ -356,6 +379,7 @@ export class StitchLoops implements LoopAPI {
   }
 
   async start(repo: string, board: Board, item: Solution) {
+    if (board.readOnly) throw new WrongProject();
     const base = "workspaces/" + board.workspace;
     // A resource name here returns HTTP 400. The API accepts the bare ID.
     const row = task(

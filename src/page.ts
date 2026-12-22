@@ -51,6 +51,7 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
       <h2>Loops por proyecto</h2>
       <p id="loop-capacity"></p>
       <p id="loop-metric"></p>
+      <button type="button" id="loop-import" class="btn" aria-haspopup="dialog" hidden>${icon("plus")}Importar apps</button>
     </div>
     <div id="loop-groups"></div>
     <select id="loop-select" aria-label="Loop"></select>
