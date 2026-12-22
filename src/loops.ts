@@ -60,6 +60,7 @@ type Settings = { limit: number; revision: number; manualRepos?: string[] };
 const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
+const ORDER_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -85,6 +86,12 @@ export class Loops {
   private manualRevision = 0;
   private syncCycle = 0;
   private activeOrdersStmt;
+  private allOrdersStmt;
+  private unseenOrdersStmt;
+  private pendingOrdersStmt;
+  private seenOrdersStmt;
+  private seenAssessmentsStmt;
+  private deleteOrderStmt;
   private dataVersionStmt;
   private totalChangesStmt;
   private cachedView?: { key: string; value: ReturnType<Loops["withAdvice"]> };
@@ -113,6 +120,11 @@ export class Loops {
       );
       CREATE INDEX IF NOT EXISTS idx_loop_orders_state_repo_workspace
         ON loop_orders(state, repo, workspace);
+      CREATE INDEX IF NOT EXISTS idx_loop_orders_unseen
+        ON loop_orders(repo, workspace, created)
+        WHERE state != 'SEEN';
+      CREATE INDEX IF NOT EXISTS idx_loop_orders_created
+        ON loop_orders(created);
     `);
     db.run("INSERT OR IGNORE INTO loop_settings VALUES(1,?)", [JSON.stringify(initial)]);
     this.activeOrdersStmt = db.query<
@@ -120,6 +132,24 @@ export class Loops {
       []
     >(
       "SELECT repo, workspace, assessment, state FROM loop_orders WHERE state IN ('PENDING', 'ACCEPTED', 'UNKNOWN')",
+    );
+    this.allOrdersStmt = db.query<Omit<Order, "item"> & { item: string }, []>(
+      "SELECT * FROM loop_orders ORDER BY created, rowid",
+    );
+    this.unseenOrdersStmt = db.query<Omit<Order, "item"> & { item: string }, [string, string]>(
+      "SELECT * FROM loop_orders WHERE repo=? AND workspace=? AND state != 'SEEN' ORDER BY created, rowid",
+    );
+    this.pendingOrdersStmt = db.query<Omit<Order, "item"> & { item: string }, [string, string]>(
+      "SELECT * FROM loop_orders WHERE state='PENDING' AND repo=? AND workspace=?",
+    );
+    this.seenOrdersStmt = db.query<{ assessment: string; item: string }, [string, string]>(
+      "SELECT assessment, item FROM loop_orders WHERE state='SEEN' AND repo=? AND workspace=?",
+    );
+    this.seenAssessmentsStmt = db.query<{ assessment: string }, [string, string]>(
+      "SELECT assessment FROM loop_orders WHERE state='SEEN' AND repo=? AND workspace=?",
+    );
+    this.deleteOrderStmt = db.query<void, [string, string]>(
+      "DELETE FROM loop_orders WHERE workspace=? AND assessment=?",
     );
     this.dataVersionStmt = db.query<{ data_version: number }, []>("PRAGMA data_version");
     this.totalChangesStmt = db.query<{ changes: number }, []>("SELECT total_changes() AS changes");
@@ -224,11 +254,14 @@ export class Loops {
     );
   }
 
-  private orders(repo: string, workspace: string): Order[] {
-    return this.db
-      .query<Omit<Order, "item"> & { item: string }, [string, string]>(
-        "SELECT * FROM loop_orders WHERE repo=? AND workspace=? ORDER BY created,rowid",
-      )
+  private unseenOrders(repo: string, workspace: string): Order[] {
+    return this.unseenOrdersStmt
+      .all(repo, workspace)
+      .map((o) => ({ ...o, item: JSON.parse(o.item) }));
+  }
+
+  private pendingOrders(repo: string, workspace: string): Order[] {
+    return this.pendingOrdersStmt
       .all(repo, workspace)
       .map((o) => ({ ...o, item: JSON.parse(o.item) }));
   }
@@ -328,12 +361,7 @@ export class Loops {
 
   private allOrders(): Map<string, Order[]> {
     const grouped = new Map<string, Order[]>();
-    const rows = this.db
-      .query<Omit<Order, "item"> & { item: string }, []>(
-        "SELECT * FROM loop_orders ORDER BY created,rowid",
-      )
-      .all();
-    for (const row of rows) {
+    for (const row of this.allOrdersStmt.all()) {
       const key = row.repo + "\0" + row.workspace;
       const list = grouped.get(key);
       const order: Order = { ...row, item: JSON.parse(row.item) };
@@ -354,31 +382,40 @@ export class Loops {
       const error = snapshot?.error;
       const ready = !!board && !paused && !error;
       const orders = board ? (grouped.get(repo + "\0" + board.workspace) ?? []) : [];
-      if (ready && !board.readOnly) {
-        for (const o of orders) if (o.state === "PENDING") pending.push(o);
+      const taskAssessments = new Set<string>();
+      for (const t of board?.tasks ?? []) {
+        if (t.assessment !== undefined) taskAssessments.add(t.assessment);
       }
-      const automatic = new Map(
-        orders.filter((o) => o.item.automatic).map((o) => [o.item.id, o.item.automatic]),
-      );
+      const automatic = new Map<string, string>();
+      const reservedAssessments = new Set<string>();
+      const reservedInsights = new Set<string>();
+      const localTasks: LoopTask[] = [];
+      const queuePending = ready && !board.readOnly;
+      for (const o of orders) {
+        if (queuePending && o.state === "PENDING") pending.push(o);
+        if (o.item.automatic) automatic.set(o.item.id, o.item.automatic);
+        if (o.state !== "SEEN" && !(o.state === "ACCEPTED" && taskAssessments.has(o.item.id))) {
+          localTasks.push(local(o));
+        }
+        if (o.state !== "SKIPPED" && o.state !== "CANCELLED" && o.state !== "REFUSED") {
+          reservedAssessments.add(o.item.id);
+          for (const id of o.item.insights) reservedInsights.add(id);
+        }
+      }
       const all = [
         ...(board?.tasks ?? []).map((t) =>
           t.assessment && automatic.has(t.assessment)
             ? { ...t, automatic: automatic.get(t.assessment) }
             : t,
         ),
-        ...orders
-          .filter(
-            (o) =>
-              o.state !== "SEEN" &&
-              !(o.state === "ACCEPTED" && board?.tasks.some((t) => t.assessment === o.item.id)),
-          )
-          .map(local),
+        ...localTasks,
       ];
-      const reserved = orders.filter((o) => !["SKIPPED", "CANCELLED", "REFUSED"].includes(o.state));
       const solutions =
-        board?.solutions.filter((s) => !reserved.some((o) => overlaps(o.item, s))) ?? [];
-      const waiting =
-        board?.waiting?.filter((i) => !reserved.some((o) => o.item.insights.includes(i.id))) ?? [];
+        board?.solutions.filter(
+          (s) =>
+            !reservedAssessments.has(s.id) && !s.insights.some((id) => reservedInsights.has(id)),
+        ) ?? [];
+      const waiting = board?.waiting?.filter((i) => !reservedInsights.has(i.id)) ?? [];
       return { repo, snapshot, board, paused, error, ready, all, solutions, waiting };
     });
     let statusFor: ReturnType<Loops["taskStatus"]> | undefined;
@@ -583,6 +620,8 @@ export class Loops {
   }
 
   private runChange(form: URLSearchParams, withBoard: boolean) {
+    const action = form.get("action");
+    const expectedRevision = form.get("revision");
     let archivedState:
       | {
           inventory: Omit<ReturnType<Loops["snapshot"]>, "pending">;
@@ -590,37 +629,87 @@ export class Loops {
           now: number;
         }
       | undefined;
-    const result = this.db
-      .transaction(() => {
-        const action = form.get("action");
-        const isArchiveAction = action === "archive" || action === "restore";
-        const now = isArchiveAction ? Date.now() : 0;
-        const github = isArchiveAction ? this.githubFreshness(now) : undefined;
-        const snap = this.snapshot(isArchiveAction, now, github?.fresh);
-        const { projects, revision } = snap;
-        if (form.get("revision") !== String(revision)) return "stale";
-        if (isArchiveAction) {
-          const keys = form.getAll("pick");
-          if (
-            !keys.length ||
-            keys.length > 50 ||
-            form.get("confirm") !== action + ":" + keys.length ||
-            new Set(keys).size !== keys.length
-          )
-            return "invalid";
-          const allowed = new Set(
-            projects
-              .flatMap((p) => p.tasks)
-              .filter((t) => t.archived === (action === "restore"))
-              .map((t) => t.archiveKey),
-          );
-          if (!keys.every((key) => allowed.has(key))) return "stale";
-          for (const key of keys) {
-            if (action === "archive")
-              this.db.run("INSERT INTO loop_archive VALUES(?,?)", [key, Date.now()]);
-            else this.db.run("DELETE FROM loop_archive WHERE key=?", [key]);
+    let result:
+      | "stale"
+      | "invalid"
+      | "archived"
+      | "restored"
+      | "saved"
+      | "cancelled"
+      | "retried"
+      | "queued";
+
+    if (action === "settings") {
+      result = this.db
+        .transaction(() => {
+          const { revision } = this.settings();
+          if (expectedRevision !== String(revision)) return "stale";
+          const raw = form.get("limit") ?? "";
+          if (!validLoopLimit(raw) || form.get("confirm") !== "settings") return "invalid";
+          this.saveLimit(Number(raw), revision);
+          return "saved";
+        })
+        .immediate();
+    } else if (action === "cancel") {
+      result = this.db
+        .transaction(() => {
+          const { revision } = this.settings();
+          if (expectedRevision !== String(revision)) return "stale";
+          const key = form.get("confirm");
+          for (const repo of this.repos) {
+            const board = this.boards.get(repo)?.board;
+            if (!board) continue;
+            const order = this.pendingOrders(repo, board.workspace).find((o) => o.item.key === key);
+            if (!order) continue;
+            this.move(order, "CANCELLED");
+            return "cancelled";
           }
-          if (withBoard) {
+          return "stale";
+        })
+        .immediate();
+    } else if (expectedRevision !== String(this.settings().revision)) {
+      result = "stale";
+    } else if (action === "archive" || action === "restore") {
+      const keys = form.getAll("pick");
+      if (
+        !keys.length ||
+        keys.length > 50 ||
+        form.get("confirm") !== action + ":" + keys.length ||
+        new Set(keys).size !== keys.length
+      ) {
+        result = "invalid";
+      } else {
+        const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
+        const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+        const now = Date.now();
+        const github = this.githubFreshness(now);
+        const snap = this.snapshot(true, now, github.fresh);
+        const allowed = new Set(
+          snap.projects
+            .flatMap((p) => p.tasks)
+            .filter((t) => t.archived === (action === "restore"))
+            .map((t) => t.archiveKey),
+        );
+        if (expectedRevision !== String(snap.revision) || !keys.every((key) => allowed.has(key))) {
+          result = "stale";
+        } else {
+          result = this.db
+            .transaction(() => {
+              if (
+                this.settings().revision !== snap.revision ||
+                (this.dataVersionStmt.get()?.data_version ?? 0) !== dataVersion ||
+                (this.totalChangesStmt.get()?.changes ?? 0) !== totalChanges
+              )
+                return "stale";
+              for (const key of keys) {
+                if (action === "archive")
+                  this.db.run("INSERT INTO loop_archive VALUES(?,?)", [key, Date.now()]);
+                else this.db.run("DELETE FROM loop_archive WHERE key=?", [key]);
+              }
+              return action === "archive" ? "archived" : "restored";
+            })
+            .immediate();
+          if (withBoard && result !== "stale") {
             const toggled = new Set(keys);
             const nextArchived = action === "archive";
             const { pending: _, ...rest } = snap;
@@ -636,68 +725,108 @@ export class Loops {
                   ),
                 })),
               },
-              github: github!,
+              github,
               now,
             };
           }
-          return action === "archive" ? "archived" : "restored";
         }
-        if (action === "settings") {
-          const raw = form.get("limit") ?? "";
-          if (!validLoopLimit(raw) || form.get("confirm") !== "settings") return "invalid";
-          this.saveLimit(Number(raw), revision);
-          return "saved";
-        }
-        if (action === "cancel") {
-          const key = form.get("confirm");
-          for (const p of projects) {
-            const board = this.boards.get(p.repo)?.board;
-            if (!board) continue;
-            const order = this.orders(p.repo, board.workspace).find(
-              (o) => o.item.key === key && o.state === "PENDING",
-            );
-            if (!order) continue;
-            this.move(order, "CANCELLED");
-            return "cancelled";
-          }
-          return "stale";
-        }
-        if (action === "retry") {
-          const key = form.get("pick") ?? "";
-          if (!key || form.get("confirm") !== "retry:" + key) return "invalid";
-          if (!this.decisions) return "stale";
-          const p = projects.find(
-            (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
-          );
-          const item = p?.solutions.find((s) => s.key === key);
-          const board = p ? this.boards.get(p.repo)?.board : undefined;
-          if (!p || !item || !board || !snap.automation[p.repo]?.enabled) return "stale";
+      }
+    } else if (action === "retry") {
+      const key = form.get("pick") ?? "";
+      if (!key || form.get("confirm") !== "retry:" + key) {
+        result = "invalid";
+      } else if (!this.decisions) {
+        result = "stale";
+      } else {
+        const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
+        const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+        const snap = this.snapshot(false);
+        const p = snap.projects.find(
+          (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
+        );
+        const item = p?.solutions.find((s) => s.key === key);
+        const board = p ? this.boards.get(p.repo)?.board : undefined;
+        if (
+          expectedRevision !== String(snap.revision) ||
+          !p ||
+          !item ||
+          !board ||
+          !snap.automation[p.repo]?.enabled
+        ) {
+          result = "stale";
+        } else {
           const group = item.insights.join("/");
           const optionKeys = p.solutions
             .filter((s) => s.insights.join("/") === group)
             .map((s) => s.key);
-          return this.decisions.retry(p.repo, board.workspace, optionKeys) ? "retried" : "stale";
+          result = this.db
+            .transaction(() => {
+              if (
+                this.settings().revision !== snap.revision ||
+                (this.dataVersionStmt.get()?.data_version ?? 0) !== dataVersion ||
+                (this.totalChangesStmt.get()?.changes ?? 0) !== totalChanges
+              )
+                return "stale";
+              return this.decisions!.retry(p.repo, board.workspace, optionKeys)
+                ? "retried"
+                : "stale";
+            })
+            .immediate();
         }
-        const picks = form.getAll("pick");
-        if (
-          action !== "start" ||
-          !picks.length ||
-          picks.length > 50 ||
-          form.get("confirm") !== String(picks.length)
-        )
-          return "invalid";
-        const selected: { repo: string; item: Solution }[] = [];
-        for (const key of picks) {
-          const p = projects.find((p) => p.ready && p.solutions.some((s) => s.key === key));
-          const item = p?.solutions.find((s) => s.key === key);
-          if (!p || p.readOnly || !item) return "stale";
-          if (selected.some((x) => x.repo === p.repo && overlaps(x.item, item))) return "invalid";
-          selected.push({ repo: p.repo, item });
+      }
+    } else {
+      const picks = form.getAll("pick");
+      if (
+        action !== "start" ||
+        !picks.length ||
+        picks.length > 50 ||
+        form.get("confirm") !== String(picks.length)
+      ) {
+        result = "invalid";
+      } else {
+        const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
+        const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+        const snap = this.snapshot(false);
+        if (expectedRevision !== String(snap.revision)) {
+          result = "stale";
+        } else {
+          const selected: { repo: string; item: Solution }[] = [];
+          let validation: "ok" | "stale" | "invalid" = "ok";
+          for (const key of picks) {
+            const p = snap.projects.find(
+              (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
+            );
+            const item = p?.solutions.find((s) => s.key === key);
+            if (!p || p.readOnly || !item) {
+              validation = "stale";
+              break;
+            }
+            if (selected.some((x) => x.repo === p.repo && overlaps(x.item, item))) {
+              validation = "invalid";
+              break;
+            }
+            selected.push({ repo: p.repo, item });
+          }
+          if (validation !== "ok") {
+            result = validation;
+          } else {
+            result = this.db
+              .transaction(() => {
+                if (
+                  this.settings().revision !== snap.revision ||
+                  (this.dataVersionStmt.get()?.data_version ?? 0) !== dataVersion ||
+                  (this.totalChangesStmt.get()?.changes ?? 0) !== totalChanges
+                )
+                  return "stale";
+                for (const { repo, item } of selected) this.reserve(repo, item);
+                return "queued";
+              })
+              .immediate();
+          }
         }
-        for (const { repo, item } of selected) this.reserve(repo, item);
-        return "queued";
-      })
-      .immediate();
+      }
+    }
+
     if (result === "queued" || result === "cancelled") this.manualRevision++;
     if (result === "queued" || result === "saved" || result === "retried") this.wake();
     if (!withBoard || result === "invalid" || result === "stale") return { result };
@@ -745,16 +874,59 @@ export class Loops {
     try {
       const board = await this.api.read(repo);
       if (this.stopped(repo)) return;
-      for (const order of this.orders(repo, board.workspace)) {
-        if (order.state === "SEEN") continue;
-        const found = board.tasks.find((t) => t.assessment === order.item.id);
-        if (found) this.move(order, busy(found) ? "ACCEPTED" : "SEEN");
-        else if (
-          order.state === "PENDING" &&
-          !board.solutions.some((s) => s.key === order.item.key)
-        )
-          this.move(order, "SKIPPED");
+      const now = Date.now();
+      const cutoff = now - ORDER_RETENTION_MS;
+      const tasksByAssessment = new Map<string, LoopTask>();
+      for (const t of board.tasks) {
+        if (t.assessment && !tasksByAssessment.has(t.assessment)) {
+          tasksByAssessment.set(t.assessment, t);
+        }
       }
+      const solutionKeys = new Set<string>();
+      const solutionAssessments = new Set<string>();
+      const liveInsights = new Set<string>();
+      for (const s of board.solutions) {
+        solutionKeys.add(s.key);
+        solutionAssessments.add(s.id);
+        for (const id of s.insights) liveInsights.add(id);
+      }
+      for (const w of board.waiting ?? []) {
+        liveInsights.add(w.id);
+      }
+      this.db.transaction(() => {
+        for (const order of this.unseenOrders(repo, board.workspace)) {
+          const found = tasksByAssessment.get(order.item.id);
+          if (found) {
+            this.move(order, busy(found) ? "ACCEPTED" : "SEEN");
+          } else if (order.state === "PENDING" && !solutionKeys.has(order.item.key)) {
+            this.move(order, "SKIPPED");
+          } else if (
+            (order.state === "SKIPPED" ||
+              order.state === "CANCELLED" ||
+              order.state === "REFUSED") &&
+            order.created < cutoff &&
+            !solutionKeys.has(order.item.key) &&
+            !solutionAssessments.has(order.item.id) &&
+            !order.item.insights.some((id) => liveInsights.has(id))
+          ) {
+            this.deleteOrderStmt.run(board.workspace, order.item.id);
+          }
+        }
+        if (liveInsights.size === 0) {
+          for (const row of this.seenAssessmentsStmt.all(repo, board.workspace)) {
+            if (!tasksByAssessment.has(row.assessment) && !solutionAssessments.has(row.assessment))
+              this.deleteOrderStmt.run(board.workspace, row.assessment);
+          }
+        } else {
+          for (const row of this.seenOrdersStmt.all(repo, board.workspace)) {
+            if (tasksByAssessment.has(row.assessment) || solutionAssessments.has(row.assessment))
+              continue;
+            const parsed = JSON.parse(row.item) as Order["item"];
+            if (!parsed.insights.some((id) => liveInsights.has(id)))
+              this.deleteOrderStmt.run(board.workspace, row.assessment);
+          }
+        }
+      })();
       const repoDismissalErrors = this.dismissalErrors.get(repo);
       if (repoDismissalErrors) {
         const activeInsights = new Set(board.solutions.flatMap((s) => s.insights));
@@ -764,7 +936,7 @@ export class Loops {
         }
         if (!repoDismissalErrors.size) this.dismissalErrors.delete(repo);
       }
-      this.boards.set(repo, { board, at: Date.now() });
+      this.boards.set(repo, { board, at: now });
       this.syncRevision++;
       if (
         !previous ||
