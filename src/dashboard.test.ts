@@ -8,6 +8,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
 import { classify, summarize } from "./metrics";
@@ -2673,6 +2674,10 @@ function createPanelHarness(
       resetFilters,
       mode,
       showStatus,
+      healthDetail,
+      confirmMerge,
+      confirmReview,
+      resolutionDialog,
       fetchDashboard,
       fetchDetail,
       batchDetail,
@@ -14637,4 +14642,238 @@ test("Por revisar renders distinct PR status badges, Ver PR actions, stale-sync 
   get("loop-tabs").children[3].click();
   expect(banner.hidden).toBeTrue();
   expect(get("loop-count").textContent).toBe("0 tareas");
+});
+
+test("/dashboard/data includes live githubRetryAt and invalidates ETag without stateVersion changes", async () => {
+  const previousToken = process.env.GITHUB_TOKEN;
+  try {
+    process.env.GITHUB_TOKEN = "dashboard-data-rate-limit-" + Date.now();
+    const q = new Queue();
+    const worker = new Worker(q);
+    const panel = new Dashboard(
+      worker,
+      new Releases(q.db),
+      [repo],
+      [],
+      new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+    );
+    const sid = "a".repeat(64);
+    const session = { csrf: "csrf-live-limit", expires: Date.now() + 60_000 };
+    panel.sessions.set(sid, session);
+    const getData = (etag?: string) =>
+      panel.handle(
+        new Request(origin + "/dashboard/data", {
+          headers: {
+            cookie: "__Host-stitch=" + sid,
+            ...(etag ? { "If-None-Match": etag } : {}),
+          },
+        }),
+      );
+
+    const initial = await getData();
+    expect(initial.status).toBe(200);
+    const initialBody = await initial.json();
+    expect(initialBody.githubRetryAt).toBe(0);
+    const etag0 = initial.headers.get("etag")!;
+    expect(etag0).toBeTruthy();
+
+    // Unchanged state returns 304.
+    expect((await getData(etag0)).status).toBe(304);
+
+    // Trigger REST 429 lockout without changing any SQLite/stateVersion state.
+    const resetSec = Math.floor(Date.now() / 1000) + 900;
+    const api = orchestratorReviewAPI(
+      1,
+      (async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+        })) as unknown as typeof fetch,
+    );
+    await api("pulls/1").catch(() => {});
+    const expectedRetryAt = githubRetryAt();
+    expect(expectedRetryAt).toBeGreaterThan(Date.now());
+
+    // Same ETag must now return 200 with live githubRetryAt.
+    const during = await getData(etag0);
+    expect(during.status).toBe(200);
+    const duringBody = await during.json();
+    expect(duringBody.githubRetryAt).toBe(expectedRetryAt);
+    const etag1 = during.headers.get("etag")!;
+    expect(etag1).not.toBe(etag0);
+
+    // Clear lockout by rotating token; next refresh returns 200 with githubRetryAt: 0.
+    process.env.GITHUB_TOKEN = "dashboard-data-rate-limit-cleared-" + Date.now();
+    expect(githubRetryAt()).toBe(0);
+    const after = await getData(etag1);
+    expect(after.status).toBe(200);
+    expect((await after.json()).githubRetryAt).toBe(0);
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
+  }
+});
+
+test("GitHub REST lockout updates header worker pill, Service Status Estado tab, and PR action modals", async () => {
+  // 2099-12-22T02:45:00.000Z is 23:45 in America/Argentina/Buenos_Aires (UTC-3).
+  const retryAt = Date.parse("2099-12-22T02:45:00.000Z");
+  const q = new Queue();
+  const realQuota = new Worker(q).budget([repo]);
+  const snap = sampleSnapshot({
+    prRepos: [repo, ownRepo],
+    repos: [repo, ownRepo],
+    githubRetryAt: retryAt,
+    quota: { ...realQuota, used: realQuota.limit, remaining: 0 },
+    stamps: [
+      { repo, stamp: new Date(Date.now() - 120_000).toISOString() },
+      { repo: ownRepo, stamp: new Date(Date.now() - 120_000).toISOString() },
+    ],
+    sync: [
+      { repo, state: "ok", stamp: new Date(Date.now() - 120_000).toISOString(), error: null },
+      {
+        repo: ownRepo,
+        state: "ok",
+        stamp: new Date(Date.now() - 120_000).toISOString(),
+        error: null,
+      },
+    ],
+  });
+  const postResponse: Record<string, unknown> = {
+    result: "rate_limited",
+    retryAt,
+    csrf: snap.csrf,
+  };
+  const h = createPanelHarness(snap, {
+    fetchImpl: async (url, init) => {
+      if (init?.method === "POST") {
+        return Response.json(postResponse);
+      }
+      if (url === "/dashboard/data") {
+        return Response.json({ ...snap, githubRetryAt: 0 });
+      }
+      return Response.json({ items: [], total: 0, page: 0, pages: 1, pageSize: 10 });
+    },
+  });
+  const get = (id: string) => h.elements.get(id);
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    const own = typeof node.textContent === "string" ? node.textContent : "";
+    const kids = Array.isArray(node.children) ? node.children.map(textOf).join(" ") : "";
+    return (own + " " + kids).trim();
+  };
+  const findAll = (node: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!node || typeof node === "string") return out;
+    if (pred(node)) out.push(node);
+    for (const child of node.children || []) findAll(child, pred, out);
+    return out;
+  };
+
+  // 1. Header worker pill shows amber "Límite de GitHub".
+  expect(get("worker-label").textContent).toBe("Límite de GitHub");
+  expect(get("worker").classList.contains("limited")).toBeTrue();
+  expect(get("worker").classList.contains("offline")).toBeFalse();
+
+  // 2. Service Status selects "Estado" by default even when quota remaining === 0,
+  //    renders amber tab dot, REST lockout callout with Buenos Aires reset time, and keeps green GraphQL sync rows.
+  h.api.healthDetail();
+  const detailContent = get("detail-content");
+  const statusTab = findAll(detailContent, (n) => n.id === "service-tab-status")[0];
+  expect(statusTab.getAttribute("aria-selected")).toBe("true");
+  expect(findAll(statusTab, (n) => n.className === "tab-dot")).toHaveLength(1);
+  const callout = findAll(detailContent, (n) => n.className === "github-limit-callout")[0];
+  expect(callout).toBeDefined();
+  const calloutText = textOf(callout);
+  expect(calloutText).toContain("23:45");
+  expect(calloutText).toContain("GraphQL");
+  const syncItems = findAll(detailContent, (n) => String(n.className || "").includes("sync-item"));
+  expect(syncItems.length).toBeGreaterThanOrEqual(2);
+  expect(syncItems.every((item) => String(item.className).includes("green"))).toBeTrue();
+
+  // 3. confirmMerge shows inline lockout callout and renders rate_limited reset time on submit.
+  const mergeRow = {
+    repo: ownRepo,
+    num: 12,
+    sha: "a".repeat(40),
+    title: "Test PR",
+    base: "develop",
+    codexReview: "CLEAN",
+    canMerge: true,
+  };
+  h.api.confirmMerge(mergeRow);
+  expect(textOf(detailContent)).toContain("23:45");
+  const mergeBtn = findAll(
+    detailContent,
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Confirmar merge",
+  )[0];
+  await mergeBtn.onclick();
+  expect(textOf(detailContent)).toContain("23:45");
+  expect(textOf(detailContent)).not.toContain("reglas de la rama");
+  expect(textOf(detailContent)).not.toContain("No se pudo verificar");
+
+  // 4. confirmReview (Codex) shows inline lockout callout and renders rate_limited reset time on submit.
+  const codexRow = {
+    repo: ownRepo,
+    num: 13,
+    sha: "b".repeat(40),
+    title: "Codex PR",
+    base: "develop",
+    state: "OPEN",
+    reviewAction: { kind: "codex", status: "ready" },
+  };
+  h.api.confirmReview(codexRow);
+  expect(textOf(detailContent)).toContain("23:45");
+  const codexBtn = findAll(
+    detailContent,
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Pedir revisión",
+  )[0];
+  await codexBtn.onclick();
+  expect(textOf(detailContent)).toContain("23:45");
+  expect(textOf(detailContent)).not.toContain("rechazó el comentario");
+
+  // 5. confirmReview (queued local review) shows non-blocking note and keeps submit enabled.
+  const queuedRow = {
+    repo,
+    num: 14,
+    sha: "c".repeat(40),
+    title: "Queued PR",
+    base: "develop",
+    state: "OPEN",
+    reviewAction: { status: "ready" },
+  };
+  h.api.confirmReview(queuedRow);
+  expect(textOf(detailContent)).toContain("esperará el reinicio de cuota a las 23:45");
+  const queueBtn = findAll(
+    detailContent,
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Encolar revisión",
+  )[0];
+  expect(queueBtn.disabled).toBeFalse();
+
+  // 6. resolutionDialog (discard) shows inline lockout callout and keeps modal open with reset time on rate_limited.
+  const discardRow = {
+    repo,
+    num: 15,
+    sha: "d".repeat(40),
+    title: "Blocked PR",
+    resolution: { status: "blocked", batch: "b1", astra: "", stopped: false },
+  };
+  h.api.resolutionDialog(discardRow, "discard");
+  expect(textOf(detailContent)).toContain("23:45");
+  const discardBtn = findAll(
+    detailContent,
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cerrar PR en GitHub",
+  )[0];
+  await discardBtn.onclick();
+  expect(get("detail").open).toBeTrue();
+  expect(textOf(detailContent)).toContain("23:45");
+  expect(textOf(detailContent)).toContain("no se cerró ni pasó a observación");
+  expect(textOf(detailContent)).not.toContain("Cierre sin confirmar");
+
+  // 7. When lockout expires (githubRetryAt: 0), next refresh clears amber "Límite de GitHub".
+  get("detail").close();
+  snap.quota.used = 1;
+  snap.quota.remaining = 5;
+  await h.api.refresh();
+  expect(get("worker-label").textContent).toBe("Worker activo");
+  expect(get("worker").classList.contains("limited")).toBeFalse();
 });

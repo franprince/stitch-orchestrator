@@ -5,6 +5,7 @@ import {
   type API,
   GitHubError,
   isGitHubRefusal,
+  githubRetryAt,
   mergeOrchestratorPR,
   orchestratorReviewAPI,
   refreshOrchestratorPR,
@@ -175,6 +176,7 @@ export class OrchestratorReviews {
     action: "review" | "merge",
     automatic?: AutomaticMerge,
   ) {
+    if (githubRetryAt()) return "rate_limited";
     try {
       const feedback = await githubFeedback(api, { pr: num, head_sha: sha });
       const expected = action === "merge" ? "ok" : undefined;
@@ -196,13 +198,16 @@ export class OrchestratorReviews {
         return "blocked";
       if (automatic && (await api("branches/develop")).commit.sha !== automatic.base)
         return "stale";
-    } catch {
+    } catch (e) {
+      if ((e instanceof GitHubError && e.status === 429) || githubRetryAt()) return "rate_limited";
       return "unavailable";
     }
   }
 
   async merge(num: number, sha: string, authorized: () => boolean, automatic?: AutomaticMerge) {
     if (this.merging.has(num) || this.paused() || !authorized()) return { result: "stale" };
+    const limited = githubRetryAt();
+    if (limited) return { result: "rate_limited", retryAt: limited };
     this.merging.add(num);
     let reserved = false;
     try {
@@ -210,8 +215,11 @@ export class OrchestratorReviews {
       if (automatic && !(await orchestratorCI(api, num, sha, automatic.base, automatic.branch)))
         return { result: "blocked" };
       const error = await this.check(api, num, sha, "merge", automatic);
+      if (error === "rate_limited") return { result: "rate_limited", retryAt: githubRetryAt() };
       if (error) return { result: error };
       if (!authorized() || this.paused()) return { result: "stale" };
+      const retryAt = githubRetryAt();
+      if (retryAt) return { result: "rate_limited", retryAt };
       if (
         !this.db.run("INSERT OR IGNORE INTO orchestrator_merges VALUES(?,?,'unknown')", [num, sha])
           .changes
@@ -233,6 +241,7 @@ export class OrchestratorReviews {
       if (e instanceof GitHubError) {
         if (reserved && isGitHubRefusal(e, [405, 409]))
           this.db.run("DELETE FROM orchestrator_merges WHERE num=? AND sha=?", [num, sha]);
+        if (e.status === 429) return { result: "rate_limited", retryAt: githubRetryAt() };
         if (e.status === 409) return { result: "stale" };
         if (e.status === 405) return { result: "blocked" };
         if (isGitHubRefusal(e)) return { result: "refused" };
@@ -375,10 +384,15 @@ export class OrchestratorReviews {
   }
 
   async send(num: number, sha: string, authorized: () => boolean) {
+    const limited = githubRetryAt();
+    if (limited) return { result: "rate_limited", retryAt: limited };
     const api = this.controls.guard(ownRepo, this.client(num));
     const error = await this.check(api, num, sha, "review");
+    if (error === "rate_limited") return { result: "rate_limited", retryAt: githubRetryAt() };
     if (error) return { result: error };
     if (!authorized() || this.paused()) return { result: "stale" };
+    const retryAt = githubRetryAt();
+    if (retryAt) return { result: "rate_limited", retryAt };
     const claim = this.db.run(
       "INSERT OR IGNORE INTO orchestrator_reviews(num,sha,requested) VALUES(?,?,?)",
       [num, sha, Date.now()],
@@ -396,6 +410,7 @@ export class OrchestratorReviews {
       // Only a definitive refusal is safe to retry by hand.
       if (isGitHubRefusal(e)) {
         this.db.run("DELETE FROM orchestrator_reviews WHERE num=? AND sha=?", [num, sha]);
+        if (e.status === 429) return { result: "rate_limited", retryAt: githubRetryAt() };
         return { result: "refused" };
       }
       return { result: "unknown" };

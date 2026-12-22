@@ -812,7 +812,7 @@ export class Dashboard {
       base = this.computeBaseSnapshot(version);
       this.cachedSnapshot = { version, base };
     }
-    return { ...base, csrf };
+    return { ...base, githubRetryAt: githubRetryAt(), csrf };
   }
   listBatches(params: URLSearchParams) {
     const { rows, batches, stopped, byPR, latest } = this.loadState();
@@ -922,7 +922,7 @@ export class Dashboard {
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
         const version = this.stateVersion();
-        const etag = weakEtag(path, version, session.csrf);
+        const etag = weakEtag(path, version, String(githubRetryAt()), session.csrf);
         return conditionalJson(etag, () => this.snapshot(session.csrf));
       }
       const data = this.snapshot(session.csrf);
@@ -1034,14 +1034,16 @@ export class Dashboard {
       });
     }
     if (path === "/dashboard/review" || path === "/dashboard/resolve") {
-      const result =
+      const outcome =
         path === "/dashboard/review"
           ? this.requestReview(form)
           : await this.resolveBlock(form, authorized);
-      return actionResponse(session, headers, result, {
-        rotate: true,
+      const response = typeof outcome === "string" ? { result: outcome } : outcome;
+      return actionResponse(session, headers, response.result, {
+        rotate: response.result !== "rate_limited",
+        body: () => response,
         onSuccess: () => {
-          if (result === "queued" || result === "resumed") this.wake();
+          if (response.result === "queued" || response.result === "resumed") this.wake();
         },
       });
     }

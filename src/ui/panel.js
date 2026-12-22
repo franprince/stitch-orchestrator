@@ -67,7 +67,62 @@ const localDate = new Intl.DateTimeFormat("es-AR", {
   dateStyle: "medium",
   timeStyle: "short",
 });
+const localTime = new Intl.DateTimeFormat("es-AR", {
+  timeZone,
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
 const date = (stamp) => (stamp ? localDate.format(new Date(stamp)) : "Sin registro");
+const timeOfDay = (stamp) => (stamp ? localTime.format(new Date(stamp)) : "");
+function githubRestRetryAt() {
+  return data.githubRetryAt > Date.now() ? data.githubRetryAt : 0;
+}
+function syncGithubRetryAt(retryAt) {
+  if (typeof retryAt === "number" && retryAt > (data.githubRetryAt || 0)) {
+    data.githubRetryAt = retryAt;
+    showStatus();
+  }
+}
+function githubRateLimitMessage(retryAt, detail) {
+  const effective = retryAt > 0 ? retryAt : githubRestRetryAt();
+  const until = effective > 0 ? "hasta las " + timeOfDay(effective) : "temporalmente";
+  return (
+    "GitHub limitó las consultas REST " +
+    until +
+    ". " +
+    (detail ? detail + " " : "") +
+    "Intentá de nuevo tras el reinicio."
+  );
+}
+function githubRestCallout(retryAt, bodyText) {
+  const box = div(
+    "github-limit-callout",
+    el(
+      "p",
+      "github-limit-title",
+      "Límite de consultas REST de GitHub activo hasta las " + timeOfDay(retryAt),
+    ),
+    el(
+      "p",
+      "github-limit-body",
+      bodyText ||
+        "La sincronización GraphQL sigue activa, pero las revisiones automáticas y las acciones manuales de PR (merge, Codex y descarte) esperan el reinicio.",
+    ),
+  );
+  box.setAttribute("role", "status");
+  box.title = date(retryAt) + " · Buenos Aires";
+  return box;
+}
+function githubRestQueuedNote(retryAt) {
+  return el(
+    "p",
+    "orange",
+    "Podés encolar la acción ahora, pero la ejecución con GitHub REST esperará el reinicio de cuota a las " +
+      timeOfDay(retryAt) +
+      ".",
+  );
+}
 function ago(stamp) {
   const minutes = Math.max(0, Math.floor((Date.now() - new Date(stamp).getTime()) / 60000));
   if (minutes < 1) return "ahora";
@@ -2371,8 +2426,15 @@ function confirmMerge(r) {
           notifyDetached(errors.stale);
           return;
         }
-        const { result, commit } = res.data;
+        const { result, commit, retryAt } = res.data;
         if (result !== "merged") {
+          if (result === "rate_limited") {
+            syncGithubRetryAt(retryAt);
+            const message = githubRateLimitMessage(retryAt, "No se envió el merge.");
+            mutation.setError(message, { recoverable: true });
+            notifyDetached(message);
+            return;
+          }
           const message = errors[result] || errors.unknown;
           if (result === "unavailable") {
             mutation.setError(message, { recoverable: true });
@@ -2417,6 +2479,7 @@ function confirmMerge(r) {
     closeButton: cancel,
     submitButton: submit,
   });
+  const retryAt = githubRestRetryAt();
   showDetail(
     "Mergear en develop",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
@@ -2425,6 +2488,14 @@ function confirmMerge(r) {
       ["Codex", codexStates[r.codexReview]],
       ["Destino", r.base],
     ),
+    ...(retryAt > 0
+      ? [
+          githubRestCallout(
+            retryAt,
+            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+          ),
+        ]
+      : []),
     el(
       "p",
       "",
@@ -2483,7 +2554,14 @@ function confirmReview(r) {
           notifyDetached(message);
           return;
         }
-        const { csrf, result, commentId } = res.data;
+        const { csrf, result, commentId, retryAt } = res.data;
+        if (result === "rate_limited") {
+          syncGithubRetryAt(retryAt);
+          const message = githubRateLimitMessage(retryAt, "No se publicó ningún comentario.");
+          mutation.setError(message, { recoverable: true });
+          notifyDetached(message);
+          return;
+        }
         if (result === "refused" || result === "unavailable") {
           const message =
             result === "refused"
@@ -2534,10 +2612,19 @@ function confirmReview(r) {
     closeButton: cancel,
     submitButton: send,
   });
+  const retryAt = githubRestRetryAt();
   showDetail(
     codex ? "Revisión de Codex sin merge" : "Nueva revisión",
     link(r.repo, r.num, pr + " · " + r.title, icon("external")),
     fields(["Estado", badge(prState(r))], ["Commit", r.sha.slice(0, 7)], ["Destino", r.base]),
+    ...(retryAt > 0 && codex
+      ? [
+          githubRestCallout(
+            retryAt,
+            "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+          ),
+        ]
+      : []),
     ...(r.reviewAction.previous
       ? [
           el(
@@ -2555,6 +2642,7 @@ function confirmReview(r) {
         ? "Stitch verificará el commit y publicará @codex review en este PR de GitHub. La revisión consume cupo de Codex. El PR seguirá abierto y el merge será manual."
         : "Stitch dará prioridad a este commit y podrá agruparlo con PRs compatibles. Cada lote consume una sesión. Si pasa los controles y el CI, Stitch lo integrará en develop.",
     ),
+    ...(retryAt > 0 && !codex ? [githubRestQueuedNote(retryAt)] : []),
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)
       ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")]
       : []),
@@ -3552,9 +3640,13 @@ function healthDetail(options = {}) {
       : [];
   const onboarding = onboardingEntries();
   const hasSyncError = (data.sync || []).some((s) => !stopped(s.repo) && s.state === "error");
-  const alert = onboarding.some(([, info]) => info.error);
+  const retryAt = githubRestRetryAt();
+  const alert = onboarding.some(([, info]) => info.error) || retryAt > 0;
+  const workerLabel = $("worker-label").textContent;
+  const workerValue =
+    retryAt > 0 && workerLabel === "Límite de GitHub" ? span("orange", workerLabel) : workerLabel;
   const statusPanel = [
-    fields(["Worker", $("worker-label").textContent], ["Último ciclo", date(data.worker.updated)]),
+    fields(["Worker", workerValue], ["Último ciclo", date(data.worker.updated)]),
     ...(data.selectors?.length
       ? [
           div(
@@ -3583,6 +3675,7 @@ function healthDetail(options = {}) {
         ]
       : []),
     el("h3", "", "Sincronización con GitHub"),
+    ...(retryAt > 0 ? [githubRestCallout(retryAt)] : []),
     syncStatusList(),
     el(
       "p",
@@ -3627,7 +3720,7 @@ function healthDetail(options = {}) {
       ? tab
       : activeTab && tabs.some((entry) => entry.id === activeTab)
         ? activeTab
-        : !data.worker.healthy || hasSyncError
+        : !data.worker.healthy || hasSyncError || retryAt > 0
           ? "status"
           : data.stopped?.length || data.quota?.paused
             ? "pause"
@@ -3662,7 +3755,7 @@ function healthDetail(options = {}) {
     btn.setAttribute("aria-controls", "service-panel-" + entry.id);
     if (entry.alert) {
       const dot = span("tab-dot");
-      dot.setAttribute("aria-label", "Alerta de alta");
+      dot.setAttribute("aria-label", retryAt > 0 ? "Alerta activa" : "Alerta de alta");
       btn.append(dot);
     }
     btn.onclick = () => selectTab(entry.id);
@@ -3736,6 +3829,8 @@ function showStatus(repos = visibleRepos()) {
   ].join("\n");
   const { healthy, state, updated } = data.worker;
   const onboardingAlert = hasOnboardingAlert();
+  const retryAt = githubRestRetryAt();
+  const githubLimited = retryAt > 0;
   $("worker-label").textContent =
     state === "unconfigured"
       ? "Sin configuración"
@@ -3749,21 +3844,27 @@ function showStatus(repos = visibleRepos()) {
             ? "Pausa parcial"
             : data.quota?.paused
               ? "Revisiones en pausa"
-              : data.quota?.remaining === 0
-                ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
-                : onboardingAlert
-                  ? "Alerta de alta"
-                  : "Worker activo";
+              : githubLimited
+                ? "Límite de GitHub"
+                : data.quota?.remaining === 0
+                  ? "Sin cupo · " + data.quota.used + "/" + data.quota.limit
+                  : onboardingAlert
+                    ? "Alerta de alta"
+                    : "Worker activo";
   $("worker").classList.toggle("offline", !healthy);
   $("worker").classList.toggle(
     "limited",
     state === "paused" ||
       !!data.stopped?.length ||
       !!data.quota?.paused ||
+      githubLimited ||
       data.quota?.remaining === 0 ||
       onboardingAlert,
   );
-  $("worker").title = "Límites y estado del servicio · Último ciclo · " + date(updated);
+  $("worker").title =
+    "Límites y estado del servicio · Último ciclo · " +
+    date(updated) +
+    (githubLimited ? " · Límite REST de GitHub hasta las " + timeOfDay(retryAt) : "");
 }
 function display(prefetchedList, keepList = false) {
   $("batch-rule").textContent = batchRule();
