@@ -4739,24 +4739,16 @@ test("selectorDetail renders .modal-feedback inside .selector-actions for previe
   expect(textOfNode(status)).toContain("Integración · 5 lotes · Opus 3 · Sonnet 2");
   expect(textOfNode(alert)).toBe("");
 
-  // Stale 409 error writes alert message with role="alert" and offers inline Actualizar panel button.
-  nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
-  await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
-  expect(textOfNode(alert)).toContain("La configuración cambió");
-  expect(textOfNode(status)).toBe("");
-  const refreshBtn = actions.children.find(
-    (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
-  ) as FakeNode | undefined;
-  expect(refreshBtn).toBeDefined();
-  refreshBtn!.onclick!();
-  expect(detailObj.open).toBeFalse();
-  expect(refreshCount).toBe(1);
-  detailObj.open = true;
-
-  // Validation 400 error writes alert message with role="alert" and clears refresh button.
+  // Validation 400 error writes alert message with role="alert", keeps Guardar retryable, and clears refresh button.
+  const saveBtn = actions.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.value === "save",
+  ) as FakeNode;
+  expect(saveBtn).toBeDefined();
   nextPostResult = async () => ({ ok: false, stale: true, status: 400 });
   await form.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
   expect(textOfNode(alert)).toContain("Revisá los modelos y los umbrales disponibles");
+  expect(saveBtn.disabled).toBeFalse();
+  expect(saveBtn.hidden).toBeFalse();
   expect(
     actions.children.some(
       (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
@@ -4796,6 +4788,60 @@ test("selectorDetail renders .modal-feedback inside .selector-actions for previe
   formAfterSave.oninput!();
   expect(textOfNode(statusAfterSave)).toBe("");
   expect(textOfNode(alertAfterSave)).toBe("");
+
+  // Stale 409 error hides and disables Guardar, promotes Actualizar panel to primary, and stays locked on input edits.
+  const saveAfterSave = actionsAfterSave.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.value === "save",
+  ) as FakeNode;
+  const previewAfterSave = actionsAfterSave.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.value === "preview",
+  ) as FakeNode;
+  nextPostResult = async () => ({ ok: false, stale: true, status: 409 });
+  await formAfterSave.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(textOfNode(alertAfterSave)).toContain("La configuración cambió");
+  expect(textOfNode(statusAfterSave)).toBe("");
+  expect(saveAfterSave.disabled).toBeTrue();
+  expect(saveAfterSave.hidden).toBeTrue();
+  expect(previewAfterSave.disabled).toBeTrue();
+  const refreshBtn = actionsAfterSave.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
+  ) as FakeNode | undefined;
+  expect(refreshBtn).toBeDefined();
+  expect(refreshBtn!.className).toContain("primary");
+
+  // Editing inputs after 409 stale does not re-enable Guardar or clear the stale alert.
+  formAfterSave.oninput!();
+  expect(saveAfterSave.disabled).toBeTrue();
+  expect(saveAfterSave.hidden).toBeTrue();
+  expect(textOfNode(alertAfterSave)).toContain("La configuración cambió");
+
+  refreshBtn!.onclick!();
+  expect(detailObj.open).toBeFalse();
+  expect(refreshCount).toBe(1);
+  detailObj.open = true;
+
+  // Network timeout on fresh selectorDetail locks Guardar and promotes Actualizar panel to primary.
+  selectorDetail();
+  const timeoutRoot = shownSection!;
+  const timeoutForm = (timeoutRoot.children[2] as FakeNode).children[0] as FakeNode;
+  const timeoutActions = timeoutRoot.querySelector(".selector-actions")!;
+  const timeoutAlert = timeoutRoot.querySelector(".modal-alert")!;
+  const timeoutSave = timeoutActions.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.value === "save",
+  ) as FakeNode;
+  nextPostResult = () => Promise.reject(new Error("timeout"));
+  await timeoutForm.onsubmit!({ preventDefault: () => {}, submitter: { value: "save" } });
+  expect(textOfNode(timeoutAlert)).toContain("No se pudo confirmar la operación");
+  expect(timeoutSave.disabled).toBeTrue();
+  expect(timeoutSave.hidden).toBeTrue();
+  const timeoutRefreshBtn = timeoutActions.children.find(
+    (c) => typeof c !== "string" && c.tag === "button" && c.textContent === "Actualizar panel",
+  ) as FakeNode | undefined;
+  expect(timeoutRefreshBtn).toBeDefined();
+  expect(timeoutRefreshBtn!.className).toContain("primary");
+  timeoutForm.oninput!();
+  expect(timeoutSave.disabled).toBeTrue();
+  expect(timeoutSave.hidden).toBeTrue();
 });
 
 test("selectorDetail guards dirty navigation inline, keeps Astra consent in sticky footer, and defaults submit to save", async () => {
@@ -10060,7 +10106,7 @@ test("sendMutation always sends Accept: application/json and classifies outcomes
   });
 });
 
-test("resolutionDialog restores Cancelar and eligible controls after stale and network errors while preserving consent gating", async () => {
+test("resolutionDialog locks submit and consent controls after stale 409 and unconfirmed network timeouts while promoting Actualizar panel", async () => {
   const source = uiText("panel.js");
   const helpers = source.slice(
     source.indexOf("function updateCsrf("),
@@ -10126,6 +10172,7 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
     return node;
   };
   let shownPanel: any = null;
+  let detailClosed = 0;
   let nextResponse: () => Promise<Response> = async () => new Response("", { status: 409 });
 
   const { resolutionDialog } = new Function(
@@ -10151,7 +10198,12 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
     { querySelectorAll: () => [] },
     { reload: () => {}, replace: () => {} },
     () => nextResponse(),
-    () => ({ open: true, close: () => {} }),
+    () => ({
+      open: true,
+      close: () => {
+        detailClosed++;
+      },
+    }),
     (tag: string, cls = "", ...kids: any[]) => {
       const n = makeNode(tag, cls);
       n.append(...kids);
@@ -10191,7 +10243,7 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
     resolution: { status: "blocked", batch: "b1", astra: "", stopped: false },
   };
 
-  // Consent-gated Astra dialog: unchecked submit stays disabled, Cancelar re-enables after stale
+  // 1. Consent-gated Astra dialog on stale (409): hides & disables submit, keeps consent disabled, renames Cancelar -> Cerrar, promotes Actualizar panel.
   resolutionDialog(pr, "astra");
   const controls = shownPanel.querySelectorAll("button,input");
   const consent = controls.find((c: any) => c.tagName === "INPUT");
@@ -10199,22 +10251,79 @@ test("resolutionDialog restores Cancelar and eligible controls after stale and n
   const submit = controls.find((c: any) => c.ariaLabel === "Encolar con Astra");
   expect(submit.disabled).toBeTrue();
   expect(cancel.disabled).toBeFalse();
-
-  // Trigger stale (409) while consent is unchecked -> submit stays disabled, Cancelar re-enables
-  await submit.onclick();
-  expect(cancel.disabled).toBeFalse();
-  expect(consent.disabled).toBeFalse();
-  expect(submit.disabled).toBeTrue();
-
-  // Check consent -> submit enables; trigger network error -> all 3 restore to enabled
   consent.checked = true;
   consent.onchange();
   expect(submit.disabled).toBeFalse();
-  nextResponse = () => Promise.reject(new Error("network"));
+
   await submit.onclick();
   expect(cancel.disabled).toBeFalse();
-  expect(consent.disabled).toBeFalse();
-  expect(submit.disabled).toBeFalse();
+  expect(cancel.textContent).toBe("Cerrar");
+  expect(consent.disabled).toBeTrue();
+  expect(submit.disabled).toBeTrue();
+  expect(submit.hidden).toBeTrue();
+  const staleRefresh = shownPanel
+    .querySelectorAll("button")
+    .find((b: any) => b.textContent === "Actualizar panel");
+  expect(staleRefresh).toBeDefined();
+  expect(staleRefresh.className).toContain("primary");
+  // Programmatic consent change cannot re-enable locked submit, and clicking Cerrar closes the dialog.
+  consent.onchange();
+  expect(submit.disabled).toBeTrue();
+  cancel.onclick();
+  expect(detailClosed).toBe(1);
+
+  // 2. Network timeout on discard, reevaluate, resume, and astra locks submit and promotes Actualizar panel.
+  nextResponse = () => Promise.reject(new Error("network"));
+  for (const [label, targetPr, confirmMode] of [
+    ["Cerrar PR en GitHub", pr, "discard"],
+    [
+      "Encolar reevaluación",
+      { ...pr, resolution: { ...pr.resolution, status: "manual" } },
+      undefined,
+    ],
+    ["Retomar", { ...pr, resolution: { ...pr.resolution, status: "observing" } }, undefined],
+    ["Encolar con Astra", pr, "astra"],
+  ] as const) {
+    resolutionDialog(targetPr, confirmMode);
+    const ctrls = shownPanel.querySelectorAll("button,input");
+    const cbox = ctrls.find((c: any) => c.tagName === "INPUT");
+    const cancelBtn = ctrls.find((c: any) => c.ariaLabel === "Cancelar");
+    const submitBtn = ctrls.find((c: any) => c.ariaLabel === label);
+    if (cbox) {
+      cbox.checked = true;
+      cbox.onchange();
+    }
+    await submitBtn.onclick();
+    expect(cancelBtn.disabled).toBeFalse();
+    expect(cancelBtn.textContent).toBe("Cerrar");
+    expect(submitBtn.disabled).toBeTrue();
+    expect(submitBtn.hidden).toBeTrue();
+    if (cbox) expect(cbox.disabled).toBeTrue();
+    const refreshBtn = shownPanel
+      .querySelectorAll("button")
+      .find((b: any) => b.textContent === "Actualizar panel");
+    expect(refreshBtn).toBeDefined();
+    expect(refreshBtn.className).toContain("primary");
+  }
+
+  // 3. Option picker view disables all option triggers after stale 409 or network timeout.
+  resolutionDialog(pr);
+  const optionButtons = shownPanel
+    .querySelectorAll("button")
+    .filter((b: any) => b.className.includes("resolution-option"));
+  expect(optionButtons).toHaveLength(3);
+  const observeBtn = optionButtons.find((b: any) => b.ariaLabel === "Pasar a observación");
+  await observeBtn.onclick();
+  for (const btn of optionButtons) expect(btn.disabled).toBeTrue();
+  const pickerClose = shownPanel
+    .querySelectorAll("button")
+    .find((b: any) => b.textContent === "Cerrar");
+  const pickerRefresh = shownPanel
+    .querySelectorAll("button")
+    .find((b: any) => b.textContent === "Actualizar panel");
+  expect(pickerClose.disabled).toBeFalse();
+  expect(pickerRefresh).toBeDefined();
+  expect(pickerRefresh.className).toContain("primary");
 });
 
 test("ciRetryButton restores label and enabled state and renders errors in a separate live region", async () => {
@@ -12630,25 +12739,43 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   resolveObserve();
   await observeRun;
   expect(textOf(resAlert)).toContain("Actualizá el panel");
-  expect(
-    walk(detailContent).some((n) => n.tagName === "BUTTON" && textOf(n) === "Actualizar panel"),
-  ).toBeTrue();
+  expect(observeBtn.disabled).toBeTrue();
+  for (const btn of walk(detailContent).filter(
+    (n) => n.tagName === "BUTTON" && String(n.className).includes("resolution-option"),
+  )) {
+    expect(btn.disabled).toBeTrue();
+  }
+  const resRefreshBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Actualizar panel",
+  );
+  expect(resRefreshBtn).toBeTruthy();
+  expect(resRefreshBtn.className).toContain("primary");
   expect(noticeEl.hidden).toBeTrue();
 
-  // Network error while #detail is open suppresses #notice; when closed routes to #notice
+  // Network error while #detail is open suppresses #notice and locks option buttons; when closed routes to #notice
+  env.resolutionDialog(resPR);
+  const observeBtnTimeout = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n).includes("Pasar a observación"),
+  );
+  const resAlertTimeout = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
   fetchHandler = async () => {
     throw new Error("resolve timeout");
   };
-  await observeBtn.onclick();
-  expect(textOf(resAlert)).toContain("Sin confirmación");
+  await observeBtnTimeout.onclick();
+  expect(textOf(resAlertTimeout)).toContain("Sin confirmación");
+  expect(observeBtnTimeout.disabled).toBeTrue();
   expect(noticeEl.hidden).toBeTrue();
 
+  env.resolutionDialog(resPR);
+  const observeBtnClosed = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n).includes("Pasar a observación"),
+  );
   let failClosedResolve!: () => void;
   fetchHandler = () =>
     new Promise<Response>((_resolve, reject) => {
       failClosedResolve = () => reject(new Error("offline"));
     });
-  const closedResolveRun = observeBtn.onclick();
+  const closedResolveRun = observeBtnClosed.onclick();
   detailDialog.close();
   failClosedResolve();
   await closedResolveRun;
@@ -13458,7 +13585,7 @@ test("Service Status expands invalid collapsed quota groups, preserves edits via
   expect(reviewForm.elements["cap." + repo].value).toBe("7");
   expect(reviewForm.elements.busySeconds.value).toBe("45");
 
-  // 6. Stale response (409) calls modalMutation.setStale without rebuilding #detail-content or touching #notice.
+  // 6. Stale response (409) calls modalMutation.setStale, hides/disables submit, and promotes Actualizar panel to primary.
   fetchHandler = async () =>
     Response.json(
       { result: "stale", snapshot: { ...snap, csrf: "csrf-after-stale" } },
@@ -13469,9 +13596,14 @@ test("Service Status expands invalid collapsed quota groups, preserves edits via
   expect(noticeEl.hidden).toBeTrue();
   expect(reviewForm.elements.limit.value).toBe("15");
   expect(reviewForm.elements.csrf.value).toBe("csrf-after-stale");
-  expect(
-    findAll(reviewForm, (el) => el.tagName === "BUTTON" && textOf(el) === "Actualizar panel"),
-  ).toHaveLength(1);
+  expect(reviewSubmit.disabled).toBeTrue();
+  expect(reviewSubmit.hidden).toBeTrue();
+  const reviewRefreshBtns = findAll(
+    reviewForm,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Actualizar panel",
+  );
+  expect(reviewRefreshBtns).toHaveLength(1);
+  expect(reviewRefreshBtns[0].className).toContain("primary");
 
   // 7. csrf_mismatch updates hidden csrf input in place, preserves edits, leaves #notice hidden, and retry succeeds.
   const postedCsrfs: string[] = [];
@@ -13546,6 +13678,27 @@ test("Service Status expands invalid collapsed quota groups, preserves edits via
   await h.api.submitMutation(freshPauseForm, freshConfirmBtn, "worker");
   expect(textOf(pauseAlert)).toContain("No se pudo enviar la solicitud");
   expect(noticeEl.hidden).toBeTrue();
+
+  // 9. pauseControls 409 stale disables all action buttons (including secondary triggers) and promotes Actualizar panel to primary.
+  fetchHandler = async () =>
+    Response.json(
+      { result: "stale", snapshot: { ...snap, csrf: "csrf-pause-stale" } },
+      { status: 409 },
+    );
+  await h.api.submitMutation(freshPauseForm, freshConfirmBtn, "worker");
+  expect(textOf(pauseAlert)).toContain("La configuración cambió en otra pestaña");
+  const pauseRefreshBtns = findAll(
+    freshPauseForm,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Actualizar panel",
+  );
+  expect(pauseRefreshBtns).toHaveLength(1);
+  expect(pauseRefreshBtns[0].className).toContain("primary");
+  for (const btn of findAll(
+    freshPauseForm,
+    (el) => el.tagName === "BUTTON" && textOf(el) !== "Actualizar panel",
+  )) {
+    expect(btn.disabled).toBeTrue();
+  }
 });
 
 test("Loops can refresh without /data and a slow GET cannot replace a newer manual sync", async () => {

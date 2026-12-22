@@ -3381,6 +3381,10 @@ dialog .selector-consent:not([hidden]) {
   align-items: flex-start;
   color: var(--orange);
 }
+dialog .selector-consent:has(input:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
 .selector-panel .selector-actions .selector-consent {
   flex: 0 0 100%;
   margin: 0;

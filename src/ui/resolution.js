@@ -74,6 +74,7 @@ function resolutionDialog(r, confirm) {
     if (!panel.isConnected || !$("detail").open) notice(pr + " · " + message, true);
   };
   const send = async (action, mutation) => {
+    if (mutation.isLocked?.()) return;
     const loadingLabels = {
       astra: "Encolando resolución con Astra…",
       reevaluate: "Encolando reevaluación con Astra…",
@@ -99,9 +100,8 @@ function resolutionDialog(r, confirm) {
       if (response.stale) {
         const message =
           "Cambió el PR, la cola o la configuración. Actualizá el panel antes de continuar.";
-        guard.release();
         restore = false;
-        mutation.setStale(message, { keepSubmit: true });
+        mutation.setStale(message);
         notifyDetached(message);
         return;
       }
@@ -121,9 +121,8 @@ function resolutionDialog(r, confirm) {
     } catch {
       const message =
         "Sin confirmación. Actualizá el panel y revisá GitHub antes de repetir la acción.";
-      mutation.setError(message, { recoverable: true, showRefresh: true });
-      guard.release();
       restore = false;
+      mutation.setError(message, { recoverable: false, showRefresh: true });
       notifyDetached(message);
     } finally {
       if (restore) guard.release();
@@ -158,13 +157,14 @@ function resolutionDialog(r, confirm) {
         "Retomar",
       ],
     }[action];
+    let mutation;
     const cancel = button(
       "btn",
       "Cancelar",
-      () => (resume || manual ? $("detail").close() : resolutionDialog(r)),
+      () =>
+        mutation?.isLocked?.() || resume || manual ? $("detail").close() : resolutionDialog(r),
       "Cancelar",
     );
-    let mutation;
     const submit = button(
       "btn " + (action === "discard" ? "discard" : "primary"),
       label,
@@ -178,10 +178,12 @@ function resolutionDialog(r, confirm) {
       panel.append(el("p", "orange", astra), div("dialog-actions flex", cancel));
       return showDetail(title, panel);
     }
+    let consent = null;
     if (action === "astra" || manual) {
-      const consent = Object.assign(el("input"), { type: "checkbox" });
+      consent = Object.assign(el("input"), { type: "checkbox" });
       submit.disabled = true;
       consent.onchange = () => {
+        if (mutation?.isLocked?.()) return;
         submit.disabled = !consent.checked;
       };
       panel.append(
@@ -199,6 +201,9 @@ function resolutionDialog(r, confirm) {
       actions,
       closeButton: cancel,
       submitButton: submit,
+      onLock: () => {
+        if (consent) consent.disabled = true;
+      },
     });
     panel.append(mutation.feedback, actions);
     return showDetail(title, panel);
@@ -206,10 +211,14 @@ function resolutionDialog(r, confirm) {
 
   const close = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
   const actions = div("dialog-actions flex", close);
+  const optionButtons = [];
   const mutation = createModalMutation({
     initialError: error || "",
     actions,
     closeButton: close,
+    onLock: () => {
+      for (const btn of optionButtons) btn.disabled = true;
+    },
   });
   function option(symbol, label, description, run, disabled = false) {
     const control = button(
@@ -221,6 +230,7 @@ function resolutionDialog(r, confirm) {
       icon("next"),
     );
     control.disabled = disabled;
+    optionButtons.push(control);
     return control;
   }
   const options = div(
