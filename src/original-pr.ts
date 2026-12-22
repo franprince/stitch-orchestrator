@@ -1,4 +1,4 @@
-import { changesRequested, eligible } from "./candidate";
+import { changesRequested, eligible, type Item } from "./candidate";
 import { actionsGate, runCursor } from "./ci";
 import { type API, GitHubError, type ReviewCheckOptions } from "./github";
 import { singleLabel } from "./onboard";
@@ -31,6 +31,19 @@ export function originalSource(b: Batch, p: any, sha: string) {
 
 export function originalOpen(b: Batch, p: any, sha: string) {
   return originalSource(b, p, sha) && p.base.sha === b.base_sha;
+}
+
+// A conflict is a separate input to a repair. Unknown or contradictory
+// mergeability must never turn an ordinary correction into a resolution.
+export function repairSnapshot(item: Item, p: any) {
+  return (
+    p.number === item.pr &&
+    p.head.ref === item.branch &&
+    oid.test(p.base.sha) &&
+    (item.conflict
+      ? p.mergeable === false && p.mergeable_state === "dirty"
+      : p.mergeable === true && p.mergeable_state !== "dirty")
+  );
 }
 
 // Compare the actual trees, including modes and deletions. Comparing the
@@ -73,6 +86,7 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   if (p.auto_merge || p.labels?.some(rejectionLabel)) return "Review required";
   if (
     !originalSource(b, p, item.head_sha) ||
+    (b.scopeRepair && !repairSnapshot(item, p)) ||
     ![tree, item.head_sha, b.base_sha, result.sha].every((sha) => oid.test(sha))
   )
     return "Inputs changed";
@@ -88,7 +102,10 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   // A stale test merge can establish which inputs GitHub saw, never
   // which tree to publish. Only the already reviewed result supplies that.
   const current = await testMerge(api, p);
-  if (current === "waiting" || (lagging && current === "conflict")) return "waiting";
+  // Only an isolated resolution reviewed on the live base can replace a
+  // dirty, lagging PR. Its original diff included the concurrent edits.
+  const resolution = b.scopeRepair && item.conflict;
+  if (current === "waiting" || (lagging && current === "conflict" && !resolution)) return "waiting";
   // GitHub may refresh the test merge before refreshing the PR's base. Only
   // accept an intermediate parent proven to be on the same path to develop.
   if (
@@ -113,7 +130,7 @@ export async function prepareOriginal(api: API, b: Batch, result: any) {
   if (
     diff.base_commit?.sha !== b.base_sha ||
     !oid.test(diff.merge_base_commit?.sha) ||
-    (lagging && diff.merge_base_commit.sha === b.base_sha)
+    ((lagging || resolution) && diff.merge_base_commit.sha === b.base_sha)
   )
     return "No se pudo verificar la base del PR.";
   const parents = [item.head_sha];

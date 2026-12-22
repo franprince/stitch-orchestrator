@@ -71,12 +71,14 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     base,
     workflow,
     fork: base,
+    overlap: true,
     merge: adjust ? sha("0") : tree,
     missingLabel: false,
     changes: false,
     loseRef: false,
     loseLabel: false,
     changedAtPush: false,
+    resolvedAtPush: false,
     external: false,
     job: "success",
     hostedJob: {} as Record<string, unknown>,
@@ -190,6 +192,7 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
         base_commit: { sha: sha("1") },
         merge_base_commit: { sha: config.ancestor ? sha("1") : sha("9") },
         status: config.ancestor ? "ahead" : "diverged",
+        files: config.overlap ? [file("upstream")] : [],
       };
     if (path === "compare/" + base + "..." + config.result + "?per_page=1")
       return {
@@ -206,6 +209,10 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
     if (path === "git/commits" && method === "POST") {
       commits.push(data);
       if (config.changedAtPush) pr.head.sha = sha("1");
+      if (config.resolvedAtPush) {
+        pr.mergeable = true;
+        pr.mergeable_state = "clean";
+      }
       return {
         sha: commits.length === 1 ? corrected : sha("2"),
         tree: { sha: data.tree },
@@ -407,8 +414,13 @@ function sandbox(adjust = false, { fromLoop = false } = {}) {
   };
 }
 
-async function rejectedLoop(recovery = false) {
+async function rejectedLoop(recovery = false, conflict = false) {
   const s = sandbox(true, { fromLoop: true });
+  if (conflict) {
+    s.config.fork = sha("1");
+    s.pr.mergeable = false;
+    s.pr.mergeable_state = "dirty";
+  }
   s.pr.created_at = new Date(Date.now() - 7200000).toISOString();
   s.config.rejectSource = true;
   const w = s.boot();
@@ -509,6 +521,62 @@ test("a Loop scope refusal only produces a corrected source, requiring a new rev
     expect(s.calls[1].scope_finding).toBeUndefined();
     expect(s.pr.merged).toBeFalse();
   }
+});
+
+test("a rejected Loop PR with overlapping edits needs a separately approved resolution on develop", async () => {
+  for (const scenario of [
+    "current",
+    "lagging",
+    "unknown",
+    "no-overlap",
+    "markers",
+    "changed",
+    "rejected",
+    "unrelated",
+  ]) {
+    const s = await rejectedLoop(false, true);
+    if (scenario === "lagging" || scenario === "unrelated") s.pr.base.sha = sha("1");
+    if (scenario === "unknown") s.pr.mergeable = null;
+    if (scenario === "no-overlap") s.config.overlap = false;
+    if (scenario === "markers") s.config.proposed = "<<<<<<< HEAD";
+    if (scenario === "rejected") s.config.rejectCandidate = true;
+    await s.boot().tick([repo]);
+    expect(s.writes).toEqual([]);
+    if (scenario === "unknown" || scenario === "no-overlap") {
+      expect(s.calls).toHaveLength(0);
+      continue;
+    }
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].recovery).toContain("conflictos");
+    await s.step();
+    await Bun.sleep(0);
+    if (scenario === "changed") s.pr.mergeable_state = "unknown";
+    if (scenario === "unrelated") s.config.ancestor = false;
+    await s.step();
+    if (s.pr.base.sha !== base) {
+      expect(s.writes).toEqual([]);
+      await s.step();
+    }
+    if (scenario === "current" || scenario === "lagging") {
+      expect(s.commits[0]).toMatchObject({ tree, parents: [source, base] });
+      expect(s.writes).toEqual(["POST git/commits", "PATCH git/refs/heads/" + branch]);
+      expect((await s.step()).state).toBe("superseded");
+    } else expect(s.writes).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+    expect(s.boot().scopeDecision(repo, 23, source)?.verdict).toBe("manual");
+  }
+});
+
+test("a conflict resolved after preparing the commit prevents the branch update", async () => {
+  const s = await rejectedLoop(false, true);
+  await s.boot().tick([repo]);
+  await s.step();
+  await Bun.sleep(0);
+  s.config.resolvedAtPush = true;
+  await s.step();
+  expect(s.writes).toEqual(["POST git/commits"]);
+  expect(s.pr.head.sha).toBe(source);
+  expect(s.pr.merged).toBeFalse();
 });
 
 test("only one independent proposal can follow a verified refusal and the result still needs fresh scope", async () => {
