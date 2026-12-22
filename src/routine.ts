@@ -20,7 +20,8 @@ class RoutineError extends Error {
   }
 }
 
-export const isRejected = (error: unknown) => error instanceof RoutineError && error.rejected;
+export const isRejected = (error: unknown): error is RoutineError =>
+  error instanceof RoutineError && error.rejected;
 
 export async function fireRoutine(
   id: string,
@@ -44,8 +45,12 @@ export async function fireRoutine(
   if (!res.ok) throw new RoutineError(res.status);
   const session = (await res.json())?.claude_code_session_id;
   if (isSessionId(session)) return session;
-  // The session may exist. Keep the only clue needed to find it.
-  console.warn("Unexpected routine session ID", JSON.stringify(session)?.slice(0, 200));
+  // Correlate with the provider without logging an untrusted response field.
+  const trace = res.headers.get("request-id");
+  console.warn(
+    "Unexpected routine session ID",
+    trace && /^req_[\w-]{1,96}$/.test(trace) && !trace.includes(token) ? trace : "",
+  );
   return undefined;
 }
 

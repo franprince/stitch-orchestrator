@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { collect, type Pull, Queue } from "./queue";
 import { dispatch, fireRoutine } from "./routine";
 
@@ -147,14 +147,40 @@ test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentia
   expect(q2.list()[0].state).toBe("unknown");
 });
 
+test("malformed session fields cannot copy response data or credentials into logs", async () => {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    for (const session of [{ token: "fake-secret" }, "Bearer fake-secret", "fake-secret"]) {
+      const request = Object.assign(
+        async () =>
+          Response.json(
+            { claude_code_session_id: session },
+            { headers: { "request-id": "req_123" } },
+          ),
+        { preconnect: fetch.preconnect },
+      );
+      expect(await fireRoutine("trig_test", "fake-secret", "test", request)).toBeUndefined();
+    }
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("fake-secret");
+    expect(JSON.stringify(warn.mock.calls)).toContain("req_123");
+  } finally {
+    warn.mockRestore();
+  }
+});
+
+function dispatchWithStatus(status: number) {
+  const q = new Queue();
+  q.replace(repo, [p]);
+  const request = Object.assign(async () => new Response("{}", { status }), {
+    preconnect: fetch.preconnect,
+  });
+  return { q, result: dispatch(q, repo, 1, sha, "trig_test", "mock", request) };
+}
+
 test("rejected dispatch frees the queue and can be retried", async () => {
   for (const status of [400, 401, 403, 404, 429]) {
-    const q = new Queue();
-    q.replace(repo, [p]);
-    const mock = (async () => new Response("{}", { status })) as unknown as typeof fetch;
-    await expect(dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).rejects.toThrow(
-      "Routine HTTP " + status,
-    );
+    const { q, result } = dispatchWithStatus(status);
+    await expect(result).rejects.toThrow("Routine HTTP " + status);
     expect(q.list()[0].state).toBe("queued");
     q.claim(repo, 1, sha);
   }
@@ -162,10 +188,8 @@ test("rejected dispatch frees the queue and can be retried", async () => {
 
 test("server errors and malformed success stay unknown", async () => {
   for (const status of [200, 500, 503]) {
-    const q = new Queue();
-    q.replace(repo, [p]);
-    const mock = (async () => new Response("{}", { status })) as unknown as typeof fetch;
-    await expect(dispatch(q, repo, 1, sha, "trig_test", "mock", mock)).rejects.toThrow();
+    const { q, result } = dispatchWithStatus(status);
+    await expect(result).rejects.toThrow();
     expect(q.list()[0].state).toBe("unknown");
   }
 });

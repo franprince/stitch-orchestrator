@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { resolveBatch } from "./auto-recovery";
 import { ApprovedWorker } from "./fixtures/approved-worker";
 import type { API } from "./github";
@@ -569,6 +569,92 @@ test("a rejected handoff is retried until Claude accepts it", async () => {
     expect(sent).toBe(3);
     expect(worker.all()[0]).toMatchObject({ state: "awaiting", session: "cse_valid" });
     expect(worker.all()[0].dispatchRejected).toBeUndefined();
+  }
+});
+
+async function rejectedRoutine(previous?: number) {
+  const fixture = setup([], 1, "routine");
+  const { worker, plan } = fixture;
+  const accepted = worker.request;
+  worker.request = Object.assign(async () => new Response(null, { status: 401 }), {
+    preconnect: fetch.preconnect,
+  });
+  await worker.launch(plan, previous);
+  worker.request = accepted;
+  expect(worker.all()[0].dispatchRejected).toBe(true);
+  return fixture;
+}
+
+test("a rejected routine waits through a review pause and rechecks CI before resending", async () => {
+  const { worker, plan, runs, routines } = await rejectedRoutine();
+  worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
+  await worker.step(worker.all()[0]);
+  expect(worker.all()[0].dispatchRejected).toBe(true);
+  worker.controls.change(new URLSearchParams("revision=1&action=resume&limit=6"), [repo]);
+  runs.push({
+    id: 42,
+    head_sha: plan.items[0].head_sha,
+    head_branch: "stitch/test",
+    event: "pull_request",
+    path: ".github/workflows/ci.yml",
+    status: "completed",
+    conclusion: "failure",
+  });
+  await worker.step(worker.all()[0]);
+  expect(worker.all()[0].state).toBe("retryQueued");
+  expect(routines).toHaveLength(0);
+});
+
+test("a rejected routine cannot cross the one-hour deadline during GitHub checks", async () => {
+  const { worker, routines, api } = await rejectedRoutine();
+  const [batch] = worker.all();
+  const clock = spyOn(Date, "now").mockReturnValue(batch.started + 3599999);
+  try {
+    worker.client =
+      () =>
+      async (...args) => {
+        clock.mockReturnValue(batch.started + 3600001);
+        return api(...args);
+      };
+    await worker.step(batch);
+    expect(worker.all()[0].state).toBe("hold");
+    expect(routines).toHaveLength(0);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("rejected integration repairs only retry against the same open, unopposed PR", async () => {
+  for (const outcome of ["current", "closed", "moved", "opposed"]) {
+    const { worker, plan, routines, api } = await rejectedRoutine(99);
+    const [repair] = worker.all();
+    const head = "a".repeat(40);
+    worker.save(
+      { ...plan, id: "prior", pr: 99, head, started: 1, state: "checking", attempt: 1 },
+      "superseded",
+    );
+    worker.client =
+      () =>
+      async (path, ...rest) => {
+        if (path === "pulls/99")
+          return {
+            number: 99,
+            state: outcome === "closed" ? "closed" : "open",
+            merged: false,
+            base: { ref: "develop" },
+            head: {
+              ref: "claude/stitch-prior",
+              sha: outcome === "moved" ? "f".repeat(40) : head,
+              repo: { full_name: fullName(repo) },
+            },
+          };
+        if (path.startsWith("pulls/99/reviews?") && outcome === "opposed")
+          return [{ state: "CHANGES_REQUESTED", author_association: "OWNER", user: { id: 1 } }];
+        return api(path, ...rest);
+      };
+    await worker.step(repair);
+    expect(routines).toHaveLength(outcome === "current" ? 1 : 0);
+    expect(worker.findById(repair.id)?.state).toBe(outcome === "current" ? "awaiting" : "hold");
   }
 });
 

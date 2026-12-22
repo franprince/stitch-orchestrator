@@ -135,7 +135,7 @@ async function send(
   } catch (error) {
     if (!isRejected(error)) throw error;
     // No session was created. The job stays pending for the next cycle.
-    console.warn("Review dispatch rejected", b.repo, b.id, (error as Error).message);
+    console.warn("Review dispatch rejected", b.repo, b.id, error.message);
   }
   b.cloud.phase = "review";
   ctx.save();

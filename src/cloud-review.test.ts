@@ -1251,6 +1251,24 @@ test("rejected cloud reviews and integrations are sent again in the next cycle",
   expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
 });
 
+test("a rejected cloud repair stops when the original CI failure clears", async () => {
+  const s = sandbox();
+  await s.start();
+  s.signals.red = true;
+  await s.poll();
+  s.signals.rejected = 401;
+  await s.poll();
+  expect(s.worker.all().find((b) => b.reviewFix)?.dispatchRejected).toBe(true);
+  s.signals.red = false;
+  s.signals.rejected = 0;
+  await s.poll();
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.all().find((b) => b.reviewFix)).toMatchObject({
+    state: "waiting",
+    message: "Cambió el CI de origen. Revisar antes de repetir la corrección.",
+  });
+});
+
 test("a rejected cloud repair is sent again in the next cycle", async () => {
   const s = sandbox();
   await s.start();
