@@ -753,6 +753,11 @@ function exclusionDetail(code, e) {
   return "No cumple las reglas de agrupación automática.";
 }
 const waitCopy = {
+  "scope-repair": {
+    summary: "Corrección automática en cola",
+    detail:
+      "El diff original sigue rechazado. Opus deberá proponer una corrección aislada y el worker volverá a comprobar el riesgo antes de actualizar la rama.",
+  },
   "astra-backoff": {
     summary: "Reintento automático pendiente",
     detail: "El proveedor limitó las consultas. El worker volverá a evaluar el mismo diff.",

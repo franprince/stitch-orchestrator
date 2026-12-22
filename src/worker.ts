@@ -628,7 +628,11 @@ export class Worker {
     const map = new Map<string, EligibilityStatus>();
     const rows = this.q.db
       .query<{ repo: string; num: number; sha: string; data: string }, [number]>(
-        "SELECT repo, num, sha, data FROM pr_eligibility WHERE updated >= ?",
+        `SELECT repo, num, sha, data FROM pr_eligibility WHERE updated >= ?
+         OR (json_extract(data,'$.reason')='scope-repair' AND EXISTS (
+           SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
+           AND j.sha=pr_eligibility.sha AND j.active=1 AND j.draft=0 AND j.state='queued'
+         ))`,
       )
       .all(Date.now() - 5 * 60_000);
     for (const row of rows) {
@@ -1034,14 +1038,14 @@ export class Worker {
       `DELETE FROM pr_eligibility WHERE updated < ? AND NOT EXISTS (
       SELECT 1 FROM jobs j WHERE j.repo=pr_eligibility.repo AND j.num=pr_eligibility.num
       AND j.sha=pr_eligibility.sha AND j.active=1 AND j.state='queued'
-      AND json_extract(pr_eligibility.data,'$.reason') IN ('astra-pending','astra-backoff')
+      AND json_extract(pr_eligibility.data,'$.reason') IN ('astra-pending','astra-backoff','scope-repair')
     )`,
       [Date.now() - 5 * 60_000],
     );
     if (fresh) {
       if (this.notes.delete(r)) this._planningRevision++;
       this.q.db.run(
-        "DELETE FROM pr_eligibility WHERE repo=? AND json_extract(data, '$.status') != 'excluded'",
+        "DELETE FROM pr_eligibility WHERE repo=? AND json_extract(data, '$.status') != 'excluded' AND json_extract(data,'$.reason') IS NOT 'scope-repair'",
         [r],
       );
     }
@@ -1360,6 +1364,37 @@ export class Worker {
 
   private async nextPlan(r: Repo): Promise<Plan | undefined> {
     const requests = this.requests.pending(r);
+    // The queue records priority, never permission. A busy project can have
+    // accumulated corrections over several CI polls or a worker restart.
+    if (!requests.length) {
+      const queued = this.q.db
+        .query<{ num: number; sha: string }, [string]>(
+          `SELECT j.num,j.sha FROM jobs j JOIN pr_eligibility e
+         ON j.repo=e.repo AND j.num=e.num AND j.sha=e.sha
+         WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued'
+           AND json_extract(e.data,'$.reason')='scope-repair'
+         ORDER BY e.updated,j.num LIMIT 1`,
+        )
+        .get(r);
+      if (queued) {
+        const api = this.client(r);
+        const { rows, integrating } = await this.openPRs(r, api);
+        this.q.replace(r, rows);
+        if (integrating()) return;
+        const { item } = await inspectSource(api, r, queued.num, queued.sha);
+        if (item) {
+          const base = (await api("branches/develop")).commit.sha;
+          const plan = await this.repairPlan(r, item, base);
+          if (plan) return plan;
+        }
+        // Refresh against the new head, base, or automation setting through
+        // normal planning. Never promote the rejected source on a failed retry.
+        this.q.db.run(
+          "DELETE FROM pr_eligibility WHERE repo=? AND num=? AND sha=? AND json_extract(data,'$.reason')='scope-repair'",
+          [r, queued.num, queued.sha],
+        );
+      }
+    }
     // These candidates are derived from fresh Loop evidence. Do not persist
     // them as owner requests that would survive disabling automation.
     const automatic = this.loopTargets?.(r).filter((target) => target.astraBatch) ?? [];
@@ -3653,17 +3688,18 @@ export class Worker {
   // scope result never schedules a second batch or authorizes a merge here.
   private async continueScope(repo: Repo, participants: Repo[]) {
     const deferred = this.q.db
-      .query<{ num: number; sha: string }, [string]>(
+      .query<{ num: number; sha: string }, [string, number]>(
         `SELECT j.num,j.sha FROM jobs j LEFT JOIN pr_eligibility e
       ON e.repo=j.repo AND e.num=j.num AND e.sha=j.sha
       WHERE j.repo=? AND j.active=1 AND j.draft=0 AND j.state='queued' AND
       (json_extract(e.data,'$.reason') IN ('astra-pending','astra-backoff')
-       OR (e.num IS NULL AND EXISTS (
+       OR ((e.num IS NULL OR (e.updated<? AND
+          (json_extract(e.data,'$.reasons[0]')='astra-manual' OR json_extract(e.data,'$.reason')='scope-repair'))) AND EXISTS (
          SELECT 1 FROM astra_scope_details d JOIN astra_scope s ON s.id=d.id
          WHERE d.repo=j.repo AND d.num=j.num AND d.head=j.sha AND s.verdict='manual'
        ))) ORDER BY e.updated,j.created,j.num LIMIT 15`,
       )
-      .all(repo);
+      .all(repo, Date.now() - 120000);
     if (!deferred.length || !this.budget(participants).order.includes(repo)) return;
     const reserved = reservations(this.findHeld([repo]), repo);
     const next = deferred.find(
@@ -3684,7 +3720,20 @@ export class Worker {
       }
       const base = (await api("branches/develop")).commit.sha;
       if (this.controls.read().paused || this.controls.stopped(repo)) return;
-      if (this.admitted(api, repo, item, base)) {
+      // Keep the existing reservation visible while refreshing the GitHub
+      // guards. Publish one outcome, after the asynchronous checks finish.
+      if (
+        this.scope(api, repo, item, base) === "manual" &&
+        (await this.repairPlan(repo, item, base)) &&
+        this.repairEnabled(repo, item)
+      ) {
+        this.recordEligibility(repo, num, sha, {
+          status: "waiting",
+          source: "worker",
+          reason: "scope-repair",
+        });
+        if (this.notes.get(repo)?.delete(num + ":" + sha)) this._planningRevision++;
+      } else if (this.admitted(api, repo, item, base)) {
         this.recordEligibility(repo, num, sha, { status: "eligible", source: "worker" });
         if (this.notes.get(repo)?.delete(num + ":" + sha)) this._planningRevision++;
       }

@@ -135,7 +135,9 @@ Si un PR de Loop con automatización activa recibió un rechazo de alcance sobre
 
 Si Opus devuelve `blocked` con una explicación verificable en el commit de su sesión, el worker puede reservar un segundo turno y consultar una vez a Fable o Astra con razonamiento alto. Solo una propuesta concreta en una ruta del diff permite otra corrección aislada. La consulta se factura por API y todas las comprobaciones siguen vigentes. Si el segundo intento falla, se espera otro commit. Un envío sin confirmar nunca dispara otra sesión.
 
-Mientras el proyecto espera una revisión o el CI de respaldo, el worker continúa las evaluaciones de alcance pendientes de una en una. Tras actualizar una rama, espera hasta dos minutos si GitHub todavía informa el commit anterior. Si ya había suspendido la revisión por ese retraso, puede retomar el CI cuando coinciden el resultado de la sesión, la rama, el commit publicado, el árbol de prueba y la base revisada.
+Mientras el proyecto espera una revisión o el CI de respaldo, el worker continúa las evaluaciones de alcance pendientes de una en una. Si un rechazo admite corrección automática, reserva el próximo turno disponible para ese PR tras los pedidos del operador. La reserva sobrevive a un reinicio. Antes de enviar la corrección se vuelven a verificar el permiso de Loop, la base, el commit, las revisiones y el CI de origen. La decisión sobre el diff original se conserva.
+
+Tras actualizar una rama, el worker espera hasta dos minutos si GitHub todavía informa el commit anterior. Si ya había suspendido la revisión por ese retraso, puede retomar el CI cuando coinciden el resultado de la sesión, la rama, el commit publicado, el árbol de prueba y la base revisada.
 
 La autorización del alcance permite iniciar la revisión configurada. Se mantienen el revisor principal, la rutina de integración, los límites, las pausas, las revisiones de GitHub y el CI. Los cambios de backend pasan por Opus, incluso con diffs pequeños. Los de más de 1250 líneas con backend de producción requieren inspección tras la revisión.
 

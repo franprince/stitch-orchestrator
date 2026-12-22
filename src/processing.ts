@@ -310,6 +310,11 @@ export function processingFor({
     if (!queued && row.reviewAction?.error) return blocked(row.reviewAction.error);
     if (stop) return blocked(stop);
     if (limit) return blocked(limit);
+    if (row.eligibility?.status === "waiting" && row.eligibility.reason === "scope-repair")
+      return eligible(
+        "Corrección aislada en cola con Opus. " +
+          (pcReason ?? "Se verificará de nuevo el alcance antes de actualizar el PR."),
+      );
     if (pcReason) return eligible(pcReason);
     const note = worker.planningNote(row);
     if (note?.status === "blocked") return note;
