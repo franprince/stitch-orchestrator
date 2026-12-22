@@ -14,9 +14,26 @@ import {
 } from "./loop-api";
 import { type LoopAutomation, LoopDecisions, type Plan } from "./loop-automation";
 import { classify, type Metrics } from "./metrics";
+import { waitingOnPC } from "./pc-ci";
 import type { Batch } from "./worker";
 
-type DisplayTask = LoopTask & { archiveKey?: string; archived?: boolean; readyForReview?: boolean };
+export type LoopPRStatus = {
+  conflict?: boolean;
+  rejected?: boolean;
+  reviewed?: boolean;
+  base?: string;
+  batchStage?: string;
+  waitingOnPC?: boolean;
+  codexReview?: string;
+  stale?: boolean;
+};
+
+type DisplayTask = LoopTask & {
+  archiveKey?: string;
+  archived?: boolean;
+  readyForReview?: boolean;
+  prStatus?: LoopPRStatus;
+};
 type Snapshot = { board: Board; at: number; error?: string };
 type Order = {
   repo: string;
@@ -178,8 +195,19 @@ export class Loops {
 
   // The archive is only a display preference. A reopened PR, changed task,
   // or stale GitHub sync brings the entry back into the visible history.
-  private taskStatus(targets: { repo: string; num: number }[]) {
+  private taskStatus(targets: { repo: string; num: number }[], freshSet: Set<string>) {
     const states = targets.length ? this.metrics?.loopPRStates(targets) : undefined;
+    const reviewTargets = targets.filter((t) => states?.get(t.repo + "/" + t.num) === "review");
+    const classifiedByKey = new Map<string, ReturnType<typeof classify>[number]>();
+    const batchById = new Map<string, Batch>();
+    if (reviewTargets.length && this.metrics) {
+      const reviewRepos = [...new Set(reviewTargets.map((t) => t.repo))];
+      const batches = this.batches?.(reviewRepos) ?? [];
+      for (const b of batches) batchById.set(b.id, b);
+      for (const row of classify(this.metrics.loopPRRows(reviewTargets), batches)) {
+        classifiedByKey.set(row.repo + "/" + row.num, row);
+      }
+    }
     const saved = new Set(
       this.db
         .query<{ key: string }, []>("SELECT key FROM loop_archive")
@@ -188,13 +216,30 @@ export class Loops {
     );
     return (repo: string, workspace: string, t: LoopTask) => {
       if (!terminal.has(t.state) || t.ambiguousPR) return;
-      const status = t.pr && states?.get(repo + "/" + t.pr);
-      if (status === "review" && t.state === "COMPLETED") return { readyForReview: true };
+      const key = repo + "/" + t.pr;
+      const status = t.pr && states?.get(key);
+      const isFresh = freshSet.has(repo);
+      if (status === "review" && t.state === "COMPLETED") {
+        const info = classifiedByKey.get(key);
+        const batch = info?.batchId ? batchById.get(info.batchId) : undefined;
+        const prStatus: LoopPRStatus = {
+          ...(info?.conflict ? { conflict: true } : {}),
+          ...(info?.rejected ? { rejected: true } : {}),
+          ...(info?.reviewed ? { reviewed: true } : {}),
+          ...(info?.base ? { base: info.base } : {}),
+          ...(batch?.state ? { batchStage: batch.state } : {}),
+          ...(batch && waitingOnPC(batch) ? { waitingOnPC: true } : {}),
+          ...(info?.codexReview ? { codexReview: info.codexReview } : {}),
+          ...(!isFresh ? { stale: true } : {}),
+        };
+        return { readyForReview: true, prStatus };
+      }
+      if (t.pr && !isFresh) return;
       if (t.pr ? status !== "closed" : !closed.has(t.state)) return;
-      const key = createHash("sha256")
+      const hash = createHash("sha256")
         .update(JSON.stringify([repo, workspace, t.id, t.updated, t.state, t.pr]))
         .digest("hex");
-      return { archiveKey: key, archived: saved.has(key) };
+      return { archiveKey: hash, archived: saved.has(hash) };
     };
   }
 
@@ -277,14 +322,14 @@ export class Loops {
       const freshSet = fresh ?? this.githubFreshness(now).fresh;
       const targets: { repo: string; num: number }[] = [];
       for (const entry of entries) {
-        if (!entry.ready || !freshSet.has(entry.repo)) continue;
+        if (!entry.ready) continue;
         for (const t of entry.all) {
           if (t.pr && terminal.has(t.state) && !t.ambiguousPR) {
             targets.push({ repo: entry.repo, num: t.pr });
           }
         }
       }
-      statusFor = this.taskStatus(targets);
+      statusFor = this.taskStatus(targets, freshSet);
     }
     const projects = entries.map(
       ({ repo, snapshot, board, paused, error, ready, all, solutions, waiting }) => {

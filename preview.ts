@@ -781,7 +781,7 @@ const server = Bun.serve({
       const repo = q.get("repo") ?? "";
       const rawNum = q.get("num") ?? "";
       const detail =
-        repos.includes(repo as Repo) && /^[1-9]\d*$/.test(rawNum)
+        loopRepos.includes(repo) && /^[1-9]\d*$/.test(rawNum)
           ? panel.prDetail(repo, Number(rawNum))
           : null;
       return Response.json(detail, { status: detail ? 200 : 404 });

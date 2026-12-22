@@ -117,6 +117,7 @@
           "isFocusableCandidate",
           "link",
           "notice",
+          "prDetail",
           "refresh",
           "restoreFocusTarget",
           "selectedRepo",

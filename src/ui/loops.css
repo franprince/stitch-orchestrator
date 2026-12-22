@@ -118,6 +118,36 @@
   padding: 10px var(--pad);
   font-size: 13px;
 }
+#loop-review-banner {
+  background: #ffb37114;
+  border-top: 1px solid color-mix(in srgb, var(--orange) 26%, var(--border));
+  color: var(--orange);
+  padding: 10px var(--pad);
+  font-size: 12.5px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.loop-review-banner-copy {
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.loop-review-banner-copy .icon {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--orange);
+}
+.loop-review-sync {
+  color: var(--orange);
+  font-size: 12.5px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+.loop-review-sync:hover {
+  color: #ffd3a8;
+}
 #loop-selection {
   background: #b49aff08;
   justify-content: space-between;
@@ -194,6 +224,9 @@
 }
 .loop-row.can-pick {
   grid-template-columns: 18px minmax(0, 1fr) auto 96px;
+}
+.loop-row.is-review {
+  grid-template-columns: 30px minmax(0, 1fr) auto auto;
 }
 .loop-row input {
   width: 16px;
@@ -293,7 +326,16 @@
 }
 .loop-result {
   justify-content: flex-end;
-  gap: 4px;
+  gap: 8px;
+}
+.loop-pr-btn {
+  height: 28px !important;
+  padding-inline: 10px !important;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.loop-detail-pr {
+  margin-top: 14px;
 }
 .loop-result a {
   font-size: 13px;
@@ -516,7 +558,8 @@
     gap: 6px;
   }
   .loop-row,
-  .loop-row.can-pick {
+  .loop-row.can-pick,
+  .loop-row.is-review {
     align-items: start;
     grid-template-columns: 20px 1fr auto;
     gap: 10px;
