@@ -113,6 +113,81 @@ function sandbox(r = repo) {
   };
 }
 
+test("a rejected scope request is tied to its revision and cannot lift an operator hold", async () => {
+  for (const mode of [
+    "new",
+    "same",
+    "moved again",
+    "operator",
+    "unknown",
+    "interrupted",
+    "wrong batch",
+    "missing",
+    "protected",
+    "rejected",
+  ]) {
+    const s = sandbox();
+    const pr = 21;
+    const sha = s.source(pr, "a").head.sha;
+    const parent = s.original([pr], "old", "Opus confirmó el bloqueo de #21.");
+    delete parent.session;
+    parent.reviewVerdict = "blocked";
+    parent.cloud = { phase: "review", jobs: [] };
+    parent.astra =
+      mode === "interrupted"
+        ? { interrupted: true }
+        : {
+            proposal: {
+              model: "astra",
+              durationMs: 1,
+              verdict: "block",
+              path: "src/app.ts",
+              reason: "Previous revision",
+            },
+          };
+    s.worker.save(parent, "hold", parent.message);
+    const error = "Astra requiere revisión manual del diff.";
+    const request = {
+      repo,
+      num: pr,
+      sha,
+      astraBatch: mode === "wrong batch" ? "other" : parent.id,
+    };
+    if (mode !== "missing") {
+      s.worker.requests.enqueue(request);
+      s.worker.requests.reject(request, error);
+    }
+    s.worker.setResolution(parent, {
+      pr,
+      sha,
+      status: "observing",
+      reason:
+        mode === "operator"
+          ? "En observación hasta que lo retomes desde el panel."
+          : mode === "unknown"
+            ? "Cierre sin confirmar. Revisá el PR en GitHub antes de retomarlo."
+            : error,
+    });
+    if (mode !== "same") s.source(pr, "b", mode === "protected" ? [".env"] : ["src/app.ts"]);
+    if (mode === "rejected") s.changes.add(pr);
+    s.q.replace(repo, [...s.prs.values()]);
+    if (mode === "moved again") s.source(pr, "c");
+    const restarted = s.boot();
+    await restarted.tick([repo]);
+    expect(s.calls).toHaveLength(mode === "new" ? 1 : 0);
+    if (mode === "new") {
+      expect(s.calls[0].items).toEqual([{ pr, head_sha: hash("b") }]);
+      expect(s.calls[0].base_sha).toBe(s.base.sha);
+      expect(restarted.requests.get(request)?.error).toBe(error);
+      await s.boot().tick([repo]);
+      expect(s.calls).toHaveLength(1);
+    } else if (mode !== "rejected") {
+      expect(restarted.all()[0].recovery?.[0].status).toBe("observing");
+    }
+    expect(s.writes).toHaveLength(0);
+  }
+});
+
 test("compatible stale approvals share a fresh review after develop moves", async () => {
   const s = sandbox();
   for (const [pr, letter] of [
