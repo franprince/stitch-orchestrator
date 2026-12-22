@@ -4674,6 +4674,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
     add: (opt: { text: string; value: string; disabled: boolean }) => void;
     append: (...nodes: (FakeNode | string)[]) => void;
     replaceChildren: (...nodes: (FakeNode | string)[]) => void;
+    contains: (target: FakeNode | null | undefined) => boolean;
     querySelector: (sel: string) => FakeNode | null;
     readonly selectedOptions: { text: string; value: string; disabled: boolean }[];
     readonly elements: FakeNode[];
@@ -4736,6 +4737,11 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
         node.textContent = "";
         node.append(...items);
       },
+      contains(target) {
+        if (!target) return false;
+        if (target === node) return true;
+        return node.children.some((c) => typeof c !== "string" && c.contains(target));
+      },
       querySelector(sel: string) {
         const clsName = sel.startsWith(".") ? sel.slice(1) : sel;
         const find = (cur: FakeNode): FakeNode | null => {
@@ -4792,6 +4798,20 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
 
   const secondRepo = "spoty-stats";
   let shownSection: FakeNode | null = null;
+  type BeforeCloseFn = (info?: {
+    reason?: string;
+    origin?: FakeNode | null;
+  }) => boolean | undefined;
+  const beforeCloseRef: { fn: BeforeCloseFn | null } = { fn: null };
+  const detailDialog = {
+    open: false,
+    closeCount: 0,
+    close() {
+      this.open = false;
+      this.closeCount++;
+      beforeCloseRef.fn = null;
+    },
+  };
   const healthCalls: unknown[] = [];
   const posted: { path: string; action: string; metered: string | null; lines: string | null }[] =
     [];
@@ -4838,6 +4858,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
     "span",
     "button",
     "healthDetail",
+    "setDetailBeforeClose",
     "showDetail",
     "postForm",
     "refresh",
@@ -4849,7 +4870,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   )(
     { selectors: [makeItem(repo), makeItem(secondRepo)] },
     { haiku: "Haiku", sonnet: "Sonnet", opus: "Opus" },
-    () => ({ value: repo }),
+    (id: string) => (id === "detail" ? detailDialog : { value: repo }),
     (tag: string, cls = "", ...kids: (FakeNode | string)[]) => makeNode(tag, cls, ...kids),
     (cls = "", ...kids: (FakeNode | string)[]) => makeNode("div", cls, ...kids),
     (cls = "", ...kids: (FakeNode | string)[]) => makeNode("span", cls, ...kids),
@@ -4858,8 +4879,15 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
       btn.onclick = onclick;
       return btn;
     },
-    (opts: unknown) => healthCalls.push(opts),
+    (opts: unknown) => {
+      healthCalls.push(opts);
+    },
+    (fn: BeforeCloseFn | null) => {
+      beforeCloseRef.fn = typeof fn === "function" ? fn : null;
+    },
     (_title: string, section: FakeNode) => {
+      beforeCloseRef.fn = null;
+      detailDialog.open = true;
       shownSection = section;
     },
     async (path: string, body: URLSearchParams) => {
@@ -4958,7 +4986,7 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   expect(textOfNode(getAlert())).toBe("");
   expect(textOfNode(getStatus())).toBe("");
 
-  // 4. Dirty guard on project switch: keeps active repo, shows inline confirm, cancel restores repo & keeps edits.
+  // 4. Dirty guard on project switch: keeps active repo, shows inline confirm, focuses safe cancel button, cancel restores repo & keeps edits.
   const linesInput = getControl("lines");
   linesInput.value = "450";
   getForm().oninput!();
@@ -4971,10 +4999,14 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
     secondRepo,
   );
   const cancelBtn = getButtonByText("Seguir editando");
+  const proceedSwitchBtn = getButtonByText("Descartar y cambiar");
+  expect(cancelBtn.focused).toBe(1);
+  expect(proceedSwitchBtn.focused).toBe(0);
   cancelBtn.onclick!();
   expect(getConfirm().hidden).toBeTrue();
   expect(projectSelect.value).toBe(repo);
   expect(linesInput.value).toBe("450");
+  expect(projectSelect.focused).toBe(1);
 
   // 5. Dirty guard on back navigation: cancel keeps form, reverting edits clears prompt automatically.
   backBtn.onclick!();
@@ -5027,14 +5059,450 @@ test("selectorDetail guards dirty navigation inline, keeps Astra consent in stic
   expect(projectSelect.value).toBe(secondRepo);
   expect(String(getControl("lines").value)).toBe("300");
 
-  // 9. Confirming discard on back navigation invokes healthDetail({ tab: "status" }).
-  getControl("files").value = "25";
+  // 9. Dirty guard on dialog close (.dismiss and Escape cancel), safe cancel focus, repeat Escape origin preservation, and clean/confirmed close.
+  const filesInput = getControl("files");
+  const dismissBtn = makeNode("button", "dismiss", "Cerrar");
+  // Clean close allows immediate dismissal.
+  expect(beforeCloseRef.fn?.({ reason: "dismiss", origin: dismissBtn })).toBe(true);
+  expect(getConfirm().hidden).toBeTrue();
+
+  filesInput.value = "25";
   getForm().oninput!();
-  backBtn.onclick!();
+
+  // Dirty .dismiss blocks close, shows es-AR close copy, focuses safe dirtyCancel, and cancel restores focus to .dismiss.
+  const closeCancelBtn = getButtonByText("Seguir editando");
+  const closeCancelFocusBefore = closeCancelBtn.focused;
+  expect(beforeCloseRef.fn?.({ reason: "dismiss", origin: dismissBtn })).toBe(false);
+  expect(detailDialog.open).toBeTrue();
+  expect(detailDialog.closeCount).toBe(0);
   expect(getConfirm().hidden).toBeFalse();
-  const discardBackBtn = getButtonByText("Descartar y salir");
+  expect(textOfNode(getConfirm())).toContain(
+    `Hay cambios sin guardar en ${secondRepo}. Si cerrás el selector, se van a descartar.`,
+  );
+  const discardCloseBtn = getButtonByText("Descartar y cerrar");
+  expect(closeCancelBtn.focused).toBe(closeCancelFocusBefore + 1);
+  expect(discardCloseBtn.focused).toBe(0);
+  closeCancelBtn.onclick!();
+  expect(getConfirm().hidden).toBeTrue();
+  expect(dismissBtn.focused).toBe(1);
+
+  // Dirty Escape cancel blocks close, focuses dirtyCancel, repeat Escape keeps original origin and re-focuses dirtyCancel.
+  const filesFocusBefore = filesInput.focused;
+  expect(beforeCloseRef.fn?.({ reason: "cancel", origin: filesInput })).toBe(false);
+  expect(getConfirm().hidden).toBeFalse();
+  expect(closeCancelBtn.focused).toBe(closeCancelFocusBefore + 2);
+  expect(beforeCloseRef.fn?.({ reason: "cancel", origin: closeCancelBtn })).toBe(false);
+  expect(getConfirm().hidden).toBeFalse();
+  expect(closeCancelBtn.focused).toBe(closeCancelFocusBefore + 3);
+  closeCancelBtn.onclick!();
+  expect(getConfirm().hidden).toBeTrue();
+  expect(filesInput.focused).toBe(filesFocusBefore + 1);
+
+  // Reverting edits clears the guard so subsequent close exits immediately.
+  filesInput.value = "10";
+  getForm().oninput!();
+  expect(beforeCloseRef.fn?.({ reason: "cancel", origin: filesInput })).toBe(true);
+
+  // Confirming "Descartar y cerrar" clears the before-close hook and closes #detail.
+  filesInput.value = "30";
+  getForm().oninput!();
+  expect(beforeCloseRef.fn?.({ reason: "dismiss", origin: dismissBtn })).toBe(false);
+  expect(getConfirm().hidden).toBeFalse();
+  getButtonByText("Descartar y cerrar").onclick!();
+  expect(detailDialog.open).toBeFalse();
+  expect(detailDialog.closeCount).toBe(1);
+  expect(beforeCloseRef.fn).toBeNull();
+
+  // 10. Reopening selectorDetail and confirming discard on back navigation invokes healthDetail({ tab: "status" }) and clears the close hook.
+  selectorDetail();
+  const reopenedRoot = shownSection!;
+  const reopenedBack = reopenedRoot.children[0] as FakeNode;
+  const reopenedForm = (reopenedRoot.children[2] as FakeNode).children[0] as FakeNode;
+  const reopenedFiles = reopenedForm.elements.find((e) => e.name === "files")!;
+  reopenedFiles.value = "25";
+  reopenedForm.oninput!();
+  reopenedBack.onclick!();
+  const reopenedConfirm = reopenedRoot.querySelector(".selector-confirm")!;
+  expect(reopenedConfirm.hidden).toBeFalse();
+  const discardBackBtn = reopenedForm.elements.find(
+    (e) => e.tag === "button" && e.textContent === "Descartar y salir",
+  )!;
   discardBackBtn.onclick!();
   expect(healthCalls.length).toBe(2);
+});
+
+test("panel #detail before-close hook guards dirty selector dismiss/cancel and keeps other dialogs and views immediate", async () => {
+  const elements = new Map<string, any>();
+  const makeEl = (id = "", tag = "div") => {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, { fn: (e?: any) => void; once?: boolean }[]>();
+    const options: any[] = [];
+    const node: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      title: "",
+      type: "",
+      name: "",
+      value: "",
+      checked: false,
+      hidden: false,
+      disabled: false,
+      open: false,
+      isConnected: true,
+      dataset: {} as Record<string, string>,
+      children: [] as any[],
+      options,
+      parentElement: { hidden: false },
+      get firstElementChild() {
+        if (!this._first) this._first = makeEl("", "span");
+        return this._first;
+      },
+      get lastElementChild() {
+        if (!this._last) this._last = makeEl("", "span");
+        return this._last;
+      },
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {
+          return false;
+        },
+        contains() {
+          return false;
+        },
+      },
+      get selectedOptions() {
+        const match = options.find((o) => o.value === this.value);
+        return match ? [match] : [{ text: this.value || "Todos", disabled: false }];
+      },
+      get elements() {
+        const out: any[] = [];
+        const visit = (cur: any) => {
+          for (const child of cur.children ?? []) {
+            if (!child || typeof child !== "object") continue;
+            if (["INPUT", "SELECT", "BUTTON"].includes(child.tagName)) out.push(child);
+            visit(child);
+          }
+        };
+        visit(this);
+        return out;
+      },
+      add(opt: any) {
+        if (!options.length && !this.value) this.value = opt.value;
+        options.push(opt);
+      },
+      append(...nodes: any[]) {
+        for (const n of nodes) {
+          if (typeof n === "string") {
+            this.textContent += n;
+          } else if (n && typeof n === "object") {
+            n._parent = this;
+            this.children.push(n);
+          }
+        }
+      },
+      replaceChildren(...nodes: any[]) {
+        this.children = [];
+        this.textContent = "";
+        this.append(...nodes);
+      },
+      contains(target: any) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur._parent ?? null;
+        }
+        return false;
+      },
+      closest(sel: string) {
+        if (sel === "dialog") {
+          let cur: any = this;
+          while (cur) {
+            if (cur.tagName === "DIALOG") return cur;
+            cur = cur._parent ?? null;
+          }
+        }
+        return null;
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+      addEventListener(type: string, fn: (e?: any) => void, opts?: { once?: boolean }) {
+        const list = listeners.get(type) ?? [];
+        list.push({ fn, once: opts?.once });
+        listeners.set(type, list);
+      },
+      dispatchEvent(event: {
+        type: string;
+        defaultPrevented: boolean;
+        preventDefault: () => void;
+      }) {
+        const list = listeners.get(event.type) ?? [];
+        for (const entry of [...list]) entry.fn(event);
+        return !event.defaultPrevented;
+      },
+      querySelector(sel: string) {
+        if (sel.startsWith(".")) {
+          const cls = sel.slice(1);
+          const find = (cur: any): any => {
+            for (const child of cur.children ?? []) {
+              if (!child || typeof child !== "object") continue;
+              if (child.className.split(/\s+/).includes(cls)) return child;
+              const found = find(child);
+              if (found) return found;
+            }
+            return null;
+          };
+          return find(this);
+        }
+        return makeEl();
+      },
+      querySelectorAll() {
+        return [];
+      },
+      focus() {
+        doc.activeElement = this;
+      },
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        this.open = false;
+        this.onclose?.();
+        const list = listeners.get("close") ?? [];
+        for (const entry of [...list]) entry.fn();
+      },
+    };
+    return node;
+  };
+
+  const getEl = (id: string) => {
+    if (!elements.has(id)) {
+      const tag = id === "detail" || id === "help" || id === "modal" ? "dialog" : "div";
+      elements.set(id, makeEl(id, tag));
+    }
+    return elements.get(id);
+  };
+
+  const detailDialog = getEl("detail");
+  const detailContent = getEl("detail-content");
+  const detailDismiss = makeEl("", "button");
+  detailDismiss.className = "dismiss";
+  detailDialog.append(detailDismiss, detailContent);
+
+  const helpDialog = getEl("help");
+  const helpDismiss = makeEl("", "button");
+  helpDismiss.className = "dismiss";
+  helpDialog.append(helpDismiss);
+
+  const noticeEl = getEl("notice");
+  const noticeDismiss = makeEl("", "button");
+  noticeDismiss.className = "dismiss";
+  noticeEl.append(noticeDismiss);
+
+  const opener = makeEl("opener", "button");
+  const doc: any = {
+    body: { tagName: "BODY" },
+    documentElement: { tagName: "HTML" },
+    hidden: false,
+    activeElement: opener,
+    getElementById: (id: string) => getEl(id),
+    createElement: (tag: string) => makeEl("", tag),
+    createElementNS: (_ns: string, tag: string) => makeEl("", tag),
+    addEventListener() {},
+    querySelector: (sel: string) => {
+      if (sel === "dialog[open]") {
+        if (detailDialog.open) return detailDialog;
+        if (helpDialog.open) return helpDialog;
+      }
+      return null;
+    },
+    querySelectorAll: (sel: string) => {
+      if (sel === "dialog") return [detailDialog, helpDialog];
+      if (sel === "dialog .dismiss") return [detailDismiss, helpDismiss];
+      return [];
+    },
+  };
+
+  const snap = {
+    ...sampleSnapshot(),
+    selectors: [
+      {
+        repo,
+        mode: "github",
+        revision: 1,
+        models: ["haiku", "codex", "sonnet", "opus", "astra"],
+        integrations: ["sonnet", "opus"],
+        bounds: { lines: 5000, files: 200 },
+        defaults: {
+          simple: "haiku",
+          standard: "sonnet",
+          complex: "opus",
+          lines: 300,
+          files: 10,
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+        },
+        settings: {
+          simple: "haiku",
+          standard: "sonnet",
+          complex: "opus",
+          lines: 300,
+          files: 10,
+          standardBatch: "sonnet",
+          complexBatch: "opus",
+        },
+      },
+    ],
+  };
+
+  class FakeOption {
+    disabled = false;
+    constructor(
+      public text: string,
+      public value: string,
+    ) {}
+  }
+
+  const api = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    `${classificationSource}
+    ${batchMapSource}
+    ${loopsSource}
+    ${selectorSource}
+    ${processingSource}
+    ${resolutionSource}
+    ${unblockSource}
+    ${reasonsSource}
+    ${panelSource}
+    return { selectorDetail, showDetail, setDetailAbort: (c) => { detailAbort = c; }, getDetailAbort: () => detailAbort };`,
+  )(
+    snap,
+    doc,
+    { onhashchange: null, scrollTo() {} },
+    { hash: "#resumen", search: "", replace() {}, reload() {} },
+    { replaceState() {} },
+    async () => Response.json(snap),
+    class {},
+    FakeOption,
+    { escape: (s: string) => s },
+    () => 1,
+    () => {},
+    () => 1,
+  );
+
+  // Open Model Selector from opener button
+  doc.activeElement = opener;
+  api.selectorDetail();
+  expect(detailDialog.open).toBeTrue();
+
+  const findInDetail = (pred: (n: any) => boolean): any => {
+    const visit = (node: any): any => {
+      for (const c of node.children ?? []) {
+        if (!c || typeof c !== "object") continue;
+        if (pred(c)) return c;
+        const found = visit(c);
+        if (found) return found;
+      }
+      return null;
+    };
+    return visit(detailContent);
+  };
+
+  const form = findInDetail((n) => n.tagName === "FORM");
+  const linesInput = form.elements.find((e: any) => e.name === "lines");
+  linesInput.value = "450";
+  form.oninput();
+
+  // 1. Clicking #detail .dismiss while dirty blocks close and focuses Seguir editando
+  detailDismiss.onclick();
+  expect(detailDialog.open).toBeTrue();
+  const cancelBtn = form.elements.find(
+    (e: any) => e.tagName === "BUTTON" && e.textContent === "Seguir editando",
+  );
+  const proceedBtn = form.elements.find(
+    (e: any) => e.tagName === "BUTTON" && e.textContent === "Descartar y cerrar",
+  );
+  expect(doc.activeElement).toBe(cancelBtn);
+  expect(proceedBtn).toBeTruthy();
+
+  // Other dialogs (#help .dismiss) still close immediately
+  helpDialog.showModal();
+  helpDismiss.onclick();
+  expect(helpDialog.open).toBeFalse();
+
+  // Cancelling restores focus to #detail .dismiss
+  cancelBtn.onclick();
+  expect(doc.activeElement).toBe(detailDismiss);
+
+  // 2. Pressing Escape (cancel event) while dirty calls preventDefault() and keeps #detail open
+  linesInput.focus();
+  const makeCancelEvent = () => {
+    const ev = {
+      type: "cancel",
+      defaultPrevented: false,
+      preventDefault() {
+        ev.defaultPrevented = true;
+      },
+    };
+    return ev;
+  };
+  const esc1 = makeCancelEvent();
+  detailDialog.dispatchEvent(esc1);
+  expect(esc1.defaultPrevented).toBeTrue();
+  expect(detailDialog.open).toBeTrue();
+  expect(doc.activeElement).toBe(cancelBtn);
+
+  // Repeat Escape while confirm is visible preserves linesInput as origin and keeps focus on cancelBtn
+  const esc2 = makeCancelEvent();
+  detailDialog.dispatchEvent(esc2);
+  expect(esc2.defaultPrevented).toBeTrue();
+  expect(doc.activeElement).toBe(cancelBtn);
+  cancelBtn.onclick();
+  expect(doc.activeElement).toBe(linesInput);
+
+  // 3. Confirming "Descartar y cerrar" closes #detail and restores focus to opener
+  detailDismiss.onclick();
+  proceedBtn.onclick();
+  expect(detailDialog.open).toBeFalse();
+  expect(doc.activeElement).toBe(opener);
+
+  // 4. Switching from dirty selector to another showDetail view clears the guard; .dismiss closes immediately with abort + focus restore
+  doc.activeElement = opener;
+  api.selectorDetail();
+  const form2 = findInDetail((n) => n.tagName === "FORM");
+  form2.elements.find((e: any) => e.name === "lines").value = "777";
+  form2.oninput();
+  const abortController = new AbortController();
+  api.showDetail("Otro detalle", makeEl("", "p"));
+  api.setDetailAbort(abortController);
+  const nonSelectorCancel = makeCancelEvent();
+  detailDialog.dispatchEvent(nonSelectorCancel);
+  expect(nonSelectorCancel.defaultPrevented).toBeFalse();
+  detailDismiss.onclick();
+  expect(detailDialog.open).toBeFalse();
+  expect(abortController.signal.aborted).toBeTrue();
+  expect(api.getDetailAbort()).toBeNull();
+  expect(doc.activeElement).toBe(opener);
 });
 
 test("displayList() preserves exact filter semantics with O(1) DOM reads via paginated endpoints", async () => {
