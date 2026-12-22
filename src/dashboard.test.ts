@@ -1316,6 +1316,120 @@ test("dashboard UI renders eligibility badges, blocker details without 1h wait t
   api.prDetail(r204);
   expect(getEl("detail-content").textContent).toContain("PR de integración abierto");
 
+  // Unified waitInfo coverage across all WaitReason values, eligible, solo-wait variants, and fallbacks
+  const assertWaitState = (eligibility: any, expectedSummary: string, expectedDetail: string) => {
+    const row = { ...r203, eligibility };
+    const cell = api.reason(row);
+    expect(cell.textContent).toContain("Esperando lote");
+    expect(cell.textContent).toContain(expectedSummary);
+    expect(cell.title).toBe(expectedDetail);
+    api.prDetail(row);
+    expect(getEl("detail-content").textContent).toContain(
+      `No hay lote asociado a este SHA. ${expectedDetail}`,
+    );
+  };
+
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "astra-pending" },
+    "Astra está evaluando el diff",
+    "Astra evaluará el diff antes de la revisión configurada.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "astra-unavailable" },
+    "Evaluación sin confirmar",
+    "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.",
+  );
+  // Precedence: astra-pending and astra-unavailable take priority over status === "eligible"
+  assertWaitState(
+    { status: "eligible", source: "worker", reason: "astra-pending" },
+    "Astra está evaluando el diff",
+    "Astra evaluará el diff antes de la revisión configurada.",
+  );
+  assertWaitState(
+    { status: "eligible", source: "worker", reason: "astra-unavailable" },
+    "Evaluación sin confirmar",
+    "Falta confirmar el diff o la respuesta de Astra. El worker volverá a comprobarlo.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "integrating" },
+    "Lote en integración",
+    "Este PR es apto, pero hay un PR de integración abierto en este proyecto. Stitch retomará la cola cuando termine.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "file-overlap" },
+    "Comparte archivos con otro PR",
+    "Este PR es apto, pero comparte archivos con otro PR seleccionado en el último ciclo. Entrará en un lote posterior.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "batch-capacity" },
+    "Sin espacio en el lote actual",
+    "Este PR es apto, pero no entró en la capacidad del último lote. Esperará al próximo ciclo.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "reserved" },
+    "En recuperación de lote previo",
+    "Este PR está reservado mientras se resuelve la recuperación de un lote anterior.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "incomplete-files" },
+    "Archivos pendientes de validar",
+    "GitHub no devolvió el listado completo de archivos para validar este PR. El worker volverá a comprobarlo.",
+  );
+
+  // solo-wait: positive minutes, expired until, and missing until
+  const soloPositive = {
+    status: "waiting",
+    source: "worker",
+    reason: "solo-wait",
+    until: Date.now() + 7 * 60_000,
+  };
+  const soloCell = api.reason({ ...r203, eligibility: soloPositive });
+  expect(soloCell.textContent).toContain("En espera · faltan 7 min");
+  expect(soloCell.title).toBe(
+    "Este PR es apto para agrupación. Está en espera (faltan 7 min) por si aparece otro PR compatible antes de revisarlo solo.",
+  );
+  api.prDetail({ ...r203, eligibility: soloPositive });
+  expect(getEl("detail-content").textContent).toContain(
+    `No hay lote asociado a este SHA. ${soloCell.title}`,
+  );
+
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "solo-wait", until: Date.now() - 60_000 },
+    "Listo para el próximo ciclo",
+    "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "solo-wait" },
+    "Listo para el próximo ciclo",
+    "Este PR ya cumplió la espera y puede entrar en el próximo ciclo.",
+  );
+
+  // eligible and unknown fallback reflect dynamic data.quota changes via batchRule()
+  const prevQuota = api.data.quota;
+  api.data.quota = { ...prevQuota, batchSize: 3, singleMinutes: 15 };
+  assertWaitState(
+    { status: "eligible", source: "worker" },
+    "Apto · próximo ciclo",
+    "Este PR es apto para agrupación automática. Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "unknown-reason" },
+    "En espera",
+    "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
+  );
+  assertWaitState(
+    { status: "waiting", source: "worker", reason: "toString" },
+    "En espera",
+    "Se agrupan hasta 3 PRs sin archivos en común. Un PR solo espera 15 min desde su creación.",
+  );
+  api.data.quota = { ...prevQuota, batchSize: 1, singleMinutes: 0 };
+  assertWaitState(
+    { status: "eligible", source: "worker" },
+    "Apto · próximo ciclo",
+    "Este PR es apto para agrupación automática. Se revisa un PR por lote. Un PR puede ir solo desde su creación.",
+  );
+  api.data.quota = prevQuota;
+
   // Eligibility filter isolates excluded vs waiting PRs
   const eligibleNumbers = (eligibility: string) =>
     panel
