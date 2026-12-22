@@ -629,8 +629,13 @@ export class Loops {
     return this.runChange(form, true);
   }
 
+  syncCooldownRemainingMs(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): number {
+    if (this.lastManualSync <= 0) return 0;
+    return Math.max(0, Math.min(cooldownMs, this.lastManualSync + cooldownMs - now));
+  }
+
   requestSync(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): "syncing" | "cooldown" {
-    if (this.lastManualSync > 0 && now - this.lastManualSync < cooldownMs) return "cooldown";
+    if (this.syncCooldownRemainingMs(now, cooldownMs) > 0) return "cooldown";
     this.lastManualSync = now;
     if (this.refreshGitHub && !this.githubSyncing)
       this.githubSyncing = this.refreshGitHub()

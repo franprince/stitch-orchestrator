@@ -150,6 +150,10 @@ function createLoopPanel() {
     loading,
     error,
     timer,
+    cooldownTimer = null,
+    cooldownRemainingMs = 0,
+    cooldownUntil = 0,
+    cooldownNotice = false,
     syncPoll = null,
     syncing = false,
     saving = false;
@@ -224,6 +228,91 @@ function createLoopPanel() {
     return result;
   }
 
+  function loopNotice(message, tone = false, action = null) {
+    notice(message, tone, action);
+    const box = $("notice");
+    if (box?.dataset) box.dataset.scope = "loops";
+  }
+  function clearLoopNotice() {
+    if ($("notice")?.dataset?.scope === "loops") clearNotice();
+  }
+  function cooldownSeconds() {
+    return cooldownRemainingMs > 0 ? Math.ceil(cooldownRemainingMs / 1000) : 0;
+  }
+  function applyRefreshCooldown() {
+    const seconds = cooldownSeconds();
+    const btn = $("refresh");
+    if (location.hash === "#loops" && seconds > 0) {
+      btn.disabled = true;
+      btn.title = "Esperá " + seconds + " s para volver a actualizar";
+    } else {
+      btn.disabled = false;
+      if (location.hash === "#loops") btn.title = "Actualizar loops";
+    }
+  }
+  function clearCooldown({ dismissNotice = false } = {}) {
+    clearTimeout(cooldownTimer);
+    cooldownTimer = null;
+    cooldownRemainingMs = 0;
+    cooldownUntil = 0;
+    $("refresh").disabled = false;
+    if (location.hash === "#loops") $("refresh").title = "Actualizar loops";
+    if (dismissNotice && cooldownNotice) {
+      cooldownNotice = false;
+      clearLoopNotice();
+    } else {
+      cooldownNotice = false;
+    }
+  }
+  function startCooldown(ms) {
+    clearTimeout(cooldownTimer);
+    cooldownTimer = null;
+    const remaining = typeof ms === "number" && Number.isFinite(ms) ? Math.max(0, ms) : 0;
+    if (remaining <= 0) {
+      cooldownRemainingMs = 0;
+      cooldownUntil = 0;
+      cooldownNotice = false;
+      applyRefreshCooldown();
+      loopNotice("Ya se sincronizó recién. Mostrando los últimos datos disponibles.", "info");
+      return;
+    }
+    cooldownRemainingMs = remaining;
+    cooldownUntil = Date.now() + remaining;
+    cooldownNotice = true;
+    const renderNotice = (seconds) => {
+      const text = "Ya se sincronizó recién. Podés volver a actualizar en " + seconds + " s.";
+      const box = $("notice");
+      if (cooldownNotice && !box.hidden && box.dataset.scope === "loops") {
+        box.firstElementChild.textContent = text;
+      }
+    };
+    const schedule = () => {
+      const step = cooldownRemainingMs % 1000 || 1000;
+      cooldownTimer = setTimeout(() => {
+        if (location.hash !== "#loops") {
+          clearCooldown({ dismissNotice: true });
+          return;
+        }
+        cooldownRemainingMs = Math.min(
+          Math.max(0, cooldownRemainingMs - step),
+          Math.max(0, cooldownUntil - Date.now()),
+        );
+        const seconds = cooldownSeconds();
+        if (seconds <= 0) {
+          clearCooldown({ dismissNotice: true });
+          return;
+        }
+        applyRefreshCooldown();
+        renderNotice(seconds);
+        schedule();
+      }, step);
+    };
+    const seconds = cooldownSeconds();
+    applyRefreshCooldown();
+    loopNotice("Ya se sincronizó recién. Podés volver a actualizar en " + seconds + " s.", "info");
+    schedule();
+  }
+
   function reset({ reload = false } = {}) {
     if (reload && !saving) {
       invalidate();
@@ -233,6 +322,8 @@ function createLoopPanel() {
     } else if (location.hash !== "#loops") {
       syncPoll = null;
       clearTimeout(timer);
+      clearCooldown();
+      clearLoopNotice();
     }
     page = 0;
     loop = "";
@@ -251,6 +342,7 @@ function createLoopPanel() {
     error = "";
     syncPoll = null;
     clearTimeout(timer);
+    clearCooldown();
   }
 
   function updateSyncPoll(fresh) {
@@ -275,7 +367,7 @@ function createLoopPanel() {
     if ((done || syncPoll.githubOnly) && !fresh.githubSyncing) syncPoll = null;
     else if (syncPoll.remaining <= 0) {
       syncPoll = null;
-      notice(
+      loopNotice(
         "La sincronización sigue pendiente. El panel volverá a consultar los datos automáticamente.",
         true,
       );
@@ -338,6 +430,7 @@ function createLoopPanel() {
         if (result.result === "cooldown" && syncPoll) {
           updateSyncPoll(board);
         } else if ((result.result === "syncing" || board?.githubSyncing) && active.length) {
+          if (result.result === "syncing") clearCooldown({ dismissNotice: true });
           syncPoll = {
             githubOnly: result.result === "cooldown",
             cycle: typeof board?.syncCycle === "number" ? board.syncCycle : null,
@@ -345,9 +438,9 @@ function createLoopPanel() {
             remaining: 15,
           };
         } else if (result.result === "cooldown") {
-          notice(
-            "Ya se solicitó una sincronización hace unos segundos. Mostrando los últimos datos disponibles.",
-          );
+          startCooldown(result.cooldownMs);
+        } else if (result.result === "syncing") {
+          clearCooldown({ dismissNotice: true });
         }
       },
       {
@@ -477,7 +570,7 @@ function createLoopPanel() {
         if (r.reloaded) return;
         if (r.stale) {
           enterStaleRecovery();
-          if (!isCurrent()) notice(feedback.textContent, true);
+          if (!isCurrent()) loopNotice(feedback.textContent, true);
           return;
         }
         const result = r.data;
@@ -488,7 +581,7 @@ function createLoopPanel() {
           tab = 1;
           page = 0;
         }
-        notice(
+        loopNotice(
           {
             queued: "Solicitud en cola. Se validará de nuevo antes de enviarla a Stitch.",
             saved: "Configuración de Loops guardada.",
@@ -504,7 +597,7 @@ function createLoopPanel() {
           "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a enviar.",
           "Comprobar estado",
         );
-        if (!isCurrent()) notice(feedback.textContent, true);
+        if (!isCurrent()) loopNotice(feedback.textContent, true);
       } finally {
         saving = false;
       }
@@ -921,7 +1014,7 @@ function createLoopPanel() {
       pick.onchange = () => {
         if (pick.checked && picks.size >= 50) {
           pick.checked = false;
-          return notice("Seleccioná hasta 50 tareas por vez.", true);
+          return loopNotice("Seleccioná hasta 50 tareas por vez.", true);
         }
         if (pick.checked) picks.set(t.key, { p, options, selected: t });
         else picks.delete(t.key);
@@ -1146,7 +1239,7 @@ function createLoopPanel() {
     if (location.hash !== "#loops") return;
     withFocusPreserved($("loop-panel"), () => {
       $("loop-settings").disabled = !board || !!error;
-      $("refresh").title = "Actualizar loops";
+      applyRefreshCooldown();
       $("stamp").textContent = "Consultando Stitch…";
       if (!data.loopRepos.length || (!board && error)) {
         $("stamp").textContent = "Actualizar";
@@ -1183,7 +1276,9 @@ function createLoopPanel() {
         : !activeProjects.length
           ? "Loops en pausa"
           : syncPoll
-            ? "Sincronizando Stitch…"
+            ? syncPoll.githubOnly
+              ? "Sincronizando GitHub…"
+              : "Sincronizando Stitch…"
             : at
               ? (stale || error || activeProjects.some((p) => p.error)
                   ? "Última sincronización de Stitch "
