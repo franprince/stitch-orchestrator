@@ -9,7 +9,8 @@ type EligibilityReason =
   | "too-many-non-backend-lines"
   | "renamed-files"
   | "restricted-paths"
-  | "astra-manual";
+  | "astra-manual"
+  | "astra-error";
 
 type WaitReason =
   | "integrating"
@@ -31,6 +32,7 @@ export type EligibilityStatus =
       lines?: number;
       restricted?: number;
       renamed?: number;
+      astraReason?: string;
       source: EligibilitySource;
     }
   | {

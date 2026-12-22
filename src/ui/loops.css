@@ -344,6 +344,13 @@
   height: 14px;
   stroke-width: 2;
 }
+.loop-consult-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  white-space: nowrap;
+}
 .loop-choice-advice {
   margin-top: 10px;
   padding: 10px 12px;

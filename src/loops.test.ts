@@ -1855,6 +1855,119 @@ test("loop_dismissals migration adds title and goals columns idempotently withou
   ]);
 });
 
+test("manual retry clears failed or timed-out Loop consultations, wakes the poller, and never overrides confirmed decisions", async () => {
+  for (const mode of ["error", "timeout"] as const) {
+    const s = automaticExample(new Error("upstream 503"));
+    s.source.solutions[0].risk = "HIGH";
+    await s.loops.tick();
+    if (mode === "timeout") {
+      s.db.run("UPDATE loop_decisions SET result=NULL");
+    }
+    const stalled = s.restart();
+    await stalled.tick();
+    // No automatic second call without operator click.
+    expect(s.requests).toHaveLength(1);
+    const viewBefore = stalled.view();
+    const sol = viewBefore.projects[0].solutions[0] as {
+      key: string;
+      automatic?: string;
+      retryConsultation?: boolean;
+    };
+    expect(sol.retryConsultation).toBe(true);
+    expect(sol.automatic).toContain("Podés reintentarla manualmente.");
+
+    let woke = 0;
+    stalled.wake = () => {
+      woke++;
+    };
+    // Reject invalid confirmation or stale revision.
+    expect(
+      stalled.mutate(
+        new URLSearchParams({
+          action: "retry",
+          revision: String(viewBefore.revision),
+          pick: sol.key,
+          confirm: "wrong",
+        }),
+      ).result,
+    ).toBe("invalid");
+    expect(
+      stalled.mutate(
+        new URLSearchParams({
+          action: "retry",
+          revision: String(viewBefore.revision + 1),
+          pick: sol.key,
+          confirm: "retry:" + sol.key,
+        }),
+      ).result,
+    ).toBe("stale");
+    expect(woke).toBe(0);
+
+    // Valid manual retry clears the failed row and wakes the poller.
+    const retried = stalled.mutate(
+      new URLSearchParams({
+        action: "retry",
+        revision: String(viewBefore.revision),
+        pick: sol.key,
+        confirm: "retry:" + sol.key,
+      }),
+    );
+    expect(retried.result).toBe("retried");
+    expect(woke).toBe(1);
+    expect(
+      (retried.board?.projects[0].solutions[0] as { retryConsultation?: boolean } | undefined)
+        ?.retryConsultation,
+    ).toBeUndefined();
+
+    // Now the next tick performs one fresh paid call and starts the task.
+    s.config.request = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      return Response.json({
+        status: "completed",
+        model: body.model,
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: JSON.stringify({
+                  action: "start",
+                  choice: 1,
+                  reason: "Aprobada en reintento.",
+                }),
+              },
+            ],
+          },
+        ],
+      });
+    }) as typeof fetch;
+    await stalled.tick();
+    expect(s.started).toEqual(["a"]);
+  }
+
+  // Confirmed decisions cannot be cleared via action=retry.
+  const confirmed = automaticExample({ action: "defer", choice: 0, reason: "Duda real." });
+  confirmed.source.solutions[0].risk = "HIGH";
+  await confirmed.loops.tick();
+  await confirmed.loops.tick();
+  const v = confirmed.loops.view();
+  const sol = v.projects[0].solutions[0] as { key: string; retryConsultation?: boolean };
+  expect(sol.retryConsultation).toBeUndefined();
+  expect(
+    confirmed.loops.mutate(
+      new URLSearchParams({
+        action: "retry",
+        revision: String(v.revision),
+        pick: sol.key,
+        confirm: "retry:" + sol.key,
+      }),
+    ).result,
+  ).toBe("stale");
+});
+
 test("automatic view attaches automatic note only to the lower-ranked chosen alternative on start and to all options on non-start", async () => {
   const s = automaticExample({ action: "start", choice: 2, reason: "Alternativa más segura." });
   s.source.solutions = [

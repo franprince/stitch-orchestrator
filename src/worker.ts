@@ -458,6 +458,17 @@ export class Worker {
   scopeDecision(repo: Repo, pr: number, head: string) {
     return this.astraScope.latest(repo, pr, head);
   }
+  retryAstraScope(repo: Repo, pr: number, head: string) {
+    if (!this.astraScope.retry(repo, pr, head)) return false;
+    this.recordEligibility(repo, pr, head, {
+      status: "waiting",
+      source: "worker",
+      reason: "astra-pending",
+    });
+    const notes = this.notes.get(repo);
+    if (notes?.delete(pr + ":" + head)) this._planningRevision++;
+    return true;
+  }
   protected scope(
     api: API,
     repo: Repo,
@@ -479,18 +490,34 @@ export class Worker {
   ) {
     const result = this.scope(api, repo, item, base);
     if (result === "allow") return true;
-    if (result === "manual") reject?.("Astra requiere revisión manual del diff.");
+    const detail =
+      result === "manual" ? this.astraScope.latest(repo, item.pr, item.head_sha) : null;
+    const astraReason = detail?.verdict === "manual" && detail.reason ? detail.reason : undefined;
+    if (result === "manual")
+      reject?.(
+        astraReason
+          ? "Astra requiere revisión manual del diff: " + astraReason
+          : "Astra requiere revisión manual del diff.",
+      );
+    if (result === "error") reject?.("No se pudo confirmar la evaluación de Astra.");
     this.recordEligibility(
       repo,
       item.pr,
       item.head_sha,
       result === "manual"
-        ? { status: "excluded", source: "worker", reasons: ["astra-manual"] }
-        : {
-            status: "waiting",
+        ? {
+            status: "excluded",
             source: "worker",
-            reason: result === "pending" ? "astra-pending" : "astra-unavailable",
-          },
+            reasons: ["astra-manual"],
+            ...(astraReason ? { astraReason } : {}),
+          }
+        : result === "error"
+          ? { status: "excluded", source: "worker", reasons: ["astra-error"] }
+          : {
+              status: "waiting",
+              source: "worker",
+              reason: result === "pending" ? "astra-pending" : "astra-unavailable",
+            },
     );
     this.note(
       repo,
@@ -498,10 +525,14 @@ export class Worker {
         status: "blocked",
         reason:
           result === "manual"
-            ? "Astra requiere revisión manual del diff."
-            : result === "pending"
-              ? "Astra está evaluando el diff."
-              : "No se pudo confirmar la evaluación del diff. Se volverá a intentar.",
+            ? astraReason
+              ? "Astra requiere revisión manual del diff: " + astraReason
+              : "Astra requiere revisión manual del diff."
+            : result === "error"
+              ? "No se pudo confirmar la evaluación de Astra. Podés reintentarla manualmente."
+              : result === "pending"
+                ? "Astra está evaluando el diff."
+                : "No se pudo confirmar la evaluación del diff. Se volverá a intentar.",
       },
       { num: item.pr, sha: item.head_sha },
     );

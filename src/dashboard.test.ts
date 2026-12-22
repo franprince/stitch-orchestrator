@@ -13458,6 +13458,269 @@ test("Loops History tab includes Dismissed toggle with search, loop filtering, b
   );
 });
 
+test("POST /dashboard/retry-scope enforces auth, CSRF, SHA revision, protects confirmed manual verdicts, and wakes worker on error retry", async () => {
+  const { panel, send, login } = setup();
+  const db = panel.worker.q.db;
+  const sha = "a".repeat(40),
+    base = "b".repeat(40),
+    otherSha = "c".repeat(40);
+  let woke = 0;
+  panel.wake = () => {
+    woke++;
+  };
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    41,
+    JSON.stringify({
+      repo,
+      num: 41,
+      sha,
+      state: "OPEN",
+      base: "develop",
+      scope: { status: "ok" },
+      updated: new Date().toISOString(),
+      title: "PR 41",
+    }),
+  ]);
+  db.run("INSERT INTO astra_scope VALUES('err-1','error',?,NULL)", [Date.now()]);
+  db.run("INSERT INTO astra_scope_details VALUES('err-1',?,41,?,?,?,'Astra',?)", [
+    repo,
+    sha,
+    base,
+    Date.now(),
+    "No se pudo confirmar la evaluación del modelo.",
+  ]);
+  db.run("INSERT INTO pr_eligibility VALUES(?,?,?,?,?)", [
+    repo,
+    41,
+    sha,
+    JSON.stringify({ status: "excluded", source: "worker", reasons: ["astra-error"] }),
+    Date.now(),
+  ]);
+
+  // Unauthenticated POST is rejected.
+  expect((await send("/retry-scope", { repo, pr: "41", sha, csrf: "bad" })).status).toBe(403);
+
+  await login();
+  let { csrf } = (await (await send("/data")).json()) as { csrf: string };
+  // Processing status distinguishes provider error from manual sensitivity block.
+  const detailBefore = await (await send("/pr?repo=" + repo + "&num=41")).json();
+  expect(detailBefore.scopeDecision).toMatchObject({ verdict: "error", model: "Astra" });
+  expect(detailBefore.pr.processing).toMatchObject({
+    status: "blocked",
+    reason: expect.stringContaining("error del proveedor"),
+  });
+
+  // Stale SHA returns 409 without waking worker.
+  expect((await send("/retry-scope", { repo, pr: "41", sha: otherSha, csrf })).status).toBe(409);
+  expect(woke).toBe(0);
+
+  // Valid retry clears failed state, updates eligibility to astra-pending, rotates CSRF, and wakes worker.
+  const ok = await send("/retry-scope", { repo, pr: "41", sha, csrf });
+  expect(ok.status).toBe(200);
+  const okBody = (await ok.json()) as { result: string; csrf: string };
+  expect(okBody.result).toBe("retried");
+  expect(typeof okBody.csrf).toBe("string");
+  expect(okBody.csrf).not.toBe(csrf);
+  csrf = okBody.csrf;
+  expect(woke).toBe(1);
+  expect(panel.worker.scopeDecision(repo, 41, sha)).toBeNull();
+  expect(panel.worker.eligibility().get(repo + ":41:" + sha)).toMatchObject({
+    status: "waiting",
+    reason: "astra-pending",
+  });
+
+  // Confirmed manual verdict exposes persisted astraReason in processing and rejects manual retry with 409.
+  const manualReason = "Cambia la lógica de autenticación y permisos.";
+  db.run("INSERT INTO astra_scope VALUES('man-1','manual',?,NULL)", [Date.now()]);
+  db.run("INSERT INTO astra_scope_details VALUES('man-1',?,41,?,?,?,'Astra',?)", [
+    repo,
+    sha,
+    base,
+    Date.now(),
+    manualReason,
+  ]);
+  db.run("INSERT OR REPLACE INTO pr_eligibility VALUES(?,?,?,?,?)", [
+    repo,
+    41,
+    sha,
+    JSON.stringify({
+      status: "excluded",
+      source: "worker",
+      reasons: ["astra-manual"],
+      astraReason: manualReason,
+    }),
+    Date.now(),
+  ]);
+  const manualDetail = await (await send("/pr?repo=" + repo + "&num=41")).json();
+  expect(manualDetail.pr.processing).toMatchObject({
+    status: "manual",
+    reason: expect.stringContaining(manualReason),
+  });
+  expect((await send("/retry-scope", { repo, pr: "41", sha, csrf })).status).toBe(409);
+  expect(woke).toBe(1);
+});
+
+test("PR detail UI renders distinct copy and retry control for Astra provider errors vs confirmed manual reasons", async () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("t"), "n");
+  const code = html.match(/<script nonce="n">([\s\S]*?)<\/script>/)![1];
+  const makeNode = (tag: string): any => ({
+    tagName: tag.toUpperCase(),
+    children: [] as any[],
+    dataset: {},
+    style: {},
+    value: "",
+    title: "",
+    selectedOptions: [{ text: "" }],
+    parentElement: { hidden: false },
+    attrs: new Map<string, string>(),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    setAttribute(k: string, v: string) {
+      this.attrs.set(k, v);
+    },
+    removeAttribute(k: string) {
+      this.attrs.delete(k);
+    },
+    hasAttribute(k: string) {
+      return this.attrs.has(k);
+    },
+    getAttribute(k: string) {
+      return this.attrs.get(k) ?? null;
+    },
+    get lastElementChild() {
+      return this.children[this.children.length - 1];
+    },
+    append(...items: any[]) {
+      this.children.push(...items.filter((x) => x != null && x !== false));
+    },
+    replaceChildren(...items: any[]) {
+      this.children = items.filter((x) => x != null && x !== false);
+    },
+    querySelector: () => makeNode("div"),
+    querySelectorAll: () => [],
+    add() {},
+    focus() {},
+    showModal() {
+      this.open = true;
+    },
+    close() {
+      this.open = false;
+    },
+    get textContent(): string {
+      return this.children
+        .map((c: any) =>
+          typeof c === "string" || typeof c === "number" ? String(c) : c.textContent,
+        )
+        .join(" ");
+    },
+    set textContent(v: string) {
+      this.children = [v];
+    },
+  });
+  const elements = new Map<string, any>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) elements.set(id, makeNode("div"));
+    return elements.get(id);
+  };
+  getEl("unblock").append(makeNode("span"));
+  const doc: any = {
+    hidden: false,
+    activeElement: { isConnected: true },
+    getElementById: getEl,
+    createElement: (tag: string) => makeNode(tag),
+    createElementNS: (_ns: string, tag: string) => makeNode(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+  const fn = new Function(
+    "document",
+    "window",
+    "location",
+    "history",
+    "Option",
+    "setInterval",
+    "setTimeout",
+    "clearTimeout",
+    "fetch",
+    code +
+      "\nreturn { reason, prDetail: (pr,scopeDecision) => renderPRDetail({pr,scopeDecision}), data };",
+  );
+  const api = fn(
+    doc,
+    { scrollTo: () => {} },
+    { hash: "", search: "", replace: () => {}, reload: () => {} },
+    { replaceState: () => {} },
+    function Option(text: string, value: string) {
+      return { text, value };
+    },
+    () => 0,
+    () => 0,
+    () => {},
+    async () => Response.json({}),
+  );
+  const basePR = {
+    repo,
+    num: 55,
+    title: "Test PR",
+    state: "OPEN",
+    base: "develop",
+    sha: "a".repeat(40),
+    updated: new Date().toISOString(),
+    draft: false,
+    conflict: false,
+    integrated: false,
+  };
+  const errPR = {
+    ...basePR,
+    eligibility: { status: "excluded", source: "worker", reasons: ["astra-error"] },
+    processing: {
+      status: "blocked",
+      reason:
+        "No se pudo confirmar la evaluación de Astra por un error del proveedor. Podés reintentarla manualmente.",
+    },
+  };
+  expect(api.reason(errPR).textContent).toContain("Error de Astra");
+  expect(api.reason(errPR).textContent).toContain("Error al consultar Astra");
+  api.prDetail(errPR, {
+    verdict: "error",
+    model: "Astra",
+    base: "b".repeat(40),
+    updated: Date.now(),
+    reason: "No se pudo confirmar la evaluación del modelo.",
+  });
+  const errDetailText = getEl("detail-content").textContent;
+  expect(errDetailText).toContain("Error del proveedor");
+  expect(errDetailText).toContain("Reintentar evaluación de Astra");
+
+  const manualReason = "Modifica el aislamiento entre cuentas de clientes.";
+  const manualPR = {
+    ...basePR,
+    eligibility: {
+      status: "excluded",
+      source: "worker",
+      reasons: ["astra-manual"],
+      astraReason: manualReason,
+    },
+    processing: {
+      status: "manual",
+      reason: "Astra solicitó revisión manual: " + manualReason,
+    },
+  };
+  expect(api.reason(manualPR).textContent).toContain("Revisión manual");
+  api.prDetail(manualPR, {
+    verdict: "manual",
+    model: "Astra",
+    base: "b".repeat(40),
+    updated: Date.now(),
+    reason: manualReason,
+  });
+  const manualDetailText = getEl("detail-content").textContent;
+  expect(manualDetailText).toContain(manualReason);
+  expect(manualDetailText).not.toContain("Reintentar evaluación de Astra");
+});
+
 test("pending Loop rows prioritize automation-selected alternative and pre-select it in confirmation modal", async () => {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const now = Date.now();

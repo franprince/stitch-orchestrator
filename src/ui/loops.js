@@ -68,12 +68,72 @@ function createLoopPanel() {
   const riskOrder = { reject: 0, review: 1, stale: 2, suggest: 3 };
   const adviceOrder = (a, b) =>
     error ? 0 : order.indexOf(a.advice.verdict) - order.indexOf(b.advice.verdict);
-  function recommendation(p, s) {
+  async function retryConsultation(p, s, btn) {
+    if (saving || !board) return;
+    saving = true;
+    const label = "Reintentar consulta";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Reintentando…";
+    }
+    try {
+      const body = new URLSearchParams({
+        action: "retry",
+        revision: String(board.revision),
+        pick: s.key,
+        confirm: "retry:" + s.key,
+      });
+      const r = await postForm("/dashboard/loops", body, {
+        timeoutMs: 15000,
+        staleStatuses: [400, 409],
+      });
+      if (r.reloaded) return;
+      if (r.stale) {
+        notice("Cambió el estado del panel. Actualizá los loops antes de volver a intentar.", true);
+        void refresh();
+        return;
+      }
+      board = r.data.board;
+      notice("Consulta reencolada para " + p.repo + ". El worker volverá a evaluarla.");
+      if (location.hash === "#loops") display();
+    } catch {
+      if (btn?.isConnected) {
+        btn.textContent = label;
+        btn.disabled = false;
+      }
+      notice(
+        "Sin confirmación. Actualizá el panel para comprobar el resultado antes de volver a intentar.",
+        true,
+      );
+    } finally {
+      saving = false;
+    }
+  }
+  function recommendation(p, s, allowRetry = false) {
     const { verdict, reason, pr } = s.advice;
     const [label, color, symbol] = verdicts[verdict];
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
-    if (s.automatic) note.append(el("div", "loop-meta", s.automatic));
+    if (s.automatic) {
+      const meta = el(
+        "div",
+        s.retryConsultation ? "loop-meta flex pink" : "loop-meta",
+        s.automatic,
+      );
+      if (allowRetry && !error && p.ready && s.retryConsultation) {
+        const retryBtn = button(
+          "text-link loop-consult-retry",
+          "Reintentar consulta de " + s.problem,
+          () => void retryConsultation(p, s, retryBtn),
+          icon("refresh"),
+          "Reintentar consulta",
+        );
+        retryBtn.type = "button";
+        retryBtn.dataset.focusKey = "loop-retry-consult:" + s.key;
+        meta.append(retryBtn);
+      }
+      note.append(meta);
+    }
     return note;
   }
   const tabs = ["Pendientes", "En curso", "Por revisar", "Historial"];
@@ -899,7 +959,7 @@ function createLoopPanel() {
           options.length > 1 ? " · " + options.length + " soluciones" : "",
         ),
       );
-      if (!error) info.append(recommendation(p, t));
+      if (!error) info.append(recommendation(p, t, true));
       const start = button("btn", "Iniciar " + name, show, icon("play"), "Iniciar");
       start.disabled = title.disabled;
       start.dataset.focusKey = "loop-start:" + rowId;

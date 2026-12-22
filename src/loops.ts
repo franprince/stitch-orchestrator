@@ -426,6 +426,7 @@ export class Loops {
       }
       const dismissalErrors = [...activeErrors.values()].sort((a, b) => b.at - a.at);
       const notes = new Map<string, string>();
+      const retryable = new Set<string>();
       if (
         inventory.automation[p.repo]?.enabled &&
         p.ready &&
@@ -457,9 +458,11 @@ export class Loops {
             discard: "Descartar",
             wait: "En espera",
           }[plan.action];
-          for (const s of options)
+          for (const s of options) {
             if (plan.action !== "start" || plan.item === s)
               notes.set(s.key, label + " · " + plan.reason);
+            if (plan.retryable) retryable.add(s.key);
+          }
         }
       }
       return {
@@ -469,7 +472,11 @@ export class Loops {
         ...(githubError ? { githubError } : {}),
         dismissals,
         dismissalErrors,
-        solutions: solutions.map((s) => ({ ...s, automatic: notes.get(s.key) })),
+        solutions: solutions.map((s) => ({
+          ...s,
+          automatic: notes.get(s.key),
+          ...(retryable.has(s.key) ? { retryConsultation: true } : {}),
+        })),
       };
     });
     return {
@@ -569,6 +576,22 @@ export class Loops {
           }
           return "stale";
         }
+        if (action === "retry") {
+          const key = form.get("pick") ?? "";
+          if (!key || form.get("confirm") !== "retry:" + key) return "invalid";
+          if (!this.decisions) return "stale";
+          const p = projects.find(
+            (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
+          );
+          const item = p?.solutions.find((s) => s.key === key);
+          const board = p ? this.boards.get(p.repo)?.board : undefined;
+          if (!p || !item || !board || !snap.automation[p.repo]?.enabled) return "stale";
+          const group = item.insights.join("/");
+          const optionKeys = p.solutions
+            .filter((s) => s.insights.join("/") === group)
+            .map((s) => s.key);
+          return this.decisions.retry(p.repo, board.workspace, optionKeys) ? "retried" : "stale";
+        }
         const picks = form.getAll("pick");
         if (
           action !== "start" ||
@@ -590,7 +613,7 @@ export class Loops {
       })
       .immediate();
     if (result === "queued" || result === "cancelled") this.manualRevision++;
-    if (result === "queued" || result === "saved") this.wake();
+    if (result === "queued" || result === "saved" || result === "retried") this.wake();
     if (!withBoard || result === "invalid" || result === "stale") return { result };
     const board = archivedState
       ? this.withAdvice(archivedState.inventory, archivedState.github, archivedState.now)
