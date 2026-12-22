@@ -135,22 +135,27 @@ export class Dashboard {
   ) {
     this.metrics = new Metrics(worker.q.db);
     this.resolutions = new BlockResolutions(worker, this.metrics);
-    worker.loopTargets = (repo) => {
+    worker.loopTargets = (repo, conflictRepair) => {
       if (!this.configured || !this.batchRepos.includes(repo) || repo === ownRepo) return [];
       const linked = this.loops?.automaticPRs(repo);
       if (!linked?.size) return [];
-      const open = this.metrics
-        .rowsForRepos([repo])
-        .filter(
-          (r) =>
-            linked.has(r.num) &&
-            r.state === "OPEN" &&
-            !r.draft &&
-            r.base === "develop" &&
-            !r.rejected &&
-            !r.conflict &&
-            r.scope?.status === "ok",
-        );
+      const open = this.metrics.rowsForRepos([repo]).filter(
+        (r) =>
+          linked.has(r.num) &&
+          r.state === "OPEN" &&
+          !r.draft &&
+          r.base === "develop" &&
+          !r.rejected &&
+          // An isolated repair needs the Loop link even when the dashboard
+          // already knows about the conflict. Ordinary reviews still wait.
+          (conflictRepair
+            ? conflictRepair.num === r.num &&
+              conflictRepair.sha === r.sha &&
+              r.reviewDecision !== "CHANGES_REQUESTED" &&
+              this.conflicts.status(r).result === "ready"
+            : !r.conflict) &&
+          r.scope?.status === "ok",
+      );
       const rows = this.reviewRows(worker.listForRepos([repo]), open);
       return rows
         .filter((r) => !r.integrated)

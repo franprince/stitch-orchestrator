@@ -383,7 +383,7 @@ export class Worker {
   private running?: Promise<void>;
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
-  loopTargets?: (repo: Repo) => ReviewRequest[];
+  loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
   async waitForLocalReviews(id?: string) {
     if (id) {
@@ -1813,7 +1813,10 @@ export class Worker {
     return (
       !this.controls.stopped(repo) &&
       !this.controls.read().paused &&
-      this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha) === true &&
+      this.loopTargets?.(
+        repo,
+        item.conflict ? { num: item.pr, sha: item.head_sha } : undefined,
+      ).some((r) => r.num === item.pr && r.sha === item.head_sha) === true &&
       !this.requests.get({ repo, num: item.pr, sha: item.head_sha })
     );
   }

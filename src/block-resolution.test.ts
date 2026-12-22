@@ -573,6 +573,17 @@ test("only a linked Loop with an inconclusive vote gets one automatic Astra and 
       s.worker.setResolution(s.parent, { pr, sha, status: "observing", reason: "Pause" });
     await loops.tick();
     if (mode === "auto") expect(s.data().rows[0].processing?.reason).toContain("Astra");
+    if (mode === "conflict") {
+      expect(s.worker.loopTargets?.(repo)).toEqual([]);
+      expect(s.worker.loopTargets?.(repo, { num: pr, sha: base })).toEqual([]);
+      expect(s.worker.loopTargets?.(repo, { num: pr + 1, sha })).toEqual([]);
+      expect(s.worker.loopTargets?.(repo, { num: pr, sha })).toMatchObject([
+        { repo, num: pr, sha },
+      ]);
+      db.run("UPDATE metrics SET data=json_set(data,'$.reviewDecision','CHANGES_REQUESTED')");
+      expect(s.worker.loopTargets?.(repo, { num: pr, sha })).toEqual([]);
+      db.run("UPDATE metrics SET data=json_remove(data,'$.reviewDecision')");
+    }
     await s.worker.tick([repo]);
     await s.worker.tick([repo]);
     expect(s.tickets).toHaveLength(mode === "auto" ? 1 : 0);
