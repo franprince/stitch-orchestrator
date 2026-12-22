@@ -351,6 +351,60 @@ export class Metrics {
     }
     return states;
   }
+  loopPRRows(targets: Iterable<{ repo: string; num: number }>): Row[] {
+    const rows: Row[] = [];
+    const seen = new Set<string>();
+    const stmt = this.db.query<
+      {
+        state: string | null;
+        draft: number | null;
+        sha: string | null;
+        base: string | null;
+        conflict: number | null;
+        rejected: number | null;
+        reviewed: number | null;
+        codexReview: Row["codexReview"] | null;
+        reviewDecision: Row["reviewDecision"] | null;
+      },
+      [string, number]
+    >(
+      `SELECT
+         json_extract(data, '$.state') AS state,
+         json_extract(data, '$.draft') AS draft,
+         json_extract(data, '$.sha') AS sha,
+         json_extract(data, '$.base') AS base,
+         json_extract(data, '$.conflict') AS conflict,
+         json_extract(data, '$.rejected') AS rejected,
+         json_extract(data, '$.reviewed') AS reviewed,
+         json_extract(data, '$.codexReview') AS codexReview,
+         json_extract(data, '$.reviewDecision') AS reviewDecision
+       FROM metrics WHERE repo = ? AND num = ?`,
+    );
+    for (const { repo, num } of targets) {
+      const key = repo + "/" + num;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const pr = stmt.get(repo, num);
+      if (!pr?.state) continue;
+      rows.push({
+        repo: repo as Repo,
+        num,
+        title: "",
+        sha: pr.sha ?? "",
+        base: pr.base ?? "",
+        updated: "",
+        state: pr.state,
+        draft: pr.draft === 1,
+        conflict: pr.conflict === 1,
+        reviewed: pr.reviewed === 1,
+        codexReview: pr.codexReview ?? undefined,
+        reviewDecision: pr.reviewDecision ?? null,
+        modified: false,
+        rejected: pr.rejected === 1,
+      });
+    }
+    return rows;
+  }
   rowsForRepos(repos: Repo[]) {
     const unique = [...new Set(repos)];
     if (!unique.length) return [];

@@ -13619,3 +13619,206 @@ test("Loops can refresh without /data and a slow GET cannot replace a newer manu
   expect(posts).toBe(1);
   expect([...h.timers.values()].some((t) => t.ms === 20_000)).toBeTrue();
 });
+
+test("Por revisar renders distinct PR status badges, Ver PR actions, stale-sync banner, and PR footer count", async () => {
+  const prDetailCalls: string[] = [];
+  let syncPosts = 0;
+  const now = Date.now();
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    syncCycle: 1,
+    githubSyncing: false,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        githubAt: now - 25 * 60_000,
+        githubStale: true,
+        goals: [{ id: "g", title: "Rendimiento" }],
+        solutions: [],
+        tasks: [
+          {
+            id: "t-conflict",
+            title: "Mejorar lista de artistas",
+            goals: ["g"],
+            insights: ["i1"],
+            state: "COMPLETED",
+            updated: now - 1000,
+            pr: 264,
+            readyForReview: true,
+            prStatus: { conflict: true, base: "develop" },
+          },
+          {
+            id: "t-rejected",
+            title: "Ajustar el contraste del panel",
+            goals: ["g"],
+            insights: ["i2"],
+            state: "COMPLETED",
+            updated: now - 2000,
+            pr: 204,
+            readyForReview: true,
+            prStatus: { rejected: true, base: "develop" },
+          },
+          {
+            id: "t-ci",
+            title: "Validar pipeline de pruebas",
+            goals: ["g"],
+            insights: ["i3"],
+            state: "COMPLETED",
+            updated: now - 3000,
+            pr: 205,
+            readyForReview: true,
+            prStatus: { batchStage: "checking", base: "develop" },
+          },
+          {
+            id: "t-review",
+            title: "Revisar índices de consultas",
+            goals: ["g"],
+            insights: ["i4"],
+            state: "COMPLETED",
+            updated: now - 4000,
+            pr: 206,
+            readyForReview: true,
+            prStatus: { batchStage: "awaiting", base: "develop" },
+          },
+          {
+            id: "t-ready",
+            title: "Limpiar caché de sesión",
+            goals: ["g"],
+            insights: ["i5"],
+            state: "COMPLETED",
+            updated: now - 5000,
+            pr: 207,
+            readyForReview: true,
+            prStatus: { base: "develop" },
+          },
+          {
+            id: "t-stale",
+            title: "Verificar la rama de integración",
+            goals: ["g"],
+            insights: ["i6"],
+            state: "COMPLETED",
+            updated: now - 6000,
+            pr: 208,
+            readyForReview: true,
+            prStatus: { conflict: true, stale: true, base: "develop" },
+          },
+        ],
+      },
+    ],
+  };
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, init) => {
+      if (url === "/dashboard/loops" && init?.method === "POST") {
+        syncPosts++;
+        return Response.json({ result: "syncing", csrf: "csrf-token-2", board });
+      }
+      if (url === "/dashboard/loops") return Response.json(board);
+      if (url.startsWith("/dashboard/pr?")) {
+        prDetailCalls.push(url);
+        const q = new URL("https://example.test" + url).searchParams;
+        const num = Number(q.get("num"));
+        return Response.json({
+          pr: {
+            repo: q.get("repo"),
+            num,
+            title: "PR #" + num,
+            sha: "a".repeat(40),
+            base: "develop",
+            updated: new Date(now).toISOString(),
+            state: "OPEN",
+            draft: false,
+            conflict: num === 264,
+            reviewed: false,
+            modified: false,
+            rejected: num === 204,
+            integrated: false,
+          },
+          batch: null,
+          history: [],
+        });
+      }
+      return Response.json(snapshot);
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string")
+      .join(" ");
+
+  // Auto-selected tab is Por revisar (index 2) since Pendientes and En curso are empty.
+  expect(get("loop-count").textContent).toBe("6 PRs");
+
+  // Stale-sync banner is visible with Sincronizar ahora button.
+  const banner = get("loop-review-banner");
+  expect(banner.hidden).toBeFalse();
+  expect(text(banner)).toContain("GitHub desactualizado");
+  expect(text(banner)).toContain("Mostrando el último estado conocido de los PRs.");
+  const syncBtn = nodes(banner).find((n) => n.className?.includes("loop-review-sync"));
+  expect(syncBtn).toBeDefined();
+  await syncBtn.onclick();
+  expect(syncPosts).toBe(1);
+
+  // Verify all 6 distinct badges and their colors.
+  const rows = get("loop-list").children;
+  expect(rows).toHaveLength(6);
+  const badges = rows.map((r: any) => {
+    const b = nodes(r).find((n) => n.className?.startsWith("badge "));
+    return [text(b), b.className];
+  });
+  expect(badges).toEqual([
+    ["Con conflictos", "badge orange"],
+    ["Cambios pedidos", "badge pink"],
+    ["Validando CI", "badge blue"],
+    ["En revisión", "badge purple"],
+    ["Listo para revisar", "badge green"],
+    ["Sin verificar", "badge muted"],
+  ]);
+
+  // Verify external #N link is preserved and Ver PR opens prDetail modal.
+  const firstRow = rows[0];
+  expect(nodes(firstRow).find((n) => n.tagName === "A").href).toEndWith("/pull/264");
+  const verPrBtn = nodes(firstRow).find((n) => n.className?.includes("loop-pr-btn"));
+  expect(text(verPrBtn)).toBe("Ver PR");
+  await verPrBtn.onclick();
+  expect(prDetailCalls).toEqual(["/dashboard/pr?repo=" + repo + "&num=264"]);
+  expect(text(get("detail-content"))).toContain(repo + " #264");
+
+  // Open taskDetail for second row and click Ver PR inside taskDetail.
+  const secondTitle = nodes(rows[1]).find((n) => n.className === "loop-name");
+  secondTitle.onclick();
+  expect(text(get("detail-content"))).toContain("Cambios pedidos");
+  const detailVerPr = nodes(get("detail-content")).find((n) =>
+    n.className?.includes("loop-detail-pr"),
+  );
+  expect(detailVerPr).toBeDefined();
+  await detailVerPr.onclick();
+  expect(prDetailCalls).toEqual([
+    "/dashboard/pr?repo=" + repo + "&num=264",
+    "/dashboard/pr?repo=" + repo + "&num=204",
+  ]);
+  expect(text(get("detail-content"))).toContain(repo + " #204");
+
+  // Search filtering by 1 PR displays singular "1 PR".
+  get("loop-search").value = "#264";
+  get("loop-search").oninput();
+  expect(get("loop-count").textContent).toBe("1 PR");
+
+  // Switching to Historial hides the Por revisar stale-sync banner and uses "tareas".
+  get("loop-tabs").children[3].click();
+  expect(banner.hidden).toBeTrue();
+  expect(get("loop-count").textContent).toBe("0 tareas");
+});

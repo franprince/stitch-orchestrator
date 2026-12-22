@@ -2708,7 +2708,13 @@ async function prDetail(r) {
     "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
     renderPRDetail,
     () => {
-      renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+      if (r.sha) renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+      else
+        showDetail(
+          r.repo + " #" + r.num,
+          el("p", "", "No se pudo cargar el detalle del PR."),
+          link(r.repo, r.num, "Ver #" + r.num + " en GitHub", icon("external")),
+        );
     },
   );
 }

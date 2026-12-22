@@ -797,3 +797,85 @@ test("loopPRStates checks only requested (repo, num) pairs with zero JSON.parse 
     JSON.parse = origParse;
   }
 });
+
+test("loopPRRows extracts PR classification metadata for requested targets with zero JSON.parse calls", () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    10,
+    JSON.stringify({
+      repo,
+      num: 10,
+      sha: "a".repeat(40),
+      base: "develop",
+      state: "OPEN",
+      draft: false,
+      conflict: true,
+      rejected: true,
+      reviewed: true,
+      codexReview: "RUNNING",
+      reviewDecision: "CHANGES_REQUESTED",
+      updated: new Date(baseTime).toISOString(),
+    }),
+  ]);
+  db.run("INSERT INTO metrics VALUES(?,?,?)", [
+    repo,
+    11,
+    JSON.stringify({
+      repo,
+      num: 11,
+      sha: "b".repeat(40),
+      base: "main",
+      state: "OPEN",
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      updated: new Date(baseTime).toISOString(),
+    }),
+  ]);
+
+  let parses = 0;
+  const origParse = JSON.parse;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parses++;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+  try {
+    const rows = metrics.loopPRRows([
+      { repo, num: 10 },
+      { repo, num: 10 },
+      { repo, num: 11 },
+      { repo, num: 999 },
+    ]);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      repo,
+      num: 10,
+      sha: "a".repeat(40),
+      base: "develop",
+      state: "OPEN",
+      draft: false,
+      conflict: true,
+      rejected: true,
+      reviewed: true,
+      codexReview: "RUNNING",
+      reviewDecision: "CHANGES_REQUESTED",
+    });
+    expect(rows[1]).toMatchObject({
+      repo,
+      num: 11,
+      sha: "b".repeat(40),
+      base: "main",
+      state: "OPEN",
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+    });
+    expect(parses).toBe(0);
+  } finally {
+    JSON.parse = origParse;
+  }
+});

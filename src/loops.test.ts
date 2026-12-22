@@ -584,8 +584,11 @@ test("local archive only hides confirmed terminal tasks, preserves dedup and fol
   expect(next.view().projects[0].tasks[0].readyForReview).toBeTrue();
   expect(next.view().projects[0].solutions).toHaveLength(0);
   db.run("UPDATE fetched SET stamp='2020-01-01'");
-  expect(next.view().projects[0].tasks[0].readyForReview).toBeUndefined();
+  expect(next.view().projects[0].tasks[0].readyForReview).toBeTrue();
+  expect(next.view().projects[0].tasks[0].prStatus?.stale).toBeTrue();
+  expect(next.view().projects[0].tasks[0].archiveKey).toBeUndefined();
   pr(1, "CLOSED");
+  expect(next.view().projects[0].tasks[0].readyForReview).toBeUndefined();
   expect(next.view().projects[0].tasks[0].archiveKey).toBeUndefined();
 });
 
@@ -1742,4 +1745,109 @@ test("automatic view attaches automatic note only to the lower-ranked chosen alt
   const waiting = deferred.loops.view().projects[0].solutions;
   expect(waiting.find((x) => x.id === "a")?.automatic).toContain("En espera");
   expect(waiting.find((x) => x.id === "b")?.automatic).toContain("En espera");
+});
+
+test("Loops.view() attaches classified PR status metadata and retains stale or errored open PRs without archiveKey", async () => {
+  const sha = (n: number) => String(n).padStart(40, "a");
+  const history: Batch[] = [
+    {
+      id: "batch-ci",
+      repo,
+      base_sha: sha(0),
+      items: [{ pr: 30, head_sha: sha(30), paths: ["src/a.ts"], lines: 10 }],
+      attempt: 1,
+      started: Date.now(),
+      state: "checking",
+      pr: 300,
+      head: sha(30),
+    },
+    {
+      id: "batch-review",
+      repo,
+      base_sha: sha(0),
+      items: [{ pr: 40, head_sha: sha(40), paths: ["src/b.ts"], lines: 10 }],
+      attempt: 1,
+      started: Date.now(),
+      state: "awaiting",
+    },
+  ];
+  const { loops, source, db } = example(history);
+  const insertPR = (num: number, extra: Record<string, unknown> = {}) =>
+    db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        sha: sha(num),
+        base: "develop",
+        state: "OPEN",
+        draft: false,
+        conflict: false,
+        rejected: false,
+        reviewed: false,
+        updated: new Date().toISOString(),
+        ...extra,
+      }),
+    ]);
+
+  db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  insertPR(10, { conflict: true });
+  insertPR(20, { rejected: true, reviewDecision: "CHANGES_REQUESTED" });
+  insertPR(30);
+  insertPR(40);
+  insertPR(50);
+  insertPR(60, { state: "CLOSED" });
+
+  source.solutions = [];
+  source.tasks = [
+    { ...task("conflict", "COMPLETED"), pr: 10 },
+    { ...task("rejected", "COMPLETED"), pr: 20 },
+    { ...task("ci", "COMPLETED"), pr: 30 },
+    { ...task("review", "COMPLETED"), pr: 40 },
+    { ...task("ready", "COMPLETED"), pr: 50 },
+    { ...task("closed", "COMPLETED"), pr: 60 },
+  ];
+  await loops.tick();
+
+  const freshTasks = loops.view().projects[0].tasks;
+  expect(freshTasks[0]).toMatchObject({
+    readyForReview: true,
+    prStatus: { conflict: true, base: "develop" },
+  });
+  expect(freshTasks[0].prStatus?.stale).toBeUndefined();
+  expect(freshTasks[1]).toMatchObject({
+    readyForReview: true,
+    prStatus: { rejected: true, base: "develop" },
+  });
+  expect(freshTasks[2]).toMatchObject({
+    readyForReview: true,
+    prStatus: { batchStage: "checking", base: "develop" },
+  });
+  expect(freshTasks[3]).toMatchObject({
+    readyForReview: true,
+    prStatus: { batchStage: "awaiting", base: "develop" },
+  });
+  expect(freshTasks[4]).toMatchObject({
+    readyForReview: true,
+    prStatus: { base: "develop" },
+  });
+  expect(freshTasks[5].readyForReview).toBeUndefined();
+  expect(freshTasks[5].archiveKey).toBeDefined();
+
+  // When GitHub sync reports an error, open PRs stay in readyForReview marked stale,
+  // while closed PRs lose archiveKey until sync recovers.
+  db.run("INSERT OR REPLACE INTO sync_status VALUES(?,?,?,?)", [
+    repo,
+    "error",
+    new Date().toISOString(),
+    "HTTP 503",
+  ]);
+  const erroredTasks = loops.view().projects[0].tasks;
+  expect(erroredTasks[0].readyForReview).toBeTrue();
+  expect(erroredTasks[0].prStatus?.stale).toBeTrue();
+  expect(erroredTasks[0].archiveKey).toBeUndefined();
+  expect(erroredTasks[4].readyForReview).toBeTrue();
+  expect(erroredTasks[4].prStatus?.stale).toBeTrue();
+  expect(erroredTasks[5].archiveKey).toBeUndefined();
 });

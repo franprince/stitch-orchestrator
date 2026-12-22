@@ -98,8 +98,34 @@ function createLoopPanel() {
     goals(p, s)
       .map((g) => g.title)
       .join(" · ") || "Sin loop asociado";
+  const prBadge = (t) => {
+    const info = t.prStatus;
+    if (info?.stale) return ["Sin verificar", "muted"];
+    if (info?.conflict) return ["Con conflictos", "orange"];
+    if (info?.rejected) return ["Cambios pedidos", "pink"];
+    if (info?.waitingOnPC || ["checking", "merging", "closing"].includes(info?.batchStage))
+      return ["Validando CI", "blue"];
+    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+      return ["En revisión", "purple"];
+    return ["Listo para revisar", "green"];
+  };
+  const prCue = (t) => {
+    if (!t.readyForReview) return "";
+    const info = t.prStatus;
+    const base = info?.base || "develop";
+    if (info?.stale) return "Último estado de GitHub sin confirmar";
+    if (info?.conflict) return "Conflictos con " + base;
+    if (info?.rejected) return "Cambios pedidos en revisión";
+    if (info?.waitingOnPC) return "CI de respaldo en curso";
+    if (["checking", "merging", "closing"].includes(info?.batchStage))
+      return "Checks de CI en curso";
+    if (info?.batchStage === "awaiting" || info?.codexReview === "RUNNING")
+      return "Revisión automática en curso";
+    return "Abierto hacia " + base;
+  };
+  const openPR = (p, t) => prDetail({ repo: p.repo, num: t.pr });
   const state = (t) =>
-    t.readyForReview ? ["Por revisar", "green"] : labels[t.state] || ["Estado pendiente", "muted"];
+    t.readyForReview ? prBadge(t) : labels[t.state] || ["Estado pendiente", "muted"];
   const terminal = (t) =>
     ["COMPLETED", "FAILED", "REFUSED", "SKIPPED", "CANCELLED", "CANCELED", "CLOSED"].includes(
       t.state,
@@ -135,6 +161,7 @@ function createLoopPanel() {
     if (reload && !saving) {
       invalidate();
       $("loop-advisor").hidden = $("loop-history").hidden = $("loop-selection").hidden = true;
+      if ($("loop-review-banner")) $("loop-review-banner").hidden = true;
       $("loop-alerts").replaceChildren();
     } else if (location.hash !== "#loops") {
       syncPoll = null;
@@ -628,12 +655,14 @@ function createLoopPanel() {
   }
 
   function taskDetail(p, t) {
+    const cue = prCue(t);
     const body = [
       badge(state(t)),
       fields(
         ["Proyecto", p.repo],
         ["Loop", description(p, t)],
         ["Actualización", date(t.updated)],
+        ...(cue ? [["Estado del PR", cue]] : []),
         t.state === "AWAITING_SOLUTION"
           ? ["Solución", t.advice.reason]
           : [
@@ -642,6 +671,15 @@ function createLoopPanel() {
             ],
       ),
     ];
+    if (t.pr) {
+      const viewPR = button(
+        "btn loop-detail-pr",
+        "Ver detalle del PR #" + t.pr,
+        () => void openPR(p, t),
+        "Ver PR",
+      );
+      body.push(viewPR);
+    }
     if (t.problem && t.title !== t.problem) body.push(el("p", "", t.title));
     if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
     if (t.state === "PENDING") body.push(submitForm("cancel", t.id, [], "Quitar de la cola"));
@@ -796,6 +834,9 @@ function createLoopPanel() {
         "Ver en Stitch",
       );
       if (stitchLink) meta.append(stitchLink);
+    } else if (t.readyForReview) {
+      const cue = prCue(t);
+      if (cue) meta.append(span("loop-pr-cue", cue));
     } else if (t.automatic) {
       meta.append(span("", "Inicio automático"));
     }
@@ -828,7 +869,21 @@ function createLoopPanel() {
         prLink.dataset.focusKey = "loop-pr:" + rowId;
         prLink.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
       }
-      line.append(info, badge(state(t)), div("loop-result flex", prLink || time(t.updated), more));
+      const actions = [];
+      if (t.readyForReview && t.pr) {
+        line.classList.add("is-review");
+        const viewPR = button(
+          "btn loop-pr-btn",
+          "Ver detalle del PR #" + t.pr,
+          () => void openPR(p, t),
+          "Ver PR",
+        );
+        viewPR.dataset.focusKey = "loop-pr-detail:" + rowId;
+        viewPR.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
+        actions.push(viewPR);
+      }
+      actions.push(prLink || time(t.updated), more);
+      line.append(info, badge(state(t)), div("loop-result flex", ...actions));
     }
     return line;
   }
@@ -1226,12 +1281,49 @@ function createLoopPanel() {
             ...(!error && t.advice
               ? [verdicts[t.advice.verdict]?.[0], t.advice.reason, t.advice.pr && "#" + t.advice.pr]
               : []),
-            ...(options ? options.flatMap((s) => [s.title, scopeInfo(s.size)[0]]) : [state(t)[0]]),
+            ...(options
+              ? options.flatMap((s) => [s.title, scopeInfo(s.size)[0]])
+              : [state(t)[0], prCue(t)]),
           ]
             .join(" ")
             .toLowerCase()
             .includes(query),
       );
+      const reviewBanner = $("loop-review-banner");
+      if (reviewBanner) {
+        const staleRepos = activeProjects.filter((p) => p.githubStale || p.githubError);
+        const showBanner = index === 2 && staleRepos.length > 0;
+        reviewBanner.hidden = !showBanner;
+        if (showBanner) {
+          const allErrors = staleRepos.every((p) => p.githubError);
+          const knownStamps = staleRepos.map((p) => p.githubAt || 0).filter((ts) => ts > 0);
+          const oldest = knownStamps.length ? Math.min(...knownStamps) : 0;
+          const prefix = allErrors
+            ? "Error al sincronizar GitHub"
+            : oldest
+              ? "GitHub desactualizado " + ago(oldest)
+              : "GitHub sin sincronizar";
+          const syncBtn = button(
+            "text-link loop-review-sync",
+            syncing ? "Sincronizando…" : "Sincronizar ahora",
+            () => void sync().then(display),
+            syncing ? "Sincronizando…" : "Sincronizar ahora",
+          );
+          syncBtn.disabled = syncing;
+          syncBtn.dataset.focusKey = "loop-review-sync";
+          syncBtn.dataset.focusFallback = "loop-tab:2,loop-search";
+          reviewBanner.replaceChildren(
+            div(
+              "loop-review-banner-copy flex",
+              icon("warning"),
+              span("", prefix + " · Mostrando el último estado conocido de los PRs."),
+            ),
+            syncBtn,
+          );
+        } else {
+          reviewBanner.replaceChildren();
+        }
+      }
       $("loop-advisor").hidden = index !== 0 || !lists[0].length || !!error;
       const items = $("loop-advisor").hidden ? matches : filterAdvice(matches);
       items.sort((a, b) => (index === 0 && adviceOrder(a.t, b.t)) || b.t.updated - a.t.updated);
@@ -1294,9 +1386,13 @@ function createLoopPanel() {
           ? items.length === 1
             ? " sugerencia"
             : " sugerencias"
-          : items.length === 1
-            ? " tarea"
-            : " tareas");
+          : index === 2
+            ? items.length === 1
+              ? " PR"
+              : " PRs"
+            : items.length === 1
+              ? " tarea"
+              : " tareas");
       $("loop-page").textContent = page + 1 + " de " + pages;
       $("loop-prev").disabled = page === 0;
       $("loop-next").disabled = page + 1 >= pages;
