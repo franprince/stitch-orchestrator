@@ -29,6 +29,7 @@ type Job = {
   created: string;
   session: string | null;
   draft: number;
+  active: number;
 };
 
 export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) {
@@ -77,6 +78,13 @@ export class Queue {
       this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [repo, new Date().toISOString()]);
     })();
   }
+  fresh(repos: Repo[], maxAgeMs: number, now = Date.now()) {
+    const rows = this.db
+      .query<{ repo: string; synced: string }, []>("SELECT repo,synced FROM syncs")
+      .all();
+    const synced = new Map(rows.map((r) => [r.repo, Date.parse(r.synced)]));
+    return repos.every((repo) => now - (synced.get(repo) ?? 0) <= maxAgeMs);
+  }
   list() {
     return this.db
       .query<Job, []>(
@@ -98,7 +106,7 @@ export class Queue {
     repo: Repo,
     num: number,
     sha: string,
-    state: "running" | "unknown" | "done",
+    state: "queued" | "running" | "unknown" | "done",
     session: string | null = null,
   ) {
     const allowed = state === "done" ? "('running','unknown','starting')" : "('starting')";

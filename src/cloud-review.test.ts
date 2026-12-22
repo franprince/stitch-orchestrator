@@ -34,7 +34,7 @@ function sandbox(items = [code]) {
     env[prefix + "ID"] = "trig_" + role + "test";
     env[prefix + "TOKEN"] = "private";
   }
-  const signals = { stale: false, failure: false, red: false };
+  const signals = { stale: false, failure: false, red: false, rejected: 0 };
   const reviews: any[] = [],
     comments: any[] = [],
     issues: any[] = [],
@@ -150,6 +150,7 @@ function sandbox(items = [code]) {
         ],
       });
     }
+    if (signals.rejected) return Response.json({}, { status: signals.rejected });
     const text = JSON.parse(JSON.parse(String(args.body)).text);
     const session = "session_r" + calls.length;
     calls.push({ ...text, url, session });
@@ -1228,4 +1229,60 @@ test("successful Loop reassessments promote only the inconclusive tier of future
     expect(s.current().selector?.complex).toBe(variant === "different tier" ? "astra" : "codex");
     expect(s.worker.selectors.read(repo).settings).toEqual(defaults);
   }
+});
+
+test("rejected cloud reviews and integrations are sent again in the next cycle", async () => {
+  const s = sandbox([css]);
+  s.signals.rejected = 429;
+  await s.start();
+  expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "review" } });
+  expect(s.calls).toHaveLength(0);
+  s.signals.rejected = 0;
+  await s.poll();
+  expect(s.calls).toHaveLength(1);
+  s.answer("ok");
+  s.signals.rejected = 401;
+  await s.poll();
+  expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "review" } });
+  expect(s.current().session).toBeUndefined();
+  s.signals.rejected = 0;
+  await s.poll();
+  expect(s.calls.map((c) => c.mode)).toEqual(["haiku-review", "batch"]);
+  expect(s.current()).toMatchObject({ state: "awaiting", cloud: { phase: "integration" } });
+});
+
+test("a rejected cloud repair stops when the original CI failure clears", async () => {
+  const s = sandbox();
+  await s.start();
+  s.signals.red = true;
+  await s.poll();
+  s.signals.rejected = 401;
+  await s.poll();
+  expect(s.worker.all().find((b) => b.reviewFix)?.dispatchRejected).toBe(true);
+  s.signals.red = false;
+  s.signals.rejected = 0;
+  await s.poll();
+  expect(s.calls).toHaveLength(0);
+  expect(s.worker.all().find((b) => b.reviewFix)).toMatchObject({
+    state: "waiting",
+    message: "Cambió el CI de origen. Revisar antes de repetir la corrección.",
+  });
+});
+
+test("a rejected cloud repair is sent again in the next cycle", async () => {
+  const s = sandbox();
+  await s.start();
+  s.signals.red = true;
+  await s.poll();
+  expect(s.current().state).toBe("retryQueued");
+  s.signals.rejected = 401;
+  await s.poll();
+  expect(s.calls).toHaveLength(0);
+  const repair = () => s.worker.all().find((b) => b.reviewFix)!;
+  expect(repair()).toMatchObject({ state: "awaiting", dispatchRejected: true });
+  s.signals.rejected = 0;
+  await s.poll();
+  expect(s.calls).toHaveLength(1);
+  expect(repair()).toMatchObject({ state: "awaiting", session: "session_r0" });
+  expect(repair().dispatchRejected).toBeUndefined();
 });

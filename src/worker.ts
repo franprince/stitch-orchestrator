@@ -40,6 +40,7 @@ import {
   type Corrections,
   checks,
   compareEdits,
+  isOpenDevelopPR,
   latestRun,
   type PreviousPC,
   repairRequest,
@@ -95,7 +96,7 @@ import {
 } from "./review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
 import { astraKey, ReviewSelectors } from "./review-selector";
-import { fireRoutine } from "./routine";
+import { fireRoutine, isRejected } from "./routine";
 export type Batch = {
   id: string;
   repo: Repo;
@@ -105,6 +106,7 @@ export type Batch = {
   selector?: Selector;
   primaryReviews?: PrimaryReview[];
   localDispatchPending?: boolean;
+  dispatchRejected?: boolean;
   cloud?: CloudState;
   reviewFix?: boolean;
   reviewVerdict?: "ok" | "blocked" | "unknown";
@@ -1438,9 +1440,15 @@ export class Worker {
         .immediate();
     };
     const stopped = () => this.controls.stopped(b.repo) || this.controls.read().paused;
+    const checkDeadline = () => {
+      if (this.controls.elapsed(b.repo, b.started) < 3600000) return;
+      checkpoint("hold", remoteReviewTimeout);
+      throw superseded;
+    };
     return {
       superseded,
       checkpoint,
+      checkDeadline,
       stopped,
       snapshot: () => snapshot,
     };
@@ -1453,13 +1461,10 @@ export class Worker {
     const reviews = b.primaryReviews!;
     // A second poll may have resumed the same persisted request. Only the
     // holder of the current snapshot can reserve the next external action.
-    const { superseded, checkpoint, stopped, snapshot } = this.reviewSession(b);
+    const { superseded, checkpoint, checkDeadline, stopped, snapshot } = this.reviewSession(b);
     try {
       if (stopped()) return false;
-      if (this.controls.elapsed(b.repo, b.started) > 3600000) {
-        checkpoint("hold", remoteReviewTimeout);
-        return false;
-      }
+      checkDeadline();
       if (b.cloud) {
         const beforeSend = async (item?: Item) => {
           if (reviewMode(b.repo, this.env) !== "github" || stopped())
@@ -1470,6 +1475,7 @@ export class Worker {
           if (reviewMode(b.repo, this.env) !== "github" || inputs === "stale" || stopped())
             throw Error("Revisión interrumpida");
           if (inputs === "waiting") throw superseded;
+          checkDeadline();
           if (this.needsFix(target, inputs.failures)) {
             this.queueSourceFix(b, checkpoint);
             throw superseded;
@@ -1533,6 +1539,7 @@ export class Worker {
         return false;
       }
       if (stopped()) throw Error("paused");
+      checkDeadline();
       if (b.cloud) {
         b.cloud.phase = fix ? "integration" : "sending";
         checkpoint("awaiting");
@@ -1920,6 +1927,19 @@ export class Worker {
     try {
       session = await fireRoutine(id, token, text, this.request);
     } catch (error) {
+      if (isRejected(error)) {
+        console.warn("Routine dispatch rejected", b.repo, b.id, error.message);
+        delete b.localDispatchPending;
+        // Reviewed batches resume through reviewSources. The others need a marker.
+        if (b.primaryReviews && !b.reviewFix) {
+          if (b.cloud) b.cloud.phase = "review";
+        } else b.dispatchRejected = true;
+        return this.save(
+          b,
+          "awaiting",
+          "Claude rechazó el envío. Se reintentará en el próximo ciclo.",
+        );
+      }
       if (!b.localDispatchPending) throw error;
       return this.save(b, "hold", "Envío remoto sin confirmar. Revisar antes de repetir.");
     }
@@ -1931,6 +1951,47 @@ export class Worker {
     } else if (b.cloud || b.localDispatchPending) {
       this.save(b, "hold", "Claude no confirmó el ID de sesión.");
     }
+  }
+  private async repairTargetCurrent(b: Batch, api: API) {
+    if (!b.previous_pr) return true;
+    const prior = this.findByPR(b.repo, b.previous_pr);
+    if (!prior?.head || prior.state !== "superseded") return false;
+    const p = await api("pulls/" + b.previous_pr);
+    return (
+      isOpenDevelopPR(p, name(b.repo), b.previous_pr) &&
+      p.head.ref === (prior.direct?.branch ?? branch(prior)) &&
+      p.head.sha === prior.head &&
+      !p.auto_merge &&
+      !p.labels?.some(rejectionLabel) &&
+      !(await changesRequested(api, b.previous_pr, { ownerId: this.env.DASHBOARD_OWNER_ID }))
+    );
+  }
+  // Claude rejected the previous request, so no session exists. Clear the
+  // marker before sending again: a lost response must not be repeated.
+  private async retryRejected(b: Batch, api: API) {
+    const { superseded, checkpoint, stopped, checkDeadline } = this.reviewSession(b);
+    try {
+      if (stopped()) return;
+      checkDeadline();
+      const inputs = await this.inputs(b, api, true, stopped);
+      if (inputs === "waiting" || stopped()) return;
+      if (inputs === "stale" || !(await this.repairTargetCurrent(b, api)))
+        return checkpoint("hold", "Inputs changed", { code: "inputs_changed" });
+      if (stopped()) return;
+      checkDeadline();
+      delete b.dispatchRejected;
+      if (this.needsFix(b, inputs.failures)) return this.queueSourceFix(b, checkpoint);
+      if (inputs.failures.length !== (b.sourceFailures?.length ?? 0))
+        return checkpoint(
+          "hold",
+          "Cambió el CI de origen. Revisar antes de repetir la corrección.",
+        );
+      checkpoint("awaiting");
+    } catch (error) {
+      if (error === superseded) return;
+      throw error;
+    }
+    await this.continueReview(b);
   }
   async fresh(b: Batch, api: API) {
     return (await this.inputs(b, api, false)) !== "stale";
@@ -2195,6 +2256,7 @@ export class Worker {
     if (this.controls.stopped(b.repo)) return;
     const api = this.client(b.repo);
     if (b.state === "awaiting") {
+      if (b.dispatchRejected) return this.retryRejected(b, api);
       if (b.astra && !b.astra.proposal)
         return this.pauseResolution(b, "Envío a Astra sin confirmar. Revisar antes de repetir.");
       if (b.cloud && b.cloud.phase !== "integration") {
