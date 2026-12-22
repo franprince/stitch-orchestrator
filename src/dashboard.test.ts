@@ -13227,6 +13227,237 @@ test("PR table and detail modal show manual fallback controls and copy for hande
   expect(transientDetail).not.toContain("Mergear");
 });
 
+test("Loops #loop-alerts renders active dismissal failures with Stitch links without disabling pending controls", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: { [repo]: { enabled: true, astra: true } },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [{ id: "g1", title: "Loop A" }],
+        solutions: [
+          {
+            id: "s1",
+            key: "k1",
+            title: "Solución pendiente",
+            problem: "Sugerencia fallida al descartar",
+            summary: "Resumen",
+            goals: ["g1"],
+            insights: ["ins-1"],
+            rank: 1,
+            risk: "LOW",
+            size: "SMALL",
+            updated: 100,
+            advice: { verdict: "reject", reason: "Duplicada" },
+          },
+          {
+            id: "s2",
+            key: "k2",
+            title: "Otra solución lista",
+            problem: "Sugerencia independiente",
+            summary: "Resumen 2",
+            goals: ["g1"],
+            insights: ["ins-2"],
+            rank: 1,
+            risk: "LOW",
+            size: "SMALL",
+            updated: 90,
+            advice: { verdict: "suggest", reason: "Lista para iniciar" },
+          },
+        ],
+        tasks: [],
+        dismissals: [],
+        dismissalErrors: [
+          {
+            insight: "ins-1",
+            title: "Sugerencia fallida al descartar",
+            goals: ["g1"],
+            error: "Stitch rechazó el descarte.",
+            state: "REFUSED",
+            at: Date.now(),
+          },
+        ],
+      },
+    ],
+  };
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+  const alertsEl = get("loop-alerts");
+  expect(text(alertsEl)).toContain(repo);
+  expect(text(alertsEl)).toContain("Sugerencia fallida al descartar");
+  expect(text(alertsEl)).toContain("Stitch rechazó el descarte.");
+  const alertLink = nodes(alertsEl).find((n) => n.tagName === "A");
+  expect(alertLink).toBeTruthy();
+  expect(alertLink.href).toBe(
+    `https://stitch.google.com/loop/franprince/${repo}/loops/g1/insights/ins-1`,
+  );
+  // Pending controls in #loop-list remain enabled because p.ready is still true.
+  const checkboxes = nodes(get("loop-list")).filter(
+    (n) => n.tagName === "INPUT" && n.type === "checkbox",
+  );
+  expect(checkboxes).toHaveLength(2);
+  expect(checkboxes.every((c) => !c.disabled)).toBeTrue();
+  const startBtns = nodes(get("loop-list")).filter(
+    (n) => n.tagName === "BUTTON" && text(n).includes("Iniciar"),
+  );
+  expect(startBtns).toHaveLength(2);
+  expect(startBtns.every((b) => !b.disabled)).toBeTrue();
+});
+
+test("Loops History tab includes Dismissed toggle with search, loop filtering, badges, Stitch links, detail modal, and focus preservation", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const now = Date.now();
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: { [repo]: { enabled: true, astra: true } },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        at: now,
+        githubAt: now,
+        githubStale: false,
+        goals: [
+          { id: "g1", title: "Loop Alfa" },
+          { id: "g2", title: "Loop Beta" },
+        ],
+        solutions: [],
+        tasks: [
+          {
+            id: "t1",
+            title: "Tarea completada",
+            state: "COMPLETED",
+            goals: ["g1"],
+            insights: ["i-task"],
+            updated: now - 1000,
+            archived: false,
+          },
+        ],
+        dismissals: [
+          {
+            insight: "ins-sent",
+            title: "Optimizar caché duplicada",
+            goals: ["g1"],
+            reason: "El título coincide con un PR integrado.",
+            created: now - 2000,
+            state: "SENT",
+          },
+          {
+            insight: "ins-refused",
+            title: "Cambiar permisos de sesión",
+            goals: ["g2"],
+            reason: "Astra · Redundante con el cambio actual.",
+            created: now - 500,
+            state: "REFUSED",
+          },
+        ],
+        dismissalErrors: [],
+      },
+    ],
+  };
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+  // Auto-selected Historial tab (no pending, active, or ready-for-review tasks).
+  expect(get("loop-tabs").children[3].getAttribute("aria-pressed")).toBe("true");
+  const dismissedToggle = nodes(get("loop-history")).find(
+    (n) => n.dataset?.focusKey === "loop-history-dismissed",
+  );
+  expect(dismissedToggle).toBeTruthy();
+  expect(text(dismissedToggle)).toBe("Descartadas (2)");
+
+  dismissedToggle.focus();
+  dismissedToggle.click();
+  expect(h.document.activeElement.dataset?.focusKey).toBe("loop-history-dismissed");
+  expect(get("loop-metric").textContent).toBe("Sugerencias descartadas");
+  expect(get("loop-count").textContent).toBe("2 sugerencias");
+
+  const listText = text(get("loop-list"));
+  expect(listText).toContain("Cambiar permisos de sesión");
+  expect(listText).toContain("Optimizar caché duplicada");
+  expect(listText).toContain("Loop Alfa");
+  expect(listText).toContain("Loop Beta");
+  expect(listText).toContain("El título coincide con un PR integrado.");
+  expect(listText).toContain("Descartada");
+  expect(listText).toContain("Rechazada");
+
+  const stitchLinks = nodes(get("loop-list")).filter((n) => n.tagName === "A");
+  expect(stitchLinks.map((a) => a.href)).toEqual([
+    `https://stitch.google.com/loop/franprince/${repo}/loops/g2/insights/ins-refused`,
+    `https://stitch.google.com/loop/franprince/${repo}/loops/g1/insights/ins-sent`,
+  ]);
+
+  // Search filters dismissed suggestions by reason/status/title.
+  get("loop-search").value = "caché";
+  get("loop-search").oninput();
+  expect(get("loop-count").textContent).toBe("1 sugerencia");
+  expect(text(get("loop-list"))).toContain("Optimizar caché duplicada");
+  expect(text(get("loop-list"))).not.toContain("Cambiar permisos de sesión");
+  get("loop-search").value = "";
+  get("loop-search").oninput();
+
+  // Sidebar loop filter narrows dismissed suggestions by goal while preserving Dismissed view.
+  const loopBeta = nodes(get("loop-groups")).find(
+    (n) => n.dataset?.focusKey === `loop-group:${repo}/g2`,
+  );
+  loopBeta.click();
+  expect(get("loop-metric").textContent).toBe("Sugerencias descartadas");
+  expect(get("loop-count").textContent).toBe("1 sugerencia");
+  expect(text(get("loop-list"))).toContain("Cambiar permisos de sesión");
+  expect(text(get("loop-list"))).not.toContain("Optimizar caché duplicada");
+
+  // Clicking a dismissed row opens detail modal with reason and Stitch link.
+  const rowBtn = nodes(get("loop-list")).find((n) => n.className === "loop-name");
+  rowBtn.click();
+  expect(get("detail").open).toBeTrue();
+  expect(text(get("detail-content"))).toContain("Cambiar permisos de sesión");
+  expect(text(get("detail-content"))).toContain("Astra · Redundante con el cambio actual.");
+  const modalLink = nodes(get("detail-content")).find((n) => n.tagName === "A");
+  expect(modalLink?.href).toBe(
+    `https://stitch.google.com/loop/franprince/${repo}/loops/g2/insights/ins-refused`,
+  );
+});
+
 test("pending Loop rows prioritize automation-selected alternative and pre-select it in confirmation modal", async () => {
   const snapshot = sampleSnapshot({ loopRepos: [repo] });
   const now = Date.now();

@@ -13,11 +13,24 @@ import {
   terminal,
   WrongProject,
 } from "./loop-api";
-import { type LoopAutomation, LoopDecisions, type Plan } from "./loop-automation";
+import {
+  type DismissalRecord,
+  type LoopAutomation,
+  LoopDecisions,
+  type Plan,
+} from "./loop-automation";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import type { Batch } from "./worker";
 
+export type DismissalError = {
+  insight: string;
+  title: string;
+  goals: string[];
+  error: string;
+  state: "RETRY" | "REFUSED" | "UNKNOWN";
+  at: number;
+};
 export type LoopPRStatus = {
   conflict?: boolean;
   rejected?: boolean;
@@ -65,6 +78,7 @@ const local = (o: Order): LoopTask => ({
 
 export class Loops {
   private boards = new Map<string, Snapshot>();
+  private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
   private lastManualSync = 0;
@@ -379,6 +393,7 @@ export class Loops {
       ? classify(this.metrics?.rowsForRepos(pending) ?? [], this.batches?.(pending) ?? [])
       : [];
     const byRepo = Map.groupBy(pulls, (r) => r.repo);
+    const allDismissals = this.decisions?.allDismissals();
     const projects = inventory.projects.map((p) => {
       const prs = pending.includes(p.repo) ? (byRepo.get(p.repo) ?? []) : undefined;
       const advise = advisorFor(p, prs, now);
@@ -386,6 +401,30 @@ export class Loops {
       const githubStale = !githubAt || !recentSync(githubAt, now);
       const githubError = github.errors.get(p.repo);
       const solutions = p.solutions.map((s) => ({ ...s, advice: advise(s) }));
+      const board = this.boards.get(p.repo)?.board;
+      const dismissals: DismissalRecord[] =
+        board && allDismissals ? (allDismissals.get(p.repo + "\0" + board.workspace) ?? []) : [];
+      const activeErrors = new Map<string, DismissalError>();
+      const visibleInsights = new Set(solutions.flatMap((s) => s.insights));
+      for (const d of dismissals) {
+        if ((d.state === "REFUSED" || d.state === "UNKNOWN") && visibleInsights.has(d.insight)) {
+          activeErrors.set(d.insight, {
+            insight: d.insight,
+            title: d.title,
+            goals: d.goals,
+            state: d.state,
+            error:
+              d.state === "REFUSED"
+                ? "Stitch rechazó el descarte."
+                : "Descarte sin confirmar. Revisá la sugerencia en Stitch.",
+            at: d.created,
+          });
+        }
+      }
+      for (const [insight, err] of this.dismissalErrors.get(p.repo) ?? []) {
+        if (visibleInsights.has(insight)) activeErrors.set(insight, err);
+      }
+      const dismissalErrors = [...activeErrors.values()].sort((a, b) => b.at - a.at);
       const notes = new Map<string, string>();
       if (
         inventory.automation[p.repo]?.enabled &&
@@ -395,7 +434,6 @@ export class Loops {
         recentSync(p.at, now) &&
         solutions.length
       ) {
-        const board = this.boards.get(p.repo)!.board;
         const ready = this.automation?.ready?.(p.repo) !== false;
         for (const options of Map.groupBy(solutions, (s) => s.insights.join("/")).values()) {
           const first = options[0];
@@ -411,7 +449,7 @@ export class Loops {
             for (const s of options) notes.set(s.key, "Inicio manual · Ya hubo un pedido.");
             continue;
           }
-          const plan = this.decisions!.plan(p.repo, board, p.tasks, options);
+          const plan = this.decisions!.plan(p.repo, board!, p.tasks, options);
           if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan });
           const label = {
             start: "Inicio automático",
@@ -429,6 +467,8 @@ export class Loops {
         githubAt,
         githubStale,
         ...(githubError ? { githubError } : {}),
+        dismissals,
+        dismissalErrors,
         solutions: solutions.map((s) => ({ ...s, automatic: notes.get(s.key) })),
       };
     });
@@ -596,6 +636,15 @@ export class Loops {
           !board.solutions.some((s) => s.key === order.item.key)
         )
           this.move(order, "SKIPPED");
+      }
+      const repoDismissalErrors = this.dismissalErrors.get(repo);
+      if (repoDismissalErrors) {
+        const activeInsights = new Set(board.solutions.flatMap((s) => s.insights));
+        for (const [insight, err] of repoDismissalErrors) {
+          if (err.state === "RETRY" || !activeInsights.has(insight))
+            repoDismissalErrors.delete(insight);
+        }
+        if (!repoDismissalErrors.size) this.dismissalErrors.delete(repo);
       }
       this.boards.set(repo, { board, at: Date.now() });
       this.syncRevision++;
@@ -786,27 +835,54 @@ export class Loops {
   private async dismiss(repo: string, board: Board, plan: Plan, current: () => boolean) {
     if (!this.api.dismiss) return;
     const first = plan.options[0];
+    const title = first.problem || first.title;
     for (const s of plan.options) if (!current() || !(await this.api.check(repo, board, s))) return;
     for (const insight of first.insights) {
       if (!current()) return;
-      if (!this.decisions!.claimDismissal(repo, board.workspace, insight, plan.reason)) continue;
-      board.solutions = board.solutions.filter((s) => !s.insights.includes(insight));
+      if (
+        !this.decisions!.claimDismissal(
+          repo,
+          board.workspace,
+          insight,
+          plan.reason,
+          title,
+          first.goals,
+        )
+      )
+        continue;
       try {
         await this.api.dismiss(repo, board, insight, plan.reason);
         this.decisions!.finishDismissal(board.workspace, insight, "SENT");
+        this.dismissalErrors.get(repo)?.delete(insight);
+        board.solutions = board.solutions.filter((s) => !s.insights.includes(insight));
       } catch (err) {
+        let state: DismissalError["state"];
+        let message: string;
         if (err instanceof Refused && err.status === 429) {
           this.decisions!.finishDismissal(board.workspace, insight, "RETRY");
-          this.boards.get(repo)!.error =
-            "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
-          return;
-        }
-        if (err instanceof Refused)
+          state = "RETRY";
+          message = "Stitch limitó los pedidos. Se volverá a verificar el descarte.";
+        } else if (err instanceof Refused) {
           this.decisions!.finishDismissal(board.workspace, insight, "REFUSED");
-        this.boards.get(repo)!.error =
-          err instanceof Refused
-            ? "Stitch rechazó el descarte."
-            : "Descarte sin confirmar. Revisá la sugerencia en Stitch.";
+          state = "REFUSED";
+          message = "Stitch rechazó el descarte.";
+        } else {
+          state = "UNKNOWN";
+          message = "Descarte sin confirmar. Revisá la sugerencia en Stitch.";
+        }
+        let repoErrors = this.dismissalErrors.get(repo);
+        if (!repoErrors) {
+          repoErrors = new Map();
+          this.dismissalErrors.set(repo, repoErrors);
+        }
+        repoErrors.set(insight, {
+          insight,
+          title,
+          goals: [...first.goals],
+          error: message,
+          state,
+          at: Date.now(),
+        });
         return;
       }
     }

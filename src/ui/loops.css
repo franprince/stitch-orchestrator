@@ -179,6 +179,9 @@
 .loop-review-sync:hover {
   color: #ffd3a8;
 }
+.loop-alert-dismissal .loop-stitch-link {
+  margin-left: 6px;
+}
 #loop-selection {
   background: #b49aff08;
   justify-content: space-between;
@@ -700,6 +703,12 @@
   padding: 10px var(--pad);
   border-top: 1px solid var(--line);
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.loop-history-views {
+  gap: 14px;
+  flex-wrap: wrap;
 }
 #loop-selection {
   color: var(--soft);

@@ -30,6 +30,14 @@ type Question = {
   doubt: boolean;
   retry?: boolean;
 };
+export type DismissalRecord = {
+  insight: string;
+  title: string;
+  goals: string[];
+  reason: string;
+  created: number;
+  state: "SENT" | "REFUSED" | "UNKNOWN";
+};
 export type Plan = {
   options: Option[];
   reason: string;
@@ -144,25 +152,85 @@ export class LoopDecisions {
       CREATE TABLE IF NOT EXISTS loop_dismissals (
         workspace TEXT NOT NULL, insight TEXT NOT NULL, repo TEXT NOT NULL,
         reason TEXT NOT NULL, created INTEGER NOT NULL, state TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '', goals TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY(workspace, insight)
       );
     `);
+    const columns = new Set(
+      db
+        .query<{ name: string }, []>("PRAGMA table_info(loop_dismissals)")
+        .all()
+        .map((c) => c.name),
+    );
+    if (!columns.has("title"))
+      db.run("ALTER TABLE loop_dismissals ADD COLUMN title TEXT NOT NULL DEFAULT ''");
+    if (!columns.has("goals"))
+      db.run("ALTER TABLE loop_dismissals ADD COLUMN goals TEXT NOT NULL DEFAULT '[]'");
   }
 
   available(repo: string) {
     return loopModelAvailable(repo, this.config.env ?? {});
   }
 
-  claimDismissal(repo: string, workspace: string, insight: string, reason: string) {
+  claimDismissal(
+    repo: string,
+    workspace: string,
+    insight: string,
+    reason: string,
+    title = "",
+    goals: readonly string[] = [],
+  ) {
     return (
-      this.db.run("INSERT OR IGNORE INTO loop_dismissals VALUES(?,?,?,?,?,'UNKNOWN')", [
-        workspace,
-        insight,
-        repo,
-        reason,
-        Date.now(),
-      ]).changes > 0
+      this.db.run(
+        "INSERT OR IGNORE INTO loop_dismissals(workspace,insight,repo,reason,created,state,title,goals) VALUES(?,?,?,?,?,'UNKNOWN',?,?)",
+        [workspace, insight, repo, reason, Date.now(), title, JSON.stringify(goals)],
+      ).changes > 0
     );
+  }
+
+  allDismissals(): Map<string, DismissalRecord[]> {
+    const grouped = new Map<string, DismissalRecord[]>();
+    const rows = this.db
+      .query<
+        {
+          workspace: string;
+          insight: string;
+          repo: string;
+          reason: string;
+          created: number;
+          state: string;
+          title: string;
+          goals: string;
+        },
+        []
+      >(
+        "SELECT workspace,insight,repo,reason,created,state,title,goals FROM loop_dismissals ORDER BY created DESC,rowid DESC",
+      )
+      .all();
+    for (const row of rows) {
+      let goals: string[] = [];
+      try {
+        const parsed = JSON.parse(row.goals);
+        if (Array.isArray(parsed)) goals = parsed.filter((g): g is string => typeof g === "string");
+      } catch {
+        goals = [];
+      }
+      const state: DismissalRecord["state"] =
+        row.state === "SENT" || row.state === "REFUSED" ? row.state : "UNKNOWN";
+      const record: DismissalRecord = {
+        insight: row.insight,
+        title: row.title || "",
+        goals,
+        reason: row.reason,
+        created: row.created,
+        state,
+      };
+      const key = row.repo + "\0" + row.workspace;
+      const list = grouped.get(key);
+      if (list) list.push(record);
+      else grouped.set(key, [record]);
+    }
+    return grouped;
   }
 
   finishDismissal(workspace: string, insight: string, state: "SENT" | "REFUSED" | "RETRY") {
