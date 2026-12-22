@@ -509,6 +509,115 @@ function createLoopPanel() {
     );
   }
 
+  async function importApps() {
+    if (saving) return;
+    const path = "/dashboard/loops/apps";
+    const status = el("p", "muted", "Buscando apps en Stitch…");
+    status.setAttribute("role", "status");
+    const list = div("loop-app-list");
+    const cancel = button("btn", "", () => $("detail").close(), "Cancelar");
+    const retry = button("btn", "", importApps, "Volver a consultar");
+    const submit = button("btn primary", "", null, "Importar");
+    retry.hidden = submit.hidden = submit.disabled = true;
+    const feedback = el("p", "loop-error");
+    feedback.setAttribute("role", "alert");
+    const content = div(
+      "loop-form",
+      status,
+      list,
+      div("loop-modal-footer", feedback, div("dialog-actions flex", cancel, retry, submit)),
+    );
+    showDetail("Importar apps de Loops", content);
+    const current = () => content.isConnected && $("detail").open;
+    const failed = (message) => {
+      feedback.textContent = message;
+      submit.hidden = true;
+      retry.hidden = false;
+      cancel.disabled = false;
+      cancel.textContent = "Cerrar";
+    };
+    let apps;
+    try {
+      const res = await fetchDashboard(path, { signal: AbortSignal.timeout(20000) });
+      if (!res) return;
+      if (res.status === 409) {
+        status.textContent = "Reanudá el orquestador para consultar Stitch.";
+        submit.hidden = true;
+        return;
+      }
+      if (!res.ok) throw Error();
+      ({ apps } = await res.json());
+    } catch {
+      status.textContent = "";
+      return failed("No se pudieron consultar las apps de Stitch.");
+    }
+    if (!current()) return;
+    const selected = new Set();
+    const unavailable = {
+      added: "Ya importada",
+      configured: "Workspace configurado en el servidor",
+      ambiguous: "Más de un workspace coincide",
+      paused: "Proyecto en pausa",
+    };
+    const available = apps.some((a) => a.key);
+    status.textContent = available
+      ? "Elegí qué apps ver en Loops y Pull requests. Se mantienen los permisos de lotes y releases."
+      : "No hay apps nuevas disponibles para importar.";
+    submit.hidden = !available;
+    if (!available) cancel.textContent = "Cerrar";
+    for (const app of apps) {
+      const pick = Object.assign(el("input"), { type: "checkbox", disabled: !app.key });
+      const note =
+        unavailable[app.status] ||
+        (app.branch === "develop"
+          ? "Rama develop"
+          : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura");
+      const name = githubRepo(app.repo);
+      pick.setAttribute("aria-label", name);
+      pick.onchange = () => {
+        if (pick.checked) selected.add(app.key);
+        else selected.delete(app.key);
+        submit.disabled = !selected.size || selected.size > 50;
+        feedback.textContent = selected.size > 50 ? "Seleccioná hasta 50 apps por vez." : "";
+        submit.textContent = selected.size ? "Importar (" + selected.size + ")" : "Importar";
+      };
+      list.append(el("label", "loop-app", pick, span("", name, el("small", "", note))));
+    }
+    submit.onclick = async () => {
+      if (saving || submit.disabled || !current()) return;
+      saving = true;
+      submit.disabled = cancel.disabled = true;
+      for (const input of list.querySelectorAll("input")) input.disabled = true;
+      submit.textContent = "Importando…";
+      const body = new URLSearchParams({ confirm: "import:" + selected.size });
+      for (const key of selected) body.append("pick", key);
+      try {
+        const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
+        if (result.reloaded) return;
+        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
+        if (current()) $("detail").close();
+        for (const app of apps) if (selected.has(app.key)) expanded.add(app.repo);
+        if (location.hash === "#loops") {
+          $("repo").value = "";
+          if (!picks.size) reset();
+          invalidate();
+          loopNotice(
+            selected.size === 1
+              ? "App importada. Sincronizando…"
+              : "Apps importadas. Sincronizando…",
+          );
+        }
+      } catch {
+        return failed(
+          "No se pudo confirmar la importación. Consultá el catálogo antes de reintentar.",
+        );
+      } finally {
+        saving = false;
+      }
+      await refresh();
+    };
+  }
+
   function submitForm(action, confirm, fields, label) {
     const form = el("form", "loop-form");
     const isCurrent = () => form.isConnected && $("detail").open;
@@ -1062,7 +1171,7 @@ function createLoopPanel() {
       pick.setAttribute("aria-label", "Seleccionar " + name);
       pick.dataset.focusKey = "loop-pick:" + rowId;
       pick.dataset.focusFallback = "loop-row:" + rowId + ",loop-search";
-      pick.disabled = title.disabled = !p.ready || !!error;
+      pick.disabled = title.disabled = !p.ready || !!p.readOnly || !!error;
       pick.onchange = () => {
         if (pick.checked && picks.size >= 50) {
           pick.checked = false;
@@ -1290,6 +1399,7 @@ function createLoopPanel() {
   function display() {
     if (location.hash !== "#loops") return;
     withFocusPreserved($("loop-panel"), () => {
+      $("loop-import").hidden = !data.canImportLoops;
       $("loop-settings").disabled = !board || !!error;
       applyRefreshCooldown();
       $("stamp").textContent = "Consultando Stitch…";
@@ -1379,9 +1489,11 @@ function createLoopPanel() {
         queued +
         " en cola local" +
         (projects.length === 1
-          ? automated
-            ? " · Inicio automático"
-            : " · Inicio manual"
+          ? projects[0].readOnly
+            ? " · Solo lectura"
+            : automated
+              ? " · Inicio automático"
+              : " · Inicio manual"
           : " · Inicio automático en " + automated + " proyectos");
       const alerts = [];
       if (board.githubRetryAt > Date.now())
@@ -1402,6 +1514,15 @@ function createLoopPanel() {
         if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
         else if (p.at && Date.now() - p.at > 6 * 60_000)
           alerts.push(el("p", "", p.repo + " · Stitch desactualizado (" + ago(p.at) + ")"));
+        if (p.readOnly)
+          alerts.push(
+            el(
+              "p",
+              "",
+              p.repo +
+                " · Solo lectura. Configurá develop como rama base en Stitch para iniciar tareas.",
+            ),
+          );
         if (p.githubError) {
           const detail =
             p.githubError !== "Error de sincronización" ? " (" + p.githubError + ")" : "";
@@ -1511,7 +1632,7 @@ function createLoopPanel() {
       }
       if (!error) {
         for (const k of picks.keys()) {
-          const group = allPendingGroups.find((x) => x.t.key === k && x.p.ready);
+          const group = allPendingGroups.find((x) => x.t.key === k && x.p.ready && !x.p.readOnly);
           if (!group || group.t.advice.verdict !== picks.get(k).selected.advice.verdict)
             picks.delete(k);
           else picks.set(k, { ...group, selected: group.t });
@@ -1675,7 +1796,7 @@ function createLoopPanel() {
       }
       visibleKeys = new Set(items.map((x) => x.t.key));
       selection({ preserveFocus: false });
-      const selectable = items.filter((r) => r.p.ready && r.options && !error);
+      const selectable = items.filter((r) => r.p.ready && !r.p.readOnly && r.options && !error);
       if (!picks.size && selectable.length > 1) {
         const suggested = selectable.filter((r) => r.t.advice.verdict === "suggest");
         let batch = selectable.slice(0, 50);
@@ -1783,6 +1904,7 @@ function createLoopPanel() {
     $("loop-search").focus();
   };
   $("loop-settings").onclick = () => healthDetail({ tab: "limits" });
+  $("loop-import").onclick = importApps;
   $("loop-prev").onclick = () => {
     page--;
     display();

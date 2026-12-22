@@ -180,7 +180,11 @@ export class Loops {
   }
 
   canAutomate(repo: string) {
-    return this.repos.includes(repo) && !!this.automation?.repos.includes(repo);
+    return (
+      this.repos.includes(repo) &&
+      !!this.automation?.repos.includes(repo) &&
+      !this.boards.get(repo)?.board.readOnly
+    );
   }
 
   // Only a verified workspace artifact can opt a PR into Loop automation.
@@ -350,7 +354,7 @@ export class Loops {
       const error = snapshot?.error;
       const ready = !!board && !paused && !error;
       const orders = board ? (grouped.get(repo + "\0" + board.workspace) ?? []) : [];
-      if (ready) {
+      if (ready && !board.readOnly) {
         for (const o of orders) if (o.state === "PENDING") pending.push(o);
       }
       const automatic = new Map(
@@ -402,6 +406,7 @@ export class Loops {
           paused,
           error,
           ready,
+          ...(board?.readOnly && { readOnly: true }),
           at: snapshot?.at ?? 0,
           goals: board?.goals ?? [],
           waiting,
@@ -685,7 +690,7 @@ export class Loops {
         for (const key of picks) {
           const p = projects.find((p) => p.ready && p.solutions.some((s) => s.key === key));
           const item = p?.solutions.find((s) => s.key === key);
-          if (!p || !item) return "stale";
+          if (!p || p.readOnly || !item) return "stale";
           if (selected.some((x) => x.repo === p.repo && overlaps(x.item, item))) return "invalid";
           selected.push({ repo: p.repo, item });
         }
@@ -718,6 +723,11 @@ export class Loops {
   requestSync(now = Date.now(), cooldownMs = LOOP_SYNC_COOLDOWN_MS): "syncing" | "cooldown" {
     if (this.syncCooldownRemainingMs(now, cooldownMs) > 0) return "cooldown";
     this.lastManualSync = now;
+    this.syncProjects();
+    return "syncing";
+  }
+
+  syncProjects(imported = false) {
     if (this.refreshGitHub && !this.githubSyncing)
       this.githubSyncing = this.refreshGitHub()
         .catch(() => {
@@ -726,8 +736,7 @@ export class Loops {
         .finally(() => {
           this.githubSyncing = undefined;
         });
-    if (!this.running) this.wake();
-    return "syncing";
+    if (imported || !this.running) this.wake();
   }
 
   private async sync(repo: string) {

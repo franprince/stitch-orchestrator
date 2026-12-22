@@ -1,7 +1,8 @@
 import { mkdirSync } from "node:fs";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
-import { ownRepo, StitchLoops } from "./loop-api";
+import { ownRepo } from "./loop-api";
+import { LoopApps } from "./loop-apps";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
@@ -70,11 +71,12 @@ if (cmd === "release") {
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
   if (token && panel.login.ready && enabled.length) {
-    const projects = [...new Set([...enabled.filter(workspace), ownRepo])];
+    const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token);
+    panel.loopApps = apps;
     panel.loops = new Loops(
       worker.q.db,
-      projects,
-      new StitchLoops(token, workspace, stopped),
+      apps.repos,
+      apps.api,
       stopped,
       panel.metrics,
       undefined,
@@ -158,9 +160,8 @@ if (cmd === "release") {
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
-    const scopes = panel.scopes;
-    if (panel.loops) panel.loops.refreshGitHub = () => panel.metrics.refresh(scopes, stopped);
-    void panel.metrics.poll(scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
+    if (panel.loops) panel.loops.refreshGitHub = () => panel.metrics.refresh(panel.scopes, stopped);
+    void panel.metrics.poll(() => panel.scopes, stopped, fetch, panel.loops ? 60_000 : 300_000);
     void releases.loadHistory(releaseRepos);
   }
   Bun.serve({

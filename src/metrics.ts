@@ -633,12 +633,12 @@ export class Metrics {
   }
 
   async poll(
-    repos: Repo[],
+    repos: Repo[] | (() => Repo[]),
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
     interval = 300000,
   ) {
-    await this.refresh(repos, stopped, request);
+    await this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
     setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
   }
 }

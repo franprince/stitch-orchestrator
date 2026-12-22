@@ -267,6 +267,14 @@ El worker identifica los PRs por el enlace inequívoco de una tarea completada d
 
 El worker vuelve a comprobar cada solución antes de actuar. Si cancelás un pedido local o Stitch lo rechaza, el worker deja las alternativas de esa sugerencia para inicio manual. Cuando Stitch abre un PR, se aplican el selector de revisiones, las protecciones, el CI y el merge habitual a `develop`. El aviso de integración se envía al completar el lote.
 
+### Importar apps de Loops
+
+En [Loops](https://stitch.franprince.dev/dashboard#loops), abrí **Importar apps**, marcá hasta 50 proyectos y confirmá la selección. El panel consulta los workspaces de Stitch con un único repositorio compatible de `franprince`. Las apps ya vinculadas y las coincidencias ambiguas aparecen deshabilitadas. Antes de guardar, el servidor vuelve a comprobar cada workspace y su rama base. Si cambia la selección disponible, volvé a consultar el catálogo.
+
+Se guarda la selección en `loop_imports` en SQLite y se actualizan Loops y Pull requests sin redesplegar. La configuración explícita del servidor tiene prioridad. Las listas `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS` se conservan. El alta de lotes y releases sigue su procedimiento habitual.
+
+Si la rama base del workspace está vacía o es distinta de `develop`, la app importada queda en **Solo lectura** hasta que Stitch confirme `develop`. Para ver los PRs, la credencial de GitHub del worker necesita acceso al repositorio. Si falta ese acceso, el panel sigue mostrando los datos de Loops.
+
 ### Loops del panel privado
 
 Abrí [Loops](https://stitch.franprince.dev/dashboard#loops) y seleccioná un proyecto o un objetivo. El catálogo de loops incluye los proyectos habilitados con workspace y al propio `stitch-orchestrator`. Para este último se busca una única coincidencia por repositorio en Google, o se usa `STITCH_ORCHESTRATOR_STITCH_WORKSPACE` si ya está configurado. El panel consulta GitHub para el historial de Loops y las listas de PRs.

@@ -18,6 +18,7 @@ import {
 import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
+import type { LoopApps } from "./loop-apps";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
@@ -107,6 +108,7 @@ export class Dashboard {
   wake = () => {};
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
+  loopApps?: LoopApps;
   get scopes() {
     return [...new Set([...this.repos, ...(this.loops?.repos ?? [])])];
   }
@@ -858,6 +860,7 @@ export class Dashboard {
       quota,
       stopped,
       loopRepos: this.loops?.repos ?? [],
+      ...(this.loopApps && { canImportLoops: true }),
       loopCapacity,
       onboarding: this.onboarding,
       stamps,
@@ -945,6 +948,16 @@ export class Dashboard {
     const sid =
       req.headers.get("cookie")?.match(/(?:^|;\s*)__Host-stitch=([a-f0-9]{64})(?:;|$)/)?.[1] || "";
     const session = this.sessions.get(sid);
+    if (req.method === "GET" && path === "/dashboard/loops/apps") {
+      if (!session) return respond("", 401);
+      if (!this.loopApps || !this.loops) return respond("", 503);
+      if (this.worker.controls.stopped("*")) return respond("", 409);
+      try {
+        return json({ apps: await this.loopApps.list() });
+      } catch {
+        return respond("", 502);
+      }
+    }
     if (req.method === "GET" && path === "/dashboard/loops") {
       if (!session) return respond("", 401);
       if (!this.loops) return respond("", 503);
@@ -1059,6 +1072,20 @@ export class Dashboard {
       this.sessions.get(sid) === session &&
       session.expires > Date.now() &&
       form.get("csrf") === session.csrf;
+    if (path === "/dashboard/loops/apps") {
+      if (!this.loopApps || !this.loops) return respond("", 503);
+      const picks = form.getAll("pick");
+      if (form.get("confirm") !== "import:" + picks.length) return respond("", 400);
+      try {
+        const result = await this.loopApps.importSelected(picks, authorized);
+        return actionResponse(session, headers, result, {
+          rotate: true,
+          onSuccess: () => this.loops!.syncProjects(true),
+        });
+      } catch {
+        return respond("", 502);
+      }
+    }
     if (path === "/dashboard/retry-scope") {
       const result = this.retryScope(form);
       return actionResponse(session, headers, result, {

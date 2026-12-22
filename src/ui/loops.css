@@ -26,6 +26,56 @@
   margin-top: 4px;
   color: var(--soft);
 }
+#loop-import {
+  margin-top: 12px;
+}
+.loop-app-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 16px;
+}
+.loop-app {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.loop-app:has(:checked) {
+  border-color: var(--purple);
+  background: #b49aff13;
+}
+.loop-app:has(:disabled) {
+  color: var(--muted);
+  cursor: default;
+}
+.loop-app:has(:enabled):hover {
+  border-color: var(--purple);
+}
+.loop-app:has(:disabled:not(:checked)) {
+  padding-block: 8px;
+}
+.loop-app:has(:disabled) > span {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 12px;
+}
+.loop-app input {
+  flex: none;
+  accent-color: var(--purple);
+}
+.loop-app small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
 #loop-groups {
   padding: 0 10px 10px;
   max-height: 65vh;
