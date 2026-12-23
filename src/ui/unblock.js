@@ -83,6 +83,7 @@ async function runUnblock(tasks, current, report, options = {}) {
   let sessionExpired = false;
   let stopped = false;
   let aborted = false;
+  let rateLimited = false;
   while (current() && (queue.length || pending.length)) {
     if (shouldStop()) {
       stopped = true;
@@ -120,6 +121,26 @@ async function runUnblock(tasks, current, report, options = {}) {
           });
         break;
       }
+      if (state.result === "rate_limited") {
+        rateLimited = true;
+        if (typeof syncGithubRetryAt === "function") syncGithubRetryAt(state.retryAt);
+        report(task, state);
+        const remaining = [];
+        for (const other of queue) {
+          if (other.action === "discard") {
+            report(other, {
+              result: "rate_limited",
+              retryAt: state.retryAt,
+              deferred: true,
+            });
+          } else {
+            remaining.push(other);
+          }
+        }
+        queue.length = 0;
+        queue.push(...remaining);
+        continue;
+      }
       report(task, state);
       if (state.result === "preparing" || state.result === "applying")
         pending.push({ task, after: Date.now() + 1500 });
@@ -145,8 +166,11 @@ async function runUnblock(tasks, current, report, options = {}) {
       break;
     }
   }
-  if (aborted) return { sessionExpired, aborted: true };
-  return stopped ? { sessionExpired, stopped: true } : { sessionExpired };
+  const outcome = { sessionExpired };
+  if (aborted) outcome.aborted = true;
+  else if (stopped) outcome.stopped = true;
+  if (rateLimited) outcome.rateLimited = true;
+  return outcome;
 }
 
 function unblockDialog(rows) {
@@ -156,7 +180,14 @@ function unblockDialog(rows) {
   const check = () => Object.assign(el("input"), { type: "checkbox" });
   const actions = (...controls) => div("dialog-actions flex", ...controls);
   const prName = (r) => r.repo + " #" + r.num;
+  const prKey = (r) => r.repo + "#" + r.num;
   const prCount = (n) => n + (n === 1 ? " PR" : " PRs");
+  const activeGithubRetryAt = () =>
+    typeof githubRestRetryAt === "function"
+      ? githubRestRetryAt()
+      : typeof data !== "undefined" && data.githubRetryAt > Date.now()
+        ? data.githubRetryAt
+        : 0;
   const title = (r, linked = false) =>
     div(
       "unblock-title",
@@ -169,7 +200,8 @@ function unblockDialog(rows) {
   const manual = rows.filter((r) => !r.conflict && r.resolution.status === "manual");
   const choices = [];
   const next = el("button", "btn primary");
-  const picker = div("unblock-picker");
+  const pickerCooldown = div("");
+  const picker = div("unblock-picker", pickerCooldown);
   function reviewSelect(label) {
     const select = el("select");
     select.setAttribute("aria-label", label);
@@ -306,6 +338,17 @@ function unblockDialog(rows) {
     );
   picker.append(actions(close, next));
   function choose() {
+    const retryAt = activeGithubRetryAt();
+    if (retryAt > 0 && typeof githubRestCallout === "function") {
+      pickerCooldown.replaceChildren(
+        githubRestCallout(
+          retryAt,
+          "Los cierres de PR en GitHub están en pausa hasta el reinicio de la cuota. Las acciones con Astra o propuestas de conflicto siguen disponibles.",
+        ),
+      );
+    } else {
+      pickerCooldown.replaceChildren();
+    }
     panel.replaceChildren(picker);
     showDetail("Desbloquear en lote", panel);
   }
@@ -314,6 +357,7 @@ function unblockDialog(rows) {
     const tasks = selected();
     const summary = div("unblock-list");
     const submit = el("button");
+    const cooldown = div("");
     const permissions = div("");
     const mixed =
       tasks.filter(({ action }) => action === "astra" || action === "discard").length > 1;
@@ -342,11 +386,25 @@ function unblockDialog(rows) {
     function confirmActions() {
       // Any change of action invalidates both kinds of consent.
       consent.length = 0;
+      cooldown.replaceChildren();
       permissions.replaceChildren();
       submit.disabled = false;
       const proposals = tasks.filter((t) => t.action === "propose");
       const astra = tasks.filter((t) => t.action === "astra" || t.action === "reevaluate");
       const discard = tasks.filter((t) => t.action === "discard");
+      const retryAt = activeGithubRetryAt();
+      if (retryAt > 0) {
+        if (discard.length && typeof githubRestCallout === "function") {
+          cooldown.append(
+            githubRestCallout(
+              retryAt,
+              "Las acciones manuales de PR en GitHub están en pausa hasta el reinicio de la cuota.",
+            ),
+          );
+        } else if (astra.length && typeof githubRestQueuedNote === "function") {
+          cooldown.append(githubRestQueuedNote(retryAt));
+        }
+      }
       if (proposals.length || astra.length) {
         const usage = [];
         if (proposals.length)
@@ -378,6 +436,7 @@ function unblockDialog(rows) {
     confirmActions();
     submit.onclick = () => execute(tasks);
     panel.replaceChildren(
+      cooldown,
       summary,
       permissions,
       actions(button("btn", "Volver", choose, "Volver"), submit),
@@ -388,23 +447,74 @@ function unblockDialog(rows) {
   async function execute(tasks) {
     const total = tasks.length;
     const done = new Set();
+    const failed = new Set();
+    const deferred = new Set();
     let stopRequested = false;
+    let running = false;
     const progress = el("p", "");
     progress.setAttribute("role", "status");
+    const formatCounts = () => {
+      const parts = [done.size + " de " + total];
+      if (failed.size) parts.push(failed.size + " con error");
+      if (deferred.size)
+        parts.push(deferred.size === 1 ? "1 postergado" : deferred.size + " postergados");
+      return parts.join(" · ");
+    };
     const updateProgress = () => {
-      const counter = done.size + " de " + total;
+      const counter = formatCounts();
       progress.textContent = stopRequested
         ? "Deteniendo tras el envío en curso… (" + counter + ")"
         : counter +
           " · Mantené esta ventana abierta. Si la cerrás se detendrán los envíos pendientes.";
     };
-    updateProgress();
+    const closeMessage = el(
+      "p",
+      "",
+      "Hay envíos en curso. Si cerrás la ventana ahora, se detendrán los envíos pendientes.",
+    );
+    const closeCancel = Object.assign(el("button", "btn", "Seguir enviando"), {
+      type: "button",
+    });
+    const closeProceed = Object.assign(el("button", "btn warn", "Detener y cerrar"), {
+      type: "button",
+    });
+    const closeConfirm = div(
+      "pause-confirm unblock-confirm",
+      closeMessage,
+      div("pause-confirm-actions flex", closeCancel, closeProceed),
+    );
+    closeConfirm.setAttribute("role", "alert");
+    closeConfirm.hidden = true;
+    let pendingCloseOrigin = null;
+    function clearCloseConfirm() {
+      pendingCloseOrigin = null;
+      closeConfirm.hidden = true;
+    }
+    function requestCloseConfirm(origin) {
+      const keptOrigin =
+        !closeConfirm.hidden &&
+        pendingCloseOrigin &&
+        (!origin ||
+          origin === closeCancel ||
+          origin === closeProceed ||
+          closeConfirm.contains?.(origin))
+          ? pendingCloseOrigin
+          : origin;
+      pendingCloseOrigin = keptOrigin || null;
+      closeConfirm.hidden = false;
+      closeCancel.focus?.();
+    }
+    closeCancel.onclick = () => {
+      const origin = pendingCloseOrigin;
+      clearCloseConfirm();
+      origin?.focus?.();
+    };
     const list = div("unblock-results");
-    const proposals = [];
+    const proposalsSection = div("unblock-proposals");
     const states = new Map();
     for (const task of tasks) {
       const status = span("muted", "Pendiente");
-      states.set(task, status);
+      states.set(prKey(task.r), status);
       list.append(div("unblock-summary", title(task.r, true), status));
     }
     const stop = button(
@@ -419,8 +529,16 @@ function unblockDialog(rows) {
       },
       "Detener",
     );
+    closeProceed.onclick = () => {
+      stopRequested = true;
+      stop.disabled = true;
+      stop.textContent = "Deteniendo…";
+      clearCloseConfirm();
+      if (typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
+      $("detail")?.close?.();
+    };
     const footer = actions(stop);
-    panel.replaceChildren(progress, list, footer);
+    panel.replaceChildren(progress, closeConfirm, list, proposalsSection, footer);
     showDetail("Resultado por PR", panel);
     const activeLabel = (task, poll) => {
       if (poll) return "Consultando estado…";
@@ -442,116 +560,195 @@ function unblockDialog(rows) {
       unconfirmed: "Cierre sin confirmar. Quedó en observación. Revisá GitHub.",
       stopped: "Detenido antes de enviar",
     };
-    const outcome = await runUnblock(
-      tasks,
-      current,
-      (task, state) => {
-        const status = states.get(task);
-        if (state.result === "rate_limited" && typeof syncGithubRetryAt === "function")
-          syncGithubRetryAt(state.retryAt);
-        status.textContent =
-          state.error ||
-          (state.result === "rate_limited"
-            ? typeof githubRateLimitMessage === "function"
-              ? githubRateLimitMessage(state.retryAt, "No se cerró el PR.")
-              : "GitHub limitó las consultas REST. No se cerró el PR."
-            : messages[state.result]) ||
-          "Revisá el estado del PR.";
-        status.className = ["proposed", "applied", "queued", "discarded"].includes(state.result)
-          ? "green"
-          : ["preparing", "applying"].includes(state.result) ||
-              (state.result === "stopped" && !state.error)
-            ? "muted"
-            : "orange";
-        if (state.result === "proposed") proposals.push({ r: task.r, state });
-        if (
-          !state.aborted &&
-          !["preparing", "applying", "stopped", "session_expired"].includes(state.result)
-        ) {
-          done.add(task);
-          updateProgress();
-        }
-      },
-      {
-        shouldStop: () => stopRequested,
-        onActive: (task, { poll }) => {
-          const status = states.get(task);
-          status.className = "unblock-active blue";
-          status.replaceChildren(span("spinner"), span("", activeLabel(task, poll)));
-        },
-      },
-    );
-    if (!current()) return refresh();
-    if (outcome?.sessionExpired) {
-      progress.className = "orange";
-      progress.setAttribute("role", "alert");
-      progress.textContent =
-        "Tu sesión venció (" +
-        done.size +
-        " de " +
-        total +
-        "). Los PRs ya procesados conservaron su resultado. Iniciá sesión de nuevo para continuar con los pendientes.";
-      const signIn = Object.assign(el("a", "btn primary", "Iniciar sesión"), {
-        href: "/dashboard",
-      });
-      footer.replaceChildren(close, signIn);
-      return;
-    }
-    if (outcome?.aborted) {
-      progress.className = "orange";
-      progress.setAttribute("role", "alert");
-      progress.textContent =
-        "Envío interrumpido por un error de red (" +
-        done.size +
-        " de " +
-        total +
-        "). Revisá el panel y GitHub antes de repetir los pendientes.";
-    } else {
-      progress.textContent = outcome?.stopped
-        ? "Envío detenido (" +
-          done.size +
-          " de " +
-          total +
-          "). Los PRs ya procesados conservaron su resultado."
-        : done.size +
-          " de " +
-          total +
-          " · Consultá el resultado de cada PR antes de repetir una acción.";
-    }
-    if (!proposals.length) {
-      footer.replaceChildren(close);
-      return;
-    }
-    const apply = el("button", "btn primary");
-    const all = check();
-    const picks = [];
-    function update() {
-      const n = picks.filter(({ input }) => input.checked).length;
-      all.checked = n === picks.length;
-      all.indeterminate = n > 0 && !all.checked;
-      apply.disabled = !n;
-      apply.textContent = n ? "Aplicar a " + prCount(n) : "Aplicar propuestas";
-    }
-    panel.append(
-      el("h3", "", "Revisá las propuestas"),
-      el("label", "flex", all, "Seleccionar todas las propuestas"),
-    );
-    for (const { r, state } of proposals) {
-      const input = check();
-      picks.push({ input, r, action: "apply", id: state.id });
-      input.onchange = update;
-      panel.append(
-        div("unblock-proposal", el("label", "flex", input, prName(r)), conflictPreview(r, state)),
+    let remainingProposals = [];
+
+    function renderProposals() {
+      proposalsSection.replaceChildren();
+      if (!remainingProposals.length) {
+        footer.replaceChildren(close);
+        return;
+      }
+      const apply = el("button", "btn primary");
+      const all = check();
+      const picks = [];
+      function update() {
+        const n = picks.filter(({ input }) => input.checked).length;
+        all.checked = n === picks.length;
+        all.indeterminate = n > 0 && !all.checked;
+        apply.disabled = !n;
+        apply.textContent = n ? "Aplicar a " + prCount(n) : "Aplicar propuestas";
+      }
+      proposalsSection.append(
+        el("h3", "", "Revisá las propuestas"),
+        el("label", "flex", all, "Seleccionar todas las propuestas"),
       );
-    }
-    all.onchange = () => {
-      for (const { input } of picks) input.checked = all.checked;
+      for (const { r, state } of remainingProposals) {
+        const input = check();
+        picks.push({ input, r, action: "apply", id: state.id });
+        input.onchange = update;
+        proposalsSection.append(
+          div("unblock-proposal", el("label", "flex", input, prName(r)), conflictPreview(r, state)),
+        );
+      }
+      all.onchange = () => {
+        for (const { input } of picks) input.checked = all.checked;
+        update();
+      };
+      apply.onclick = () => {
+        const chosen = picks.filter(({ input }) => input.checked);
+        if (!chosen.length) return;
+        all.disabled = true;
+        for (const { input } of picks) input.disabled = true;
+        return runPass(chosen, { secondPass: true });
+      };
       update();
-    };
-    apply.onclick = () => execute(picks.filter(({ input }) => input.checked));
-    update();
-    footer.replaceChildren(close, apply);
-    panel.append(footer);
+      footer.replaceChildren(close, apply);
+    }
+
+    async function runPass(passTasks, { secondPass = false } = {}) {
+      stopRequested = false;
+      stop.disabled = false;
+      stop.textContent = "Detener";
+      progress.className = "";
+      progress.setAttribute("role", "status");
+      if (secondPass) {
+        for (const task of passTasks) {
+          const key = prKey(task.r);
+          done.delete(key);
+          failed.delete(key);
+          deferred.delete(key);
+          const status = states.get(key);
+          if (status) {
+            status.className = "muted";
+            status.textContent = "Pendiente";
+          }
+        }
+      }
+      updateProgress();
+      footer.replaceChildren(stop);
+      running = true;
+      if (typeof setDetailBeforeClose === "function") {
+        setDetailBeforeClose(({ origin } = {}) => {
+          if (!running) return true;
+          requestCloseConfirm(origin);
+          return false;
+        });
+      }
+      const nextProposals = [];
+      const settledApplyKeys = new Set();
+      let outcome;
+      try {
+        outcome = await runUnblock(
+          passTasks,
+          current,
+          (task, state) => {
+            const key = prKey(task.r);
+            const status = states.get(key);
+            if (state.result === "rate_limited" && typeof syncGithubRetryAt === "function")
+              syncGithubRetryAt(state.retryAt);
+            const rateLimitDetail = state.deferred
+              ? "Cierre postergado sin enviar."
+              : "No se cerró el PR.";
+            if (status) {
+              status.textContent =
+                state.error ||
+                (state.result === "rate_limited"
+                  ? typeof githubRateLimitMessage === "function"
+                    ? githubRateLimitMessage(state.retryAt, rateLimitDetail)
+                    : "GitHub limitó las consultas REST. " + rateLimitDetail
+                  : messages[state.result]) ||
+                "Revisá el estado del PR.";
+              status.className = ["proposed", "applied", "queued", "discarded"].includes(
+                state.result,
+              )
+                ? "green"
+                : ["preparing", "applying"].includes(state.result) ||
+                    (state.result === "stopped" && !state.error)
+                  ? "muted"
+                  : "orange";
+            }
+            if (state.result === "proposed") nextProposals.push({ r: task.r, state });
+            if (
+              secondPass &&
+              !state.aborted &&
+              !["preparing", "applying", "session_expired"].includes(state.result) &&
+              !(state.result === "stopped" && !state.error)
+            ) {
+              settledApplyKeys.add(key);
+            }
+            if (state.result === "rate_limited") {
+              deferred.add(key);
+              done.delete(key);
+              failed.delete(key);
+              updateProgress();
+            } else if (state.result === "error") {
+              if (!state.aborted) {
+                failed.add(key);
+                done.delete(key);
+                deferred.delete(key);
+              }
+              updateProgress();
+            } else if (
+              !state.aborted &&
+              !["preparing", "applying", "stopped", "session_expired"].includes(state.result)
+            ) {
+              done.add(key);
+              failed.delete(key);
+              deferred.delete(key);
+              updateProgress();
+            }
+          },
+          {
+            shouldStop: () => stopRequested,
+            onActive: (task, { poll }) => {
+              const status = states.get(prKey(task.r));
+              if (!status) return;
+              status.className = "unblock-active blue";
+              status.replaceChildren(span("spinner"), span("", activeLabel(task, poll)));
+            },
+          },
+        );
+      } finally {
+        running = false;
+        clearCloseConfirm();
+        if (current() && typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
+      }
+      if (!current()) return refresh();
+      if (secondPass) {
+        remainingProposals = remainingProposals.filter(({ r }) => !settledApplyKeys.has(prKey(r)));
+      } else {
+        remainingProposals = nextProposals;
+      }
+      const counts = formatCounts();
+      if (outcome?.sessionExpired) {
+        progress.className = "orange";
+        progress.setAttribute("role", "alert");
+        progress.textContent =
+          "Tu sesión venció (" +
+          counts +
+          "). Los PRs ya procesados conservaron su resultado. Iniciá sesión de nuevo para continuar con los pendientes.";
+        const signIn = Object.assign(el("a", "btn primary", "Iniciar sesión"), {
+          href: "/dashboard",
+        });
+        footer.replaceChildren(close, signIn);
+        return;
+      }
+      if (outcome?.aborted) {
+        progress.className = "orange";
+        progress.setAttribute("role", "alert");
+        progress.textContent =
+          "Envío interrumpido por un error de red (" +
+          counts +
+          "). Revisá el panel y GitHub antes de repetir los pendientes.";
+      } else {
+        progress.textContent = outcome?.stopped
+          ? "Envío detenido (" + counts + "). Los PRs ya procesados conservaron su resultado."
+          : counts + " · Consultá el resultado de cada PR antes de repetir una acción.";
+      }
+      renderProposals();
+    }
+
+    await runPass(tasks);
   }
 
   choose();
