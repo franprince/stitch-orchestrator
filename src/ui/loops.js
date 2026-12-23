@@ -59,10 +59,10 @@ function createLoopPanel() {
   }
   const verdicts = {
     suggest: ["Sugerida", "green", "check"],
+    readonly: ["Solo lectura", "muted", "info"],
     review: ["Revisar", "orange", "warning"],
     stale: ["Sin verificar", "muted", "clock"],
     reject: ["Descartar", "pink", "reject"],
-    readonly: ["Solo lectura", "muted", "info"],
     waiting: ["Sin solución", "muted", "clock"],
   };
   const order = Object.keys(verdicts);

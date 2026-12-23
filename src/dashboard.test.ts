@@ -15633,8 +15633,8 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
   expect(text(modal)).toContain("Solo lectura");
   expect(text(modal)).toContain("main");
   const summaryEl = nodes(modal).find((n) => n.className === "loop-choice-summary");
-  expect(summaryEl?.textContent).toBe("Resumen de la opción 1 para precarga.");
-  expect(text(modal)).toContain("#48");
+  expect(summaryEl?.textContent).toBe("Resumen de la opción 2 diferida.");
+  expect(text(modal)).toContain("Opción 1 de 2");
   expect(text(modal)).toContain("Ver sugerencia en Stitch");
   expect(nodes(modal).filter((n) => n.tagName === "FORM")).toHaveLength(0);
   expect(
@@ -15647,9 +15647,10 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
   // Switch solution in dropdown and verify summary & advisor update
   const select = nodes(modal).find((n) => n.tagName === "SELECT");
   expect(select).toBeDefined();
-  select.value = "ro-a-2";
+  select.value = "ro-a-1";
   select.onchange();
-  expect(summaryEl?.textContent).toBe("Resumen de la opción 2 diferida.");
+  expect(summaryEl?.textContent).toBe("Resumen de la opción 1 para precarga.");
+  expect(text(modal)).toContain("#48");
   expect(text(modal)).toContain("Opción 2 de 2");
 
   // Close modal via Cerrar button and confirm focus returns to triggering title button
@@ -15661,6 +15662,186 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
   expect(get("detail").open).toBeFalse();
   h.api.restoreDetailFocus();
   expect(h.document.activeElement).toBe(titleBtn);
+});
+
+test("Loops read-only suggestion combining duplicate and clean options prioritizes readonly in row, detail modal, and filter without enabling start", async () => {
+  const roRepo = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ loopRepos: [repo, roRepo] });
+  const now = Date.now();
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: { [repo]: { enabled: true, astra: true } },
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g-w", title: "Rendimiento" }],
+        solutions: [
+          {
+            key: "w-1",
+            rank: 1,
+            title: "Cachear consulta",
+            problem: "Consultas repetidas",
+            summary: "Guardar resultado en memoria.",
+            goals: ["g-w"],
+            insights: ["i-w1"],
+            updated: now,
+            risk: "LOW",
+            size: "SMALL",
+            advice: { verdict: "suggest", reason: "Sin coincidencias." },
+          },
+        ],
+        tasks: [],
+      },
+      {
+        repo: roRepo,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "main",
+        goals: [{ id: "g-ro", title: "Velocidad" }],
+        solutions: [
+          {
+            key: "ro-dup",
+            rank: 1,
+            title: "Opción duplicada en PR",
+            problem: "Reducir latencia de inicio",
+            summary: "Resumen de la opción duplicada.",
+            goals: ["g-ro"],
+            insights: ["i-combo"],
+            updated: now,
+            risk: "LOW",
+            size: "MEDIUM",
+            advice: { verdict: "reject", reason: "El título coincide con un PR abierto.", pr: 91 },
+          },
+          {
+            key: "ro-clean",
+            rank: 2,
+            title: "Opción limpia alternativa",
+            problem: "Reducir latencia de inicio",
+            summary: "Resumen de la opción limpia.",
+            goals: ["g-ro"],
+            insights: ["i-combo"],
+            updated: now - 1000,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "readonly",
+              reason:
+                "Sin tareas ni PRs coincidentes en main. Configurá develop como rama base en Stitch para iniciar tareas.",
+            },
+          },
+          {
+            key: "ro-only-dup",
+            rank: 1,
+            title: "PR ya integrado",
+            problem: "Duplicada sin alternativa limpia",
+            summary: "Resumen de la sugerencia duplicada.",
+            goals: ["g-ro"],
+            insights: ["i-dup-only"],
+            updated: now - 2000,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "reject",
+              reason: "El título coincide con un PR integrado.",
+              pr: 92,
+            },
+          },
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // The combined suggestion row must be headed by the clean readonly option, not the duplicate reject option
+  const rows = get("loop-list").children;
+  expect(rows).toHaveLength(3);
+  expect(text(rows[0])).toContain("Consultas repetidas");
+  expect(text(rows[1])).toContain("Reducir latencia de inicio");
+  expect(text(rows[2])).toContain("Duplicada sin alternativa limpia");
+
+  const comboRow = rows[1];
+  expect(text(comboRow)).toContain("Opción limpia alternativa");
+  expect(text(comboRow)).toContain("Solo lectura");
+  expect(text(comboRow)).not.toContain("Descartar");
+  expect(nodes(comboRow).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+  expect(
+    nodes(comboRow).some(
+      (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label")?.startsWith("Iniciar "),
+    ),
+  ).toBeFalse();
+
+  // Opening the detail modal must select the clean readonly option first and preserve read-only protections
+  const detailBtn = nodes(comboRow).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.getAttribute("aria-label") === "Ver detalle de Reducir latencia de inicio",
+  );
+  expect(detailBtn).toBeDefined();
+  detailBtn.click();
+  expect(get("detail").open).toBeTrue();
+  const modal = get("detail-content");
+  const select = nodes(modal).find((n) => n.tagName === "SELECT");
+  const summaryEl = nodes(modal).find((n) => n.className === "loop-choice-summary");
+  expect(select?.value).toBe("ro-clean");
+  expect(summaryEl?.textContent).toBe("Resumen de la opción limpia.");
+  expect(text(modal)).toContain("Opción 1 de 2");
+  expect(nodes(modal).filter((n) => n.tagName === "FORM")).toHaveLength(0);
+  expect(
+    nodes(modal).some((n) => n.tagName === "BUTTON" && text(n).includes("Iniciar")),
+  ).toBeFalse();
+
+  // Switching to the second option exposes the duplicate reject option and its PR link
+  select.value = "ro-dup";
+  select.onchange();
+  expect(summaryEl?.textContent).toBe("Resumen de la opción duplicada.");
+  expect(text(modal)).toContain("Descartar");
+  expect(text(modal)).toContain("#91");
+  expect(text(modal)).toContain("Opción 2 de 2");
+
+  const closeBtn = nodes(modal).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cerrar",
+  );
+  closeBtn.click();
+  expect(get("detail").open).toBeFalse();
+
+  // Filtering by Solo lectura must show the combined suggestion and omit non-readonly rows
+  const readonlyFilter = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-verdict:readonly",
+  );
+  expect(readonlyFilter).toBeDefined();
+  expect(text(readonlyFilter)).toContain("Solo lectura");
+  expect(text(readonlyFilter)).toContain("1");
+  readonlyFilter.click();
+
+  const filteredRows = get("loop-list").children;
+  expect(filteredRows).toHaveLength(1);
+  expect(text(filteredRows[0])).toContain("Reducir latencia de inicio");
+  expect(text(filteredRows[0])).toContain("Opción limpia alternativa");
+  expect(nodes(filteredRows[0]).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
 });
 
 test("only an authorized release project can change its own schedule at the current revision", async () => {
