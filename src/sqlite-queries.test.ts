@@ -1814,25 +1814,28 @@ test("EXPLAIN QUERY PLAN confirms openPullRows and listForPRs use indexes withou
     q.db,
     `SELECT b.data
      FROM batches b
-     WHERE b.id IN (
-       SELECT bp.batch_id
-       FROM batch_prs bp
-       WHERE bp.repo = ? AND bp.pr IN (?, ?)
-     )
+     WHERE json_extract(b.data, '$.repo') = ?
+       AND json_type(b.data, '$.items') = 'array'
+       AND EXISTS (
+         SELECT 1
+         FROM json_each(b.data, '$.items') AS j
+         WHERE j.type = 'object'
+           AND json_extract(j.value, '$.pr') IN (?, ?)
+       )
      ORDER BY b.rowid DESC`,
     "nihongo-renshuu",
     10,
     20,
   );
-  expect(listPrsPlan.join(" ")).toContain("SEARCH bp USING COVERING INDEX");
-  expect(listPrsPlan.join(" ")).toContain("SEARCH b USING INDEX sqlite_autoindex_batches_1");
+  expect(listPrsPlan.join(" ")).toMatch(/SEARCH b USING INDEX idx_batches_repo_(started|state)/);
   expect(listPrsPlan.join(" ")).not.toContain("SCAN batches");
+  expect(listPrsPlan.join(" ")).not.toContain("SCAN b ");
   q.db.close();
 });
 
-test("batch_prs backfills existing batches on startup and stays synced across save, direct SQL, replace, and delete", () => {
+test("listForPRs filters by repo and items without adding batch_prs table or triggers", () => {
   const q = new Queue();
-  // Simulate pre-existing database created before batch_prs existed.
+  // Simulate pre-existing database with legacy batches before Worker initialization.
   q.db.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
   const preExisting: Batch = {
     id: "legacy-1",
@@ -1849,8 +1852,21 @@ test("batch_prs backfills existing batches on startup and stays synced across sa
   };
   q.db.run("INSERT INTO batches VALUES(?,?)", [preExisting.id, JSON.stringify(preExisting)]);
 
-  // Startup backfill should index pre-existing batches automatically.
   const worker = new Worker(q);
+
+  // Worker must not create any batch_prs table, index, or triggers.
+  const schemaObjects = q.db
+    .query<{ type: string; name: string }, []>(
+      `SELECT type, name FROM sqlite_master
+       WHERE name LIKE '%batch_prs%' OR name LIKE 'trg_batches_%'`,
+    )
+    .all();
+  expect(schemaObjects).toEqual([]);
+
+  // Empty PR list short-circuits.
+  expect(worker.listForPRs("nihongo-renshuu", [])).toEqual([]);
+
+  // Pre-existing batches are returned immediately without any backfill.
   expect(worker.listForPRs("nihongo-renshuu", [11]).map((b) => b.id)).toEqual(["legacy-1"]);
   expect(worker.listForPRs("nihongo-renshuu", [11, 12]).map((b) => b.id)).toEqual(["legacy-1"]);
   expect(worker.listForPRs("spoty-stats", [11])).toEqual([]);
@@ -1900,13 +1916,37 @@ test("batch_prs backfills existing batches on startup and stays synced across sa
   expect(worker.listForPRs("nihongo-renshuu", [14])).toEqual([]);
   expect(worker.listForPRs("nihongo-renshuu", [15]).map((b) => b.id)).toEqual(["direct-3"]);
 
-  // Direct SQL DELETE removes all batch_prs rows.
+  // Non-array or malformed items rows are safely skipped without throwing.
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    "malformed-null",
+    JSON.stringify({ id: "malformed-null", repo: "nihongo-renshuu", items: null }),
+  ]);
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    "malformed-str",
+    JSON.stringify({ id: "malformed-str", repo: "nihongo-renshuu", items: "invalid" }),
+  ]);
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    "malformed-elem",
+    JSON.stringify({ id: "malformed-elem", repo: "nihongo-renshuu", items: ["bad", { pr: 16 }] }),
+  ]);
+  expect(worker.listForPRs("nihongo-renshuu", [16]).map((b) => b.id)).toEqual(["malformed-elem"]);
+
+  // Chunked lookup (>500 PRs) preserves descending rowid order and deduplicates batches.
+  const manyPRs = Array.from({ length: 550 }, (_, i) => i + 1);
+  expect(worker.listForPRs("nihongo-renshuu", manyPRs).map((b) => b.id)).toEqual([
+    "malformed-elem",
+    "direct-3",
+    "saved-2",
+    "legacy-1",
+  ]);
+
+  // Direct SQL DELETE removes batch from results.
   q.db.run("DELETE FROM batches WHERE id = ?", [direct.id]);
   expect(worker.listForPRs("nihongo-renshuu", [15])).toEqual([]);
 
-  // Full table DELETE leaves batch_prs empty.
+  // Full table DELETE leaves no batches.
   q.db.run("DELETE FROM batches");
-  expect(q.db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM batch_prs").get()?.c).toBe(0);
+  expect(worker.listForPRs("nihongo-renshuu", [11, 12, 16])).toEqual([]);
   q.db.close();
 });
 
@@ -2466,6 +2506,8 @@ test("loopTargets scans and parses O(active) rows regardless of 2,000 closed PRs
   const parsesSmall = countParses(() => worker.loopTargets!(repo));
   const openSmall = openRowsLoaded;
   const batchesSmall = batchesLoaded;
+  expect(openSmall).toBe(3);
+  expect(batchesSmall).toBe(1);
 
   // Now insert 2,000 closed historical PRs, 2,000 unrelated historical batches, and 2,000 review requests.
   q.db.transaction(() => {

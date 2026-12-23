@@ -583,86 +583,21 @@ export class Worker {
     this.conflictModels = new ConflictModels(env, request);
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
-    q.db
-      .transaction(() => {
-        const hadBatchPrs = !!q.db
-          .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='batch_prs'")
-          .get();
-        q.db.run(`
-        CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS batch_prs(
-          repo TEXT NOT NULL,
-          pr INTEGER NOT NULL,
-          batch_id TEXT NOT NULL,
-          PRIMARY KEY(repo, pr, batch_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_batch_prs_batch_id
-          ON batch_prs(batch_id);
-        CREATE TRIGGER IF NOT EXISTS trg_batches_ai AFTER INSERT ON batches BEGIN
-          DELETE FROM batch_prs WHERE batch_id = NEW.id;
-          INSERT OR IGNORE INTO batch_prs(repo, pr, batch_id)
-          SELECT json_extract(NEW.data, '$.repo'),
-                 CAST(json_extract(j.value, '$.pr') AS INTEGER),
-                 NEW.id
-          FROM json_each(
-            CASE
-              WHEN json_type(NEW.data, '$.items') = 'array' THEN json_extract(NEW.data, '$.items')
-              ELSE '[]'
-            END
-          ) AS j
-          WHERE json_extract(NEW.data, '$.repo') IS NOT NULL
-            AND json_extract(j.value, '$.pr') IS NOT NULL;
-        END;
-        CREATE TRIGGER IF NOT EXISTS trg_batches_au AFTER UPDATE ON batches BEGIN
-          DELETE FROM batch_prs WHERE batch_id = OLD.id OR batch_id = NEW.id;
-          INSERT OR IGNORE INTO batch_prs(repo, pr, batch_id)
-          SELECT json_extract(NEW.data, '$.repo'),
-                 CAST(json_extract(j.value, '$.pr') AS INTEGER),
-                 NEW.id
-          FROM json_each(
-            CASE
-              WHEN json_type(NEW.data, '$.items') = 'array' THEN json_extract(NEW.data, '$.items')
-              ELSE '[]'
-            END
-          ) AS j
-          WHERE json_extract(NEW.data, '$.repo') IS NOT NULL
-            AND json_extract(j.value, '$.pr') IS NOT NULL;
-        END;
-        CREATE TRIGGER IF NOT EXISTS trg_batches_ad AFTER DELETE ON batches BEGIN
-          DELETE FROM batch_prs WHERE batch_id = OLD.id;
-        END;
-        CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));
-        CREATE INDEX IF NOT EXISTS idx_pr_eligibility_updated
-          ON pr_eligibility(updated);
-        CREATE INDEX IF NOT EXISTS idx_batches_repo_state
-          ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
-        CREATE INDEX IF NOT EXISTS idx_batches_started
-          ON batches(json_extract(data, '$.started'), json_extract(data, '$.repo'));
-        CREATE INDEX IF NOT EXISTS idx_batches_repo_started
-          ON batches(json_extract(data, '$.repo'), json_extract(data, '$.started') DESC);
-        CREATE INDEX IF NOT EXISTS idx_batches_active_pending
-          ON batches(json_extract(data, '$.state'), json_extract(data, '$.repo'))
-          WHERE json_extract(data, '$.state') IN (${activePendingSql});
-      `);
-        if (!hadBatchPrs) {
-          q.db.run(`
-          INSERT OR IGNORE INTO batch_prs(repo, pr, batch_id)
-          SELECT json_extract(b.data, '$.repo'),
-                 CAST(json_extract(j.value, '$.pr') AS INTEGER),
-                 b.id
-          FROM batches b,
-               json_each(
-                 CASE
-                   WHEN json_type(b.data, '$.items') = 'array' THEN json_extract(b.data, '$.items')
-                   ELSE '[]'
-                 END
-               ) AS j
-          WHERE json_extract(b.data, '$.repo') IS NOT NULL
-            AND json_extract(j.value, '$.pr') IS NOT NULL;
-        `);
-        }
-      })
-      .immediate();
+    q.db.run(`
+      CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));
+      CREATE INDEX IF NOT EXISTS idx_pr_eligibility_updated
+        ON pr_eligibility(updated);
+      CREATE INDEX IF NOT EXISTS idx_batches_repo_state
+        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.state'));
+      CREATE INDEX IF NOT EXISTS idx_batches_started
+        ON batches(json_extract(data, '$.started'), json_extract(data, '$.repo'));
+      CREATE INDEX IF NOT EXISTS idx_batches_repo_started
+        ON batches(json_extract(data, '$.repo'), json_extract(data, '$.started') DESC);
+      CREATE INDEX IF NOT EXISTS idx_batches_active_pending
+        ON batches(json_extract(data, '$.state'), json_extract(data, '$.repo'))
+        WHERE json_extract(data, '$.state') IN (${activePendingSql});
+    `);
   }
   recordEligibility(
     repo: Repo,
@@ -736,11 +671,14 @@ export class Worker {
           .query<BatchRow, (Repo | number)[]>(
             `SELECT b.data
              FROM batches b
-             WHERE b.id IN (
-               SELECT bp.batch_id
-               FROM batch_prs bp
-               WHERE bp.repo = ? AND bp.pr IN (${qs})
-             )
+             WHERE json_extract(b.data, '$.repo') = ?
+               AND json_type(b.data, '$.items') = 'array'
+               AND EXISTS (
+                 SELECT 1
+                 FROM json_each(b.data, '$.items') AS j
+                 WHERE j.type = 'object'
+                   AND json_extract(j.value, '$.pr') IN (${qs})
+               )
              ORDER BY b.rowid DESC`,
           )
           .all(repo, ...unique),
@@ -754,11 +692,14 @@ export class Worker {
         .query<{ rowid: number; data: string }, (Repo | number)[]>(
           `SELECT b.rowid AS rowid, b.data
            FROM batches b
-           WHERE b.id IN (
-             SELECT bp.batch_id
-             FROM batch_prs bp
-             WHERE bp.repo = ? AND bp.pr IN (${qs})
-           )`,
+           WHERE json_extract(b.data, '$.repo') = ?
+             AND json_type(b.data, '$.items') = 'array'
+             AND EXISTS (
+               SELECT 1
+               FROM json_each(b.data, '$.items') AS j
+               WHERE j.type = 'object'
+                 AND json_extract(j.value, '$.pr') IN (${qs})
+             )`,
         )
         .all(repo, ...chunk);
       for (const row of found) byRowId.set(row.rowid, row.data);
