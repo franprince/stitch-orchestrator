@@ -63,7 +63,6 @@ type Settings = { limit: number; revision: number };
 const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
-const ORDER_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const busy = (t: LoopTask) => !terminal.has(t.state) && t.state !== "PENDING";
 const overlaps = (a: Solution, b: Solution) =>
   a.id === b.id || a.insights.some((i) => b.insights.includes(i));
@@ -94,9 +93,6 @@ export class Loops {
   private allOrdersStmt;
   private unseenOrdersStmt;
   private pendingOrdersStmt;
-  private seenOrdersStmt;
-  private seenAssessmentsStmt;
-  private deleteOrderStmt;
   private dataVersionStmt;
   private totalChangesStmt;
   private cachedView?: { key: string; value: ReturnType<Loops["withAdvice"]> };
@@ -151,15 +147,6 @@ export class Loops {
     );
     this.pendingOrdersStmt = db.query<Omit<Order, "item"> & { item: string }, [string, string]>(
       "SELECT * FROM loop_orders WHERE state='PENDING' AND repo=? AND workspace=?",
-    );
-    this.seenOrdersStmt = db.query<{ assessment: string; item: string }, [string, string]>(
-      "SELECT assessment, item FROM loop_orders WHERE state='SEEN' AND repo=? AND workspace=?",
-    );
-    this.seenAssessmentsStmt = db.query<{ assessment: string }, [string, string]>(
-      "SELECT assessment FROM loop_orders WHERE state='SEEN' AND repo=? AND workspace=?",
-    );
-    this.deleteOrderStmt = db.query<void, [string, string]>(
-      "DELETE FROM loop_orders WHERE workspace=? AND assessment=?",
     );
     this.dataVersionStmt = db.query<{ data_version: number }, []>("PRAGMA data_version");
     this.totalChangesStmt = db.query<{ changes: number }, []>("SELECT total_changes() AS changes");
@@ -947,8 +934,6 @@ export class Loops {
     try {
       const board = await this.api.read(repo);
       if (this.stopped(repo)) return;
-      const now = Date.now();
-      const cutoff = now - ORDER_RETENTION_MS;
       const tasksByAssessment = new Map<string, LoopTask>();
       for (const t of board.tasks) {
         if (t.assessment && !tasksByAssessment.has(t.assessment)) {
@@ -956,15 +941,8 @@ export class Loops {
         }
       }
       const solutionKeys = new Set<string>();
-      const solutionAssessments = new Set<string>();
-      const liveInsights = new Set<string>();
       for (const s of board.solutions) {
         solutionKeys.add(s.key);
-        solutionAssessments.add(s.id);
-        for (const id of s.insights) liveInsights.add(id);
-      }
-      for (const w of board.waiting ?? []) {
-        liveInsights.add(w.id);
       }
       this.db.transaction(() => {
         for (const order of this.unseenOrders(repo, board.workspace)) {
@@ -973,30 +951,6 @@ export class Loops {
             this.move(order, busy(found) ? "ACCEPTED" : "SEEN");
           } else if (order.state === "PENDING" && !solutionKeys.has(order.item.key)) {
             this.move(order, "SKIPPED");
-          } else if (
-            (order.state === "SKIPPED" ||
-              order.state === "CANCELLED" ||
-              order.state === "REFUSED") &&
-            order.created < cutoff &&
-            !solutionKeys.has(order.item.key) &&
-            !solutionAssessments.has(order.item.id) &&
-            !order.item.insights.some((id) => liveInsights.has(id))
-          ) {
-            this.deleteOrderStmt.run(board.workspace, order.item.id);
-          }
-        }
-        if (liveInsights.size === 0) {
-          for (const row of this.seenAssessmentsStmt.all(repo, board.workspace)) {
-            if (!tasksByAssessment.has(row.assessment) && !solutionAssessments.has(row.assessment))
-              this.deleteOrderStmt.run(board.workspace, row.assessment);
-          }
-        } else {
-          for (const row of this.seenOrdersStmt.all(repo, board.workspace)) {
-            if (tasksByAssessment.has(row.assessment) || solutionAssessments.has(row.assessment))
-              continue;
-            const parsed = JSON.parse(row.item) as Order["item"];
-            if (!parsed.insights.some((id) => liveInsights.has(id)))
-              this.deleteOrderStmt.run(board.workspace, row.assessment);
           }
         }
       })();
@@ -1009,7 +963,7 @@ export class Loops {
         }
         if (!repoDismissalErrors.size) this.dismissalErrors.delete(repo);
       }
-      this.boards.set(repo, { board, at: now });
+      this.boards.set(repo, { board, at: Date.now() });
       this.syncRevision++;
       if (
         !previous ||

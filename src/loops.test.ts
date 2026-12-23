@@ -2434,26 +2434,19 @@ test("loop_orders indexes satisfy unseen, created, and pending queries without t
   expect(pendingPlan).toContain("idx_loop_orders_state_repo_workspace");
   expect(pendingPlan).not.toContain("SCAN loop_orders");
   expect(pendingPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
-
-  const seenPlan = explain(
-    "SELECT assessment, item FROM loop_orders WHERE state='SEEN' AND repo='nihongo-renshuu' AND workspace='w'",
-  );
-  expect(seenPlan).toContain("idx_loop_orders_state_repo_workspace");
-  expect(seenPlan).not.toContain("SCAN loop_orders");
-  expect(seenPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
 });
 
-test("Loops.sync() prunes unreferenced SEEN rows and expired terminal rows while preserving live references and errors", async () => {
+test("Loops.sync() preserves SEEN receipts across absent reads so reappearing suggestions stay reserved, and retains expired orders", async () => {
   const { db } = new Queue();
   const now = Date.now();
   const day = 24 * 60 * 60 * 1000;
-  let shouldFail = false;
+  let started = 0;
 
-  const board: Board = {
+  let board: Board = {
     workspace: "w",
     goals: [{ id: "goal", title: "Loop" }],
-    solutions: [solution("sol-live", "ins-sol"), solution("sol-seen-overlap", "ins-seen-sol")],
-    waiting: [{ id: "ins-seen-wait", title: "Waiting", goals: ["goal"], updated: 1 }],
+    solutions: [solution("sol-live", "ins-sol")],
+    waiting: [],
     tasks: [task("seen-in-tasks", "COMPLETED")],
   };
 
@@ -2461,12 +2454,12 @@ test("Loops.sync() prunes unreferenced SEEN rows and expired terminal rows while
     db,
     [repo],
     {
-      read: async () => {
-        if (shouldFail) throw new Error("Stitch 503");
-        return structuredClone(board);
-      },
+      read: async () => structuredClone(board),
       check: async () => true,
-      start: async () => task("started"),
+      start: async () => {
+        started++;
+        return task("started");
+      },
     },
     () => false,
   );
@@ -2489,60 +2482,73 @@ test("Loops.sync() prunes unreferenced SEEN rows and expired terminal rows while
     ]);
   };
 
-  // SEEN rows: 1 stale (should prune), 3 referenced (must keep)
-  insertOrder("seen-stale", "SEEN", now - 40 * day, "ins-gone");
+  // SEEN order whose task and suggestion are absent from the first board read.
+  insertOrder("seen-absent", "SEEN", now - 40 * day, "ins-absent");
+  // SEEN order referenced by a completed task with an automatic label.
   insertOrder("seen-in-tasks", "SEEN", now - 40 * day, "ins-task-gone", "Auto label");
-  insertOrder("seen-in-sol", "SEEN", now - 40 * day, "ins-seen-sol");
-  insertOrder("seen-in-wait", "SEEN", now - 40 * day, "ins-seen-wait");
 
-  // SKIPPED / CANCELLED / REFUSED older than 30 days & absent from board (should prune)
-  insertOrder("old-skipped", "SKIPPED", now - 31 * day, "ins-old-1");
-  insertOrder("old-cancelled", "CANCELLED", now - 31 * day, "ins-old-2");
-  insertOrder("old-refused", "REFUSED", now - 31 * day, "ins-old-3");
+  // Expired (>30 days) terminal orders absent from the board (must be preserved).
+  insertOrder("old-skipped", "SKIPPED", now - 45 * day, "ins-old-1");
+  insertOrder("old-cancelled", "CANCELLED", now - 45 * day, "ins-old-2");
+  insertOrder("old-refused", "REFUSED", now - 45 * day, "ins-old-3");
 
-  // SKIPPED / CANCELLED / REFUSED inside 30-day retention window (must keep)
-  insertOrder("recent-skipped", "SKIPPED", now - 10 * day, "ins-rec-1");
-  insertOrder("recent-cancelled", "CANCELLED", now - 10 * day, "ins-rec-2");
-  insertOrder("recent-refused", "REFUSED", now - 10 * day, "ins-rec-3");
-
-  // Older than 30 days but still referenced on board.solutions (must keep)
-  insertOrder("old-ref-sol", "SKIPPED", now - 40 * day, "ins-sol");
-
-  // First, trigger a sync error: nothing should be pruned.
-  shouldFail = true;
+  // Sync 1: seen-absent and all expired terminal orders are absent from the board.
   await loops.tick();
-  const countAfterError = db
-    .query<{ c: number }, []>("SELECT COUNT(*) AS c FROM loop_orders")
-    .get()!.c;
-  expect(countAfterError).toBe(11);
 
-  // Now sync succeeds: stale SEEN and expired unreferenced terminal rows are pruned.
-  shouldFail = false;
-  await loops.tick();
-  const remaining = db
+  const remainingAfterFirstSync = db
     .query<{ assessment: string; state: string }, []>(
       "SELECT assessment, state FROM loop_orders ORDER BY assessment",
     )
-    .all()
-    .map((r) => r.assessment);
-  expect(remaining).toEqual([
-    "old-ref-sol",
-    "recent-cancelled",
-    "recent-refused",
-    "recent-skipped",
-    "seen-in-sol",
-    "seen-in-tasks",
-    "seen-in-wait",
+    .all();
+  expect(remainingAfterFirstSync).toEqual([
+    { assessment: "old-cancelled", state: "CANCELLED" },
+    { assessment: "old-refused", state: "REFUSED" },
+    { assessment: "old-skipped", state: "SKIPPED" },
+    { assessment: "seen-absent", state: "SEEN" },
+    { assessment: "seen-in-tasks", state: "SEEN" },
   ]);
 
-  // Verify retained SEEN rows still power automatic labels and overlap dedup in snapshot().
-  const snap = (loops as any).snapshot();
-  const proj = snap.projects[0];
-  expect(proj.tasks.find((t: any) => t.assessment === "seen-in-tasks")?.automatic).toBe(
-    "Auto label",
-  );
-  expect(proj.solutions.map((s: any) => s.id)).toEqual(["sol-live"]);
+  // Sync 2: the suggestion for seen-absent reappears (by assessment ID and by overlapping insight).
+  board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: [
+      solution("sol-live", "ins-sol"),
+      solution("seen-absent", "ins-new"),
+      solution("sol-overlap-reappeared", "ins-absent"),
+    ],
+    waiting: [{ id: "ins-absent", title: "Reappeared waiting", goals: ["goal"], updated: 2 }],
+    tasks: [task("seen-in-tasks", "COMPLETED")],
+  };
+  await loops.tick();
+
+  const view = loops.view();
+  const proj = view.projects[0];
+  // The preserved SEEN receipt must still reserve both reappearing solutions and the waiting insight.
+  expect(proj.solutions.map((s) => s.id)).toEqual(["sol-live"]);
   expect(proj.waiting).toEqual([]);
+  expect(proj.tasks.find((t) => t.assessment === "seen-in-tasks")?.automatic).toBe("Auto label");
+
+  // Attempting to manually start the reappeared suggestion must be rejected as stale.
+  const startRes = loops.change(
+    new URLSearchParams({
+      action: "start",
+      revision: String(view.revision),
+      pick: "key-seen-absent",
+      confirm: "1",
+    }),
+  );
+  expect(startRes).toBe("stale");
+  await loops.tick();
+  expect(started).toBe(0);
+
+  // All expired orders and SEEN receipts remain intact after subsequent syncs.
+  const remainingAfterSecondSync = db
+    .query<{ assessment: string; state: string }, []>(
+      "SELECT assessment, state FROM loop_orders ORDER BY assessment",
+    )
+    .all();
+  expect(remainingAfterSecondSync).toEqual(remainingAfterFirstSync);
 });
 
 test("Loops.snapshot() Set/Map lookups match reference linear scan across all order states", async () => {
@@ -2919,12 +2925,12 @@ test("Loops.snapshot() and Loops.sync() keep p50 latency bounded at 3,000 histor
   }
   expect(median(prePruneSnapshots)).toBeLessThan(20);
 
-  // Sync prunes the 2,960 stale rows, leaving only the 40 live SEEN rows.
+  // Sync preserves all 3,000 rows without deleting SEEN or expired terminal orders.
   await (loops as any).sync(repo);
   const remaining = db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM loop_orders").get()!.c;
-  expect(remaining).toBe(40);
+  expect(remaining).toBe(3000);
 
-  // Steady-state sync() and snapshot() p50 stay well under 5 ms.
+  // Steady-state sync() (indexed unseen scan) and snapshot() (indexed created scan + Set/Map) stay bounded.
   const syncSamples: number[] = [];
   const snapSamples: number[] = [];
   for (let i = 0; i < 20; i++) {
@@ -2935,8 +2941,8 @@ test("Loops.snapshot() and Loops.sync() keep p50 latency bounded at 3,000 histor
     (loops as any).snapshot();
     snapSamples.push(performance.now() - t1);
   }
-  expect(median(syncSamples)).toBeLessThan(5);
-  expect(median(snapSamples)).toBeLessThan(5);
+  expect(median(syncSamples)).toBeLessThan(10);
+  expect(median(snapSamples)).toBeLessThan(20);
 });
 
 test("a stale Stitch alternative prevents a paid consultation, including escalation", async () => {
