@@ -25,6 +25,7 @@ export class LoopApps {
   readonly repos: string[];
   readonly api: StitchLoops;
   private saved = new Map<string, string>();
+  private enabled: Set<string>;
 
   constructor(
     private db: Database,
@@ -37,6 +38,7 @@ export class LoopApps {
     db.run(`CREATE TABLE IF NOT EXISTS loop_imports (
       repo TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE
     )`);
+    this.enabled = new Set(enabled);
     this.repos = [...new Set([...enabled.filter(configured), ownRepo])];
     const rows = db
       .query<{ repo: string; workspace: string }, []>(
@@ -118,10 +120,17 @@ export class LoopApps {
     if (repos.some((r) => !this.saved.has(r) || this.configured(r) || r === ownRepo)) {
       return "stale";
     }
+    const now = Date.now();
     this.db
       .transaction(() => {
+        const hasPauses = !!this.db
+          .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pauses'")
+          .get();
         for (const repo of repos) {
           this.db.run("DELETE FROM loop_imports WHERE repo=?", [repo]);
+          if (hasPauses && !this.enabled.has(repo)) {
+            this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, repo]);
+          }
         }
       })
       .immediate();

@@ -467,3 +467,130 @@ test("POST /dashboard/loops/apps action=remove enforces security checks, calls f
   expect(snap.loopRepos).not.toContain(bookmark);
   expect(snap.prRepos).not.toContain(bookmark);
 });
+
+test("removing a paused non-enabled imported app closes its individual pause, preserves global pause, and allows reimport", async () => {
+  const { apps } = fixture();
+  const q = new Queue();
+  const db = q.db;
+  const enabled = ["brave-video-downloader"];
+  const config = new Map([[enabled[0], "plugin"]]);
+  const panel = new Dashboard(
+    new Worker(q),
+    new Releases(db),
+    enabled,
+    [],
+    new GitHubLogin({ client: "test", key: "test", owner: "42" }),
+    enabled,
+  );
+  const stopped = (r: string) => panel.worker.controls.stopped(r);
+  const request = (async (raw: string) => {
+    const url = new URL(raw);
+    const path = url.pathname.replace("/v2alpha/", "");
+    if (path === "workspaces") return Response.json({ workspaces: apps });
+    const app = apps.find((w) => w.name === path);
+    if (app) return Response.json(app);
+    throw Error(path);
+  }) as unknown as typeof fetch;
+  const registry = new LoopApps(db, enabled, (r) => config.get(r) ?? "", stopped, "test", request);
+  panel.loopApps = registry;
+  panel.loops = new Loops(db, registry.repos, registry.api, stopped, panel.metrics);
+
+  // Import bookmark-save (not in enabled).
+  const initialKey = (await registry.list()).find((a) => a.repo === bookmark)!.key!;
+  expect(await registry.importSelected([initialKey], allow)).toBe("imported");
+
+  // Pause bookmark-save individually via worker controls.
+  const rev0 = String(panel.worker.controls.read().revision);
+  expect(
+    panel.changeWorker(new URLSearchParams({ revision: rev0, action: "stop", scope: bookmark })),
+  ).toBe("stop");
+  expect(panel.worker.controls.stopped(bookmark)).toBeTrue();
+  expect(panel.worker.controls.stops()).toContain(bookmark);
+
+  // Also activate global pause to verify global pause is preserved on removal.
+  const rev1 = String(panel.worker.controls.read().revision);
+  expect(
+    panel.changeWorker(new URLSearchParams({ revision: rev1, action: "stop", scope: "*" })),
+  ).toBe("stop");
+  expect(panel.worker.controls.stops().sort()).toEqual(["*", bookmark]);
+
+  // Remove bookmark-save: individual pause closes, global pause stays open.
+  expect(registry.removeSelected([bookmark], allow)).toBe("removed");
+  expect(panel.worker.controls.stops()).toEqual(["*"]);
+  const closedPause = db
+    .query<{ ended: number | null }, [string]>("SELECT ended FROM pauses WHERE scope=?")
+    .get(bookmark);
+  expect(closedPause?.ended).toBeNumber();
+
+  // Resume global pause: bookmark-save is now available (not stuck paused) and can be reimported.
+  const rev2 = String(panel.worker.controls.read().revision);
+  expect(
+    panel.changeWorker(new URLSearchParams({ revision: rev2, action: "start", scope: "*" })),
+  ).toBe("start");
+  expect(panel.worker.controls.stopped(bookmark)).toBeFalse();
+
+  const listed = await registry.list();
+  const entry = listed.find((a) => a.repo === bookmark);
+  expect(entry?.status).toBe("available");
+  expect(entry?.key).toBeString();
+  expect(await registry.importSelected([entry!.key!], allow)).toBe("imported");
+  expect(registry.repos).toContain(bookmark);
+});
+
+test("removing an imported app that remains enabled in the worker preserves its individual pause", async () => {
+  const { apps } = fixture();
+  const q = new Queue();
+  const db = q.db;
+  // second-app is enabled in the worker, without a server-configured workspace.
+  const enabled = ["brave-video-downloader", "second-app"];
+  const config = new Map([["brave-video-downloader", "plugin"]]);
+  const panel = new Dashboard(
+    new Worker(q),
+    new Releases(db),
+    enabled,
+    [],
+    new GitHubLogin({ client: "test", key: "test", owner: "42" }),
+    enabled,
+  );
+  const stopped = (r: string) => panel.worker.controls.stopped(r);
+  const request = (async (raw: string) => {
+    const url = new URL(raw);
+    const path = url.pathname.replace("/v2alpha/", "");
+    if (path === "workspaces") return Response.json({ workspaces: apps });
+    const app = apps.find((w) => w.name === path);
+    if (app) return Response.json(app);
+    throw Error(path);
+  }) as unknown as typeof fetch;
+  const registry = new LoopApps(db, enabled, (r) => config.get(r) ?? "", stopped, "test", request);
+  panel.loopApps = registry;
+  panel.loops = new Loops(db, registry.repos, registry.api, stopped, panel.metrics);
+
+  // Import second-app, pause it, then remove it from Loops.
+  const key = (await registry.list()).find((a) => a.repo === "second-app")!.key!;
+  expect(await registry.importSelected([key], allow)).toBe("imported");
+  const rev0 = String(panel.worker.controls.read().revision);
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({ revision: rev0, action: "stop", scope: "second-app" }),
+    ),
+  ).toBe("stop");
+  expect(panel.worker.controls.stopped("second-app")).toBeTrue();
+
+  expect(registry.removeSelected(["second-app"], allow)).toBe("removed");
+  expect(registry.repos).not.toContain("second-app");
+
+  // Worker pause must remain active and resumable via panel.changeWorker.
+  expect(panel.worker.controls.stopped("second-app")).toBeTrue();
+  expect(panel.worker.controls.stops()).toContain("second-app");
+  expect(panel.scopes).toContain("second-app");
+  expect((await registry.list()).find((a) => a.repo === "second-app")?.status).toBe("paused");
+
+  const rev1 = String(panel.worker.controls.read().revision);
+  expect(
+    panel.changeWorker(
+      new URLSearchParams({ revision: rev1, action: "start", scope: "second-app" }),
+    ),
+  ).toBe("start");
+  expect(panel.worker.controls.stopped("second-app")).toBeFalse();
+  expect((await registry.list()).find((a) => a.repo === "second-app")?.status).toBe("available");
+});
