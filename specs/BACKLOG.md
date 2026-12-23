@@ -10,3 +10,8 @@ See [Loops to Great](2026-12-22-loops-to-great/spec.md).
 5. Extend the review stage with subscription routines, verify idempotence and API quotas, then provision and deploy through the manual path.
 6. Verify the final GitHub gate on a repaired private import with the deployed token and exercise the same checked rollout.
 7. Remove review handoffs to an operator for linked Stitch PRs and verify autonomous decisions on existing holds.
+
+## Cross-repository milestones
+
+1. [Release PC CI](2026-12-23-release-pc-ci/spec.md) requires the Asaichi workflow on develop first. Then deploy the Stitch worker and PC agent and verify #353 without publication.
+2. [Dependabot maintenance](2026-12-23-dependabot-maintenance/spec.md) uses the Asaichi runner predicate before enabling the matching dispatcher and worker.

@@ -1,4 +1,4 @@
-import { checks, matchesRunPR, workflows } from "./ci-config";
+import { checks, matchesRunPR, prRunsPath, runJobsPath, workflows } from "./ci-config";
 import { type API, GitHubError, type LoopPullAPI } from "./github";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
@@ -16,7 +16,7 @@ const restricted = (permission: string) => (error: unknown) => {
 
 // A release or scheduled job need not run on a PR. Exempt a missing
 // workflow only when its definition at the reviewed base proves that.
-async function unrelatedWorkflow(api: API, path: string, base: string) {
+export async function unrelatedWorkflow(api: API, path: string, base: string) {
   if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) return false;
   const file = await api("contents/" + path + "?ref=" + base);
   if (file?.encoding !== "base64" || !file.content || file.content.length > 256000) return false;
@@ -55,7 +55,7 @@ export async function loopCI(
   if (!oid.test(base) || !oid.test(head)) return "blocked";
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
     api("actions/workflows?per_page=100"),
-    api("actions/runs?event=pull_request&head_sha=" + head + "&per_page=100"),
+    api(prRunsPath(head)),
     api("commits/" + head + "/check-runs?per_page=100").catch(restricted("checks=read")),
     api("commits/" + head + "/statuses?per_page=100").catch(restricted("statuses=read")),
   ]);
@@ -138,7 +138,7 @@ export async function loopCI(
     if (latest.get(run.path) !== run.id) continue;
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion))
       return "blocked";
-    const result = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+    const result = await api(runJobsPath(run.id));
     if (
       !Array.isArray(result?.jobs) ||
       !result.jobs.length ||

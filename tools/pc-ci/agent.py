@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import pathlib
+import re
 import secrets
 import subprocess
 import tempfile
@@ -17,6 +18,51 @@ REPOS = {OWNER + "/" + repo for repo in (
 )}
 BILLING = ("The job was not started because recent account payments have failed "
            "or your spending limit needs to be increased.")
+STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
+
+
+def target_base(q):
+    if "dependabot" in q:
+        if (q["dependabot"] is True and "releaseDevelop" not in q
+                and q["repo"] == OWNER + "/asaichi-coffee"
+                and q["workflow"] == ".github/workflows/checks.yml"
+                and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
+                and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"])
+                and ".." not in q["branch"]
+                and all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base"))):
+            return "develop"
+        return None
+    if "releaseDevelop" not in q:
+        return "develop"
+    if (q["repo"] == OWNER + "/asaichi-coffee"
+            and q["workflow"] == ".github/workflows/checks.yml"
+            and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
+            and re.fullmatch(r"release/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", q["branch"])
+            and all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base", "releaseDevelop"))):
+        return "main"
+    return None
+
+
+def trusted_release(q, get):
+    # During rollout main still has the old workflow. Require the exact
+    # reviewed workflow on the pinned develop commit and the release head.
+    if get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]:
+        return False
+    path = "/contents/" + q["workflow"] + "?ref="
+    source = get(path + q["releaseDevelop"])
+    candidate = get(path + q["head"])
+    return (source["sha"] == candidate["sha"]
+            and b"github.base_ref == 'main' && startsWith(github.head_ref, 'release/')" in
+            base64.b64decode(source["content"]))
+
+
+def trusted_dependency(q, get):
+    path = "/contents/" + q["workflow"] + "?ref="
+    source = get(path + q["base"])
+    candidate = get(path + q["head"])
+    return (source["sha"] == candidate["sha"]
+            and b"github.event.pull_request.user.id == 49699333" in
+            base64.b64decode(source["content"]))
 
 
 def queue():
@@ -49,14 +95,19 @@ def same_run(q, run):
             and run["head_repository"]["full_name"] == q["repo"]
             and run["head_repository"]["private"] is True
             and any(p["number"] == q["pr"] and p["head"]["sha"] == q["head"]
-                    and p["base"]["sha"] == q["base"] and p["base"]["ref"] == "develop"
+                    and p["base"]["sha"] == q["base"] and p["base"]["ref"] == target_base(q)
                     for p in run["pull_requests"]))
 
 
 def current(q, pr):
+    if q.get("dependabot"):
+        user = pr.get("user", {})
+        if (user.get("login") != "dependabot[bot]" or user.get("id") != 49699333
+                or user.get("type") != "Bot" or pr.get("requested_reviewers") or pr.get("requested_teams")):
+            return False
     return (pr["number"] == q["pr"] and pr["state"] == "open" and not pr["draft"]
             and not pr["merged"] and not pr["auto_merge"]
-            and pr["base"]["sha"] == q["base"] and pr["base"]["ref"] == "develop"
+            and pr["base"]["sha"] == q["base"] and pr["base"]["ref"] == target_base(q)
             and pr["head"]["sha"] == q["head"] and pr["head"]["ref"] == q["branch"]
             and all(pr[x]["repo"]["full_name"] == q["repo"]
                     and pr[x]["repo"]["private"] is True for x in ("head", "base")))
@@ -89,14 +140,15 @@ def rejected(q, run, jobs, get):
 
 def decide(q, get):
     repo = q["repo"]
-    if not q["branch"].startswith(("stitch/", "claude/stitch-")):
+    base = target_base(q)
+    if not base or (base == "develop" and not q.get("dependabot") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
         return
     if repo not in REPOS or get("")["private"] is not True:
         return
     pr = get("/pulls/%d" % q["pr"])
     if (not current(q, pr) or pr["mergeable"] is not True
             or (q["branch"].startswith("stitch/") and "stitch-ci" not in {x["name"] for x in pr["labels"]})
-            or get("/branches/develop")["commit"]["sha"] != q["base"]):
+            or get("/branches/" + base)["commit"]["sha"] != q["base"]):
         return
     query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
     runs = get("/actions/runs?" + query)
@@ -112,6 +164,10 @@ def decide(q, get):
     original = next((r for r in matches if r["id"] == q["run"]), None)
     if not original:
         return
+    if q.get("dependabot") and not trusted_dependency(q, get):
+        return
+    if base == "main" and (original["actor"]["login"] != OWNER or not trusted_release(q, get)):
+        return
     jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
     if len(jobs["jobs"]) != jobs["total_count"] or not rejected(q, original, jobs["jobs"], get):
         return
@@ -123,6 +179,13 @@ def decide(q, get):
         return
     target = "stitch-pc-%d" % latest["id"]
     queued = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
+    if (base == "main" or q.get("dependabot")) and (
+            queued["total_count"] != len(queued["jobs"])
+            or sorted(j["name"] for j in queued["jobs"]) != sorted(q["jobs"])
+            or any(j["run_id"] != latest["id"] or j["run_attempt"] != 1
+                   or j["head_sha"] != q["head"] or j["labels"] != [target]
+                   for j in queued["jobs"])):
+        return
     if any(j["head_sha"] == q["head"] and j["name"] in q["jobs"]
            and j["status"] == "queued" and j["labels"] == [target] for j in queued["jobs"]):
         return target
@@ -162,8 +225,7 @@ def process(q):
     if not current(q, api(repo, "/pulls/%d" % q["pr"])):
         return False
     if action == "label":
-        # Fail closed if the base has not received the routing change.
-        content = api(repo, "/contents/" + q["workflow"] + "?ref=" + q["base"])
+        content = api(repo, "/contents/" + q["workflow"] + "?ref=" + q.get("releaseDevelop", q["base"]))
         if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
             return False
         # A corrected head may retain the previous attempt's label.

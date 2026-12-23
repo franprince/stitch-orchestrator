@@ -1,5 +1,6 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { Dashboard } from "./dashboard";
+import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 
 import { LoopApps } from "./loop-apps";
@@ -7,6 +8,7 @@ import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy } from "./policy";
+import { maintainPulls } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
@@ -35,7 +37,13 @@ const additions = requested.filter((r) => !Object.hasOwn(builtins, r));
 const releaseRepos = list(process.env.RELEASE_REPOS);
 if (releaseRepos.some((r) => !enabled.includes(r) || !Object.hasOwn(builtins, r)))
   throw Error("Invalid RELEASE_REPOS");
-if (cmd === "release") {
+if (cmd === "refresh-release") {
+  if (!releaseRepos.includes(repo) || !version || !/^[1-9]\d*$/.test(version))
+    throw Error("Expected enabled repository and release PR number");
+  if (!releases.enqueue(repo, "refresh-" + version + "-" + Date.now(), new Date(), Number(version)))
+    throw Error("Release busy or paused");
+  console.log("Refresh only queued", repo, version);
+} else if (cmd === "release") {
   if (!version || !Object.hasOwn(targets, repo)) throw Error("Expected release REPO VERSION");
   if (!releaseRepos.includes(repo as Repo)) throw Error("Release not enabled");
   if (!releases.enqueue(repo as Repo, version)) throw Error("Already requested or release pending");
@@ -70,6 +78,7 @@ if (cmd === "release") {
       (enabled.length || (process.env.STITCH_ACCESS_TOKEN && panel.login.ready)),
   );
   panel.configured = configured;
+  panel.deploymentSource = () => readFileSync(dir + "/deployments.json", "utf8");
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
@@ -103,6 +112,22 @@ if (cmd === "release") {
     worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
     panel.loops.poll();
   }
+  const dependencies = new Dependencies(worker.q.db, enabled);
+  async function maintainDependencies() {
+    try {
+      await dependencies.tick(
+        (r) =>
+          releases.listActive().some((x) => x.repo === r && publishing(x)) ||
+          worker.findActive().some((b) => b.repo === r) ||
+          !!worker.projectCIWait(r),
+      );
+    } catch {
+      console.warn("Dependabot scan deferred");
+    } finally {
+      setTimeout(maintainDependencies, 45000);
+    }
+  }
+  if (configured) void maintainDependencies();
   // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
@@ -136,7 +161,7 @@ if (cmd === "release") {
     }
     setTimeout(onboard, 600000);
   }
-  async function reconcileBases() {
+  async function reconcilePulls() {
     for (const r of [...batches]) {
       try {
         if (stopped(r)) continue;
@@ -145,8 +170,23 @@ if (cmd === "release") {
       } catch (e) {
         console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
       }
+      try {
+        const closed = await maintainPulls(worker, r);
+        if (closed.length) console.log("Retired superseded integrations", r, closed);
+      } catch {
+        console.warn("PR maintenance deferred", r);
+      }
     }
-    setTimeout(reconcileBases, 300000);
+    for (const r of releaseRepos) {
+      try {
+        if (stopped(r) || worker.projectCIWait(r) || worker.findActive().some((b) => b.repo === r))
+          continue;
+        if (await releases.maintain(r)) panel.wake();
+      } catch {
+        console.warn("Release maintenance deferred", r);
+      }
+    }
+    setTimeout(reconcilePulls, 300000);
   }
   initFeedbackTable(worker.q.db);
   async function sendFeedback() {
@@ -160,7 +200,7 @@ if (cmd === "release") {
     }
   }
   if (process.env.GITHUB_TOKEN && additions.length) void onboard();
-  if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
+  if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length)) void reconcilePulls();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
@@ -218,7 +258,11 @@ if (cmd === "release") {
         );
         const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
         await worker.tick(
-          batches.filter((r) => !publishingRepos.has(r)),
+          batches.filter(
+            (r) =>
+              !publishingRepos.has(r) &&
+              (!dependencies.busy(r) || worker.findActive().some((b) => b.repo === r)),
+          ),
           batches,
         );
         if (!worker.controls.stopped("*")) panel.lastTick = Date.now();

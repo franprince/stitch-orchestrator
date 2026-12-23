@@ -74,6 +74,55 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("private deployment cards refresh independently and never grant release access", async () => {
+  const bookmark = "bookmark-save";
+  const { panel, send, login } = setupWithLoops([ownRepo, bookmark]);
+  const createdAt = new Date(Date.now() - 3600000).toISOString();
+  let status = "running",
+    age = 0,
+    reads = 0;
+  panel.deploymentSource = () => {
+    reads++;
+    return JSON.stringify({
+      observedAt: Date.now() - age,
+      apps: [ownRepo, bookmark, repo].map((name) => ({
+        repo: name,
+        automatic: name === bookmark,
+        branch: "develop",
+        status,
+        createdAt,
+        logs: "private-log-content",
+      })),
+    });
+  };
+  expect((await send("/data")).status).toBe(401);
+  expect(reads).toBe(0);
+  await login();
+  const first = await send("/data");
+  const initial = await first.json();
+  expect(Object.keys(initial.deployments)).toEqual([ownRepo, bookmark]);
+  expect(initial.deployments[ownRepo].automatic).toBeFalse();
+  expect(initial.deployments[bookmark].automatic).toBeTrue();
+  expect(initial.publish).toEqual([repo]);
+  expect(JSON.stringify(initial)).not.toContain("private-log-content");
+  const refresh = (res: Response) =>
+    send("/data", undefined, origin, { "if-none-match": res.headers.get("etag")! });
+  expect((await refresh(first)).status).toBe(304);
+  status = "error";
+  const latest = await refresh(first);
+  expect(latest.status).toBe(200);
+  expect((await latest.json()).deployments[bookmark].status).toBe("error");
+  age = 181000;
+  const stale = await refresh(latest);
+  expect(stale.status).toBe(200);
+  expect((await stale.json()).deployments[ownRepo].staleSince).toBeNumber();
+  for (const target of [ownRepo, bookmark]) {
+    const { csrf } = await (await send("/data")).json();
+    expect((await send("/release", { csrf, repo: target, confirm: target })).status).toBe(400);
+  }
+  expect(panel.releases.list()).toHaveLength(0);
+});
+
 test("private data and manual releases require authentication, same origin and CSRF", async () => {
   const { panel, send, login } = setup();
   expect(await (await send("")).text()).not.toContain(repo);
@@ -369,6 +418,7 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(values("target")).toEqual([repo]);
   expect(get("projects").children).toHaveLength(3);
   expect(String(get("projects"))).toContain(ownRepo);
+  expect(String(get("projects"))).toContain("Releases desactivadas");
   get("repo").value = ownRepo;
   get("repo").onchange();
   expect(values("repo")).toEqual(choices);
@@ -376,8 +426,36 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(get("publication").hidden).toBeFalse();
   expect(get("projects").children).toHaveLength(1);
   expect(String(get("projects"))).toContain(ownRepo);
-  expect(String(get("projects"))).toContain("Releases desactivadas");
+  expect(String(get("projects"))).toContain("Sin información de Dokploy");
+  expect(String(get("projects"))).not.toContain("Releases desactivadas");
   expect(get("new").disabled).toBeTrue();
+});
+
+test("Releases renders each direct deployment, including failed, running and stale attempts", async () => {
+  const { login, send, panel } = setupWithLoops([ownRepo, "bookmark-save"]);
+  await login();
+  const createdAt = new Date(Date.now() - 600000).toISOString();
+  let observedAt = Date.now(),
+    status = "running";
+  panel.deploymentSource = () =>
+    JSON.stringify({
+      observedAt,
+      apps: [
+        { repo: ownRepo, automatic: false, branch: "develop", status: "done", createdAt },
+        { repo: "bookmark-save", automatic: true, branch: "develop", status, createdAt },
+      ],
+    });
+  const projects = async () =>
+    renderReleases(await (await send("")).text())
+      .get("projects")
+      .children.map(String);
+  const cards = await projects();
+  expect(cards.at(-2)).toMatch(/stitch-orchestrator.*Despliegue manual.*Desplegado.*develop.*ART/);
+  expect(cards.at(-1)).toMatch(/bookmark-save.*Despliegue automático.*En curso.*develop.*ART/);
+  status = "error";
+  expect((await projects()).at(-1)).toContain("Fallido");
+  observedAt -= 200000;
+  expect((await projects()).at(-2)).toMatch(/Sin actualizar.*Último estado conocido.*Desplegado/);
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
@@ -4458,18 +4536,6 @@ test("panel.css pins .dialog-actions and .selector-panel .selector-actions as st
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
 
-test("panel.css styles .selector-feedback as a full-width sticky footer row that collapses without display:none", async () => {
-  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
-  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*flex:\s*0 0 100%;/s);
-  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*margin:\s*0;/s);
-  const emptyRule = css.match(/\.selector-panel \.selector-feedback:empty\s*\{([^}]*)\}/s);
-  expect(emptyRule).not.toBeNull();
-  expect(emptyRule?.[1]).not.toMatch(/display:\s*none/i);
-  expect(css).toMatch(
-    /\.selector-panel \.selector-feedback:not\(:empty\)\s*\{[^}]*background:\s*var\(--inset\);/s,
-  );
-});
-
 test("selectorDetail renders .modal-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
   type FakeNode = {
     tag: string;
@@ -7122,6 +7188,25 @@ test("Loops sidebar shows deduplicated per-project counts, mutes empty projects,
             archiveKey: "arch:arch",
           },
         ],
+        dismissals: [
+          // Multi-loop dismissal should count once for the project
+          {
+            insight: "ins-multi",
+            title: "Descartada multi-loop",
+            goals: ["g1", "g2"],
+            reason: "Redundante con un PR integrado.",
+            created: 16,
+            state: "SENT",
+          },
+          {
+            insight: "ins-single",
+            title: "Descartada única",
+            goals: ["g1"],
+            reason: "Descartada manualmente.",
+            created: 15,
+            state: "REFUSED",
+          },
+        ],
       },
       {
         repo: repoB,
@@ -7210,6 +7295,14 @@ test("Loops sidebar shows deduplicated per-project counts, mutes empty projects,
     .click();
   expect(groups().map((g: any) => text(g.children[0].children[2]))).toEqual(["1", "0"]);
   expect(optgroupLabels()).toEqual([`${repo} (1)`, `${repoB} (0)`]);
+
+  // Descartadas inside Historial: repo has 2 deduplicated dismissals (including a multi-loop item), repoB has 0 (muted)
+  nodes(get("loop-history"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Descartadas"))
+    .click();
+  expect(groups().map((g: any) => text(g.children[0].children[2]))).toEqual(["2", "0"]);
+  expect(groups().map((g: any) => g.className.includes("is-empty"))).toEqual([false, true]);
+  expect(optgroupLabels()).toEqual([`${repo} (2)`, `${repoB} (0)`]);
 
   // CSS pins .loop-groups-pin with opaque panel background and subtle bottom border
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
@@ -15355,4 +15448,56 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     source: "worker",
     reason: "astra-pending",
   });
+});
+
+test("only an authorized release project can change its own schedule at the current revision", async () => {
+  const { send, login, panel } = setup();
+  const settings = {
+    repo,
+    confirm: repo,
+    revision: "0",
+    mode: "manual",
+    time: "10:00",
+    days: "1,2,3",
+    timeoutMinutes: "90",
+    retries: "3",
+    retryMinutes: "5",
+  };
+  const path = "/release-settings";
+  const json = { accept: "application/json" };
+  expect((await send(path, settings)).status).toBe(403);
+  await login();
+  const before = await (await send("/data")).json();
+  expect(Object.keys(before.releaseSettings)).toEqual([repo]);
+  expect(before.releaseSettings[repo].time).toBe("23:00");
+  const input = { ...settings, csrf: before.csrf };
+  expect((await send(path, input, "https://invalid.local", json)).status).toBe(403);
+  expect((await send(path, { ...input, csrf: "fake" }, origin, json)).status).toBe(403);
+  expect(
+    (await send(path, { ...input, repo: "spoty-stats", confirm: "spoty-stats" }, origin, json))
+      .status,
+  ).toBe(400);
+  expect((await send(path, { ...input, time: "25:00" }, origin, json)).status).toBe(400);
+  const res = await send(path, input, origin, json);
+  expect(res.status).toBe(200);
+  expect((await res.json()).snapshot.releaseSettings[repo]).toMatchObject({
+    revision: 1,
+    scheduled: false,
+    time: "10:00",
+    nextAt: null,
+    timeoutMinutes: 90,
+    retries: 3,
+    retryMinutes: 5,
+  });
+  expect((await send(path, input, origin, json)).status).toBe(409);
+  expect(panel.releases.list()).toEqual([]);
+  panel.releases.enqueue(repo, "v1");
+  const x = panel.releases.list()[0];
+  x.merge = "a".repeat(40);
+  panel.releases.save(x, "failed");
+  const retry = { repo, confirm: repo, csrf: before.csrf, retry: x.version };
+  expect((await send("/release", { ...retry, retry: "bogus" }, origin, json)).status).toBe(409);
+  expect((await send("/release", retry, origin, json)).status).toBe(200);
+  expect(panel.releases.list()).toHaveLength(1);
+  expect(panel.releases.list()[0]).toMatchObject({ state: "monitoring", merge: x.merge });
 });

@@ -42,6 +42,90 @@ class Fallback(unittest.TestCase):
         self.runs[-1]["status"] = "completed"
         self.assertIsNone(a.decide(self.q, self.get))
 
+    def release(self):
+        self.q.update(branch="release/nightly-2026-12-18", head="a"*40,
+                      base="b"*40, releaseDevelop="c"*40, jobs=sorted(a.STORE_JOBS),
+                      checkIds=list(range(50,54)))
+        self.pr["head"].update(ref=self.q["branch"], sha=self.q["head"])
+        self.pr["base"].update(ref="main", sha=self.q["base"])
+        self.pr["labels"] = []
+        self.run.update(head_sha=self.q["head"], head_branch=self.q["branch"],
+                        actor=dict(login=a.OWNER))
+        for key, branch in [("base", "main"), ("releaseDevelop", "develop")]:
+            self.data["/branches/"+branch] = {"commit": {"sha": self.q[key]}}
+        for key in ("releaseDevelop", "head"):
+            self.data["/contents/"+self.q["workflow"]+"?ref="+self.q[key]] = {
+                "sha": "trusted",
+                "content": a.base64.b64encode(b"github.base_ref == 'main' && startsWith(github.head_ref, 'release/')")}
+        jobs = []
+        for i, name in enumerate(self.q["jobs"]):
+            jobs.append(dict(self.job, name=name, head_sha=self.q["head"], id=50+i))
+            self.data["/check-runs/%d/annotations" % (50+i)] = [dict(self.notes[0])]
+        self.data["/actions/runs/23/attempts/1/jobs?per_page=100"] = dict(total_count=4, jobs=jobs)
+
+    def test_dependency_requires_bot_and_trusted_workflow(self):
+        self.release()
+        del self.q["releaseDevelop"]
+        self.q.update(dependabot=True, branch="dependabot/bun/group")
+        self.pr.update(user={"login":"dependabot[bot]", "id":49699333, "type":"Bot"})
+        self.pr["head"]["ref"]=self.run["head_branch"]=self.q["branch"]
+        self.pr["base"]["ref"]="develop"
+        self.data["/branches/develop"]["commit"]["sha"]=self.q["base"]
+        path="/contents/"+self.q["workflow"]+"?ref="
+        for key in ("base","head"):
+            self.data[path+self.q[key]]={"sha":"trusted","content":a.base64.b64encode(
+                b"github.event.pull_request.user.id == 49699333")}
+        self.assertEqual(a.decide(self.q,self.get),"label")
+        for obj,key,value in [
+                (self.pr["user"], "id", 1), (self.pr["user"], "login", "franprince"),
+                (self.pr["base"], "ref", "main"),
+                (self.q,"dependabot",False), (self.q,"jobs",["Verify"]),
+                (self.data[path+self.q["head"]],"sha","different"),
+                (self.data["/check-runs/50/annotations"][0],"message","Tests failed")]:
+            with self.subTest(key=key, value=value):
+                saved=obj[key]
+                obj[key]=value
+                self.assertIsNone(a.decide(self.q,self.get))
+                obj[key]=saved
+        self.pr["labels"].append(dict(name=a.LABEL))
+        self.runs.append(dict(self.run,id=24,status="queued"))
+        queued=[dict(self.queued, name=name,run_id=24,run_attempt=1,head_sha=self.q["head"])
+                for name in self.q["jobs"]]
+        self.data["/actions/runs/24/jobs?per_page=100"]=dict(total_count=4,jobs=queued)
+        self.assertEqual(a.decide(self.q,self.get),"stitch-pc-24")
+        queued[1]["labels"]=["self-hosted"]
+        self.assertIsNone(a.decide(self.q,self.get))
+
+    def test_release_checks_every_annotation_and_requires_pinned_workflow(self):
+        self.release()
+        self.assertEqual(a.decide(self.q,self.get),"label")
+        for obj,key,value in [
+                (self.data["/branches/develop"]["commit"], "sha", "d"*40),
+                (self.data["/branches/main"]["commit"], "sha", "d"*40),
+                (self.data["/contents/"+self.q["workflow"]+"?ref="+self.q["head"]],"sha","different"),
+                (self.data["/check-runs/53/annotations"][0],"message","Tests failed"),
+                (self.pr["base"],"ref","develop"), (self.pr["head"],"sha","d"*40),
+                (self.run["actor"],"login","other"), (self.q,"branch","stitch/foo"),
+                (self.q,"jobs",["Verify"]), (self.q,"repo","franprince/spoty-stats")]:
+            with self.subTest(key=key, value=value):
+                old = obj[key]
+                obj[key] = value
+                self.assertIsNone(a.decide(self.q,self.get))
+                obj[key] = old
+
+    def test_release_only_assigns_runners_to_the_four_matching_jobs(self):
+        self.release()
+        self.pr["labels"].append(dict(name=a.LABEL))
+        self.runs.append(dict(self.run, id=24, status="queued"))
+        queued = [dict(self.queued, name=name, run_id=24, run_attempt=1,
+                       head_sha=self.q["head"]) for name in self.q["jobs"]]
+        self.data["/actions/runs/24/jobs?per_page=100"] = dict(total_count=4, jobs=queued)
+        self.assertEqual(a.decide(self.q,self.get),"stitch-pc-24")
+        queued[0]["labels"]=["stitch-pc-25"]
+        self.assertIsNone(a.decide(self.q,self.get))
+        queued.pop(0)
+        self.assertIsNone(a.decide(self.q,self.get))
+
     def test_no_duplicate_write_after_lost_receipt(self):
         import tempfile
         import pathlib

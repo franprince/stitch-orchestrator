@@ -224,6 +224,26 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
   );
   expect(astraBatchPlan.join(" ")).not.toContain("SCAN d");
   expect(astraBatchPlan.join(" ")).not.toContain("TEMP B-TREE");
+
+  const queueListPlan = explain(
+    q.db,
+    `SELECT * FROM jobs WHERE active=1 OR state IN ('starting','running','unknown')
+     ORDER BY created,repo,num`,
+  );
+  expect(queueListPlan.join(" ")).toContain("USING INDEX idx_jobs_active_queue");
+  expect(queueListPlan.join(" ")).not.toContain("TEMP B-TREE");
+
+  const queueClaimPlan = explain(
+    q.db,
+    `UPDATE jobs SET state='starting'
+     WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state='queued'
+     AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown'))`,
+    "nihongo-renshuu",
+    1,
+    "a".repeat(40),
+  );
+  expect(queueClaimPlan.join(" ")).toContain("USING COVERING INDEX idx_jobs_in_flight");
+  expect(queueClaimPlan.join(" ")).not.toMatch(/\bSCAN jobs\b/);
 });
 
 test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", () => {
@@ -515,6 +535,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     }),
     repos: enabledRepos,
     publish: ["nihongo-renshuu"],
+    releaseSettings: releases.policies.view(["nihongo-renshuu"]),
     releases: baselineReleases,
     apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
@@ -878,6 +899,7 @@ test("Dashboard.snapshot() executes O(1) SQLite queries as open PR count scales 
   const large = countSnapshotQueries(100, 25);
   expect(large.length).toBe(small.length);
   expect(large.length).toBeLessThan(30);
+  expect(large.filter((s) => /\brelease_settings\b/i.test(s))).toHaveLength(1);
   expect(large.filter((s) => /\breview_requests\b/i.test(s)).length).toBe(1);
   expect(large.filter((s) => /\borchestrator_reviews\b/i.test(s)).length).toBe(1);
   expect(large.filter((s) => /\bpauses\b/i.test(s)).length).toBeLessThanOrEqual(2);
