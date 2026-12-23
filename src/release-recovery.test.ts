@@ -1,0 +1,501 @@
+import { expect, test } from "bun:test";
+import { checks, workflows } from "./ci-config";
+import { type API, GitHubError } from "./github";
+import { requests } from "./pc-queue";
+import { fullName, Queue } from "./queue";
+import { defaultPolicy, nightly } from "./release-policy";
+import { releaseBranch } from "./release-recovery";
+import { gate, Releases } from "./releases";
+
+const repo = "nihongo-renshuu",
+  owner = { full_name: fullName(repo), private: true };
+const start = Date.parse("2026-12-23T18:00:00Z"),
+  main = "a".repeat(40),
+  before = "b".repeat(40),
+  dev = "c".repeat(40),
+  synced = "d".repeat(40),
+  merged = "e".repeat(40);
+const minute = 60000;
+const form = (extra = {}) =>
+  new URLSearchParams({
+    mode: "scheduled",
+    days: "3",
+    time: "23:45",
+    timeoutMinutes: "30",
+    retries: "2",
+    retryMinutes: "2",
+    revision: "0",
+    ...extra,
+  });
+
+test("per-project scheduling spans midnight once, respects weekdays and persists manual-only mode", async () => {
+  const db = new Queue().db;
+  const scheduler = new Releases(
+    db,
+    () => async (path) =>
+      path.startsWith("branches") ? { commit: { sha: main } } : { ahead_by: 0 },
+  );
+  const p = scheduler.policies;
+  expect(p.get(repo)).toEqual(defaultPolicy);
+  expect(p.change(repo, form())).toBe("saved");
+  expect(p.change(repo, form())).toBe("stale");
+  for (const bad of [
+    { days: "1,1" },
+    { days: "7" },
+    { time: "24:00" },
+    { time: "8:00" },
+    { timeoutMinutes: "0" },
+    { retries: "11" },
+    { retryMinutes: "-1" },
+    { mode: "all" },
+  ])
+    expect(p.change(repo, form(bad))).toBe("invalid");
+  const at = Date.parse("2026-12-24T02:45:00Z");
+  expect(p.view([repo], new Date(at - 1))[repo].nextAt).toBe(at);
+  expect(nightly(new Date(at - 1), p.get(repo))).toBeNull();
+  expect(nightly(new Date(at + 59 * minute), p.get(repo))).toBe("nightly-2026-12-23");
+  expect(nightly(new Date(at + 60 * minute), p.get(repo))).toBeNull();
+  expect(nightly(new Date(at + 86400000), p.get(repo))).toBeNull();
+  await scheduler.tick([repo], new Date(at));
+  await scheduler.tick([repo], new Date(at + 50 * minute));
+  expect(scheduler.list()).toHaveLength(1);
+  expect(p.view([repo], new Date(at))[repo].nextAt).toBe(at + 7 * 86400000);
+  expect(p.change(repo, form({ revision: "1", mode: "manual" }))).toBe("saved");
+  const reboot = new Releases(db);
+  expect(reboot.policies.view([repo])[repo].nextAt).toBeNull();
+  expect(reboot.policies.get("spoty-stats")).toEqual(defaultPolicy);
+  await reboot.tick([repo], new Date(at + 7 * 86400000));
+  expect(reboot.list()).toHaveLength(1);
+  expect(reboot.enqueue(repo, "manual")).toBeTrue();
+});
+
+test("read retries and timeout are pinned at enqueue and survive restarts", async () => {
+  const db = new Queue().db;
+  let calls = 0;
+  const make = () =>
+    new Releases(db, () => async () => {
+      calls++;
+      throw new GitHubError(503, "GET", "branches/main");
+    });
+  const r = make();
+  r.policies.change(repo, form());
+  r.enqueue(repo, "recover", new Date(start));
+  r.policies.change(repo, form({ retryMinutes: "20", revision: "1" }));
+  const tick = (minutes: number) => make().tick([repo], new Date(start + minutes * minute));
+  await tick(0);
+  await tick(1);
+  expect(calls).toBe(1);
+  expect(r.list()[0]).toMatchObject({ failures: 1, retryAt: start + 2 * minute });
+  await tick(2);
+  await tick(5);
+  expect(calls).toBe(2);
+  expect(r.list()[0].retryAt).toBe(start + 6 * minute);
+  await tick(6);
+  expect(r.list()[0]).toMatchObject({ state: "blocked", reason: { code: "retry_exhausted" } });
+  expect(r.retry(repo, "recover", start + 7 * minute)).toBeTrue();
+  expect(r.retry(repo, "recover")).toBeFalse();
+  await tick(38);
+  expect(r.list()[0].reason?.code).toBe("timeout");
+});
+
+const change = (sha: string, parent: string) => ({
+  sha,
+  parents: [{ sha: parent }],
+  commit: { message: "feat: " + sha.slice(0, 5) },
+});
+function fixture(repo = "nihongo-renshuu") {
+  const owner = { full_name: fullName(repo), private: true };
+  const db = new Queue().db;
+  const writes: string[] = [];
+  const old = change(before, main);
+  const pr = {
+    number: 353,
+    base: { ref: "main", sha: main, repo: owner },
+    head: { ref: "release/original", sha: before, repo: owner },
+    state: "open",
+    draft: false,
+    merged: false,
+    mergeable: true,
+    mergeable_state: "clean",
+    title: "Release original",
+    body: "",
+    merge_commit_sha: merged,
+  };
+  const run = {
+    id: 32,
+    actor: { login: "franprince" },
+    run_attempt: 1,
+    head_repository: owner,
+    head_sha: synced,
+    head_branch: pr.head.ref,
+    path: ".github/workflows/" + workflows[repo],
+    event: "pull_request",
+    created_at: new Date(start + 2 * minute).toISOString(),
+    pull_requests: [
+      { number: 353, head: { ref: pr.head.ref, sha: synced }, base: { ref: "main", sha: main } },
+    ],
+    status: "completed",
+    conclusion: "success",
+  };
+  const control = {
+    head: before,
+    open: false,
+    requested: false,
+    lost: "",
+    extra: false,
+    ref: "",
+    forward: true,
+    job: "success",
+    behind: false,
+    fastForward: false,
+    pc: false,
+  };
+  const api: API = async (path, method, body) => {
+    const write = (v: unknown) => {
+      writes.push(path);
+      if (path === control.lost) throw Error("Response lost");
+      return v;
+    };
+    if (path === "branches/develop") return { commit: { sha: control.head } };
+    if (path === "branches/main") return { commit: { sha: main } };
+    if (path === "branches/release/original") return { commit: { sha: control.ref } };
+    if (path.startsWith("git/matching-refs")) return [];
+    if (path.startsWith("compare/") && path.endsWith("?per_page=1"))
+      return {
+        base_commit: { sha: before },
+        merge_base_commit: { sha: before },
+        status: control.forward ? "ahead" : "diverged",
+        ahead_by: 1,
+        behind_by: 0,
+      };
+    if (path.startsWith("compare/")) {
+      const newer =
+        path.includes("..." + synced) || (control.fastForward && path.includes("..." + dev));
+      const commits = newer ? [old, change(dev, before), change(synced, before)] : [old];
+      return {
+        ahead_by: commits.length,
+        behind_by: control.behind && !newer ? 1 : 0,
+        files: [],
+        commits,
+      };
+    }
+    if (path.startsWith("pulls?"))
+      return control.open ? [pr, ...(control.extra ? [{ ...pr, number: 354 }] : [])] : [];
+    if (path.startsWith("actions/workflows/")) return { state: "active" };
+    if (path === "git/refs") {
+      control.ref = before;
+      return write({ object: { sha: before } });
+    }
+    if (path === "pulls") {
+      control.open = true;
+      pr.body = (body as { body: string }).body;
+      pr.head.sha = control.ref;
+      return write(pr);
+    }
+    if (path === "pulls/353" && method === "PATCH") {
+      pr.body = (body as { body: string }).body;
+      return write(pr);
+    }
+    if (path === "pulls/353") return pr;
+    if (path.includes("reviews?"))
+      return control.requested
+        ? [
+            {
+              id: 1,
+              state: "CHANGES_REQUESTED",
+              author_association: "OWNER",
+              user: { id: 1, login: "owner" },
+            },
+          ]
+        : [];
+    if (path === "merges") {
+      if (control.fastForward) {
+        control.ref = dev;
+        pr.head.sha = dev;
+        return write({ sha: dev, parents: [{ sha: before }] });
+      }
+      control.ref = synced;
+      pr.head.sha = synced;
+      return write({
+        sha: synced,
+        parents: [{ sha: before }, { sha: control.behind ? main : dev }],
+      });
+    }
+    if (path === "commits/" + synced)
+      return { sha: synced, parents: [{ sha: before }, { sha: control.behind ? main : dev }] };
+    if (path === "commits/" + merged)
+      return { sha: merged, parents: [{ sha: main }, { sha: synced }] };
+    if (path === "pulls/353/merge") {
+      pr.merged = true;
+      pr.state = "closed";
+      return write({ merged: true, sha: merged });
+    }
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [run] };
+    if (path.endsWith("jobs?per_page=100"))
+      return {
+        total_count: checks[repo].length,
+        jobs: checks[repo].map((name, i) => ({
+          id: 17 + i,
+          run_id: run.id,
+          run_attempt: 1,
+          name,
+          head_sha: run.head_sha,
+          conclusion: control.job,
+          steps: control.pc ? [{ conclusion: "success" }] : [],
+          labels: [control.pc ? "stitch-pc-" + run.id : "ubuntu-latest"],
+          runner_id: control.pc ? 500 + i : 0,
+          runner_name: "",
+          check_run_url:
+            "https://api.github.com/repos/" + fullName(repo) + "/check-runs/" + (17 + i),
+        })),
+      };
+    throw Error("Unexpected " + path);
+  };
+  const boot = () => new Releases(db, () => api);
+  const r = boot();
+  r.enqueue(repo, "original", new Date(start));
+  const tick = (n: number) => boot().tick([repo], new Date(start + n * minute));
+  const latest = () => r.list()[0];
+  const stale = async (onlyPR?: number) => {
+    await tick(0);
+    r.save(latest(), "failed");
+    control.head = dev;
+    r.enqueue(repo, "later", new Date(start + minute), onlyPR);
+    await tick(1);
+  };
+  return { db, r, control, pr, run, writes, api, tick, latest, stale };
+}
+
+const store = "asaichi-coffee";
+async function storeRelease() {
+  const s = fixture(store);
+  s.db.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+  await s.stale(353);
+  await s.tick(2);
+  await s.tick(3);
+  s.run.conclusion = "failure";
+  s.control.job = "failure";
+  return s;
+}
+
+test("a verified private release survives restarts and needs a newer PC run with all checks", async () => {
+  const s = await storeRelease();
+  await Promise.all([s.tick(4), s.tick(4)]);
+  await s.tick(5);
+  expect(s.latest().state).toBe("checking");
+  expect(requests(s.db, [store])).toEqual([]);
+  const queued = () => requests(s.db, [], [store]);
+  expect(queued()).toEqual([
+    {
+      repo: fullName(store),
+      pr: 353,
+      head: synced,
+      base: main,
+      releaseDevelop: dev,
+      branch: "release/original",
+      workflow: ".github/workflows/checks.yml",
+      jobs: checks[store],
+      run: 32,
+      attempt: 1,
+      checkIds: [17, 18, 19, 20],
+    },
+  ]);
+  s.run.id++;
+  s.run.status = "queued";
+  await s.tick(6);
+  expect(queued()).toHaveLength(1);
+  s.run.status = "completed";
+  s.run.conclusion = "success";
+  s.control.job = "success";
+  expect((await gate(s.latest(), s.api)).state).toBe("blocked");
+  s.control.pc = true;
+  s.run.run_attempt = 2;
+  expect((await gate(s.latest(), s.api)).state).toBe("blocked");
+  s.run.run_attempt = 1;
+  s.run.pull_requests[0].base.sha = before;
+  expect((await gate(s.latest(), s.api)).state).toBe("waiting");
+  s.run.pull_requests[0].base.sha = main;
+  await s.tick(7);
+  expect(s.latest().reason?.code).toBe("prepared");
+  expect(queued()).toEqual([]);
+  expect(s.writes).not.toContain("pulls/353/merge");
+});
+
+test("release fallback respects pauses, actual job failures and candidate identity", async () => {
+  for (const scenario of [
+    "public",
+    "edited",
+    "review",
+    "runner",
+    "another actor",
+    "pause",
+    "second failure",
+  ]) {
+    const s = await storeRelease();
+    if (scenario === "public") s.run.head_repository.private = false;
+    if (scenario === "edited") s.pr.body += "extra";
+    if (scenario === "review") s.control.requested = true;
+    if (scenario === "runner") s.control.pc = true;
+    if (scenario === "another actor") s.run.actor.login = "other";
+    await s.tick(4);
+    if (scenario === "pause")
+      s.r.controls.change(
+        new URLSearchParams({ action: "stop", scope: store, revision: "0" }),
+        [store],
+        [store],
+        start + 5 * minute,
+      );
+    if (scenario === "second failure") {
+      s.run.id++;
+      await s.tick(5);
+      expect(s.latest().state).toBe("failed");
+    }
+    expect(requests(s.db, [], [store])).toEqual([]);
+    expect(s.writes).not.toContain("pulls/353/merge");
+  }
+});
+
+test("resume one known PR, regenerate notes, never accept the old run and require fresh jobs", async () => {
+  const s = fixture();
+  await s.stale();
+  expect(releaseBranch(s.latest())).toBe("release/original");
+  const original = s.pr.body;
+  await Promise.all([s.tick(2), s.tick(2)]);
+  expect(s.latest()).toMatchObject({ state: "checking", sha: synced, dev, pr: 353, refreshed: 1 });
+  await s.tick(3);
+  expect(s.pr.body).not.toBe(original);
+  expect(s.pr.body).toContain(synced);
+  s.run.head_sha = before;
+  await s.tick(4);
+  s.run.head_sha = synced;
+  s.run.pull_requests[0].base.sha = before;
+  await s.tick(5);
+  s.run.pull_requests[0].base.sha = main;
+  s.run.created_at = new Date(start).toISOString();
+  await s.tick(6);
+  expect(s.writes).toEqual(["git/refs", "pulls", "merges", "pulls/353"]);
+  s.run.created_at = new Date(start + 2 * minute).toISOString();
+  s.control.job = "skipped";
+  await s.tick(7);
+  expect(s.latest().state).toBe("blocked");
+  expect(s.r.retry(repo, "later", start + 8 * minute)).toBeTrue();
+  s.control.job = "success";
+  await Promise.all([s.tick(8), s.tick(8)]);
+  expect(s.writes).toEqual(["git/refs", "pulls", "merges", "pulls/353", "pulls/353/merge"]);
+  expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
+  s.r.save(s.latest(), "failed");
+  expect(s.r.retry(repo, "later")).toBeTrue();
+  expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
+});
+
+test("a refresh-only request never publishes to main even when the run is green", async () => {
+  const s = fixture();
+  await s.stale(353);
+  await s.tick(2);
+  await s.tick(3);
+  await s.tick(4);
+  expect(s.latest().reason?.code).toBe("prepared");
+  expect(s.writes).not.toContain("pulls/353/merge");
+});
+
+test("stop on a foreign edit, moved base, changed PR, second PR, rewrite or requested changes", async () => {
+  for (const change of ["body", "base", "head", "other", "rewrite", "review", "draft", "fork"]) {
+    const s = fixture();
+    await s.stale();
+    if (change === "body") s.pr.body += " edited";
+    if (change === "base") s.pr.base.sha = dev;
+    if (change === "head") s.pr.head.sha = dev;
+    if (change === "other") s.control.extra = true;
+    if (change === "review") s.control.requested = true;
+    if (change === "rewrite") s.control.forward = false;
+    if (change === "draft") s.pr.draft = true;
+    if (change === "fork") s.pr.head.repo = { ...owner, full_name: "other/repo" };
+    await s.tick(2);
+    expect(s.latest().state).toBe("blocked");
+    expect(s.writes).toEqual(["git/refs", "pulls"]);
+  }
+});
+
+test("an unstarted run stays failed and actionable", async () => {
+  const s = fixture();
+  await s.stale();
+  await s.tick(2);
+  await s.tick(3);
+  s.run.conclusion = "failure";
+  s.control.job = "failure";
+  const result = await gate(s.latest(), s.api);
+  expect(result.state).toBe("failed");
+  expect(result.detail).toContain("no inició");
+});
+
+test("a lost write response can be confirmed but never sent twice across restarts", async () => {
+  for (const lost of ["git/refs", "sync", "pulls", "merges", "pulls/353", "pulls/353/merge"]) {
+    const s = fixture();
+    s.control.behind = lost === "sync";
+    s.control.lost = lost === "sync" ? "merges" : lost;
+    if (["sync", "pulls", "git/refs"].includes(lost)) {
+      await Promise.all([s.tick(0), s.tick(0)]);
+      await s.tick(1);
+      if (lost !== "pulls") await s.tick(2);
+      expect(s.latest()).toMatchObject({ state: "checking", pr: 353 });
+    } else {
+      await s.stale();
+      for (let i = 2; i < 8 && s.latest().state !== "monitoring"; i++) await s.tick(i);
+      expect(s.latest()).toMatchObject({ state: "monitoring", merge: merged });
+    }
+    expect(s.writes.filter((w) => w === s.control.lost)).toHaveLength(1);
+  }
+});
+test("an uncertain merge that cannot be proven remains reserved", async () => {
+  const s = fixture();
+  await s.stale();
+  await s.tick(2);
+  await s.tick(3);
+  s.control.lost = "pulls/353/merge";
+  await s.tick(4);
+  s.pr.merged = false;
+  s.pr.state = "open";
+  await s.tick(5);
+  expect(s.latest().reason?.code).toBe("write_unconfirmed");
+  s.r.retry(repo, "later", start + 6 * minute);
+  await s.tick(6);
+  expect(s.writes.filter((w) => w === s.control.lost)).toHaveLength(1);
+});
+
+test("fast-forwarding to a previously checked SHA needs a newer workflow run, even in the same second", async () => {
+  const s = fixture();
+  await s.stale();
+  s.control.fastForward = true;
+  s.run.head_sha = dev;
+  s.run.pull_requests[0].head.sha = dev;
+  await s.tick(2);
+  expect(s.latest()).toMatchObject({ ciAfter: 32, sha: dev });
+  await s.tick(3);
+  await s.tick(4);
+  expect(s.latest().state).toBe("checking");
+  s.run.id++;
+  await s.tick(5);
+  expect(s.latest().state).toBe("monitoring");
+});
+test("an ongoing release refreshes when develop advances during checks, respecting a project pause", async () => {
+  const s = fixture();
+  await s.tick(0);
+  s.control.head = dev;
+  s.r.controls.change(
+    new URLSearchParams({ action: "stop", scope: repo, revision: "0" }),
+    [repo],
+    [repo],
+    start + minute,
+  );
+  await s.tick(2);
+  expect(s.writes).toEqual(["git/refs", "pulls"]);
+  s.r.controls.change(
+    new URLSearchParams({ action: "start", scope: repo, revision: "1" }),
+    [repo],
+    [repo],
+    start + 3 * minute,
+  );
+  await s.tick(4);
+  expect(s.writes).toEqual(["git/refs", "pulls", "merges"]);
+  expect(s.latest().sha).toBe(synced);
+});

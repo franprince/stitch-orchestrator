@@ -4,7 +4,7 @@ import { checks, matchesRunPR, workflows } from "./ci-config";
 export { matchesRunPR } from "./ci-config";
 
 import type { API } from "./github";
-import { unstarted } from "./pc-ci";
+import { type PCRequest, unstarted } from "./pc-ci";
 import { fullName, type Repo } from "./queue";
 import type { Patch } from "./review-patch";
 
@@ -60,6 +60,7 @@ export function isOpenDevelopPR(p: any, repo: string, pr: number | undefined): b
 export type GateResult = {
   state: "waiting" | "green" | "failed" | "blocked";
   detail?: string;
+  pc?: PCRequest;
   runUrl?: string;
 };
 export function actionsRunUrl(repo: Repo, run?: { id?: number; html_url?: string }) {
@@ -295,7 +296,10 @@ export async function runCursor(x: RunTarget & { pr: number }, api: API, previou
 }
 
 export async function actionsGate(
-  x: RunTarget & { start: number } & (
+  x: RunTarget & {
+    start: number;
+    fresh?: { base: string; since: number; after: number; pc?: PCRequest };
+  } & (
       | { pr: number; base: string; original?: undefined }
       | {
           original: { pr: number; base: string; after: number };
@@ -324,7 +328,82 @@ export async function actionsGate(
         runUrl,
       };
   }
+  if (x.fresh) {
+    const { base, since, after, pc } = x.fresh;
+    if (
+      !Number.isSafeInteger(run.id) ||
+      run.id <= after ||
+      !Number.isSafeInteger(run.run_attempt) ||
+      run.run_attempt < 1 ||
+      !(Date.parse(run.created_at) >= Math.floor(since / 1000) * 1000) ||
+      !run.pull_requests.some(
+        (p: any) =>
+          p?.number === x.pr &&
+          p.base?.ref === x.base &&
+          p.base.sha === base &&
+          p.head?.ref === x.branch &&
+          p.head.sha === x.sha,
+      )
+    )
+      return { state: "waiting", runUrl };
+    if (pc && run.id === pc.run && run.run_attempt === pc.attempt && run.conclusion === "failure")
+      return { state: "waiting", runUrl, pc };
+    if (run.conclusion === "success") {
+      const { jobs, total_count } = await api(
+        "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
+      );
+      if (
+        !Array.isArray(jobs) ||
+        total_count !== jobs.length ||
+        !checks[x.repo]?.length ||
+        (pc &&
+          (run.id <= pc.run ||
+            run.run_attempt !== 1 ||
+            run.actor?.login !== fullName(x.repo).split("/")[0] ||
+            run.head_repository?.private !== true ||
+            jobs.length !== checks[x.repo].length)) ||
+        !checks[x.repo].every((name) => {
+          const found = jobs.filter((j: any) => j.name === name);
+          return (
+            found.length === 1 &&
+            found[0].run_id === run.id &&
+            found[0].run_attempt === run.run_attempt &&
+            found[0].head_sha === x.sha &&
+            (!pc ||
+              (found[0].labels?.length === 1 &&
+                found[0].labels[0] === "stitch-pc-" + run.id &&
+                found[0].runner_id > 0 &&
+                found[0].steps?.length > 0)) &&
+            found[0].conclusion === "success"
+          );
+        })
+      )
+        return {
+          state: "blocked",
+          runUrl,
+          detail: "Faltan checks exitosos para el nuevo commit y la base de la release.",
+        };
+      return { state: "green", runUrl };
+    }
+  }
   if (run.conclusion === "failure") {
+    const pc = x.base === "main" && (await unstarted(api, x.repo, x.sha!, run));
+    if (
+      pc &&
+      x.repo === "asaichi-coffee" &&
+      x.fresh &&
+      !x.fresh.pc &&
+      run.actor?.login === fullName(x.repo).split("/")[0] &&
+      x.branch.startsWith("release/")
+    )
+      return { state: "waiting", runUrl, pc };
+    if (pc)
+      return {
+        state: "failed",
+        runUrl,
+        detail:
+          "GitHub no inició los checks. Revisá la disponibilidad de runners y la facturación en Actions.",
+      };
     const failing = await failingJobs(api, run.id, [
       "failure",
       "timed_out",
