@@ -379,6 +379,25 @@ const loopChecks = `query LoopChecks($repo: String!, $pr: Int!) {
   }
 }`;
 
+// Selection has no PR and needs only the transport parent and result commit.
+export function selectionAPI(repo: string): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid Loop repository");
+  const api = repository(repo);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body !== undefined ||
+      !(
+        path === "branches/develop" ||
+        /^git\/matching-refs\/heads\/claude\/select-[a-f0-9]{32}$/.test(path) ||
+        /^commits\/[a-f0-9]{40}$/.test(path)
+      )
+    )
+      throw Error("Invalid selection read");
+    return api(path);
+  };
+}
+
 export type LoopPullAPI = API & {
   confirmNoChecks?: (base: string, branch: string) => Promise<boolean>;
 };

@@ -12,7 +12,7 @@ import {
 import { loopBudget } from "./loop-budget";
 import { delay, fingerprint, LoopEffects, reviewSlots } from "./loop-effects";
 import { LoopReview, type ReviewConfig } from "./loop-review";
-import { usesReviewRoutine } from "./loop-routine";
+import { selectionReady, usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
 import type { Batch } from "./worker";
 
@@ -67,6 +67,9 @@ export class LoopCycle {
     const entry = this.holds.get(repo + "/" + id);
     return entry?.sha === sha ? entry.reason : undefined;
   }
+  codexState(repo: string, pr: number, sha: string) {
+    return this.effects.codexState(repo, pr, sha);
+  }
   reviewing(repo: string, id: string, sha: string) {
     return this.pending.get(repo)?.get(id) === sha;
   }
@@ -87,6 +90,10 @@ export class LoopCycle {
     this.budget = loopBudget(db);
     this.api = config.google;
     this.config = config;
+  }
+  private canSelect(repo: string) {
+    const env = this.config.env ?? {};
+    return usesReviewRoutine(repo, env) ? selectionReady(repo, env) : this.budget.canSelect();
   }
   private association(board: Board, t: LoopTask) {
     return fingerprint(
@@ -411,7 +418,10 @@ export class LoopCycle {
         else if (g.blocked) g.progress = "Stitch solicita información.";
         else if (!accepting(g)) g.progress = "Stitch está analizando el objetivo.";
         else if (status) g.progress = status;
-        else if (!this.budget.usage().remaining) g.progress = credits;
+        else if (!this.canSelect(repo))
+          g.progress = usesReviewRoutine(repo, this.config.env ?? {})
+            ? "Configuración de la rutina de Claude incompleta."
+            : credits;
         else if (!noWork(board, g.id)) {
           const issues = board.waiting?.filter((i) => i.goals.includes(g.id)) ?? [];
           const issue =
@@ -539,7 +549,7 @@ export class LoopCycle {
     const live = await this.api.insight(repo, board, key);
     if (
       !current() ||
-      !this.budget.usage().remaining ||
+      !this.canSelect(repo) ||
       live.state !== "ACTIVE" ||
       !live.etag ||
       live.etag !== board.etags?.get(key)
@@ -610,7 +620,7 @@ export class LoopCycle {
       !current() ||
       generation?.executionId !== latest?.executionId ||
       latest?.state === "PROCESSING" ||
-      !this.budget.usage().remaining
+      !this.canSelect(repo)
     )
       return syncing;
     const receipt = await this.effects.once(
