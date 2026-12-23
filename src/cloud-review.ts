@@ -102,7 +102,23 @@ export async function routineResult(
   job: Pick<Job, "pr" | "head_sha">,
   task: Task,
 ) {
-  const branch = "claude/review-" + task.id;
+  return routineCommit(
+    api,
+    b.base_sha,
+    task,
+    "review",
+    "Stitch-Review: " + task.id + " " + job.pr + " " + job.head_sha,
+  );
+}
+
+export async function routineCommit(
+  api: API,
+  parent: string,
+  task: Task,
+  mode: "review" | "select",
+  header: string,
+) {
+  const branch = "claude/" + mode + "-" + task.id;
   const refs = await api("git/matching-refs/heads/" + branch);
   if (!Array.isArray(refs)) throw Error("Respuesta de GitHub inválida");
   const ref = refs.find((x: any) => x.ref === "refs/heads/" + branch);
@@ -113,16 +129,22 @@ export async function routineResult(
   if (
     commit.sha !== ref.object.sha ||
     commit.parents?.length !== 1 ||
-    commit.parents[0].sha !== b.base_sha ||
+    commit.parents[0].sha !== parent ||
     commit.files?.length !== 0 ||
     commit.stats?.total !== 0 ||
-    lines[0] !== "Stitch-Review: " + task.id + " " + job.pr + " " + job.head_sha ||
+    lines[0] !== header ||
     !lines.includes(
       "Claude-Session: https://claude.ai/code/" + task.session.replace(/^cse_/, "session_"),
     ) ||
     lines.filter((s: string) => s.startsWith("Claude-Session:")).length !== 1
   )
     throw Error("Resultado de rutina sin correlación");
+  if (mode === "select") {
+    const [subject, body, footer, ...extra] = lines.filter((s: string) => s.trim());
+    if (subject !== header || extra.length || !footer?.startsWith("Claude-Session:"))
+      throw Error("Invalid selection message");
+    return { body, durationMs: Date.now() - task.started };
+  }
   return { body: lines[1], durationMs: Date.now() - task.started };
 }
 

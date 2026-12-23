@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { ModelHTTPError } from "./openai-responses";
 
-export const defaultModelLimit = 48;
+const defaultModelLimit = 48;
 const day = 86_400_000;
 type Purpose = "selection" | "review" | "scope" | "repair" | "escalation";
 type Entry = { repo: string; purpose: Purpose; started: number; outcome: string };
