@@ -234,6 +234,26 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
   );
   expect(astraBatchPlan.join(" ")).not.toContain("SCAN d");
   expect(astraBatchPlan.join(" ")).not.toContain("TEMP B-TREE");
+
+  const queueListPlan = explain(
+    q.db,
+    `SELECT * FROM jobs WHERE active=1 OR state IN ('starting','running','unknown')
+     ORDER BY created,repo,num`,
+  );
+  expect(queueListPlan.join(" ")).toContain("USING INDEX idx_jobs_active_queue");
+  expect(queueListPlan.join(" ")).not.toContain("TEMP B-TREE");
+
+  const queueClaimPlan = explain(
+    q.db,
+    `UPDATE jobs SET state='starting'
+     WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state='queued'
+     AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown'))`,
+    "nihongo-renshuu",
+    1,
+    "a".repeat(40),
+  );
+  expect(queueClaimPlan.join(" ")).toContain("USING COVERING INDEX idx_jobs_in_flight");
+  expect(queueClaimPlan.join(" ")).not.toMatch(/\bSCAN jobs\b/);
 });
 
 test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", () => {
