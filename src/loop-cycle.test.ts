@@ -211,6 +211,110 @@ function fixture() {
   return { db, events, goal, task, board, pr, sync, control, google, api, boot, loops, cycle, add };
 }
 
+test("a confirmed one-time selection cannot fund reviews, repeat or raise the saved cap", async () => {
+  const s = fixture();
+  s.add();
+  const grant = new URLSearchParams("action=extra-selection&confirm=extra-selection&revision=0");
+  expect(s.loops.change(grant)).toBe("stale");
+  s.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
+    repo,
+    "scope",
+    Date.now(),
+  ]);
+  s.loops.saveLimit(2, 0, 1);
+  await s.loops.tick();
+  expect(s.events).toEqual([]);
+  grant.set("revision", "1");
+  expect(s.loops.change(new URLSearchParams("action=extra-selection&revision=1"))).toBe("invalid");
+  expect(s.loops.change(grant)).toBe("saved");
+  expect(s.loops.change(grant)).toBe("stale");
+  const next = s.boot();
+  const budget = next.budget;
+  const until = budget.usage().selectionUntil!;
+  expect(until).toBeGreaterThan(Date.now());
+  expect(budget.usage(until).selectionUntil).toBeUndefined();
+  const send = (async () => {
+    throw Error("unexpected send");
+  }) as unknown as typeof fetch;
+  for (const purpose of ["scope", "review", "repair", "escalation"] as const)
+    await expect(
+      budget.meter(send, repo, purpose)("https://api.openai.com/v1/responses"),
+    ).rejects.toThrow("Loop budget");
+  await next.tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["loop_decision", "start"]);
+  expect(budget.canSelect()).toBeFalse();
+  expect(budget.usage()).toMatchObject({ limit: 1, used: 2, remaining: 0 });
+  expect(s.loops.change(grant)).toBe("stale");
+});
+
+test("a cancelled, expired or already claimed selection cannot spend again", async () => {
+  const s = fixture();
+  s.add();
+  s.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
+    repo,
+    "scope",
+    Date.now(),
+  ]);
+  s.loops.saveLimit(2, 0, 1);
+  const change = (action: string, revision: number) =>
+    s.loops.change(new URLSearchParams({ action, confirm: action, revision: String(revision) }));
+  expect(change("extra-selection", 1)).toBe("saved");
+  expect(change("cancel-extra", 2)).toBe("saved");
+  expect(change("extra-selection", 3)).toBe("saved");
+  s.db.run("UPDATE loop_extra_selection SET expires=0");
+  await s.loops.tick();
+  expect(s.events).toEqual([]);
+  expect(change("extra-selection", 4)).toBe("saved");
+  let sends = 0;
+  const send = (async () => {
+    sends++;
+    throw Error("timeout");
+  }) as unknown as typeof fetch;
+  const call = s.loops.budget.meter(send, repo, "selection-escalation");
+  await Promise.allSettled(
+    Array.from({ length: 5 }, () => call("https://api.anthropic.com/v1/messages")),
+  );
+  expect(sends).toBe(1);
+  expect(s.boot().budget.canSelect()).toBeFalse();
+  s.loops.saveLimit(2, 5, 0);
+  expect(change("extra-selection", 6)).toBe("stale");
+});
+
+test("a queued review cannot consume every single credit as the rolling window frees it", async () => {
+  const s = fixture();
+  s.add();
+  s.board.tasks.push({ ...s.task, id: "other", assessment: "different", insights: ["other"] });
+  s.google.readTask = async () => structuredClone(s.board.tasks.find((t) => t.id === "other")!);
+  s.board.activeInsights!.push({ ...issue, id: "other" });
+  s.board.etags!.set("other", "e");
+  s.loops.saveLimit(2, 0, 2);
+  s.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
+    repo,
+    "review",
+    Date.now(),
+  ]);
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_decision", "start"]);
+  expect(s.loops.capacity().credit.remaining).toBe(0);
+});
+
+test("the last rolling credit finishes the selected start or repair without another model call", async () => {
+  for (const work of ["selection", "repair"]) {
+    const s = fixture();
+    if (work === "selection") s.add();
+    else s.control.verdict = "repair";
+    s.loops.saveLimit(2, 0, 1);
+    await s.loops.tick();
+    expect(s.events).toEqual(
+      work === "selection" ? ["loop_decision", "start"] : ["loop_review", "fix t"],
+    );
+    await s.boot().tick();
+    expect(s.events).toHaveLength(2);
+    expect(s.loops.capacity().credit).toMatchObject({ used: 1, remaining: 0 });
+  }
+});
+
 test("model pickup, repair, new review, merge without CI, Stitch resolution and fresh goal generation survive restarts", async () => {
   const s = fixture();
   s.add();

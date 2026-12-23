@@ -263,10 +263,8 @@ export class LoopCycle {
           continue;
         }
         if (result.action === "repair") {
-          if (!this.budget.usage().remaining) {
-            waiting(t, credits);
-            continue;
-          }
+          // inspect already metered this verdict. A repair message to
+          // Stitch does not require a second direct model request.
           if (!(await verified())) {
             waiting(t, syncing);
             continue;
