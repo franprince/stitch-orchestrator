@@ -1760,6 +1760,20 @@ dialog a .icon {
   padding: 16px 0 0;
   background: transparent;
 }
+.dialog-body:has(.resolution-panel .dialog-actions) {
+  padding-bottom: 0;
+  scroll-padding-bottom: calc(84px + var(--dialog-pad-y, 28px));
+}
+.dialog-body .resolution-panel .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: 20px;
+  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  background: var(--dialog-surface, var(--panel));
+  border-top: 1px solid var(--line);
+}
 .service-status > p {
   flex: 0 0 auto;
   margin: 14px var(--dialog-pad-x) 0;

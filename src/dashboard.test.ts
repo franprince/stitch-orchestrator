@@ -4458,6 +4458,22 @@ test("panel.css adopts a flex-column dialog shell with pinned header, scroll bod
   expect(actionsRule?.[1]).not.toMatch(/position:\s*sticky/i);
   expect(actionsRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
   expect(actionsRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
+  const resolutionBodyRule = css.match(
+    /\.dialog-body:has\(\.resolution-panel \.dialog-actions\)\s*\{([^}]*)\}/s,
+  );
+  expect(resolutionBodyRule).not.toBeNull();
+  expect(resolutionBodyRule?.[1]).toMatch(/padding-bottom:\s*0;/);
+  expect(resolutionBodyRule?.[1]).toMatch(/scroll-padding-bottom:/);
+  const resolutionActionsRule = css.match(
+    /\.dialog-body \.resolution-panel \.dialog-actions\s*\{([^}]*)\}/s,
+  );
+  expect(resolutionActionsRule).not.toBeNull();
+  expect(resolutionActionsRule?.[1]).toMatch(/position:\s*sticky;/);
+  expect(resolutionActionsRule?.[1]).toMatch(/bottom:\s*0;/);
+  expect(resolutionActionsRule?.[1]).toMatch(
+    /background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/,
+  );
+  expect(resolutionActionsRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
   const selectorActionsRule = css.match(/\.selector-panel \.selector-actions\s*\{([^}]*)\}/s);
   expect(selectorActionsRule).not.toBeNull();
   expect(selectorActionsRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
@@ -15367,4 +15383,240 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     source: "worker",
     reason: "astra-pending",
   });
+});
+
+test("conflictDialog preview resets .dialog-body scrollTop to 0 and keeps .dialog-actions inside .resolution-panel", async () => {
+  type FakeNode = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    type: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    href: string;
+    open?: boolean;
+    scrollTop: number;
+    isConnected: boolean;
+    parentNode: FakeNode | null;
+    children: (FakeNode | string)[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    append: (...items: (FakeNode | string | null | undefined)[]) => void;
+    replaceChildren: (...items: (FakeNode | string | null | undefined)[]) => void;
+    setAttribute: (name: string, value: string) => void;
+    getAttribute: (name: string) => string | null;
+    querySelector: (selector: string) => FakeNode | null;
+    querySelectorAll: (selector: string) => FakeNode[];
+    closest: (selector: string) => FakeNode | null;
+    addEventListener: () => void;
+    close: () => void;
+  };
+  const walk = (root: FakeNode): FakeNode[] => {
+    const out: FakeNode[] = [root];
+    for (const child of root.children) {
+      if (child && typeof child === "object") out.push(...walk(child));
+    }
+    return out;
+  };
+  const textOf = (node: FakeNode): string =>
+    node.textContent +
+    node.children.map((child) => (typeof child === "string" ? child : textOf(child))).join("");
+  const matchesClass = (node: FakeNode, cls: string) => node.className.split(/\s+/).includes(cls);
+  const makeNode = (tag: string, className = ""): FakeNode => {
+    const node: FakeNode = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: "",
+      type: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      href: "",
+      scrollTop: 0,
+      isConnected: true,
+      parentNode: null,
+      children: [],
+      attrs: new Map(),
+      append(...items) {
+        for (const item of items) {
+          if (item === null || item === undefined) continue;
+          if (typeof item === "object") item.parentNode = node;
+          node.children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        for (const child of node.children) {
+          if (child && typeof child === "object") child.parentNode = null;
+        }
+        node.children = [];
+        node.append(...items);
+      },
+      setAttribute(name, value) {
+        node.attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return node.attrs.get(name) ?? null;
+      },
+      querySelector(selector) {
+        if (selector.startsWith(".")) {
+          const cls = selector.slice(1);
+          return walk(node).find((n) => n !== node && matchesClass(n, cls)) ?? null;
+        }
+        return null;
+      },
+      querySelectorAll(selector) {
+        const tags = new Set(selector.split(",").map((s) => s.trim().toUpperCase()));
+        return walk(node).filter((n) => n !== node && tags.has(n.tagName));
+      },
+      closest(selector) {
+        if (!selector.startsWith(".")) return null;
+        const cls = selector.slice(1);
+        let cur: FakeNode | null = node;
+        while (cur) {
+          if (matchesClass(cur, cls)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      addEventListener() {},
+      close() {
+        node.open = false;
+      },
+    };
+    return node;
+  };
+  const el = (tag: string, className = "", ...kids: (FakeNode | string)[]) => {
+    const node = makeNode(tag, className);
+    if (kids.length === 1 && typeof kids[0] === "string") node.textContent = kids[0];
+    else node.append(...kids);
+    return node;
+  };
+  const div = (className = "", ...kids: (FakeNode | string)[]) => el("div", className, ...kids);
+  const span = (className = "", ...kids: (FakeNode | string)[]) => el("span", className, ...kids);
+  const button = (
+    className: string,
+    title: string,
+    onclick: () => void,
+    ...kids: (FakeNode | string)[]
+  ) => {
+    const node = el("button", className, ...kids);
+    node.setAttribute("title", title);
+    node.onclick = onclick;
+    return node;
+  };
+
+  const detail = makeNode("dialog");
+  detail.open = true;
+  const detailContent = makeNode("div");
+  const dialogBody = makeNode("div", "dialog-body");
+  detailContent.append(dialogBody);
+  detail.append(detailContent);
+
+  const { conflictDialog } = new Function(
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "icon",
+    "link",
+    "fields",
+    "reviewModels",
+    "createModalMutation",
+    "postForm",
+    "displayList",
+    "githubRepo",
+    "showDetail",
+    "refresh",
+    "wirePrDialogTrigger",
+    `${uiText("conflicts.js")}
+    return { conflictDialog };`,
+  )(
+    (id: string) => (id === "detail" ? detail : null),
+    el,
+    div,
+    span,
+    button,
+    (name: string) => el("svg", `icon icon-${name}`),
+    (repo: string, num: number, label: string) => el("a", "", `${repo}#${num} ${label}`),
+    (...entries: [string, string][]) =>
+      el("dl", "fields", ...entries.map(([k, v]) => el("dd", "", `${k}:${v}`))),
+    { opus: "Claude Opus", gpt: "GPT-5.4" },
+    () => ({
+      feedback: div("modal-feedback"),
+      setIdle() {},
+      setSubmitting() {},
+      setStale() {},
+      setError() {},
+    }),
+    async () => ({
+      reloaded: false,
+      stale: false,
+      data: {
+        result: "proposed",
+        id: "prop-1",
+        model: "Claude Opus",
+        branch: "feature/long-conflict",
+        base: "bbbbbbb1234567890",
+        blocks: Array.from({ length: 6 }, (_, i) => ({
+          id: `H${i + 1}`,
+          path: `src/file-${i + 1}.ts`,
+          pr: `const prLine${i + 1} = true;`,
+          develop: `const devLine${i + 1} = false;`,
+          text: `const mergedLine${i + 1} = true;`,
+          before: "// before\n",
+          after: "\n// after",
+        })),
+      },
+    }),
+    () => {},
+    (repo: string) => repo,
+    (_title: string, ...content: FakeNode[]) => {
+      dialogBody.replaceChildren(...content);
+      dialogBody.scrollTop = 0;
+    },
+    () => {},
+    (btn: FakeNode) => btn,
+  );
+
+  const pr = {
+    repo: "stitch-orchestrator",
+    num: 42,
+    title: "Long conflict proposal",
+    sha: "a".repeat(40),
+    base: "develop",
+    conflictFix: {
+      result: "ready",
+      models: [{ family: "opus", provider: "Anthropic", available: true }],
+    },
+  };
+
+  conflictDialog(pr);
+
+  // Simulate user having scrolled down in .dialog-body (and stale scrollTop on #detail) before preview loads.
+  dialogBody.scrollTop = 420;
+  detail.scrollTop = 180;
+
+  const checkbox = walk(dialogBody).find((n) => n.tagName === "INPUT" && n.type === "checkbox");
+  const generateBtn = walk(dialogBody).find(
+    (n) => n.tagName === "BUTTON" && n.textContent === "Generar propuesta",
+  );
+  expect(checkbox).toBeTruthy();
+  expect(generateBtn).toBeTruthy();
+  checkbox!.checked = true;
+  checkbox!.onchange?.();
+  await generateBtn!.onclick?.();
+
+  expect(dialogBody.scrollTop).toBe(0);
+  expect(detail.scrollTop).toBe(180);
+  const actions = walk(dialogBody).find((n) => n.className.includes("dialog-actions"));
+  expect(actions).toBeTruthy();
+  expect(actions?.closest(".resolution-panel")).not.toBeNull();
+  const actionButtons = walk(actions!)
+    .filter((n) => n.tagName === "BUTTON")
+    .map((n) => textOf(n));
+  expect(actionButtons).toContain("Descartar propuesta");
+  expect(actionButtons).toContain("Aplicar al PR");
 });
