@@ -474,6 +474,25 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+.dialog-body .loop-form {
+  flex: 0 0 auto;
+  min-height: auto;
+  overflow: visible;
+}
+.dialog-body .loop-form .dialog-body {
+  flex: 0 0 auto;
+  min-height: auto;
+  overflow: visible;
+  padding: 0;
+}
+.dialog-body .loop-form .dialog-body:empty {
+  display: none;
+}
+.dialog-body .loop-form .loop-modal-footer {
+  margin-top: 20px;
+  padding: 16px 0 0;
+  background: transparent;
+}
 .loop-form .loop-error {
   margin: 0;
   color: var(--orange);

@@ -4481,6 +4481,15 @@ test("panel.css adopts a flex-column dialog shell with pinned header, scroll bod
   expect(selectorActionsRule?.[1]).toMatch(
     /background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/,
   );
+  const lowHeightBlock = css.match(/@media\s*\(max-height:\s*\d+px\)\s*\{([\s\S]*?)\n\}/);
+  expect(lowHeightBlock).not.toBeNull();
+  expect(lowHeightBlock?.[1]).toMatch(/dialog\s*\{[^}]*overflow-y:\s*auto;/s);
+  expect(lowHeightBlock?.[1]).toMatch(
+    /dialog \.dialog-body[\s\S]*?\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/s,
+  );
+  expect(lowHeightBlock?.[1]).toMatch(
+    /dialog \.dialog-body \.resolution-panel \.dialog-actions\s*\{[^}]*position:\s*static;/s,
+  );
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
 
@@ -11834,6 +11843,14 @@ test("loops.css docks .loop-modal-footer with .loop-error and .dialog-actions in
   expect(footerRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
   expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
   expect(css).toMatch(/\.loop-form \.loop-error:empty\s*\{[^}]*display:\s*none;/s);
+  expect(css).toMatch(
+    /\.dialog-body \.loop-form\s*\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/s,
+  );
+  expect(css).toMatch(/\.dialog-body \.loop-form \.dialog-body\s*\{[^}]*padding:\s*0;/s);
+  expect(css).toMatch(/\.dialog-body \.loop-form \.dialog-body:empty\s*\{[^}]*display:\s*none;/s);
+  expect(css).toMatch(
+    /\.dialog-body \.loop-form \.loop-modal-footer\s*\{[^}]*padding:\s*16px 0 0;[^}]*background:\s*transparent;/s,
+  );
 });
 
 test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups, history toggle, selection actions, checkboxes, and live refreshes", async () => {

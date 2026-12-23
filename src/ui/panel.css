@@ -3633,3 +3633,26 @@ dialog .selector-consent:has(input:disabled) {
     min-height: 44px;
   }
 }
+@media (max-height: 560px) {
+  dialog {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  dialog #detail-content,
+  dialog .dialog-form,
+  dialog .selector-panel,
+  dialog .selector-editor,
+  dialog .service-status,
+  dialog .review-controls,
+  dialog .loop-form,
+  dialog .dialog-body,
+  dialog .service-panel:not([hidden]),
+  dialog .service-panel:has(.review-controls):not([hidden]) {
+    flex: 0 0 auto;
+    min-height: auto;
+    overflow: visible;
+  }
+  dialog .dialog-body .resolution-panel .dialog-actions {
+    position: static;
+  }
+}
