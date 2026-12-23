@@ -36,3 +36,17 @@
 - [x] Diagnose the slow project and compare the worker with Claude's trigger limits.
 - [x] Test and implement independent session recovery, capacity accounting and queue progress.
 - [x] Verify the full suite and prepare the provenance, deployment and live session checks.
+
+## Subscription task selection
+
+- [x] Confirm the budget gates, repository bindings, and provider protocol.
+- [x] Extend the selection dispatcher, native cycle and dashboard with durable routine decisions.
+- [x] Test selection outcomes, limit enforcement, revalidation and restart recovery.
+- [x] Verify six prompts, run release checks and prepare the manual deployment and production checks.
+
+## Codex subscription fallback
+
+- [x] Inspect provider support, login, shared receipts and available private transport.
+- [x] Route only confirmed limits to Codex and bind decisions to one claim.
+- [x] Test the queue, eligibility checks, dashboard, signed-in CLI and offline paths.
+- [x] Verify release gates and prepare the service, deployment and live checks.
