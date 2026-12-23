@@ -410,8 +410,16 @@ function verdictLabel(batch, item) {
     if (item.reviewAction?.status === "sent") return span("verdict blue", "Solicitada");
   }
   if (batch?.scopeRepair) {
-    const [label, color, symbol, title] =
-      batch.state === "superseded" && batch.scopeRepair.published
+    const paused =
+      (active.includes(batch.state) || Boolean(batch.waitingOnPC)) && stopped(batch.repo);
+    const [label, color, symbol, title] = paused
+      ? [
+          "En pausa",
+          "orange",
+          "pause",
+          "Corrección de alcance en pausa hasta que se reanude el proyecto.",
+        ]
+      : batch.state === "superseded" && batch.scopeRepair.published
         ? ["Corrección", "green", "check", "Corrección publicada en la rama del PR de origen."]
         : batch.state === "superseded"
           ? [
@@ -724,8 +732,11 @@ function progress(batch) {
   return { ci, merge };
 }
 function scopeRepairTrack(batch) {
-  const phase =
-    batch.state === "superseded" && batch.scopeRepair.published
+  const paused =
+    (active.includes(batch.state) || Boolean(batch.waitingOnPC)) && stopped(batch.repo);
+  const phase = paused
+    ? "stopped"
+    : batch.state === "superseded" && batch.scopeRepair.published
       ? "complete"
       : batch.state === "superseded"
         ? "replaced"
@@ -735,14 +746,14 @@ function scopeRepairTrack(batch) {
             ? "stopped"
             : "waiting";
   const caption =
-    phase === "complete"
-      ? "Publicada"
-      : phase === "replaced"
-        ? "Reemplazada"
-        : phase === "current"
-          ? "Publicando"
-          : batch.state === "hold"
-            ? "En pausa"
+    paused || batch.state === "hold"
+      ? "En pausa"
+      : phase === "complete"
+        ? "Publicada"
+        : phase === "replaced"
+          ? "Reemplazada"
+          : phase === "current"
+            ? "Publicando"
             : phase === "stopped"
               ? "Detenida"
               : "Pendiente";

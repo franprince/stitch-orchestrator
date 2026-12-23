@@ -1,7 +1,17 @@
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
+function isProjectPaused(b) {
+  return (
+    (active.includes(b.state) || Boolean(b.waitingOnPC)) &&
+    typeof stopped === "function" &&
+    stopped(b.repo)
+  );
+}
+
 function mapReason(b) {
   if (b.scopeRepair) {
+    if (isProjectPaused(b))
+      return "Corrección de alcance en pausa hasta que se reanude el proyecto.";
     if (b.state === "superseded" && b.scopeRepair.published)
       return "Corrección de alcance publicada por Opus en la rama del PR. Requiere revisión y CI desde cero.";
     if (b.state === "superseded")
@@ -62,6 +72,7 @@ function mapNode(kind, phase, name, symbol, caption) {
 
 function batchMap(b) {
   const repair = Boolean(b.scopeRepair);
+  const paused = isProjectPaused(b);
   const { ci, merge } = progress(b);
   const ciStatus = {
     current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
@@ -93,8 +104,9 @@ function batchMap(b) {
   const verdict = verdictKey(b);
   let nodes;
   if (repair) {
-    const repairPhase =
-      b.state === "superseded" && b.scopeRepair.published
+    const repairPhase = paused
+      ? "stopped"
+      : b.state === "superseded" && b.scopeRepair.published
         ? "complete"
         : b.state === "superseded"
           ? "replaced"
@@ -104,24 +116,24 @@ function batchMap(b) {
               ? "stopped"
               : "waiting";
     const repairDestination =
-      repairPhase === "complete"
-        ? "Publicada"
-        : repairPhase === "replaced"
-          ? "Reemplazada"
-          : repairPhase === "current"
-            ? "Publicando"
-            : b.state === "hold"
-              ? "En pausa"
+      paused || b.state === "hold"
+        ? "En pausa"
+        : repairPhase === "complete"
+          ? "Publicada"
+          : repairPhase === "replaced"
+            ? "Reemplazada"
+            : repairPhase === "current"
+              ? "Publicando"
               : repairPhase === "stopped"
                 ? "Detenida"
                 : "Pendiente";
     const repairCaption =
-      b.state === "superseded" && b.scopeRepair.published
-        ? "Corrección"
-        : b.state === "superseded"
-          ? "Reemplazado"
-          : b.state === "hold"
-            ? "En pausa"
+      paused || b.state === "hold"
+        ? "En pausa"
+        : b.state === "superseded" && b.scopeRepair.published
+          ? "Corrección"
+          : b.state === "superseded"
+            ? "Reemplazado"
             : b.state === "waiting"
               ? "Detenido"
               : b.state === "awaiting" && b.scopeRepair.publishing
@@ -242,7 +254,7 @@ function batchMap(b) {
       : "PRs de origen, revisión, CI y destino",
   );
   const tone =
-    b.state === "hold" || (repair && b.state === "waiting")
+    b.state === "hold" || (repair && (paused || b.state === "waiting"))
       ? "paused"
       : repair && b.state === "superseded" && b.scopeRepair.published
         ? "done"

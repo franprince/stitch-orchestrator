@@ -16161,4 +16161,53 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   expect(standardDetailText).toContain("Integración");
   expect(standardDetailText).toContain("PR de integración");
   expect(standardDetailText).toContain("develop · squash");
+
+  // 7. Paused project (repo stopped or global "*" pause) keeps stage, map, and row coherent
+  for (const stoppedList of [[repo], ["*"]]) {
+    snapshot.stopped = stoppedList;
+    for (const pausedBatch of [activeRepair, alternativeRepair, publishingRepair]) {
+      expect(api.batchStage(pausedBatch)[0]).toBe("En pausa");
+      expect(api.batchStage(pausedBatch)[1]).toBe("orange");
+
+      const pausedMap = api.batchMap(pausedBatch);
+      const pausedMapText = textOf(pausedMap);
+      expect(pausedMap.className).toContain("paused");
+      expect(pausedMap.className).not.toContain("live");
+      expect(pausedMapText).toContain("En pausa");
+      expect(pausedMapText).toContain("en pausa hasta que se reanude el proyecto");
+      expect(pausedMapText).toContain(pausedBatch.scopeRepair!.branch!);
+      expect(pausedMapText).not.toContain("Pendiente");
+      expect(pausedMapText).not.toContain("PR + CI");
+      expect(pausedMapText).not.toContain("develop");
+      expect(pausedMapText).not.toContain("Sin integrar");
+      noPublishOrActive(pausedMapText);
+
+      const mapReview = findAll(pausedMap, (n) => n.className.includes("map-node review"));
+      expect(mapReview.length).toBe(1);
+      expect(mapReview[0].className).toContain("stopped");
+      expect(textOf(mapReview[0])).toContain("En pausa");
+
+      const mapDest = findAll(pausedMap, (n) => n.className.includes("map-node destination"));
+      expect(mapDest.length).toBe(1);
+      expect(mapDest[0].className).toContain("stopped");
+      expect(mapDest[0].className).not.toContain("current");
+      expect(textOf(mapDest[0])).toContain("En pausa");
+
+      const pausedRow = api.batchRow(pausedBatch);
+      const pausedRowText = textOf(pausedRow);
+      expect(pausedRowText).toContain("En pausa");
+      expect(pausedRowText).toContain(pausedBatch.scopeRepair!.branch!);
+      noPublishOrActive(pausedRowText);
+      const pausedRowDest = findAll(pausedRow, (n) => n.className.includes("node branch"));
+      expect(pausedRowDest.length).toBe(1);
+      expect(pausedRowDest[0].className).toContain("stopped");
+      expect(pausedRowDest[0].title).toBe("feat/filtro-nivel · En pausa");
+    }
+
+    // Terminal published repair stays published even when the project is paused
+    const pausedPublishedMap = api.batchMap(publishedRepair);
+    expect(pausedPublishedMap.className).toContain("done");
+    expect(textOf(pausedPublishedMap)).toContain("Publicada");
+  }
+  snapshot.stopped = [];
 });
