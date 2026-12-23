@@ -22,6 +22,7 @@ import {
 } from "./loop-automation";
 import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
+import { reviewSlots } from "./loop-effects";
 import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
@@ -1119,6 +1120,7 @@ export class Loops {
       if (last)
         projects.push(...projects.splice(0, projects.findIndex((p) => p.repo === last.repo) + 1));
       let reviews = 0;
+      let subscriptions = 0;
       const repos = projects.map((p) => p.repo);
       const rows = Map.groupBy(this.metrics.rowsForRepos(repos), (r) => r.repo);
       const history = Map.groupBy(this.batches?.(repos) ?? [], (b) => b.repo);
@@ -1140,9 +1142,14 @@ export class Loops {
         };
         if (!current()) return;
         try {
-          const claimReview = () => {
-            if (reviews >= 3) return false;
-            reviews++;
+          const claimReview = (subscription: boolean) => {
+            if (subscription) {
+              if (subscriptions >= reviewSlots.worker) return false;
+              subscriptions++;
+            } else {
+              if (reviews >= 3) return false;
+              reviews++;
+            }
             this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
             return true;
           };

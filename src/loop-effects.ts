@@ -7,6 +7,8 @@ import { isRejected } from "./routine";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
+export const reviewSlots = { project: 4, worker: 12 };
+const hour = 3600_000;
 export type Receipt = {
   state: "sent" | "unknown" | "retry";
   result: string | null;
@@ -24,7 +26,8 @@ export class LoopEffects {
     db.run(`CREATE TABLE IF NOT EXISTS loop_effects(
       id TEXT PRIMARY KEY,repo TEXT NOT NULL,kind TEXT NOT NULL,subject TEXT NOT NULL,
       created INTEGER NOT NULL,attempts INTEGER NOT NULL,state TEXT NOT NULL,result TEXT
-    );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created)`);
+    );CREATE INDEX IF NOT EXISTS loop_effects_subject ON loop_effects(repo,kind,subject,created);
+    CREATE INDEX IF NOT EXISTS loop_effects_kind_created ON loop_effects(kind,created)`);
   }
   receipt(repo: string, kind: string, subject: string, revision: string) {
     return this.db
@@ -38,16 +41,53 @@ export class LoopEffects {
       )
       .get(repo, kind, subject);
   }
-  pendingReview(repo: string) {
+  recentReviews(repo: string) {
     return this.db
-      .query<{ pr: number; sha: string }, [string, number]>(
-        `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha FROM (
-        SELECT result,state FROM loop_effects
-        WHERE repo=? AND kind='routine-review' AND created>?
-        ORDER BY created DESC,rowid DESC LIMIT 1
-      ) WHERE state='sent' AND json_extract(result,'$.vote') IS NULL`,
+      .query<
+        { pr: number; sha: string; id: string; created: number; pending: number },
+        [string, number]
+      >(
+        `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha,
+          json_extract(result,'$.id') id, created,
+          (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
+        FROM loop_effects e
+        WHERE repo=? AND kind='routine-review' AND created>? AND state='sent'
+          AND e.rowid=(SELECT rowid FROM loop_effects
+            WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
+            ORDER BY created DESC,rowid DESC LIMIT 1)
+        ORDER BY created,rowid`,
       )
-      .get(repo, Date.now() - 3600000);
+      .all(repo, Date.now() - hour);
+  }
+
+  // Count unconfirmed claims as occupied. Read and reserve under the same
+  // SQLite write lock, including while a previous worker is draining.
+  private reviewDelay(repo: string, subject: string, now: number) {
+    const counts = this.db
+      .query<
+        { total: number; local: number; busy: number; active: number },
+        [string, string, number]
+      >(
+        `WITH recent AS (
+        SELECT repo,kind='routine-review' AND subject!=?2 AND
+          e.rowid=(SELECT rowid FROM loop_effects
+            WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
+            ORDER BY created DESC,rowid DESC LIMIT 1)
+          AND (state='unknown' OR
+          (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL)) running
+        FROM loop_effects e
+        WHERE kind IN ('routine-review','routine-scope','routine-opinion')
+          AND state IN ('sent','unknown') AND created>?3
+      ) SELECT count(*) total,count(*) FILTER (WHERE repo=?1) local,
+        count(*) FILTER (WHERE running) busy,
+        count(*) FILTER (WHERE running AND repo=?1) active FROM recent`,
+      )
+      .get(repo, subject, now - hour)!;
+    // Claude enforces these hourly trigger limits across all clients.
+    if (counts.total >= 100 || counts.local >= 30)
+      return "Se espera la renovación del cupo horario de rutinas de Claude.";
+    if (counts.busy >= reviewSlots.worker || counts.active >= reviewSlots.project)
+      return "Se espera un turno de revisión con Claude.";
   }
 
   // Pin the first verified answer. A mutable result ref must never replace it.
@@ -83,12 +123,23 @@ export class LoopEffects {
     const prior = read.get(id);
     if (prior && (prior.state !== "retry" || now < prior.created + delay(prior.attempts)))
       return prior;
-    const claimed = this.db.run(
-      `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'unknown',NULL)
+    const claim = () =>
+      this.db.run(
+        `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'unknown',NULL)
       ON CONFLICT(id) DO UPDATE SET state='unknown',attempts=attempts+1,created=excluded.created
       WHERE state='retry' AND created=?`,
-      [id, repo, kind, subject, now, prior?.created ?? -1],
-    );
+        [id, repo, kind, subject, now, prior?.created ?? -1],
+      );
+    const claimed =
+      kind === "routine-review"
+        ? this.db
+            .transaction(() => {
+              const note = this.reviewDelay(repo, subject, now);
+              return note ? { note } : claim();
+            })
+            .immediate()
+        : claim();
+    if ("note" in claimed) return { state: "deferred" as const, result: null, note: claimed.note };
     if (claimed.changes) {
       try {
         const result = await run();

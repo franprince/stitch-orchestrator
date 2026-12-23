@@ -48,6 +48,7 @@ export type ReviewResult = {
   note: string;
   path?: string;
   pending?: boolean;
+  queued?: boolean;
   revision?: string;
   base?: string;
 };
@@ -266,18 +267,26 @@ export class LoopReview {
     let vote: Verdict | undefined;
     let routineProof: { patch: string; opinion?: string } | undefined;
     if (routine) {
+      // Stitch edits its completion summary as work progresses. Claude
+      // never receives that prose. Retain the task identity, requirements,
+      // findings and both revisions, including the full concurrent diff.
+      const stable = { ...assessment, task: { ...task, summary: undefined } };
       const result = await routineReview(this.effects, api, env, this.config.request ?? fetch, {
         repo,
         item,
         base,
         purpose: "review",
-        evidence: fingerprint(board.workspace, input, t.assessment),
+        evidence: fingerprint(board.workspace, JSON.stringify(stable), t.assessment),
+        legacyEvidence:
+          task.summary === undefined
+            ? undefined
+            : fingerprint(board.workspace, input, t.assessment),
         proof: {
           patch: sha256,
           // Only a hold can survive a new base with identical evidence.
           // Keep the head, full proposal, concurrent patches and findings.
           hold: fingerprint(board.workspace, t.assessment, {
-            ...assessment,
+            ...stable,
             change: { ...assessment.change, base_sha: undefined },
           }),
           ...(feedback.verdict === "uncertain" &&
@@ -291,7 +300,8 @@ export class LoopReview {
           ...(repairOnly && { repairOnly }),
         },
       });
-      if (!result.vote) return { ...hold(result.note), pending: result.pending };
+      if (!result.vote)
+        return { ...hold(result.note), pending: result.pending, queued: result.queued };
       vote = result.vote;
       routineProof = result.proof;
     } else vote = await this.opinion(repo, subject, input, item.paths, current);

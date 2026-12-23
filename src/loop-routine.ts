@@ -50,6 +50,7 @@ type Review = {
   item: Pick<Item, "pr" | "head_sha" | "paths">;
   base: string;
   evidence: string;
+  legacyEvidence?: string;
   proof?: { patch: string; opinion?: string; hold: string };
   context?: {
     title: string;
@@ -65,13 +66,18 @@ export async function routineReview(
   api: API,
   env: Env,
   request: typeof fetch,
-  { repo, item, base, purpose, evidence, context, proof }: Review,
+  { repo, item, base, purpose, evidence, legacyEvidence, context, proof }: Review,
 ) {
   const config = credentials(repo, env);
   const subject = repo + "/" + item.pr;
   let revision = fingerprint(purpose, base, item.head_sha, evidence);
   const kind = "routine-" + purpose;
   if (purpose === "review" && proof?.hold) {
+    // Honor old reservations, even unconfirmed ones, on a rolling upgrade.
+    if (legacyEvidence && !effects.receipt(repo, kind, subject, revision)) {
+      const previous = fingerprint(purpose, base, item.head_sha, legacyEvidence);
+      if (effects.receipt(repo, kind, subject, previous)) revision = previous;
+    }
     // Revisit only a verified hold from the old prompt. Do not replay
     // approvals, repairs, in-flight work or an ambiguous trigger.
     const original = effects.receipt(repo, kind, subject, revision);
@@ -134,6 +140,7 @@ export async function routineReview(
       autonomous: true,
     });
   });
+  if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry")
     return { note: "Claude rechazó el envío. Se reintentará automáticamente." };
   if (receipt.state !== "sent" || !receipt.result)
@@ -143,6 +150,7 @@ export async function routineReview(
     session: string;
     started: number;
     vote?: unknown;
+    empty?: boolean;
     proof?: Review["proof"];
   } = JSON.parse(receipt.result);
   const reply = task.vote
@@ -158,6 +166,22 @@ export async function routineReview(
           ? "Esperando el resultado de la rutina de Claude."
           : "Resultado aún sin verificar. Se seguirá consultando sin duplicar la sesión.",
     };
+  if (purpose === "review" && !reply.body?.trim()) {
+    // A signed empty response has finished. Keep the original claim and
+    // poll it on normal rotation in case the session corrects its output.
+    if (!task.empty)
+      effects.confirm(
+        repo,
+        kind,
+        subject,
+        revision,
+        receipt.result,
+        JSON.stringify({ ...task, empty: true }),
+      );
+    return {
+      note: "Claude publicó una respuesta sin veredicto. Se comprobará la misma sesión sin duplicarla.",
+    };
+  }
   const vote = decision(reply.body, ["approve", "repair", "wait", "obsolete"] as const, item.paths);
   if (
     (vote.verdict === "obsolete" && (purpose !== "review" || !proof || !context)) ||

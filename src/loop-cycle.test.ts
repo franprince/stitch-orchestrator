@@ -1232,3 +1232,175 @@ test("an inspection cannot be approved by a routine, even with zero API credit",
   expect(s.events.slice(1)).toEqual(["fix t"]);
   expect(s.pr.merged).toBeFalse();
 });
+
+function parallelFixture(count: number) {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  const sessions = new Map<number, { id: string; branch: string }>();
+  const replies = new Map<number, string>();
+  const fired: number[] = [];
+  const inspected: number[] = [];
+  s.board.tasks = Array.from({ length: count }, (_, i) => ({
+    ...s.task,
+    id: "task-" + (8 + i),
+    pr: 8 + i,
+    assessment: "a" + i,
+  }));
+  for (const t of s.board.tasks.slice(1))
+    s.db.run(
+      "INSERT INTO metrics SELECT repo,?,json_set(data,'$.num',?) FROM metrics WHERE num=8",
+      [t.pr!, t.pr!],
+    );
+  s.google.readTask = async (_r, _b, key) =>
+    structuredClone(s.board.tasks.find((t) => t.id === key)!);
+  s.cycle.request = (async (_url: string, init: RequestInit) => {
+    const payload = JSON.parse(JSON.parse(String(init.body)).text);
+    sessions.set(payload.pr, payload);
+    fired.push(payload.pr);
+    return Response.json({ claude_code_session_id: "cse_verified" + payload.pr });
+  }) as typeof fetch;
+  s.cycle.client = (_repo, num) => async (path, method, data) => {
+    const session = sessions.get(num);
+    const commit = num.toString(16).padStart(40, "0");
+    if (path === "git/matching-refs/heads/" + session?.branch)
+      return replies.has(num)
+        ? [{ ref: "refs/heads/" + session!.branch, object: { type: "commit", sha: commit } }]
+        : [];
+    if (path === "commits/" + commit)
+      return {
+        sha: commit,
+        parents: [{ sha: base }],
+        files: [],
+        stats: { total: 0 },
+        commit: {
+          message: [
+            "Stitch-Review: " + session!.id + " " + num + " " + head,
+            replies.get(num),
+            "",
+            "Claude-Session: https://claude.ai/code/session_verified" + num,
+          ].join("\n"),
+        },
+      };
+    if (path === "pulls/" + num && !method) {
+      inspected.push(num);
+      return { ...s.pr, number: num };
+    }
+    return s.api(path.replace("pulls/" + num + "/", "pulls/8/"), method, data);
+  };
+  return { ...s, fired, replies, inspected };
+}
+
+test("parallel routine reviews survive a restart and finish out of order while a missing result leaves its siblings free", async () => {
+  const s = parallelFixture(6);
+  await s.loops.tick();
+  expect(s.fired).toEqual([8, 9, 10, 11]);
+  for (const n of s.fired) expect(s.loops.pendingReview(repo, n, head)).toBe("running");
+  s.inspected.length = 0;
+  const loop = s.boot();
+  await loop.tick();
+  expect(s.fired).toHaveLength(4);
+  expect(s.inspected).toEqual([]);
+  s.replies.set(
+    10,
+    JSON.stringify({ verdict: "repair", path: "src/calc.ts", reason: "Corregí el cálculo." }),
+  );
+  s.replies.set(11, JSON.stringify({ verdict: "approve", path: "", reason: "Conforme." }));
+  await loop.tick();
+  expect(loop.allowsReview(repo, 11, head, base)).toBeTrue();
+  expect(loop.allowsReview(repo, 8, head, base)).toBeFalse();
+  expect(s.events).toEqual(["fix task-10"]);
+  await s.boot().tick();
+  expect(s.fired).toEqual([8, 9, 10, 11, 12, 13]);
+  expect(s.events).toEqual(["fix task-10"]);
+  expect(loop.capacity().credit.used).toBe(0);
+});
+
+test("a correlated empty result never earns approval or a second fire and frees a slot", async () => {
+  const s = parallelFixture(5);
+  await s.loops.tick();
+  s.replies.set(8, "");
+  const loop = s.boot();
+  await loop.tick();
+  expect(loop.pendingReview(repo, 8, head)).toEqual({
+    reason: expect.stringContaining("veredicto"),
+  });
+  await s.boot().tick();
+  expect(s.fired).toEqual([8, 9, 10, 11, 12]);
+  expect(s.events).toEqual([]);
+  expect(loop.allowsReview(repo, 8, head, base)).toBeFalse();
+});
+
+test("completion prose cannot cause a second fire but material findings can", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  s.task.outcome = "Resumen inicial";
+  await s.loops.tick();
+  s.sign("verified");
+  s.task.outcome = "Actualizado";
+  s.task.updated++;
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.task.outcome = "Reformulado";
+  const loop = s.boot();
+  await loop.tick();
+  expect(loop.allowsReview(repo, 8, head, base)).toBeTrue();
+  expect(s.events).toHaveLength(1);
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','FINDINGS')");
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+});
+
+test("hourly limits defer new claims and still allow collection and reuse of existing answers", async () => {
+  for (const local of [true, false]) {
+    const s = reviewFixture();
+    s.cycle.batches = [repo];
+    await s.loops.tick();
+    const insert = s.db.prepare(
+      "INSERT INTO loop_effects VALUES(?,?,'routine-scope',?,?,1,'sent',?)",
+    );
+    for (let i = 1; i < (local ? 30 : 100); i++)
+      insert.run("claim" + i, local ? repo : "elsewhere", "subject" + i, Date.now(), "{}");
+    s.sign("verified");
+    const loop = s.boot();
+    await loop.tick();
+    expect(loop.allowsReview(repo, 8, head, base)).toBeTrue();
+    s.pr.base.sha = "d".repeat(40);
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+    s.db.run("UPDATE loop_effects SET created=created-3601000");
+    await s.boot().tick();
+    expect(s.events).toHaveLength(2);
+  }
+});
+
+test("subscription review claims share capacity across repositories and restarts, independent of direct credit", async () => {
+  const s = reviewFixture();
+  const send = (r: string, pr: number) =>
+    routineReview(
+      new LoopEffects(s.db),
+      async () => [],
+      {
+        [r.toUpperCase() + "_LOOP_REVIEW_ROUTINE_ID"]: "trig_" + r,
+        [r.toUpperCase() + "_LOOP_REVIEW_ROUTINE_TOKEN"]: "test",
+      },
+      s.cycle.request!,
+      {
+        repo: r,
+        purpose: "review",
+        item: { pr, head_sha: head, paths: ["src/calc.ts"] },
+        base,
+        evidence: "e",
+      },
+    );
+  await Promise.all(
+    ["first", "second", "third", "fourth"].flatMap((r) => [1, 2, 3, 4, 5].map((n) => send(r, n))),
+  );
+  expect(s.events).toHaveLength(12);
+  expect(s.events.filter((x) => x.includes("trig_first"))).toHaveLength(4);
+  expect(s.events.filter((x) => x.includes("trig_fourth"))).toHaveLength(0);
+  s.db.run("UPDATE loop_effects SET created=created-3601000");
+  await send("fourth", 1);
+  await send("fourth", 1);
+  expect(s.events).toHaveLength(13);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});

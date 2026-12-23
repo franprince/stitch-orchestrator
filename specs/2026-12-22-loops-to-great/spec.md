@@ -67,3 +67,11 @@ Fran requested unattended decisions, fixes and closure for the configured routin
 18. Deploy the change after testing and check the installed routine instructions, provider accounting and actual decisions. Do not change account permissions or enable parallel repair agents.
 
 19. Live verification found that a task under repair disappeared from the automatic queue as soon as Stitch marked it active. Show verified active work and eligible failed tasks under their current processing status. Keep merge admission restricted to completed tasks with fresh approval.
+
+## Parallel subscription reviews
+
+Fran asked to use more subscription concurrency without duplicate assessments. Production selected one review per project and three per poll. An empty result on Bookmark Save #46 monopolized the project. Existing authorization covers the worker, tested PR, merge and checked deployment.
+
+20. Allow up to four simultaneous full subscription reviews per repository and twelve across the worker. Count recent reservations across restarts. Respect the provider's hourly trigger limits, preserve existing direct API limits and keep integration and writes serialized within a repository.
+21. Resume all matching sessions, including out-of-order completion. Maintain a separate dashboard status for each PR. A missing or invalid reply must never authorize action or cause a repeated fire. Preserve exact evidence, head, base, task and role checks. A changed target or material finding still requires a fresh decision.
+22. Test saturated and partially stalled queues, restarts, independent completions and spending. Check live distinct sessions, receipts, merges and key usage after deployment.
