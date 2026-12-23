@@ -74,6 +74,55 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("private deployment cards refresh independently and never grant release access", async () => {
+  const bookmark = "bookmark-save";
+  const { panel, send, login } = setupWithLoops([ownRepo, bookmark]);
+  const createdAt = new Date(Date.now() - 3600000).toISOString();
+  let status = "running",
+    age = 0,
+    reads = 0;
+  panel.deploymentSource = () => {
+    reads++;
+    return JSON.stringify({
+      observedAt: Date.now() - age,
+      apps: [ownRepo, bookmark, repo].map((name) => ({
+        repo: name,
+        automatic: name === bookmark,
+        branch: "develop",
+        status,
+        createdAt,
+        logs: "private-log-content",
+      })),
+    });
+  };
+  expect((await send("/data")).status).toBe(401);
+  expect(reads).toBe(0);
+  await login();
+  const first = await send("/data");
+  const initial = await first.json();
+  expect(Object.keys(initial.deployments)).toEqual([ownRepo, bookmark]);
+  expect(initial.deployments[ownRepo].automatic).toBeFalse();
+  expect(initial.deployments[bookmark].automatic).toBeTrue();
+  expect(initial.publish).toEqual([repo]);
+  expect(JSON.stringify(initial)).not.toContain("private-log-content");
+  const refresh = (res: Response) =>
+    send("/data", undefined, origin, { "if-none-match": res.headers.get("etag")! });
+  expect((await refresh(first)).status).toBe(304);
+  status = "error";
+  const latest = await refresh(first);
+  expect(latest.status).toBe(200);
+  expect((await latest.json()).deployments[bookmark].status).toBe("error");
+  age = 181000;
+  const stale = await refresh(latest);
+  expect(stale.status).toBe(200);
+  expect((await stale.json()).deployments[ownRepo].staleSince).toBeNumber();
+  for (const target of [ownRepo, bookmark]) {
+    const { csrf } = await (await send("/data")).json();
+    expect((await send("/release", { csrf, repo: target, confirm: target })).status).toBe(400);
+  }
+  expect(panel.releases.list()).toHaveLength(0);
+});
+
 test("private data and manual releases require authentication, same origin and CSRF", async () => {
   const { panel, send, login } = setup();
   expect(await (await send("")).text()).not.toContain(repo);
@@ -369,6 +418,7 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(values("target")).toEqual([repo]);
   expect(get("projects").children).toHaveLength(3);
   expect(String(get("projects"))).toContain(ownRepo);
+  expect(String(get("projects"))).toContain("Releases desactivadas");
   get("repo").value = ownRepo;
   get("repo").onchange();
   expect(values("repo")).toEqual(choices);
@@ -376,8 +426,36 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(get("publication").hidden).toBeFalse();
   expect(get("projects").children).toHaveLength(1);
   expect(String(get("projects"))).toContain(ownRepo);
-  expect(String(get("projects"))).toContain("Releases desactivadas");
+  expect(String(get("projects"))).toContain("Sin información de Dokploy");
+  expect(String(get("projects"))).not.toContain("Releases desactivadas");
   expect(get("new").disabled).toBeTrue();
+});
+
+test("Releases renders each direct deployment, including failed, running and stale attempts", async () => {
+  const { login, send, panel } = setupWithLoops([ownRepo, "bookmark-save"]);
+  await login();
+  const createdAt = new Date(Date.now() - 600000).toISOString();
+  let observedAt = Date.now(),
+    status = "running";
+  panel.deploymentSource = () =>
+    JSON.stringify({
+      observedAt,
+      apps: [
+        { repo: ownRepo, automatic: false, branch: "develop", status: "done", createdAt },
+        { repo: "bookmark-save", automatic: true, branch: "develop", status, createdAt },
+      ],
+    });
+  const projects = async () =>
+    renderReleases(await (await send("")).text())
+      .get("projects")
+      .children.map(String);
+  const cards = await projects();
+  expect(cards.at(-2)).toMatch(/stitch-orchestrator.*Despliegue manual.*Desplegado.*develop.*ART/);
+  expect(cards.at(-1)).toMatch(/bookmark-save.*Despliegue automático.*En curso.*develop.*ART/);
+  status = "error";
+  expect((await projects()).at(-1)).toContain("Fallido");
+  observedAt -= 200000;
+  expect((await projects()).at(-2)).toMatch(/Sin actualizar.*Último estado conocido.*Desplegado/);
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {

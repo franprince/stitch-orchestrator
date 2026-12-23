@@ -1,0 +1,16 @@
+[Unit]
+Description=Collect Stitch and Bookmark Save production deployment status
+After=docker.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/stitch-deployments.conf
+ExecStart=/bin/sh /usr/local/libexec/stitch-deployments
+TimeoutStartSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

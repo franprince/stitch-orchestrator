@@ -3598,6 +3598,26 @@ dialog .selector-consent:has(input:disabled) {
   border: none;
   border-radius: 0;
 }
+.deployment-card .release-row {
+  flex-wrap: wrap;
+}
+.deployment-meta,
+.deployment-note {
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  gap: 7px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.deployment-meta .icon {
+  width: 15px;
+  height: 15px;
+}
+.deployment-meta time {
+  margin-left: auto;
+}
 .policy-edit {
   border: 0;
   border-top: 1px solid var(--line);
