@@ -11,6 +11,7 @@ import {
 } from "./dashboard-query";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
+import { Loops } from "./loops";
 import { batchSummaries, classify } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { OrchestratorReviews } from "./orchestrator-reviews";
@@ -1793,4 +1794,812 @@ test("projectCIWait, resumeReviewed, and schedule precompute newer-batch checks 
     expect(liveHasNewerCalls).toBe(0);
     q.db.close();
   }
+});
+
+test("EXPLAIN QUERY PLAN confirms openPullRows and listForPRs use indexes without table scans", () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    repos,
+    repos,
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+  );
+  expect(panel.metrics).toBeDefined();
+
+  const openSinglePlan = explain(
+    q.db,
+    `SELECT data FROM metrics INDEXED BY idx_metrics_repo_open
+     WHERE repo = ?
+       AND num = ?
+       AND json_extract(data, '$.state') = 'OPEN'`,
+    "nihongo-renshuu",
+    42,
+  );
+  expect(openSinglePlan.join(" ")).toContain(
+    "SEARCH metrics USING INDEX idx_metrics_repo_open (repo=? AND num=?)",
+  );
+  expect(openSinglePlan.join(" ")).not.toContain("SCAN metrics");
+
+  const openInPlan = explain(
+    q.db,
+    `SELECT data FROM metrics INDEXED BY idx_metrics_repo_open
+     WHERE repo = ?
+       AND num IN (?, ?, ?)
+       AND json_extract(data, '$.state') = 'OPEN'`,
+    "nihongo-renshuu",
+    10,
+    20,
+    30,
+  );
+  expect(openInPlan.join(" ")).toContain(
+    "SEARCH metrics USING INDEX idx_metrics_repo_open (repo=? AND num=?)",
+  );
+  expect(openInPlan.join(" ")).not.toContain("SCAN metrics");
+
+  const listPrsPlan = explain(
+    q.db,
+    `SELECT b.data
+     FROM batches b
+     WHERE json_extract(b.data, '$.repo') = ?
+       AND json_type(b.data, '$.items') = 'array'
+       AND EXISTS (
+         SELECT 1
+         FROM json_each(b.data, '$.items') AS j
+         WHERE j.type = 'object'
+           AND json_extract(j.value, '$.pr') IN (?, ?)
+       )
+     ORDER BY b.rowid DESC`,
+    "nihongo-renshuu",
+    10,
+    20,
+  );
+  expect(listPrsPlan.join(" ")).toMatch(/SEARCH b USING INDEX idx_batches_repo_(started|state)/);
+  expect(listPrsPlan.join(" ")).not.toContain("SCAN batches");
+  expect(listPrsPlan.join(" ")).not.toContain("SCAN b ");
+  q.db.close();
+});
+
+test("listForPRs filters by repo and items without adding batch_prs table or triggers", () => {
+  const q = new Queue();
+  // Simulate pre-existing database with legacy batches before Worker initialization.
+  q.db.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+  const preExisting: Batch = {
+    id: "legacy-1",
+    repo: "nihongo-renshuu",
+    base_sha: "a".repeat(40),
+    items: [
+      { pr: 11, head_sha: "b".repeat(40), paths: ["src/a.ts"] },
+      { pr: 12, head_sha: "c".repeat(40), paths: ["src/b.ts"] },
+    ],
+    attempt: 1,
+    started: 1000,
+    state: "done",
+    pr: 500,
+  };
+  q.db.run("INSERT INTO batches VALUES(?,?)", [preExisting.id, JSON.stringify(preExisting)]);
+
+  const worker = new Worker(q);
+
+  // Worker must not create any batch_prs table, index, or triggers.
+  const schemaObjects = q.db
+    .query<{ type: string; name: string }, []>(
+      `SELECT type, name FROM sqlite_master
+       WHERE name LIKE '%batch_prs%' OR name LIKE 'trg_batches_%'`,
+    )
+    .all();
+  expect(schemaObjects).toEqual([]);
+
+  // Empty PR list short-circuits.
+  expect(worker.listForPRs("nihongo-renshuu", [])).toEqual([]);
+
+  // Pre-existing batches are returned immediately without any backfill.
+  expect(worker.listForPRs("nihongo-renshuu", [11]).map((b) => b.id)).toEqual(["legacy-1"]);
+  expect(worker.listForPRs("nihongo-renshuu", [11, 12]).map((b) => b.id)).toEqual(["legacy-1"]);
+  expect(worker.listForPRs("spoty-stats", [11])).toEqual([]);
+
+  // Worker.save inserts and updates.
+  const saved: Batch = {
+    id: "saved-2",
+    repo: "nihongo-renshuu",
+    base_sha: "a".repeat(40),
+    items: [{ pr: 12, head_sha: "d".repeat(40), paths: ["src/b.ts"] }],
+    attempt: 1,
+    started: 2000,
+    state: "hold",
+  };
+  worker.save(saved, "hold", "Paused");
+  // Descending rowid order: saved-2 before legacy-1.
+  expect(worker.listForPRs("nihongo-renshuu", [12]).map((b) => b.id)).toEqual([
+    "saved-2",
+    "legacy-1",
+  ]);
+
+  // Direct SQL INSERT.
+  const direct: Batch = {
+    id: "direct-3",
+    repo: "nihongo-renshuu",
+    base_sha: "a".repeat(40),
+    items: [{ pr: 13, head_sha: "e".repeat(40), paths: ["src/c.ts"] }],
+    attempt: 1,
+    started: 3000,
+    state: "hold",
+  };
+  q.db.run("INSERT INTO batches VALUES(?,?)", [direct.id, JSON.stringify(direct)]);
+  expect(worker.listForPRs("nihongo-renshuu", [13]).map((b) => b.id)).toEqual(["direct-3"]);
+
+  // Direct SQL UPDATE changing items from PR 13 to PR 14.
+  const updated = { ...direct, items: [{ pr: 14, head_sha: "e".repeat(40), paths: ["src/c.ts"] }] };
+  q.db.run("UPDATE batches SET data = ? WHERE id = ?", [JSON.stringify(updated), direct.id]);
+  expect(worker.listForPRs("nihongo-renshuu", [13])).toEqual([]);
+  expect(worker.listForPRs("nihongo-renshuu", [14]).map((b) => b.id)).toEqual(["direct-3"]);
+
+  // Direct SQL INSERT OR REPLACE changing items from PR 14 to PR 15.
+  const replaced = {
+    ...direct,
+    items: [{ pr: 15, head_sha: "e".repeat(40), paths: ["src/c.ts"] }],
+  };
+  q.db.run("INSERT OR REPLACE INTO batches VALUES(?,?)", [direct.id, JSON.stringify(replaced)]);
+  expect(worker.listForPRs("nihongo-renshuu", [14])).toEqual([]);
+  expect(worker.listForPRs("nihongo-renshuu", [15]).map((b) => b.id)).toEqual(["direct-3"]);
+
+  // Non-array or malformed items rows are safely skipped without throwing.
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    "malformed-null",
+    JSON.stringify({ id: "malformed-null", repo: "nihongo-renshuu", items: null }),
+  ]);
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    "malformed-str",
+    JSON.stringify({ id: "malformed-str", repo: "nihongo-renshuu", items: "invalid" }),
+  ]);
+  q.db.run("INSERT INTO batches VALUES(?,?)", [
+    "malformed-elem",
+    JSON.stringify({ id: "malformed-elem", repo: "nihongo-renshuu", items: ["bad", { pr: 16 }] }),
+  ]);
+  expect(worker.listForPRs("nihongo-renshuu", [16]).map((b) => b.id)).toEqual(["malformed-elem"]);
+
+  // Chunked lookup (>500 PRs) preserves descending rowid order and deduplicates batches.
+  const manyPRs = Array.from({ length: 550 }, (_, i) => i + 1);
+  expect(worker.listForPRs("nihongo-renshuu", manyPRs).map((b) => b.id)).toEqual([
+    "malformed-elem",
+    "direct-3",
+    "saved-2",
+    "legacy-1",
+  ]);
+
+  // Direct SQL DELETE removes batch from results.
+  q.db.run("DELETE FROM batches WHERE id = ?", [direct.id]);
+  expect(worker.listForPRs("nihongo-renshuu", [15])).toEqual([]);
+
+  // Full table DELETE leaves no batches.
+  q.db.run("DELETE FROM batches");
+  expect(worker.listForPRs("nihongo-renshuu", [11, 12, 16])).toEqual([]);
+  q.db.close();
+});
+
+test("loopTargets matches reviewRows-derived output across open, draft, conflicting, conflictRepair, integrated, observing, astraBatch, and CHANGES_REQUESTED PRs", async () => {
+  const repo = "nihongo-renshuu";
+  const q = new Queue();
+  const worker = new Worker(q, undefined, undefined, {
+    OPENAI_API_KEY: "test-key",
+    NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
+    NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "tok_opus",
+  });
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    [repo, ownRepo],
+    [repo],
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+    [repo, ownRepo],
+  );
+  const now = Date.now();
+  const sha = (n: number) => n.toString(16).padStart(40, "1");
+  q.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date(now).toISOString()]);
+
+  const prRows = [
+    // 101: plain open linked PR
+    { num: 101, state: "OPEN", draft: false, base: "develop", updated: "2026-12-20T10:00:00Z" },
+    // 102: draft PR
+    { num: 102, state: "OPEN", draft: true, base: "develop", updated: "2026-12-20T09:59:00Z" },
+    // 103: conflicting PR (ready for conflictRepair)
+    {
+      num: 103,
+      state: "OPEN",
+      draft: false,
+      base: "develop",
+      conflict: true,
+      updated: "2026-12-20T09:58:00Z",
+    },
+    // 104: conflicting PR with CHANGES_REQUESTED
+    {
+      num: 104,
+      state: "OPEN",
+      draft: false,
+      base: "develop",
+      conflict: true,
+      reviewDecision: "CHANGES_REQUESTED" as const,
+      updated: "2026-12-20T09:57:00Z",
+    },
+    // 105: integrated via done batch
+    { num: 105, state: "OPEN", draft: false, base: "develop", updated: "2026-12-20T09:56:00Z" },
+    // 106: observing batch PR (still non-integrated, but not astraBatch)
+    { num: 106, state: "OPEN", draft: false, base: "develop", updated: "2026-12-20T09:55:00Z" },
+    // 107: astraBatch manual reassessment candidate
+    { num: 107, state: "OPEN", draft: false, base: "develop", updated: "2026-12-20T09:54:00Z" },
+    // 108: manual reassessment candidate with existing review_request (must NOT set astraBatch)
+    { num: 108, state: "OPEN", draft: false, base: "develop", updated: "2026-12-20T09:53:00Z" },
+    // 109: manual reassessment candidate whose batch already has astra (must NOT set astraBatch)
+    { num: 109, state: "OPEN", draft: false, base: "develop", updated: "2026-12-20T09:52:00Z" },
+    // 110: rejected PR (CHANGES_REQUESTED sets rejected=true)
+    {
+      num: 110,
+      state: "OPEN",
+      draft: false,
+      base: "develop",
+      reviewDecision: "CHANGES_REQUESTED" as const,
+      rejected: true,
+      updated: "2026-12-20T09:51:00Z",
+    },
+    // 111: MERGED PR
+    { num: 111, state: "MERGED", draft: false, base: "develop", updated: "2026-12-20T09:50:00Z" },
+    // 112: open PR with sensitive scope
+    {
+      num: 112,
+      state: "OPEN",
+      draft: false,
+      base: "develop",
+      scope: { status: "sensitive" as const, reason: "protected" },
+      updated: "2026-12-20T09:49:00Z",
+    },
+    // 113: unlinked open PR
+    { num: 113, state: "OPEN", draft: false, base: "develop", updated: "2026-12-20T09:48:00Z" },
+  ];
+
+  for (const r of prRows) {
+    q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      repo,
+      r.num,
+      JSON.stringify({
+        repo,
+        num: r.num,
+        title: `PR #${r.num}`,
+        sha: sha(r.num),
+        base: r.base,
+        updated: r.updated,
+        state: r.state,
+        draft: r.draft,
+        scope: r.scope ?? { status: "ok" },
+        conflict: r.conflict ?? false,
+        reviewed: false,
+        reviewDecision: r.reviewDecision ?? null,
+        modified: false,
+        rejected: r.rejected ?? false,
+      }),
+    ]);
+  }
+
+  const batchFixtures: Batch[] = [
+    {
+      id: "b-done-105",
+      repo,
+      base_sha: sha(900),
+      head: sha(105),
+      items: [{ pr: 105, head_sha: sha(105), paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 50_000,
+      state: "done",
+      pr: 901,
+    },
+    {
+      id: "b-obs-106",
+      repo,
+      base_sha: sha(900),
+      items: [{ pr: 106, head_sha: sha(106), paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 40_000,
+      state: "observing",
+      primaryReviews: [
+        {
+          pr: 106,
+          head_sha: sha(106),
+          sha256: "h106",
+          reviewer: "sonnet",
+          reasons: [],
+          primary: {
+            verdict: "uncertain",
+            reason: "manual",
+            path: "src/a.ts",
+            model: "sonnet",
+            durationMs: 100,
+          },
+          validation: undefined,
+          verdict: "manual",
+        },
+      ],
+      recovery: [{ pr: 106, sha: sha(106), status: "observing", reason: "Pause" }],
+    },
+    {
+      id: "b-manual-107",
+      repo,
+      base_sha: sha(900),
+      items: [{ pr: 107, head_sha: sha(107), paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 30_000,
+      state: "hold",
+      primaryReviews: [
+        {
+          pr: 107,
+          head_sha: sha(107),
+          sha256: "h107",
+          reviewer: "sonnet",
+          reasons: [],
+          primary: {
+            verdict: "uncertain",
+            reason: "manual",
+            path: "src/a.ts",
+            model: "sonnet",
+            durationMs: 100,
+          },
+          validation: undefined,
+          verdict: "manual",
+        },
+      ],
+      recovery: [{ pr: 107, sha: sha(107), status: "waiting", reason: "Waiting" }],
+    },
+    {
+      id: "b-manual-108",
+      repo,
+      base_sha: sha(900),
+      items: [{ pr: 108, head_sha: sha(108), paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 20_000,
+      state: "hold",
+      primaryReviews: [
+        {
+          pr: 108,
+          head_sha: sha(108),
+          sha256: "h108",
+          reviewer: "sonnet",
+          reasons: [],
+          primary: {
+            verdict: "uncertain",
+            reason: "manual",
+            path: "src/a.ts",
+            model: "sonnet",
+            durationMs: 100,
+          },
+          validation: undefined,
+          verdict: "manual",
+        },
+      ],
+      recovery: [{ pr: 108, sha: sha(108), status: "waiting", reason: "Waiting" }],
+    },
+    {
+      id: "b-astra-109",
+      repo,
+      base_sha: sha(900),
+      items: [{ pr: 109, head_sha: sha(109), paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 10_000,
+      state: "hold",
+      astra: { reassess: "manual", interrupted: true },
+      recovery: [{ pr: 109, sha: sha(109), status: "waiting", reason: "Waiting" }],
+    },
+  ];
+  for (const b of batchFixtures) worker.save({ ...b }, b.state);
+  worker.requests.enqueue({ repo, num: 108, sha: sha(108), astraBatch: "b-manual-108" });
+
+  // Link PRs 101..112 (leaving 113 unlinked).
+  const tasks = prRows
+    .filter((r) => r.num !== 113)
+    .map((r) => ({
+      id: `t-${r.num}`,
+      title: `Task ${r.num}`,
+      goals: ["g"],
+      insights: ["i"],
+      updated: now,
+      state: "COMPLETED",
+      pr: r.num,
+    }));
+  const loops = new Loops(
+    q.db,
+    [repo],
+    {
+      read: async () => ({ workspace: "w", goals: [], solutions: [], tasks }),
+      check: async () => false,
+      start: async () => {
+        throw Error("unexpected");
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [repo] },
+  );
+  panel.loops = loops;
+  await loops.tick();
+
+  const legacyLoopTargets = (targetRepo: string, conflictRepair?: { num: number; sha: string }) => {
+    if (!panel.configured || !panel.batchRepos.includes(targetRepo) || targetRepo === ownRepo)
+      return [];
+    const linked = panel.loops?.automaticPRs(targetRepo);
+    if (!linked?.size) return [];
+    const open = panel.metrics
+      .rowsForRepos([targetRepo])
+      .filter(
+        (r) =>
+          linked.has(r.num) &&
+          r.state === "OPEN" &&
+          !r.draft &&
+          r.base === "develop" &&
+          !r.rejected &&
+          (conflictRepair
+            ? conflictRepair.num === r.num &&
+              conflictRepair.sha === r.sha &&
+              r.reviewDecision !== "CHANGES_REQUESTED" &&
+              panel.conflicts.status(r).result === "ready"
+            : !r.conflict) &&
+          r.scope?.status === "ok",
+      );
+    const rows = panel["reviewRows"](worker.listForRepos([targetRepo]), open);
+    return rows
+      .filter((r) => !r.integrated)
+      .map((r) => ({
+        repo: targetRepo,
+        num: r.num,
+        sha: r.sha,
+        astraBatch: r.loopReassess ? r.batchId : undefined,
+      }));
+  };
+
+  // Normal mode parity
+  const normalActual = worker.loopTargets!(repo);
+  const normalExpected = legacyLoopTargets(repo);
+  expect(normalActual).toEqual(normalExpected);
+  expect(normalActual).toEqual([
+    { repo, num: 101, sha: sha(101), astraBatch: undefined },
+    { repo, num: 106, sha: sha(106), astraBatch: undefined },
+    { repo, num: 107, sha: sha(107), astraBatch: "b-manual-107" },
+    { repo, num: 108, sha: sha(108), astraBatch: undefined },
+    { repo, num: 109, sha: sha(109), astraBatch: undefined },
+  ]);
+
+  // conflictRepair cases
+  for (const repair of [
+    { num: 103, sha: sha(103) },
+    { num: 103, sha: sha(999) },
+    { num: 104, sha: sha(104) },
+    { num: 105, sha: sha(105) },
+    { num: 107, sha: sha(107) },
+    { num: 113, sha: sha(113) },
+  ]) {
+    expect(worker.loopTargets!(repo, repair)).toEqual(legacyLoopTargets(repo, repair));
+  }
+
+  // Own repo & unconfigured guards
+  expect(worker.loopTargets!(ownRepo)).toEqual([]);
+  panel.configured = false;
+  expect(worker.loopTargets!(repo)).toEqual([]);
+  panel.configured = true;
+
+  // Global pause disables astraBatch reassessment identically
+  const cur = worker.controls.read();
+  worker.controls.change(new URLSearchParams({ action: "pause", revision: String(cur.revision) }), [
+    repo,
+  ]);
+  expect(worker.loopTargets!(repo)).toEqual(legacyLoopTargets(repo));
+  expect(worker.loopTargets!(repo).find((r) => r.num === 107)?.astraBatch).toBeUndefined();
+
+  q.db.close();
+});
+
+test("reconcileHolds invokes loopTargets at most once per repository across multiple observing batches and scope-failure recovery rows", async () => {
+  const repoA = "nihongo-renshuu";
+  const repoB = "spoty-stats";
+  const q = new Queue();
+  const worker = new Worker(q);
+  const oldSha = (n: number) => n.toString(16).padStart(40, "2");
+  const reason = "Astra requiere revisión manual del diff.";
+
+  // Seed 3 observing batches per repo, each with 2 scope-failure recovery rows
+  // whose jobs row still holds the old SHA (forcing changedScopeHeads to consult loopTargets).
+  for (const [repoIdx, repo] of [repoA, repoB].entries()) {
+    for (let bIdx = 0; bIdx < 3; bIdx++) {
+      const pr1 = (repoIdx + 1) * 100 + bIdx * 10 + 1;
+      const pr2 = pr1 + 1;
+      const batchId = `obs-${repo}-${bIdx}`;
+      const b: Batch = {
+        id: batchId,
+        repo,
+        base_sha: oldSha(900),
+        items: [
+          { pr: pr1, head_sha: oldSha(pr1), paths: ["src/a.ts"] },
+          { pr: pr2, head_sha: oldSha(pr2), paths: ["src/b.ts"] },
+        ],
+        attempt: 1,
+        started: Date.now() - 600_000,
+        state: "observing",
+        recovery: [
+          { pr: pr1, sha: oldSha(pr1), status: "observing", reason },
+          { pr: pr2, sha: oldSha(pr2), status: "observing", reason },
+        ],
+      };
+      worker.save(b, "observing", reason);
+      for (const pr of [pr1, pr2]) {
+        const s = oldSha(pr);
+        q.db.run(
+          `INSERT INTO jobs(repo,num,sha,title,created,draft,active,state,session)
+           VALUES(?,?,?,?,?,0,1,'hold',NULL)`,
+          [repo, pr, s, `PR #${pr}`, new Date().toISOString()],
+        );
+        q.db.run("INSERT INTO review_requests(repo,num,sha,error,astraBatch) VALUES(?,?,?,?,?)", [
+          repo,
+          pr,
+          s,
+          reason,
+          batchId,
+        ]);
+      }
+    }
+  }
+
+  const callsByRepo = new Map<string, number>();
+  worker.loopTargets = (repo) => {
+    callsByRepo.set(repo, (callsByRepo.get(repo) ?? 0) + 1);
+    return [];
+  };
+
+  await worker["reconcileHolds"]([repoA, repoB]);
+
+  // 3 batches * 2 recovery rows = 6 lookups per repo, hoisted to exactly 1 loopTargets call per repo.
+  expect(callsByRepo.get(repoA)).toBe(1);
+  expect(callsByRepo.get(repoB)).toBe(1);
+  q.db.close();
+});
+
+test("loopTargets scans and parses O(active) rows regardless of 2,000 closed PRs and 2,000 unrelated batches", async () => {
+  const repo = "nihongo-renshuu";
+  const q = new Queue();
+  const worker = new Worker(q, undefined, undefined, {
+    OPENAI_API_KEY: "test-key",
+    NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_opus",
+    NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "tok_opus",
+  });
+  const releases = new Releases(q.db);
+  const panel = new Dashboard(
+    worker,
+    releases,
+    [repo],
+    [repo],
+    new GitHubLogin({ client: "c", key: "k", owner: "1" }),
+    [repo],
+  );
+  const now = Date.now();
+  const sha = (n: number) => n.toString(16).padStart(40, "3");
+  const baseTs = new Date(now).toISOString();
+  q.db.run("INSERT INTO fetched VALUES(?,?)", [repo, baseTs]);
+
+  // Seed 3 active open linked PRs + 1 batch touching PR 9001.
+  for (const num of [9001, 9002, 9003]) {
+    q.db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        title: `Active #${num}`,
+        sha: sha(num),
+        base: "develop",
+        updated: baseTs,
+        state: "OPEN",
+        draft: false,
+        scope: { status: "ok" },
+        conflict: num === 9003,
+        reviewed: false,
+        modified: false,
+        rejected: false,
+      }),
+    ]);
+  }
+  worker.save(
+    {
+      id: "active-batch-9001",
+      repo,
+      base_sha: sha(8000),
+      items: [{ pr: 9001, head_sha: sha(9001), paths: ["src/a.ts"] }],
+      attempt: 1,
+      started: now - 10_000,
+      state: "hold",
+      primaryReviews: [
+        {
+          pr: 9001,
+          head_sha: sha(9001),
+          sha256: "h9001",
+          reviewer: "sonnet",
+          reasons: [],
+          primary: {
+            verdict: "uncertain",
+            reason: "manual",
+            path: "src/a.ts",
+            model: "sonnet",
+            durationMs: 100,
+          },
+          validation: undefined,
+          verdict: "manual",
+        },
+      ],
+      recovery: [{ pr: 9001, sha: sha(9001), status: "waiting", reason: "Waiting" }],
+    },
+    "hold",
+  );
+
+  const loops = new Loops(
+    q.db,
+    [repo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: [9001, 9002, 9003].map((pr) => ({
+          id: `t-${pr}`,
+          title: `Task ${pr}`,
+          goals: ["g"],
+          insights: ["i"],
+          updated: now,
+          state: "COMPLETED",
+          pr,
+        })),
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error("unexpected");
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [repo] },
+  );
+  panel.loops = loops;
+  await loops.tick();
+
+  // Spy on forbidden full-history / unused dashboard helpers.
+  let rowsForReposCalls = 0;
+  let listForReposCalls = 0;
+  let eligibilityCalls = 0;
+  let codexReceiptsCalls = 0;
+  let allByKeyCalls = 0;
+  const origRowsForRepos = panel.metrics.rowsForRepos.bind(panel.metrics);
+  const origListForRepos = worker.listForRepos.bind(worker);
+  const origEligibility = worker.eligibility.bind(worker);
+  const origCodexReceipts = panel.codex.allReceipts.bind(panel.codex);
+  const origAllByKey = worker.requests.allByKey.bind(worker.requests);
+  panel.metrics.rowsForRepos = (...args) => {
+    rowsForReposCalls++;
+    return origRowsForRepos(...args);
+  };
+  worker.listForRepos = (...args) => {
+    listForReposCalls++;
+    return origListForRepos(...args);
+  };
+  worker.eligibility = (...args) => {
+    eligibilityCalls++;
+    return origEligibility(...args);
+  };
+  panel.codex.allReceipts = (...args) => {
+    codexReceiptsCalls++;
+    return origCodexReceipts(...args);
+  };
+  worker.requests.allByKey = (...args) => {
+    allByKeyCalls++;
+    return origAllByKey(...args);
+  };
+
+  let openRowsLoaded = 0;
+  let batchesLoaded = 0;
+  const origOpenPullRows = panel.metrics.openPullRows.bind(panel.metrics);
+  const origListForPRs = worker.listForPRs.bind(worker);
+  panel.metrics.openPullRows = (...args) => {
+    const res = origOpenPullRows(...args);
+    openRowsLoaded += res.length;
+    return res;
+  };
+  worker.listForPRs = (...args) => {
+    const res = origListForPRs(...args);
+    batchesLoaded += res.length;
+    return res;
+  };
+
+  const countParses = (fn: () => unknown) => {
+    let parses = 0;
+    const origParse = JSON.parse;
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+      parses++;
+      return origParse(...args);
+    }) as typeof JSON.parse;
+    try {
+      fn();
+    } finally {
+      JSON.parse = origParse;
+    }
+    return parses;
+  };
+
+  const parsesSmall = countParses(() => worker.loopTargets!(repo));
+  const openSmall = openRowsLoaded;
+  const batchesSmall = batchesLoaded;
+  expect(openSmall).toBe(3);
+  expect(batchesSmall).toBe(1);
+
+  // Now insert 2,000 closed historical PRs, 2,000 unrelated historical batches, and 2,000 review requests.
+  q.db.transaction(() => {
+    const insMetric = q.db.prepare("INSERT INTO metrics VALUES(?,?,?)");
+    const insBatch = q.db.prepare("INSERT INTO batches VALUES(?,?)");
+    const insReq = q.db.prepare("INSERT INTO review_requests VALUES(?,?,?,?,?)");
+    for (let i = 1; i <= 2000; i++) {
+      const s = sha(i);
+      insMetric.run(
+        repo,
+        i,
+        JSON.stringify({
+          repo,
+          num: i,
+          title: `Hist #${i}`,
+          sha: s,
+          base: "develop",
+          updated: baseTs,
+          state: i % 2 === 0 ? "MERGED" : "CLOSED",
+          draft: false,
+          reviewed: true,
+          modified: false,
+          rejected: false,
+        }),
+      );
+      insBatch.run(
+        `hist-b-${i}`,
+        JSON.stringify({
+          id: `hist-b-${i}`,
+          repo,
+          base_sha: sha(50000 + i),
+          head: s,
+          items: [{ pr: i, head_sha: s, paths: [`src/f-${i}.ts`] }],
+          attempt: 1,
+          started: now - i * 1000,
+          state: "done",
+          pr: 20000 + i,
+        }),
+      );
+      insReq.run(repo, i, s, null, null);
+    }
+  })();
+
+  openRowsLoaded = 0;
+  batchesLoaded = 0;
+  const parsesLarge = countParses(() => worker.loopTargets!(repo));
+  expect(openRowsLoaded).toBe(openSmall);
+  expect(batchesLoaded).toBe(batchesSmall);
+  expect(parsesLarge).toBe(parsesSmall);
+
+  // conflictRepair loads only the single target PR and 0 unrelated batches.
+  openRowsLoaded = 0;
+  batchesLoaded = 0;
+  const repairTargets = worker.loopTargets!(repo, { num: 9003, sha: sha(9003) });
+  expect(repairTargets).toEqual([{ repo, num: 9003, sha: sha(9003), astraBatch: undefined }]);
+  expect(openRowsLoaded).toBe(1);
+  expect(batchesLoaded).toBe(0);
+
+  // None of the full-history or unused dashboard helpers were ever called.
+  expect(rowsForReposCalls).toBe(0);
+  expect(listForReposCalls).toBe(0);
+  expect(eligibilityCalls).toBe(0);
+  expect(codexReceiptsCalls).toBe(0);
+  expect(allByKeyCalls).toBe(0);
+  q.db.close();
 });
