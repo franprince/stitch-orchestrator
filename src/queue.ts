@@ -67,16 +67,28 @@ export class Queue {
       CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
     `);
   }
-  replace(repo: Repo, rows: Pull[]) {
-    this.db.transaction(() => {
-      this.db.run("UPDATE jobs SET active=0 WHERE repo=?", [repo]);
-      const add = this.db.prepare(`INSERT INTO jobs(repo,num,sha,title,created,draft,active)
+  replace(repo: Repo, rows: Pull[], startedAt?: number): boolean {
+    const timestamp = startedAt !== undefined && Number.isFinite(startedAt) ? startedAt : undefined;
+    return this.db
+      .transaction(() => {
+        if (timestamp !== undefined) {
+          const existing = this.db
+            .query<{ synced: string }, [string]>("SELECT synced FROM syncs WHERE repo=?")
+            .get(repo);
+          const existingTime = existing ? Date.parse(existing.synced) : Number.NaN;
+          if (Number.isFinite(existingTime) && existingTime > timestamp) return false;
+        }
+        this.db.run("UPDATE jobs SET active=0 WHERE repo=?", [repo]);
+        const add = this.db.prepare(`INSERT INTO jobs(repo,num,sha,title,created,draft,active)
         VALUES(?,?,?,?,?,?,1) ON CONFLICT(repo,num,sha) DO UPDATE SET
         active=1,title=excluded.title,draft=excluded.draft`);
-      for (const p of rows)
-        add.run(repo, p.number, p.head.sha, p.title, p.created_at, Number(p.draft));
-      this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [repo, new Date().toISOString()]);
-    })();
+        for (const p of rows)
+          add.run(repo, p.number, p.head.sha, p.title, p.created_at, Number(p.draft));
+        const synced = new Date(timestamp ?? Date.now()).toISOString();
+        this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [repo, synced]);
+        return true;
+      })
+      .immediate();
   }
   fresh(repos: Repo[], maxAgeMs: number, now = Date.now()) {
     const rows = this.db
