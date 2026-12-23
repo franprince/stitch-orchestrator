@@ -539,7 +539,7 @@ export class Loops {
           const goals = [...new Set(options.flatMap((s) => s.goals))];
           const reason = inventory.stitchRetryAt
             ? "Stitch limitó los pedidos."
-            : !inventory.credit.remaining
+            : !inventory.credit.remaining && !inventory.credit.selectionUntil
               ? "Cupo de modelos agotado."
               : (this.cycle && !goals.length) ||
                   goals.some((id) => {
@@ -572,6 +572,10 @@ export class Loops {
             continue;
           }
           const plan = this.decisions!.plan(p.repo, board!, p.tasks, options, now);
+          if (!inventory.credit.remaining && plan.action !== "ask") {
+            for (const s of options) notes.set(s.key, plan.reason);
+            continue;
+          }
           if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan });
           const label = {
             start: "Inicio automático",
@@ -610,6 +614,7 @@ export class Loops {
   }
 
   viewVersion(now = Date.now()) {
+    const credit = this.budget.usage(now);
     const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
     const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
     const githubStamps = new Map<string, number>();
@@ -637,7 +642,8 @@ export class Loops {
       this.syncCycle,
       this.githubSyncing ? 1 : 0,
       githubRetryAt(),
-      this.budget.usage(now).used,
+      credit.used,
+      credit.selectionUntil ?? 0,
       this.retryAt(now),
       this.decisions?.retryCooldownKey(now) ?? "",
       repoState,
@@ -672,6 +678,20 @@ export class Loops {
         const snap = this.snapshot(isArchiveAction, now, github?.fresh);
         const { projects, revision } = snap;
         if (form.get("revision") !== String(revision)) return "stale";
+        if (action === "extra-selection" || action === "cancel-extra") {
+          if (form.get("confirm") !== action || form.getAll("confirm").length !== 1)
+            return "invalid";
+          const grant = action === "extra-selection";
+          if (grant === !!snap.credit.selectionUntil) return "stale";
+          if (
+            grant &&
+            (!snap.credit.limit || snap.credit.remaining || this.stopped("*") || !this.decisions)
+          )
+            return "stale";
+          this.saveLimit(snap.limit, revision);
+          if (grant) this.budget.allowOneSelection(now);
+          return "saved";
+        }
         if (isArchiveAction) {
           const keys = form.getAll("pick");
           if (
@@ -918,8 +938,24 @@ export class Loops {
       if (await this.submit(repo, board, item)) active++;
       if (this.boards.get(repo)!.error) break;
     }
-    const inventory = snap.pending.length ? this.snapshot() : snap;
+    let inventory = snap.pending.length ? this.snapshot() : snap;
     const revision = this.manualRevision;
+    // A backlog of reviews could otherwise take every newly freed slot.
+    // Alternate priority when the remaining credits fit in one review pass.
+    const selectFirst =
+      this.cycle &&
+      inventory.credit.remaining > 0 &&
+      inventory.credit.remaining <= 3 &&
+      inventory.active < inventory.limit &&
+      this.db
+        .query(
+          "SELECT 1 FROM (SELECT purpose FROM loop_model_calls ORDER BY id DESC LIMIT 1) WHERE purpose IN ('review','scope','repair')",
+        )
+        .get();
+    if (selectFirst) {
+      await this.automate(inventory);
+      inventory = this.snapshot();
+    }
     if (this.cycle && this.metrics && !this.retryAt()) {
       const github = this.githubFreshness(Date.now());
       const projects = inventory.projects.filter(
@@ -973,6 +1009,7 @@ export class Loops {
       });
     }
     if (
+      !selectFirst &&
       revision === this.manualRevision &&
       Object.values(snap.automation).some((mode) => mode.enabled)
     )
@@ -1049,13 +1086,16 @@ export class Loops {
         )
       )
         continue;
+      // A selection may spend the last model credit. Its verdict still
+      // authorizes this one action, subject to all live policy checks.
+      let evaluated = false;
       const current = () => {
         const at = Date.now();
         const github = this.githubFreshness(at);
         return (
           !snapshot.error &&
           !this.retryAt() &&
-          this.budget.usage().remaining > 0 &&
+          (evaluated || this.budget.canSelect()) &&
           !this.stopped(repo) &&
           this.canAutomate(repo) &&
           this.automation?.ready?.(repo) !== false &&
@@ -1096,6 +1136,7 @@ export class Loops {
         this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
         asked = true;
         await this.decisions!.ask(repo, plan.question);
+        evaluated = true;
         if (!current()) continue;
         const project = snap.projects.find((p) => p.repo === repo)!;
         plan = this.decisions!.plan(repo, board, project.tasks, plan.options);

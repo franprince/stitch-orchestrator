@@ -456,7 +456,7 @@ export class LoopDecisions {
   }
 
   async ask(repo: string, q: Question) {
-    if (!loopBudget(this.db).usage().remaining) return;
+    if (!loopBudget(this.db).canSelect()) return;
     if (
       !this.db.run(
         `INSERT INTO loop_decisions VALUES(?,?,?,?,NULL)
@@ -476,7 +476,7 @@ export class LoopDecisions {
         loopBudget(this.db).meter(
           this.config.request ?? fetch,
           repo,
-          q.strong ? "escalation" : "selection",
+          q.strong ? "selection-escalation" : "selection",
         ),
         q.strong,
         {
