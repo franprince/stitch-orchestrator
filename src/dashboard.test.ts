@@ -15516,9 +15516,7 @@ test("Loops read-only projects unlock detail modal, replace row controls, add si
   expect(text(roRowB)).toContain("Solo lectura");
   expect(text(roRowB)).not.toContain("Sugerida");
 
-  const titleBtn = nodes(roRowA).find(
-    (n) => n.tagName === "BUTTON" && n.className === "loop-name",
-  );
+  const titleBtn = nodes(roRowA).find((n) => n.tagName === "BUTTON" && n.className === "loop-name");
   const detailBtn = nodes(roRowA).find(
     (n) =>
       n.tagName === "BUTTON" &&
