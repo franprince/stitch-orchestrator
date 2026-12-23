@@ -207,7 +207,13 @@ En **Resumen → Mapa de lotes**, pulsá **Resolver** debajo de **Bloqueado**. S
 
 ## Releases de producción
 
-El worker consulta la hora de Buenos Aires en cada ciclo. Desde las 23:00 hasta antes de medianoche intenta encolar una release por día y repo, con identificador persistente nightly-AAAA-MM-DD. Sin cambios nuevos la omite. No duplica releases en curso ni reemplaza un PR de release abierto.
+En **Releases**, pulsá el horario debajo del proyecto para configurar la publicación. Solo se habilitan los proyectos de `RELEASE_REPOS`. Cada uno puede quedar en **Solo manual** o programarse por días y hora de Buenos Aires. Por defecto el worker busca cambios todos los días a las 23:00. La ventana dura una hora y mantiene la fecha local de inicio aunque cruce medianoche. Cada proyecto admite una solicitud programada por fecha y una sola release activa. Los horarios se guardan en SQLite y sobreviven al reinicio. Cambiar el horario no cancela una solicitud en curso.
+
+El tiempo máximo se configura entre 15 y 1440 minutos, con 180 por defecto. Las pausas no consumen ese tiempo. Para errores transitorios se admiten de 0 a 10 reintentos, con 4 por defecto. La espera inicial se configura entre 1 y 60 minutos y se duplica hasta 60. El worker respeta también la renovación del cupo REST de GitHub. Los límites se fijan al encolar la solicitud o al reintentar manualmente. El detalle muestra el error y el próximo intento.
+
+Si ya existe un PR, el worker verifica que sea el único de release en el repositorio y que coincida con su último candidato registrado. Si avanzó `develop`, comprueba el historial, la punta, la base, las revisiones y las notas originales antes de integrar el nuevo commit en la misma rama, sin forzar. Regenera las notas y exige una ejecución nueva del workflow sobre el PR, la base y la punta exactos. Los jobs omitidos o sin iniciar impiden el merge. Si cambió `main`, la rama fue modificada por fuera de Stitch o la actualización tiene conflictos, el worker se detiene. El respaldo de CI en la PC sigue reservado para integraciones a `develop`.
+
+**Reintentar release** retoma la última solicitud fallida o bloqueada. Tras un envío interrumpido el worker busca evidencia en GitHub antes de avanzar. Si no puede confirmar una escritura, conserva el bloqueo sin duplicarla. Después del merge, **Verificar producción** comprueba únicamente la publicación de ese commit.
 
 En la terminal del contenedor stitch-worker en Dokploy, dentro de /app, podés adelantar una release con una versión única.
 
@@ -216,11 +222,11 @@ bun run release nihongo-renshuu manual-20261217-1
 bun run status
 ```
 
-El comando agrega una solicitud a la misma SQLite que usa el proceso activo. Ejecutarlo en otro equipo no activa el worker remoto. No evita los checks. Para pausar publicaciones configurar RELEASE_REPOS vacío y redesplegar.
+El comando agrega una solicitud a la misma SQLite que usa el proceso activo. Ejecutarlo en otro equipo no activa el worker remoto. No evita los checks. Para detener también una solicitud en curso, pausá el proyecto. Para actualizar un PR verificado y comprobar el CI sin publicar en `main`, usá `bun src/service.ts refresh-release REPO NUMERO_DE_PR`. La solicitud no puede crear un PR ni hacer merge a producción.
 
 El worker crea release/VERSION desde el SHA de develop. Si hay commits exclusivos de main los incorpora en esa rama antes de abrir el PR contra main. Exige un workflow de PR de esa rama y SHA, jobs esperados exitosos, merge limpio, sin cambios solicitados ni movimiento de las ramas. Conserva la historia mediante merge commit. Esta política aplica al worker, no a terceros.
 
-Después del merge correlaciona el SHA con los workflows de main. Nihongo requiere CI, Release y un deployment Production exitoso de Vercel, incluyendo el commit de semantic-release si lo hay. Asaichi requiere Store checks y Post-deploy smoke. Los resultados aparecen en los logs de Dokploy y bun run status. A las tres horas del inicio pasa a blocked si no se confirmó. No hay rollback automático. Ante fallo inspeccionar el PR, los logs y el deploy antes de resolverlo. Spoty exige verify y Production health con la huella del build. Brave exige Koma tests y Publish Koma con el ZIP y su checksum.
+Después del merge correlaciona el SHA con los workflows de main. Nihongo requiere CI, Release y un deployment Production exitoso de Vercel, incluyendo el commit de semantic-release si lo hay. Asaichi requiere Store checks y Post-deploy smoke. Los resultados aparecen en los logs de Dokploy y bun run status. Si vence el plazo configurado sin confirmación, la release queda bloqueada. No hay rollback automático. Ante fallo inspeccionar el PR, los logs y el deploy antes de resolverlo. Spoty exige verify y Production health con la huella del build. Brave exige Koma tests y Publish Koma con el ZIP y su checksum.
 
 ### Notas de release
 
@@ -233,7 +239,7 @@ Las releases manuales y nocturnas usan la [plantilla Markdown](src/release-templ
 
 ## Stitch Loop opcional
 
-Guardar STITCH_ACCESS_TOKEN en Environment de stitch-worker en Dokploy y el ID del workspace sin el prefijo workspaces/ en cada variable con sufijo _STITCH_WORKSPACE. Las claves de Google con prefijo AQ. o AIza se envían como x-goog-api-key. Un token OAuth se envía como Bearer y requiere renovación externa. La comunicación con Google solo usa la credencial de Stitch. Astra usa una clave independiente para evaluar sugerencias. El servicio busca tareas por URL de PR y publica un contexto de integración con identificadores y enlaces, sin diffs. No cambia el nivel de autonomía de Google. Revisar la tabla feedback ante fallos de entrega. No se reintentan automáticamente envíos ambiguos.
+Guardar STITCH_ACCESS_TOKEN en Environment de stitch-worker en Dokploy y el ID del workspace sin el prefijo workspaces/ en cada variable con sufijo _STITCH_WORKSPACE. Las claves de Google con prefijo AQ. o AIza se envían como x-goog-api-key. Un token OAuth se envía como Bearer y requiere renovación externa. La comunicación con Google solo usa la credencial de Stitch. La rutina del repositorio evalúa sugerencias. Sin rutina, Astra usa una clave independiente. El servicio busca tareas por URL de PR y publica un contexto de integración con identificadores y enlaces, sin diffs. No cambia el nivel de autonomía de Google. Revisar la tabla feedback ante fallos de entrega. No se reintentan automáticamente envíos ambiguos.
 
 https://stitch.google.com/loop/docs/api-reference
 
@@ -241,17 +247,17 @@ https://stitch.google.com/loop/docs/api-reference
 
 Cada proyecto seleccionado, incluidas las apps importadas, participa desde la próxima sincronización válida. Al actualizar, el worker elimina las exclusiones anteriores de **Manual** y conserva las pausas explícitas y la capacidad guardada. Para detener un proyecto usá **Worker → Pausa**. Las operaciones que ya llegaron al proveedor pueden terminar durante la pausa.
 
-El worker necesita acceso al workspace, a GitHub y a un modelo. Astra usa `OPENAI_API_KEY` o `<PROYECTO>_ASTRA_API_KEY`. Con `ANTHROPIC_API_KEY`, Fable puede evaluar directamente o dar una segunda opinión. Los proyectos con lotes conservan sus rutinas de integración. Mantené el propio orquestador fuera de `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS`.
+El worker necesita acceso al workspace, a GitHub y a un modelo. En proyectos sin rutina, Astra usa `OPENAI_API_KEY` o `<PROYECTO>_ASTRA_API_KEY`. Con `ANTHROPIC_API_KEY`, Fable puede evaluar directamente o dar una segunda opinión. Los proyectos con lotes conservan sus rutinas de integración. Mantené el propio orquestador fuera de `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS`.
 
 1. **Sincronización.** El worker comprueba el repositorio, la rama `develop`, el estado de Stitch y los PRs. Un fallo de acceso afecta al proyecto correspondiente. El panel muestra la causa de la espera. La sincronización sigue activa aunque se agote el cupo de modelos.
-2. **Selección.** El worker solicita soluciones para sugerencias sin propuestas. Antes de pagar valida las alternativas y el objetivo. Un modelo decide iniciar una opción, descartar todo el grupo o esperar. Los títulos y el orden de Stitch son indicios. Una alternativa rechazada por duplicación queda fuera de los inicios. El worker revalida la decisión antes de actuar y respeta las propuestas que comparten sugerencias.
+2. **Selección.** El worker solicita soluciones para sugerencias sin propuestas. Antes de consultar al modelo valida las alternativas y el objetivo. Un modelo decide iniciar una opción, descartar todo el grupo o esperar. Los títulos y el orden de Stitch son indicios. Una alternativa rechazada por duplicación queda fuera de los inicios. El worker revalida la decisión antes de actuar y respeta las propuestas que comparten sugerencias.
 3. **Revisión.** Para un PR se comprueba la asociación exacta con la tarea y se evalúan el diff, los cambios concurrentes en `develop` y los hallazgos actuales. Un defecto permite pedir una corrección en la misma tarea. El worker espera otro commit para volver a evaluar. Un resultado informativo sin PR puede resolverse si el modelo verifica el resumen de finalización.
 4. **Cierre.** El worker espera que GitHub confirme la integración y resuelve las sugerencias en Stitch. Si el modelo identifica trabajo obsoleto, cierra únicamente el PR verificado, archiva la tarea terminada y descarta sus sugerencias con el `etag` vigente. Si sigue en ejecución, pide a Stitch que la detenga y conserva el turno hasta observar un estado final. El panel identifica las detenciones pendientes. Se conserva el historial.
 5. **Siguiente vuelta.** Cuando no quedan propuestas, pedidos, tareas, reparaciones, PRs ni sincronizaciones pendientes para ese objetivo, se vuelve a leer el inventario y se pide una nueva generación solo para ese objetivo. Una ejecución activa o un envío sin confirmar impiden repetir el pedido. Las vueltas sin progreso esperan 5, 10, 20, 40 y hasta 60 minutos. Solo el valor numérico `health = 3` equivale a **Great**. Ahí se termina el trabajo iniciado y se sigue observando el objetivo. Si baja la puntuación, se reanuda el ciclo. La programación propia de Google sigue siendo independiente.
 
-El turno de selección rota entre repositorios y persiste tras reinicios. Cada sondeo permite una nueva consulta de selección y hasta tres inspecciones de tareas en proyectos distintos. Los pedidos explícitos en cola conservan prioridad. Una entrega ambigua se guarda antes de volver a consultar al proveedor. El worker evita duplicar envíos cuando desconoce el resultado.
+El turno de selección rota entre repositorios y persiste tras reinicios. Cada sondeo permite una nueva consulta de selección. Recuperar respuestas de Claude no consume ese turno. Los pedidos explícitos en cola conservan prioridad. Una entrega ambigua se guarda antes de volver a consultar al proveedor. El worker evita duplicar envíos cuando desconoce el resultado.
 
-Si Astra rechaza una selección con HTTP 429, un sondeo posterior puede evaluar la propuesta actual con Fable cuando está configurado y tiene cupo. El worker vuelve a verificar la propuesta y reserva otra consulta dentro del mismo presupuesto. Durante la espera de Astra, las selecciones y revisiones de Loop pueden usar Fable. El panel muestra el estado HTTP observado aunque falten los contadores del proveedor.
+En proyectos sin rutina, si Astra rechaza una selección con HTTP 429, un sondeo posterior puede evaluar la propuesta actual con Fable cuando está configurado y tiene cupo. El worker vuelve a verificar la propuesta y reserva otra consulta dentro del mismo presupuesto. Durante la espera de Astra, las selecciones y revisiones de Loop pueden usar Fable. El panel muestra el estado HTTP observado aunque falten los contadores del proveedor.
 
 #### Cuotas y gasto
 
@@ -259,24 +265,50 @@ Abrí **Loops → Configuración → Límites**. **Automatización de Loops** mu
 
 Cada intento directo del worker de selección, alcance, revisión, corrección o segunda opinión cuenta antes de salir, incluso si falla o se pierde la respuesta. El límite mide pedidos, no dinero ni tokens. Una respuesta HTTP 429 impone una espera compartida por credencial de al menos cinco minutos. Un rechazo explícito de Stitch por exceso de pedidos permite volver a verificar el inicio al cabo de cinco minutos.
 
-Si queda una sola consulta, el worker aplica su decisión después de revalidar el estado de Stitch y las pausas. Cuando hay pocas consultas disponibles, alterna la prioridad entre selección y revisión. Al agotar el cupo de API se interrumpen los pedidos directos, incluidas las correcciones y las selecciones adicionales. Las rutinas de Claude Code pueden continuar.
+Si queda una sola consulta, el worker aplica su decisión después de revalidar el estado de Stitch y las pausas. Cuando hay pocas consultas disponibles, alterna la prioridad entre selección y revisión. Al agotar el cupo de API se interrumpen los pedidos directos, incluidas las correcciones y las selecciones por clave. Las rutinas de Claude Code pueden continuar.
 
 **Cuotas de las API** muestra las últimas lecturas de las respuestas normales a GitHub REST y GraphQL, OpenAI, Anthropic, Stitch y las rutinas de Claude Code cuando están disponibles. Se indica la hora y, si el proveedor la informa, la renovación. Las lecturas se reinician con el proceso. Las cuotas varían por modelo y credencial. **Cupo no disponible** significa que el servicio carece del dato. El panel no hace llamadas pagas para obtenerlo. Las sesiones de lotes, los trabajos nativos de Stitch y los límites de la cuenta de Codex se contabilizan por separado.
 
 Referencias de los proveedores para [GitHub](https://docs.github.com/en/rest/rate-limit/rate-limit), [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits), [Anthropic](https://platform.claude.com/docs/en/api/rate-limits) y [Stitch Loop](https://stitch.google.com/loop/docs/api-reference).
 
-#### Rutinas de revisión de Loop
+#### Rutinas de selección y revisión de Loop
 
 Cada repositorio tiene un disparador API de [Claude Code](https://code.claude.com/docs/en/routines#usage-and-limits) asociado a ese único repositorio. Las sesiones consumen la suscripción y están sujetas a los límites y ajustes de facturación de la cuenta. El token del disparador solo inicia sesiones de esa rutina. Guardalo en Dokploy. No configures un horario ni un segundo disparador por evento de GitHub.
 
 - Para una rutina exclusiva usá `bun --no-env-file tools/batch-routine.ts bookmark-save --loop`. Configurá `BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_ID` y `BOOKMARK_SAVE_LOOP_REVIEW_ROUTINE_TOKEN`. Para el orquestador usá el prefijo `STITCH_ORCHESTRATOR` sin habilitar lotes.
 - Para extender una rutina de integración Opus usá `bun --no-env-file tools/batch-routine.ts asaichi-coffee --with-loop`. Agregá el proyecto a `STITCH_LOOP_OPUS_REPOS`, separado por comas. Se usa el par existente `<PROYECTO>_OPUS_ROUTINE_ID` y `<PROYECTO>_OPUS_ROUTINE_TOKEN`. El modelo se fija en Claude. Una configuración incompleta impide el envío y no deriva la revisión a la API paga.
+- El modo `loop-select` usa la misma rutina incluso con saldo de API. Actualizá las instrucciones de Claude antes de desplegar el worker. El pedido incluye objetivos, trabajo relacionado y alternativas numeradas con su evaluación local. El worker omite contextos con indicios de secretos. Claude devuelve `start`, `discard` o `defer` en un commit vacío de `claude/select-<id>`. El motivo debe ser genérico porque queda en el repositorio. La rutina no tiene que acceder a Stitch.
+- El worker verifica el pedido, la sesión y el padre del commit. Solo usa decisiones para el mismo grupo de propuestas, evidencia, versiones de sugerencias y objetivos. Vuelve a validar las alternativas en Stitch antes de actuar. No reenvía una entrega incierta ni deriva los fallos a una API paga. Con cero saldo de API, los proyectos con la rutina configurada también pueden pedir alternativas y nuevos análisis a Stitch. Siguen vigentes las pausas y el límite de tareas.
 - Las revisiones completas con la suscripción tienen hasta cuatro sesiones simultáneas por proyecto y doce en total. El worker recupera cada sesión por separado tras un reinicio. Un resultado sin veredicto queda en espera sin ocupar un turno. Cada proyecto conserva el orden de las operaciones sobre GitHub.
-- Los disparos de revisión registrados en la última hora cuentan para los límites de Claude de 30 por rutina y 100 por cuenta. Claude también contabiliza los disparos de otros clientes y puede rechazarlos antes. Una corrección del texto de cierre de Stitch por sí sola no dispara otra revisión. Un cambio de commit, de la punta de develop o de hallazgos relevantes requiere otra decisión.
+- Los disparos de selección y revisión registrados en la última hora cuentan para los límites de Claude de 30 por rutina y 100 por cuenta. Claude también contabiliza los disparos de otros clientes y puede rechazarlos antes. Una corrección del texto de cierre de Stitch por sí sola no dispara otra revisión. Un cambio de commit, de la punta de develop o de hallazgos relevantes requiere otra decisión.
 - El worker guarda la reserva en SQLite antes de llamar a Claude. Recupera la sesión tras un reinicio, reintenta un rechazo explícito con espera y conserva los envíos inciertos sin repetirlos. Comprueba la sesión, el PR, el commit y el padre del commit vacío. Guarda el primer resultado válido. Toda aprobación queda atada a la base y al commit exactos. Una espera confirmada del protocolo anterior admite una sola reevaluación autónoma por evidencia. No se repiten los pedidos en curso ni los envíos inciertos. La aprobación cubre el alcance del mismo parche y puede cubrir una opinión sobre los mismos comentarios inconclusos que ya existían al enviar el pedido. Se conservan los controles de GitHub, las validaciones independientes y el CI.
 - En la revisión completa Claude decide si avanzar, pedir a Stitch una reparación concreta en la misma tarea o cerrar una propuesta duplicada, obsoleta o inviable con justificación. Solo el worker puede cerrar el PR y únicamente después de revalidar la tarea, las ramas, los hallazgos y el commit exacto. Las consultas de alcance y segunda opinión nunca permiten cerrar. Los cambios protegidos se devuelven a Stitch para acotar el alcance. Una inspección por tamaño solo puede dar lugar a reducción o descarte.
 - El worker retoma las esperas automáticas de una sola fuente sin integración activa. Si se aprueba la recuperación, libera la reserva una vez por commit para volver a pasar por la cola ordinaria. Las pausas del operador, los cierres inciertos y las integraciones activas permanecen reservados.
-- **Pull requests** distingue revisiones en cola, sesiones en curso y bloqueos. El límite de API sigue vigente para selección de tareas, llamadas directas y revisiones sin rutina. En el campo de API, cero impide cualquier gasto nuevo por esa vía.
+- **Pull requests** distingue revisiones en cola, sesiones en curso y bloqueos. El límite de API sigue vigente para todas las consultas directas, incluidas las selecciones y revisiones sin rutina. En el campo de API, cero impide cualquier gasto nuevo por esa vía.
+
+#### Respaldo de revisiones con la suscripción de ChatGPT
+
+Cuando Claude rechaza el disparo con HTTP 429 o se llena el cupo horario, la PC puede tomar una revisión de PR o una consulta de alcance de los cuatro proyectos de lotes, `bookmark-save` y `stitch-orchestrator`. La selección, los lotes y las opiniones independientes conservan sus reglas. Si Claude ya aceptó el pedido, hay una respuesta incierta o solo faltan turnos simultáneos, el worker espera. Nunca se inicia otra revisión por una demora.
+
+La PC consulta al worker por SSH cada 30 segundos mientras está libre. Antes de reservar el trabajo, el worker vuelve a verificar las pausas, el PR, la base, la punta y el resumen criptográfico del parche. La reserva es exclusiva. Si la PC está desconectada y nadie lo tomó, se puede reintentar con Claude. Tras la reserva se permite reenviar el mismo resultado, nunca repetir la inferencia. Una respuesta perdida o inválida queda bloqueada. Una aprobación también cubre el alcance del mismo parche. El worker verifica de nuevo la tarea y los controles habituales antes de actuar.
+
+El servicio usa una sola sesión a la vez de Codex CLI con [inicio de sesión de ChatGPT](https://learn.chatgpt.com/docs/auth). Ejecuta una revisión estática en un directorio temporal sin claves de API. Recibe solo el contexto de la tarea y los parches verificados. Las credenciales de ChatGPT permanecen en la PC. Rigen los límites y ajustes de consumo de la cuenta. El cupo de API del panel se mantiene aparte.
+
+Con Bun, Codex y el acceso SSH del [servicio de CI](tools/pc-ci/) ya configurados, instalá desde el commit verificado después de desplegar el worker.
+
+```sh
+codex login status
+dest="$HOME/.local/share/stitch-codex"
+install -d -m 700 "$dest" "$dest/tools" "$dest/src"
+install -m 600 tools/codex-fallback.ts "$dest/tools/"
+install -m 600 src/review-cli.ts "$dest/src/"
+install -m 644 tools/stitch-codex.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-codex.service
+journalctl --user -u stitch-codex.service -n 10 --no-pager
+```
+
+Confirmá que el inicio de sesión indique `Logged in using ChatGPT`. El servicio registra `idle` si la cola está vacía y `confirmed` al guardar un veredicto. Para desactivarlo, esperá a que termine el trabajo en curso y ejecutá `systemctl --user disable --now stitch-codex.service`. Conservá las reservas existentes.
 
 #### PRs de Loop
 

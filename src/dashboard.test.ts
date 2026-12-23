@@ -7122,6 +7122,25 @@ test("Loops sidebar shows deduplicated per-project counts, mutes empty projects,
             archiveKey: "arch:arch",
           },
         ],
+        dismissals: [
+          // Multi-loop dismissal should count once for the project
+          {
+            insight: "ins-multi",
+            title: "Descartada multi-loop",
+            goals: ["g1", "g2"],
+            reason: "Redundante con un PR integrado.",
+            created: 16,
+            state: "SENT",
+          },
+          {
+            insight: "ins-single",
+            title: "Descartada única",
+            goals: ["g1"],
+            reason: "Descartada manualmente.",
+            created: 15,
+            state: "REFUSED",
+          },
+        ],
       },
       {
         repo: repoB,
@@ -7210,6 +7229,14 @@ test("Loops sidebar shows deduplicated per-project counts, mutes empty projects,
     .click();
   expect(groups().map((g: any) => text(g.children[0].children[2]))).toEqual(["1", "0"]);
   expect(optgroupLabels()).toEqual([`${repo} (1)`, `${repoB} (0)`]);
+
+  // Descartadas inside Historial: repo has 2 deduplicated dismissals (including a multi-loop item), repoB has 0 (muted)
+  nodes(get("loop-history"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Descartadas"))
+    .click();
+  expect(groups().map((g: any) => text(g.children[0].children[2]))).toEqual(["2", "0"]);
+  expect(groups().map((g: any) => g.className.includes("is-empty"))).toEqual([false, true]);
+  expect(optgroupLabels()).toEqual([`${repo} (2)`, `${repoB} (0)`]);
 
   // CSS pins .loop-groups-pin with opaque panel background and subtle bottom border
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
@@ -16210,4 +16237,56 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     expect(textOf(pausedPublishedMap)).toContain("Publicada");
   }
   snapshot.stopped = [];
+});
+
+test("only an authorized release project can change its own schedule at the current revision", async () => {
+  const { send, login, panel } = setup();
+  const settings = {
+    repo,
+    confirm: repo,
+    revision: "0",
+    mode: "manual",
+    time: "10:00",
+    days: "1,2,3",
+    timeoutMinutes: "90",
+    retries: "3",
+    retryMinutes: "5",
+  };
+  const path = "/release-settings";
+  const json = { accept: "application/json" };
+  expect((await send(path, settings)).status).toBe(403);
+  await login();
+  const before = await (await send("/data")).json();
+  expect(Object.keys(before.releaseSettings)).toEqual([repo]);
+  expect(before.releaseSettings[repo].time).toBe("23:00");
+  const input = { ...settings, csrf: before.csrf };
+  expect((await send(path, input, "https://invalid.local", json)).status).toBe(403);
+  expect((await send(path, { ...input, csrf: "fake" }, origin, json)).status).toBe(403);
+  expect(
+    (await send(path, { ...input, repo: "spoty-stats", confirm: "spoty-stats" }, origin, json))
+      .status,
+  ).toBe(400);
+  expect((await send(path, { ...input, time: "25:00" }, origin, json)).status).toBe(400);
+  const res = await send(path, input, origin, json);
+  expect(res.status).toBe(200);
+  expect((await res.json()).snapshot.releaseSettings[repo]).toMatchObject({
+    revision: 1,
+    scheduled: false,
+    time: "10:00",
+    nextAt: null,
+    timeoutMinutes: 90,
+    retries: 3,
+    retryMinutes: 5,
+  });
+  expect((await send(path, input, origin, json)).status).toBe(409);
+  expect(panel.releases.list()).toEqual([]);
+  panel.releases.enqueue(repo, "v1");
+  const x = panel.releases.list()[0];
+  x.merge = "a".repeat(40);
+  panel.releases.save(x, "failed");
+  const retry = { repo, confirm: repo, csrf: before.csrf, retry: x.version };
+  expect((await send("/release", { ...retry, retry: "bogus" }, origin, json)).status).toBe(409);
+  expect((await send("/release", retry, origin, json)).status).toBe(200);
+  expect(panel.releases.list()).toHaveLength(1);
+  expect(panel.releases.list()[0]).toMatchObject({ state: "monitoring", merge: x.merge });
 });
