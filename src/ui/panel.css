@@ -1865,14 +1865,16 @@ dialog a .icon {
   flex-shrink: 0;
 }
 .pause-controls .btn.warn,
-.selector-panel .btn.warn {
+.selector-panel .btn.warn,
+.unblock-panel .btn.warn {
   color: var(--orange);
   background: color-mix(in srgb, var(--orange) 18%, var(--panel));
   border-color: color-mix(in srgb, var(--orange) 58%, var(--border));
   font-weight: 600;
 }
 .pause-controls .btn.warn:not(:disabled):hover,
-.selector-panel .btn.warn:not(:disabled):hover {
+.selector-panel .btn.warn:not(:disabled):hover,
+.unblock-panel .btn.warn:not(:disabled):hover {
   background: color-mix(in srgb, var(--orange) 28%, var(--panel));
   border-color: var(--orange);
   color: #ffd4ae;
