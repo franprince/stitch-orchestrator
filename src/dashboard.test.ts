@@ -16248,12 +16248,60 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   expect(callouts.length).toBe(1);
   expect(textOf(callouts[0])).toContain("Sin alternativa segura");
 
+  // 5b. renderBatchDetail, batchMap, and batchRow for scope repair without a recorded source branch
+  const branchlessRepair = {
+    ...stoppedRepair,
+    id: "88ee1122aabb",
+    originalBranch: undefined,
+    scopeRepair: {
+      reason: "Altera regla de aislamiento de usuarios",
+      alternative: false,
+      branch: undefined,
+    },
+  };
+  const branchlessRowText = textOf(api.batchRow(branchlessRepair));
+  expect(branchlessRowText).toContain("Rama del PR");
+  expect(branchlessRowText).not.toContain("claude/stitch-");
+
+  const branchlessMap = api.batchMap(branchlessRepair);
+  const branchlessMapText = textOf(branchlessMap);
+  expect(branchlessMapText).toContain("Rama del PR");
+  expect(branchlessMapText).not.toContain("claude/stitch-");
+  expect(
+    findAll(branchlessMap, (n) => n.tagName === "A" && Boolean(n.href?.includes("/tree/"))),
+  ).toHaveLength(0);
+
+  api.renderBatchDetail({ batch: branchlessRepair, recoveryNext: {} });
+  const branchlessDetail = elements.get("detail-content")!;
+  const branchlessDetailText = textOf(branchlessDetail);
+  expect(branchlessDetailText).toContain("Rama de origen");
+  expect(branchlessDetailText).toContain("Sin registro");
+  expect(branchlessDetailText).not.toContain("claude/stitch-");
+  expect(
+    findAll(branchlessDetail, (n) => n.tagName === "A" && Boolean(n.href?.includes("/tree/"))),
+  ).toHaveLength(0);
+  expect(
+    findAll(
+      branchlessDetail,
+      (n) => n.tagName === "A" && Boolean(n.href?.includes("claude/stitch-")),
+    ),
+  ).toHaveLength(0);
+  expect(findAll(branchlessDetail, (n) => n.className.includes("detail-links"))).toHaveLength(0);
+
   // 6. renderBatchDetail for standard batch remains unchanged
   api.renderBatchDetail({ batch: standardBatch, recoveryNext: {} });
-  const standardDetailText = textOf(elements.get("detail-content")!);
+  const standardDetail = elements.get("detail-content")!;
+  const standardDetailText = textOf(standardDetail);
   expect(standardDetailText).toContain("Integración");
   expect(standardDetailText).toContain("PR de integración");
   expect(standardDetailText).toContain("develop · squash");
+  expect(
+    findAll(
+      standardDetail,
+      (n) =>
+        n.tagName === "A" && Boolean(n.href?.includes("/tree/claude/stitch-" + standardBatch.id)),
+    ).length,
+  ).toBeGreaterThanOrEqual(1);
 
   // 7. Paused project (repo stopped or global "*" pause) keeps stage, map, and row coherent
   for (const stoppedList of [[repo], ["*"]]) {

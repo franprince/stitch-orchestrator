@@ -1934,7 +1934,8 @@ function renderBatchDetail(detail) {
   const b = detail.batch;
   const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
-  const branchName = b.scopeRepair?.branch || b.originalBranch || "claude/stitch-" + b.id;
+  const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
+  const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
   const targets = batchSources([b]).filter(canUnblock);
   if (targets.length > 1)
     originals.append(
@@ -1970,20 +1971,22 @@ function renderBatchDetail(detail) {
       ),
     );
   }
-  const branchLabel =
-    b.scopeRepair?.branch || b.originalBranch
-      ? "Rama " + branchName
-      : "Rama claude/stitch-" + b.id.slice(0, 7);
-  const branchAnchor = branchLink(b.repo, branchName, branchLabel);
-  branchAnchor.title = branchName;
-  links.append(branchAnchor);
+  if (branchName) {
+    const branchLabel =
+      repairBranch || b.originalBranch
+        ? "Rama " + branchName
+        : "Rama claude/stitch-" + b.id.slice(0, 7);
+    const branchAnchor = branchLink(b.repo, branchName, branchLabel);
+    branchAnchor.title = branchName;
+    links.append(branchAnchor);
+  }
   const ciHref =
     safeGitHubUrl(b.repo, b.ciUrl) ||
     (b.pr ? githubBase(b.repo) + "/pull/" + b.pr + "/checks" : "");
   if (ciHref) {
     links.append(externalLink(ciHref, "Ver checks en Actions", icon("external")));
   }
-  content.push(links);
+  if (links.children.length) content.push(links);
   for (const item of b.items) {
     const current = Boolean(item.currentSha && matchesRevision(item, item.currentSha));
     const sourceName = "#" + item.pr + (current && item.title ? " · " + item.title : "");
@@ -2071,7 +2074,6 @@ function renderBatchDetail(detail) {
     originals.append(info);
   }
   const sourceItem = b.items[0];
-  const repairBranch = b.scopeRepair?.branch || b.originalBranch;
   const repairCommit =
     b.state === "superseded"
       ? b.scopeRepair?.published
