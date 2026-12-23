@@ -30,3 +30,9 @@
 - [x] Implement restricted decisions, a one-time transition for old waits and autonomous handling of idle reviews.
 - [x] Verify the decision matrix and repository gates and synchronize the production routine prompts.
 - [x] Show active Stitch work and failed tasks awaiting a routine without admitting unfinished PRs for integration.
+
+## Parallel reviews
+
+- [x] Diagnose the slow project and compare the worker with Claude's trigger limits.
+- [x] Test and implement independent session recovery, capacity accounting and queue progress.
+- [x] Verify the full suite and prepare the provenance, deployment and live session checks.
