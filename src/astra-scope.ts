@@ -4,7 +4,9 @@ import type { Item } from "./candidate";
 import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { loopBudget } from "./loop-budget";
+import { LoopEffects } from "./loop-effects";
 import { escalationModel, loopOpinion, modelFailure } from "./loop-model";
+import { routineReview, usesReviewRoutine } from "./loop-routine";
 import { ModelHTTPError } from "./openai-responses";
 import { decision, prepareReview } from "./primary-review";
 import { fromGitHub, oid } from "./review-patch";
@@ -83,6 +85,7 @@ const unconfirmed = "No se pudo confirmar la evaluación del modelo.";
 // The next planning pass rereads the PR instead of acting on a background result.
 export class AstraScope {
   private active = new Set<string>();
+  private routinePoll = new Map<string, number>();
   constructor(
     private db: Database,
     private env: Record<string, string | undefined>,
@@ -341,6 +344,26 @@ export class AstraScope {
     if (row && Date.now() - row.updated < retryMs)
       return row.verdict === "backoff" ? "backoff" : "unavailable";
     if (this.active.size >= 3) return "pending";
+    // A routine reads the original PR from GitHub. Synthetic repair commits and
+    // redacted environment templates require the dedicated evidence path.
+    if (!finding && !item.exampleBlobs && usesReviewRoutine(repo, this.env)) {
+      if ((this.routinePoll.get(id) ?? 0) > Date.now()) return "pending";
+      this.active.add(id);
+      this.routinePoll.set(id, Date.now() + 30000);
+      void this.routineScope(
+        api,
+        repo,
+        item,
+        base,
+        id,
+        row?.updated,
+        strong ? first?.evidence : row?.evidence,
+        doubt ? canEscalate : current,
+      )
+        .catch(() => console.warn("Routine scope unavailable", repo, item.pr))
+        .finally(() => this.active.delete(id));
+      return "pending";
+    }
     if (!loopBudget(this.db).usage().remaining) return "backoff";
     let provider: string;
     try {
@@ -384,6 +407,54 @@ export class AstraScope {
       });
     return "pending";
   }
+  private async routineScope(
+    api: API,
+    repo: string,
+    item: Item,
+    base: string,
+    id: string,
+    prior: number | undefined,
+    priorEvidence: string | null | undefined,
+    current?: () => boolean,
+  ) {
+    const { sha256 } = prepareReview(await fromGitHub(api, repo, base, item));
+    if ((priorEvidence && priorEvidence !== sha256) || this.stopped(repo) || current?.() === false)
+      return;
+    const { vote } = await routineReview(new LoopEffects(this.db), api, this.env, this.request, {
+      purpose: "scope",
+      repo,
+      item,
+      base,
+      evidence: sha256,
+    });
+    if (!vote || this.stopped(repo) || current?.() === false) return;
+    const now = Date.now();
+    this.db
+      .transaction(() => {
+        const verdict = vote.verdict === "approve" ? "allow" : "manual";
+        const saved = this.db.run(
+          `INSERT INTO astra_scope VALUES(?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET verdict=excluded.verdict,updated=excluded.updated,evidence=excluded.evidence
+        WHERE updated=? AND verdict IN ('unavailable','pending','backoff')`,
+          [id, verdict, now, sha256, prior ?? null],
+        );
+        if (saved.changes)
+          this.db.run("INSERT OR REPLACE INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+            id,
+            repo,
+            item.pr,
+            item.head_sha,
+            base,
+            now,
+            "Claude · rutina",
+            safeReason(vote.reason),
+          ]);
+      })
+      .immediate();
+    this.routinePoll.delete(id);
+    this.wake();
+  }
+
   private async evaluate(
     api: API,
     repo: string,

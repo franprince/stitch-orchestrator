@@ -1,0 +1,149 @@
+import { randomBytes } from "node:crypto";
+import type { Item } from "./candidate";
+import { routineResult } from "./cloud-review";
+import { sensitivePatch } from "./eligibility";
+import type { API } from "./github";
+import { fingerprint, type LoopEffects } from "./loop-effects";
+import { decision } from "./primary-review";
+import { fullName } from "./queue";
+import { fireRoutine, isTriggerId } from "./routine";
+
+type Env = Record<string, string | undefined>;
+const sharedRoutine = (repo: string, env: Env) =>
+  env.STITCH_LOOP_OPUS_REPOS?.split(",").some((r) => r.trim() === repo);
+const prefixFor = (repo: string, env: Env) => {
+  const shared = sharedRoutine(repo, env);
+  return (
+    repo.toUpperCase().replaceAll("-", "_") + (shared ? "_OPUS_ROUTINE_" : "_LOOP_REVIEW_ROUTINE_")
+  );
+};
+
+export function usesReviewRoutine(repo: string, env: Env) {
+  const prefix = prefixFor(repo, env);
+  return (
+    !!sharedRoutine(repo, env) ||
+    env[prefix + "ID"] !== undefined ||
+    env[prefix + "TOKEN"] !== undefined
+  );
+}
+
+// Keep credentials scoped to the configured repository. A partially configured
+// routine must never cause an implicit switch to key-billed inference.
+function credentials(repo: string, env: Env) {
+  const prefix = prefixFor(repo, env);
+  const id = env[prefix + "ID"];
+  const token = env[prefix + "TOKEN"]?.trim();
+  if (
+    !isTriggerId(id) ||
+    !token ||
+    Object.keys(env).some(
+      (key) => key.endsWith("_ROUTINE_ID") && key !== prefix + "ID" && env[key] === id,
+    )
+  )
+    throw Error("Invalid Loop routine configuration");
+  return { id, token };
+}
+
+type Review = {
+  purpose: "review" | "scope" | "opinion";
+  repo: string;
+  item: Pick<Item, "pr" | "head_sha" | "paths">;
+  base: string;
+  evidence: string;
+  proof?: { patch: string; opinion?: string };
+  context?: { title: string; goals: string[]; inactive: boolean; blocked: boolean };
+};
+
+export async function routineReview(
+  effects: LoopEffects,
+  api: API,
+  env: Env,
+  request: typeof fetch,
+  { repo, item, base, purpose, evidence, context, proof }: Review,
+) {
+  const config = credentials(repo, env);
+  const subject = repo + "/" + item.pr;
+  const revision = fingerprint(purpose, base, item.head_sha, evidence);
+  const kind = "routine-" + purpose;
+  // A full review covers scope, and can answer an already outstanding
+  // second opinion only when it saw exactly that GitHub feedback.
+  const reusable = (role: string, digest: string) => fingerprint(role, base, item.head_sha, digest);
+  if (purpose !== "review") {
+    const prior = effects.receipt(repo, "routine-proof", subject, reusable(purpose, evidence));
+    if (prior?.state === "sent" && prior.result) {
+      const vote = decision(prior.result, ["approve"] as const, item.paths);
+      return { vote, note: vote.reason };
+    }
+  }
+  const job = { pr: item.pr, head_sha: item.head_sha };
+  const target = { base_sha: base };
+  // Never send prompts, patches or credentials as part of the trigger text.
+  // The routine reads the two immutable commits directly from its own repo.
+  let fired = false;
+  const receipt = await effects.once(repo, kind, subject, revision, async () => {
+    const id = randomBytes(16).toString("hex");
+    const payload = JSON.stringify({
+      mode: "loop-review",
+      purpose,
+      id,
+      repository: fullName(repo),
+      ...job,
+      base: "develop",
+      ...target,
+      branch: "claude/review-" + id,
+      context,
+    });
+    if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
+    fired = true;
+    const started = Date.now();
+    const session = await fireRoutine(config.id, config.token, payload, request);
+    if (!session) throw Error("Unconfirmed trigger");
+    return JSON.stringify({ id, session, started, pr: item.pr, sha: item.head_sha, proof });
+  });
+  if (receipt.state === "retry")
+    return { note: "Claude rechazó el envío. Se reintentará automáticamente." };
+  if (receipt.state !== "sent" || !receipt.result)
+    return { note: "Envío a Claude sin confirmar. No se repetirá." };
+  const task: {
+    id: string;
+    session: string;
+    started: number;
+    vote?: unknown;
+    proof?: Review["proof"];
+  } = JSON.parse(receipt.result);
+  const reply = task.vote
+    ? { body: JSON.stringify(task.vote) }
+    : fired
+      ? undefined
+      : await routineResult(api, target, job, task);
+  if (!reply)
+    return {
+      pending: Date.now() - task.started < 3600000,
+      note:
+        Date.now() - task.started < 3600000
+          ? "Esperando el resultado de la rutina de Claude."
+          : "La rutina de Claude sigue sin resultado verificable. Revisá la sesión.",
+    };
+  const vote = decision(reply.body, ["approve", "repair", "wait"] as const, item.paths);
+  if (
+    vote.reason.length > 500 ||
+    sensitivePatch(vote.reason) ||
+    /[<>\x60]|https?:|[\r\n]/i.test(vote.reason) ||
+    (vote.verdict !== "repair" && vote.path) ||
+    (vote.verdict === "repair" && !vote.path)
+  )
+    throw Error("Unsafe routine verdict");
+  if (
+    !task.vote &&
+    !effects.confirm(
+      repo,
+      kind,
+      subject,
+      revision,
+      receipt.result,
+      JSON.stringify({ ...task, vote }),
+    )
+  )
+    return { note: "Revalidando la respuesta de Claude." };
+  return { vote, note: vote.reason, proof: task.proof };
+}

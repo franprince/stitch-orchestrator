@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { isGitHubRefusal } from "./github";
 import { Refused } from "./loop-api";
 import { ModelHTTPError } from "./openai-responses";
+import { isRejected } from "./routine";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -37,6 +38,36 @@ export class LoopEffects {
       )
       .get(repo, kind, subject);
   }
+  pendingReview(repo: string) {
+    return this.db
+      .query<{ pr: number; sha: string }, [string, number]>(
+        `SELECT json_extract(result,'$.pr') pr,json_extract(result,'$.sha') sha FROM (
+        SELECT result,state FROM loop_effects
+        WHERE repo=? AND kind='routine-review' AND created>?
+        ORDER BY created DESC,rowid DESC LIMIT 1
+      ) WHERE state='sent' AND json_extract(result,'$.vote') IS NULL`,
+      )
+      .get(repo, Date.now() - 3600000);
+  }
+
+  // Pin the first verified answer. A mutable result ref must never replace it.
+  confirm(
+    repo: string,
+    kind: string,
+    subject: string,
+    revision: string,
+    prior: string,
+    result: string,
+  ) {
+    return (
+      this.db.run("UPDATE loop_effects SET result=? WHERE id=? AND state='sent' AND result=?", [
+        result,
+        fingerprint(repo, kind, subject, revision),
+        prior,
+      ]).changes === 1
+    );
+  }
+
   async once(
     repo: string,
     kind: string,
@@ -68,6 +99,7 @@ export class LoopEffects {
       } catch (error) {
         if (
           error instanceof Refused ||
+          isRejected(error) ||
           isGitHubRefusal(error, [405, 409]) ||
           (error instanceof ModelHTTPError && [401, 403, 429].includes(error.status))
         )

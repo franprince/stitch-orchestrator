@@ -585,7 +585,9 @@ export class Worker {
         !!this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha),
     );
     this.selectors = new ReviewSelectors(q.db, env);
-    this.conflictModels = new ConflictModels(env, request);
+    this.conflictModels = new ConflictModels(env, request, (repo) =>
+      loopBudget(q.db).meter(request, repo, "repair"),
+    );
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.run(`
@@ -3658,7 +3660,10 @@ export class Worker {
     );
     const errors: unknown[] = [];
     while (queue.length) {
-      const slots = Math.min(budget.remaining, budget.parallelBatches - budget.activeRepos.length);
+      const slots = Math.min(
+        budget.remaining ?? budget.parallelBatches,
+        budget.parallelBatches - budget.activeRepos.length,
+      );
       if (slots <= 0) break;
       const group = queue
         .splice(0, slots)

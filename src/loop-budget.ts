@@ -18,9 +18,6 @@ export class LoopBudget {
     db.run(`CREATE TABLE IF NOT EXISTS loop_credit (
       id INTEGER PRIMARY KEY CHECK(id=1), maximum INTEGER NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS loop_extra_selection (
-      id INTEGER PRIMARY KEY CHECK(id=1), expires INTEGER NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS loop_provider_cooldown (id TEXT PRIMARY KEY,until INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS loop_model_calls (
       id INTEGER PRIMARY KEY, repo TEXT NOT NULL, purpose TEXT NOT NULL,
@@ -51,15 +48,9 @@ export class LoopBudget {
     if (!Number.isSafeInteger(limit) || limit < 0 || limit > 9999)
       throw Error("Invalid credit limit");
     this.db.run("UPDATE loop_credit SET maximum=? WHERE id=1", [limit]);
-    this.db.run("DELETE FROM loop_extra_selection");
-  }
-  // Called inside the authenticated, revision-checked settings transaction.
-  allowOneSelection(now: number) {
-    this.db.run("INSERT INTO loop_extra_selection VALUES(1,?)", [now + 300_000]);
   }
   canSelect() {
-    const credit = this.usage();
-    return credit.remaining > 0 || !!credit.selectionUntil;
+    return this.usage().remaining > 0;
   }
   cooling(provider: "OpenAI" | "Anthropic", key: string, now = Date.now()) {
     const id =
@@ -83,14 +74,6 @@ export class LoopBudget {
       )
       .all(now - day);
     const used = rows.length;
-    const selectionUntil =
-      limit && used >= limit
-        ? this.db
-            .query<{ expires: number }, [number]>(
-              "SELECT expires FROM loop_extra_selection WHERE expires>?",
-            )
-            .get(now)?.expires
-        : undefined;
     const counts: Record<string, number> = Object.create(null);
     const purposes: Record<string, number> = Object.create(null);
     for (const row of rows) {
@@ -101,7 +84,6 @@ export class LoopBudget {
       limit,
       used,
       remaining: Math.max(0, limit - used),
-      ...(selectionUntil && { selectionUntil }),
       counts,
       purposes,
       nextAt: limit && used >= limit ? rows[used - limit].started + day : null,
@@ -137,12 +119,7 @@ export class LoopBudget {
           )
             throw new ModelHTTPError(429, "Provider cooldown");
           const credit = this.usage(now);
-          const selecting = purpose === "selection" || purpose === "selection-escalation";
-          if (!credit.remaining && !(selecting && credit.selectionUntil))
-            throw new ModelHTTPError(429, "Loop budget");
-          // Spend the exception before sending, even for a timeout. It cannot
-          // be reused if an ordinary slot opens while the decision is pending.
-          if (selecting) this.db.run("DELETE FROM loop_extra_selection");
+          if (!credit.remaining) throw new ModelHTTPError(429, "Loop budget");
           return this.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
             repo,
             purpose === "selection-escalation" ? "escalation" : purpose,

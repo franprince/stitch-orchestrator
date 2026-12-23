@@ -3477,7 +3477,7 @@ function reviewControls() {
       modes.append(
         setting(
           "loopCredit",
-          "Consultas de modelos en 24 h",
+          "Consultas por API en 24 h",
           "",
           credit.used +
             " usadas · " +
@@ -3510,7 +3510,9 @@ function reviewControls() {
     }
     for (const [repo, mode] of projects) {
       const name = span("", repo);
-      if (!mode.astra)
+      if (mode.reviewRoutine)
+        name.append(el("small", "muted", "PRs con rutina de Claude · sin límite diario local"));
+      else if (!mode.astra)
         name.append(el("small", "muted", "Sin Astra ni Fable · evaluación en espera"));
       modes.append(
         div("loop-mode", name, span("muted", (credit?.counts?.[repo] ?? 0) + " consultas")),
@@ -3529,7 +3531,7 @@ function reviewControls() {
   );
   const quota = settingsGroup(
     "Cupo de revisiones",
-    used + " de " + limit + " en 24 h",
+    limit ? used + " de " + limit + " en 24 h" : used + " en 24 h · Sin límite diario",
     div("limit-heading", span("", "Proyecto"), span("", "Usadas"), span("", "Límite")),
   );
   const row = (label, name, value, count, required) => {
@@ -3538,7 +3540,7 @@ function reviewControls() {
       name,
       value,
       required,
-      min: required ? 1 : 0,
+      min: 0,
       max: 9999,
       step: 1,
       inputMode: "numeric",
@@ -3574,12 +3576,14 @@ function reviewControls() {
         : "",
     );
     const left = global.valueAsNumber - used;
-    hint.classList.toggle("orange", !(left > 0));
+    hint.classList.toggle("orange", global.valueAsNumber !== 0 && !(left > 0));
     hint.textContent = !global.validity.valid
-      ? "Elegí un límite entero entre 1 y 9999."
-      : left > 0
-        ? "Cupo global disponible al guardar · " + left
-        : "Cupo agotado. Para revisar ahora, subí el límite a " + (used + 1) + " o más.";
+      ? "Elegí un límite entero entre 0 y 9999."
+      : global.valueAsNumber === 0
+        ? "Sin límite diario local de lotes. Se mantienen los turnos y las pausas."
+        : left > 0
+          ? "Cupo global disponible al guardar · " + left
+          : "Cupo agotado. Para revisar ahora, subí el límite a " + (used + 1) + " o más.";
   };
   form.oninput = calculate;
   calculate();
@@ -3588,7 +3592,7 @@ function reviewControls() {
     el(
       "p",
       "settings-note",
-      "Cada intento de lote consume una sesión. Auto reparte el cupo entre proyectos. Usá 0 para pausar las revisiones nuevas de un proyecto.",
+      "Global en 0 quita el límite diario de lotes. En cada proyecto, 0 pausa las revisiones y Auto usa la capacidad global. Las consultas por API conservan su propio límite.",
     ),
   );
   const submit = Object.assign(el("button", "btn primary", "Guardar cambios"), {
@@ -3774,11 +3778,13 @@ function healthDetail(options = {}) {
               el(
                 "p",
                 "",
-                "Cupo local de lotes · " +
-                  data.quota.remaining +
-                  " de " +
-                  data.quota.limit +
-                  " disponibles en 24 h",
+                data.quota.limit === 0
+                  ? "Lotes sin límite diario local"
+                  : "Cupo local de lotes · " +
+                      data.quota.remaining +
+                      " de " +
+                      data.quota.limit +
+                      " disponibles en 24 h",
               ),
             ]
           : []),
@@ -4073,7 +4079,7 @@ function workerFeedback(result, fallback = "") {
         : "Se aplican desde el próximo ciclo."),
     resume:
       "Revisiones reanudadas. " +
-      (data.quota?.remaining
+      (data.quota?.remaining !== 0
         ? "El worker ya está comprobando la cola."
         : "La cola espera el próximo cupo."),
     pause: "Nuevas revisiones en pausa. Los lotes en curso y las releases continúan.",

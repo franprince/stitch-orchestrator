@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { maxBatchSize } from "../src/batch-limits";
 import { projectName } from "../src/onboard";
 import { fullName } from "../src/queue";
@@ -25,18 +26,38 @@ export function batchInstructions(project: string) {
     .replaceAll(" \n", "\n");
 }
 
+export function loopInstructions(project: string) {
+  const repository = fullName(project === "stitch-orchestrator" ? project : projectName(project));
+  return readFileSync(new URL("./loop-review-routine.md", import.meta.url), "utf8")
+    .trim()
+    .replace("REPOSITORY", repository);
+}
+export function sharedInstructions(project: string) {
+  return [
+    loopInstructions(project),
+    'Solo si mode NO es "loop-review", seguí únicamente las instrucciones originales que siguen.',
+    batchInstructions(project),
+  ].join("\n\n");
+}
+
 const normalize = (s: string) => s.trim().replace(/\s+/g, " ");
 
 export function checkRoutine(project: string, attached: string, prompt: string) {
   const errors = [];
   if (attached !== fullName(projectName(project))) errors.push("Repository");
-  if (normalize(prompt) !== normalize(batchInstructions(project))) errors.push("Instructions");
+  if (
+    normalize(prompt) !== normalize(batchInstructions(project)) &&
+    normalize(prompt) !== normalize(sharedInstructions(project))
+  )
+    errors.push("Instructions");
   return errors;
 }
 
 if (import.meta.main) {
   const [project, flag, attached, ...extra] = Bun.argv.slice(2);
   if (project && !flag) console.log(batchInstructions(project));
+  else if (project && flag === "--loop" && !attached) console.log(loopInstructions(project));
+  else if (project && flag === "--with-loop" && !attached) console.log(sharedInstructions(project));
   else if (project && flag === "--check" && attached && !extra.length) {
     const errors = checkRoutine(project, attached, await Bun.stdin.text());
     if (errors.length) {
@@ -44,7 +65,9 @@ if (import.meta.main) {
       process.exitCode = 1;
     } else console.log("OK");
   } else {
-    console.error("Uso: batch-routine.ts PROYECTO [--check DUEÑO/REPO < instrucciones.txt]");
+    console.error(
+      "Uso: batch-routine.ts PROYECTO [--loop | --with-loop | --check DUEÑO/REPO < instrucciones.txt]",
+    );
     process.exitCode = 1;
   }
 }

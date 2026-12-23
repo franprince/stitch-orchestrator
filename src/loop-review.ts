@@ -8,6 +8,7 @@ import { loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
+import { routineReview, usesReviewRoutine } from "./loop-routine";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { inspectionOnly } from "./review-model";
@@ -44,6 +45,7 @@ const schema = {
 export type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "repair" | "obsolete" | "merged";
   note: string;
+  pending?: boolean;
   revision?: string;
   base?: string;
 };
@@ -125,9 +127,12 @@ export class LoopReview {
           ? "Sin dictamen confirmado del modelo."
           : "Cupo de modelos agotado.",
       );
-    if (!loopModelAvailable(repo, this.config.env ?? {}))
-      return hold("Falta configurar Astra o Fable.");
-    if (!this.budget.usage().remaining) return noVote();
+    const env = this.config.env ?? {};
+    const routine = row?.state === "OPEN" && usesReviewRoutine(repo, env);
+    if (!routine) {
+      if (!loopModelAvailable(repo, env)) return hold("Falta configurar Astra o Fable.");
+      if (!this.budget.usage().remaining) return noVote();
+    }
     if (!row || row.state === "CLOSED") {
       if ((t.pr && !row) || t.ambiguousPR) return hold("Falta verificar el PR en GitHub.");
       if (!(await verified())) return hold("La tarea cambió.");
@@ -171,6 +176,8 @@ export class LoopReview {
     if (!source.item || inspectionOnly(source.item))
       return hold("Inspección protegida del cambio.");
     const item = source.item;
+    if (routine && item.exampleBlobs)
+      return hold("La plantilla de entorno requiere una revisión con datos ocultos.");
     const base = (await api("branches/develop")).commit.sha;
     const pull = await api(path);
     const target = pull.base?.sha;
@@ -191,7 +198,7 @@ export class LoopReview {
       row.codexReview === "RUNNING"
     )
       return hold("Esperando la revisión de GitHub.");
-    const { evidence } = prepareReview(await fromGitHub(api, repo, base, item));
+    const { evidence, sha256 } = prepareReview(await fromGitHub(api, repo, base, item));
     const blocked =
       priorBlock ||
       row.conflict ||
@@ -211,7 +218,31 @@ export class LoopReview {
       review: blocked ? feedback.digest : undefined,
     });
     if (!current() || !(await verified()) || !current()) return hold("Cambió la tarea o el PR.");
-    const vote = await this.opinion(repo, subject, input, item.paths, current);
+    let vote: Verdict | undefined;
+    let routineProof: { patch: string; opinion?: string } | undefined;
+    if (routine) {
+      const result = await routineReview(this.effects, api, env, this.config.request ?? fetch, {
+        repo,
+        item,
+        base,
+        purpose: "review",
+        evidence: fingerprint(board.workspace, input, t.assessment),
+        proof: {
+          patch: sha256,
+          ...(feedback.verdict === "uncertain" &&
+            feedback.ids.length && { opinion: sha256 + feedback.digest }),
+        },
+        context: {
+          title: t.title.slice(0, 300),
+          goals: task.goals.slice(0, 5).map((g) => g.slice(0, 100)),
+          inactive,
+          blocked: !!blocked,
+        },
+      });
+      if (!result.vote) return { ...hold(result.note), pending: result.pending };
+      vote = result.vote;
+      routineProof = result.proof;
+    } else vote = await this.opinion(repo, subject, input, item.paths, current);
     if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
@@ -258,6 +289,23 @@ export class LoopReview {
     if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
     if (repo === ownRepo || this.config.batches.includes(repo)) {
       if (!(await check())) return stale();
+      if (routineProof?.patch === sha256) {
+        const save = (role: string, digest: string) =>
+          this.effects.once(
+            repo,
+            "routine-proof",
+            repo + "/" + num,
+            fingerprint(role, base, sha, digest),
+            async () => JSON.stringify(vote),
+          );
+        await save("scope", sha256);
+        if (
+          repo === ownRepo &&
+          feedback.verdict === "uncertain" &&
+          routineProof.opinion === sha256 + feedback.digest
+        )
+          await save("opinion", routineProof.opinion);
+      }
       return {
         action: "handoff",
         note: "Cambio útil. Esperando revisión e integración del worker.",

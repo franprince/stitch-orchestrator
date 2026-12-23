@@ -22,6 +22,7 @@ import {
 } from "./loop-automation";
 import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
+import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import type { Batch } from "./worker";
@@ -250,6 +251,18 @@ export class Loops {
       this.cycle.admitted(snap.board, repo, num, sha, base)
     );
   }
+  // For display on a freshly linked PR. A handoff may still proceed after
+  // spending the last credit. Dispatch also checks the current base above.
+  pendingReview(repo: string, num: number, sha: string) {
+    const board = this.boards.get(repo)?.board;
+    if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
+    if (!usesReviewRoutine(repo, this.automation?.cycle?.env ?? {})) return "api" as const;
+    const task = board.tasks.find((t) => t.pr === num);
+    if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
+    const reason = task && this.cycle.held(repo, task.id, sha);
+    return reason ? { reason } : ("routine" as const);
+  }
+
   automaticPRs(repo: string, now = Date.now()) {
     const project = this.loopPRs(repo, now);
     if (!project || project.wait) return new Set<number>();
@@ -266,7 +279,14 @@ export class Loops {
     return Object.fromEntries(
       this.repos
         .filter((r) => this.canAutomate(r))
-        .map((r) => [r, { enabled: true, astra: this.decisions!.available(r) }]),
+        .map((r) => [
+          r,
+          {
+            enabled: true,
+            astra: this.decisions!.available(r),
+            ...(usesReviewRoutine(r, this.automation?.cycle?.env ?? {}) && { reviewRoutine: true }),
+          },
+        ]),
     );
   }
 
@@ -539,7 +559,7 @@ export class Loops {
           const goals = [...new Set(options.flatMap((s) => s.goals))];
           const reason = inventory.stitchRetryAt
             ? "Stitch limitó los pedidos."
-            : !inventory.credit.remaining && !inventory.credit.selectionUntil
+            : !inventory.credit.remaining
               ? "Cupo de modelos agotado."
               : (this.cycle && !goals.length) ||
                   goals.some((id) => {
@@ -572,10 +592,6 @@ export class Loops {
             continue;
           }
           const plan = this.decisions!.plan(p.repo, board!, p.tasks, options, now);
-          if (!inventory.credit.remaining && plan.action !== "ask") {
-            for (const s of options) notes.set(s.key, plan.reason);
-            continue;
-          }
           if (plan.action !== "wait") actions?.push({ repo: p.repo, githubAt, plan });
           const label = {
             start: "Inicio automático",
@@ -643,7 +659,6 @@ export class Loops {
       this.githubSyncing ? 1 : 0,
       githubRetryAt(),
       credit.used,
-      credit.selectionUntil ?? 0,
       this.retryAt(now),
       this.decisions?.retryCooldownKey(now) ?? "",
       repoState,
@@ -678,20 +693,6 @@ export class Loops {
         const snap = this.snapshot(isArchiveAction, now, github?.fresh);
         const { projects, revision } = snap;
         if (form.get("revision") !== String(revision)) return "stale";
-        if (action === "extra-selection" || action === "cancel-extra") {
-          if (form.get("confirm") !== action || form.getAll("confirm").length !== 1)
-            return "invalid";
-          const grant = action === "extra-selection";
-          if (grant === !!snap.credit.selectionUntil) return "stale";
-          if (
-            grant &&
-            (!snap.credit.limit || snap.credit.remaining || this.stopped("*") || !this.decisions)
-          )
-            return "stale";
-          this.saveLimit(snap.limit, revision);
-          if (grant) this.budget.allowOneSelection(now);
-          return "saved";
-        }
         if (isArchiveAction) {
           const keys = form.getAll("pick");
           if (
