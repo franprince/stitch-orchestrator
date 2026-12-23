@@ -1,9 +1,24 @@
 import { createHash } from "node:crypto";
+import { apiQuotas } from "./api-quotas";
 import { fullName } from "./queue";
 import { stitchHeaders } from "./stitch";
 
 export const ownRepo = "stitch-orchestrator";
-type Goal = { id: string; title: string };
+export type Goal = {
+  id: string;
+  title: string;
+  health?: number;
+  blocked?: boolean;
+  states?: string[];
+  updated?: string;
+  progress?: string;
+};
+export const runningGoal = (g: Goal) => !!g.states?.length;
+export const accepting = (g: Goal) => g.health !== 3 && !g.blocked && !runningGoal(g);
+export type Generation = {
+  executionId: string;
+  state: "PROCESSING" | "COMPLETED" | "FAILED" | "CANCELLED";
+};
 export type Solution = {
   id: string;
   key: string;
@@ -29,6 +44,9 @@ export type LoopTask = {
   updated: number;
   pr?: number;
   ambiguousPR?: boolean;
+  remoteArchived?: boolean;
+  progress?: string;
+  outcome?: string;
 };
 export type WaitingInsight = Pick<LoopTask, "id" | "title" | "goals" | "updated">;
 export const closed = new Set(["CLOSED", "CANCELED", "CANCELLED"]);
@@ -37,6 +55,7 @@ export type Board = {
   workspace: string;
   readOnly?: boolean;
   etags?: Map<string, string>;
+  activeInsights?: WaitingInsight[];
   goals: Goal[];
   waiting?: WaitingInsight[];
   solutions: Solution[];
@@ -60,11 +79,12 @@ export class WrongProject extends Error {}
 
 const root = "https://jules.googleapis.com/v2alpha/";
 const masks = {
-  goals: "name,title,objective",
+  goals: "name,title,objective,health,blocked,states,updateTime",
   insights: "name,title,state,goals,updateTime,etag",
   assessments:
     "name,insights,title,spec(summary),taskCreated,solutionSetInfo(recommendedRank),comparisonData(axes(risk(level),scope(level))),updateTime",
-  tasks: "name,title,assessment,goals,insights,state,updateTime,artifacts(pullRequest(url))",
+  tasks:
+    "name,title,assessment,goals,insights,state,archived,updateTime,artifacts(pullRequest(url),completedMessage(summary),userVisibleFailureInfo(summary))",
   workspaces: "name,repositories(url,config(baseBranch))",
 };
 const hash = (...parts: unknown[]) =>
@@ -86,6 +106,44 @@ function matches(repo: string, ws: any) {
     ws.repositories?.length === 1 &&
     (url === fullName(repo) || url === "https://github.com/" + fullName(repo))
   );
+}
+
+function taskOutcome(
+  artifacts: {
+    completedMessage?: { summary?: string };
+    userVisibleFailureInfo?: { summary?: string };
+  }[] = [],
+) {
+  for (const a of artifacts) {
+    const text = a.completedMessage?.summary || a.userVisibleFailureInfo?.summary;
+    if (typeof text === "string" && text) return { outcome: text.slice(0, 1000) };
+  }
+  return {};
+}
+
+function goal(
+  base: string,
+  g: {
+    name: string;
+    title?: string;
+    objective?: string;
+    health?: number;
+    blocked?: boolean;
+    states?: string[];
+    updateTime?: string;
+  },
+): Goal {
+  if (g.health !== undefined && (!Number.isInteger(g.health) || g.health < -3 || g.health > 3))
+    throw Error("Invalid goal health");
+  if (g.states !== undefined && !Array.isArray(g.states)) throw Error("Invalid goal state");
+  return {
+    id: id(g.name, base + "/goals"),
+    title: g.title || g.objective || "Loop",
+    ...(g.health !== undefined && { health: g.health }),
+    ...(g.blocked && { blocked: true }),
+    ...(g.states?.length && { states: g.states }),
+    ...(g.updateTime && { updated: g.updateTime }),
+  };
 }
 
 function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
@@ -117,6 +175,8 @@ function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
     updated: Date.parse(t.updateTime) || 0,
     pr,
     ambiguousPR: ambiguousPR || undefined,
+    ...(t.archived === true && { remoteArchived: true }),
+    ...taskOutcome(t.artifacts),
   };
 }
 
@@ -159,15 +219,16 @@ export class StitchLoops implements LoopAPI {
     private imported: (repo: string) => string | undefined = () => undefined,
   ) {}
 
-  private async call(repo: string, path: string, body?: Record<string, string>) {
+  private async call(repo: string, path: string, body?: object, method = body ? "POST" : "GET") {
     if (this.stopped(repo)) throw Error("Paused");
     const res = await this.request(root + path, {
       headers: stitchHeaders(this.token),
-      method: body ? "POST" : "GET",
+      method,
       body: body && JSON.stringify(body),
       redirect: "error",
       signal: AbortSignal.timeout(15000),
     });
+    apiQuotas.observe("Stitch", res);
     if (body && [400, 401, 403, 404, 422, 429].includes(res.status))
       throw new Refused("Stitch " + res.status, res.status);
     if (!res.ok) throw Error("Stitch " + res.status);
@@ -258,10 +319,7 @@ export class StitchLoops implements LoopAPI {
     const loops = loopsRes.value;
     const { issues, options } = insightsRes.value;
     const jobs = jobsRes.value;
-    const goals = loops.map((g) => ({
-      id: id(g.name, base + "/goals"),
-      title: g.title || g.objective,
-    }));
+    const goals = loops.map((g) => goal(base, g));
     const assessments = new Map(options.map((a) => [id(a.name, base + "/assessments"), a]));
     for (const [aid, a] of assessments) {
       if (typeof a.title === "string") this.assessmentTitles.set(base + "/" + aid, a.title);
@@ -326,22 +384,26 @@ export class StitchLoops implements LoopAPI {
     // Stitch can publish an insight well before any assessment can be started.
     const covered = new Set([...taken, ...solutions.flatMap((s) => s.insights)]);
     const waiting: WaitingInsight[] = [];
+    const activeInsights: WaitingInsight[] = [];
     const etags = new Map<string, string>();
     for (const [key, issue] of issues) {
       if (typeof issue.etag === "string" && issue.etag) etags.set(key, issue.etag);
-      if (issue.state === "ACTIVE" && !covered.has(key)) {
-        waiting.push({
+      if (issue.state === "ACTIVE") {
+        const entry = {
           id: key,
           title: issue.title || "Sugerencia de Stitch",
           goals: refs(issue.goals, base + "/goals"),
           updated: Date.parse(issue.updateTime) || 0,
-        });
+        };
+        activeInsights.push(entry);
+        if (!covered.has(key)) waiting.push(entry);
       }
     }
     return {
       workspace,
       goals,
       waiting,
+      activeInsights,
       solutions,
       tasks,
       etags,
@@ -364,6 +426,113 @@ export class StitchLoops implements LoopAPI {
     if (solution(base, a, map, board.goals)?.key !== item.key) return false;
     const filter = item.insights.map((k) => 'insight_ids:"' + k + '"').join(" OR ");
     return (await this.list(repo, base + "/", "tasks", filter)).length === 0;
+  }
+
+  private resource(board: Board, kind: "tasks" | "insights" | "goals", key: string) {
+    if (board.readOnly || !valid(board.workspace) || !valid(key)) throw new WrongProject();
+    return "workspaces/" + board.workspace + "/" + kind + "/" + key;
+  }
+
+  async readGoal(repo: string, board: Board, key: string) {
+    const path = this.resource(board, "goals", key);
+    const g = goal(
+      "workspaces/" + board.workspace,
+      await this.call(repo, path + "?fields=" + masks.goals),
+    );
+    if (g.id !== key) throw new WrongProject();
+    return g;
+  }
+
+  async generation(repo: string, board: Board, key: string): Promise<Generation | undefined> {
+    const path = this.resource(board, "goals", key) + "/insightGeneration";
+    try {
+      const result = await this.call(repo, path);
+      if (
+        result.name !== path ||
+        !result.executionId ||
+        typeof result.executionId !== "string" ||
+        (result.goalId && result.goalId !== key) ||
+        !["PROCESSING", "COMPLETED", "FAILED", "CANCELLED"].includes(result.state)
+      )
+        throw Error("Invalid generation");
+      return { state: result.state, executionId: result.executionId };
+    } catch (error) {
+      if (error instanceof Error && error.message === "Stitch 404") return;
+      throw error;
+    }
+  }
+
+  async generate(repo: string, board: Board, key: string): Promise<string> {
+    const name = this.resource(board, "goals", key);
+    const result = await this.call(repo, "workspaces/" + board.workspace + "/insights/generate", {
+      goals: [name],
+    });
+    if (typeof result.executionId !== "string" || !result.executionId)
+      throw Error("Unconfirmed generation");
+    return result.executionId;
+  }
+
+  async assess(repo: string, board: Board, key: string) {
+    const name = this.resource(board, "insights", key);
+    await this.call(repo, "workspaces/" + board.workspace + "/assessments:generate", {
+      insights: [name],
+      replaceExisting: false,
+    });
+  }
+
+  async insight(
+    repo: string,
+    board: Board,
+    key: string,
+  ): Promise<{ state: string; etag?: string }> {
+    const name = this.resource(board, "insights", key);
+    const value = await this.call(repo, name + "?fields=" + masks.insights);
+    if (
+      id(value.name, "workspaces/" + board.workspace + "/insights") !== key ||
+      !["ACTIVE", "RESOLVED", "DISMISSED"].includes(value.state)
+    )
+      throw new WrongProject();
+    return { state: value.state, etag: value.etag };
+  }
+
+  async resolve(repo: string, board: Board, key: string, reason: string) {
+    const name = this.resource(board, "insights", key);
+    const value = await this.call(repo, name + ":resolve", { etag: board.etags?.get(key), reason });
+    if (value.name !== name || value.state !== "RESOLVED") throw Error("Unconfirmed resolution");
+  }
+
+  async readTask(repo: string, board: Board, key: string) {
+    const path = this.resource(board, "tasks", key);
+    const current = task(
+      repo,
+      "workspaces/" + board.workspace,
+      await this.call(repo, path + "?fields=" + masks.tasks),
+    );
+    if (current.id !== key) throw new WrongProject();
+    return current;
+  }
+
+  async message(repo: string, board: Board, key: string, text: string) {
+    const path = this.resource(board, "tasks", key) + "/activities";
+    const result = await this.call(repo, path, { userMessaged: { userMessage: text } });
+    if (
+      !result.name?.startsWith(path + "/") ||
+      !valid(result.name.slice(path.length + 1)) ||
+      result.state === "FAILED"
+    )
+      throw Error("Unconfirmed activity");
+    return result.name as string;
+  }
+
+  async archiveTask(repo: string, board: Board, key: string) {
+    const name = this.resource(board, "tasks", key);
+    const result = await this.call(
+      repo,
+      name + "?updateMask=archived",
+      { name, archived: true },
+      "PATCH",
+    );
+    if (result.name !== name || result.archived !== true) throw Error("Unconfirmed archive");
   }
 
   async dismiss(repo: string, board: Board, insight: string, reason: string) {

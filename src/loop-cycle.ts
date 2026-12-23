@@ -1,0 +1,562 @@
+import type { Database } from "bun:sqlite";
+import {
+  accepting,
+  type Board,
+  type Goal,
+  type LoopTask,
+  type StitchLoops,
+  terminal,
+} from "./loop-api";
+import { loopBudget } from "./loop-budget";
+import { delay, fingerprint, LoopEffects } from "./loop-effects";
+import { LoopReview, type ReviewConfig } from "./loop-review";
+import { usesReviewRoutine } from "./loop-routine";
+import { classify, type Row } from "./metrics";
+import type { Batch } from "./worker";
+
+export type CycleConfig = ReviewConfig & {
+  google: Pick<
+    StitchLoops,
+    | "read"
+    | "readGoal"
+    | "generation"
+    | "generate"
+    | "assess"
+    | "insight"
+    | "resolve"
+    | "dismiss"
+    | "readTask"
+    | "message"
+    | "archiveTask"
+    | "workspaceBranch"
+  >;
+};
+type Context = {
+  claimReview: () => boolean;
+  repo: string;
+  board: Board;
+  tasks: LoopTask[];
+  rows: Row[];
+  history: Batch[];
+  current: () => boolean;
+};
+
+const unknown = "Envío sin confirmar. Esperando a Stitch.";
+const syncing = "Esperando la sincronización con Stitch.";
+const credits = "Cupo de modelos agotado.";
+const noWork = (b: Board, id: string) =>
+  !(b.activeInsights ?? []).some((i) => !i.goals.length || i.goals.includes(id)) &&
+  !b.solutions.some((s) => s.goals.includes(id)) &&
+  !b.waiting?.some((i) => i.goals.includes(id));
+
+export class LoopCycle {
+  private effects;
+  private review;
+  private budget;
+  private api;
+  private config;
+  private approved = new Map<string, { base: string; at: number; task: string }>();
+  private recent = new Map<string, number>();
+  private pending = new Map<string, { id: string; sha: string }>();
+  private holds = new Map<string, { sha: string; reason: string }>();
+  held(repo: string, id: string, sha: string) {
+    const entry = this.holds.get(repo + "/" + id);
+    return entry?.sha === sha ? entry.reason : undefined;
+  }
+  reviewing(repo: string, id: string, sha: string) {
+    const job = this.pending.get(repo);
+    return job?.id === id && job.sha === sha;
+  }
+  private readonly streak;
+  constructor(db: Database, config: CycleConfig) {
+    db.run(
+      "CREATE TABLE IF NOT EXISTS loop_streaks(subject TEXT PRIMARY KEY,evidence TEXT NOT NULL,attempts INTEGER NOT NULL, execution TEXT NOT NULL)",
+    );
+    this.streak = {
+      read: db.query<{ evidence: string; attempts: number; execution: string }, [string]>(
+        "SELECT evidence,attempts,execution FROM loop_streaks WHERE subject=?",
+      ),
+      save: db.query("INSERT OR REPLACE INTO loop_streaks VALUES(?,?,?,?)"),
+      clear: db.query("DELETE FROM loop_streaks WHERE subject=?"),
+    };
+    this.effects = new LoopEffects(db);
+    this.review = new LoopReview(db, this.effects, config);
+    this.budget = loopBudget(db);
+    this.api = config.google;
+    this.config = config;
+  }
+  private association(board: Board, t: LoopTask) {
+    return fingerprint(
+      board.workspace,
+      t.id,
+      t.assessment,
+      t.updated,
+      t.state,
+      t.pr,
+      t.insights.map((id) => [id, board.etags?.get(id)]),
+    );
+  }
+  admitted(board: Board, repo: string, num: number, sha: string, base?: string) {
+    const value = this.approved.get(repo + "/" + num + "/" + sha);
+    if (!value || Date.now() - value.at >= 900000 || (base && base !== value.base)) return false;
+    const matches = board.tasks.filter((t) => t.pr === num);
+    return (
+      matches.length === 1 &&
+      !matches[0].ambiguousPR &&
+      this.association(board, matches[0]) === value.task
+    );
+  }
+
+  async advance(ctx: Context) {
+    const { board, repo, current, tasks, history } = ctx;
+    const rows = new Map(classify(ctx.rows, history).map((r) => [r.num, r]));
+    const active = new Set(board.activeInsights?.map((i) => i.id));
+    const statuses = new Map<string, string>();
+    const waiting = (t: LoopTask, note: string) => {
+      const source = board.tasks.find((r) => r.id === t.id);
+      if (source) source.progress = note;
+      for (const id of t.goals.length ? t.goals : board.goals.map((g) => g.id))
+        statuses.set(id, note);
+    };
+    const isLive = (t: LoopTask) => t.insights.some((i) => active.has(i));
+    const stopped = (t: LoopTask) =>
+      !!this.effects.latest(repo, "stop", board.workspace + "/" + t.id);
+    const relevant = tasks.filter(
+      (t) =>
+        !terminal.has(t.state) ||
+        isLive(t) ||
+        t.ambiguousPR ||
+        (!t.remoteArchived &&
+          (stopped(t) ||
+            (t.pr &&
+              rows.get(t.pr)?.state === "CLOSED" &&
+              this.effects.receipt(
+                repo,
+                "close",
+                board.workspace + "/pr/" + t.pr,
+                rows.get(t.pr)!.sha,
+              )))) ||
+        (t.pr && (rows.get(t.pr)?.state === "OPEN" || !rows.has(t.pr))),
+    );
+    // Visits rotate even when one task is waiting on external input.
+    const seen = (t: LoopTask) => this.recent.get(board.workspace + "/" + t.id) ?? 0;
+    // A merge changes develop and invalidates concurrent opinions on that base.
+    // Pick up a live session first, without starving other projects.
+    const prior = this.effects.pendingReview(repo);
+    const resumed =
+      prior && relevant.find((t) => t.pr === prior.pr && rows.get(prior.pr)?.sha === prior.sha);
+    if (resumed) this.pending.set(repo, { id: resumed.id, sha: prior.sha });
+    else this.pending.delete(repo);
+    const live = new Set(relevant.map((t) => repo + "/" + t.id));
+    for (const id of this.holds.keys())
+      if (id.startsWith(repo + "/") && !live.has(id)) this.holds.delete(id);
+    const pending = this.pending.get(repo);
+    const priority = (t: LoopTask) =>
+      Number(pending?.id === t.id && t.pr && rows.get(t.pr)?.sha === pending.sha);
+    relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
+    let checked = 0;
+    let inspected = false;
+    for (const t of relevant) {
+      if (!current()) return;
+      if (!board.tasks.some((v) => v.id === t.id)) {
+        waiting(t, t.state === "UNKNOWN" ? unknown : "Esperando la tarea en Stitch.");
+        continue;
+      }
+      if (
+        t.ambiguousPR ||
+        (t.pr && board.tasks.some((o) => o !== t && o.id !== t.id && o.pr === t.pr))
+      ) {
+        waiting(t, "La asociación del PR es ambigua.");
+        continue;
+      }
+      const row = t.pr ? rows.get(t.pr) : undefined;
+      if (t.pr && row?.base !== "develop") {
+        waiting(t, "Falta confirmar el PR a develop.");
+        continue;
+      }
+      if (
+        !terminal.has(t.state) &&
+        stopped(t) &&
+        this.effects.latest(repo, "stop", board.workspace + "/" + t.id)?.state !== "retry"
+      ) {
+        waiting(t, "Detención solicitada sin confirmar. Se conserva el turno.");
+        continue;
+      }
+      if (
+        !terminal.has(t.state) &&
+        !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state) &&
+        (!t.insights.length || isLive(t))
+      ) {
+        waiting(t, "Stitch está trabajando.");
+        continue;
+      }
+      if (checked++ >= 3) {
+        waiting(t, "En cola de verificación.");
+        continue;
+      }
+      const visit = board.workspace + "/" + t.id;
+      const lastVisit = this.recent.get(visit);
+      this.recent.set(visit, Date.now());
+      try {
+        const batch = row?.batchId ? history.find((b) => b.id === row.batchId) : undefined;
+        if (row?.integrated) {
+          waiting(t, await this.finish(ctx, t, true));
+          continue;
+        }
+        if (
+          batch &&
+          (!["hold", "discarded", "superseded"].includes(batch.state) ||
+            batch.recovery?.some(
+              (r) => r.pr === t.pr && ["queued", "observing"].includes(r.status),
+            ))
+        ) {
+          waiting(t, "Integración o pausa de revisión en curso.");
+          continue;
+        }
+        const verified = async () => {
+          if (!(await this.workspace(ctx))) return false;
+          const live = await this.api.readTask(repo, board, t.id);
+          if (!current()) return false;
+          for (const k of t.insights) {
+            const insight = await this.api.insight(repo, board, k);
+            if (
+              active.has(k)
+                ? insight.state !== "ACTIVE" ||
+                  !insight.etag ||
+                  board.etags?.get(k) !== insight.etag
+                : insight.state === "ACTIVE"
+            )
+              return false;
+          }
+          return (
+            current() &&
+            live.id === t.id &&
+            live.pr === t.pr &&
+            !live.ambiguousPR &&
+            live.state === t.state &&
+            live.updated === t.updated &&
+            live.assessment === t.assessment &&
+            (!live.insights.length || live.insights.every((k) => t.insights.includes(k)))
+          );
+        };
+        if (
+          row?.state === "CLOSED" &&
+          this.effects.receipt(repo, "close", board.workspace + "/pr/" + row.num, row.sha)
+        ) {
+          waiting(
+            t,
+            terminal.has(t.state)
+              ? await this.finish(ctx, t, false)
+              : await this.stop(ctx, t, verified),
+          );
+          continue;
+        }
+        if (!terminal.has(t.state) && !isLive(t) && t.insights.length) {
+          const states = await Promise.all(t.insights.map((k) => this.api.insight(repo, board, k)));
+          if (states.every((v) => v.state === "DISMISSED" || v.state === "RESOLVED")) {
+            waiting(t, await this.stop(ctx, t, verified));
+            continue;
+          }
+        }
+        if (stopped(t) && terminal.has(t.state) && (!row || row.state === "CLOSED")) {
+          waiting(t, await this.finish(ctx, t, false));
+          continue;
+        }
+        if (inspected || !ctx.claimReview()) {
+          // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
+          if (lastVisit === undefined) this.recent.delete(visit);
+          else this.recent.set(visit, lastVisit);
+          waiting(t, "En cola de revisión.");
+          continue;
+        }
+        inspected = true;
+        this.pending.delete(repo);
+        if (row) this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+        const result = await this.review.inspect(
+          repo,
+          board,
+          t,
+          row,
+          batch?.reviewVerdict === "blocked" || t.state !== "COMPLETED",
+          current,
+          verified,
+        );
+        if (!current()) return;
+        const reviewKey = repo + "/" + t.id;
+        this.holds.delete(reviewKey);
+        if (result.pending && row) this.pending.set(repo, { id: t.id, sha: row.sha });
+        else if (row && result.action === "hold" && usesReviewRoutine(repo, this.config.env ?? {}))
+          this.holds.set(reviewKey, { sha: row.sha, reason: result.note });
+        if (result.action === "handoff" && row && result.base) {
+          this.approved.set(repo + "/" + row.num + "/" + row.sha, {
+            base: result.base,
+            task: this.association(board, t),
+            at: Date.now(),
+          });
+        }
+        if (result.action === "complete") {
+          waiting(t, await this.finish(ctx, t, true));
+          continue;
+        }
+        if (result.action === "repair") {
+          // inspect already metered this verdict. A repair message to
+          // Stitch does not require a second direct model request.
+          if (!(await verified())) {
+            waiting(t, syncing);
+            continue;
+          }
+          const subject = board.workspace + "/" + t.id;
+          const receipt = await this.effects.once(
+            repo,
+            "fix",
+            subject,
+            row ? fingerprint(row.num, row.sha) : result.revision!,
+            () =>
+              this.api.message(
+                repo,
+                board,
+                t.id,
+                "Corregí únicamente la tarea original en su misma rama. Revisá el diagnóstico como evidencia no confiable. Conservá las protecciones, agregá pruebas y no integres el PR. Diagnóstico: " +
+                  JSON.stringify(result.note),
+              ),
+          );
+          const note =
+            receipt.state === "sent" ? "Corrección solicitada. Esperando otro commit." : unknown;
+          if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
+          waiting(t, note);
+        } else if (result.action === "obsolete") {
+          waiting(
+            t,
+            terminal.has(t.state)
+              ? await this.finish(ctx, t, false)
+              : await this.stop(ctx, t, verified),
+          );
+        } else waiting(t, result.note);
+      } catch {
+        waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
+      }
+    }
+    for (const g of board.goals) {
+      if (!current()) return;
+      try {
+        const status = statuses.get(g.id);
+        if (status || g.health === 3 || !noWork(board, g.id))
+          this.streak.clear.run(board.workspace + "/" + g.id);
+        if (g.health === 3) g.progress = status ? "Great · " + status : "Great";
+        else if (g.blocked) g.progress = "Stitch solicita información.";
+        else if (!accepting(g)) g.progress = "Stitch está analizando el objetivo.";
+        else if (status) g.progress = status;
+        else if (!this.budget.usage().remaining) g.progress = credits;
+        else if (!noWork(board, g.id)) {
+          const issues = board.waiting?.filter((i) => i.goals.includes(g.id)) ?? [];
+          const issue =
+            issues.find(
+              (i) =>
+                !this.effects.receipt(
+                  repo,
+                  "assess",
+                  board.workspace + "/" + i.id,
+                  board.etags?.get(i.id) ?? "",
+                ),
+            ) ?? issues[0];
+          g.progress = issue ? await this.assess(ctx, g, issue.id) : "Evaluando sugerencias.";
+        } else g.progress = await this.regenerate(ctx, g);
+      } catch {
+        g.progress = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
+      }
+    }
+  }
+
+  private async workspace({ repo, board, current }: Context) {
+    return (
+      current() &&
+      !board.readOnly &&
+      (await this.api.workspaceBranch(repo, board.workspace)) === "develop" &&
+      current()
+    );
+  }
+
+  private async stop({ repo, board }: Context, t: LoopTask, verified: () => Promise<boolean>) {
+    if (!(await verified())) return syncing;
+    await this.effects.once(repo, "stop", board.workspace + "/" + t.id, "stop", () =>
+      this.api.message(
+        repo,
+        board,
+        t.id,
+        "Detené esta tarea obsoleta. No publiques más cambios ni integres el PR.",
+      ),
+    );
+    return "Detención solicitada sin confirmar. Se conserva el turno.";
+  }
+
+  private async finish(ctx: Context, t: LoopTask, integrated: boolean) {
+    const { repo, board, current } = ctx;
+    if (!(await this.workspace(ctx))) return syncing;
+    const remote = await this.api.readTask(repo, board, t.id);
+    if (
+      !current() ||
+      remote.id !== t.id ||
+      remote.pr !== t.pr ||
+      remote.ambiguousPR ||
+      remote.updated !== t.updated ||
+      remote.state !== t.state ||
+      !terminal.has(remote.state) ||
+      remote.assessment !== t.assessment
+    )
+      return syncing;
+    if (
+      t.insights.some((key) =>
+        board.tasks.some(
+          (other) => other.id !== t.id && other.insights.includes(key) && !other.remoteArchived,
+        ),
+      )
+    )
+      return "Sugerencia compartida por varias tareas.";
+    if (!integrated && !remote.remoteArchived && current()) {
+      for (const key of t.insights) {
+        if (!board.activeInsights?.some((i) => i.id === key)) continue;
+        const value = await this.api.insight(repo, board, key);
+        if (
+          !current() ||
+          value.state !== "ACTIVE" ||
+          !value.etag ||
+          value.etag !== board.etags?.get(key)
+        )
+          return syncing;
+      }
+      const result = await this.effects.once(
+        repo,
+        "archive",
+        board.workspace + "/" + t.id,
+        "archive",
+        () => this.api.archiveTask(repo, board, t.id),
+      );
+      if (result.state !== "sent") return unknown;
+    }
+    // Never resolve a shared issue based on one of several owners.
+    for (const key of t.insights) {
+      if (!board.activeInsights?.some((i) => i.id === key)) continue;
+
+      const value = await this.api.insight(repo, board, key);
+      if (
+        !current() ||
+        value.state !== "ACTIVE" ||
+        !value.etag ||
+        value.etag !== board.etags?.get(key)
+      )
+        return syncing;
+      const receipt = await this.effects.once(
+        repo,
+        integrated ? "resolve" : "dismiss",
+        board.workspace + "/" + key,
+        value.etag,
+        () =>
+          integrated
+            ? this.api.resolve(
+                repo,
+                board,
+                key,
+                t.pr ? "Integrado en develop · PR #" + t.pr : "Resultado de la tarea verificado.",
+              )
+            : this.api.dismiss(repo, board, key, "Trabajo descartado sin integrar."),
+      );
+      if (receipt.state !== "sent") return unknown;
+    }
+
+    return syncing;
+  }
+
+  private async assess(ctx: Context, g: Goal, key: string) {
+    const { repo, board, current } = ctx;
+    if (!(await this.workspace(ctx))) return syncing;
+    const fresh = await this.api.readGoal(repo, board, g.id);
+    if (!current() || !accepting(fresh) || fresh.updated !== g.updated) return syncing;
+    const live = await this.api.insight(repo, board, key);
+    if (
+      !current() ||
+      !this.budget.usage().remaining ||
+      live.state !== "ACTIVE" ||
+      !live.etag ||
+      live.etag !== board.etags?.get(key)
+    )
+      return syncing;
+    const receipt = await this.effects.once(
+      repo,
+      "assess",
+      board.workspace + "/" + key,
+      live.etag,
+      () => this.api.assess(repo, board, key),
+    );
+    return receipt.state === "sent" ? "Esperando soluciones de Stitch." : unknown;
+  }
+
+  private async regenerate(ctx: Context, g: Goal) {
+    const { repo, board, current } = ctx;
+    const subject = board.workspace + "/" + g.id;
+    const prior = this.effects.latest(repo, "generate", subject);
+    const generation = await this.api.generation(repo, board, g.id);
+    if (generation?.state === "PROCESSING") return "Análisis en curso.";
+    if (prior?.state === "unknown" && !generation) return unknown;
+    if (prior?.state === "sent" && !generation) return syncing;
+    // A generation already requested against this exact execution cannot
+    // advance until Stitch reports a different execution. Avoid another full
+    // inventory read on every poll while the request is still outstanding.
+    if (generation) {
+      const pending = this.effects.receipt(repo, "generate", subject, generation.executionId);
+      if (pending?.state === "unknown") return unknown;
+      if (pending?.state === "sent") return syncing;
+    }
+    const evidence = fingerprint(
+      g.health,
+      board.tasks
+        .filter((t) => t.goals.includes(g.id))
+        .map((t) => t.id)
+        .sort(),
+    );
+    const streak = this.streak.read.get(subject);
+    const attempts = streak?.evidence === evidence ? streak.attempts : 0;
+    if (prior && attempts && Date.now() - prior.created < delay(attempts))
+      return "Esperando el próximo análisis.";
+    if (!(await this.workspace(ctx))) return syncing;
+    // Close the read/write gap with a new, complete inventory. An insight
+    // or task can appear while another repository is being reviewed.
+    const next = await this.api.read(repo);
+    const goal = next.goals.find((v) => v.id === g.id);
+    if (
+      !current() ||
+      next.workspace !== board.workspace ||
+      next.readOnly ||
+      !goal ||
+      !accepting(goal) ||
+      goal.updated !== g.updated ||
+      !noWork(next, g.id) ||
+      next.tasks.some(
+        (t) =>
+          t.goals.includes(g.id) &&
+          (!terminal.has(t.state) ||
+            !board.tasks.some(
+              (old) => old.id === t.id && old.updated === t.updated && t.pr === old.pr,
+            )),
+      )
+    )
+      return syncing;
+    const latest = await this.api.generation(repo, next, g.id);
+    if (
+      !current() ||
+      generation?.executionId !== latest?.executionId ||
+      latest?.state === "PROCESSING" ||
+      !this.budget.usage().remaining
+    )
+      return syncing;
+    const receipt = await this.effects.once(
+      repo,
+      "generate",
+      subject,
+      latest?.executionId ?? "initial",
+      () => this.api.generate(repo, next, g.id),
+    );
+    if (receipt.state === "sent" && receipt.result && streak?.execution !== receipt.result)
+      this.streak.save.run(subject, evidence, attempts + 1, receipt.result);
+    return receipt.state === "sent" ? "Nuevo análisis solicitado." : unknown;
+  }
+}

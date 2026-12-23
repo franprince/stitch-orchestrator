@@ -561,7 +561,7 @@ function createLoopPanel() {
     };
     const available = apps.some((a) => a.key);
     status.textContent = available
-      ? "Elegí qué apps ver en Loops y Pull requests. Se mantienen los permisos de lotes y releases."
+      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian."
       : "No hay apps nuevas disponibles para importar.";
     submit.hidden = !available;
     if (!available) cancel.textContent = "Cerrar";
@@ -1002,6 +1002,7 @@ function createLoopPanel() {
       body.push(viewPR);
     }
     if (t.problem && t.title !== t.problem) body.push(el("p", "", t.title));
+    if (t.progress) body.push(el("p", "", t.progress));
     if (t.automatic) body.push(el("p", "", "Inicio automático · " + t.automatic));
     if (t.state === "PENDING") body.push(submitForm("cancel", t.id, [], "Quitar de la cola"));
     if (t.state === "UNKNOWN")
@@ -1205,6 +1206,7 @@ function createLoopPanel() {
       meta.append(span("", "Inicio automático"));
     }
     const info = div("loop-copy", title, meta);
+    if (t.progress) info.append(span("loop-solution", t.progress));
     if (pending) {
       info.append(
         span(
@@ -1270,7 +1272,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. En Configuración podés cambiar el inicio automático por proyecto.",
+        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. Los modelos deciden qué iniciar y descartar. Podés pausar el proyecto desde Configuración.",
       ),
       el(
         "p",
@@ -1384,8 +1386,11 @@ function createLoopPanel() {
       for (const g of p.goals) {
         const loopKey = p.repo + "/" + g.id;
         const count = counts.byLoop.get(loopKey) || 0;
-        group.append(entry(loopKey, g.title, span("muted", count)));
-        opt.append(new Option(g.title + " (" + count + ")", loopKey));
+        const label =
+          g.title +
+          (g.health === 3 ? " · Great" : typeof g.health === "number" ? " · " + g.health : "");
+        group.append(entry(loopKey, label, span("muted", count)));
+        opt.append(new Option(label + " (" + count + ")", loopKey));
       }
       if (!p.goals.length)
         group.append(span("muted", p.error || (p.paused ? "En pausa" : "Sin loops")));
@@ -1475,6 +1480,7 @@ function createLoopPanel() {
       );
       data.loopCapacity = {
         automation: board.automation,
+        credit: board.credit,
         limit: board.limit,
         revision: board.revision,
         active: board.active,
@@ -1493,9 +1499,28 @@ function createLoopPanel() {
             ? " · Solo lectura"
             : automated
               ? " · Inicio automático"
-              : " · Inicio manual"
+              : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
       const alerts = [];
+      if (board.credit)
+        $("loop-capacity").textContent +=
+          " · API de modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
+      if (board.credit?.remaining === 0) {
+        const credit = board.credit;
+        const warning = el(
+          "p",
+          "",
+          (credit.limit ? "Cupo de API agotado." : "Cupo de API en cero.") +
+            (credit.nextAt ? " Próxima consulta a partir de " + date(credit.nextAt) + "." : "") +
+            " Las revisiones con rutinas de Claude tienen cupo independiente.",
+        );
+        alerts.push(warning);
+      }
+      if (board.stitchRetryAt > Date.now())
+        alerts.push(
+          el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),
+        );
+
       if (board.githubRetryAt > Date.now())
         alerts.push(
           el(
@@ -1510,6 +1535,10 @@ function createLoopPanel() {
         if (p.paused) {
           alerts.push(el("p", "", p.repo + " · En pausa"));
           continue;
+        }
+        for (const g of p.goals) {
+          if (g.progress && (loop === p.repo + "/" + g.id || (!loop && projects.length === 1)))
+            alerts.push(el("p", "", g.title + " · " + g.progress));
         }
         if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
         else if (p.at && Date.now() - p.at > 6 * 60_000)

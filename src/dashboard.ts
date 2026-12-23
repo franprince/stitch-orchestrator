@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
 import { ConflictFixes } from "./conflict-fixes";
 import {
@@ -188,27 +189,56 @@ export class Dashboard {
     const planning = rows.length
       ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
       : undefined;
-    // A project can wait for CI longer than the five-minute planning cache.
-    // A scope receipt is only created after inspecting the pinned patch. Keep
-    // reporting that inspection while the worker waits to plan against develop.
+    // A project can wait for CI, pause, or restart longer than the five-minute
+    // planning cache. Re-hydrate missing planning entries for all open develop
+    // PRs from persisted Astra scope verdicts in a single batch query.
     if (planning) {
-      for (const row of rows) {
-        if (row.scope?.status !== "sensitive" || !row.scope.templateOnly) continue;
-        const key = reviewRequestKey(row);
-        if (planning.has(key)) continue;
-        const decision = this.worker.scopeDecision(row.repo, row.num, row.sha);
-        if (decision?.verdict === "backoff")
-          planning.set(key, { status: "waiting", source: "worker", reason: "astra-backoff" });
-        if (decision?.verdict === "allow")
-          planning.set(key, { status: "eligible", source: "worker" });
-        if (decision?.verdict === "manual")
-          planning.set(key, {
-            status: "excluded",
-            source: "worker",
-            reasons: ["astra-manual"],
-            astraReason: decision.reason,
-            astraModel: decision.model,
-          });
+      const missing = rows.filter(
+        (row) =>
+          row.state === "OPEN" &&
+          !row.draft &&
+          row.base === "develop" &&
+          !planning.has(reviewRequestKey(row)),
+      );
+      if (missing.length) {
+        const decisions = this.worker.scopeDecisions(missing);
+        for (const row of missing) {
+          const key = reviewRequestKey(row);
+          const decision = decisions.get(key);
+          if (!decision) continue;
+          if (decision.verdict === "manual") {
+            planning.set(key, {
+              status: "excluded",
+              source: "worker",
+              reasons: ["astra-manual"],
+              ...(decision.reason ? { astraReason: decision.reason } : {}),
+              ...(decision.model ? { astraModel: decision.model } : {}),
+            });
+          } else if (decision.verdict === "error") {
+            planning.set(key, {
+              status: "excluded",
+              source: "worker",
+              reasons: ["astra-error"],
+            });
+          } else if (decision.verdict === "backoff") {
+            planning.set(key, {
+              status: "waiting",
+              source: "worker",
+              reason: "astra-backoff",
+            });
+          } else if (decision.verdict === "unconfirmed" || decision.verdict === "uncertain") {
+            planning.set(key, {
+              status: "waiting",
+              source: "worker",
+              reason: "astra-unavailable",
+            });
+          } else if (decision.verdict === "allow") {
+            const templateOnly = row.scope?.status === "sensitive" && !!row.scope.templateOnly;
+            if (templateOnly || row.eligibility?.status !== "excluded") {
+              planning.set(key, { status: "eligible", source: "worker" });
+            }
+          }
+        }
       }
     }
     const controls = this.worker.controls;
@@ -266,9 +296,11 @@ export class Dashboard {
       const active = isActiveDevelopRow(row);
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
-      const loopPR = automatic && loopCandidate(row);
+      const loopPR =
+        automatic &&
+        (loopCandidate(row) || (row.repo !== ownRepo && !batchRepoSet.has(row.repo) && active));
       const commitBlock =
-        loopPR && !project?.wait && !codexPaused
+        row.repo === ownRepo && loopPR && !project?.wait && !codexPaused
           ? this.loopBlocks.get(row.num + ":" + row.sha)
           : undefined;
       const loopManual = Boolean(commitBlock?.manual);
@@ -297,7 +329,11 @@ export class Dashboard {
         !requestMap?.has(reviewRequestKey(row));
       const loopReassess = needsOpinion && !project?.wait && !resolution.astra;
       const loopBlock = loopPR
-        ? (project?.wait ?? (codexPaused ? "Las revisiones están en pausa." : commitBlock?.reason))
+        ? (project?.wait ??
+          (paused || isStopped(row.repo)
+            ? "Las revisiones están en pausa."
+            : (commitBlock?.reason ??
+              (row.scope?.status !== "ok" ? "Esperando verificación del cambio." : undefined))))
         : needsOpinion
           ? (project?.wait ?? resolution.astra)
           : undefined;
@@ -329,6 +365,10 @@ export class Dashboard {
         conflictFix && ["applying", "applied", "unknown"].includes(conflictFix.result);
       return {
         ...row,
+        pendingReview:
+          active && automatic && !project?.wait
+            ? this.loops?.pendingReview(row.repo, row.num, row.sha)
+            : undefined,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
         ...(commitBlock?.retryAt &&
@@ -483,8 +523,9 @@ export class Dashboard {
       for (const row of candidates.slice(0, 2)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
-        const current = () => {
+        const current = (base?: string) => {
           if (!this.configured || !this.loops?.automaticPRs(ownRepo).has(row.num)) return false;
+          if (base && !this.loops.allowsReview(ownRepo, row.num, row.sha, base)) return false;
           const latest = this.metrics.pullRows(ownRepo, row.num)[0];
           return (
             latest?.sha === row.sha &&
@@ -594,38 +635,33 @@ export class Dashboard {
     const result = worker.q.db
       .transaction(() => {
         const settings = loops?.settings();
-        const manual = new Set(settings?.manualRepos);
-        for (const [name, value] of form) {
-          if (!name.startsWith("loopMode.")) continue;
-          const repo = name.slice("loopMode.".length);
-          if (
-            action !== "save" ||
-            raw === null ||
-            !loops?.canAutomate(repo) ||
-            (repo !== ownRepo && !this.batchRepos.includes(repo)) ||
-            form.getAll(name).length !== 1
-          )
-            return "invalid";
-          if (value === "manual") manual.add(repo);
-          else if (value === "auto") manual.delete(repo);
-          else return "invalid";
-        }
+        const credit = form.get("loopCredit");
+        if ([...form.keys()].some((k) => k.startsWith("loopMode."))) return "invalid";
+        if (
+          credit !== null &&
+          (raw === null ||
+            !/^(0|[1-9]\d{0,3})$/.test(credit) ||
+            form.getAll("loopCredit").length !== 1)
+        )
+          return "invalid";
         if (raw !== null) {
           if (!settings || !validLoopLimit(raw)) return "invalid";
           if (form.get("loopRevision") !== String(settings.revision)) return "stale";
         }
         const result = worker.controls.change(form, this.batchRepos, this.scopes);
         if (result === "invalid" || result === "stale") return result;
-        const previous = settings?.manualRepos ?? [];
         if (
           loops &&
           settings &&
           raw !== null &&
           (Number(raw) !== settings.limit ||
-            manual.size !== previous.length ||
-            previous.some((r) => !manual.has(r)))
+            (credit !== null && Number(credit) !== loops.budget.limit))
         ) {
-          loops.saveLimit(Number(raw), settings.revision, [...manual]);
+          loops.saveLimit(
+            Number(raw),
+            settings.revision,
+            credit === null ? undefined : Number(credit),
+          );
           loopChanged = true;
         }
         return result;
@@ -633,16 +669,16 @@ export class Dashboard {
       .immediate();
     if (result === "resume" || result === "start" || (result === "save" && form.has("busySeconds")))
       this.wake();
-    if (result === "start" || loopChanged) loops?.wake();
+    if (result === "start" || result === "resume" || loopChanged) loops?.wake();
     return result;
   }
   private stateVersionInfo(now = Date.now()) {
     const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
     const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
     const lastTickFresh = this.lastTick > 0 && now - this.lastTick < 5 * 60_000 ? 1 : 0;
-    const loopCapacity = this.loops?.capacity();
+    const loopCapacity = this.loops?.capacity(now);
     const loopKey = loopCapacity
-      ? `${this.loops!.repos.join(",")}|${loopCapacity.limit}:${loopCapacity.revision}:${loopCapacity.active}:${loopCapacity.pending}`
+      ? `${this.loops!.repos.join(",")}|${loopCapacity.limit}:${loopCapacity.revision}:${loopCapacity.active}:${loopCapacity.pending}:${loopCapacity.credit.used}:${loopCapacity.stitchRetryAt}`
       : "";
     const eligibilityBucket = Math.floor(now / 300_000);
     const version = [
@@ -724,6 +760,7 @@ export class Dashboard {
     const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
+      credit: this.loops?.budget.usage(),
       quota,
       stopped,
       worker: this.worker,
@@ -748,7 +785,7 @@ export class Dashboard {
         }
       },
     ).map((row) => {
-      const { scope, ...view } = row;
+      const { scope, pendingReview, ...view } = row;
       return {
         ...view,
         processing: processing(row),
@@ -886,7 +923,7 @@ export class Dashboard {
       base = this.computeBaseSnapshot(version, loopCapacity);
       this.cachedSnapshot = { version, base };
     }
-    return { ...base, githubRetryAt: githubRetryAt(), csrf };
+    return { ...base, apiQuotas: apiQuotas.snapshot(), githubRetryAt: githubRetryAt(), csrf };
   }
   listBatches(params: URLSearchParams) {
     const { rows, batches, stopped, byPR, latest } = this.loadState();
@@ -906,7 +943,7 @@ export class Dashboard {
     const detail = prDetailData(repo, num, rows, batches, { byPR, byBatch });
     if (!detail) return null;
     const decision = this.worker.scopeDecision(repo, num, detail.pr.sha);
-    return decision ? { ...detail, scopeDecision: decision } : detail;
+    return { ...detail, ...(decision ? { scopeDecision: decision } : {}) };
   }
   async handle(req: Request) {
     const u = new URL(req.url),
@@ -1007,7 +1044,13 @@ export class Dashboard {
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
         const state = this.stateVersionInfo();
-        const etag = weakEtag(path, state.version, String(githubRetryAt()), session.csrf);
+        const etag = weakEtag(
+          path,
+          state.version,
+          String(apiQuotas.revision),
+          String(githubRetryAt()),
+          session.csrf,
+        );
         return conditionalJson(etag, () => this.snapshot(session.csrf, state));
       }
       const data = this.snapshot(session.csrf);

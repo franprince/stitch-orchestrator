@@ -2010,9 +2010,27 @@ dialog .settings-note {
   color: var(--text);
   font-weight: 650;
 }
-.review-controls .settings-group label.loop-mode {
-  grid-template-columns: minmax(0, 1fr) 142px;
-  font-weight: 500;
+.api-reading,
+.loop-mode,
+.review-controls .settings-group label.setting {
+  display: grid;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  text-align: left;
+  border-top: 1px solid var(--line);
+}
+.api-reading p,
+.review-controls .settings-group label.setting small {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.api-reading > span {
+  font-size: 12px;
+}
+.review-controls .settings-group .setting-value {
+  width: 84px;
 }
 .loop-mode small {
   display: block;

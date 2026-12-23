@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { apiQuotas } from "./api-quotas";
 import { filePageSize, maxSourceFiles } from "./batch-limits";
 import { type SourceScope, sourceScope } from "./candidate";
 import { mapWithConcurrency } from "./concurrency";
@@ -264,6 +265,8 @@ function sanitizeSyncError(error: unknown): string {
       return "Tiempo de espera agotado";
     const http = error.message.match(/^GitHub metrics (\d{3})$/);
     if (http) return "HTTP " + http[1];
+    if (error.message === "GitHub repository not found")
+      return "Repositorio no encontrado. Verificá el nombre y el acceso de GITHUB_TOKEN al repositorio.";
     if (error.message === "GraphQL metrics unavailable") return "Error de GraphQL";
     if (error.name === "TypeError") return "Error de red";
   }
@@ -479,8 +482,19 @@ export class Metrics {
         redirect: "error",
         signal: AbortSignal.timeout(30000),
       });
+      apiQuotas.observe("GitHub GraphQL", res);
       if (!res.ok) throw Error("GitHub metrics " + res.status);
       const json = await res.json();
+      // A missing nested PR or file does not imply missing repository access.
+      if (
+        json.data?.repository === null &&
+        Array.isArray(json.errors) &&
+        json.errors.some(
+          (e: { type?: string; path?: unknown[] }) =>
+            e?.type === "NOT_FOUND" && e.path?.length === 1 && e.path[0] === "repository",
+        )
+      )
+        throw Error("GitHub repository not found");
       if (json.errors?.length || !json.data?.repository) throw Error("GraphQL metrics unavailable");
       return json.data.repository;
     };

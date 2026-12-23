@@ -4,6 +4,7 @@ import { mapWithConcurrency } from "./concurrency";
 import { githubRetryAt } from "./github";
 import { advisorFor, recentSync, titleKey } from "./loop-advisor";
 import {
+  accepting,
   type Board,
   closed,
   type LoopAPI,
@@ -19,6 +20,9 @@ import {
   LoopDecisions,
   type Plan,
 } from "./loop-automation";
+import { loopBudget } from "./loop-budget";
+import { LoopCycle } from "./loop-cycle";
+import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import type { Batch } from "./worker";
@@ -56,7 +60,7 @@ type Order = {
   created: number;
   state: "PENDING" | "UNKNOWN" | "ACCEPTED" | "REFUSED" | "SKIPPED" | "SEEN" | "CANCELLED";
 };
-type Settings = { limit: number; revision: number; manualRepos?: string[] };
+type Settings = { limit: number; revision: number };
 const initial: Settings = { limit: 5, revision: 0 };
 export const validLoopLimit = (raw: string) => /^([1-9]|1[0-9]|20)$/.test(raw);
 export const LOOP_SYNC_COOLDOWN_MS = 20_000;
@@ -77,6 +81,8 @@ const local = (o: Order): LoopTask => ({
 });
 
 export class Loops {
+  readonly budget;
+  private cycle?: LoopCycle;
   private boards = new Map<string, Snapshot>();
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
@@ -102,9 +108,14 @@ export class Loops {
     private batches?: (repos: string[]) => Batch[],
     private automation?: LoopAutomation,
   ) {
+    this.budget = loopBudget(db);
+    if (automation?.cycle) this.cycle = new LoopCycle(db, automation.cycle);
     if (automation) this.decisions = new LoopDecisions(db, automation);
     db.run(`
       CREATE TABLE IF NOT EXISTS loop_settings (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS loop_backoff(id INTEGER PRIMARY KEY,until INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS loop_cursor(id INTEGER PRIMARY KEY,repo TEXT NOT NULL);
+      UPDATE loop_settings SET data=json_remove(data,'$.manualRepos') WHERE json_type(data,'$.manualRepos') IS NOT NULL;
       CREATE TABLE IF NOT EXISTS loop_archive (key TEXT PRIMARY KEY, archived INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS loop_orders (
         repo TEXT NOT NULL, workspace TEXT NOT NULL, assessment TEXT NOT NULL,
@@ -132,7 +143,23 @@ export class Loops {
     return JSON.parse(row.data);
   }
 
-  capacity() {
+  private retryAt(now = Date.now()) {
+    const until =
+      this.db.query<{ until: number }, []>("SELECT until FROM loop_backoff WHERE id=1").get()
+        ?.until ?? 0;
+    return until > now ? until : 0;
+  }
+  private unseen() {
+    return this.activeOrdersStmt
+      .all()
+      .filter(
+        (o) =>
+          o.state !== "PENDING" &&
+          this.repos.includes(o.repo) &&
+          !this.boards.get(o.repo)?.board.workspace,
+      ).length;
+  }
+  capacity(now = Date.now()) {
     const settings = this.settings();
     const grouped = new Map<
       string,
@@ -144,7 +171,7 @@ export class Loops {
       if (list) list.push(row);
       else grouped.set(key, [row]);
     }
-    let active = 0;
+    let active = this.unseen();
     let pending = 0;
     for (const repo of this.repos) {
       const board = this.boards.get(repo)?.board;
@@ -166,16 +193,19 @@ export class Loops {
     return {
       limit: settings.limit,
       revision: settings.revision,
-      automation: this.modes(settings),
+      automation: this.modes(),
+      credit: this.budget.usage(now),
+      stitchRetryAt: this.retryAt(now),
       active,
       pending,
     };
   }
 
   // Caller holds the settings transaction and wakes the poller after commit.
-  saveLimit(limit: number, revision: number, manualRepos = this.settings().manualRepos) {
+  saveLimit(limit: number, revision: number, credit = this.budget.limit) {
+    this.budget.setLimit(credit);
     this.db.run("UPDATE loop_settings SET data=? WHERE id=1", [
-      JSON.stringify({ limit, revision: revision + 1, manualRepos }),
+      JSON.stringify({ limit, revision: revision + 1 }),
     ]);
   }
 
@@ -191,7 +221,7 @@ export class Loops {
   // Neither a branch prefix nor text in a PR is sufficient.
   loopPRs(repo: string, now = Date.now()): { linked: Set<number>; wait?: string } | undefined {
     const snapshot = this.boards.get(repo);
-    if (!snapshot || !this.canAutomate(repo) || this.settings().manualRepos?.includes(repo)) return;
+    if (!snapshot || !this.canAutomate(repo)) return;
     const linked = new Set<number>();
     for (const task of snapshot.board.tasks) {
       if (task.pr && !task.ambiguousPR && task.state === "COMPLETED") linked.add(task.pr);
@@ -208,18 +238,54 @@ export class Loops {
     return { linked };
   }
 
-  automaticPRs(repo: string, now = Date.now()) {
-    const project = this.loopPRs(repo, now);
-    return project && !project.wait ? project.linked : new Set<number>();
+  allowsReview(repo: string, num: number, sha: string, base: string) {
+    if (!this.cycle || !this.repos.includes(repo)) return true;
+    const snap = this.boards.get(repo);
+    if (!snap || snap.error || !recentSync(snap.at, Date.now())) return false;
+    if (!snap.board.tasks.some((t) => t.pr === num)) return true;
+    const project = this.loopPRs(repo);
+    return (
+      !!project &&
+      !project.wait &&
+      project.linked.has(num) &&
+      this.cycle.admitted(snap.board, repo, num, sha, base)
+    );
+  }
+  // For display on a freshly linked PR. A handoff may still proceed after
+  // spending the last credit. Dispatch also checks the current base above.
+  pendingReview(repo: string, num: number, sha: string) {
+    const board = this.boards.get(repo)?.board;
+    if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
+    if (!usesReviewRoutine(repo, this.automation?.cycle?.env ?? {})) return "api" as const;
+    const task = board.tasks.find((t) => t.pr === num);
+    if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
+    const reason = task && this.cycle.held(repo, task.id, sha);
+    return reason ? { reason } : ("routine" as const);
   }
 
-  private modes(settings: Settings) {
+  automaticPRs(repo: string, now = Date.now()) {
+    const project = this.loopPRs(repo, now);
+    if (!project || project.wait) return new Set<number>();
+    if (!this.cycle) return project.linked;
+    return new Set(
+      this.metrics
+        ?.loopPRRows([...project.linked].map((num) => ({ repo, num })))
+        .filter((r) => this.cycle!.admitted(this.boards.get(repo)!.board, repo, r.num, r.sha))
+        .map((r) => r.num),
+    );
+  }
+
+  private modes() {
     return Object.fromEntries(
       this.repos
         .filter((r) => this.canAutomate(r))
         .map((r) => [
           r,
-          { enabled: !settings.manualRepos?.includes(r), astra: this.decisions!.available(r) },
+          {
+            enabled: true,
+            astra: this.decisions!.available(r),
+            ...(usesReviewRoutine(r, this.automation?.cycle?.env ?? {}) && { reviewRoutine: true }),
+          },
         ]),
     );
   }
@@ -416,14 +482,16 @@ export class Loops {
       },
     );
     pending.sort((a, b) => a.created - b.created);
-    const active = projects.reduce((n, p) => n + p.tasks.filter(busy).length, 0);
+    const active = this.unseen() + projects.reduce((n, p) => n + p.tasks.filter(busy).length, 0);
     return {
       projects,
       active,
       pending,
       limit: settings.limit,
       revision: settings.revision,
-      automation: this.modes(settings),
+      automation: this.modes(),
+      credit: this.budget.usage(now),
+      stitchRetryAt: this.retryAt(now),
     };
   }
 
@@ -488,6 +556,22 @@ export class Loops {
         const ready = this.automation?.ready?.(p.repo) !== false;
         for (const options of Map.groupBy(solutions, (s) => s.insights.join("/")).values()) {
           const first = options[0];
+          const goals = [...new Set(options.flatMap((s) => s.goals))];
+          const reason = inventory.stitchRetryAt
+            ? "Stitch limitó los pedidos."
+            : !inventory.credit.remaining
+              ? "Cupo de modelos agotado."
+              : (this.cycle && !goals.length) ||
+                  goals.some((id) => {
+                    const g = p.goals.find((g) => g.id === id);
+                    return g ? !accepting(g) : !!this.cycle;
+                  })
+                ? "Objetivo en pausa, en análisis o Great."
+                : "";
+          if (reason) {
+            for (const s of options) notes.set(s.key, reason);
+            continue;
+          }
           if (!ready) {
             for (const s of options)
               notes.set(
@@ -496,8 +580,15 @@ export class Loops {
               );
             continue;
           }
-          if (p.tasks.some((t) => first.insights.some((i) => t.insights.includes(i)))) {
-            for (const s of options) notes.set(s.key, "Inicio manual · Ya hubo un pedido.");
+          const past = p.tasks.find((t) => first.insights.some((i) => t.insights.includes(i)));
+          if (past) {
+            const message =
+              past.state === "REFUSED"
+                ? "Stitch rechazó el pedido."
+                : past.state === "CANCELLED"
+                  ? "Pedido cancelado."
+                  : "Esperando sincronización de un pedido anterior.";
+            for (const s of options) notes.set(s.key, message);
             continue;
           }
           const plan = this.decisions!.plan(p.repo, board!, p.tasks, options, now);
@@ -539,6 +630,7 @@ export class Loops {
   }
 
   viewVersion(now = Date.now()) {
+    const credit = this.budget.usage(now);
     const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
     const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
     const githubStamps = new Map<string, number>();
@@ -566,6 +658,8 @@ export class Loops {
       this.syncCycle,
       this.githubSyncing ? 1 : 0,
       githubRetryAt(),
+      credit.used,
+      this.retryAt(now),
       this.decisions?.retryCooldownKey(now) ?? "",
       repoState,
     ].join("|");
@@ -594,7 +688,7 @@ export class Loops {
       .transaction(() => {
         const action = form.get("action");
         const isArchiveAction = action === "archive" || action === "restore";
-        const now = isArchiveAction ? Date.now() : 0;
+        const now = Date.now();
         const github = isArchiveAction ? this.githubFreshness(now) : undefined;
         const snap = this.snapshot(isArchiveAction, now, github?.fresh);
         const { projects, revision } = snap;
@@ -806,10 +900,15 @@ export class Loops {
     for (const order of snap.pending) {
       const { repo, item } = order;
       const board = this.boards.get(repo)!.board;
-      if (this.stopped(repo) || this.boards.get(repo)!.error) continue;
+      if (
+        this.stopped(repo) ||
+        this.boards.get(repo)!.error ||
+        this.automation?.ready?.(repo) === false
+      )
+        continue;
       const limitBefore = first ? snap.limit : this.settings().limit;
       first = false;
-      if (active >= limitBefore) break;
+      if (active >= limitBefore || this.retryAt()) break;
       let valid: boolean;
       try {
         valid = await this.api.check(repo, board, item);
@@ -818,7 +917,12 @@ export class Loops {
         this.boards.get(repo)!.error = "No se pudo verificar la solución.";
         continue;
       }
-      if (this.stopped(repo) || this.boards.get(repo)!.error) continue;
+      if (
+        this.stopped(repo) ||
+        this.boards.get(repo)!.error ||
+        this.automation?.ready?.(repo) === false
+      )
+        continue;
       if (!valid) {
         this.move(order, "SKIPPED");
         board.solutions = board.solutions.filter((s) => !overlaps(s, item));
@@ -835,11 +939,85 @@ export class Loops {
       if (await this.submit(repo, board, item)) active++;
       if (this.boards.get(repo)!.error) break;
     }
-    if (Object.values(snap.automation).some((mode) => mode.enabled))
-      await this.automate(snap.pending.length ? this.snapshot() : snap);
+    let inventory = snap.pending.length ? this.snapshot() : snap;
+    const revision = this.manualRevision;
+    // A backlog of reviews could otherwise take every newly freed slot.
+    // Alternate priority when the remaining credits fit in one review pass.
+    const selectFirst =
+      this.cycle &&
+      inventory.credit.remaining > 0 &&
+      inventory.credit.remaining <= 3 &&
+      inventory.active < inventory.limit &&
+      this.db
+        .query(
+          "SELECT 1 FROM (SELECT purpose FROM loop_model_calls ORDER BY id DESC LIMIT 1) WHERE purpose IN ('review','scope','repair')",
+        )
+        .get();
+    if (selectFirst) {
+      await this.automate(inventory);
+      inventory = this.snapshot();
+    }
+    if (this.cycle && this.metrics && !this.retryAt()) {
+      const github = this.githubFreshness(Date.now());
+      const projects = inventory.projects.filter(
+        (p) => p.ready && this.canAutomate(p.repo) && github.fresh.has(p.repo),
+      );
+      const last = this.db
+        .query<{ repo: string }, []>("SELECT repo FROM loop_cursor WHERE id=2")
+        .get();
+      if (last)
+        projects.push(...projects.splice(0, projects.findIndex((p) => p.repo === last.repo) + 1));
+      let reviews = 0;
+      const repos = projects.map((p) => p.repo);
+      const rows = Map.groupBy(this.metrics.rowsForRepos(repos), (r) => r.repo);
+      const history = Map.groupBy(this.batches?.(repos) ?? [], (b) => b.repo);
+      await mapWithConcurrency(projects, 2, async (p) => {
+        const repo = p.repo;
+        const current = () => {
+          const now = Date.now();
+          const latest = this.githubFreshness(now);
+          return (
+            !this.stopped(repo) &&
+            this.automation?.ready?.(repo) !== false &&
+            !this.retryAt() &&
+            this.manualRevision === revision &&
+            this.settings().revision === snap.revision &&
+            recentSync(p.at, now) &&
+            latest.fresh.has(repo) &&
+            latest.stamps.get(repo) === github.stamps.get(repo)
+          );
+        };
+        if (!current()) return;
+        try {
+          const claimReview = () => {
+            if (reviews >= 3) return false;
+            reviews++;
+            this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(2,?)", [repo]);
+            return true;
+          };
+          await this.cycle!.advance({
+            repo,
+            claimReview,
+            board: this.boards.get(repo)!.board,
+            tasks: p.tasks,
+            rows: rows.get(repo) ?? [],
+            history: history.get(repo) ?? [],
+            current,
+          });
+        } catch {
+          this.boards.get(repo)!.error = "Error de verificación. Se volverá a intentar.";
+        }
+      });
+    }
+    if (
+      !selectFirst &&
+      revision === this.manualRevision &&
+      Object.values(snap.automation).some((mode) => mode.enabled)
+    )
+      await this.automate(inventory);
   }
 
-  private async submit(repo: string, board: Board, item: Solution) {
+  private async submit(repo: string, board: Board, item: Solution, automatic = false) {
     const order = { workspace: board.workspace, item };
     try {
       const task = await this.api.start(repo, board, item);
@@ -849,6 +1027,20 @@ export class Loops {
       return active;
     } catch (err) {
       const refused = err instanceof Refused;
+      if (refused && err.status === 429) {
+        this.db
+          .transaction(() => {
+            this.db.run("INSERT OR REPLACE INTO loop_backoff VALUES(1,?)", [Date.now() + 300000]);
+            if (automatic)
+              this.db.run(
+                "DELETE FROM loop_orders WHERE workspace=? AND assessment=? AND state='UNKNOWN'",
+                [board.workspace, item.id],
+              );
+            else this.move(order, "PENDING");
+          })
+          .immediate();
+        return false;
+      }
       if (refused) this.move(order, "REFUSED");
       this.boards.get(repo)!.error = refused
         ? "Stitch rechazó la solicitud."
@@ -862,10 +1054,18 @@ export class Loops {
     const manualRevision = this.manualRevision;
     const now = Date.now();
     this.withAdvice(snap, this.githubFreshness(now), now, actions);
-    // Confirmed manual requests have priority. Use spare slots for suggested
-    // work before waiting for a single billed decision per poll.
+    // Honor explicit requests and cached decisions first. Rotate the single
+    // new selection per poll across the live registry, including after restart.
     const priority = { start: 0, discard: 1, ask: 2, wait: 3 };
-    actions.sort((a, b) => priority[a.plan.action] - priority[b.plan.action]);
+    const cursor = this.db
+      .query<{ repo: string }, []>("SELECT repo FROM loop_cursor WHERE id=1")
+      .get();
+    const start = cursor ? this.repos.indexOf(cursor.repo) + 1 : 0;
+    const rank = (r: string) =>
+      (this.repos.indexOf(r) + this.repos.length - start) % this.repos.length;
+    actions.sort(
+      (a, b) => priority[a.plan.action] - priority[b.plan.action] || rank(a.repo) - rank(b.repo),
+    );
     let active = snap.active;
     let asked = false;
     const startsByRepo = new Map<string, Solution[]>();
@@ -876,25 +1076,27 @@ export class Loops {
       const { board } = snapshot;
       const first = initial.options[0];
       const started = startsByRepo.get(repo) ?? [];
-      const needsContext =
-        initial.action === "ask" ||
-        (initial.action === "start" && initial.item.advice.verdict === "review");
-      // As in a manual bulk start, independent recommendations from this
-      // snapshot can share a goal. Never reuse an outdated Astra context.
+
+      // Never reuse a choice evaluated before related work started.
       if (
         started.some(
           (s) =>
             overlaps(s, first) ||
-            (needsContext && s.goals.some((g) => first.goals.includes(g))) ||
+            s.goals.some((g) => first.goals.includes(g)) ||
             initial.options.some((o) => titleKey(o.title) === titleKey(s.title)),
         )
       )
         continue;
+      // A selection may spend the last model credit. Its verdict still
+      // authorizes this one action, subject to all live policy checks.
+      let evaluated = false;
       const current = () => {
         const at = Date.now();
         const github = this.githubFreshness(at);
         return (
           !snapshot.error &&
+          !this.retryAt() &&
+          (evaluated || this.budget.canSelect()) &&
           !this.stopped(repo) &&
           this.canAutomate(repo) &&
           this.automation?.ready?.(repo) !== false &&
@@ -908,15 +1110,40 @@ export class Loops {
         );
       };
       if (!current()) continue;
+      const verifyGoals = async () => {
+        const google = this.automation?.cycle?.google;
+        if (!google) return true;
+        for (const id of new Set(initial.options.flatMap((o) => o.goals))) {
+          const g = await google.readGoal(repo, board, id);
+          if (!accepting(g) || board.goals.find((i) => i.id === id)?.updated !== g.updated)
+            return false;
+        }
+        return current();
+      };
       let plan = initial;
       if (plan.action === "ask") {
+        try {
+          let valid = true;
+          for (const option of plan.options)
+            if (!current() || !(await this.api.check(repo, board, option))) {
+              valid = false;
+              break;
+            }
+          if (!valid || !current() || !(await verifyGoals())) continue;
+        } catch {
+          snapshot.error = "No se pudo verificar la solución.";
+          continue;
+        }
+        this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
         asked = true;
         await this.decisions!.ask(repo, plan.question);
+        evaluated = true;
         if (!current()) continue;
         const project = snap.projects.find((p) => p.repo === repo)!;
         plan = this.decisions!.plan(repo, board, project.tasks, plan.options);
       }
       try {
+        if (plan.action === "wait" || plan.action === "ask" || !(await verifyGoals())) continue;
         if (plan.action === "discard") {
           await this.dismiss(repo, board, plan, current);
           continue;
@@ -943,7 +1170,7 @@ export class Loops {
           continue;
         started.push(item);
         startsByRepo.set(repo, started);
-        if (await this.submit(repo, board, item)) active++;
+        if (await this.submit(repo, board, item, true)) active++;
       } catch {
         snapshot.error = "No se pudo verificar la solución.";
       }
@@ -953,6 +1180,7 @@ export class Loops {
   private async dismiss(repo: string, board: Board, plan: Plan, current: () => boolean) {
     if (!this.api.dismiss) return;
     const first = plan.options[0];
+    if (this.cycle && first.insights.some((id) => !board.etags?.get(id))) return;
     const title = first.problem || first.title;
     for (const s of plan.options) if (!current() || !(await this.api.check(repo, board, s))) return;
     for (const insight of first.insights) {

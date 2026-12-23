@@ -558,10 +558,9 @@ test("only a linked Loop with an inconclusive vote gets one automatic Astra and 
       s.panel.metrics,
       undefined,
       undefined,
-      { repos: [repo] },
+      { repos: [repo], ready: () => mode !== "disabled" },
     );
     s.panel.loops = loops;
-    if (mode === "disabled") loops.saveLimit(5, 0, [repo]);
     if (mode === "protected") {
       s.files[0].filename = "src/auth/secret.ts";
       s.sync();

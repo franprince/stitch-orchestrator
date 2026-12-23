@@ -100,7 +100,7 @@ export class ReviewControls {
             this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, scope]);
         } else if (action !== "pause") {
           const limit = form.get("limit") ?? "";
-          if (!/^[1-9]\d{0,3}$/.test(limit)) return "invalid";
+          if (!/^(0|[1-9]\d{0,3})$/.test(limit)) return "invalid";
           current.limit = Number(limit);
           for (const key of Object.keys(ranges) as Setting[]) {
             const raw = form.get(key);
@@ -145,8 +145,8 @@ export function quota(
   const recent = history
     .filter((b) => b.started > now - windowMs)
     .sort((a, b) => a.started - b.started);
-  const remaining = Math.max(0, limit - recent.length);
-  const nextAt = remaining ? null : recent[recent.length - limit].started + windowMs;
+  const remaining = limit === 0 ? null : Math.max(0, limit - recent.length);
+  const nextAt = remaining !== 0 ? null : recent[recent.length - limit].started + windowMs;
   const counts = Object.fromEntries(
     repos.map((r) => [r, recent.filter((b) => b.repo === r).length]),
   );
@@ -154,11 +154,17 @@ export function quota(
     history.reduce((t, b) => (b.repo === r ? Math.max(t, b.started) : t), 0);
   // A repo can use a flex slot only if everyone still waiting keeps a first turn.
   const available = repos.filter(
-    (r) => !stopped.includes("*") && !stopped.includes(r) && counts[r] < (caps[r] ?? limit),
+    (r) =>
+      !stopped.includes("*") &&
+      !stopped.includes(r) &&
+      counts[r] < (caps[r] ?? (limit || Infinity)),
   );
   const waiting = available.filter((r) => counts[r] === 0).length;
   const order = available
-    .filter((r) => !paused && remaining > 0 && (!counts[r] || remaining > waiting))
+    .filter(
+      (r) =>
+        !paused && (remaining === null || (remaining > 0 && (!counts[r] || remaining > waiting))),
+    )
     .sort((a, b) => counts[a] - counts[b] || last(a) - last(b));
   return {
     limit,
