@@ -1509,9 +1509,11 @@ function createLoopPanel() {
         const warning = el(
           "p",
           "",
-          (credit.limit ? "Cupo de API agotado." : "Cupo de API en cero.") +
-            (credit.nextAt ? " Próxima consulta a partir de " + date(credit.nextAt) + "." : "") +
-            " Las revisiones con rutinas de Claude tienen cupo independiente.",
+          (credit.limit ? "Cupo de API directa agotado." : "Cupo de API directa en cero.") +
+            (credit.nextAt
+              ? " Próxima consulta a partir de " + date(credit.nextAt).replace(/\.$/, "") + "."
+              : "") +
+            " La selección de tareas y la revisión de PRs con rutinas de Claude usan la suscripción y pueden continuar.",
         );
         alerts.push(warning);
       }

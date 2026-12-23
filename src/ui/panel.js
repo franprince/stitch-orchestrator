@@ -3553,7 +3553,9 @@ function reviewControls(...intro) {
     for (const [repo, mode] of projects) {
       const name = span("", repo);
       if (mode.reviewRoutine)
-        name.append(el("small", "muted", "PRs con rutina de Claude · sin límite diario local"));
+        name.append(
+          el("small", "muted", "Selección y PRs con rutina de Claude · sin límite diario local"),
+        );
       else if (!mode.astra)
         name.append(el("small", "muted", "Sin Astra ni Fable · evaluación en espera"));
       modes.append(
