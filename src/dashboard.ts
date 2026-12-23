@@ -188,27 +188,56 @@ export class Dashboard {
     const planning = rows.length
       ? this.worker.eligibility(new Set<string>(rows.map((r) => r.repo)))
       : undefined;
-    // A project can wait for CI longer than the five-minute planning cache.
-    // A scope receipt is only created after inspecting the pinned patch. Keep
-    // reporting that inspection while the worker waits to plan against develop.
+    // A project can wait for CI, pause, or restart longer than the five-minute
+    // planning cache. Re-hydrate missing planning entries for all open develop
+    // PRs from persisted Astra scope verdicts in a single batch query.
     if (planning) {
-      for (const row of rows) {
-        if (row.scope?.status !== "sensitive" || !row.scope.templateOnly) continue;
-        const key = reviewRequestKey(row);
-        if (planning.has(key)) continue;
-        const decision = this.worker.scopeDecision(row.repo, row.num, row.sha);
-        if (decision?.verdict === "backoff")
-          planning.set(key, { status: "waiting", source: "worker", reason: "astra-backoff" });
-        if (decision?.verdict === "allow")
-          planning.set(key, { status: "eligible", source: "worker" });
-        if (decision?.verdict === "manual")
-          planning.set(key, {
-            status: "excluded",
-            source: "worker",
-            reasons: ["astra-manual"],
-            astraReason: decision.reason,
-            astraModel: decision.model,
-          });
+      const missing = rows.filter(
+        (row) =>
+          row.state === "OPEN" &&
+          !row.draft &&
+          row.base === "develop" &&
+          !planning.has(reviewRequestKey(row)),
+      );
+      if (missing.length) {
+        const decisions = this.worker.scopeDecisions(missing);
+        for (const row of missing) {
+          const key = reviewRequestKey(row);
+          const decision = decisions.get(key);
+          if (!decision) continue;
+          if (decision.verdict === "manual") {
+            planning.set(key, {
+              status: "excluded",
+              source: "worker",
+              reasons: ["astra-manual"],
+              ...(decision.reason ? { astraReason: decision.reason } : {}),
+              ...(decision.model ? { astraModel: decision.model } : {}),
+            });
+          } else if (decision.verdict === "error") {
+            planning.set(key, {
+              status: "excluded",
+              source: "worker",
+              reasons: ["astra-error"],
+            });
+          } else if (decision.verdict === "backoff") {
+            planning.set(key, {
+              status: "waiting",
+              source: "worker",
+              reason: "astra-backoff",
+            });
+          } else if (decision.verdict === "unconfirmed" || decision.verdict === "uncertain") {
+            planning.set(key, {
+              status: "waiting",
+              source: "worker",
+              reason: "astra-unavailable",
+            });
+          } else if (decision.verdict === "allow") {
+            const templateOnly = row.scope?.status === "sensitive" && !!row.scope.templateOnly;
+            if (templateOnly || row.eligibility?.status !== "excluded") {
+              planning.set(key, { status: "eligible", source: "worker" });
+            }
+          }
+        }
       }
     }
     const controls = this.worker.controls;

@@ -537,3 +537,81 @@ test("only an untracked draft integration can coexist with normal worker plannin
     }
   }
 });
+
+test("scopeDecisions batches lookups, converts stale sent to error, and picks latest by started and rowid", () => {
+  const s = fixture();
+  const db = s.worker.q.db;
+  const old = Date.now() - 600_000;
+  const fresh = Date.now() - 10_000;
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+
+  expect(s.worker.scopeDecisions([]).size).toBe(0);
+
+  // Older manual overridden by newer allow with higher started timestamp.
+  db.run("INSERT INTO astra_scope VALUES('old-1','manual',?,NULL)", [old - 10_000]);
+  db.run("INSERT INTO astra_scope_details VALUES('old-1',?,1,?,?,?,'Astra','old manual')", [
+    repo,
+    sha(1),
+    base,
+    old - 10_000,
+  ]);
+  db.run("INSERT INTO astra_scope VALUES('new-1','allow',?,NULL)", [old]);
+  db.run("INSERT INTO astra_scope_details VALUES('new-1',?,1,?,?,?,'Astra','safe diff')", [
+    repo,
+    sha(1),
+    base,
+    old,
+  ]);
+
+  // Same started timestamp: later rowid wins.
+  db.run("INSERT INTO astra_scope VALUES('tie-a','backoff',?,NULL)", [old]);
+  db.run("INSERT INTO astra_scope_details VALUES('tie-a',?,2,?,?,?,'Astra','rate limited')", [
+    repo,
+    sha(2),
+    base,
+    old,
+  ]);
+  db.run("INSERT INTO astra_scope VALUES('tie-b','manual',?,NULL)", [old]);
+  db.run("INSERT INTO astra_scope_details VALUES('tie-b',?,2,?,?,?,'Fable','needs review')", [
+    repo,
+    sha(2),
+    base,
+    old,
+  ]);
+
+  // Stale sent converts to error; fresh sent is omitted.
+  db.run("INSERT INTO astra_scope VALUES('stale-sent','sent',?,NULL)", [old]);
+  db.run("INSERT INTO astra_scope_details VALUES('stale-sent',?,3,?,?,?,'Astra','pending')", [
+    repo,
+    sha(3),
+    base,
+    old,
+  ]);
+  db.run("INSERT INTO astra_scope VALUES('fresh-sent','sent',?,NULL)", [fresh]);
+  db.run("INSERT INTO astra_scope_details VALUES('fresh-sent',?,4,?,?,?,'Astra','in flight')", [
+    repo,
+    sha(4),
+    base,
+    fresh,
+  ]);
+
+  const map = s.worker.scopeDecisions([
+    { repo, num: 1, sha: sha(1) },
+    { repo, num: 1, sha: sha(1) },
+    { repo, num: 2, sha: sha(2) },
+    { repo, num: 3, sha: sha(3) },
+    { repo, num: 4, sha: sha(4) },
+    { repo, num: 5, sha: sha(5) },
+  ]);
+
+  expect(map.size).toBe(3);
+  expect(map.get(`${repo}:1:${sha(1)}`)).toMatchObject({ verdict: "allow", reason: "safe diff" });
+  expect(map.get(`${repo}:2:${sha(2)}`)).toMatchObject({
+    verdict: "manual",
+    model: "Fable",
+    reason: "needs review",
+  });
+  expect(map.get(`${repo}:3:${sha(3)}`)).toMatchObject({ verdict: "error" });
+  expect(map.has(`${repo}:4:${sha(4)}`)).toBeFalse();
+  expect(map.has(`${repo}:5:${sha(5)}`)).toBeFalse();
+});

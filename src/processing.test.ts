@@ -1118,3 +1118,138 @@ test("Loop review sweeps rotate through live heads and ignore repeated worker wa
   expect(checked).toHaveLength(6);
   expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
 });
+
+test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility expires without masking GraphQL exclusions", async () => {
+  const { panel, worker, pr, sync, row, status } = fixture();
+  const db = worker.q.db;
+  const old = Date.now() - 600_000;
+  const fresh = Date.now() - 10_000;
+  const saveDecision = (
+    num: number,
+    verdict: string,
+    updated = old,
+    model = "Astra",
+    reason = "verdict " + num,
+  ) => {
+    const id = "scope-" + num;
+    db.run("INSERT INTO astra_scope VALUES(?,?,?,?)", [id, verdict, updated, "a".repeat(64)]);
+    db.run("INSERT INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+      id,
+      repo,
+      num,
+      sha(num),
+      sha(999),
+      updated,
+      model,
+      reason,
+    ]);
+  };
+  const saveExpiredEligibility = (num: number) => {
+    db.run("INSERT INTO pr_eligibility VALUES(?,?,?,?,?)", [
+      repo,
+      num,
+      sha(num),
+      JSON.stringify({ status: "eligible", source: "worker" }),
+      old,
+    ]);
+  };
+
+  saveDecision(101, "manual", old, "Fable", "Altera autorización");
+  saveDecision(102, "error", old, "Astra", "Provider 500");
+  saveDecision(103, "sent", old, "Astra", "Timed out");
+  saveDecision(104, "sent", fresh, "Astra", "Still running");
+  saveDecision(105, "backoff", old, "Astra", "429");
+  saveDecision(106, "unconfirmed", old, "Astra", "Unconfirmed");
+  saveDecision(107, "uncertain", old, "Astra", "Uncertain");
+  saveDecision(108, "allow", old, "Astra", "Safe change");
+  saveDecision(109, "allow", old, "Astra", "Safe change");
+  saveDecision(110, "allow", old, "Astra", "Safe change");
+  saveDecision(111, "allow", old, "Astra", "Safe change");
+  for (const num of [101, 102, 103, 105, 106, 107, 108]) saveExpiredEligibility(num);
+
+  await sync([
+    pr(101),
+    pr(102),
+    pr(103),
+    pr(104),
+    pr(105),
+    pr(106),
+    pr(107),
+    pr(108),
+    // Permanent GraphQL exclusions with a persisted allow receipt must remain excluded.
+    pr(109, "web/.env"),
+    pr(110, "src/demo.ts", { additions: 5000, deletions: 0 }),
+    pr(111, "src/demo.ts", {
+      files: { totalCount: 1, nodes: [{ path: "src/demo.ts", changeType: "RENAMED" }] },
+    }),
+  ]);
+
+  expect(row(101).eligibility).toEqual({
+    status: "excluded",
+    source: "worker",
+    reasons: ["astra-manual"],
+    astraReason: "Altera autorización",
+    astraModel: "Fable",
+  });
+  expect(status(101)).toEqual({
+    status: "manual",
+    reason: "Fable solicitó revisión manual: Altera autorización",
+  });
+
+  for (const num of [102, 103]) {
+    expect(row(num).eligibility).toEqual({
+      status: "excluded",
+      source: "worker",
+      reasons: ["astra-error"],
+    });
+    expect(status(num)?.status).toBe("blocked");
+    expect(status(num)?.reason).toContain("error del proveedor");
+  }
+
+  // Fresh sent row is not converted to astra-error.
+  expect(row(104).eligibility).toMatchObject({ status: "eligible", source: "preliminary" });
+  expect(status(104)?.status).toBe("eligible");
+
+  expect(row(105).eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-backoff",
+  });
+  expect(row(106).eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-unavailable",
+  });
+  expect(row(107).eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-unavailable",
+  });
+  expect(row(108).eligibility).toEqual({ status: "eligible", source: "worker" });
+  expect(status(108)?.status).toBe("eligible");
+
+  // Permanent GraphQL exclusions remain excluded despite allow verdicts.
+  expect(row(109).eligibility).toMatchObject({
+    status: "excluded",
+    source: "preliminary",
+    reasons: ["restricted-paths"],
+  });
+  expect(status(109)?.status).toBe("manual");
+  expect(row(110).eligibility).toMatchObject({
+    status: "excluded",
+    source: "preliminary",
+    reasons: ["too-many-lines"],
+  });
+  expect(status(110)?.status).toBe("blocked");
+  expect(row(111).eligibility).toMatchObject({
+    status: "excluded",
+    source: "preliminary",
+    reasons: ["renamed-files"],
+  });
+  expect(status(111)?.status).toBe("manual");
+
+  // turns() excludes manual (101), error (102), timed-out sent (103), and GraphQL exclusions (109-111).
+  // Eligible rows: 104, 105, 106, 107, 108 -> 5.
+  const turn = panel.snapshot("csrf").turns.find((t) => t.repo === repo);
+  expect(turn?.eligible).toBe(5);
+});

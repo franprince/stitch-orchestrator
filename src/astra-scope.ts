@@ -55,12 +55,17 @@ const schema = {
   additionalProperties: false,
 };
 export type ScopeResult = "allow" | "manual" | "error" | "pending" | "unavailable" | "backoff";
-type ScopeDecision = {
+export type ScopeDecision = {
   verdict: string;
   base: string;
   model: string;
   reason: string;
   updated: number;
+};
+export type ScopeTarget = {
+  repo: string;
+  num: number;
+  sha: string;
 };
 
 function safeReason(raw: string) {
@@ -126,6 +131,66 @@ export class AstraScope {
        ORDER BY started DESC,d.rowid DESC LIMIT 1`,
       )
       .get(repo, pr, head, Date.now() - retryMs);
+  }
+  // Batch display lookup using the astra_decision_pr index in a single query per chunk.
+  latestBatch(targets: readonly ScopeTarget[]): Map<string, ScopeDecision> {
+    const unique = new Map<string, ScopeTarget>();
+    for (const target of targets) {
+      const key = `${target.repo}:${target.num}:${target.sha}`;
+      if (!unique.has(key)) unique.set(key, target);
+    }
+    const result = new Map<string, ScopeDecision>();
+    if (!unique.size) return result;
+    const cutoff = Date.now() - retryMs;
+    const list = [...unique.values()];
+    const best = new Map<string, { started: number; rowId: number }>();
+    const chunkSize = 300;
+    for (let offset = 0; offset < list.length; offset += chunkSize) {
+      const chunk = list.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => "(?,?,?)").join(",");
+      const params: (string | number)[] = [];
+      for (const t of chunk) params.push(t.repo, t.num, t.sha);
+      params.push(cutoff);
+      const rows = this.db
+        .query<
+          ScopeDecision & {
+            repo: string;
+            num: number;
+            head: string;
+            started: number;
+            row_id: number;
+          },
+          (string | number)[]
+        >(
+          `WITH targets(repo, num, head) AS (VALUES ${placeholders})
+           SELECT d.repo, d.num, d.head, d.started, d.rowid AS row_id,
+             CASE WHEN s.verdict='sent' THEN 'error' ELSE s.verdict END AS verdict,
+             d.base, d.model, d.reason, s.updated
+           FROM targets t
+           JOIN astra_scope_details d ON d.repo=t.repo AND d.num=t.num AND d.head=t.head
+           JOIN astra_scope s ON s.id=d.id
+           WHERE s.verdict!='sent' OR s.updated<=?`,
+        )
+        .all(...params);
+      for (const row of rows) {
+        const key = `${row.repo}:${row.num}:${row.head}`;
+        const prev = best.get(key);
+        if (
+          prev &&
+          (row.started < prev.started || (row.started === prev.started && row.row_id <= prev.rowId))
+        )
+          continue;
+        best.set(key, { started: row.started, rowId: row.row_id });
+        result.set(key, {
+          verdict: row.verdict,
+          base: row.base,
+          model: row.model,
+          reason: row.reason,
+          updated: row.updated,
+        });
+      }
+    }
+    return result;
   }
   retry(repo: string, pr: number, head: string): boolean {
     if (!oid.test(head)) return false;
