@@ -401,6 +401,26 @@ test("exhausted Loop credit keeps pending reviews out of En curso even with free
   loops.saveLimit(5, 2, 1);
   expect(status(27, app)?.status).toBe("eligible");
   expect(status(27, app)?.reason).toContain("rutina de Claude");
+  worker.q.db.run("INSERT INTO loop_effects VALUES('pc',?,'routine-review',?,?,1,'retry',?)", [
+    app,
+    app + "/27",
+    Date.now(),
+    JSON.stringify({ provider: "codex", pr: 27, sha: sha(27) }),
+  ]);
+  expect(status(27, app)).toMatchObject({
+    status: "eligible",
+    reason: expect.stringContaining("Codex"),
+  });
+  worker.q.db.run("UPDATE loop_effects SET state='sent' WHERE id='pc'");
+  expect(status(27, app)).toMatchObject({
+    status: "active",
+    reason: expect.stringContaining("ChatGPT"),
+  });
+  worker.q.db.run("UPDATE loop_effects SET result=json_set(result,'$.failed',1) WHERE id='pc'");
+  expect(status(27, app)).toMatchObject({
+    status: "blocked",
+    reason: expect.stringContaining("No se repetirá"),
+  });
   worker.q.db.run("UPDATE loop_model_calls SET started=0");
   loops.saveLimit(5, 3, 1);
   expect(status(71)?.status).toBe("eligible");
