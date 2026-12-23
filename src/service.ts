@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
 
@@ -35,7 +35,13 @@ const additions = requested.filter((r) => !Object.hasOwn(builtins, r));
 const releaseRepos = list(process.env.RELEASE_REPOS);
 if (releaseRepos.some((r) => !enabled.includes(r) || !Object.hasOwn(builtins, r)))
   throw Error("Invalid RELEASE_REPOS");
-if (cmd === "release") {
+if (cmd === "refresh-release") {
+  if (!releaseRepos.includes(repo) || !version || !/^[1-9]\d*$/.test(version))
+    throw Error("Expected enabled repository and release PR number");
+  if (!releases.enqueue(repo, "refresh-" + version + "-" + Date.now(), new Date(), Number(version)))
+    throw Error("Release busy or paused");
+  console.log("Refresh only queued", repo, version);
+} else if (cmd === "release") {
   if (!version || !Object.hasOwn(targets, repo)) throw Error("Expected release REPO VERSION");
   if (!releaseRepos.includes(repo as Repo)) throw Error("Release not enabled");
   if (!releases.enqueue(repo as Repo, version)) throw Error("Already requested or release pending");
@@ -70,6 +76,7 @@ if (cmd === "release") {
       (enabled.length || (process.env.STITCH_ACCESS_TOKEN && panel.login.ready)),
   );
   panel.configured = configured;
+  panel.deploymentSource = () => readFileSync(dir + "/deployments.json", "utf8");
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";

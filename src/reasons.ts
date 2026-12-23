@@ -87,6 +87,12 @@ export type BatchReason = {
 };
 
 type ReleaseReasonCode =
+  | "develop_changed"
+  | "cannot_refresh"
+  | "release_refused"
+  | "retry_exhausted"
+  | "prepared"
+  | "write_unconfirmed"
   | "timeout"
   | "no_changes"
   | "open_release"
@@ -110,6 +116,12 @@ type ReleaseReasonCode =
   | "merge_rejected";
 
 export const RELEASE_REASON_CODES: readonly ReleaseReasonCode[] = [
+  "develop_changed",
+  "cannot_refresh",
+  "release_refused",
+  "retry_exhausted",
+  "prepared",
+  "write_unconfirmed",
   "timeout",
   "no_changes",
   "open_release",

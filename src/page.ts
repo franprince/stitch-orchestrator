@@ -239,9 +239,9 @@ const releases = `<section id="publication" class="card">
   <div class="release-grid">
     <div class="schedule">
       <div class="stars"></div>${rocket}
-      <div class="flex">${icon("clock")}Release diaria</div>
-      <strong>23:00 <small>ART</small></strong>
-      <span>Buenos Aires</span>
+      <div class="flex">${icon("clock")}Próxima ventana</div>
+      <strong id="next-release">—</strong>
+      <span id="next-release-day">Buenos Aires</span>
     </div>
     <div id="projects"></div>
   </div>
@@ -268,7 +268,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
-      <p>Cada día a las 23:00 de Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
+      <p>Según el horario de cada proyecto en Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
     </li>
   </ol>
   <h3>Procesamiento de los PRs</h3>
