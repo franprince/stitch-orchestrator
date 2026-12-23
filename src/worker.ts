@@ -3,6 +3,7 @@ import { reviewAstra } from "./astra-review";
 import { AstraScope, type ScopeFinding, type ScopeResult } from "./astra-scope";
 import {
   approvedOriginalCI,
+  autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
   groupableRecovery,
@@ -868,6 +869,48 @@ export class Worker {
       );
     });
     this.recordRecovery(b, rows, 0);
+  }
+
+  currentLoopHold(b: Batch) {
+    return (
+      JSON.stringify(this.findById(b.id)) === JSON.stringify(b) &&
+      !this.hasNewerBatchForPRs(b) &&
+      !this.requests.pending(b.repo).some((x) => b.items.some((i) => i.pr === x.num))
+    );
+  }
+
+  // Release only the idle reservation seen by Loop. The ordinary planner
+  // still checks admission, scope, source CI and the live base before launch.
+  resumeLoop(b: Batch, num: number, sha: string) {
+    const repo = b.repo;
+    return this.q.db
+      .transaction(() => {
+        if (
+          this.controls.stopped(repo) ||
+          !autonomousHold(b, num) ||
+          !this.currentLoopHold(b) ||
+          this.listForRepos([repo]).some((x) =>
+            x.recovery?.some((r) => r.pr === num && r.loopHead === sha),
+          )
+        )
+          return false;
+        if (
+          !this.q.db.run(
+            "UPDATE jobs SET state='queued',session=NULL WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state IN ('queued','waiting','hold','observing')",
+            [repo, num, sha],
+          ).changes
+        )
+          return false;
+        this.setResolution(b, {
+          pr: num,
+          sha,
+          status: "skipped",
+          loopHead: sha,
+          reason: "Revisión de Loop aprobada. Vuelve a la cola de integración.",
+        });
+        return true;
+      })
+      .immediate();
   }
 
   private reconcileConcurrency() {

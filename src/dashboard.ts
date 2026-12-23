@@ -333,7 +333,14 @@ export class Dashboard {
           (paused || isStopped(row.repo)
             ? "Las revisiones están en pausa."
             : (commitBlock?.reason ??
-              (row.scope?.status !== "ok" ? "Esperando verificación del cambio." : undefined))))
+              (row.scope?.status !== "ok" &&
+              !(
+                automatic &&
+                this.loops?.routineEnabled(row.repo) &&
+                (row.scope?.status === "inspection" || row.scope?.status === "sensitive")
+              )
+                ? "Esperando verificación del cambio."
+                : undefined))))
         : needsOpinion
           ? (project?.wait ?? resolution.astra)
           : undefined;

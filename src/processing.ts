@@ -1,4 +1,4 @@
-import { groupableRecovery, reservations } from "./auto-recovery";
+import { autonomousHold, groupableRecovery, reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
@@ -286,6 +286,18 @@ export function processingFor({
       );
     if (!project) return manual("Este proyecto tiene los lotes automáticos desactivados.");
     if (row.resolution?.status === "closing") return manual("Verificando el cierre en GitHub.");
+    const idle = project.held.get(row.num);
+    if (
+      idle &&
+      autonomousHold(idle, row.num) &&
+      reviewWait &&
+      row.pendingReview !== "api" &&
+      !row.draft &&
+      !row.rejected &&
+      !project.stop &&
+      row.base === "develop"
+    )
+      return reviewWait;
     if (row.resolution?.status === "observing")
       return manual(
         project.held.get(row.num)?.recovery?.find((i) => i.pr === row.num)?.reason ??

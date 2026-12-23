@@ -51,7 +51,13 @@ type Review = {
   base: string;
   evidence: string;
   proof?: { patch: string; opinion?: string; hold: string };
-  context?: { title: string; goals: string[]; inactive: boolean; blocked: boolean };
+  context?: {
+    title: string;
+    goals: string[];
+    inactive: boolean;
+    blocked: boolean;
+    repairOnly?: string;
+  };
 };
 
 export async function routineReview(
@@ -63,15 +69,23 @@ export async function routineReview(
 ) {
   const config = credentials(repo, env);
   const subject = repo + "/" + item.pr;
-  const revision = fingerprint(purpose, base, item.head_sha, evidence);
+  let revision = fingerprint(purpose, base, item.head_sha, evidence);
   const kind = "routine-" + purpose;
   if (purpose === "review" && proof?.hold) {
+    // Revisit only a verified hold from the old prompt. Do not replay
+    // approvals, repairs, in-flight work or an ambiguous trigger.
+    const original = effects.receipt(repo, kind, subject, revision);
+    if (original?.state === "sent" && original.result) {
+      const prior = JSON.parse(original.result);
+      if (prior.vote?.verdict === "wait" && !prior.autonomous)
+        revision = fingerprint("autonomous", revision);
+    }
     const last = effects.latest(repo, kind, subject);
     if (last?.state === "sent" && last.result) {
       const prior = JSON.parse(last.result);
       // This path can only return a hold. Approvals and proposed repairs
       // always go through the exact head and base receipt below.
-      if (prior.vote?.verdict === "wait" && prior.proof?.hold === proof.hold) {
+      if (prior.autonomous && prior.vote?.verdict === "wait" && prior.proof?.hold === proof.hold) {
         const vote = decision(JSON.stringify(prior.vote), ["wait"] as const, item.paths);
         return { note: vote.reason };
       }
@@ -110,7 +124,15 @@ export async function routineReview(
     const started = Date.now();
     const session = await fireRoutine(config.id, config.token, payload, request);
     if (!session) throw Error("Unconfirmed trigger");
-    return JSON.stringify({ id, session, started, pr: item.pr, sha: item.head_sha, proof });
+    return JSON.stringify({
+      id,
+      session,
+      started,
+      pr: item.pr,
+      sha: item.head_sha,
+      proof,
+      autonomous: true,
+    });
   });
   if (receipt.state === "retry")
     return { note: "Claude rechazó el envío. Se reintentará automáticamente." };
@@ -134,10 +156,11 @@ export async function routineReview(
       note:
         Date.now() - task.started < 3600000
           ? "Esperando el resultado de la rutina de Claude."
-          : "La rutina de Claude sigue sin resultado verificable. Revisá la sesión.",
+          : "Resultado aún sin verificar. Se seguirá consultando sin duplicar la sesión.",
     };
-  const vote = decision(reply.body, ["approve", "repair", "wait"] as const, item.paths);
+  const vote = decision(reply.body, ["approve", "repair", "wait", "obsolete"] as const, item.paths);
   if (
+    (vote.verdict === "obsolete" && (purpose !== "review" || !proof || !context)) ||
     vote.reason.length > 500 ||
     sensitivePatch(vote.reason) ||
     /[<>\x60]|https?:|[\r\n]/i.test(vote.reason) ||

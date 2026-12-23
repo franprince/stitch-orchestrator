@@ -253,10 +253,13 @@ export class Loops {
   }
   // For display on a freshly linked PR. A handoff may still proceed after
   // spending the last credit. Dispatch also checks the current base above.
+  routineEnabled(repo: string) {
+    return !!this.cycle && usesReviewRoutine(repo, this.automation?.cycle?.env ?? {});
+  }
   pendingReview(repo: string, num: number, sha: string) {
     const board = this.boards.get(repo)?.board;
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
-    if (!usesReviewRoutine(repo, this.automation?.cycle?.env ?? {})) return "api" as const;
+    if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => t.pr === num);
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
     const reason = task && this.cycle.held(repo, task.id, sha);
