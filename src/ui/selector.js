@@ -18,6 +18,7 @@ function selectorDetail() {
   let activeRepo = projectSelect.value;
   let isCurrentDirty = () => false;
   let requestDiscardConfirm = () => {};
+  let currentConfirm = null;
   const back = button(
     "text-link",
     "Volver a Estado del servicio",
@@ -43,76 +44,52 @@ function selectorDetail() {
       useAPI,
       "Autorizo enviar los diffs seleccionados a la API de OpenAI con facturación separada de ChatGPT.",
     );
-    const dirtyMessage = el("p", "", "");
-    const dirtyCancel = Object.assign(el("button", "btn", "Seguir editando"), {
-      type: "button",
+    const discardConfirm = createInlineConfirm({
+      className: "selector-confirm",
+      cancelLabel: "Seguir editando",
+      proceedLabel: "Descartar",
+      onCancel: () => {
+        projectSelect.value = activeRepo;
+      },
+      onProceed: (next) => {
+        if (next.type === "back") {
+          healthDetail({ tab: "status" });
+        } else if (next.type !== "close") {
+          projectSelect.value = next.repo;
+          renderSelector();
+        }
+      },
     });
-    const dirtyProceed = Object.assign(el("button", "btn warn", "Descartar"), {
-      type: "button",
-    });
-    const dirtyConfirm = div(
-      "pause-confirm selector-confirm",
-      dirtyMessage,
-      div("pause-confirm-actions flex", dirtyCancel, dirtyProceed),
-    );
-    dirtyConfirm.setAttribute("role", "alert");
-    dirtyConfirm.hidden = true;
-    let pendingDiscard = null;
-    function clearDirtyConfirm() {
-      pendingDiscard = null;
-      dirtyConfirm.hidden = true;
-    }
+    currentConfirm = discardConfirm;
     requestDiscardConfirm = (next) => {
-      const origin =
-        !dirtyConfirm.hidden &&
-        pendingDiscard?.origin &&
-        (!next.origin ||
-          next.origin === dirtyCancel ||
-          next.origin === dirtyProceed ||
-          dirtyConfirm.contains?.(next.origin))
-          ? pendingDiscard.origin
-          : next.origin;
-      pendingDiscard = { ...next, origin };
       if (next.type === "back") {
-        dirtyMessage.textContent =
-          "Hay cambios sin guardar en " +
-          repo +
-          ". Si volvés a Estado del servicio, se van a descartar.";
-        dirtyProceed.textContent = "Descartar y salir";
+        discardConfirm.show({
+          ...next,
+          message:
+            "Hay cambios sin guardar en " +
+            repo +
+            ". Si volvés a Estado del servicio, se van a descartar.",
+          proceedLabel: "Descartar y salir",
+        });
       } else if (next.type === "close") {
-        dirtyMessage.textContent =
-          "Hay cambios sin guardar en " + repo + ". Si cerrás el selector, se van a descartar.";
-        dirtyProceed.textContent = "Descartar y cerrar";
+        discardConfirm.show({
+          ...next,
+          message:
+            "Hay cambios sin guardar en " + repo + ". Si cerrás el selector, se van a descartar.",
+          proceedLabel: "Descartar y cerrar",
+          closeOnProceed: true,
+        });
       } else {
-        dirtyMessage.textContent =
-          "Hay cambios sin guardar en " +
-          repo +
-          ". Si cambiás a " +
-          next.repo +
-          ", se van a descartar.";
-        dirtyProceed.textContent = "Descartar y cambiar";
-      }
-      dirtyConfirm.hidden = false;
-      dirtyCancel.focus?.();
-    };
-    dirtyCancel.onclick = () => {
-      const origin = pendingDiscard?.origin;
-      projectSelect.value = activeRepo;
-      clearDirtyConfirm();
-      origin?.focus?.();
-    };
-    dirtyProceed.onclick = () => {
-      const next = pendingDiscard;
-      clearDirtyConfirm();
-      if (!next) return;
-      if (next.type === "back") {
-        healthDetail({ tab: "status" });
-      } else if (next.type === "close") {
-        if (typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
-        $("detail")?.close?.();
-      } else {
-        projectSelect.value = next.repo;
-        renderSelector();
+        discardConfirm.show({
+          ...next,
+          message:
+            "Hay cambios sin guardar en " +
+            repo +
+            ". Si cambiás a " +
+            next.repo +
+            ", se van a descartar.",
+          proceedLabel: "Descartar y cambiar",
+        });
       }
     };
     const controls = {};
@@ -228,7 +205,7 @@ function selectorDetail() {
     });
     const actions = div("selector-actions flex");
     const mutation = createModalMutation({ actions, submitButton: save });
-    actions.append(mutation.feedback, consent, dirtyConfirm, reset, preview, save);
+    actions.append(mutation.feedback, consent, discardConfirm.node, reset, preview, save);
     form.append(actions);
     function syncButtons() {
       const paid = Object.values(controls).some((input) => input.value === "astra");
@@ -243,7 +220,7 @@ function selectorDetail() {
       return { unavailable, needsConsent };
     }
     function update() {
-      if (!isDirty()) clearDirtyConfirm();
+      if (!isDirty()) discardConfirm.clear();
       if (mutation.isLocked?.()) {
         preview.disabled = true;
         save.disabled = true;
@@ -273,7 +250,7 @@ function selectorDetail() {
       if (action === "save" && save.disabled) return;
       if (action === "preview" && preview.disabled) return;
       submitting = true;
-      clearDirtyConfirm();
+      discardConfirm.clear();
       const body = new URLSearchParams(new FormData(form));
       for (const [name, value] of Object.entries({ repo, mode, revision, action }))
         body.set(name, value);
@@ -397,13 +374,10 @@ function selectorDetail() {
   };
   renderSelector();
   showDetail("Selector de modelos", section);
-  if (typeof setDetailBeforeClose === "function") {
-    setDetailBeforeClose(({ origin } = {}) => {
-      if (!isCurrentDirty()) return true;
-      requestDiscardConfirm({ type: "close", origin });
-      return false;
-    });
-  }
+  currentConfirm?.guardClose(
+    () => isCurrentDirty(),
+    (origin) => requestDiscardConfirm({ type: "close", origin }),
+  );
 }
 
 globalThis.selectorDetail = selectorDetail;
