@@ -9,7 +9,7 @@ export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
 export const reviewSlots = { project: 4, worker: 12 };
 const hour = 3600_000;
-export type Receipt = {
+type Receipt = {
   state: "sent" | "unknown" | "retry";
   result: string | null;
   created: number;
