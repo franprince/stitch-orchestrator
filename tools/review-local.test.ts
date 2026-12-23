@@ -14,7 +14,9 @@ test("Codex requires ChatGPT and runs without write access or apps", () => {
   expect(cli).toBe("codex");
   expect(subscription(cli, "Logged in using ChatGPT")).toBe(true);
   expect(subscription(cli, "Logged in using an API key")).toBe(false);
+  expect(subscription(cli, "Logged in using ChatGPT\nLogged in using an API key")).toBe(false);
   expect(args).toContain('forced_login_method="chatgpt"');
+  expect(args).toContain("--no-subagents");
   expect(args[args.indexOf("--sandbox") + 1]).toBe("read-only");
   expect(args.join(" ")).toContain("--disable apps");
   expect(args.join(" ")).toContain("--disable shell_tool");
