@@ -2,15 +2,21 @@
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
   if (b.scopeRepair) {
-    if (b.state === "superseded")
+    if (b.state === "superseded" && b.scopeRepair.publishing)
       return "Corrección de alcance publicada por Opus en la rama del PR. Requiere revisión y CI desde cero.";
+    if (b.state === "superseded")
+      return "Intento de corrección de alcance reemplazado por una alternativa posterior.";
+    if (b.state === "hold")
+      return "Corrección de alcance en pausa. Revisá el motivo antes de continuar.";
     if (b.state === "waiting")
       return "Corrección de alcance detenida. No se ejecutará un reintento automático.";
-    if (b.scopeRepair.publishing)
+    if (b.state === "awaiting" && b.scopeRepair.publishing)
       return "Opus preparó la corrección. Confirmando publicación en la rama del PR.";
-    if (b.scopeRepair.alternative)
+    if (b.state === "awaiting" && b.scopeRepair.alternative)
       return "Opus consulta una alternativa independiente para el hallazgo de alcance.";
-    return "Opus prepara una corrección aislada para el hallazgo de alcance.";
+    if (b.state === "awaiting")
+      return "Opus prepara una corrección aislada para el hallazgo de alcance.";
+    return "Intento de corrección de alcance sin actividad en curso.";
   }
   if (b.astra === "manual")
     return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
@@ -88,31 +94,43 @@ function batchMap(b) {
   let nodes;
   if (repair) {
     const repairPhase =
-      b.state === "superseded"
+      b.state === "superseded" && b.scopeRepair.publishing
         ? "complete"
-        : b.state === "awaiting" && b.scopeRepair.publishing
-          ? "current"
-          : b.state === "waiting"
-            ? "stopped"
-            : "waiting";
+        : b.state === "superseded"
+          ? "replaced"
+          : b.state === "awaiting" && b.scopeRepair.publishing
+            ? "current"
+            : b.state === "waiting" || b.state === "hold"
+              ? "stopped"
+              : "waiting";
     const repairDestination =
       repairPhase === "complete"
         ? "Publicada"
-        : repairPhase === "current"
-          ? "Publicando"
-          : repairPhase === "stopped"
-            ? "Detenida"
-            : "Pendiente";
-    const repairCaption =
-      b.state === "superseded"
-        ? "Corrección"
-        : b.state === "waiting"
-          ? "Detenido"
-          : b.scopeRepair.publishing
+        : repairPhase === "replaced"
+          ? "Reemplazada"
+          : repairPhase === "current"
             ? "Publicando"
-            : b.scopeRepair.alternative
-              ? "Alternativa"
-              : "Corrección";
+            : b.state === "hold"
+              ? "En pausa"
+              : repairPhase === "stopped"
+                ? "Detenida"
+                : "Pendiente";
+    const repairCaption =
+      b.state === "superseded" && b.scopeRepair.publishing
+        ? "Corrección"
+        : b.state === "superseded"
+          ? "Reemplazado"
+          : b.state === "hold"
+            ? "En pausa"
+            : b.state === "waiting"
+              ? "Detenido"
+              : b.state === "awaiting" && b.scopeRepair.publishing
+                ? "Publicando"
+                : b.state === "awaiting" && b.scopeRepair.alternative
+                  ? "Alternativa"
+                  : b.state === "awaiting"
+                    ? "Corrección"
+                    : "Sin actividad";
     const repairBranch = b.scopeRepair.branch || b.originalBranch || "Rama del PR";
     const repairBranchLabel =
       (b.scopeRepair.branch || b.originalBranch) && typeof branchLink === "function"
@@ -226,7 +244,7 @@ function batchMap(b) {
   const tone =
     b.state === "hold" || (repair && b.state === "waiting")
       ? "paused"
-      : repair && b.state === "superseded"
+      : repair && b.state === "superseded" && b.scopeRepair.publishing
         ? "done"
         : active.includes(b.state)
           ? "live"

@@ -15731,6 +15731,36 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
       branch: "feat/filtro-nivel",
     },
   });
+  const supersededWithoutPublish = makeRepairBatch({
+    id: "4ac91b20000000000000000000000001",
+    state: "superseded",
+    message: "Opus bloqueó el intento inicial.",
+    recovery: [
+      {
+        pr: 272,
+        sha: "1111111".padEnd(40, "0"),
+        status: "sent",
+        next: "5bd02c30000000000000000000000001",
+        reason: "Se consulta una alternativa independiente.",
+      },
+    ],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const heldRepair = makeRepairBatch({
+    id: "6ce13d40000000000000000000000001",
+    state: "hold",
+    message: "Inputs changed",
+    reason: { code: "inputs_changed" },
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
   const stoppedRepair = makeRepairBatch({
     id: "5802c070000000000000000000000001",
     repo: "spoty-stats",
@@ -15770,6 +15800,13 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     items: [baseItem],
   };
 
+  const noPublishOrActive = (text: string) => {
+    expect(text).not.toMatch(/publicad|publicó|publicación|publicando/i);
+    expect(text).not.toMatch(
+      /corrigiendo|buscando alternativa|opus prepara|opus consulta|en curso/i,
+    );
+  };
+
   // 1. batchStage labels, colors, and distinct tooltips
   expect(api.batchStage(activeRepair)[0]).toBe("Corrigiendo alcance");
   expect(api.batchStage(activeRepair)[1]).toBe("purple");
@@ -15779,6 +15816,15 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   expect(api.batchStage(publishingRepair)[1]).toBe("blue");
   expect(api.batchStage(publishedRepair)[0]).toBe("Corrección publicada");
   expect(api.batchStage(publishedRepair)[1]).toBe("green");
+  const supersededStage = api.batchStage(supersededWithoutPublish);
+  expect(supersededStage[0]).toBe("Reemplazado por alternativa");
+  expect(supersededStage[1]).toBe("muted");
+  noPublishOrActive(supersededStage.join(" "));
+  const heldStage = api.batchStage(heldRepair);
+  expect(heldStage[0]).toBe("Corrección en pausa");
+  expect(heldStage[1]).toBe("orange");
+  expect(heldStage[2]).toContain("en pausa");
+  noPublishOrActive(heldStage.join(" "));
   expect(api.batchStage(stoppedRepair)[0]).toBe("Corrección detenida");
   expect(api.batchStage(stoppedRepair)[1]).toBe("orange");
   expect(api.batchStage(stoppedRepair)[2]).toContain("no se reintentará automáticamente");
@@ -15792,6 +15838,40 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   expect(publishedRowText).toContain("feat/filtro-nivel");
   expect(publishedRowText).not.toContain("PR + CI");
   expect(publishedRowText).not.toContain("develop");
+
+  const supersededRow = api.batchRow(supersededWithoutPublish);
+  const supersededRowText = textOf(supersededRow);
+  expect(supersededRowText).toContain("Corrección de alcance");
+  expect(supersededRowText).toContain("Reemplazado por alternativa");
+  expect(supersededRowText).toContain("Reemplazado");
+  expect(supersededRowText).toContain("feat/filtro-nivel");
+  expect(supersededRowText).not.toContain("PR + CI");
+  expect(supersededRowText).not.toContain("develop");
+  noPublishOrActive(supersededRowText);
+  const supersededDest = findAll(supersededRow, (n) => n.className.includes("node branch"));
+  expect(supersededDest.length).toBe(1);
+  expect(supersededDest[0].className).toContain("replaced");
+  expect(supersededDest[0].title).toBe("feat/filtro-nivel · Reemplazada");
+
+  const heldRow = api.batchRow(heldRepair);
+  const heldRowText = textOf(heldRow);
+  expect(heldRowText).toContain("Corrección de alcance");
+  expect(heldRowText).toContain("Corrección en pausa");
+  expect(heldRowText).toContain("En pausa");
+  expect(heldRowText).toContain("feat/filtro-nivel");
+  expect(heldRowText).not.toContain("PR + CI");
+  noPublishOrActive(heldRowText);
+  const heldPipeline = findAll(heldRow, (n) => n.className.includes("pipeline"));
+  expect(heldPipeline.length).toBe(1);
+  expect(textOf(heldPipeline[0])).not.toContain("develop");
+  expect(textOf(heldPipeline[0])).not.toContain("PR + CI");
+  const heldDest = findAll(heldRow, (n) => n.className.includes("node branch"));
+  expect(heldDest.length).toBe(1);
+  expect(heldDest[0].className).toContain("stopped");
+  expect(heldDest[0].title).toBe("feat/filtro-nivel · En pausa");
+  const heldReasons = findAll(heldRow, (n) => n.className.includes("hold-reason"));
+  expect(heldReasons.length).toBe(1);
+  expect(textOf(heldReasons[0])).toContain("Cambiaron develop o los PRs de origen");
 
   const altRowText = textOf(api.batchRow(alternativeRepair));
   expect(altRowText).toContain("Corrección de alcance");
@@ -15814,6 +15894,8 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     [activeRepair, "Pendiente", "live"],
     [publishingRepair, "Publicando", "live"],
     [publishedRepair, "Publicada", "done"],
+    [supersededWithoutPublish, "Reemplazada", "past"],
+    [heldRepair, "En pausa", "paused"],
     [stoppedRepair, "Detenida", "paused"],
   ] as const) {
     const map = api.batchMap(b);
@@ -15825,6 +15907,19 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     expect(mapText).not.toContain("develop");
     expect(mapText).not.toContain("Sin integrar");
   }
+  const supersededMap = api.batchMap(supersededWithoutPublish);
+  expect(supersededMap.className).not.toContain("done");
+  const supersededMapText = textOf(supersededMap);
+  expect(supersededMapText).toContain("Reemplazado por alternativa");
+  expect(supersededMapText).toContain("Reemplazada");
+  noPublishOrActive(supersededMapText);
+
+  const heldMap = api.batchMap(heldRepair);
+  const heldMapText = textOf(heldMap);
+  expect(heldMapText).toContain("Corrección en pausa");
+  expect(heldMapText).toContain("En pausa");
+  noPublishOrActive(heldMapText);
+
   const standardMapText = textOf(api.batchMap(standardBatch));
   expect(standardMapText).toContain("PR + CI");
   expect(standardMapText).toContain("develop");
@@ -15847,6 +15942,28 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     (n) => n.tagName === "A" && Boolean(n.href?.includes("/commit/" + publishedSha)),
   );
   expect(commitLinks.length).toBe(1);
+
+  // 4b. renderBatchDetail for superseded repair without publishing (replaced by alternative)
+  api.renderBatchDetail({ batch: supersededWithoutPublish, recoveryNext: {} });
+  const supersededDetail = elements.get("detail-content")!;
+  const supersededDetailText = textOf(supersededDetail);
+  expect(supersededDetailText).toContain("Reemplazado por alternativa");
+  expect(supersededDetailText).toContain("alternativa posterior");
+  expect(supersededDetailText).toContain("feat/filtro-nivel");
+  expect(supersededDetailText).not.toContain("Commit publicado");
+  noPublishOrActive(supersededDetailText);
+
+  // 4c. renderBatchDetail for held repair (paused, orange callout, no publish/active text)
+  api.renderBatchDetail({ batch: heldRepair, recoveryNext: {} });
+  const heldDetail = elements.get("detail-content")!;
+  const heldDetailText = textOf(heldDetail);
+  expect(heldDetailText).toContain("Corrección en pausa");
+  expect(heldDetailText).toContain("en pausa");
+  expect(heldDetailText).toContain("feat/filtro-nivel");
+  expect(heldDetailText).not.toContain("Commit publicado");
+  noPublishOrActive(heldDetailText);
+  const heldCallouts = findAll(heldDetail, (n) => n.className.includes("callout orange"));
+  expect(heldCallouts.length).toBe(1);
 
   // 5. renderBatchDetail for stopped repair (alternative attempt, no commit link, orange callout)
   api.renderBatchDetail({ batch: stoppedRepair, recoveryNext: {} });
