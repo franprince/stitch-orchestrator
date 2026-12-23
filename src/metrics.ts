@@ -346,6 +346,48 @@ export class Metrics {
       .all(repo, num)
       .map((x) => JSON.parse(x.data) as Row);
   }
+  openPullRows(repo: Repo, nums?: Iterable<number>): Row[] {
+    if (nums === undefined) {
+      return this.db
+        .query<{ data: string }, [Repo]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_open
+           WHERE repo = ?
+             AND json_extract(data, '$.state') = 'OPEN'`,
+        )
+        .all(repo)
+        .map((x) => JSON.parse(x.data) as Row)
+        .sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
+    }
+    const unique = [...new Set(nums)];
+    if (!unique.length) return [];
+    if (unique.length === 1) {
+      return this.db
+        .query<{ data: string }, [Repo, number]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_open
+           WHERE repo = ?
+             AND num = ?
+             AND json_extract(data, '$.state') = 'OPEN'`,
+        )
+        .all(repo, unique[0])
+        .map((x) => JSON.parse(x.data) as Row);
+    }
+    const rows: Row[] = [];
+    const chunkSize = 500;
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const qs = chunk.map(() => "?").join(",");
+      const found = this.db
+        .query<{ data: string }, (Repo | number)[]>(
+          `SELECT data FROM metrics INDEXED BY idx_metrics_repo_open
+           WHERE repo = ?
+             AND num IN (${qs})
+             AND json_extract(data, '$.state') = 'OPEN'`,
+        )
+        .all(repo, ...chunk);
+      for (const x of found) rows.push(JSON.parse(x.data) as Row);
+    }
+    return rows.sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
+  }
   loopPRStates(targets: Iterable<{ repo: string; num: number }>) {
     const states = new Map<string, "closed" | "review">();
     const seen = new Set<string>();

@@ -142,32 +142,65 @@ export class Dashboard {
       if (!this.configured || !this.batchRepos.includes(repo) || repo === ownRepo) return [];
       const linked = this.loops?.automaticPRs(repo);
       if (!linked?.size) return [];
-      const open = this.metrics.rowsForRepos([repo]).filter(
-        (r) =>
-          linked.has(r.num) &&
-          r.state === "OPEN" &&
-          !r.draft &&
-          r.base === "develop" &&
-          !r.rejected &&
-          // An isolated repair needs the Loop link even when the dashboard
-          // already knows about the conflict. Ordinary reviews still wait.
-          (conflictRepair
-            ? conflictRepair.num === r.num &&
-              conflictRepair.sha === r.sha &&
-              r.reviewDecision !== "CHANGES_REQUESTED" &&
-              this.conflicts.status(r).result === "ready"
-            : !r.conflict) &&
-          r.scope?.status === "ok",
+      if (conflictRepair && !linked.has(conflictRepair.num)) return [];
+      const open = this.metrics
+        .openPullRows(repo, conflictRepair ? [conflictRepair.num] : linked)
+        .filter(
+          (r) =>
+            linked.has(r.num) &&
+            r.state === "OPEN" &&
+            !r.draft &&
+            r.base === "develop" &&
+            !r.rejected &&
+            // An isolated repair needs the Loop link even when the dashboard
+            // already knows about the conflict. Ordinary reviews still wait.
+            (conflictRepair
+              ? conflictRepair.num === r.num &&
+                conflictRepair.sha === r.sha &&
+                r.reviewDecision !== "CHANGES_REQUESTED" &&
+                this.conflicts.status(r).result === "ready"
+              : !r.conflict) &&
+            r.scope?.status === "ok",
+        );
+      if (!open.length) return [];
+      const history = worker.listForPRs(
+        repo,
+        open.map((r) => r.num),
       );
-      const rows = this.reviewRows(worker.listForRepos([repo]), open);
-      return rows
-        .filter((r) => !r.integrated)
-        .map((r) => ({
+      const active = classify(open, history).filter((r) => !r.integrated);
+      if (!active.length) return [];
+      const needsReassessCheck = active.some((r) => !r.conflict);
+      const historyIndex = needsReassessCheck ? indexHistory(history) : undefined;
+      const controlState = needsReassessCheck ? worker.controls.read() : undefined;
+      const stopped = needsReassessCheck ? worker.controls.stopped(repo) : false;
+      const emptyRequests: ReviewRequestMap = new Map();
+      const resolutionContext =
+        historyIndex && controlState
+          ? {
+              historyIndex,
+              requests: emptyRequests,
+              controls: controlState,
+              isStopped: () => stopped,
+            }
+          : undefined;
+      return active.map((row) => {
+        let loopReassess = false;
+        if (!row.conflict && resolutionContext && !worker.requests.get(row)) {
+          const resolution = this.resolutions.action(history, row, resolutionContext);
+          loopReassess =
+            resolution?.status === "manual" &&
+            resolution.reassess === "manual" &&
+            !resolution.error &&
+            !resolution.astra &&
+            !historyIndex?.byId.get(resolution.batch)?.astra;
+        }
+        return {
           repo,
-          num: r.num,
-          sha: r.sha,
-          astraBatch: r.loopReassess ? r.batchId : undefined,
-        }));
+          num: row.num,
+          sha: row.sha,
+          astraBatch: loopReassess ? row.batchId : undefined,
+        };
+      });
     };
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);

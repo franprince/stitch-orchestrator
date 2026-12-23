@@ -668,6 +668,54 @@ export class Worker {
   listForRepos(repos: Repo[]) {
     return this.queryByRepos(repos);
   }
+  listForPRs(repo: Repo, prs: Iterable<number>): Batch[] {
+    const unique = [...new Set(prs)];
+    if (!unique.length) return [];
+    const chunkSize = 500;
+    if (unique.length <= chunkSize) {
+      const qs = unique.map(() => "?").join(",");
+      return parseBatches(
+        this.q.db
+          .query<BatchRow, (Repo | number)[]>(
+            `SELECT b.data
+             FROM batches b
+             WHERE json_extract(b.data, '$.repo') = ?
+               AND json_type(b.data, '$.items') = 'array'
+               AND EXISTS (
+                 SELECT 1
+                 FROM json_each(b.data, '$.items') AS j
+                 WHERE j.type = 'object'
+                   AND json_extract(j.value, '$.pr') IN (${qs})
+               )
+             ORDER BY b.rowid DESC`,
+          )
+          .all(repo, ...unique),
+      );
+    }
+    const byRowId = new Map<number, string>();
+    for (let i = 0; i < unique.length; i += chunkSize) {
+      const chunk = unique.slice(i, i + chunkSize);
+      const qs = chunk.map(() => "?").join(",");
+      const found = this.q.db
+        .query<{ rowid: number; data: string }, (Repo | number)[]>(
+          `SELECT b.rowid AS rowid, b.data
+           FROM batches b
+           WHERE json_extract(b.data, '$.repo') = ?
+             AND json_type(b.data, '$.items') = 'array'
+             AND EXISTS (
+               SELECT 1
+               FROM json_each(b.data, '$.items') AS j
+               WHERE j.type = 'object'
+                 AND json_extract(j.value, '$.pr') IN (${qs})
+             )`,
+        )
+        .all(repo, ...chunk);
+      for (const row of found) byRowId.set(row.rowid, row.data);
+    }
+    return [...byRowId.entries()]
+      .sort((a, b) => b[0] - a[0])
+      .map(([, data]) => JSON.parse(data) as Batch);
+  }
   findActive() {
     return parseBatches(
       this.q.db
@@ -920,7 +968,10 @@ export class Worker {
 
   // Only an exact failed scope request can release its own revision.
   // Operator holds and unconfirmed operations survive new commits.
-  private changedScopeHeads(batch: Batch) {
+  private changedScopeHeads(
+    batch: Batch,
+    loopHead?: (repo: Repo, pr: number) => string | undefined,
+  ) {
     const heads = new Map<number, string>();
     if (
       batch.pr ||
@@ -931,6 +982,18 @@ export class Worker {
         (batch.astra.interrupted || !batch.astra.proposal || batch.reviewVerdict !== "blocked"))
     )
       return heads;
+    let localTargets: Map<number, string> | undefined;
+    const resolveLoopHead =
+      loopHead ??
+      ((repo: Repo, pr: number) => {
+        if (!localTargets) {
+          localTargets = new Map();
+          for (const target of this.loopTargets?.(repo) ?? []) {
+            if (!localTargets.has(target.num)) localTargets.set(target.num, target.sha);
+          }
+        }
+        return localTargets.get(pr);
+      });
     for (const row of batch.recovery ?? []) {
       if (row.status !== "observing" || !row.sha || !oid.test(row.sha)) continue;
       const scopeFailure =
@@ -950,10 +1013,7 @@ export class Worker {
       // The jobs table may still hold the old revision until another batch
       // finishes CI. A fresh Loop link can suggest a new SHA for resolveBatch
       // to verify on GitHub. It cannot claim a job or authorize a review.
-      const head =
-        current.sha === row.sha
-          ? this.loopTargets?.(batch.repo).find((r) => r.num === row.pr)?.sha
-          : current.sha;
+      const head = current.sha === row.sha ? resolveLoopHead(batch.repo, row.pr) : current.sha;
       if (head && head !== row.sha && oid.test(head) && !includesRevision(batch, row.pr, head))
         heads.set(row.pr, head);
     }
@@ -962,12 +1022,24 @@ export class Worker {
 
   private async reconcileHolds(enabled: Repo[]) {
     const now = Date.now();
+    const repoTargets = new Map<Repo, Map<number, string>>();
+    const loopHeadFor = (repo: Repo, pr: number) => {
+      let heads = repoTargets.get(repo);
+      if (!heads) {
+        heads = new Map();
+        for (const target of this.loopTargets?.(repo) ?? []) {
+          if (!heads.has(target.num)) heads.set(target.num, target.sha);
+        }
+        repoTargets.set(repo, heads);
+      }
+      return heads.get(pr);
+    };
     const due = this.findHeld(enabled).filter(
       (b) =>
         b.items.length > 0 &&
         !this.controls.stopped(b.repo) &&
         !(b.recoveryChecked && now - b.recoveryChecked < 5 * 60000) &&
-        (b.state !== "observing" || this.changedScopeHeads(b).size > 0),
+        (b.state !== "observing" || this.changedScopeHeads(b, loopHeadFor).size > 0),
     );
     if (!due.length) return;
     const concurrency = this.reconcileConcurrency();
@@ -1011,7 +1083,7 @@ export class Worker {
       const rows = await resolveBatch(limitedClient(b.repo), b, history, {
         concurrency,
         base: () => baseFor(b.repo),
-        changedHeads: this.changedScopeHeads(b),
+        changedHeads: this.changedScopeHeads(b, loopHeadFor),
       });
       if (!this.controls.stopped(b.repo)) this.recordRecovery(b, rows);
     };
