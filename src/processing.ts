@@ -304,13 +304,18 @@ export function processingFor({
           "En observación.",
       );
     const batch = row.batchId ? byId.get(row.batchId) : undefined;
-    const { stop, limit, active, pcReason } = project;
+    const { stop, limit, active, pc, pcReason } = project;
     if (batch && waitingOnPC(batch)) {
       if (stop) return blocked(stop);
+      const deadline = pc?.batchId === batch.id ? pc.until : undefined;
       return {
         status: "active",
+        ...(deadline !== undefined ? { until: deadline } : {}),
         reason:
-          "CI de respaldo en la PC. Se comprueba el bloqueo de GitHub y se esperan los resultados del mismo commit.",
+          "CI de respaldo en la PC. Se comprueba el bloqueo de GitHub y se esperan los resultados del mismo commit." +
+          (deadline !== undefined
+            ? ` Hasta las ${localTime.format(deadline)} ART como máximo.`
+            : ""),
       };
     }
     if (batch && activeReasons[batch.state]) {

@@ -1404,3 +1404,61 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
   const turn = panel.snapshot("csrf").turns.find((t) => t.repo === repo);
   expect(turn?.eligible).toBe(5);
 });
+
+test("waiting PR on PC backup CI exposes the pause-aware ART deadline and falls back cleanly", async () => {
+  const { pr, sync, save, status, worker, panel } = fixture();
+  await sync([pr(344), pr(345)]);
+  const started = Date.now() - 15 * 60_000;
+  const fields = {
+    started,
+    pr: 344,
+    head: sha(344),
+    session: "session",
+    reviewVerdict: "ok" as const,
+    pc: { run: 1, attempt: 1, checkIds: [3] },
+    message: pcWait,
+  };
+  save(344, "waiting", fields);
+
+  const pc = worker.projectCIWait(repo);
+  expect(pc).toBeDefined();
+  const formatted = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    timeStyle: "short",
+    hour12: false,
+  }).format(pc!.until);
+
+  const waiting = status(344);
+  expect(waiting?.status).toBe("active");
+  expect(waiting?.until).toBeDefined();
+  expect(Math.abs(waiting!.until! - pc!.until)).toBeLessThan(1000);
+  expect(waiting?.reason).toContain(`Hasta las ${formatted} ART como máximo.`);
+  expect(status(345)?.reason).toContain(`hasta las ${formatted} ART como máximo.`);
+
+  // Stopping the project still takes precedence over PC backup CI.
+  worker.controls.change(
+    new URLSearchParams("action=stop&scope=" + repo + "&revision=0"),
+    panel.batchRepos,
+  );
+  expect(status(344)).toEqual({
+    status: "blocked",
+    reason: "El proyecto está en pausa.",
+  });
+
+  // Resuming and expiring the 2-hour window clears project.pc without formatting an invalid timestamp.
+  worker.controls.change(
+    new URLSearchParams(
+      "action=start&scope=" + repo + "&revision=" + worker.controls.read().revision,
+    ),
+    panel.batchRepos,
+  );
+  save(344, "waiting", { ...fields, started: Date.now() - 7_210_000 });
+  expect(worker.projectCIWait(repo)).toBeUndefined();
+  const expired = status(344);
+  expect(expired).toEqual({
+    status: "active",
+    reason:
+      "CI de respaldo en la PC. Se comprueba el bloqueo de GitHub y se esperan los resultados del mismo commit.",
+  });
+  expect(expired?.until).toBeUndefined();
+});

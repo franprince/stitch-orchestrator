@@ -15356,3 +15356,79 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     reason: "astra-pending",
   });
 });
+
+test("collapsed #batch-capacity surfaces PC backup CI count and explanation with zero or more eligible PRs", () => {
+  const base = sampleSnapshot();
+  const other = "spoty-stats";
+  const third = "asaichi-coffee";
+
+  // Solo PC backup CI wait with zero other eligible PRs.
+  const solo = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 2, activeRepos: [], paused: false },
+      turns: [
+        { repo, status: "pc", batchId: "batch-1", eligible: 0 },
+        { repo: other, status: "idle", eligible: 0 },
+      ],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(solo.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(solo.elements.get("turn-free").textContent).toBe(
+    "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
+  );
+  expect(solo.elements.get("turn-explanation").textContent).toBe(
+    "1 proyecto en CI de respaldo · Sin otros PRs elegibles",
+  );
+  expect(solo.elements.get("turn-explanation").textContent).not.toBe("Sin PRs elegibles");
+
+  // Multiple PC backup CI waits while paused.
+  const pluralPaused = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 2, activeRepos: [], paused: true },
+      turns: [
+        { repo, status: "pc", batchId: "batch-1", eligible: 0 },
+        { repo: other, status: "pc", batchId: "batch-2", eligible: 0 },
+      ],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(pluralPaused.elements.get("turn-free").textContent).toContain("2 en CI de respaldo");
+  expect(pluralPaused.elements.get("turn-explanation").textContent).toBe(
+    "2 proyectos en CI de respaldo · Revisiones nuevas en pausa",
+  );
+
+  // PC backup CI wait with eligible sibling PRs queued behind it.
+  const withSiblings = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 2, activeRepos: [], paused: false },
+      turns: [
+        { repo, status: "pc", batchId: "batch-1", eligible: 2 },
+        { repo: other, status: "idle", eligible: 0 },
+      ],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(withSiblings.elements.get("turn-free").textContent).toBe(
+    "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
+  );
+  expect(withSiblings.elements.get("turn-explanation").textContent).toBe(
+    "PRs elegibles · 2 esperan el CI en la PC",
+  );
+
+  // Over-capacity (free < 0) still appends the PC backup CI count.
+  const overCapacity = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 1, activeRepos: [other, third], paused: false },
+      turns: [{ repo, status: "pc", batchId: "batch-1", eligible: 0 }],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(overCapacity.elements.get("turn-free").textContent).toBe(
+    "Se espera que terminen los lotes en curso · 1 en CI de respaldo",
+  );
+});
