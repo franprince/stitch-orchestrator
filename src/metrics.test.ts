@@ -485,6 +485,34 @@ test("Metrics.poll runs repo syncs with bounded concurrency of 4 and reschedules
   }
 });
 
+test("Metrics explains a missing repository, keeps the last snapshot and recovers on the next sync", async () => {
+  const metrics = new Metrics(new Database(":memory:"));
+  const name = "bookmark-save";
+  const ok = (async () => pageResponse([makePR(1)])) as unknown as typeof fetch;
+  const missing = (path: string[]) =>
+    (async () =>
+      Response.json({
+        data: { repository: null },
+        errors: [{ type: "NOT_FOUND", path, message: "private GitHub details" }],
+      })) as unknown as typeof fetch;
+
+  await metrics.sync(name, ok);
+  const previous = metrics.stamps();
+  await expect(metrics.sync(name, missing(["repository"]))).rejects.toThrow();
+  expect(metrics.syncStatuses()[0]).toMatchObject({
+    state: "error",
+    error:
+      "Repositorio no encontrado. Verificá el nombre y el acceso de GITHUB_TOKEN al repositorio.",
+  });
+  expect(metrics.stamps()).toEqual(previous);
+  expect(metrics.rows()).toHaveLength(1);
+
+  await expect(metrics.sync(name, missing(["repository", "pullRequest"]))).rejects.toThrow();
+  expect(metrics.syncStatuses()[0]?.error).toBe("Error de GraphQL");
+  await metrics.sync(name, ok);
+  expect(metrics.syncStatuses()[0]).toMatchObject({ state: "ok", error: null });
+});
+
 test("Metrics.poll isolates per-repo errors and timeouts without aborting other repos or rescheduling", async () => {
   const db = new Database(":memory:");
   const metrics = new Metrics(db);

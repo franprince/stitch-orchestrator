@@ -1,3 +1,4 @@
+import { apiQuotas } from "./api-quotas";
 import { fullName, type Queue, type Repo, targets } from "./queue";
 
 const triggerIdPattern = /^trig_[\w-]+$/;
@@ -42,6 +43,7 @@ export async function fireRoutine(
     },
     body: JSON.stringify({ text }),
   });
+  apiQuotas.observe("Claude Code Routines", res);
   if (!res.ok) throw new RoutineError(res.status);
   const session = (await res.json())?.claude_code_session_id;
   if (isSessionId(session)) return session;

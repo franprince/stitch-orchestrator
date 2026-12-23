@@ -52,6 +52,7 @@ import { type EligibilityStatus, numericExample, sensitivePatch } from "./eligib
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
 import { integrationBody, noteInstruction, type Proposal } from "./integration-notes";
+import { loopBudget } from "./loop-budget";
 import { singlePRWorkflow } from "./onboard";
 import {
   checkOriginal,
@@ -383,6 +384,7 @@ export class Worker {
   private running?: Promise<void>;
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
+  loopAdmission?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
   async waitForLocalReviews(id?: string) {
@@ -466,6 +468,9 @@ export class Worker {
   private readonly astraScope: AstraScope;
   scopeDecision(repo: Repo, pr: number, head: string) {
     return this.astraScope.latest(repo, pr, head);
+  }
+  scopeDecisions(targets: readonly { repo: Repo; num: number; sha: string }[]) {
+    return this.astraScope.latestBatch(targets);
   }
   retryAstraScope(repo: Repo, pr: number, head: string) {
     if (!this.astraScope.retry(repo, pr, head)) return false;
@@ -1143,6 +1148,7 @@ export class Worker {
           const source = await inspectSource(api, r, j.num, j.sha);
           if ("reason" in source) return { j, source };
           const base = await scopeBase();
+          if (this.loopAdmission?.(r, j.num, j.sha, base) === false) return;
           if (!this.admitted(api, r, source.item, base)) {
             if (priority) return;
             const repair = await this.repairPlan(r, source.item, base);
@@ -1657,7 +1663,7 @@ export class Worker {
         if (
           !(await advanceCloud(b as CloudBatch, {
             api,
-            request: this.request,
+            request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
             stopped,
@@ -2132,6 +2138,13 @@ export class Worker {
 
   async launch({ astraBatch, resumeRepair, automaticReview, ...plan }: Plan, failedPR?: number) {
     if (this.controls.stopped(plan.repo)) return;
+    if (
+      !plan.manual &&
+      plan.items.some(
+        (i) => this.loopAdmission?.(plan.repo, i.pr, i.head_sha, plan.base_sha) === false,
+      )
+    )
+      return;
     if (plan.scopeRepair) {
       if (astraBatch !== undefined || failedPR || resumeRepair || plan.items.length !== 1) return;
       return this.launchScopeRepair(plan);
@@ -2334,7 +2347,7 @@ export class Worker {
       const { sha256, evidence } = prepareReview(source, b.attempt, b.selector);
       if (!(await ready())) throw Error("Review interrupted");
       const proposal = await reviewAstra(
-        this.request,
+        loopBudget(this.q.db).meter(this.request, b.repo, "repair"),
         astraKey(b.repo, this.env),
         evidence,
         item.paths,

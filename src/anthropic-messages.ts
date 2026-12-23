@@ -1,3 +1,4 @@
+import { apiQuotas } from "./api-quotas";
 import { InvalidModelResponse, ModelHTTPError } from "./openai-responses";
 
 type AnthropicMessageParams = {
@@ -41,6 +42,7 @@ export async function createAnthropicMessage({
       output_config: { format: { type: "json_schema", schema } },
     }),
   });
+  apiQuotas.observe("Anthropic", res);
   if (!res.ok) throw new ModelHTTPError(res.status, "Anthropic Messages");
   const data = await res.json();
   // Reasoning blocks are not the answer. Accept exactly one final text

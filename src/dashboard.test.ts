@@ -575,7 +575,7 @@ test("worker and Loops settings save together, reject partial or stale edits and
     singleMinutes: "0",
     loopRevision: "0",
     loopLimit: "8",
-    ["loopMode." + repo]: "manual",
+    loopCredit: "12",
   };
   const invalidEdits: Record<string, string>[] = [
     { parallelBatches: "0" },
@@ -587,6 +587,9 @@ test("worker and Loops settings save together, reject partial or stale edits and
     { singleMinutes: "1.5" },
     { idleSeconds: "2e2" },
     { loopLimit: "21" },
+    { loopCredit: "-1" },
+    { loopCredit: "1.5" },
+    { loopCredit: "10000" },
     { ["loopMode." + repo]: "other" },
     { ["loopMode." + ownRepo]: "auto" },
     { "loopMode.spoty-stats": "manual" },
@@ -606,7 +609,8 @@ test("worker and Loops settings save together, reject partial or stale edits and
   expect(boot().view()).toMatchObject({
     revision: 1,
     limit: 8,
-    automation: { [repo]: { enabled: false } },
+    automation: { [repo]: { enabled: true } },
+    credit: { limit: 12 },
   });
   expect((await state()).loopCapacity).toMatchObject({
     revision: 1,
@@ -623,7 +627,7 @@ test("worker and Loops settings save together, reject partial or stale edits and
     batchSize: 7,
     limit: 100,
   });
-  const auto = { ...form, revision: "1", loopRevision: "1", ["loopMode." + repo]: "auto" };
+  const auto = { ...form, revision: "1", loopRevision: "1", loopCredit: "48" };
   expect((await send("/worker", auto)).status).toBe(303);
   expect(wakes).toBe(2);
   expect(boot().view()).toMatchObject({
@@ -3693,13 +3697,30 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
 
   const snap = sampleSnapshot({
     stopped: [],
+    apiQuotas: [
+      {
+        provider: "GitHub REST",
+        at: 1000,
+        limits: [{ unit: "pedidos", remaining: 134, limit: 5000, reset: null }],
+      },
+      { provider: "Stitch", at: 0, limits: [] },
+    ],
     loopCapacity: {
       active: 0,
       pending: 0,
       limit: 5,
       revision: 0,
+      credit: {
+        limit: 48,
+        used: 2,
+        remaining: 46,
+        purposes: {},
+        counts: {},
+        errors: 0,
+        unconfirmed: 0,
+      },
       automation: {
-        [repo]: { enabled: false, astra: true },
+        [repo]: { enabled: true, astra: true },
         "spoty-stats": { enabled: true, astra: false },
       },
     },
@@ -3794,9 +3815,11 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
   const limitsTab = findAll(detailContent, (el) => el.id === "service-tab-limits")[0];
   expect(limitsTab.getAttribute("aria-selected")).toBe("true");
   const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
-  expect(findAll(limitsPanel, (el) => el.name === "loopMode." + repo)[0].value).toBe("manual");
-  expect(findAll(limitsPanel, (el) => el.name === "loopMode.spoty-stats")[0].value).toBe("auto");
+  expect(findAll(limitsPanel, (el) => el.name === "loopCredit")[0].value).toBe(48);
+  expect(findAll(limitsPanel, (el) => el.name?.startsWith("loopMode."))).toHaveLength(0);
   expect(textOf(limitsPanel)).toContain("Sin Astra");
+  expect(textOf(limitsPanel)).toContain("134 de 5000 pedidos");
+  expect(textOf(limitsPanel)).toContain("Cupo no disponible");
   const limitSubmits = findAll(
     limitsPanel,
     (el) => el.tagName === "BUTTON" && el.type === "submit",
@@ -13315,13 +13338,25 @@ test("only the authenticated PR detail includes the current scope explanation", 
     reason,
   ]);
   expect((await send(route)).status).toBe(401);
+  expect((await send("/data")).status).toBe(401);
   await login();
   expect(await (await send(route)).json()).toMatchObject({
     scopeDecision: { verdict: "manual", model: "Astra", reason, base },
   });
-  expect(await (await send("/data")).text()).not.toContain(reason);
+  expect((await (await send("/data")).json()).rows[0]).toMatchObject({
+    num: 37,
+    eligibility: {
+      status: "excluded",
+      source: "worker",
+      reasons: ["astra-manual"],
+      astraReason: reason,
+      astraModel: "Astra",
+    },
+    processing: { status: "manual" },
+  });
   db.run("UPDATE metrics SET data=json_set(data,'$.sha',?) WHERE num=37", [base]);
   expect(await (await send(route)).text()).not.toContain(reason);
+  expect(await (await send("/data")).text()).not.toContain(reason);
 });
 
 test("PR table and detail modal show manual fallback controls and copy for handed-off Loop PRs while keeping transient waits automatic", async () => {
@@ -15216,4 +15251,108 @@ test("src/ui/loops.js sends If-None-Match, skips DOM rebuild on 304, clears ETag
   h.api.loopPanel.invalidate();
   await h.api.loopPanel.load();
   expect(loopGets[loopGets.length - 1]).toBeNull();
+});
+
+test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryAstraScope", () => {
+  const { panel } = setup();
+  const db = panel.worker.q.db;
+  const old = Date.now() - 600_000;
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+  const base = "f".repeat(40);
+  const saveRow = (num: number, extra: Record<string, unknown> = {}) =>
+    db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        sha: sha(num),
+        state: "OPEN",
+        draft: false,
+        base: "develop",
+        scope: { status: "ok" },
+        eligibility: { status: "eligible", source: "preliminary" },
+        updated: new Date().toISOString(),
+        title: "PR " + num,
+        ...extra,
+      }),
+    ]);
+  const saveScope = (num: number, verdict: string, reason = "reason " + num) => {
+    const id = "batch-scope-" + num;
+    db.run("INSERT INTO astra_scope VALUES(?,?,?,NULL)", [id, verdict, old]);
+    db.run("INSERT INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+      id,
+      repo,
+      num,
+      sha(num),
+      base,
+      old,
+      "Astra",
+      reason,
+    ]);
+  };
+
+  saveRow(1);
+  saveRow(2);
+  saveRow(3);
+  saveRow(4);
+  saveRow(5);
+  saveScope(1, "manual", "Cambia permisos");
+  saveScope(2, "error", "Provider timeout");
+  saveScope(3, "sent", "Timed out in flight");
+  saveScope(4, "backoff", "Rate limit");
+  saveScope(5, "manual", "Old manual overridden by fresh scope-repair");
+
+  // Fresh planning entry for PR #5 must not be overridden by persisted astra_scope.
+  panel.worker.recordEligibility(repo, 5, sha(5), {
+    status: "waiting",
+    source: "worker",
+    reason: "scope-repair",
+  });
+
+  let batchCalls = 0;
+  let singleCalls = 0;
+  const origBatch = panel.worker.scopeDecisions.bind(panel.worker);
+  const origSingle = panel.worker.scopeDecision.bind(panel.worker);
+  panel.worker.scopeDecisions = (targets) => {
+    batchCalls++;
+    return origBatch(targets);
+  };
+  panel.worker.scopeDecision = (r, pr, head) => {
+    singleCalls++;
+    return origSingle(r, pr, head);
+  };
+
+  const list = panel.listPRs(new URLSearchParams({ integrated: "0" }));
+  expect(batchCalls).toBe(1);
+  expect(singleCalls).toBe(0);
+
+  const byNum = new Map(list.items.map((r) => [r.num, r]));
+  expect(byNum.get(1)?.processing).toMatchObject({ status: "manual" });
+  expect(byNum.get(2)?.eligibility).toMatchObject({ status: "excluded", reasons: ["astra-error"] });
+  expect(byNum.get(2)?.processing?.status).toBe("blocked");
+  expect(byNum.get(3)?.eligibility).toMatchObject({ status: "excluded", reasons: ["astra-error"] });
+  expect(byNum.get(3)?.processing?.status).toBe("blocked");
+  expect(byNum.get(4)?.eligibility).toMatchObject({ status: "waiting", reason: "astra-backoff" });
+  expect(byNum.get(5)?.eligibility).toMatchObject({ status: "waiting", reason: "scope-repair" });
+  expect(panel.prDetail(repo, 2)?.scopeDecision?.verdict).toBe("error");
+  expect(panel.prDetail(repo, 3)?.scopeDecision?.verdict).toBe("error");
+
+  // Retrying PR #2 clears the error receipt and transitions both PR list and PR detail to astra-pending.
+  expect(panel.worker.retryAstraScope(repo, 2, sha(2))).toBeTrue();
+  const afterRetry = panel.listPRs(new URLSearchParams({ integrated: "0" }));
+  const retriedRow = afterRetry.items.find((r) => r.num === 2);
+  expect(retriedRow?.eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-pending",
+  });
+  expect(retriedRow?.processing?.status).toBe("eligible");
+  const retriedDetail = panel.prDetail(repo, 2);
+  expect(retriedDetail?.scopeDecision).toBeUndefined();
+  expect(retriedDetail?.pr.eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-pending",
+  });
 });

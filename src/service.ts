@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
-import { ownRepo } from "./loop-api";
+
 import { LoopApps } from "./loop-apps";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
@@ -65,12 +65,15 @@ if (cmd === "release") {
     }),
     batches,
   );
-  const configured = Boolean(process.env.GITHUB_TOKEN && enabled.length);
+  const configured = Boolean(
+    process.env.GITHUB_TOKEN &&
+      (enabled.length || (process.env.STITCH_ACCESS_TOKEN && panel.login.ready)),
+  );
   panel.configured = configured;
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
-  if (token && panel.login.ready && enabled.length) {
+  if (token && panel.login.ready) {
     const apps = new LoopApps(worker.q.db, enabled, workspace, stopped, token);
     panel.loopApps = apps;
     panel.loops = new Loops(
@@ -82,21 +85,16 @@ if (cmd === "release") {
       undefined,
       (repos) => worker.listForRepos(repos),
       {
-        get repos() {
-          return configured ? [...batches, ownRepo] : [];
-        },
+        repos: apps.repos,
+        cycle: { google: apps.api, batches: requested, env: process.env },
         env: process.env,
         ready: (repo) => {
           const controls = worker.controls.read();
-          return (
-            !controls.paused &&
-            controls.caps[repo] !== 0 &&
-            (repo === ownRepo ||
-              (routinesReady(repo, process.env) && worker.selectors.configured(repo)))
-          );
+          return configured && !controls.paused && controls.caps[repo] !== 0;
         },
       },
     );
+    worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
     panel.loops.poll();
   }
   // Background work is independent from the release/CI cycle.
