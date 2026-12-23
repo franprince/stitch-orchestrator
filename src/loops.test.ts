@@ -3588,3 +3588,127 @@ test("removing an app during automate stops actions for it and continues process
   expect(started).toEqual(["beta:beta-1"]);
   expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta"]);
 });
+
+test("removing an app during manual submit cancels the order on 429 even after re-importing, while active apps still retry", async () => {
+  // Case 1: App is removed during api.start(), Stitch returns 429, then app is re-imported later.
+  const { db } = new Queue();
+  const repos = ["alpha"];
+  let startCalls = 0;
+  let loops!: Loops;
+  loops = new Loops(
+    db,
+    repos,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async () => true,
+      start: async (_r, _b, s) => {
+        startCalls++;
+        if (startCalls === 1) {
+          repos.splice(repos.indexOf("alpha"), 1);
+          loops.forgetRepo("alpha");
+          throw new Refused("Stitch 429", 429);
+        }
+        return task(s.id);
+      },
+    },
+    () => false,
+    new Metrics(db),
+  );
+
+  await loops.tick();
+  expect(loops.change(requestPicks("key-alpha-1"))).toBe("queued");
+  await loops.tick();
+
+  expect(startCalls).toBe(1);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("CANCELLED");
+  expect(loops.capacity().stitchRetryAt).toBeGreaterThan(Date.now());
+
+  // Re-import alpha and clear backoff: the old manual order must NOT be retried without new confirmation.
+  repos.push("alpha");
+  db.run("DELETE FROM loop_backoff");
+  await loops.tick();
+  expect(startCalls).toBe(1);
+  expect(loops.view().projects.map((p) => p.repo)).toEqual(["alpha"]);
+  expect(loops.view().projects[0].solutions.map((s) => s.key)).toEqual(["key-alpha-1"]);
+
+  // Case 2: App is removed AND re-imported while api.start() is still in-flight before 429 rejects.
+  const db2 = new Queue().db;
+  const repos2 = ["alpha"];
+  let startCalls2 = 0;
+  let loops2!: Loops;
+  loops2 = new Loops(
+    db2,
+    repos2,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async () => true,
+      start: async (_r, _b, s) => {
+        startCalls2++;
+        if (startCalls2 === 1) {
+          repos2.splice(repos2.indexOf("alpha"), 1);
+          loops2.forgetRepo("alpha");
+          repos2.push("alpha");
+          throw new Refused("Stitch 429", 429);
+        }
+        return task(s.id);
+      },
+    },
+    () => false,
+    new Metrics(db2),
+  );
+
+  await loops2.tick();
+  expect(loops2.change(requestPicks("key-alpha-1"))).toBe("queued");
+  await loops2.tick();
+
+  expect(startCalls2).toBe(1);
+  expect(
+    db2.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("CANCELLED");
+
+  db2.run("DELETE FROM loop_backoff");
+  await loops2.tick();
+  expect(startCalls2).toBe(1);
+
+  // Case 3: App stays active during api.start() 429 -> order returns to PENDING and retries after backoff.
+  const db3 = new Queue().db;
+  const repos3 = ["alpha"];
+  let startCalls3 = 0;
+  const loops3 = new Loops(
+    db3,
+    repos3,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async () => true,
+      start: async (_r, _b, s) => {
+        startCalls3++;
+        if (startCalls3 === 1) throw new Refused("Stitch 429", 429);
+        return task(s.id);
+      },
+    },
+    () => false,
+    new Metrics(db3),
+  );
+
+  await loops3.tick();
+  expect(loops3.change(requestPicks("key-alpha-1"))).toBe("queued");
+  await loops3.tick();
+
+  expect(startCalls3).toBe(1);
+  expect(
+    db3.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("PENDING");
+
+  db3.run("DELETE FROM loop_backoff");
+  await loops3.tick();
+  expect(startCalls3).toBe(2);
+  expect(
+    db3.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("ACCEPTED");
+});

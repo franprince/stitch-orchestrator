@@ -1106,7 +1106,7 @@ export class Loops {
         [board.workspace, item.id],
       ).changes;
       if (!claimed) continue;
-      if (await this.submit(repo, board, item)) active++;
+      if (await this.submit(repo, snapshot, item)) active++;
       if (this.boards.get(repo)?.error) break;
     }
     let inventory = snap.pending.length ? this.snapshot() : snap;
@@ -1200,7 +1200,8 @@ export class Loops {
       await this.automate(inventory);
   }
 
-  private async submit(repo: string, board: Board, item: Solution, automatic = false) {
+  private async submit(repo: string, snapshot: Snapshot, item: Solution, automatic = false) {
+    const { board } = snapshot;
     const order = { workspace: board.workspace, item };
     try {
       const task = await this.api.start(repo, board, item);
@@ -1219,15 +1220,20 @@ export class Loops {
                 "DELETE FROM loop_orders WHERE workspace=? AND assessment=? AND state='UNKNOWN'",
                 [board.workspace, item.id],
               );
-            else this.move(order, "PENDING");
+            else
+              this.move(
+                order,
+                this.repos.includes(repo) && this.boards.get(repo) === snapshot
+                  ? "PENDING"
+                  : "CANCELLED",
+              );
           })
           .immediate();
         return false;
       }
       if (refused) this.move(order, "REFUSED");
-      const entry = this.boards.get(repo);
-      if (entry) {
-        entry.error = refused
+      if (this.boards.get(repo) === snapshot) {
+        snapshot.error = refused
           ? "Stitch rechazó la solicitud."
           : "Envío sin confirmar. Revisá la tarea en Stitch.";
       }
@@ -1366,7 +1372,7 @@ export class Loops {
           continue;
         started.push(item);
         startsByRepo.set(repo, started);
-        if (await this.submit(repo, board, item, true)) active++;
+        if (await this.submit(repo, snapshot, item, true)) active++;
       } catch {
         if (this.boards.get(repo) === snapshot)
           snapshot.error = "No se pudo verificar la solución.";
