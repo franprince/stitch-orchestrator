@@ -445,13 +445,19 @@ export class AstraScope {
     const { sha256 } = prepareReview(await fromGitHub(api, repo, base, item));
     if ((priorEvidence && priorEvidence !== sha256) || this.stopped(repo) || current?.() === false)
       return;
-    const { vote } = await routineReview(new LoopEffects(this.db), api, this.env, this.request, {
-      purpose: "scope",
-      repo,
-      item,
-      base,
-      evidence: sha256,
-    });
+    const { vote, codex } = await routineReview(
+      new LoopEffects(this.db),
+      api,
+      this.env,
+      this.request,
+      {
+        purpose: "scope",
+        repo,
+        item,
+        base,
+        evidence: sha256,
+      },
+    );
     if (!vote || this.stopped(repo) || current?.() === false) return;
     const now = Date.now();
     this.db
@@ -470,7 +476,7 @@ export class AstraScope {
             item,
             base,
             started: now,
-            model: "Claude · rutina",
+            model: codex ? "Codex · ChatGPT" : "Claude · rutina",
             reason: safeReason(vote.reason),
           });
       })

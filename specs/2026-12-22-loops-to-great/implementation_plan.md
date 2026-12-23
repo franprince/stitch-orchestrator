@@ -32,3 +32,15 @@ For 16 update the Claude contract, restrict obsolete to full review and use the 
 For 19 split the dashboard view of unfinished routine tasks from admission. Exercise active, failed and ambiguous task links and confirm the worker still waits for fresh approval.
 
 For 20–22 use the existing SQLite claims to admit full reviews under shared capacity. Walk multiple independent tasks per project while preserving the single writer and rotating project order. Check for outstanding review branches before expensive diff preparation. Restore pending statuses independently and isolate empty replies. Keep the previous selection budget for direct calls. Verify with simulated out-of-order sessions, live queue counts and the standard release gates.
+
+## Subscription task selection
+
+- 23. Route LoopDecisions through the existing repository binding. Let LoopCycle continue native work when that binding is usable. Preserve the metered direct path. Verify zero credit, positive credit, missing credentials, limits and pauses.
+- 24. Share LoopEffects admission and empty-commit verification with PR review. Key selection by exact Stitch evidence. Poll asynchronously, validate the response and recheck before using the existing order and dismissal transactions. Test restart, stale inputs, wrong replies and refusal.
+- 25. Update dashboard copy, README and prompt generator. Validate all six scheduled tasks, run repository gates, check the PR and release, then verify the deployed worker, selection receipts and direct call counts. A rollback to the previous worker leaves the optional prompt mode unused.
+
+## Codex subscription fallback
+
+- 26. Retain 429 as a distinct cause in the routine client. In LoopEffects offer a review for pickup under the existing claim lock. Test rate limits, ordinary saturation, refused and ambiguous sends.
+- 27. Verify current evidence, pauses and exclusive ownership before local dispatch. Bind the response to an unpredictable claim and the existing receipt. Reuse the normal decision parser, proof, revalidation and CI paths. Exercise restarts, changes, races and invalid answers offline.
+- 28. Reuse the subscription CLI with an isolated environment and a dedicated user service. Test the real CLI on synthetic input, run project gates, publish through the checked PR, verify provenance, deploy manually and check live receipts and the API meter.
