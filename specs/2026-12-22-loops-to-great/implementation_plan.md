@@ -32,3 +32,9 @@ For 16 update the Claude contract, restrict obsolete to full review and use the 
 For 19 split the dashboard view of unfinished routine tasks from admission. Exercise active, failed and ambiguous task links and confirm the worker still waits for fresh approval.
 
 For 20–22 use the existing SQLite claims to admit full reviews under shared capacity. Walk multiple independent tasks per project while preserving the single writer and rotating project order. Check for outstanding review branches before expensive diff preparation. Restore pending statuses independently and isolate empty replies. Keep the previous selection budget for direct calls. Verify with simulated out-of-order sessions, live queue counts and the standard release gates.
+
+## Subscription task selection
+
+- 23. Route LoopDecisions through the existing repository binding. Let LoopCycle continue native work when that binding is usable. Preserve the metered direct path. Verify zero credit, positive credit, missing credentials, limits and pauses.
+- 24. Share LoopEffects admission and empty-commit verification with PR review. Key selection by exact Stitch evidence. Poll asynchronously, validate the response and recheck before using the existing order and dismissal transactions. Test restart, stale inputs, wrong replies and refusal.
+- 25. Update dashboard copy, README and prompt generator. Validate all six scheduled tasks, run repository gates, check the PR and release, then verify the deployed worker, selection receipts and direct call counts. A rollback to the previous worker leaves the optional prompt mode unused.

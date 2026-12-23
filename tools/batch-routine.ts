@@ -29,14 +29,18 @@ export function batchInstructions(project: string) {
 
 export function loopInstructions(project: string) {
   const repository = fullName(project === "stitch-orchestrator" ? project : projectName(project));
-  return readFileSync(new URL("./loop-review-routine.md", import.meta.url), "utf8")
-    .trim()
-    .replace("REPOSITORY", repository);
+  return ["loop-selection-routine.md", "loop-review-routine.md"]
+    .map((file) =>
+      readFileSync(new URL(file, import.meta.url), "utf8")
+        .trim()
+        .replace("REPOSITORY", repository),
+    )
+    .join("\n\n");
 }
 export function sharedInstructions(project: string) {
   return [
     loopInstructions(project),
-    'Solo si mode NO es "loop-review", seguí únicamente las instrucciones originales que siguen.',
+    'Solo si mode NO es "loop-review" ni "loop-select", seguí únicamente las instrucciones originales que siguen.',
     batchInstructions(project),
   ].join("\n\n");
 }
