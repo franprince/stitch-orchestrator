@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { AstraScope } from "./astra-scope";
+import { inspectSource } from "./candidate";
 import type { API } from "./github";
 import {
   type Board,
@@ -211,74 +213,119 @@ function fixture() {
   return { db, events, goal, task, board, pr, sync, control, google, api, boot, loops, cycle, add };
 }
 
-test("a confirmed one-time selection cannot fund reviews, repeat or raise the saved cap", async () => {
+test("no selection or provider can overdraw API credit, even with a legacy grant", async () => {
   const s = fixture();
   s.add();
-  const grant = new URLSearchParams("action=extra-selection&confirm=extra-selection&revision=0");
-  expect(s.loops.change(grant)).toBe("stale");
+  s.loops.saveLimit(2, 0, 1);
   s.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
     repo,
     "scope",
     Date.now(),
   ]);
-  s.loops.saveLimit(2, 0, 1);
-  await s.loops.tick();
-  expect(s.events).toEqual([]);
-  grant.set("revision", "1");
-  expect(s.loops.change(new URLSearchParams("action=extra-selection&revision=1"))).toBe("invalid");
-  expect(s.loops.change(grant)).toBe("saved");
-  expect(s.loops.change(grant)).toBe("stale");
-  const next = s.boot();
-  const budget = next.budget;
-  const until = budget.usage().selectionUntil!;
-  expect(until).toBeGreaterThan(Date.now());
-  expect(budget.usage(until).selectionUntil).toBeUndefined();
-  const send = (async () => {
-    throw Error("unexpected send");
-  }) as unknown as typeof fetch;
-  for (const purpose of ["scope", "review", "repair", "escalation"] as const)
-    await expect(
-      budget.meter(send, repo, purpose)("https://api.openai.com/v1/responses"),
-    ).rejects.toThrow("Loop budget");
-  await next.tick();
+  s.db.run(
+    "CREATE TABLE IF NOT EXISTS loop_extra_selection (id INTEGER PRIMARY KEY, expires INTEGER NOT NULL)",
+  );
+  s.db.run("INSERT INTO loop_extra_selection VALUES(1,?)", [Date.now() + 300000]);
+  expect(
+    s.loops.change(
+      new URLSearchParams("action=extra-selection&confirm=extra-selection&revision=1"),
+    ),
+  ).toBe("invalid");
   await s.boot().tick();
-  expect(s.events).toEqual(["loop_decision", "start"]);
-  expect(budget.canSelect()).toBeFalse();
-  expect(budget.usage()).toMatchObject({ limit: 1, used: 2, remaining: 0 });
-  expect(s.loops.change(grant)).toBe("stale");
+  expect(s.events).toEqual([]);
+  for (const purpose of [
+    "selection",
+    "selection-escalation",
+    "review",
+    "scope",
+    "repair",
+    "escalation",
+  ] as const) {
+    const send = s.loops.budget.meter(s.cycle.request!, repo, purpose);
+    await expect(send("https://api.openai.com/v1/responses")).rejects.toThrow("Loop budget");
+    await expect(send("https://api.anthropic.com/v1/messages")).rejects.toThrow("Loop budget");
+  }
+  expect(s.loops.capacity().credit).toMatchObject({ used: 1, remaining: 0 });
 });
 
-test("a cancelled, expired or already claimed selection cannot spend again", async () => {
+function reviewFixture() {
   const s = fixture();
-  s.add();
-  s.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
-    repo,
-    "scope",
-    Date.now(),
-  ]);
-  s.loops.saveLimit(2, 0, 1);
-  const change = (action: string, revision: number) =>
-    s.loops.change(new URLSearchParams({ action, confirm: action, revision: String(revision) }));
-  expect(change("extra-selection", 1)).toBe("saved");
-  expect(change("cancel-extra", 2)).toBe("saved");
-  expect(change("extra-selection", 3)).toBe("saved");
-  s.db.run("UPDATE loop_extra_selection SET expires=0");
+  s.loops.saveLimit(2, 0, 0);
+  s.cycle.env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+  };
+  let body: { id: string; branch: string } | undefined;
+  s.cycle.request = (async (url: string, init: RequestInit) => {
+    s.events.push(url);
+    body = JSON.parse(JSON.parse(String(init.body)).text);
+    return Response.json({ claude_code_session_id: "cse_verified" });
+  }) as typeof fetch;
+  let session = "wrong",
+    parent = base;
+  const commit = "d".repeat(40);
+  s.cycle.client = () => async (path, method, data) => {
+    if (path === "git/matching-refs/heads/" + body?.branch)
+      return [{ ref: "refs/heads/" + body?.branch, object: { type: "commit", sha: commit } }];
+    if (path === "commits/" + commit)
+      return {
+        sha: commit,
+        parents: [{ sha: parent }],
+        files: [],
+        stats: { total: 0 },
+        commit: {
+          message: [
+            "Stitch-Review: " + body?.id + " 8 " + head,
+            JSON.stringify({ verdict: "approve", path: "", reason: "Cambio seguro." }),
+            "",
+            "Claude-Session: https://claude.ai/code/session_" + session,
+          ].join("\n"),
+        },
+      };
+    return s.api(path, method, data);
+  };
+  return {
+    ...s,
+    body: () => body,
+    sign: (id: string, sha = base) => {
+      session = id;
+      parent = sha;
+    },
+  };
+}
+
+test("Claude routine reviews a Loop PR with zero API credit and requires its exact session, base and CI", async () => {
+  const s = reviewFixture();
   await s.loops.tick();
-  expect(s.events).toEqual([]);
-  expect(change("extra-selection", 4)).toBe("saved");
-  let sends = 0;
-  const send = (async () => {
-    sends++;
-    throw Error("timeout");
-  }) as unknown as typeof fetch;
-  const call = s.loops.budget.meter(send, repo, "selection-escalation");
-  await Promise.allSettled(
-    Array.from({ length: 5 }, () => call("https://api.anthropic.com/v1/messages")),
-  );
-  expect(sends).toBe(1);
-  expect(s.boot().budget.canSelect()).toBeFalse();
-  s.loops.saveLimit(2, 5, 0);
-  expect(change("extra-selection", 6)).toBe("stale");
+  expect(s.events).toEqual(["https://api.anthropic.com/v1/claude_code/routines/trig_scoped/fire"]);
+  const body = s.body();
+  expect(body).toMatchObject({
+    mode: "loop-review",
+    purpose: "review",
+    repository: "franprince/" + repo,
+    pr: 8,
+    base_sha: base,
+    head_sha: head,
+    branch: "claude/review-" + body!.id,
+  });
+  await s.boot().tick();
+  s.sign("verified", "e".repeat(40));
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.sign("verified");
+  s.control.ci = true;
+  const ciWait = s.boot();
+  await ciWait.tick();
+  expect(ciWait.pendingReview(repo, 8, head)).toEqual({
+    reason: "CI pendiente, omitido o sin verificar.",
+  });
+  expect(s.pr.merged).toBeFalse();
+  s.control.ci = false;
+  s.sign("ref-replaced-after-verification");
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events).toHaveLength(2);
+  expect(s.loops.capacity().credit.used).toBe(0);
 });
 
 test("a queued review cannot consume every single credit as the rolling window frees it", async () => {
@@ -805,4 +852,80 @@ test("a changed task association invalidates a batch approval even at the same h
   await s.loops.tick();
   s.control.paused = false;
   expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+});
+
+test("an approved Loop review supplies scope once across restarts, never across changed revisions", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  s.cycle.env = {
+    STITCH_LOOP_OPUS_REPOS: repo,
+    SAMPLE_APP_OPUS_ROUTINE_ID: "trig_shared",
+    SAMPLE_APP_OPUS_ROUTINE_TOKEN: "test",
+  };
+  await s.loops.tick();
+  expect(s.events[0]).toEndWith("/trig_shared/fire");
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("running");
+  s.sign("verified");
+  const restarted = s.boot();
+  await restarted.tick();
+  expect(restarted.allowsReview(repo, 8, head, base)).toBeTrue();
+  const { item } = await inspectSource(s.api, repo, 8, head);
+  const scope = new AstraScope(
+    s.db,
+    s.cycle.env,
+    s.cycle.request!,
+    () => false,
+    () => {},
+  );
+  expect(scope.check(s.api, repo, item!, base)).toBe("pending");
+  await Bun.sleep(0);
+  expect(scope.check(s.api, repo, item!, base)).toBe("allow");
+  s.task.updated++;
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.pr.base.sha = "c".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+  s.pr.head.sha = "d".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.events).toHaveLength(3);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("only an explicit trigger refusal can be retried after cooldown, even if an API key is available", async () => {
+  for (const [status, expected] of [
+    [429, 2],
+    [500, 1],
+    [200, 1],
+  ] as const) {
+    const s = reviewFixture();
+    s.cycle.env!.OPENAI_API_KEY = "test";
+    s.loops.saveLimit(2, 1, 48);
+    s.cycle.request = (async (url: string) => {
+      s.events.push(url);
+      return Response.json({}, { status });
+    }) as typeof fetch;
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+    s.db.run("UPDATE loop_effects SET created=created-310000");
+    await s.boot().tick();
+    expect(s.events).toHaveLength(expected);
+    expect(s.events.every((url) => url.endsWith("/trig_scoped/fire"))).toBeTrue();
+    expect(s.loops.capacity().credit.used).toBe(0);
+  }
+});
+
+test("a partial or cross-project trigger configuration cannot switch to direct inference", async () => {
+  for (const invalid of [
+    { SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "" },
+    { OTHER_OPUS_ROUTINE_ID: "trig_scoped" },
+  ]) {
+    const s = reviewFixture();
+    s.loops.saveLimit(2, 1, 48);
+    Object.assign(s.cycle.env!, invalid, { OPENAI_API_KEY: "test" });
+    await s.loops.tick();
+    expect(s.events).toEqual([]);
+  }
 });

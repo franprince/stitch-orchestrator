@@ -9,6 +9,25 @@ import type { Batch } from "./worker";
 const repos = ["nihongo-renshuu", "spoty-stats", "asaichi-coffee", "brave-video-downloader"];
 const now = Date.now(),
   day = 86400000;
+test("unlimited daily routine sessions keep pause, project caps and concurrency", () => {
+  const worker = new ApprovedWorker(new Queue());
+  const form = new URLSearchParams(
+    "action=save&revision=0&limit=0&parallelBatches=2&cap.spoty-stats=0&cap.asaichi-coffee=1",
+  );
+  expect(worker.controls.change(form, repos)).toBe("save");
+  const history = Array.from({ length: 400 }, (_, i) => ({
+    repo: repos[i % 4],
+    started: now - 400 + i,
+  }));
+  expect(quota(history, repos, now, worker.controls.read(), [repos[3]])).toMatchObject({
+    remaining: null,
+    nextAt: null,
+    used: 400,
+    order: [repos[0]],
+    parallelBatches: 2,
+  });
+});
+
 test("one first turn per project, two flex slots, then a rolling wait", () => {
   const history: { started: number; repo: string }[] = [];
   for (let n = 0; n < 6; n++) {

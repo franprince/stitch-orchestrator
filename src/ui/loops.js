@@ -1504,43 +1504,16 @@ function createLoopPanel() {
       const alerts = [];
       if (board.credit)
         $("loop-capacity").textContent +=
-          " · Modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
+          " · API de modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
       if (board.credit?.remaining === 0) {
         const credit = board.credit;
-        const until = credit.selectionUntil;
         const warning = el(
           "p",
           "",
-          until
-            ? "Una selección extra autorizada hasta " + date(until)
-            : "Cupo de modelos agotado." +
-                (credit.nextAt ? " Se reanuda a partir de " + date(credit.nextAt) : ""),
+          (credit.limit ? "Cupo de API agotado." : "Cupo de API en cero.") +
+            (credit.nextAt ? " Próxima consulta a partir de " + date(credit.nextAt) + "." : "") +
+            " Las revisiones con rutinas de Claude tienen cupo independiente.",
         );
-        if (credit.limit > 0 && !error) {
-          const label = until ? "Cancelar autorización" : "Autorizar una selección extra";
-          const action = until ? "cancel-extra" : "extra-selection";
-          const open = () => {
-            const hint = el(
-              "p",
-              "",
-              until
-                ? "La cancelación solo tiene efecto si la consulta aún no se envió."
-                : "El modelo podrá evaluar una propuesta de cualquier proyecto activo e iniciar o descartar trabajo automáticamente. Se permite una sola consulta adicional en los próximos cinco minutos. Cuenta como uso aunque falle. El límite de " +
-                    credit.limit +
-                    " consultas en 24 h no cambia.",
-            );
-            showDetail(
-              label,
-              submitForm(
-                action,
-                action,
-                [hint],
-                until ? "Cancelar autorización" : "Autorizar 1 consulta",
-              ),
-            );
-          };
-          warning.append(" ", button("text-link", label, open, label));
-        }
         alerts.push(warning);
       }
       if (board.stitchRetryAt > Date.now())

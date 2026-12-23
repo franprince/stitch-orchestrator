@@ -1,6 +1,6 @@
 # Run Stitch Loops until Great
 
-Status — Done
+Status — In Progress
 
 Fran requested automatic operation across projects, model decisions on suggestions and finished tasks, repairs with fresh review, cancellation of obsolete work, synchronization with Stitch and another run of each drained goal until Stitch reports Great. The request covers design and implementation. Live deployment and changes to repository permissions are separate operations.
 
@@ -42,3 +42,12 @@ Settled in round 1 — All selected projects may integrate reviewed Loop changes
 Settled in round 2 — Remove Manual mode. Preserve explicit pauses and stop new spending at the credit limit. Great is +3. Finish existing work and resume if the score drops. Default to 48 automatic model requests per rolling 24 hours.
 
 Fran confirmed the revised spec for implementation. Native Stitch runs, batch session quotas and model API calls are different units. The request budget counts direct model calls. The dashboard must distinguish them. The worker will not change Google’s own schedule. A stop request is not proof of termination.
+
+## Follow-up on 2026-12-23
+
+Fran approved extending the PR review stage to use subscription routines, preserving the API cap and avoiding repeated assessments. The worker had zero active batches while 28 PRs appeared active. All 28 needed a Loop review and the rolling API budget included historical usage. The review stage must distinguish an available Claude subscription from a paid inference key.
+
+9. For each configured project, send a scoped Claude routine the exact repository, PR, head, develop commit, review role and limited task context. Keep the existing four Opus integrations usable. Support dedicated routines for imported projects and the orchestrator. Only an independently correlated result may be used. A trigger response alone never authorizes a write.
+10. Persist the review claim before dispatch. Resume pending work before starting competing reviews. Reuse a verified opinion only for unchanged evidence. Changed commits or material findings need fresh review. Preserve scope restrictions, distinct Codex requirements, CI, pauses and release boundaries.
+11. Allow unlimited daily subscription sessions with operator pauses and concurrency intact. Enforce the rolling limit on every direct model call, including fallback and conflict fixes. Do not allow extra calls beyond the limit. Show a queued routine, an active session and an exhausted API budget distinctly.
+12. Verify offline first. Fran authorized updating the four existing Opus routines, adding the two missing review routines, configuring their triggers in Dokploy, shipping through a checked PR and deploying manually. Never store credentials in the repository.

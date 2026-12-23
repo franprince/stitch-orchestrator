@@ -2497,18 +2497,14 @@ test("an explicit Astra 429 can use a configured independent provider on the nex
   await s.loops.tick();
   await s.restart().tick();
   expect(calls).toHaveLength(1);
-  expect(
-    s.loops.change(
-      new URLSearchParams("action=extra-selection&confirm=extra-selection&revision=1"),
-    ),
-  ).toBe("saved");
+  s.loops.saveLimit(2, 1, 2);
   await s.restart().tick();
   expect(calls).toEqual([
     "https://api.openai.com/v1/responses",
     "https://api.anthropic.com/v1/messages",
   ]);
   expect(s.started).toEqual(["a"]);
-  expect(s.loops.capacity().credit).toMatchObject({ used: 2, limit: 1, remaining: 0, errors: 1 });
+  expect(s.loops.capacity().credit).toMatchObject({ used: 2, limit: 2, remaining: 0, errors: 1 });
 });
 
 test("a selection HTTP 429 cools down across restart, then rechecks and counts both attempts", async () => {

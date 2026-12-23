@@ -10,6 +10,7 @@ import {
 import { loopBudget } from "./loop-budget";
 import { delay, fingerprint, LoopEffects } from "./loop-effects";
 import { LoopReview, type ReviewConfig } from "./loop-review";
+import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
 import type { Batch } from "./worker";
 
@@ -53,8 +54,19 @@ export class LoopCycle {
   private review;
   private budget;
   private api;
+  private config;
   private approved = new Map<string, { base: string; at: number; task: string }>();
   private recent = new Map<string, number>();
+  private pending = new Map<string, { id: string; sha: string }>();
+  private holds = new Map<string, { sha: string; reason: string }>();
+  held(repo: string, id: string, sha: string) {
+    const entry = this.holds.get(repo + "/" + id);
+    return entry?.sha === sha ? entry.reason : undefined;
+  }
+  reviewing(repo: string, id: string, sha: string) {
+    const job = this.pending.get(repo);
+    return job?.id === id && job.sha === sha;
+  }
   private readonly streak;
   constructor(db: Database, config: CycleConfig) {
     db.run(
@@ -71,6 +83,7 @@ export class LoopCycle {
     this.review = new LoopReview(db, this.effects, config);
     this.budget = loopBudget(db);
     this.api = config.google;
+    this.config = config;
   }
   private association(board: Board, t: LoopTask) {
     return fingerprint(
@@ -127,7 +140,20 @@ export class LoopCycle {
     );
     // Visits rotate even when one task is waiting on external input.
     const seen = (t: LoopTask) => this.recent.get(board.workspace + "/" + t.id) ?? 0;
-    relevant.sort((a, b) => seen(a) - seen(b));
+    // A merge changes develop and invalidates concurrent opinions on that base.
+    // Pick up a live session first, without starving other projects.
+    const prior = this.effects.pendingReview(repo);
+    const resumed =
+      prior && relevant.find((t) => t.pr === prior.pr && rows.get(prior.pr)?.sha === prior.sha);
+    if (resumed) this.pending.set(repo, { id: resumed.id, sha: prior.sha });
+    else this.pending.delete(repo);
+    const live = new Set(relevant.map((t) => repo + "/" + t.id));
+    for (const id of this.holds.keys())
+      if (id.startsWith(repo + "/") && !live.has(id)) this.holds.delete(id);
+    const pending = this.pending.get(repo);
+    const priority = (t: LoopTask) =>
+      Number(pending?.id === t.id && t.pr && rows.get(t.pr)?.sha === pending.sha);
+    relevant.sort((a, b) => priority(b) - priority(a) || seen(a) - seen(b));
     let checked = 0;
     let inspected = false;
     for (const t of relevant) {
@@ -168,7 +194,9 @@ export class LoopCycle {
         waiting(t, "En cola de verificación.");
         continue;
       }
-      this.recent.set(board.workspace + "/" + t.id, Date.now());
+      const visit = board.workspace + "/" + t.id;
+      const lastVisit = this.recent.get(visit);
+      this.recent.set(visit, Date.now());
       try {
         const batch = row?.batchId ? history.find((b) => b.id === row.batchId) : undefined;
         if (row?.integrated) {
@@ -235,11 +263,14 @@ export class LoopCycle {
           continue;
         }
         if (inspected || !ctx.claimReview()) {
-          this.recent.delete(board.workspace + "/" + t.id);
+          // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
+          if (lastVisit === undefined) this.recent.delete(visit);
+          else this.recent.set(visit, lastVisit);
           waiting(t, "En cola de revisión.");
           continue;
         }
         inspected = true;
+        this.pending.delete(repo);
         if (row) this.approved.delete(repo + "/" + row.num + "/" + row.sha);
         const result = await this.review.inspect(
           repo,
@@ -251,6 +282,11 @@ export class LoopCycle {
           verified,
         );
         if (!current()) return;
+        const reviewKey = repo + "/" + t.id;
+        this.holds.delete(reviewKey);
+        if (result.pending && row) this.pending.set(repo, { id: t.id, sha: row.sha });
+        else if (row && result.action === "hold" && usesReviewRoutine(repo, this.config.env ?? {}))
+          this.holds.set(reviewKey, { sha: row.sha, reason: result.note });
         if (result.action === "handoff" && row && result.base) {
           this.approved.set(repo + "/" + row.num + "/" + row.sha, {
             base: result.base,
@@ -284,10 +320,10 @@ export class LoopCycle {
                   JSON.stringify(result.note),
               ),
           );
-          waiting(
-            t,
-            receipt.state === "sent" ? "Corrección solicitada. Esperando otro commit." : unknown,
-          );
+          const note =
+            receipt.state === "sent" ? "Corrección solicitada. Esperando otro commit." : unknown;
+          if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
+          waiting(t, note);
         } else if (result.action === "obsolete") {
           waiting(
             t,

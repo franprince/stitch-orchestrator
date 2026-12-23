@@ -661,7 +661,7 @@ test("only the owner can persist limits, resume immediately or pause without tou
   expect((await state()).quota).toEqual(quota);
   expect((await send("/worker", { ...save, csrf }, "https://example.org")).status).toBe(403);
   expect((await send("/worker", { ...save, csrf: "wrong" })).status).toBe(403);
-  for (const limit of ["0", "-1", "1.5", "1e2", "10000", "", "NaN"])
+  for (const limit of ["00", "-1", "1.5", "1e2", "10000", "", "NaN"])
     expect((await send("/worker", { ...save, csrf, limit })).status).toBe(400);
   expect((await send("/worker", { ...save, csrf, "cap.other": "1" })).status).toBe(400);
   expect((await send("/worker", { ...save, csrf, "cap.spoty-stats": "-1" })).status).toBe(400);
@@ -1465,7 +1465,7 @@ test("JSON fetch mutations return snapshots, preserve session CSRF, report confl
   // Invalid worker mutation returns 400 JSON with error text and snapshot.
   const invalidWorker = await send(
     "/worker",
-    { action: "save", limit: "0", batchSize: "3", revision: "0", csrf },
+    { action: "save", limit: "-1", batchSize: "3", revision: "0", csrf },
     origin,
     acceptJson,
   );
@@ -1582,7 +1582,7 @@ test("JSON fetch mutations return snapshots, preserve session CSRF, report confl
   // Non-JSON worker validation error returns styled gatePage HTML with link to /dashboard.
   const htmlInvalid = await send("/worker", {
     action: "save",
-    limit: "0",
+    limit: "-1",
     revision: "3",
     csrf,
   });

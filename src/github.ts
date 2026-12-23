@@ -59,6 +59,14 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
   };
 }
 
+// Read the result only from a review branch and the commit it names.
+function routineRead(path: string) {
+  return (
+    /^git\/matching-refs\/heads\/claude\/review-[a-f0-9]{32}$/.test(path) ||
+    /^commits\/[a-f0-9]{40}$/.test(path)
+  );
+}
+
 // Never register the worker's own repository as a general-purpose target.
 // This client can read one PR and post only the fixed review command.
 export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
@@ -77,6 +85,7 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
     if (
       method === "GET" &&
       (reads.includes(path) ||
+        routineRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
         new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
@@ -377,6 +386,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     if (
       method === "GET" &&
       (reads.has(path) ||
+        routineRead(path) ||
         /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path) ||
         new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||

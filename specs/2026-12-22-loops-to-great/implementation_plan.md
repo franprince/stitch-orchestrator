@@ -10,3 +10,13 @@ Fran approved the revised [spec](spec.md) and implementation after the Chōwa re
 | 1–8        | Show progress, waits, provider quotas and usage in the private dashboard and document billing and rollout.                                                                                                                                                             | Dashboard tests, frozen install, strict Biome, TypeScript, Bun and Python CI tests                           |
 
 Run all lifecycle simulations with isolated SQLite databases and stubbed transports. Never send a test to a live model, modify a production workspace or publish a deployment during verification.
+
+## PR review follow-up
+
+Fran approved this extension of the existing plan on 2026-12-23.
+
+| Acceptance | Components and order                                                                                                                                                                               | Evidence                                                                                                         |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 9–10       | Extend LoopReview and LoopCycle with durable, repository-specific routine dispatch and poll the existing empty-commit protocol. Bind admission and the orchestrator opinion to immutable evidence. | Offline restart, wrong session and base, pending work, changed evidence, missing CI and duplicate delivery tests |
+| 11         | Enforce LoopBudget on inference, remove the selection override, support an unbounded daily batch setting and show the admission reason in Processing.                                              | Reproduce the 28 PR queue, test zero credit, mixed providers, unlimited sessions and pause precedence            |
+| 12         | Update routine instructions, verify the deployment source, preserve existing configuration and follow the manual rollout.                                                                          | Local gates, GitHub checks, production health, tick and dispatch receipts                                        |

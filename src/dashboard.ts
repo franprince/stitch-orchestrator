@@ -365,6 +365,10 @@ export class Dashboard {
         conflictFix && ["applying", "applied", "unknown"].includes(conflictFix.result);
       return {
         ...row,
+        pendingReview:
+          active && automatic && !project?.wait
+            ? this.loops?.pendingReview(row.repo, row.num, row.sha)
+            : undefined,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
         ...(commitBlock?.retryAt &&
@@ -519,8 +523,9 @@ export class Dashboard {
       for (const row of candidates.slice(0, 2)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
-        const current = () => {
+        const current = (base?: string) => {
           if (!this.configured || !this.loops?.automaticPRs(ownRepo).has(row.num)) return false;
+          if (base && !this.loops.allowsReview(ownRepo, row.num, row.sha, base)) return false;
           const latest = this.metrics.pullRows(ownRepo, row.num)[0];
           return (
             latest?.sha === row.sha &&
@@ -755,6 +760,7 @@ export class Dashboard {
     const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
+      credit: this.loops?.budget.usage(),
       quota,
       stopped,
       worker: this.worker,
@@ -779,7 +785,7 @@ export class Dashboard {
         }
       },
     ).map((row) => {
-      const { scope, ...view } = row;
+      const { scope, pendingReview, ...view } = row;
       return {
         ...view,
         processing: processing(row),
