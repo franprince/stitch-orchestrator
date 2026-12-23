@@ -7265,6 +7265,25 @@ test("Loops sidebar shows deduplicated per-project counts, mutes empty projects,
             archiveKey: "arch:arch",
           },
         ],
+        dismissals: [
+          // Multi-loop dismissal should count once for the project
+          {
+            insight: "ins-multi",
+            title: "Descartada multi-loop",
+            goals: ["g1", "g2"],
+            reason: "Redundante con un PR integrado.",
+            created: 16,
+            state: "SENT",
+          },
+          {
+            insight: "ins-single",
+            title: "Descartada única",
+            goals: ["g1"],
+            reason: "Descartada manualmente.",
+            created: 15,
+            state: "REFUSED",
+          },
+        ],
       },
       {
         repo: repoB,
@@ -7353,6 +7372,14 @@ test("Loops sidebar shows deduplicated per-project counts, mutes empty projects,
     .click();
   expect(groups().map((g: any) => text(g.children[0].children[2]))).toEqual(["1", "0"]);
   expect(optgroupLabels()).toEqual([`${repo} (1)`, `${repoB} (0)`]);
+
+  // Descartadas inside Historial: repo has 2 deduplicated dismissals (including a multi-loop item), repoB has 0 (muted)
+  nodes(get("loop-history"))
+    .find((n) => n.tagName === "BUTTON" && text(n).includes("Descartadas"))
+    .click();
+  expect(groups().map((g: any) => text(g.children[0].children[2]))).toEqual(["2", "0"]);
+  expect(groups().map((g: any) => g.className.includes("is-empty"))).toEqual([false, true]);
+  expect(optgroupLabels()).toEqual([`${repo} (2)`, `${repoB} (0)`]);
 
   // CSS pins .loop-groups-pin with opaque panel background and subtle bottom border
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
