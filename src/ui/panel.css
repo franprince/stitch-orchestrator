@@ -3559,3 +3559,130 @@ dialog .selector-consent:has(input:disabled) {
     min-height: 44px;
   }
 }
+
+.release-project {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--inset);
+}
+.release-project:only-child {
+  grid-column: 1 / -1;
+}
+.release-project .release-row {
+  flex: 1;
+  border: none;
+  border-radius: 0;
+}
+.deployment-card .release-row {
+  flex-wrap: wrap;
+}
+.deployment-meta,
+.deployment-note {
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  gap: 7px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.deployment-meta .icon {
+  width: 15px;
+  height: 15px;
+}
+.deployment-meta time {
+  margin-left: auto;
+}
+.policy-edit {
+  border: 0;
+  border-top: 1px solid var(--line);
+  padding: 10px 14px;
+  color: var(--purple);
+  background: transparent;
+  text-align: left;
+  gap: 8px;
+  font-size: 12px;
+}
+.policy-edit:hover,
+.policy-days label:hover span {
+  background: #a98cff12;
+}
+.policy-edit .icon {
+  width: 15px;
+  height: 15px;
+}
+.policy-edit span {
+  flex: 1;
+}
+.release-policy,
+.policy-field {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.release-policy {
+  gap: 18px;
+}
+.policy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 14px;
+}
+.policy-field,
+.policy-days legend {
+  font-size: 13px;
+  color: var(--muted);
+}
+.policy-field input,
+.policy-field select {
+  color: inherit;
+  border: 1px solid var(--line);
+  background: var(--inset);
+  border-radius: 8px;
+  padding: 10px;
+  color-scheme: dark;
+  font: inherit;
+  width: 100%;
+  min-width: 0;
+}
+.policy-days:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  border: 0;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  gap: 5px;
+}
+.policy-days legend {
+  margin-bottom: 10px;
+}
+.policy-days input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+}
+.policy-days span {
+  display: block;
+  cursor: pointer;
+  text-align: center;
+  font-size: 12px;
+  padding: 10px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.policy-days input:checked + span {
+  color: #ddd3ff;
+  background: #8568d82e;
+  border-color: #8568d8;
+}
+.policy-days input:focus-visible + span,
+.release-project button:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
