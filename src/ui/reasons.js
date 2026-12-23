@@ -153,6 +153,18 @@ function formatBatchReason(b) {
 }
 
 const releaseReasons = {
+  develop_changed:
+    "El historial de develop cambió. Verificá el ancestro del último candidato antes de actualizar la rama.",
+  cannot_refresh:
+    "No se pudo actualizar la rama de release con develop. Revisá los conflictos y el historial del PR.",
+  release_refused:
+    "GitHub rechazó la operación. Revisá los permisos y las reglas del repositorio antes de reintentar.",
+  retry_exhausted:
+    "Se agotaron los reintentos. Revisá el estado de GitHub y volvé a verificar la release.",
+  prepared:
+    "CI confirmado para el nuevo commit. La publicación queda pendiente del próximo pedido manual o programado.",
+  write_unconfirmed:
+    "No se pudo confirmar la operación. Verificá la rama y el PR en GitHub. El worker no repetirá el envío.",
   timeout: (p) =>
     "La release superó el tiempo máximo de espera" +
     (p?.state && Object.hasOwn(releaseStates, p.state)
