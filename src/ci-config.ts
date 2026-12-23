@@ -13,6 +13,11 @@ export const workflows: Partial<Record<Repo, string>> = {
   "spoty-stats": "deployment-persistence.yml",
 };
 
+export const prRunsPath = (head: string) =>
+  "actions/runs?event=pull_request&head_sha=" + head + "&per_page=100";
+
+export const runJobsPath = (runId: number) => "actions/runs/" + runId + "/jobs?per_page=100";
+
 export function matchesRunPR(
   run: {
     pull_requests?: {
