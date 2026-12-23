@@ -15383,3 +15383,55 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     reason: "astra-pending",
   });
 });
+
+test("only an authorized release project can change its own schedule at the current revision", async () => {
+  const { send, login, panel } = setup();
+  const settings = {
+    repo,
+    confirm: repo,
+    revision: "0",
+    mode: "manual",
+    time: "10:00",
+    days: "1,2,3",
+    timeoutMinutes: "90",
+    retries: "3",
+    retryMinutes: "5",
+  };
+  const path = "/release-settings";
+  const json = { accept: "application/json" };
+  expect((await send(path, settings)).status).toBe(403);
+  await login();
+  const before = await (await send("/data")).json();
+  expect(Object.keys(before.releaseSettings)).toEqual([repo]);
+  expect(before.releaseSettings[repo].time).toBe("23:00");
+  const input = { ...settings, csrf: before.csrf };
+  expect((await send(path, input, "https://invalid.local", json)).status).toBe(403);
+  expect((await send(path, { ...input, csrf: "fake" }, origin, json)).status).toBe(403);
+  expect(
+    (await send(path, { ...input, repo: "spoty-stats", confirm: "spoty-stats" }, origin, json))
+      .status,
+  ).toBe(400);
+  expect((await send(path, { ...input, time: "25:00" }, origin, json)).status).toBe(400);
+  const res = await send(path, input, origin, json);
+  expect(res.status).toBe(200);
+  expect((await res.json()).snapshot.releaseSettings[repo]).toMatchObject({
+    revision: 1,
+    scheduled: false,
+    time: "10:00",
+    nextAt: null,
+    timeoutMinutes: 90,
+    retries: 3,
+    retryMinutes: 5,
+  });
+  expect((await send(path, input, origin, json)).status).toBe(409);
+  expect(panel.releases.list()).toEqual([]);
+  panel.releases.enqueue(repo, "v1");
+  const x = panel.releases.list()[0];
+  x.merge = "a".repeat(40);
+  panel.releases.save(x, "failed");
+  const retry = { repo, confirm: repo, csrf: before.csrf, retry: x.version };
+  expect((await send("/release", { ...retry, retry: "bogus" }, origin, json)).status).toBe(409);
+  expect((await send("/release", retry, origin, json)).status).toBe(200);
+  expect(panel.releases.list()).toHaveLength(1);
+  expect(panel.releases.list()[0]).toMatchObject({ state: "monitoring", merge: x.merge });
+});

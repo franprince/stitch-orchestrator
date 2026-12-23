@@ -951,6 +951,7 @@ export class Dashboard {
       }),
       repos: this.repos,
       publish: this.publish,
+      releaseSettings: this.releases.policies.view(this.publish),
       releases,
     };
   }
@@ -1363,6 +1364,27 @@ export class Dashboard {
         fallback: { redirect: "/dashboard?recover=" + code },
       });
     }
+    if (path === "/dashboard/release-settings") {
+      const repo = form.get("repo") ?? "";
+      const result =
+        this.publish.includes(repo) && form.get("confirm") === repo
+          ? this.releases.policies.change(repo, form)
+          : "invalid";
+      if (result === "saved") this.wake();
+      return mutationResponse({
+        status: result === "saved" ? 200 : result === "stale" ? 409 : 400,
+        payload: {
+          result,
+          ...(result !== "saved" && {
+            error:
+              result === "stale"
+                ? "La configuración cambió. Volvé a abrir los ajustes."
+                : "Revisá los días, el horario y los límites.",
+          }),
+        },
+        fallback: { redirect: "/dashboard#releases" },
+      });
+    }
     if (path !== "/dashboard/release") return respond("", 404);
     const repo = form.get("repo") as Repo;
     if (!this.publish.includes(repo) || form.get("confirm") !== repo)
@@ -1387,7 +1409,19 @@ export class Dashboard {
         fallback: { redirect: "/dashboard?worker=blocked" },
       });
     const version = "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
-    const ok = this.releases.enqueue(repo, version);
+    const retry = form.get("retry");
+    const ok =
+      retry === null ? this.releases.enqueue(repo, version) : this.releases.retry(repo, retry);
+    if (ok) this.wake();
+    if (!ok && retry !== null)
+      return mutationResponse({
+        status: 409,
+        payload: {
+          result: "stale",
+          error: "La release cambió o ya hay otra en curso. Actualizá el panel.",
+        },
+        fallback: { redirect: "/dashboard#releases" },
+      });
     const result = ok ? "queued" : "busy";
     return mutationResponse({
       payload: { result },
