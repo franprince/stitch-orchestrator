@@ -7,7 +7,7 @@ import { type Board, type LoopTask, ownRepo } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects } from "./loop-effects";
-import { hasAstra, loopModelAvailable, loopOpinion } from "./loop-model";
+import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { inspectionOnly } from "./review-model";
@@ -75,7 +75,7 @@ export class LoopReview {
         repo,
         env,
         this.budget.meter(this.config.request ?? fetch, repo, "review"),
-        !hasAstra(repo, env),
+        preferFable(repo, env, this.budget),
         {
           instructions,
           input,

@@ -3749,6 +3749,9 @@ function healthDetail(options = {}) {
                   div(
                     "api-reading",
                     el("strong", "", q.provider),
+                    ...(q.status
+                      ? [span(q.status >= 400 ? "orange" : "muted", "HTTP " + q.status)]
+                      : []),
                     ...(q.limited ? [span("orange", "Último pedido limitado")] : []),
                     ...q.limits.map((x) =>
                       el(

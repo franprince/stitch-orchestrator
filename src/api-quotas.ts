@@ -11,7 +11,13 @@ const providers = [
 ] as const;
 type Provider = (typeof providers)[number];
 type Counter = { unit: string; remaining: number; limit: number; reset: number | null };
-type Reading = { provider: Provider; at: number; limits: Counter[]; limited: boolean };
+type Reading = {
+  provider: Provider;
+  at: number;
+  limits: Counter[];
+  limited: boolean;
+  status?: number;
+};
 const count = (raw: string | null) => (raw && /^\d{1,15}$/.test(raw) ? Number(raw) : undefined);
 
 function resetTime(value: string | null, now: number) {
@@ -54,8 +60,15 @@ export class ApiQuotas {
       add("x-ratelimit-", "-project-tokens", "tokens del proyecto");
     } else add("x-ratelimit-", "", provider === "GitHub GraphQL" ? "puntos" : "pedidos");
     const limited = response.status === 429;
-    if (limits.length || limited) {
-      this.readings.set(provider, { provider, at, limits, limited });
+    const model = provider === "OpenAI" || provider === "Anthropic";
+    if (limits.length || limited || model) {
+      this.readings.set(provider, {
+        provider,
+        at,
+        limits,
+        limited,
+        ...(model && { status: response.status }),
+      });
       this.revision++;
     }
   }
