@@ -282,7 +282,7 @@ export class Dashboard {
     const batchRepoSet = new Set(this.batchRepos);
     const classified = classify(rows, history, planning);
     const linked = new Map(
-      [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.loopPRs(repo)]),
+      [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.dashboardPRs(repo)]),
     );
     const hasOpenBatchRow = classified.some(
       (row) =>
@@ -329,9 +329,15 @@ export class Dashboard {
       const active = isActiveDevelopRow(row);
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
+      const pendingReview =
+        active && automatic && !project?.wait
+          ? this.loops?.pendingReview(row.repo, row.num, row.sha)
+          : undefined;
       const loopPR =
         automatic &&
-        (loopCandidate(row) || (row.repo !== ownRepo && !batchRepoSet.has(row.repo) && active));
+        (loopCandidate(row) ||
+          (row.repo === ownRepo && pendingReview === "stitch") ||
+          (row.repo !== ownRepo && !batchRepoSet.has(row.repo) && active));
       const commitBlock =
         row.repo === ownRepo && loopPR && !project?.wait && !codexPaused
           ? this.loopBlocks.get(row.num + ":" + row.sha)
@@ -405,10 +411,7 @@ export class Dashboard {
         conflictFix && ["applying", "applied", "unknown"].includes(conflictFix.result);
       return {
         ...row,
-        pendingReview:
-          active && automatic && !project?.wait
-            ? this.loops?.pendingReview(row.repo, row.num, row.sha)
-            : undefined,
+        pendingReview,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
         ...(commitBlock?.retryAt &&

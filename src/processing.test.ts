@@ -407,6 +407,78 @@ test("exhausted Loop credit keeps pending reviews out of En curso even with free
   expect(status(1, app)?.reason).not.toContain("Cupo de modelos");
 });
 
+test("routine repairs stay visible while only completed tasks can enter integration", async () => {
+  const { panel, worker, pr, sync, status, save, row } = fixture();
+  const repos = [ownRepo, repo];
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  google.read = async (r) => ({
+    workspace: r,
+    goals: [],
+    solutions: [],
+    tasks: [1, 2, 3].map((n) => ({
+      id: String(n),
+      pr: n,
+      title: "Repair",
+      updated: 1,
+      goals: [],
+      insights: [],
+      state: n === 2 ? "FAILED" : "ACTIVE",
+      ambiguousPR: n === 3,
+    })),
+  });
+  const env = { STITCH_LOOP_OPUS_REPOS: repos.join(",") };
+  const loops = new Loops(
+    worker.q.db,
+    repos,
+    google,
+    () => false,
+    panel.metrics,
+    2,
+    () => worker.all(),
+    {
+      repos,
+      env,
+      cycle: {
+        google,
+        env,
+        batches: [repo],
+        client: () => async () => {
+          throw Error("No GitHub response");
+        },
+      },
+    },
+  );
+  panel.loops = loops;
+  for (const r of repos) await sync([pr(1), pr(2), pr(3)], r);
+  save(2, "waiting", {
+    message: "Archivo inesperado o renombrado en el resultado.",
+    recovery: [{ pr: 2, sha: sha(2), status: "waiting", reason: "Se espera una nueva revisión." }],
+  });
+  await loops.tick();
+  for (const r of repos) {
+    expect(status(1, r)).toMatchObject({
+      status: "active",
+      reason: expect.stringContaining("Stitch"),
+    });
+    expect(status(2, r)).toMatchObject({
+      status: "eligible",
+      reason: expect.stringContaining("rutina"),
+    });
+    expect(loops.loopPRs(r)).toBeUndefined();
+    expect(loops.automaticPRs(r).size).toBe(0);
+    expect(loops.allowsReview(r, 1, sha(1), sha(4))).toBeFalse();
+    expect(loops.allowsReview(r, 2, sha(2), sha(4))).toBeFalse();
+    expect(row(1, r).canMerge).toBeFalse();
+  }
+  expect(status(3, ownRepo)?.status).toBe("manual");
+  panel.metrics.recordSync(ownRepo, "error");
+  expect(status(1, ownRepo)?.status).toBe("blocked");
+});
+
 test("the Manual filter excludes an automated orchestrator Loop PR waiting for review", async () => {
   const { panel, worker, pr, sync, status } = fixture();
   const task = {
