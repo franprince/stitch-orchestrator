@@ -29,6 +29,7 @@ export function reviewer(name: string, json = false) {
         "exec",
         ...(json ? ["--json", "--model", codexModel] : []),
         "--ignore-user-config",
+        "--no-subagents",
         "--ephemeral",
         "--sandbox",
         "read-only",
@@ -71,7 +72,7 @@ export function reviewer(name: string, json = false) {
 }
 
 export function subscription(cli: string, status: string) {
-  if (cli === "codex") return /^Logged in using ChatGPT$/m.test(status);
+  if (cli === "codex") return status.trim() === "Logged in using ChatGPT";
   if (cli !== "claude") return false;
   try {
     const auth = JSON.parse(status);
