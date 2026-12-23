@@ -28,7 +28,7 @@ import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import type { Batch } from "./worker";
 
-export type DismissalError = {
+type DismissalError = {
   insight: string;
   title: string;
   goals: string[];
@@ -36,7 +36,7 @@ export type DismissalError = {
   state: "RETRY" | "REFUSED" | "UNKNOWN";
   at: number;
 };
-export type LoopPRStatus = {
+type LoopPRStatus = {
   conflict?: boolean;
   rejected?: boolean;
   reviewed?: boolean;
