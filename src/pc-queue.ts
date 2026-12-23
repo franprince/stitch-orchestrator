@@ -4,9 +4,10 @@ import { Database } from "bun:sqlite";
 import { checks, workflows } from "./ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName } from "./queue";
+import { type Release, releaseBranch, validSha } from "./release-recovery";
 import type { Batch } from "./worker";
 
-export function requests(db: Database, enabled: string[]) {
+export function requests(db: Database, enabled: string[], publish: string[] = []) {
   const covered = new Set<string>();
   const ready = [];
   const paused = new Set(
@@ -36,18 +37,58 @@ export function requests(db: Database, enabled: string[]) {
       ...b.pc,
     });
   }
-  return ready.reverse();
+  ready.reverse();
+  const repo = "asaichi-coffee";
+  if (!publish.includes(repo) || paused.has(repo)) return ready;
+  const row = db
+    .query<{ data: string }, [string]>(
+      "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
+    )
+    .get(repo);
+  if (!row) return ready;
+  const x: Release = JSON.parse(row.data);
+  if (
+    x.repo !== repo ||
+    x.state !== "checking" ||
+    !x.pc ||
+    !x.pr ||
+    x.merge ||
+    x.write ||
+    x.notesFrom ||
+    x.retryAt ||
+    (x.onlyPR && x.onlyPR !== x.pr) ||
+    !validSha(x.main) ||
+    !validSha(x.dev) ||
+    !validSha(x.sha)
+  )
+    return ready;
+  return [
+    {
+      repo: fullName(repo),
+      pr: x.pr,
+      branch: releaseBranch(x),
+      base: x.main,
+      head: x.sha,
+      releaseDevelop: x.dev,
+      workflow: ".github/workflows/" + workflows[repo],
+      jobs: checks[repo],
+      ...x.pc,
+    },
+    ...ready,
+  ];
 }
 
 if (import.meta.main) {
   const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", { readonly: true });
   const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
   const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+  const releases = (process.env.RELEASE_REPOS ?? "").split(",");
   console.log(
     JSON.stringify(
       requests(
         db,
         enabled.filter((r) => active.includes(r)),
+        enabled.filter((r) => releases.includes(r)),
       ),
     ),
   );
