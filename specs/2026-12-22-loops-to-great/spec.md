@@ -1,6 +1,6 @@
 # Run Stitch Loops until Great
 
-Status — In Progress
+Status — Done
 
 Fran requested automatic operation across projects, model decisions on suggestions and finished tasks, repairs with fresh review, cancellation of obsolete work, synchronization with Stitch and another run of each drained goal until Stitch reports Great. The request covers design and implementation. Live deployment and changes to repository permissions are separate operations.
 
@@ -53,3 +53,5 @@ Fran approved extending the PR review stage to use subscription routines, preser
 12. Verify offline first. Fran authorized updating the four existing Opus routines, adding the two missing review routines, configuring their triggers in Dokploy, shipping through a checked PR and deploying manually. Never store credentials in the repository.
 
 13. During rollout GitHub returned older develop snapshots for 29 of 30 open Bookmark Save PRs. An old snapshot may proceed only when GitHub proves it is an ancestor of the live target. Review against the exact live develop SHA, keep the full concurrent patch check, and revalidate both the current tip and the PR before any write. Divergence, missing evidence and stale CI stay blocked.
+
+14. A verified wait must not consume another subscription session after an unrelated target change. Recheck the task, PR head, proposal, concurrent changes and findings. A hold can only block work. Never reuse approval, scope permission or a repair instruction across bases.

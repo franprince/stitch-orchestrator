@@ -219,14 +219,15 @@ export class LoopReview {
       feedback.requested ||
       feedback.verdict === "block" ||
       feedback.summary?.state === "FINDINGS";
-    const input = JSON.stringify({
+    const assessment = {
       task,
       change: JSON.parse(evidence),
       blocked: !!blocked,
       // A clean follow-up comment does not change the diff or its value.
       finding: feedback.path,
       review: blocked ? feedback.digest : undefined,
-    });
+    };
+    const input = JSON.stringify(assessment);
     if (!current() || !(await verified()) || !current()) return hold("Cambió la tarea o el PR.");
     let vote: Verdict | undefined;
     let routineProof: { patch: string; opinion?: string } | undefined;
@@ -239,6 +240,12 @@ export class LoopReview {
         evidence: fingerprint(board.workspace, input, t.assessment),
         proof: {
           patch: sha256,
+          // Only a hold can survive a new base with identical evidence.
+          // Keep the head, full proposal, concurrent patches and findings.
+          hold: fingerprint(board.workspace, t.assessment, {
+            ...assessment,
+            change: { ...assessment.change, base_sha: undefined },
+          }),
           ...(feedback.verdict === "uncertain" &&
             feedback.ids.length && { opinion: sha256 + feedback.digest }),
         },
