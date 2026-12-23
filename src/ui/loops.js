@@ -230,10 +230,13 @@ function createLoopPanel() {
     return result;
   }
 
-  function loopNotice(message, tone = false, action = null) {
+  function loopNotice(message, tone = false, action = null, { sync = false } = {}) {
     notice(message, tone, action);
     const box = $("notice");
-    if (box?.dataset) box.dataset.scope = "loops";
+    if (box?.dataset) {
+      box.dataset.scope = "loops";
+      if (sync) box.dataset.sync = "loops";
+    }
   }
   function clearLoopNotice() {
     if ($("notice")?.dataset?.scope === "loops") clearNotice();
@@ -535,6 +538,9 @@ function createLoopPanel() {
       retry.hidden = false;
       cancel.disabled = false;
       cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar");
+      if (current()) retry.focus?.({ preventScroll: true });
+      else loopNotice(message, true);
     };
     let apps;
     try {
@@ -543,6 +549,10 @@ function createLoopPanel() {
       if (res.status === 409) {
         status.textContent = "Reanudá el orquestador para consultar Stitch.";
         submit.hidden = true;
+        retry.hidden = false;
+        cancel.textContent = "Cerrar";
+        cancel.setAttribute("aria-label", "Cerrar");
+        if (current()) retry.focus?.({ preventScroll: true });
         return;
       }
       if (!res.ok) throw Error();
@@ -573,7 +583,6 @@ function createLoopPanel() {
           ? "Rama develop"
           : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura");
       const name = githubRepo(app.repo);
-      pick.setAttribute("aria-label", name);
       pick.onchange = () => {
         if (pick.checked) selected.add(app.key);
         else selected.delete(app.key);
@@ -605,6 +614,9 @@ function createLoopPanel() {
             selected.size === 1
               ? "App importada. Sincronizando…"
               : "Apps importadas. Sincronizando…",
+            false,
+            null,
+            { sync: true },
           );
         }
       } catch {

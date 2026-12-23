@@ -15356,3 +15356,244 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     reason: "astra-pending",
   });
 });
+
+test("importApps recovers from HTTP 409 and fetch/save failures with retry focus and post-close loopNotice", async () => {
+  const snapshot = { ...sampleSnapshot({ loopRepos: [repo] }), canImportLoops: true };
+  let getMode: "409" | "500" | "ok" = "409";
+  const deferred: {
+    post: { resolve: (r: Response) => void; reject: (e: unknown) => void } | null;
+  } = { post: null };
+  let getCalls = 0;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          return await new Promise<Response>((resolve, reject) => {
+            deferred.post = { resolve, reject };
+          });
+        }
+        getCalls++;
+        if (getMode === "409") return new Response(null, { status: 409 });
+        if (getMode === "500") return new Response(null, { status: 500 });
+        return Response.json({
+          apps: [
+            { repo: "new-app", branch: "develop", key: "pick-1", status: "available" },
+            { repo: "readonly-app", branch: "main", key: "pick-2", status: "available" },
+            { repo, status: "added" },
+            { repo: "paused-app", status: "paused" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({ active: 0, limit: 5, revision: 0, projects: [] });
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+
+  // 1. HTTP 409 paused state shows retry, relabels cancel to Cerrar, and focuses retry.
+  await get("loop-import").onclick();
+  expect(getCalls).toBe(1);
+  expect(get("detail").open).toBeTrue();
+  {
+    const [status] = dialog().querySelectorAll("p");
+    const [cancel, retry, submit] = dialog().querySelectorAll("button");
+    expect(status.textContent).toBe("Reanudá el orquestador para consultar Stitch.");
+    expect(submit.hidden).toBeTrue();
+    expect(retry.hidden).toBeFalse();
+    expect(cancel.textContent).toBe("Cerrar");
+    expect(cancel.getAttribute("aria-label")).toBe("Cerrar");
+    expect(h.document.activeElement).toBe(retry);
+
+    // 2. Retrying from 409 when GET fails triggers failed() with Cerrar aria-label and retry focus.
+    getMode = "500";
+    await retry.onclick();
+  }
+  expect(getCalls).toBe(2);
+  {
+    const [cancel, retry, submit] = dialog().querySelectorAll("button");
+    const [, feedback] = dialog().querySelectorAll("p");
+    expect(feedback.textContent).toBe("No se pudieron consultar las apps de Stitch.");
+    expect(submit.hidden).toBeTrue();
+    expect(retry.hidden).toBeFalse();
+    expect(cancel.textContent).toBe("Cerrar");
+    expect(cancel.getAttribute("aria-label")).toBe("Cerrar");
+    expect(h.document.activeElement).toBe(retry);
+
+    // 3. Retrying after resume loads apps and uses wrapping <label> text without aria-label override.
+    getMode = "ok";
+    await retry.onclick();
+  }
+  expect(getCalls).toBe(3);
+  const labels = dialog().querySelectorAll("label");
+  const inputs = dialog().querySelectorAll("input");
+  expect(labels).toHaveLength(4);
+  expect(inputs).toHaveLength(4);
+  for (const input of inputs) {
+    expect(input.getAttribute("aria-label")).toBeNull();
+  }
+  const labelText = (node: any): string =>
+    (node.children || [])
+      .map((child: any) => (typeof child === "string" ? child : labelText(child)))
+      .join(" ") ||
+    node.textContent ||
+    "";
+  expect(labelText(labels[0])).toContain("new-app");
+  expect(labelText(labels[0])).toContain("Rama develop");
+  expect(labelText(labels[1])).toContain("readonly-app");
+  expect(labelText(labels[1])).toContain("Rama main · Solo lectura");
+  expect(labelText(labels[2])).toContain(repo);
+  expect(labelText(labels[2])).toContain("Ya importada");
+  expect(labelText(labels[3])).toContain("paused-app");
+  expect(labelText(labels[3])).toContain("Proyecto en pausa");
+
+  // 4. Closing the dialog during an in-flight POST emits loopNotice(..., true) on stale 409,
+  //    and does not set dataset.sync so refresh() preserves the error banner.
+  {
+    const [, , submit] = dialog().querySelectorAll("button");
+    inputs[0].checked = true;
+    inputs[0].onchange();
+    const pending = submit.onclick();
+    get("detail").close();
+    expect(get("detail").open).toBeFalse();
+    deferred.post?.resolve(new Response(null, { status: 409 }));
+    await pending;
+    const noticeBox = get("notice");
+    expect(noticeBox.hidden).toBeFalse();
+    expect(noticeBox.firstElementChild.textContent).toBe(
+      "Cambió el catálogo. Volvé a consultar las apps.",
+    );
+    expect(noticeBox.dataset.scope).toBe("loops");
+    expect(noticeBox.dataset.sync).toBeUndefined();
+    await h.api.refresh();
+    expect(noticeBox.hidden).toBeFalse();
+  }
+
+  // 5. Closing the dialog during an in-flight POST emits loopNotice(..., true) on network error.
+  await get("loop-import").onclick();
+  {
+    const [pick] = dialog().querySelectorAll("input");
+    const [, , submit] = dialog().querySelectorAll("button");
+    pick.checked = true;
+    pick.onchange();
+    const pending = submit.onclick();
+    get("detail").close();
+    deferred.post?.reject(new Error("network down"));
+    await pending;
+    const noticeBox = get("notice");
+    expect(noticeBox.hidden).toBeFalse();
+    expect(noticeBox.firstElementChild.textContent).toBe(
+      "No se pudo confirmar la importación. Consultá el catálogo antes de reintentar.",
+    );
+    expect(noticeBox.dataset.scope).toBe("loops");
+    expect(noticeBox.dataset.sync).toBeUndefined();
+  }
+
+  // 6. Keeping the dialog open during a stale POST focuses retry and labels cancel Cerrar.
+  await get("loop-import").onclick();
+  {
+    const [pick] = dialog().querySelectorAll("input");
+    const [cancel, retry, submit] = dialog().querySelectorAll("button");
+    pick.checked = true;
+    pick.onchange();
+    const pending = submit.onclick();
+    deferred.post?.resolve(new Response(null, { status: 409 }));
+    await pending;
+    expect(get("detail").open).toBeTrue();
+    expect(retry.hidden).toBeFalse();
+    expect(cancel.textContent).toBe("Cerrar");
+    expect(cancel.getAttribute("aria-label")).toBe("Cerrar");
+    expect(h.document.activeElement).toBe(retry);
+  }
+});
+
+test("importApps sets dataset.sync on the Sincronizando notice and refresh() clears it automatically", async () => {
+  const snapshot = { ...sampleSnapshot({ loopRepos: [repo] }), canImportLoops: true };
+  let imported = false;
+  const refreshGate: { resolve: ((r: Response) => void) | null } = { resolve: null };
+  let holdNextDataRefresh = false;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          imported = true;
+          holdNextDataRefresh = true;
+          return Response.json({ result: "imported", csrf: "next" });
+        }
+        return Response.json({
+          apps: [
+            { repo: "new-app", branch: "develop", key: "pick-1", status: "available" },
+            { repo: "second-app", branch: "develop", key: "pick-2", status: "available" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({ active: 0, limit: 5, revision: 0, projects: [] });
+      }
+      if (url === "/dashboard/data" && holdNextDataRefresh) {
+        holdNextDataRefresh = false;
+        return await new Promise<Response>((resolve) => {
+          refreshGate.resolve = resolve;
+        });
+      }
+      return Response.json(
+        imported
+          ? {
+              ...snapshot,
+              csrf: "next",
+              loopRepos: [repo, "new-app", "second-app"],
+              prRepos: [...snapshot.prRepos, "new-app", "second-app"],
+            }
+          : snapshot,
+      );
+    },
+  });
+
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+
+  await get("loop-import").onclick();
+  const [first, second] = dialog().querySelectorAll("input");
+  const [, , submit] = dialog().querySelectorAll("button");
+  first.checked = true;
+  first.onchange();
+  second.checked = true;
+  second.onchange();
+
+  const submitPromise = submit.onclick();
+  // Wait for POST /dashboard/loops/apps to finish and trigger refresh().
+  for (let i = 0; i < 10 && !refreshGate.resolve; i++) await Promise.resolve();
+  expect(refreshGate.resolve).not.toBeNull();
+
+  // While post-import refresh() is in flight, #notice displays Sincronizando… with dataset.sync.
+  const noticeBox = get("notice");
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeBox.firstElementChild.textContent).toBe("Apps importadas. Sincronizando…");
+  expect(noticeBox.dataset.scope).toBe("loops");
+  expect(noticeBox.dataset.sync).toBe("loops");
+
+  // Once refresh() resolves, #notice is automatically cleared.
+  refreshGate.resolve?.(
+    Response.json({
+      ...snapshot,
+      csrf: "next",
+      loopRepos: [repo, "new-app", "second-app"],
+      prRepos: [...snapshot.prRepos, "new-app", "second-app"],
+    }),
+  );
+  await submitPromise;
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.dataset.sync).toBeUndefined();
+  expect(noticeBox.dataset.scope).toBeUndefined();
+});
