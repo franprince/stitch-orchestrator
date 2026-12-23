@@ -63,6 +63,17 @@ const pcVerifyName = verifyName.replace(
   "!= 'stitch-ci'",
   "!= 'stitch-ci' && github.event.label.name != 'stitch-ci-pc'",
 );
+// Asaichi's release route keeps the ordinary label on develop. Match the
+// complete expression, including both restrictions on the PC-only route.
+const releaseGuard = [
+  "(github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/')) || (github.event.action == 'labeled'",
+  "&& github.event.pull_request.head.repo.full_name == github.repository",
+  "&& ((github.event.label.name == 'stitch-ci' && github.base_ref == 'develop')",
+  "|| (github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true",
+  "&& github.actor == github.repository_owner",
+  "&& (github.base_ref == 'develop'",
+  "|| (github.base_ref == 'main' && startsWith(github.head_ref, 'release/'))))))",
+].join(" ");
 
 // Accept the explicit PR guards used in the projects, never evaluate Actions expressions.
 export function inspectWorkflow(text: string, required?: string[]) {
@@ -105,6 +116,7 @@ export function inspectWorkflow(text: string, required?: string[]) {
   for (const [id, job] of jobs as [string, any][]) {
     const cond = String(job.if || "")
       .trim()
+      .replace(/\s*\n\s*/g, " ")
       .replace(/^\$\{\{\s*(.*?)\s*\}\}$/, "$1");
     if (/^github\.event_name\s*==\s*'push'(?:\s*&&[^|]+)?$/.test(cond)) continue;
     // Some projects skip unrelated label events before evaluating the Stitch gate.
@@ -114,7 +126,7 @@ export function inspectWorkflow(text: string, required?: string[]) {
     );
     if (
       labeled
-        ? guard !== singleGuard && guard !== pcGuard
+        ? guard !== singleGuard && guard !== pcGuard && cond !== releaseGuard
         : !/^!\s*startsWith\(\s*github\.head_ref\s*,\s*'stitch\/'\s*\)$/.test(cond)
     )
       throw Error("El CI debe omitir stitch/ en todos los jobs de PR");
