@@ -295,7 +295,7 @@ export async function runCursor(x: RunTarget & { pr: number }, api: API, previou
 }
 
 export async function actionsGate(
-  x: RunTarget & { start: number } & (
+  x: RunTarget & { start: number; fresh?: { base: string; since: number; after: number } } & (
       | { pr: number; base: string; original?: undefined }
       | {
           original: { pr: number; base: string; after: number };
@@ -324,7 +324,59 @@ export async function actionsGate(
         runUrl,
       };
   }
+  if (x.fresh) {
+    const { base, since, after } = x.fresh;
+    if (
+      !Number.isSafeInteger(run.id) ||
+      run.id <= after ||
+      !Number.isSafeInteger(run.run_attempt) ||
+      run.run_attempt < 1 ||
+      !(Date.parse(run.created_at) >= Math.floor(since / 1000) * 1000) ||
+      !run.pull_requests.some(
+        (p: any) =>
+          p?.number === x.pr &&
+          p.base?.ref === x.base &&
+          p.base.sha === base &&
+          p.head?.ref === x.branch &&
+          p.head.sha === x.sha,
+      )
+    )
+      return { state: "waiting", runUrl };
+    if (run.conclusion === "success") {
+      const { jobs, total_count } = await api(
+        "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
+      );
+      if (
+        !Array.isArray(jobs) ||
+        total_count !== jobs.length ||
+        !checks[x.repo]?.length ||
+        !checks[x.repo].every((name) => {
+          const found = jobs.filter((j: any) => j.name === name);
+          return (
+            found.length === 1 &&
+            found[0].run_id === run.id &&
+            found[0].run_attempt === run.run_attempt &&
+            found[0].head_sha === x.sha &&
+            found[0].conclusion === "success"
+          );
+        })
+      )
+        return {
+          state: "blocked",
+          runUrl,
+          detail: "Faltan checks exitosos para el nuevo commit y la base de la release.",
+        };
+      return { state: "green", runUrl };
+    }
+  }
   if (run.conclusion === "failure") {
+    if (x.base === "main" && (await unstarted(api, x.repo, x.sha!, run)))
+      return {
+        state: "failed",
+        runUrl,
+        detail:
+          "GitHub no inició los checks. Revisá la disponibilidad de runners y la facturación en Actions.",
+      };
     const failing = await failingJobs(api, run.id, [
       "failure",
       "timed_out",
