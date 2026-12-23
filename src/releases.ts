@@ -4,47 +4,34 @@ import {
   actionsRunUrl,
   failingJobs,
   type GateResult,
+  latestRun,
   missingJobs,
   workflows,
 } from "./ci";
 import { mapWithConcurrency } from "./concurrency";
-import { type API, changesRequested, github } from "./github";
+import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
 import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
 import { buildNotes, comparison, type Notes, renderNotes } from "./release-notes";
 
-const zone = "America/Argentina/Buenos_Aires";
-export function nightly(now: Date) {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat("en-US", {
-      timeZone: zone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      hourCycle: "h23",
-    })
-      .formatToParts(now)
-      .map((p) => [p.type, p.value]),
-  );
-  return parts.hour === "23" ? "nightly-" + parts.year + "-" + parts.month + "-" + parts.day : null;
-}
-type Release = {
-  repo: Repo;
-  version: string;
-  state: string;
-  start: number;
-  dev?: string;
-  main?: string;
-  sha?: string;
-  pr?: number;
-  merge?: string;
-  resumeCreation?: "sync" | "pull";
-  message?: string;
-  ciUrl?: string;
-  reason?: ReleaseReason;
-};
+import { defaultPolicy, nightly, ReleasePolicies } from "./release-policy";
+import {
+  applyRefresh,
+  digest,
+  forward,
+  mergeOf,
+  openCandidate,
+  openReleases,
+  type Release,
+  reconcile,
+  releaseBranch,
+  validSha,
+} from "./release-recovery";
+
+export { nightly };
+
+class ConcurrentRelease extends Error {}
 type MonitorResult = {
   state: "monitoring" | "done" | "failed" | "blocked";
   detail?: string;
@@ -105,7 +92,17 @@ const defaultConcurrency = 4;
 
 export async function gate(x: Release, api: API): Promise<GateResult> {
   if (!x.pr) return { state: "blocked" };
-  return actionsGate({ ...x, pr: x.pr, base: "main", branch: "release/" + x.version }, api);
+  return actionsGate(
+    {
+      ...x,
+      start: x.ciStart ?? x.start,
+      pr: x.pr,
+      base: "main",
+      branch: releaseBranch(x),
+      ...(x.refreshed && { fresh: { base: x.main!, since: x.ciStart!, after: x.ciAfter ?? 0 } }),
+    },
+    api,
+  );
 }
 export async function monitor(x: Release, api: API): Promise<MonitorResult> {
   const merged = x.merge!;
@@ -196,12 +193,15 @@ export async function monitor(x: Release, api: API): Promise<MonitorResult> {
 }
 export class Releases {
   readonly controls: ReviewControls;
+  readonly policies: ReleasePolicies;
+  private expected = new WeakMap<Release, string>();
   constructor(
     public db: Database,
     public client: (r: Repo) => API = github,
     public concurrency = defaultConcurrency,
   ) {
     this.controls = new ReviewControls(db);
+    this.policies = new ReleasePolicies(db);
     this.client = (r) => this.controls.guard(r, client(r));
     db.run(`
       CREATE TABLE IF NOT EXISTS releases(repo TEXT,version TEXT,data TEXT,PRIMARY KEY(repo,version));
@@ -305,8 +305,9 @@ export class Releases {
     }
     return out;
   }
-  enqueue(repo: Repo, version: string, now = new Date()) {
+  enqueue(repo: Repo, version: string, now = new Date(), onlyPR?: number) {
     if (
+      (onlyPR !== undefined && (!Number.isSafeInteger(onlyPR) || onlyPR < 1)) ||
       !Object.hasOwn(builtins, repo) ||
       !Object.hasOwn(workflows, repo) ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_-]*(\.[a-zA-Z0-9_-]+)*$/.test(version) ||
@@ -314,35 +315,278 @@ export class Releases {
     )
       throw Error("Invalid release or repository without CI");
     if (this.controls.stopped(repo)) return false;
-    const x = { repo, version, state: "queued", start: now.getTime() };
+    const { timeoutMinutes, retries, retryMinutes } = this.policies.get(repo);
+    const x: Release = {
+      repo,
+      version,
+      state: "queued",
+      start: now.getTime(),
+      onlyPR,
+      policy: { timeoutMinutes, retries, retryMinutes },
+    };
     const r = this.db.run(
       "INSERT OR IGNORE INTO releases SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM releases INDEXED BY idx_releases_active WHERE repo=? AND json_extract(data,'$.state') NOT IN ('done','skipped','failed','blocked'))",
       [repo, version, JSON.stringify(x), repo],
     );
     return r.changes === 1;
   }
+  // A retry of a completed merge can only monitor that merge. For other
+  // retries preserve the exact candidate and any unconfirmed write.
+  retry(repo: string, version: string, now = Date.now()) {
+    return this.db
+      .transaction(() => {
+        if (this.controls.stopped(repo) || this.listActive([repo]).length) return false;
+        const row = this.db
+          .query<{ data: string }, [string]>(
+            "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
+          )
+          .get(repo);
+        if (!row) return false;
+        const prior: Release = JSON.parse(row.data);
+        if (prior.version !== version || !["blocked", "failed"].includes(prior.state)) return false;
+        const { timeoutMinutes, retries, retryMinutes } = this.policies.get(repo);
+        const x: Release = {
+          ...prior,
+          policy: { timeoutMinutes, retries, retryMinutes },
+          start: now,
+          ciStart: prior.ciStart ?? prior.start,
+        };
+        delete x.failures;
+        delete x.retryAt;
+        delete x.lastError;
+        delete x.blocker;
+        const next = x.merge
+          ? "monitoring"
+          : x.write?.op === "merge"
+            ? "merging"
+            : x.pr
+              ? "checking"
+              : x.write || x.resumeCreation
+                ? "creating"
+                : "queued";
+        if (next === "queued" && x.reason?.code === "creation_interrupted") return false;
+        this.save(x, next);
+        return true;
+      })
+      .immediate();
+  }
   save(x: Release, state: string, message = "", reason?: ReleaseReason) {
     x.state = state;
     x.message = message;
     if (reason) x.reason = reason;
     else delete x.reason;
-    this.db.run("UPDATE releases SET data=? WHERE repo=? AND version=?", [
-      JSON.stringify(x),
-      x.repo,
-      x.version,
-    ]);
+    const previous = this.expected.get(x);
+    const data = JSON.stringify(x);
+    const change = this.db.run(
+      "UPDATE releases SET data=? WHERE repo=? AND version=?" + (previous ? " AND data=?" : ""),
+      [data, x.repo, x.version, ...(previous ? [previous] : [])],
+    );
+    if (previous) {
+      if (!change.changes) throw new ConcurrentRelease();
+      this.expected.set(x, data);
+    }
     console.log("Release", x.repo, x.version, state, x.pr || "", x.merge || "", message);
+  }
+  private stop(x: Release, code: ReleaseReason["code"]) {
+    const reason = { code };
+    this.save(x, "blocked", formatReleaseReason({ state: "blocked", reason }), reason);
+  }
+  private async resumeOpen(x: Release, api: API, open: any[], main: string) {
+    const p = open[0];
+    if (Number.isSafeInteger(p.number)) x.blocker = p.number;
+    const block = () => this.save(x, "blocked", "Open release", { code: "open_release" });
+    if (open.length !== 1 || !x.blocker || (x.onlyPR && x.onlyPR !== p.number)) return block();
+    // Never adopt a branch from its name alone. Only the last tracked
+    // candidate may resume, including when a later request hit this blocker.
+    const row = this.db
+      .query<{ data: string }, [string, string]>(
+        "SELECT data FROM releases WHERE repo=? AND version<>? AND json_extract(data,'$.pr') IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+      )
+      .get(x.repo, x.version);
+    if (!row) return block();
+    const prior: Release = JSON.parse(row.data);
+    if (
+      prior.pr !== p.number ||
+      prior.merge ||
+      prior.write ||
+      prior.state === "done" ||
+      !validSha(prior.sha) ||
+      !validSha(prior.dev) ||
+      !validSha(prior.main) ||
+      releaseBranch(prior) !== p.head.ref
+    )
+      return block();
+    if (main !== prior.main) return this.stop(x, "base_or_pr_changed");
+    if (!openCandidate(prior, await api("pulls/" + prior.pr)))
+      return this.stop(x, "candidate_changed");
+    x.sourceVersion = prior.sourceVersion ?? prior.version;
+    x.ciStart = prior.ciStart ?? prior.start;
+    x.refreshed = prior.refreshed;
+    x.ciAfter = prior.ciAfter;
+    x.notesFrom = prior.notesFrom;
+    x.pr = prior.pr;
+    x.main = prior.main;
+    x.dev = prior.dev;
+    x.sha = prior.sha;
+    delete x.blocker;
+    const notes = this.notes(prior.repo, prior.version);
+    if (notes)
+      this.db.run("INSERT OR REPLACE INTO release_notes VALUES(?,?,?,?,?)", [
+        x.repo,
+        x.version,
+        x.main,
+        x.sha,
+        JSON.stringify(notes),
+      ]);
+    this.save(x, "checking");
+  }
+  private async refresh(x: Release, api: API, dev: string, now: number) {
+    if (
+      !validSha(dev) ||
+      !validSha(x.dev) ||
+      !validSha(x.sha) ||
+      !validSha(x.main) ||
+      !x.pr ||
+      !(await forward(api, x.dev, dev))
+    )
+      return this.stop(x, "develop_changed");
+    const open = await openReleases(api, x.repo);
+    if (open.length !== 1 || open[0].number !== x.pr) return this.stop(x, "open_release");
+    if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
+      return this.stop(x, "ci_disabled");
+    if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
+    const notes = await this.describe(x, api);
+    const old = renderNotes(
+      { repo: x.repo, version: x.sourceVersion ?? x.version, dev: x.dev, main: x.main, sha: x.sha },
+      notes,
+    );
+    const branch = releaseBranch(x);
+    // A fast-forward can reuse a SHA previously checked on this PR. Require
+    // a run newer than any already present on that prospective head.
+    const previous = await latestRun(
+      { repo: x.repo, pr: x.pr, base: "main", branch, sha: dev },
+      api,
+    );
+    if (
+      previous === "blocked" ||
+      (previous && (!Number.isSafeInteger(previous.id) || previous.id < 1))
+    )
+      return this.stop(x, "release_ci");
+    const p = await api("pulls/" + x.pr);
+    if (
+      !openCandidate(x, p) ||
+      p.title !== "Release " + (x.sourceVersion ?? x.version) ||
+      p.body !== old
+    )
+      return this.stop(x, "candidate_changed");
+    if (
+      await branchesMoved(api, [
+        ["main", x.main],
+        ["develop", dev],
+        [branch, x.sha],
+      ])
+    )
+      return this.stop(x, "branches_moved");
+    if (this.controls.stopped(x.repo)) return;
+    x.ciAfter = previous?.id ?? 0;
+    x.write = { op: "refresh", at: now, target: dev, body: digest(old) };
+    this.save(x, "checking");
+    const c = await api("merges", "POST", {
+      base: branch,
+      head: dev,
+      commit_message: "Merge develop into " + branch,
+    });
+    if (!mergeOf(c, x.sha, dev) && !(c?.sha === dev && (await forward(api, x.sha, dev))))
+      return this.stop(x, "cannot_refresh");
+    applyRefresh(x, c.sha);
+    this.save(x, "checking");
+  }
+  private async updateNotes(x: Release, api: API, now: number) {
+    const notes = await this.describe(x, api);
+    const body = renderNotes(
+      {
+        repo: x.repo,
+        version: x.sourceVersion ?? x.version,
+        dev: x.dev!,
+        main: x.main!,
+        sha: x.sha!,
+      },
+      notes,
+    );
+    const p = await api("pulls/" + x.pr);
+    if (
+      !openCandidate(x, p) ||
+      p.title !== "Release " + (x.sourceVersion ?? x.version) ||
+      typeof p.body !== "string" ||
+      digest(p.body) !== x.notesFrom
+    )
+      return this.stop(x, "candidate_changed");
+    if (this.controls.stopped(x.repo)) return;
+    x.write = { op: "notes", at: now, body: digest(body) };
+    this.save(x, "checking");
+    const updated = await api("pulls/" + x.pr, "PATCH", { body });
+    if (!openCandidate(x, updated) || updated.body !== body)
+      return this.stop(x, "candidate_changed");
+    delete x.write;
+    delete x.notesFrom;
+    this.save(x, "checking");
   }
   async step(x: Release, now: number) {
     if (this.controls.stopped(x.repo)) return;
-    const api = this.client(x.repo),
-      branch = "release/" + x.version,
-      repo = fullName(x.repo);
-    if (this.controls.elapsed(x.repo, x.start, now) > 3 * 3600000)
+    const policy = x.policy ?? defaultPolicy;
+    if (this.controls.elapsed(x.repo, x.start, now) > policy.timeoutMinutes * 60000) {
+      delete x.retryAt;
       return this.save(x, "blocked", "Timeout in " + x.state, {
         code: "timeout",
         params: { state: x.state },
       });
+    }
+    if ((x.retryAt ?? 0) > now) return;
+    if (githubRetryAt() > now) {
+      x.retryAt = githubRetryAt();
+      x.lastError = "Cupo REST de GitHub agotado";
+      return this.save(x, x.state);
+    }
+    const failures = x.failures ?? 0;
+    const retrying = !!x.retryAt;
+    const previous = JSON.stringify(x);
+    delete x.retryAt;
+    delete x.lastError;
+    delete x.failures;
+    try {
+      await this.advance(x, now);
+      if ((retrying || x.ciUrl) && JSON.stringify(x) !== (this.expected.get(x) ?? previous))
+        this.save(x, x.state, x.message, x.reason);
+    } catch (error) {
+      if (error instanceof ConcurrentRelease || this.controls.stopped(x.repo)) return;
+      const status = error instanceof GitHubError ? error.status : 0;
+      if (status && status < 500 && status !== 429 && status !== 408 && !githubRetryAt()) {
+        x.lastError = "GitHub HTTP " + status;
+        return this.stop(
+          x,
+          status === 409 && x.write?.op === "refresh" ? "cannot_refresh" : "release_refused",
+        );
+      }
+      x.failures = failures + 1;
+      x.lastError = status ? "GitHub HTTP " + status : "Respuesta de GitHub sin verificar";
+      if (x.failures > policy.retries) return this.stop(x, "retry_exhausted");
+      x.retryAt = Math.max(
+        githubRetryAt(),
+        now + Math.min(60, policy.retryMinutes * 2 ** failures) * 60000,
+      );
+      this.save(x, x.state);
+    }
+  }
+  private async advance(x: Release, now: number) {
+    const api = this.client(x.repo),
+      branch = releaseBranch(x),
+      repo = fullName(x.repo);
+    if (x.write) {
+      if (now < x.write.at + 60000) return;
+      const next = await reconcile(x, api);
+      if (!next) return this.stop(x, "write_unconfirmed");
+      return this.save(x, next);
+    }
     let first: unknown;
     if (x.state === "queued") {
       const dev = (await api("branches/develop")).commit.sha,
@@ -352,19 +596,9 @@ export class Releases {
         throw Error("Invalid release comparison");
       if (!diff.behind_by) first = diff;
       if (diff.ahead_by === 0) return this.save(x, "skipped", "No changes", { code: "no_changes" });
-      for (let page = 1; ; page++) {
-        const open = await api("pulls?base=main&state=open&per_page=100&page=" + page);
-        if (!Array.isArray(open)) throw Error("Invalid GitHub response");
-        if (
-          open.some(
-            (p: any) => p.head.repo?.full_name === repo && p.head.ref.startsWith("release/"),
-          )
-        )
-          return this.save(x, "blocked", "Open release", {
-            code: "open_release",
-          });
-        if (open.length < 100) break;
-      }
+      const open = await openReleases(api, x.repo);
+      if (open.length) return this.resumeOpen(x, api, open, main);
+      if (x.onlyPR) return this.stop(x, "candidate_changed");
       if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
         return this.save(x, "blocked", "CI disabled", { code: "ci_disabled" });
       if (
@@ -378,6 +612,7 @@ export class Releases {
       x.dev = dev;
       x.main = main;
       if (this.controls.stopped(x.repo)) return;
+      x.write = { op: "ref", at: now, sync: !!diff.behind_by };
       this.save(x, "creating");
       const ref = await api("git/refs", "POST", {
         ref: "refs/heads/" + branch,
@@ -387,6 +622,7 @@ export class Releases {
         return this.save(x, "blocked", "Unexpected branch", {
           code: "unexpected_branch",
         });
+      delete x.write;
       x.sha = dev;
       x.resumeCreation = diff.behind_by ? "sync" : "pull";
     } else if (x.state === "creating" && x.resumeCreation) {
@@ -406,6 +642,7 @@ export class Releases {
       if (this.controls.stopped(x.repo)) return this.save(x, "creating");
       if (x.resumeCreation === "sync") {
         delete x.resumeCreation;
+        x.write = { op: "sync", at: now };
         this.save(x, "creating");
         const synced = await api("merges", "POST", {
           base: branch,
@@ -420,6 +657,7 @@ export class Releases {
           return this.save(x, "blocked", "Cannot reconcile main", {
             code: "cannot_reconcile_main",
           });
+        delete x.write;
         x.sha = synced.sha;
         x.resumeCreation = "pull";
         if (this.controls.stopped(x.repo)) return this.save(x, "creating");
@@ -451,8 +689,15 @@ export class Releases {
           code: "branches_moved_preparing_notes",
         });
       if (this.controls.stopped(x.repo)) return;
-      // Persist an ambiguous in-flight write as non-retryable.
+      // Another release may have opened while this process was stopped.
+      const others = await openReleases(api, x.repo);
+      if (others.length) {
+        x.blocker = others[0].number;
+        return this.stop(x, "open_release");
+      }
+      // Record the exact generated body so a lost reply can be authenticated.
       delete x.resumeCreation;
+      x.write = { op: "pull", at: now, body: digest(body) };
       this.save(x, "creating");
       const p = await api("pulls", "POST", {
         base: "main",
@@ -460,6 +705,8 @@ export class Releases {
         title: "Release " + x.version,
         body,
       });
+      if (!Number.isSafeInteger(p?.number) || p.number < 1) throw Error("Invalid PR");
+      delete x.write;
       x.pr = p.number;
       return this.save(x, "checking");
     }
@@ -495,6 +742,7 @@ export class Releases {
       });
     const p = await api("pulls/" + x.pr);
     if (
+      (p.number !== undefined && p.number !== x.pr) ||
       p.head.repo?.full_name !== repo ||
       p.head.ref !== branch ||
       p.head.sha !== x.sha ||
@@ -511,6 +759,14 @@ export class Releases {
       return this.save(x, "blocked", "Base or PR changed", {
         code: "base_or_pr_changed",
       });
+    if (x.state === "merging") return this.stop(x, "write_unconfirmed");
+    if ((x.sourceVersion || x.refreshed) && !openCandidate(x, p))
+      return this.stop(x, "candidate_changed");
+    if (x.notesFrom) return this.updateNotes(x, api, now);
+    if (p.number === x.pr) {
+      const dev = (await api("branches/develop")).commit.sha;
+      if (dev !== x.dev) return this.refresh(x, api, dev, now);
+    }
     const verdict = await gate(x, api);
     if (verdict.runUrl) x.ciUrl = verdict.runUrl;
     if (verdict.state === "failed" || verdict.state === "blocked")
@@ -535,7 +791,19 @@ export class Releases {
       return this.save(x, "blocked", "Branches moved", {
         code: "branches_moved",
       });
+    if (x.onlyPR)
+      return this.save(x, "skipped", "CI verificado sin publicar.", { code: "prepared" });
+    if (x.refreshed || x.sourceVersion) {
+      const latest = await api("pulls/" + x.pr);
+      if (
+        !openCandidate(x, latest) ||
+        latest.mergeable !== true ||
+        latest.mergeable_state !== "clean"
+      )
+        return this.stop(x, "candidate_changed");
+    }
     if (this.controls.stopped(x.repo)) return;
+    x.write = { op: "merge", at: now };
     this.save(x, "merging");
     const result = await api("pulls/" + x.pr + "/merge", "PUT", {
       sha: x.sha,
@@ -545,13 +813,16 @@ export class Releases {
       return this.save(x, "blocked", "Merge rejected", {
         code: "merge_rejected",
       });
+    delete x.write;
     x.merge = result.sha;
     this.save(x, "monitoring");
   }
   async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
     const uniqueRepos = [...new Set(repos)];
-    const v = nightly(now);
-    if (v) for (const r of uniqueRepos) if (Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
+    for (const r of uniqueRepos) {
+      const v = nightly(now, this.policies.get(r));
+      if (v && Object.hasOwn(workflows, r)) this.enqueue(r, v, now);
+    }
     const byRepo = new Map<Repo, Release[]>();
     for (const x of this.listActive(uniqueRepos)) {
       const items = byRepo.get(x.repo);
@@ -561,6 +832,7 @@ export class Releases {
     await mapWithConcurrency([...byRepo.values()], concurrency, async (items) => {
       for (const x of items) {
         try {
+          this.expected.set(x, JSON.stringify(x));
           await this.step(x, now.getTime());
         } catch (e) {
           console.error("Release", x.repo, x.version, e instanceof Error ? e.message : "failure");

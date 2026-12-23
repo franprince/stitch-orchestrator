@@ -3026,15 +3026,98 @@ async function releaseNotes(x, target) {
     if (releaseNotesController === controller) releaseNotesController = null;
   }
 }
-function releaseState(state) {
+function releaseState(state, reason) {
+  if (reason?.code === "prepared") return ["CI verificado", "green"];
   return Object.hasOwn(releaseStates, state)
     ? releaseStates[state]
     : [state || "Desconocido", "muted"];
 }
+function editReleasePolicy(repo) {
+  const current = data.releaseSettings[repo];
+  const form = el("form", "release-policy");
+  form.method = "post";
+  form.action = "/dashboard/release-settings";
+  const input = (name, type, value, attrs = {}) =>
+    Object.assign(el("input"), { name, type, value, ...attrs });
+  form.append(
+    input("repo", "hidden", repo),
+    input("confirm", "hidden", repo),
+    input("revision", "hidden", current.revision),
+    input("csrf", "hidden", data.csrf),
+  );
+  const mode = el("select");
+  mode.name = "mode";
+  for (const [value, text] of [
+    ["scheduled", "Programada y manual"],
+    ["manual", "Solo manual"],
+  ]) {
+    mode.append(Object.assign(el("option", "", text), { value }));
+  }
+  mode.value = current.scheduled ? "scheduled" : "manual";
+  const time = input("time", "time", current.time, { required: true });
+  const row = (title, node) => el("label", "policy-field", title, node);
+  const days = el("fieldset", "policy-days", el("legend", "", "Días de publicación"));
+  const picks = [];
+  for (const d of [1, 2, 3, 4, 5, 6, 0]) {
+    const box = input("", "checkbox", d, { checked: current.days.includes(d) });
+    picks.push(box);
+    days.append(
+      el("label", "", box, span("", ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"][d])),
+    );
+  }
+  const selected = input("days", "hidden", current.days.join(","));
+  const update = () => {
+    const values = picks.filter((box) => box.checked).map((box) => box.value);
+    selected.value = values.join(",");
+    picks[0].setCustomValidity(values.length ? "" : "Elegí al menos un día.");
+    days.hidden = mode.value === "manual";
+    time.readOnly = days.hidden;
+    if (days.hidden && !values.length) {
+      for (const box of picks) box.checked = current.days.includes(Number(box.value));
+      update();
+    }
+  };
+  mode.onchange = update;
+  days.onchange = update;
+  update();
+  const number = (key, min, max) =>
+    input(key, "number", current[key], { min, max, required: true });
+  const cancel = Object.assign(el("button", "btn", "Cancelar"), {
+    type: "button",
+    onclick: () => $("detail").close(),
+  });
+  const save = Object.assign(el("button", "btn primary", "Guardar ajustes"), { type: "submit" });
+  const actions = div("dialog-actions flex", cancel, save);
+  const mutation = createModalMutation({ actions, closeButton: cancel, submitButton: save });
+  form._modalMutation = mutation;
+  form.append(
+    div("policy-grid", row("Publicación", mode), row("Hora de Buenos Aires", time)),
+    selected,
+    days,
+    div(
+      "policy-grid",
+      row("Tiempo máximo (min)", number("timeoutMinutes", 15, 1440)),
+      row("Reintentos", number("retries", 0, 10)),
+      row("Espera inicial (min)", number("retryMinutes", 1, 60)),
+    ),
+    el(
+      "p",
+      "footer-hint",
+      "La ventana dura una hora. La espera entre reintentos se duplica hasta 60 minutos. Los ajustes se aplican a nuevas solicitudes y reintentos manuales.",
+    ),
+    mutation.feedback,
+    actions,
+  );
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    void submitMutation(form, save, "release-settings");
+  };
+  showDetail("Releases · " + repo, form);
+}
 function releaseDetail(x) {
-  const branchName = "release/" + x.version;
-  const hasBranch = !["queued", "skipped"].includes(x.state);
-  const content = [badge(releaseState(x.state))];
+  const branchName = "release/" + (x.sourceVersion ?? x.version);
+  const hasBranch = !!x.sha || !!x.pr;
+  const content = [badge(releaseState(x.state, x.reason))];
   const cause = formatReleaseReason(x);
   const technicalDetail = formatReleaseTechnicalDetail(x);
   if (cause) {
@@ -3066,6 +3149,16 @@ function releaseDetail(x) {
     ["Rama", hasBranch ? branchLink(x.repo, branchName) : branchName],
     ["PR de release", x.pr ? link(x.repo, x.pr, "#" + x.pr, icon("external")) : "Sin crear"],
   ];
+  if (x.blocker)
+    detailFields.push([
+      "PR que bloquea",
+      link(x.repo, x.blocker, "#" + x.blocker, icon("external")),
+    ]);
+  if (x.refreshed) detailFields.push(["Actualizaciones", String(x.refreshed)]);
+  if (x.onlyPR) detailFields.push(["Modo", "Verificar sin publicar"]);
+  if (x.retryAt) detailFields.push(["Próximo intento", date(x.retryAt) + " ART"]);
+  if (x.failures) detailFields.push(["Fallos consecutivos", String(x.failures)]);
+  if (x.lastError) detailFields.push(["Último error", x.lastError]);
   if (technicalDetail) detailFields.push(["Detalle técnico", technicalDetail]);
   content.push(fields(...detailFields));
   let notes = null;
@@ -3106,7 +3199,7 @@ function releaseDetail(x) {
             "Ya existe una release posterior (" +
               latest.version +
               " · " +
-              releaseState(latest.state)[0] +
+              releaseState(latest.state, latest.reason)[0] +
               ").",
           ),
         ),
@@ -3157,9 +3250,9 @@ function releaseDetail(x) {
 function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);
   const status = x
-    ? releaseState(x.state)
+    ? releaseState(x.state, x.reason)
     : enabled
-      ? ["Programada", "purple"]
+      ? [data.releaseSettings?.[repo]?.scheduled === false ? "Solo manual" : "Programada", "purple"]
       : ["No habilitada", "muted"];
   const subtitle = x
     ? x.version + " · " + ago(x.start)
@@ -3182,6 +3275,22 @@ function releaseRow(repo, x, showPause = false) {
 function showReleases(repos) {
   const history = location.hash === "#releases";
   const recent = data.releases.filter(selectedRepo);
+  const next = repos
+    .filter((repo) => !stopped(repo))
+    .map((repo) => data.releaseSettings?.[repo]?.nextAt)
+    .filter(Boolean)
+    .sort((a, b) => a - b)[0];
+  if ($("next-release")) {
+    $("next-release").textContent = next ? timeOfDay(next) + " ART" : "Sin horario";
+    $("next-release-day").textContent = next
+      ? new Intl.DateTimeFormat("es-AR", {
+          timeZone,
+          weekday: "long",
+          day: "numeric",
+          month: "short",
+        }).format(new Date(next))
+      : "Buenos Aires";
+  }
   $("publication").classList.toggle(
     "unscheduled",
     !repos.some((repo) => data.publish.includes(repo)),
@@ -3190,13 +3299,26 @@ function showReleases(repos) {
   $("history").hidden = !history;
   $("release-heading").textContent = history ? "Última release por proyecto" : "Releases";
   $("projects").replaceChildren(
-    ...repos.map((repo) =>
-      releaseRow(
-        repo,
-        recent.find((x) => x.repo === repo),
-        true,
-      ),
-    ),
+    ...repos.map((repo) => {
+      const latest = recent.find((x) => x.repo === repo);
+      const row = releaseRow(repo, latest, true);
+      const cfg = data.releaseSettings?.[repo];
+      if (!cfg) return row;
+      const when = latest?.retryAt
+        ? "Reintento · " + date(latest.retryAt)
+        : cfg.nextAt
+          ? "Próxima · " + date(cfg.nextAt)
+          : "Solo manual";
+      const edit = button(
+        "policy-edit flex",
+        "Configurar releases de " + repo,
+        () => editReleasePolicy(repo),
+        icon("clock"),
+        span("", when),
+        icon("filters"),
+      );
+      return div("release-project", row, edit);
+    }),
   );
   if (!repos.length) $("projects").append(div("empty", "No hay proyectos habilitados."));
   $("deploys").replaceChildren(
@@ -4227,11 +4349,13 @@ async function submitMutation(form, submitter, kind) {
     modalMutation.setSubmitting(
       kind === "recover"
         ? "Verificando el lote en GitHub…"
-        : kind === "worker"
-          ? body.get("action") === "save"
-            ? "Guardando cambios…"
-            : "Aplicando cambios…"
-          : "Encolando la release…",
+        : kind === "release-settings"
+          ? "Guardando ajustes…"
+          : kind === "worker"
+            ? body.get("action") === "save"
+              ? "Guardando cambios…"
+              : "Aplicando cambios…"
+            : "Encolando la release…",
     );
   }
   try {
@@ -4284,6 +4408,14 @@ async function submitMutation(form, submitter, kind) {
     if (result.outcome === "network_error" && result.status === 0) throw Error();
     const payload = result.data;
     if (payload?.snapshot) applySnapshot(payload.snapshot, null);
+    if (kind === "release-settings") {
+      if (result.outcome === "ok" && payload?.result === "saved") {
+        if (currentDetail()) $("detail").close();
+        notice("Ajustes de release guardados.");
+      } else if (currentDetail())
+        dispatchModalError(result.outcome, payload?.error || "No se pudieron guardar los ajustes.");
+      return;
+    }
     if (kind === "worker") {
       const feedback = workerFeedback(
         payload?.result,
