@@ -16,7 +16,7 @@ import { assetPolicy } from "./src/ui/frame";
 import { type Batch, Worker } from "./src/worker";
 
 const repos = Object.keys(targets) as Repo[];
-const loopRepos = [...repos, ownRepo];
+const loopRepos = [...repos, ownRepo, "bookmark-save"];
 const queue = new Queue();
 const previewEnv: Record<string, string> = {
   NIHONGO_RENSHUU_REVIEW_MODE: "github",
@@ -40,6 +40,17 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+panel.deploymentSource = () =>
+  JSON.stringify({
+    observedAt: Date.now(),
+    apps: [ownRepo, "bookmark-save"].map((repo, i) => ({
+      repo,
+      automatic: repo === "bookmark-save",
+      branch: "develop",
+      status: "done",
+      createdAt: new Date(now - (i + 1) * 30 * minute).toISOString(),
+    })),
+  });
 panel.worker.controls.change(new URLSearchParams("action=save&revision=0&limit=10"), repos);
 const sha = (id: string) => new Bun.CryptoHasher("sha1").update(id).digest("hex");
 panel.worker.client = (repo) => async (path, method) => {
@@ -84,6 +95,7 @@ const titles = [
     "Reducir consultas de historial",
     "Verificar la rama de integración",
   ],
+  ["Ordenar marcadores", "Ver copias guardadas", "Filtrar por colección"],
 ];
 function addPR(
   index: number,
@@ -490,6 +502,7 @@ const examples = [
     "Fijar Bun 1.4.5 en el proyecto",
     "Alinear las herramientas locales con la imagen del worker.",
   ],
+  ["Buscar marcadores", "Filtrar por etiquetas", "Recordar los filtros de la biblioteca."],
 ];
 for (const [i, repo] of loopRepos.entries()) {
   const [problem, title, summary] = examples[i];
@@ -504,7 +517,7 @@ for (const [i, repo] of loopRepos.entries()) {
     title,
     summary,
     insights: ["example"],
-    goals: [String([0, 0, 1, 0, 2][i])],
+    goals: [String([0, 0, 1, 0, 2, 0][i])],
     key: sha(repo),
     id: "first",
     rank: 1,
@@ -632,6 +645,17 @@ const server = Bun.serve({
               "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
               403,
             );
+      if (pathname === "/dashboard/release-settings") {
+        const repo = form.get("repo") ?? "";
+        const result =
+          repos.includes(repo) && form.get("confirm") === repo
+            ? panel.releases.policies.change(repo, form)
+            : "invalid";
+        return Response.json(
+          { result, snapshot: panel.snapshot(csrf) },
+          { status: result === "saved" ? 200 : result === "stale" ? 409 : 400 },
+        );
+      }
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
       if (pathname === "/dashboard/selector") {
@@ -755,7 +779,9 @@ const server = Bun.serve({
               { status: 409 },
             )
           : Response.redirect(origin + "/dashboard?worker=blocked", 303);
-      const ok = panel.releases.enqueue(repo, "demo-" + Date.now());
+      const ok = form.has("retry")
+        ? panel.releases.retry(repo, form.get("retry")!)
+        : panel.releases.enqueue(repo, "demo-" + Date.now());
       const result = ok ? "queued" : "busy";
       return wantsJson
         ? Response.json({ result, snapshot: panel.snapshot(csrf) })
