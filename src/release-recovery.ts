@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { API } from "./github";
+import type { PCRequest } from "./pc-ci";
 import { fullName } from "./queue";
 import type { ReleaseReason } from "./reasons";
 import { oid } from "./review-patch";
@@ -24,6 +25,7 @@ export type Release = {
   refreshed?: number;
   blocker?: number;
   onlyPR?: number;
+  pc?: PCRequest;
   policy?: { timeoutMinutes: number; retries: number; retryMinutes: number };
   failures?: number;
   retryAt?: number;
@@ -104,6 +106,7 @@ export function applyRefresh(x: Release, sha: string) {
   x.notesFrom = w.body;
   delete x.write;
   delete x.ciUrl;
+  delete x.pc;
 }
 
 // Resolve only positive evidence. A missing ref, PR or merge can still be
