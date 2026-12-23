@@ -75,3 +75,11 @@ Fran asked to use more subscription concurrency without duplicate assessments. P
 20. Allow up to four simultaneous full subscription reviews per repository and twelve across the worker. Count recent reservations across restarts. Respect the provider's hourly trigger limits, preserve existing direct API limits and keep integration and writes serialized within a repository.
 21. Resume all matching sessions, including out-of-order completion. Maintain a separate dashboard status for each PR. A missing or invalid reply must never authorize action or cause a repeated fire. Preserve exact evidence, head, base, task and role checks. A changed target or material finding still requires a fresh decision.
 22. Test saturated and partially stalled queues, restarts, independent completions and spending. Check live distinct sessions, receipts, merges and key usage after deployment.
+
+## Subscription task selection
+
+Fran authorized extending the existing six routines to select new Stitch work, retaining API limits, merging, deploying and checking the result. The rolling API window currently prevents new selections despite available subscription capacity.
+
+23. Prefer the repository's Claude routine for selection even with API credit available. Keep direct calls metered for projects without a routine. Do not switch to a paid key when a configured routine fails. For configured projects allow native Stitch assessment and generation at zero API credit. Preserve pauses, task capacity, queue priority and goal eligibility.
+24. Send only screened decision context. A routine chooses one viable alternative, discards a redundant group or defers. Only the worker may act. Bind the result to the repository, exact session, unique request, empty commit and original parent. Verify the current group, evidence, goals and task state before acting. Keep unknown sends reserved and share the hourly trigger limits with reviews.
+25. Show separate budget and selection status. Preserve all existing modes and credentials. Test offline, then verify a real selection and API counters in production after a checked release.
