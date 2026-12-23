@@ -23,3 +23,9 @@
 - [x] Reuse verified holds after unrelated target changes without carrying approvals across bases.
 - [x] Verify an approved repair and isolate the denied GitHub REST reads for the private import.
 - [x] Test and implement equivalent negative checks using the existing GitHub PR reader, then run repository verification.
+
+## Autonomous PR decisions
+
+- [x] Compare the live prompt, Claude behavior controls, worker verdicts and PR holds.
+- [x] Implement restricted decisions, a one-time transition for old waits and autonomous handling of idle reviews.
+- [x] Verify the decision matrix and repository gates and synchronize the production routine prompts.

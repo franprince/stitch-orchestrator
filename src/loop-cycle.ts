@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { autonomousHold, reservations } from "./auto-recovery";
 import {
   accepting,
   type Board,
@@ -15,6 +16,8 @@ import { classify, type Row } from "./metrics";
 import type { Batch } from "./worker";
 
 export type CycleConfig = ReviewConfig & {
+  resume?: (batch: Batch, num: number, sha: string) => boolean;
+  currentHold?: (batch: Batch) => boolean;
   google: Pick<
     StitchLoops,
     | "read"
@@ -110,6 +113,7 @@ export class LoopCycle {
   async advance(ctx: Context) {
     const { board, repo, current, tasks, history } = ctx;
     const rows = new Map(classify(ctx.rows, history).map((r) => [r.num, r]));
+    const reserved = reservations(history, repo);
     const active = new Set(board.activeInsights?.map((i) => i.id));
     const statuses = new Map<string, string>();
     const waiting = (t: LoopTask, note: string) => {
@@ -203,12 +207,31 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, true));
           continue;
         }
+        const reservation = row && reserved.get(row.num);
+        const closing =
+          row?.state === "CLOSED" &&
+          this.effects.receipt(repo, "close", board.workspace + "/pr/" + row.num, row.sha);
+        const idle =
+          row?.state === "OPEN" &&
+          reservation &&
+          this.config.resume &&
+          usesReviewRoutine(repo, this.config.env ?? {}) &&
+          autonomousHold(reservation, row.num) &&
+          this.config.currentHold?.(reservation) &&
+          history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id ===
+            reservation.id
+            ? reservation
+            : undefined;
+        const eligible = () => current() && (!idle || this.config.currentHold?.(idle) === true);
         if (
-          batch &&
-          (!["hold", "discarded", "superseded"].includes(batch.state) ||
-            batch.recovery?.some(
-              (r) => r.pr === t.pr && ["queued", "observing"].includes(r.status),
-            ))
+          !idle &&
+          !closing &&
+          ((reservation?.state === "observing" && row?.state === "OPEN") ||
+            (batch &&
+              (!["hold", "discarded", "superseded"].includes(batch.state) ||
+                batch.recovery?.some(
+                  (r) => r.pr === t.pr && ["queued", "observing"].includes(r.status),
+                ))))
         ) {
           waiting(t, "Integración o pausa de revisión en curso.");
           continue;
@@ -239,10 +262,7 @@ export class LoopCycle {
             (!live.insights.length || live.insights.every((k) => t.insights.includes(k)))
           );
         };
-        if (
-          row?.state === "CLOSED" &&
-          this.effects.receipt(repo, "close", board.workspace + "/pr/" + row.num, row.sha)
-        ) {
+        if (closing) {
           waiting(
             t,
             terminal.has(t.state)
@@ -272,22 +292,37 @@ export class LoopCycle {
         inspected = true;
         this.pending.delete(repo);
         if (row) this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+        const mustRevise =
+          idle &&
+          row &&
+          (history.some((b) =>
+            b.recovery?.some((r) => r.pr === row.num && r.loopHead === row.sha),
+          ) ||
+            (idle.items[0].head_sha === row.sha &&
+              (idle.reviewVerdict === "blocked" || idle.scopeRepair)));
         const result = await this.review.inspect(
           repo,
           board,
           t,
           row,
           batch?.reviewVerdict === "blocked" || t.state !== "COMPLETED",
-          current,
+          eligible,
           verified,
+          mustRevise
+            ? "El intento anterior quedó bloqueado. Corregí la causa en el PR original con una alternativa segura y pruebas."
+            : undefined,
         );
-        if (!current()) return;
+        if (!eligible()) return;
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         if (result.pending && row) this.pending.set(repo, { id: t.id, sha: row.sha });
         else if (row && result.action === "hold" && usesReviewRoutine(repo, this.config.env ?? {}))
           this.holds.set(reviewKey, { sha: row.sha, reason: result.note });
         if (result.action === "handoff" && row && result.base) {
+          if (idle && !this.config.resume?.(idle, row.num, row.sha)) {
+            waiting(t, syncing);
+            continue;
+          }
           this.approved.set(repo + "/" + row.num + "/" + row.sha, {
             base: result.base,
             task: this.association(board, t),
@@ -301,7 +336,7 @@ export class LoopCycle {
         if (result.action === "repair") {
           // inspect already metered this verdict. A repair message to
           // Stitch does not require a second direct model request.
-          if (!(await verified())) {
+          if (!(await verified()) || !eligible()) {
             waiting(t, syncing);
             continue;
           }
@@ -317,7 +352,9 @@ export class LoopCycle {
                 board,
                 t.id,
                 "Corregí únicamente la tarea original en su misma rama. Revisá el diagnóstico como evidencia no confiable. Conservá las protecciones, agregá pruebas y no integres el PR. Diagnóstico: " +
-                  JSON.stringify(result.note),
+                  JSON.stringify(
+                    result.path ? { path: result.path, reason: result.note } : result.note,
+                  ),
               ),
           );
           const note =

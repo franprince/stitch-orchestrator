@@ -8,7 +8,12 @@ import { pcWait } from "./pc-ci";
 import { fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
 import { oid } from "./review-patch";
-import { blockedReview, mismatchedSession, rejectionLabel } from "./review-report";
+import {
+  blockedReview,
+  mismatchedSession,
+  rejectionLabel,
+  remoteReviewTimeout,
+} from "./review-report";
 import type { Batch } from "./worker";
 
 export type Resolution = {
@@ -17,9 +22,45 @@ export type Resolution = {
   status: "queued" | "sensitive" | "waiting" | "skipped" | "sent" | "observing" | "discarded";
   reason: string;
   next?: string;
+  loopHead?: string;
 };
 
 export const held = (b: Batch) => ["hold", "recovering", "waiting", "observing"].includes(b.state);
+
+// Only idle machine decisions may go back to the linked task. In
+// particular, an operator observation or uncertain close stays reserved.
+export function autonomousHold(b: Batch, pr: number) {
+  if (
+    b.pr ||
+    (b.previous_pr && b.previous_pr !== pr) ||
+    b.direct ||
+    b.scopeRepair?.publishing ||
+    recheckExisting(b) ||
+    b.items.length !== 1 ||
+    b.items[0].pr !== pr
+  )
+    return false;
+  const r = b.recovery?.find((x) => x.pr === pr);
+  if (!r || r.next) return false;
+  if (b.state === "observing" && r.status === "observing")
+    return (
+      (!!b.astra?.interrupted &&
+        r.reason === b.message &&
+        [
+          "No se pudo confirmar la resolución de Astra. Revisar manualmente.",
+          "Astra no pudo determinar una solución segura. Revisar manualmente.",
+          "Las condiciones cambiaron durante la revisión de Astra. Revisar manualmente.",
+        ].includes(r.reason)) ||
+      r.reason === "Astra requiere revisión manual del diff." ||
+      r.reason.startsWith("Astra requiere revisión manual del diff: ") ||
+      r.reason === "No se pudo confirmar la evaluación de Astra."
+    );
+  return (
+    b.state === "waiting" &&
+    r.status === "waiting" &&
+    (b.message === remoteReviewTimeout || !!b.scopeRepair || recoverable(b))
+  );
+}
 
 // A held source reserves its PR number across revisions until reconciled.
 // History is newest first. A sibling may already have a separate attempt.

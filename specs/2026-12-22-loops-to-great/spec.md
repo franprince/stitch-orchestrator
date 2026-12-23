@@ -57,3 +57,11 @@ Fran approved extending the PR review stage to use subscription routines, preser
 14. A verified wait must not consume another subscription session after an unrelated target change. Recheck the task, PR head, proposal, concurrent changes and findings. A hold can only block work. Never reuse approval, scope permission or a repair instruction across bases.
 
 15. A repaired private import reached approval but GitHub denied both REST check reads. Keep the current token and preserve CI verification. Only an import with no declared workflow, an empty Actions catalog and no runs may use an independent GitHub PR summary to prove the absence of checks and statuses. Require the same repository, open PR, head, branch and live develop, a clean merge state and an error-free response. Keep ambiguous evidence blocked and visible without repeating a paid review.
+
+## Autonomous PR decisions
+
+Fran requested unattended decisions, fixes and closure for the configured routines and their existing PRs. The subscription budget and the checked deployment process remain in force.
+
+16. A verified full routine review must decide whether to advance a useful change, request a concrete repair in the original Stitch task or discard an obsolete, duplicate or demonstrably nonviable proposal. A lack of configured CI or an old visual report alone does not establish a defect. An inconclusive check, prompt, timeout or stale result cannot authorize a merge or closure. Only the orchestrator acts on the source PR.
+17. Revisit a previously verified wait once under the new contract. Keep completed approvals, repairs and live dispatches pinned to their evidence. Allow an autonomous decision on idle machine holds without overriding operator pauses, active integrations, ambiguous writes or required CI. Protected changes must be reduced to a safe proposal or declined. Preserve the owner, repository, task, revision and branch checks before acting.
+18. Deploy the change after testing and check the installed routine instructions, provider accounting and actual decisions. Do not change account permissions or enable parallel repair agents.

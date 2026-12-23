@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { maxAutoMergeLines } from "./batch-limits";
 import { inspectSource, writablePR } from "./candidate";
 import { sensitivePatch } from "./eligibility";
 import { type API, githubRetryAt, loopPullAPI } from "./github";
@@ -45,6 +46,7 @@ const schema = {
 export type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "repair" | "obsolete" | "merged";
   note: string;
+  path?: string;
   pending?: boolean;
   revision?: string;
   base?: string;
@@ -106,6 +108,7 @@ export class LoopReview {
     priorBlock: boolean,
     current: () => boolean,
     verified: () => Promise<boolean>,
+    recovery?: string,
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
     const inactive =
@@ -159,7 +162,8 @@ export class LoopReview {
       row.base !== "develop" ||
       !oid.test(sha) ||
       row.draft ||
-      row.scope?.status !== "ok" ||
+      (row.scope?.status !== "ok" &&
+        !(routine && (row.scope?.status === "inspection" || row.scope?.status === "sensitive"))) ||
       t.ambiguousPR
     )
       return hold("Esperando un PR verificable a develop.");
@@ -173,9 +177,37 @@ export class LoopReview {
     const api = (this.config.client ?? loopPullAPI)(repo, num, sha);
     const path = "pulls/" + num;
     const source = await inspectSource(api, repo, num, sha);
-    if (!source.item || inspectionOnly(source.item))
+    if (
+      !source.item &&
+      routine &&
+      source.status === "sensitive" &&
+      row.scope?.status === "sensitive" &&
+      !inactive &&
+      !row.rejected &&
+      current() &&
+      (await verified()) &&
+      current() &&
+      writablePR(await api(path), repo, num, sha) &&
+      current()
+    )
+      return {
+        action: "repair",
+        note: "Acotá la propuesta a los archivos de aplicación y pruebas permitidos. Excluí cambios de infraestructura, archivos protegidos, secretos y renombres. Conservá los controles y verificá el resultado en esta rama.",
+        revision: fingerprint(num, sha),
+      };
+    if (
+      !source.item ||
+      row.scope.status === "sensitive" ||
+      (!routine && inspectionOnly(source.item))
+    )
       return hold("Inspección protegida del cambio.");
     const item = source.item;
+    const repairOnly =
+      inspectionOnly(item) || row.scope?.status === "inspection"
+        ? "Reducí el cambio de backend a una mejora autónoma de hasta " +
+          maxAutoMergeLines +
+          " líneas con sus pruebas, sin eludir controles."
+        : recovery;
     if (routine && item.exampleBlobs)
       return hold("La plantilla de entorno requiere una revisión con datos ocultos.");
     const base = (await api("branches/develop")).commit.sha;
@@ -188,19 +220,20 @@ export class LoopReview {
     // GitHub can retain an earlier base snapshot even on a clean PR. Prove
     // ancestry before reviewing the live target. Never substitute the old
     // snapshot for the base used by the diff, routine, CI or final check.
-    if (target !== base && repo !== ownRepo) {
+    const verifyBase = async () => {
       const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
-      if (
-        ancestry?.base_commit?.sha !== target ||
-        ancestry.merge_base_commit?.sha !== target ||
-        ancestry.status !== "ahead" ||
-        ancestry.behind_by !== 0 ||
-        !Number.isSafeInteger(ancestry.ahead_by) ||
-        ancestry.ahead_by < 1 ||
-        !current()
-      )
-        return hold("Falta verificar el historial de develop.");
-    }
+      return (
+        ancestry?.base_commit?.sha === target &&
+        ancestry.merge_base_commit?.sha === target &&
+        ancestry.status === "ahead" &&
+        ancestry.behind_by === 0 &&
+        Number.isSafeInteger(ancestry.ahead_by) &&
+        ancestry.ahead_by >= 1 &&
+        current()
+      );
+    };
+    if (target !== base && repo !== ownRepo && !(await verifyBase()))
+      return hold("Falta verificar el historial de develop.");
     const feedback = await githubFeedback(api, item);
     if (
       feedback.summary?.state === "RUNNING" ||
@@ -221,6 +254,7 @@ export class LoopReview {
       feedback.summary?.state === "FINDINGS";
     const assessment = {
       task,
+      ...(repairOnly && { repairOnly }),
       change: JSON.parse(evidence),
       blocked: !!blocked,
       // A clean follow-up comment does not change the diff or its value.
@@ -254,6 +288,7 @@ export class LoopReview {
           goals: task.goals.slice(0, 5).map((g) => g.slice(0, 100)),
           inactive,
           blocked: !!blocked,
+          ...(repairOnly && { repairOnly }),
         },
       });
       if (!result.vote) return { ...hold(result.note), pending: result.pending };
@@ -278,7 +313,9 @@ export class LoopReview {
     const key = board.workspace + "/pr/" + num;
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (vote.verdict === "obsolete") {
-      if (target !== base || !(await check())) return stale();
+      if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
+        return stale();
+      if (feedback.verdict === "pending" || !(await check()) || !current()) return stale();
       const receipt = await this.effects.once(repo, "close", key, sha, async () => {
         const p = await api(path, "PATCH", { state: "closed" });
         if (p?.number !== num || p.state !== "closed" || p.merged !== false || p.head?.sha !== sha)
@@ -292,14 +329,15 @@ export class LoopReview {
       );
     }
     if (inactive) return hold("La sugerencia ya no está activa. Se espera confirmar el descarte.");
-    if (vote.verdict === "repair" || blocked) {
+    if (vote.verdict === "repair" || blocked || repairOnly) {
       if (!(await check())) return stale();
       return {
         action: "repair",
+        path: routine && vote.verdict === "repair" ? vote.path : undefined,
         note:
           vote.verdict === "repair"
             ? vote.reason
-            : "Revisá los conflictos y hallazgos pendientes en GitHub.",
+            : repairOnly || "Revisá los conflictos y hallazgos pendientes en GitHub.",
         revision,
       };
     }

@@ -100,4 +100,8 @@ test("shared Opus instructions bind both modes to one repo without changing the 
     "repository franprince/stitch-orchestrator,",
   );
   expect(loopInstructions("bookmark-save")).not.toContain("Stitch-Result:");
+  expect(prompt).toContain("sin pedir intervención humana");
+  expect(prompt).toContain("approve, repair u obsolete");
+  expect(prompt).toContain("nunca obsolete");
+  expect(prompt).not.toContain("usá wait");
 });
