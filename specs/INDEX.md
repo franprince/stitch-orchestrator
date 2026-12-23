@@ -6,3 +6,4 @@
 | 2026-12-23 | [resilient-releases](2026-12-23-resilient-releases/spec.md) | Done   | Configure publishing per project and recover verified release work without duplicating it.  |
 | 2026-12-23 | [deployment-status](2026-12-23-deployment-status/spec.md)   | Done   | Show production deployment modes and results alongside releases.                            |
 | 2026-12-23 | [Release PC CI](2026-12-23-release-pc-ci/spec.md)           | Done   | Retry billing-blocked checks on verified private Asaichi release PRs.                       |
+| 2026-12-23 | [Managed PRs](2026-12-23-managed-prs/spec.md)               | Done   | Maintain sources, integration PRs and verified release candidates.                          |
