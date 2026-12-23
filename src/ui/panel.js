@@ -3075,11 +3075,23 @@ function releaseDetail(x) {
     content.push(notes);
   }
   if (["failed", "blocked"].includes(x.state)) {
-    const latest = data.releases.find((r) => r.repo === x.repo);
-    const isLatest = !latest || (latest.version === x.version && latest.start === x.start);
+    const latest = data.releases?.find((r) => r.repo === x.repo);
+    const isLatest = Boolean(latest && latest.version === x.version && latest.start === x.start);
     const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
     closeBtn.onclick = () => $("detail").close();
-    if (!isLatest) {
+    if (!latest) {
+      content.push(
+        div(
+          "modal-footer",
+          div("dialog-actions flex", closeBtn),
+          el(
+            "p",
+            "footer-hint",
+            "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.",
+          ),
+        ),
+      );
+    } else if (!isLatest) {
       const latestBtn = Object.assign(el("button", "btn primary", "Ver última release"), {
         type: "button",
       });

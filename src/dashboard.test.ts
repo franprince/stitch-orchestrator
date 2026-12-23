@@ -9850,6 +9850,37 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Ver última release"),
   ).toBeTruthy();
 
+  // 3e. Missing latest release reference for repo does not enable retry
+  for (const releasesSnapshot of [[], [{ ...newerDone, repo: "other-repo" }]]) {
+    api.getData().releases = releasesSnapshot;
+    api.releaseDetail(latestFailed);
+    expect(detailDialog.open).toBeTrue();
+    expect(
+      walk(detailContent).find(
+        (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+      ),
+    ).toBeUndefined();
+    expect(
+      walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Ver última release"),
+    ).toBeUndefined();
+    const unrefNotesIdx = detailContent.children.findIndex(
+      (n: any) => n.className === "release-notes",
+    );
+    const unrefFooterIdx = detailContent.children.findIndex(
+      (n: any) => n.className === "modal-footer",
+    );
+    expect(unrefNotesIdx).toBeGreaterThan(-1);
+    expect(unrefFooterIdx).toBe(detailContent.children.length - 1);
+    expect(unrefFooterIdx).toBeGreaterThan(unrefNotesIdx);
+    const unrefFooter = detailContent.children[unrefFooterIdx];
+    expect(
+      walk(unrefFooter).find((n) => n.tagName === "BUTTON" && textOf(n) === "Cerrar"),
+    ).toBeTruthy();
+    expect(textOf(unrefFooter)).toContain(
+      "No se puede confirmar si esta release es la última del proyecto.",
+    );
+  }
+
   // 4. 401 on batch-recover redirects to /dashboard
   api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
   const form401 = walk(detailContent).find(
@@ -12891,7 +12922,7 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   env.clearNotice();
 
   // --- 2. releaseDetail handoff -> #modal releaseForm: loading copy, 409 stale, network failure ---
-  env.releaseDetail({
+  const failedRelease = {
     id: 1,
     repo,
     version: "v1.0.0",
@@ -12899,7 +12930,9 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
     state: "failed",
     reason: "ci-failed",
     updated: Date.now(),
-  });
+  };
+  env.getData().releases = [failedRelease];
+  env.releaseDetail(failedRelease);
   const detailRetryBtn = walk(detailContent).find(
     (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
   );
