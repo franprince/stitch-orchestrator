@@ -1,7 +1,18 @@
 import { checks, matchesRunPR, workflows } from "./ci-config";
-import type { API } from "./github";
+import { type API, GitHubError, type LoopPullAPI } from "./github";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
+
+const denied = Symbol("missing permission");
+const restricted = (permission: string) => (error: unknown) => {
+  if (
+    error instanceof GitHubError &&
+    error.status === 403 &&
+    error.acceptedPermissions === permission
+  )
+    return denied;
+  return undefined;
+};
 
 // A release or scheduled job need not run on a PR. Exempt a missing
 // workflow only when its definition at the reviewed base proves that.
@@ -34,7 +45,7 @@ async function unrelatedWorkflow(api: API, path: string, base: string) {
 // Imports do not necessarily have a declared workflow. A missing run is
 // never proof of absent CI. Require complete lists and a clean GitHub gate.
 export async function loopCI(
-  api: API,
+  api: LoopPullAPI,
   repo: string,
   num: number,
   head: string,
@@ -45,14 +56,33 @@ export async function loopCI(
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
     api("actions/workflows?per_page=100"),
     api("actions/runs?event=pull_request&head_sha=" + head + "&per_page=100"),
-    api("commits/" + head + "/check-runs?per_page=100"),
-    api("commits/" + head + "/statuses?per_page=100"),
+    api("commits/" + head + "/check-runs?per_page=100").catch(restricted("checks=read")),
+    api("commits/" + head + "/statuses?per_page=100").catch(restricted("statuses=read")),
   ]);
   if (
     !Array.isArray(catalog?.workflows) ||
     catalog.total_count !== catalog.workflows.length ||
     !Array.isArray(runs?.workflow_runs) ||
-    runs.total_count !== runs.workflow_runs.length ||
+    runs.total_count !== runs.workflow_runs.length
+  )
+    return "blocked";
+  // A fine-grained token can read the PR rollup but lack one or both
+  // REST scopes. Never contradict available evidence or infer a pass.
+  if (checksForHead === denied || statuses === denied) {
+    if (
+      workflows[repo] ||
+      catalog.total_count ||
+      runs.total_count ||
+      (checksForHead !== denied &&
+        (!Array.isArray(checksForHead?.check_runs) ||
+          checksForHead.total_count !== 0 ||
+          checksForHead.check_runs.length)) ||
+      (statuses !== denied && (!Array.isArray(statuses) || statuses.length))
+    )
+      return "blocked";
+    return (await api.confirmNoChecks?.(base, branch)) ? "absent" : "blocked";
+  }
+  if (
     !Array.isArray(checksForHead?.check_runs) ||
     checksForHead.total_count !== checksForHead.check_runs.length ||
     !Array.isArray(statuses) ||
