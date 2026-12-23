@@ -1,5 +1,6 @@
+import { apiQuotas } from "./api-quotas";
 import { ownRepo } from "./loop-api";
-import { fullName, type Repo, targets } from "./queue";
+import { fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
@@ -58,6 +59,14 @@ export function conflictAPI(repo: Repo, pr: number, request = fetch): API {
   };
 }
 
+// Read the result only from a review branch and the commit it names.
+function routineRead(path: string) {
+  return (
+    /^git\/matching-refs\/heads\/claude\/review-[a-f0-9]{32}$/.test(path) ||
+    /^commits\/[a-f0-9]{40}$/.test(path)
+  );
+}
+
 // Never register the worker's own repository as a general-purpose target.
 // This client can read one PR and post only the fixed review command.
 export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
@@ -76,6 +85,7 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
     if (
       method === "GET" &&
       (reads.includes(path) ||
+        routineRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
         new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
@@ -117,6 +127,7 @@ export class GitHubError extends Error {
     public status: number,
     method: string,
     path: string,
+    public acceptedPermissions?: string | null,
   ) {
     super(method + " " + path.split("?")[0] + " HTTP " + status);
   }
@@ -184,10 +195,17 @@ function repository(repo: Repo, request?: typeof fetch): API {
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(30000),
     });
+    apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);
     // Reuse evidence only when GitHub has just confirmed that it is current.
     if (cached && res.status === 304) return JSON.parse(cached.json);
-    if (!res.ok) throw new GitHubError(res.status, method, path);
+    if (!res.ok)
+      throw new GitHubError(
+        res.status,
+        method,
+        path,
+        res.headers?.get("x-accepted-github-permissions"),
+      );
     const etag = revalidate && res.headers?.get("etag");
     if (etag && res.status === 200) {
       const json = await res.text();
@@ -346,4 +364,99 @@ export async function changesRequested(
 
   // Exceeded maxPages without reaching the last page — fail closed.
   return true;
+}
+
+const loopChecks = `query LoopChecks($repo: String!, $pr: Int!) {
+  repository(owner: "franprince", name: $repo) {
+    nameWithOwner
+    ref(qualifiedName: "refs/heads/develop") { target { oid } }
+    pullRequest(number: $pr) {
+      number state isDraft baseRefName headRefOid headRefName mergeable mergeStateStatus
+      commits(last: 1) {
+        nodes { commit { oid status { state } statusCheckRollup { state } } }
+      }
+    }
+  }
+}`;
+
+export type LoopPullAPI = API & {
+  confirmNoChecks?: (base: string, branch: string) => Promise<boolean>;
+};
+
+// This is a capability for one artifact of a selected Loop workspace. It
+// cannot register a batch target, change refs, or write to another PR.
+export function loopPullAPI(repo: string, pr: number, sha: string, request = fetch): LoopPullAPI {
+  if (
+    !/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo) ||
+    !Number.isSafeInteger(pr) ||
+    pr < 1 ||
+    !/^[a-f0-9]{40}$/.test(sha)
+  )
+    throw Error("Invalid Loop PR");
+  const api = repository(repo, request);
+  const pull = "pulls/" + pr;
+  const reads = new Set([
+    pull,
+    "branches/develop",
+    "issues/" + pr + "/comments?per_page=100",
+    pull + "/reviews?per_page=100",
+    pull + "/comments?per_page=100",
+    "actions/workflows?per_page=100",
+    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    "commits/" + sha + "/check-runs?per_page=100",
+    "commits/" + sha + "/statuses?per_page=100",
+  ]);
+  const scoped: LoopPullAPI = async (path, method = "GET") => {
+    if (
+      method === "GET" &&
+      (reads.has(path) ||
+        routineRead(path) ||
+        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path) ||
+        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
+        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
+        /^actions\/runs\/[1-9]\d*\/jobs\?per_page=100$/.test(path))
+    )
+      return api(path);
+    if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
+      return api(path, method, { sha, merge_method: "merge" });
+    if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });
+    throw Error("Invalid Loop operation");
+  };
+  scoped.confirmNoChecks = async (base, branch) => {
+    const token = process.env.GITHUB_TOKEN;
+    if (!token || githubRetryAt()) return false;
+    const res = await request("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ query: loopChecks, variables: { repo: slug(repo), pr } }),
+      redirect: "error",
+      signal: AbortSignal.timeout(30000),
+    });
+    apiQuotas.observe("GitHub GraphQL", res);
+    if (!res.ok) return false;
+    const json = await res.json();
+    const project = json?.data?.repository;
+    const p = project?.pullRequest;
+    const nodes = p?.commits?.nodes;
+    const commit = nodes?.[0]?.commit;
+    return (
+      (json?.errors === undefined || (Array.isArray(json.errors) && !json.errors.length)) &&
+      project?.nameWithOwner === fullName(repo) &&
+      project.ref?.target?.oid === base &&
+      p?.number === pr &&
+      p.state === "OPEN" &&
+      p.isDraft === false &&
+      p.baseRefName === "develop" &&
+      p.headRefName === branch &&
+      p.headRefOid === sha &&
+      p.mergeable === "MERGEABLE" &&
+      p.mergeStateStatus === "CLEAN" &&
+      Array.isArray(nodes) &&
+      nodes.length === 1 &&
+      commit?.oid === sha &&
+      commit.status === null &&
+      commit.statusCheckRollup === null
+    );
+  };
+  return scoped;
 }

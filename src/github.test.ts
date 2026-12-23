@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { GitHubError, github, githubCli, isGitHubRefusal } from "./github";
+import { GitHubError, github, githubCli, isGitHubRefusal, loopPullAPI } from "./github";
 import { ownRepo } from "./loop-api";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -231,4 +231,31 @@ test("githubCli bounds the stdout read when a child inherits the pipe after gh e
   await expect(githubCli("spoty-stats", 100)("pulls?state=open")).rejects.toThrow(
     "GET pulls gh api killed or timed out",
   );
+});
+
+test("Loop write capability pins the artifact and forbids ref, release and unrelated PR writes", async () => {
+  process.env.GITHUB_TOKEN = "test-only";
+  const calls: string[] = [];
+  const request = (async (url: string, init: RequestInit) => {
+    calls.push([init.method, new URL(url).pathname, init.body].join(" "));
+    return Response.json({});
+  }) as typeof fetch;
+  const sha = "a".repeat(40);
+  const api = loopPullAPI("imported", 8, sha, request);
+  await api("pulls/8/merge", "PUT", { sha: "wrong" });
+  await api("pulls/8", "PATCH", { base: "main" });
+  for (const [path, method] of [
+    ["pulls/7/merge", "PUT"],
+    ["git/refs/heads/main", "PATCH"],
+    ["releases", "POST"],
+    ["pulls/8/merge", "POST"],
+    ["contents/.env", "GET"],
+  ])
+    await expect(api(path, method)).rejects.toThrow();
+  await expect(loopPullAPI(ownRepo, 8, sha, request)("pulls/8/merge", "PUT")).rejects.toThrow();
+  expect(calls).toEqual([
+    "PUT /repos/franprince/imported/pulls/8/merge " +
+      JSON.stringify({ sha, merge_method: "merge" }),
+    'PATCH /repos/franprince/imported/pulls/8 {"state":"closed"}',
+  ]);
 });

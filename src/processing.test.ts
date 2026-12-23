@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
-import { ownRepo } from "./loop-api";
+import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
@@ -327,6 +327,86 @@ test("private snapshot explains the current revision separately from GitHub stat
   expect(status(279)?.status).not.toBe("active");
 });
 
+test("exhausted Loop credit keeps pending reviews out of En curso even with free batch slots", async () => {
+  const { panel, worker, pr, sync, status, save } = fixture();
+  const app = "sample-app";
+  const projects = [app, ownRepo, repo];
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  const numbers = (r: string) =>
+    r === app ? Array.from({ length: 27 }, (_, i) => i + 1) : r === ownRepo ? [142] : [71, 72];
+  google.read = async (r) => ({
+    workspace: r,
+    goals: [],
+    solutions: [],
+    tasks: numbers(r).map((n) => ({
+      id: String(n),
+      pr: n,
+      state: "COMPLETED",
+      title: "Review",
+      updated: 1,
+      goals: [],
+      insights: [],
+    })),
+  });
+  const env = { OPENAI_API_KEY: "test" };
+  const loops = new Loops(worker.q.db, projects, google, () => false, panel.metrics, 2, undefined, {
+    repos: projects,
+    env,
+    cycle: { google, env, batches: [repo] },
+  });
+  panel.loops = loops;
+  for (const r of projects)
+    await sync(
+      numbers(r).map((n) => pr(n)),
+      r,
+    );
+  worker.q.db.run(
+    "UPDATE metrics SET data=json_set(data,'$.codexReview','COMMENTED') WHERE repo=?",
+    [ownRepo],
+  );
+  const started = Date.now() - 3_600_000;
+  worker.q.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
+    repo,
+    "scope",
+    started,
+  ]);
+  loops.saveLimit(5, 0, 1);
+  await loops.tick();
+  const counts = () => panel.listPRs(new URLSearchParams("processing=active")).processingCounts;
+  expect(counts()).toMatchObject({ active: 0, blocked: 30, eligible: 0 });
+  for (const [r, n] of [
+    [app, 27],
+    [ownRepo, 142],
+    [repo, 71],
+  ] as const) {
+    const value = status(n, r);
+    expect(value?.status).toBe("blocked");
+    expect(value?.reason).toMatch(/Cupo de modelos.*ART/);
+    expect(value?.until).toBe(started + 86_400_000);
+  }
+  save(72, "checking");
+  expect(status(72)?.status).toBe("active");
+  expect(status(72)?.reason).toContain("CI");
+  loops.saveLimit(5, 1, 0);
+  expect(status(1, app)?.reason).toContain("cero");
+  expect(status(1, app)?.until).toBeUndefined();
+  Object.assign(env, {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_sample",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  loops.saveLimit(5, 2, 1);
+  expect(status(27, app)?.status).toBe("eligible");
+  expect(status(27, app)?.reason).toContain("rutina de Claude");
+  worker.q.db.run("UPDATE loop_model_calls SET started=0");
+  loops.saveLimit(5, 3, 1);
+  expect(status(71)?.status).toBe("eligible");
+  expect(status(1, app)?.reason).not.toContain("Cupo de modelos");
+});
+
 test("the Manual filter excludes an automated orchestrator Loop PR waiting for review", async () => {
   const { panel, worker, pr, sync, status } = fixture();
   const task = {
@@ -414,10 +494,9 @@ test("the Manual filter excludes an automated orchestrator Loop PR waiting for r
         "action=save&revision=0&limit=6&loopLimit=5&loopRevision=0&loopMode.stitch-orchestrator=manual",
       ),
     ),
-  ).toBe("save");
-  expect(status(95, ownRepo)?.status).toBe("manual");
-  expect(manual().total).toBe(5);
-  loops.saveLimit(5, 1, []);
+  ).toBe("invalid");
+  expect(status(95, ownRepo)?.status).toBe("active");
+  expect(manual().total).toBe(4);
   panel.metrics.recordSync(ownRepo, "error");
   expect(loops.automaticPRs(ownRepo).size).toBe(0);
   expect(status(95, ownRepo)?.status).toBe("blocked");
@@ -1117,4 +1196,139 @@ test("Loop review sweeps rotate through live heads and ignore repeated worker wa
   await panel.advanceLoopPRs(now + 60_000);
   expect(checked).toHaveLength(6);
   expect(new Set(checked.slice(0, 5))).toEqual(new Set(nums));
+});
+
+test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility expires without masking GraphQL exclusions", async () => {
+  const { panel, worker, pr, sync, row, status } = fixture();
+  const db = worker.q.db;
+  const old = Date.now() - 600_000;
+  const fresh = Date.now() - 10_000;
+  const saveDecision = (
+    num: number,
+    verdict: string,
+    updated = old,
+    model = "Astra",
+    reason = "verdict " + num,
+  ) => {
+    const id = "scope-" + num;
+    db.run("INSERT INTO astra_scope VALUES(?,?,?,?)", [id, verdict, updated, "a".repeat(64)]);
+    db.run("INSERT INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+      id,
+      repo,
+      num,
+      sha(num),
+      sha(999),
+      updated,
+      model,
+      reason,
+    ]);
+  };
+  const saveExpiredEligibility = (num: number) => {
+    db.run("INSERT INTO pr_eligibility VALUES(?,?,?,?,?)", [
+      repo,
+      num,
+      sha(num),
+      JSON.stringify({ status: "eligible", source: "worker" }),
+      old,
+    ]);
+  };
+
+  saveDecision(101, "manual", old, "Fable", "Altera autorización");
+  saveDecision(102, "error", old, "Astra", "Provider 500");
+  saveDecision(103, "sent", old, "Astra", "Timed out");
+  saveDecision(104, "sent", fresh, "Astra", "Still running");
+  saveDecision(105, "backoff", old, "Astra", "429");
+  saveDecision(106, "unconfirmed", old, "Astra", "Unconfirmed");
+  saveDecision(107, "uncertain", old, "Astra", "Uncertain");
+  saveDecision(108, "allow", old, "Astra", "Safe change");
+  saveDecision(109, "allow", old, "Astra", "Safe change");
+  saveDecision(110, "allow", old, "Astra", "Safe change");
+  saveDecision(111, "allow", old, "Astra", "Safe change");
+  for (const num of [101, 102, 103, 105, 106, 107, 108]) saveExpiredEligibility(num);
+
+  await sync([
+    pr(101),
+    pr(102),
+    pr(103),
+    pr(104),
+    pr(105),
+    pr(106),
+    pr(107),
+    pr(108),
+    // Permanent GraphQL exclusions with a persisted allow receipt must remain excluded.
+    pr(109, "web/.env"),
+    pr(110, "src/demo.ts", { additions: 5000, deletions: 0 }),
+    pr(111, "src/demo.ts", {
+      files: { totalCount: 1, nodes: [{ path: "src/demo.ts", changeType: "RENAMED" }] },
+    }),
+  ]);
+
+  expect(row(101).eligibility).toEqual({
+    status: "excluded",
+    source: "worker",
+    reasons: ["astra-manual"],
+    astraReason: "Altera autorización",
+    astraModel: "Fable",
+  });
+  expect(status(101)).toEqual({
+    status: "manual",
+    reason: "Fable solicitó revisión manual: Altera autorización",
+  });
+
+  for (const num of [102, 103]) {
+    expect(row(num).eligibility).toEqual({
+      status: "excluded",
+      source: "worker",
+      reasons: ["astra-error"],
+    });
+    expect(status(num)?.status).toBe("blocked");
+    expect(status(num)?.reason).toContain("error del proveedor");
+  }
+
+  // Fresh sent row is not converted to astra-error.
+  expect(row(104).eligibility).toMatchObject({ status: "eligible", source: "preliminary" });
+  expect(status(104)?.status).toBe("eligible");
+
+  expect(row(105).eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-backoff",
+  });
+  expect(row(106).eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-unavailable",
+  });
+  expect(row(107).eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-unavailable",
+  });
+  expect(row(108).eligibility).toEqual({ status: "eligible", source: "worker" });
+  expect(status(108)?.status).toBe("eligible");
+
+  // Permanent GraphQL exclusions remain excluded despite allow verdicts.
+  expect(row(109).eligibility).toMatchObject({
+    status: "excluded",
+    source: "preliminary",
+    reasons: ["restricted-paths"],
+  });
+  expect(status(109)?.status).toBe("manual");
+  expect(row(110).eligibility).toMatchObject({
+    status: "excluded",
+    source: "preliminary",
+    reasons: ["too-many-lines"],
+  });
+  expect(status(110)?.status).toBe("blocked");
+  expect(row(111).eligibility).toMatchObject({
+    status: "excluded",
+    source: "preliminary",
+    reasons: ["renamed-files"],
+  });
+  expect(status(111)?.status).toBe("manual");
+
+  // turns() excludes manual (101), error (102), timed-out sent (103), and GraphQL exclusions (109-111).
+  // Eligible rows: 104, 105, 106, 107, 108 -> 5.
+  const turn = panel.snapshot("csrf").turns.find((t) => t.repo === repo);
+  expect(turn?.eligible).toBe(5);
 });

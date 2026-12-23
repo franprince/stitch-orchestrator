@@ -1,10 +1,12 @@
-# Handoff · 20 de diciembre de 2026
+# Handoff · 22 de diciembre de 2026
 
 ## Automatización de Loops
 
-La sección [Inicio automático de Loops](README.md#inicio-automático-de-loops) actualiza las notas históricas sobre selección de sugerencias y merge manual. Al desplegar, también se procesan tareas ya completadas que enlazan a PRs abiertos de `stitch-orchestrator`. La opción **Manual** por proyecto permite detener las nuevas acciones de Loops. El propio orquestador sigue fuera de las listas de lotes y releases. No se cambia el despliegue de Dokploy.
+La [guía de operación](README.md#inicio-automático-de-loops) y la [especificación](specs/2026-12-22-loops-to-great/spec.md) describen el ciclo hasta Great. La primera ejecución elimina las exclusiones Manual y conserva las pausas. Las apps importadas con acceso a GitHub y base `develop` pueden integrar PRs verificados de Loop.
 
-Para verificar las decisiones, el aprendizaje y los controles de integración sin consumir sesiones ni enviar cambios, ejecutá `bun --no-env-file test src/loops.test.ts src/processing.test.ts src/block-resolution.test.ts src/cloud-review.test.ts src/orchestrator-reviews.test.ts`.
+Antes del despliegue manual desde `develop`, conservá una copia del volumen SQLite. Comprobá los permisos de cada workspace y de GitHub. En el panel revisá las pausas, el cupo compartido, la antigüedad de las lecturas y los motivos de espera. Un envío sin confirmar requiere comprobar el estado remoto antes de repetir una acción. Para revertir, pausá el worker antes de volver a la imagen anterior. Conservá los recibos de operaciones ya enviadas.
+
+La prueba local con `bun --no-env-file test src/loop-cycle.test.ts src/loops.test.ts src/loop-apps.test.ts src/api-quotas.test.ts` usa SQLite aislado y respuestas simuladas.
 
 ## Imágenes GHCR con atestación para Dokploy · 18 de diciembre
 

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
 import { Dashboard } from "./dashboard";
 import {
@@ -196,6 +197,33 @@ test("EXPLAIN QUERY PLAN confirms SQLite uses indexes for all targeted queries",
   );
   expect(closedKeyPlan.join(" ")).not.toContain("SCAN metrics");
   expect(closedKeyPlan.join(" ")).not.toContain("TEMP B-TREE");
+
+  const astraBatchPlan = explain(
+    q.db,
+    `WITH targets(repo, num, head) AS (VALUES (?,?,?), (?,?,?))
+     SELECT d.repo, d.num, d.head, d.started, d.rowid AS row_id,
+       CASE WHEN s.verdict='sent' THEN 'error' ELSE s.verdict END AS verdict,
+       d.base, d.model, d.reason, s.updated
+     FROM targets t
+     JOIN astra_scope_details d ON d.repo=t.repo AND d.num=t.num AND d.head=t.head
+     JOIN astra_scope s ON s.id=d.id
+     WHERE s.verdict!='sent' OR s.updated<=?`,
+    "nihongo-renshuu",
+    1,
+    "a".repeat(40),
+    "spoty-stats",
+    2,
+    "b".repeat(40),
+    Date.now() - 5 * 60_000,
+  );
+  expect(astraBatchPlan.join(" ")).toContain(
+    "SEARCH d USING INDEX astra_decision_pr (repo=? AND num=? AND head=?)",
+  );
+  expect(astraBatchPlan.join(" ")).toContain(
+    "SEARCH s USING INDEX sqlite_autoindex_astra_scope_1 (id=?)",
+  );
+  expect(astraBatchPlan.join(" ")).not.toContain("SCAN d");
+  expect(astraBatchPlan.join(" ")).not.toContain("TEMP B-TREE");
 });
 
 test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", () => {
@@ -488,6 +516,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     repos: enabledRepos,
     publish: ["nihongo-renshuu"],
     releases: baselineReleases,
+    apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
     csrf: "csrf-token",
   };

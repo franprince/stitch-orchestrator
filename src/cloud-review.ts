@@ -18,8 +18,8 @@ type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
 type Prefetch = {
   source?: Source;
   feedback?: Feedback;
-  reply?: Awaited<ReturnType<typeof result>>;
-  validatingReply?: Awaited<ReturnType<typeof result>>;
+  reply?: Awaited<ReturnType<typeof routineResult>>;
+  validatingReply?: Awaited<ReturnType<typeof routineResult>>;
 };
 type Job = CloudPlan & {
   retryAt?: number;
@@ -96,7 +96,12 @@ async function fire(ctx: Context, b: CloudBatch, job: Job, validation: boolean):
   return { id, session, started };
 }
 
-async function result(api: API, b: CloudBatch, job: Job, task: Task) {
+export async function routineResult(
+  api: API,
+  b: Pick<Batch, "base_sha">,
+  job: Pick<Job, "pr" | "head_sha">,
+  task: Task,
+) {
   const branch = "claude/review-" + task.id;
   const refs = await api("git/matching-refs/heads/" + branch);
   if (!Array.isArray(refs)) throw Error("Respuesta de GitHub inválida");
@@ -154,14 +159,14 @@ async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefe
       return { source: await fromGitHub(ctx.api, b.repo, b.base_sha, item) };
     }
     if (job.task) {
-      const reply = await result(ctx.api, b, job, job.task);
+      const reply = await routineResult(ctx.api, b, job, job.task);
       if (!reply) return { reply };
       return { reply };
     }
     return {};
   }
   if (job.validating) {
-    return { validatingReply: await result(ctx.api, b, job, job.validating) };
+    return { validatingReply: await routineResult(ctx.api, b, job, job.validating) };
   }
   return {};
 }
@@ -229,7 +234,8 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
         });
         return;
       }
-      const reply = pre && "reply" in pre ? pre.reply : await result(ctx.api, b, job, job.task);
+      const reply =
+        pre && "reply" in pre ? pre.reply : await routineResult(ctx.api, b, job, job.task);
       if (!reply) return;
       job.primary = {
         model: job.reviewer,
@@ -271,7 +277,7 @@ async function advanceJob(ctx: Context, b: CloudBatch, job: Job, pre?: Prefetch)
     const reply =
       pre && "validatingReply" in pre
         ? pre.validatingReply
-        : await result(ctx.api, b, job, job.validating);
+        : await routineResult(ctx.api, b, job, job.validating);
     if (!reply) return;
     validation = {
       model: "opus",

@@ -1,0 +1,67 @@
+# Run Stitch Loops until Great
+
+Status — Done
+
+Fran requested automatic operation across projects, model decisions on suggestions and finished tasks, repairs with fresh review, cancellation of obsolete work, synchronization with Stitch and another run of each drained goal until Stitch reports Great. The request covers design and implementation. Live deployment and changes to repository permissions are separate operations.
+
+## Problem and inputs
+
+The import catalog and automatic dispatcher use different project lists. A project may appear manual with no switch. A slow project can monopolize dispatch, a temporary refusal can become permanent, and a model can be charged for stale work. The existing poller only starts suggestions. A completed Google task can still have an unmerged PR, and the end of the task list does not tell us whether a goal succeeded.
+
+Inputs include the selected workspace, repository and develop branch, the goal's health and generation, active insights, alternatives, tasks and artifacts, current GitHub changes, reviews and CI, pauses, limits and durable receipts. Outputs include verified Google requests, model verdicts, review and repair work, merges to develop, feedback and per-goal progress.
+
+## Acceptance
+
+1. An imported or configured project enters the loop automatically, including on restart. Show a reason for waits. Retire Manual mode and its persisted exclusions. Only an operator pause or exhaustion of credit suspends automation. Preserve explicit pauses, quota limits, branch validation and fresh repository evidence. An unsafe action waits for new evidence without stopping other work. Do not expand release rights.
+2. Decide start, discard or wait with a model for each actionable set of alternatives. Verify currency before spending and again before acting. Exclude unavailable options and duplicates. Use a shared dashboard-adjustable budget of 48 automatic model requests per rolling 24 hours, counting selection, review, escalation and uncertain sends, cool down after unproductive runs, expose usage and reuse decisions only for matching evidence. Isolate project failures and rotate scarce slots.
+3. A submitted task occupies capacity until reconciled. Request missing proposals. Confirm actionable state with Stitch and keep uncertain writes reserved across restarts. A confirmed rate limit allows delayed revalidation.
+4. Review a finished task against the current change and base. All selected projects may merge a verified Loop PR to develop after model approval. Enforce configured CI. If the project demonstrably has no CI, permit a reviewed merge. Missing runs for configured workflows, inaccessible checks, failing checks and skipped checks do not qualify for the exception. A fixable rejection goes back for a targeted repair and a new review. A changed revision, uncertain approval or skipped check cannot inherit approval.
+5. If current evidence shows a task lost its value, stop local work, request a stop for the exact obsolete task, preserve its history, flag unconfirmed stops, archive finished obsolete tasks, close only the verified associated unmerged PR and dismiss the corresponding insight in Stitch. Resolve integrated insights. Confirm remote state and surface incomplete synchronization. Never infer cancellation from a local status or delete unrelated work.
+6. Requeue only the specific drained goal. Include unfinished assessments, task orders, repairs, PRs and unsynchronized results in the drain test. Suppress concurrent generations, duplicates, uncontrolled retries, blocked goals and new work after Great. Treat only a numeric +3 as Great. Finish existing work at +3 and resume on a lower score. An empty list alone is never success.
+7. Demonstrate mixed projects, quota exhaustion, a restart mid-cycle, failure recovery, obsolete work, changed commits, synchronized merge and a repeat generation stopping at Great using offline clients. Run repository quality gates without production credentials.
+
+8. Show observed provider quotas and remaining units separately from the shared model budget, task capacity and batch sessions. Identify unavailable readings and never send paid probes. Fran added this requirement during implementation.
+
+## Evidence
+
+- The [Google v2alpha discovery document](https://jules.googleapis.com/$discovery/rest?version=v2alpha) reviewed on 2026-12-22 reports goal health from −3 to +3. It names +3 “Very healthy”. The UI wording “Great” needs a mapping. Unset means unassessed. Goal states include ANALYZING and CREATING_ASSETS. The API can generate insights for named goals, report the last execution and generate assessments for named insights.
+- The same contract exposes dismissal and resolution with etags. Task state is output-only. A task can receive a message, be archived or be deleted. Deletion has no documented guarantee of stopping execution.
+- [How loops run](https://stitch.google.com/loop/docs/how-goals-run) describes independent scheduled runs. [Run tasks](https://stitch.google.com/loop/docs/run-tasks) describes follow-up commits, messages and automatic CI fixes. A task can also produce a completion message without a PR.
+- Before changes, offline tests reproduced an ignored import, a rejected settings change, two starts for the first project while others waited, a billed request for a stale option and a 429 that became a permanent manual start. The public health endpoint measures the worker tick. It does not certify Loop progress or disclose historical spending.
+
+## Boundaries and uncertainties
+
+Use Google's documented v2alpha operations. Distinguish remote cancellation from archival or dismissal. Do not fabricate completion, bypass an operator hold, merge without permission or change production deployment policy. A project with missing access or an unverifiable check must identify the missing prerequisite while independent work continues.
+
+## Spec refinement
+
+Status: completed
+
+Settled in round 1 — All selected projects may integrate reviewed Loop changes, even in the verified absence of CI. Apply a shared rolling budget and cooldown. Preserve task history and report unconfirmed stops.
+
+Settled in round 2 — Remove Manual mode. Preserve explicit pauses and stop new spending at the credit limit. Great is +3. Finish existing work and resume if the score drops. Default to 48 automatic model requests per rolling 24 hours.
+
+Fran confirmed the revised spec for implementation. Native Stitch runs, batch session quotas and model API calls are different units. The request budget counts direct model calls. The dashboard must distinguish them. The worker will not change Google’s own schedule. A stop request is not proof of termination.
+
+## Follow-up on 2026-12-23
+
+Fran approved extending the PR review stage to use subscription routines, preserving the API cap and avoiding repeated assessments. The worker had zero active batches while 28 PRs appeared active. All 28 needed a Loop review and the rolling API budget included historical usage. The review stage must distinguish an available Claude subscription from a paid inference key.
+
+9. For each configured project, send a scoped Claude routine the exact repository, PR, head, develop commit, review role and limited task context. Keep the existing four Opus integrations usable. Support dedicated routines for imported projects and the orchestrator. Only an independently correlated result may be used. A trigger response alone never authorizes a write.
+10. Persist the review claim before dispatch. Resume pending work before starting competing reviews. Reuse a verified opinion only for unchanged evidence. Changed commits or material findings need fresh review. Preserve scope restrictions, distinct Codex requirements, CI, pauses and release boundaries.
+11. Allow unlimited daily subscription sessions with operator pauses and concurrency intact. Enforce the rolling limit on every direct model call, including fallback and conflict fixes. Do not allow extra calls beyond the limit. Show a queued routine, an active session and an exhausted API budget distinctly.
+12. Verify offline first. Fran authorized updating the four existing Opus routines, adding the two missing review routines, configuring their triggers in Dokploy, shipping through a checked PR and deploying manually. Never store credentials in the repository.
+
+13. During rollout GitHub returned older develop snapshots for 29 of 30 open Bookmark Save PRs. An old snapshot may proceed only when GitHub proves it is an ancestor of the live target. Review against the exact live develop SHA, keep the full concurrent patch check, and revalidate both the current tip and the PR before any write. Divergence, missing evidence and stale CI stay blocked.
+
+14. A verified wait must not consume another subscription session after an unrelated target change. Recheck the task, PR head, proposal, concurrent changes and findings. A hold can only block work. Never reuse approval, scope permission or a repair instruction across bases.
+
+15. A repaired private import reached approval but GitHub denied both REST check reads. Keep the current token and preserve CI verification. Only an import with no declared workflow, an empty Actions catalog and no runs may use an independent GitHub PR summary to prove the absence of checks and statuses. Require the same repository, open PR, head, branch and live develop, a clean merge state and an error-free response. Keep ambiguous evidence blocked and visible without repeating a paid review.
+
+## Autonomous PR decisions
+
+Fran requested unattended decisions, fixes and closure for the configured routines and their existing PRs. The subscription budget and the checked deployment process remain in force.
+
+16. A verified full routine review must decide whether to advance a useful change, request a concrete repair in the original Stitch task or discard an obsolete, duplicate or demonstrably nonviable proposal. A lack of configured CI or an old visual report alone does not establish a defect. An inconclusive check, prompt, timeout or stale result cannot authorize a merge or closure. Only the orchestrator acts on the source PR.
+17. Revisit a previously verified wait once under the new contract. Keep completed approvals, repairs and live dispatches pinned to their evidence. Allow an autonomous decision on idle machine holds without overriding operator pauses, active integrations, ambiguous writes or required CI. Protected changes must be reduced to a safe proposal or declined. Preserve the owner, repository, task, revision and branch checks before acting.
+18. Deploy the change after testing and check the installed routine instructions, provider accounting and actual decisions. Do not change account permissions or enable parallel repair agents.

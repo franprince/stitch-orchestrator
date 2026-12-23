@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { apiQuotas } from "./api-quotas";
 import { slug } from "./queue";
 import type { Batch } from "./worker";
 
@@ -39,6 +40,7 @@ export async function postStitchContext(
       ...context,
     }),
   });
+  apiQuotas.observe("Stitch", res);
   const state = res.ok ? "sent" : [401, 403, 429].includes(res.status) ? "retry" : "unknown";
   return { state, status: res.status };
 }
@@ -163,6 +165,7 @@ async function fetchWorkspaceTasks(
       redirect: "error",
       signal: AbortSignal.timeout(15000),
     });
+    apiQuotas.observe("Stitch", res);
     if (!res.ok) throw Error("Stitch tasks " + res.status);
     const data = await res.json();
     for (const t of data.tasks || []) {

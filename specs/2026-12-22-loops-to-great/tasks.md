@@ -1,0 +1,31 @@
+# Loops to Great
+
+- [x] Reproduce pickup failures and inspect Google and GitHub contracts.
+- [x] Confirm the revised acceptance criteria and review the implementation plan.
+- [x] Implement automatic admission, fair scheduling and shared rolling credits.
+- [x] Implement the v2alpha operations and durable per-goal reconciliation.
+- [x] Integrate review, repair, discard and verified merge paths.
+- [x] Expose goal progress, prerequisites, model spending, provider limits and remaining quota.
+- [x] Verify lifecycle simulations, restarts and repository checks. Document rollout boundaries.
+
+## Subscription reviews
+
+- [x] Trace the 28 waiting PRs and reproduce the counter mismatch offline.
+- [x] Separate Claude trigger calls from paid inference and enforce API limits.
+- [x] Verify durable claims, review reuse, refusals, changed evidence and independent gates.
+- [x] Update the routine protocol, dashboard guidance and operator instructions.
+- [x] Run the repository checks before publishing the worker PR.
+- [x] Verify remote checks and merge the reviewed change before the manual rollout.
+- [x] Verify the two new routines and four extended routines, update the Stitch models, and verify the saved Dokploy settings.
+- [x] Verify worker health and real progress after deployment. The first release confirmed a repair request and a scope handoff with no direct model calls.
+- [x] Prove older GitHub PR snapshots are ancestors before using live develop for assessment. Verify a dry run against current PR metadata and diffs for the affected imported app.
+- [x] Confirm live dispatch after the follow-up release. Bookmark Save #52 returned a verified repair and Stitch acknowledged the request.
+- [x] Reuse verified holds after unrelated target changes without carrying approvals across bases.
+- [x] Verify an approved repair and isolate the denied GitHub REST reads for the private import.
+- [x] Test and implement equivalent negative checks using the existing GitHub PR reader, then run repository verification.
+
+## Autonomous PR decisions
+
+- [x] Compare the live prompt, Claude behavior controls, worker verdicts and PR holds.
+- [x] Implement restricted decisions, a one-time transition for old waits and autonomous handling of idle reviews.
+- [x] Verify the decision matrix and repository gates and synchronize the production routine prompts.

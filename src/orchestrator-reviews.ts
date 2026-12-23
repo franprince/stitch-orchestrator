@@ -12,7 +12,10 @@ import {
 } from "./github";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { ownRepo } from "./loop-api";
+import { loopBudget } from "./loop-budget";
+import { LoopEffects } from "./loop-effects";
 import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
+import { routineReview, usesReviewRoutine } from "./loop-routine";
 import type { Row } from "./metrics";
 import { ModelHTTPError } from "./openai-responses";
 import { onlyBrowserGlobals, orchestratorCI } from "./orchestrator-ci";
@@ -298,9 +301,10 @@ export class OrchestratorReviews {
     }
   }
 
-  async advance(row: Row, authorized: () => boolean, scope: Worker["loopScope"]) {
+  async advance(row: Row, authorized: (base?: string) => boolean, scope: Worker["loopScope"]) {
     const { num, sha } = row;
-    const current = () => !this.paused() && authorized();
+    let checkedBase: string | undefined;
+    const current = () => !this.paused() && authorized(checkedBase);
     if (!loopCandidate(row) || !current()) return "skipped";
     const action = this.action(row);
     if (action?.status === "unknown" || row.codexReview === "RUNNING") return "waiting";
@@ -314,6 +318,7 @@ export class OrchestratorReviews {
       return "blocked";
     const pr = await api("pulls/" + num);
     const base = (await api("branches/develop")).commit.sha;
+    checkedBase = base;
     if (
       !oid.test(base) ||
       !oid.test(pr.base?.sha) ||
@@ -341,7 +346,36 @@ export class OrchestratorReviews {
       )
         return "waiting";
       if (!existing) {
+        if (usesReviewRoutine(ownRepo, this.env)) {
+          const { sha256 } = prepareReview(await fromGitHub(api, ownRepo, base, source.item));
+          if (!current()) return "stale";
+          const { vote } = await routineReview(
+            new LoopEffects(this.db),
+            api,
+            this.env,
+            this.request,
+            {
+              purpose: "opinion",
+              repo: ownRepo,
+              item: source.item,
+              base,
+              evidence: sha256 + feedback.digest,
+            },
+          );
+          if (!vote) return "waiting";
+          if (!current()) return "stale";
+          this.db.run("INSERT OR IGNORE INTO orchestrator_opinions VALUES(?,?,?,?,?,?)", [
+            num,
+            sha,
+            base,
+            feedback.digest,
+            "Claude · rutina",
+            vote.verdict === "approve" ? "ok" : "uncertain",
+          ]);
+          return "evaluated";
+        }
         if (!loopModelAvailable(ownRepo, this.env)) return "unconfigured";
+        if (!loopBudget(this.db).usage().remaining) return "backoff";
         const { evidence } = prepareReview(await fromGitHub(api, ownRepo, base, source.item));
         if (!current()) return "stale";
         if (
@@ -356,13 +390,19 @@ export class OrchestratorReviews {
           return "waiting";
         let reply: Awaited<ReturnType<typeof loopOpinion>>;
         try {
-          reply = await loopOpinion(ownRepo, this.env, this.request, true, {
-            instructions: primaryInstructions,
-            input: evidence,
-            schemaName: "pr_review",
-            schema: reviewSchema,
-            maxOutputTokens: 8192,
-          });
+          reply = await loopOpinion(
+            ownRepo,
+            this.env,
+            loopBudget(this.db).meter(this.request, ownRepo, "escalation"),
+            true,
+            {
+              instructions: primaryInstructions,
+              input: evidence,
+              schemaName: "pr_review",
+              schema: reviewSchema,
+              maxOutputTokens: 8192,
+            },
+          );
         } catch (error) {
           if (!(error instanceof ModelHTTPError && error.status === 429)) throw error;
           this.db.run(

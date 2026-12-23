@@ -3,6 +3,7 @@ import { reviewAstra } from "./astra-review";
 import { AstraScope, type ScopeFinding, type ScopeResult } from "./astra-scope";
 import {
   approvedOriginalCI,
+  autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
   groupableRecovery,
@@ -52,6 +53,7 @@ import { type EligibilityStatus, numericExample, sensitivePatch } from "./eligib
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
 import { integrationBody, noteInstruction, type Proposal } from "./integration-notes";
+import { loopBudget } from "./loop-budget";
 import { singlePRWorkflow } from "./onboard";
 import {
   checkOriginal,
@@ -383,6 +385,7 @@ export class Worker {
   private running?: Promise<void>;
   private localReviews = new Map<string, Promise<void>>();
   onWake?: () => void;
+  loopAdmission?: (repo: Repo, num: number, sha: string, base: string) => boolean;
   loopTargets?: (repo: Repo, conflictRepair?: { num: number; sha: string }) => ReviewRequest[];
 
   async waitForLocalReviews(id?: string) {
@@ -466,6 +469,9 @@ export class Worker {
   private readonly astraScope: AstraScope;
   scopeDecision(repo: Repo, pr: number, head: string) {
     return this.astraScope.latest(repo, pr, head);
+  }
+  scopeDecisions(targets: readonly { repo: Repo; num: number; sha: string }[]) {
+    return this.astraScope.latestBatch(targets);
   }
   retryAstraScope(repo: Repo, pr: number, head: string) {
     if (!this.astraScope.retry(repo, pr, head)) return false;
@@ -580,7 +586,9 @@ export class Worker {
         !!this.loopTargets?.(repo).some((r) => r.num === item.pr && r.sha === item.head_sha),
     );
     this.selectors = new ReviewSelectors(q.db, env);
-    this.conflictModels = new ConflictModels(env, request);
+    this.conflictModels = new ConflictModels(env, request, (repo) =>
+      loopBudget(q.db).meter(request, repo, "repair"),
+    );
     this.requests = new ReviewRequests(q.db);
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.run(`
@@ -911,6 +919,48 @@ export class Worker {
     this.recordRecovery(b, rows, 0);
   }
 
+  currentLoopHold(b: Batch) {
+    return (
+      JSON.stringify(this.findById(b.id)) === JSON.stringify(b) &&
+      !this.hasNewerBatchForPRs(b) &&
+      !this.requests.pending(b.repo).some((x) => b.items.some((i) => i.pr === x.num))
+    );
+  }
+
+  // Release only the idle reservation seen by Loop. The ordinary planner
+  // still checks admission, scope, source CI and the live base before launch.
+  resumeLoop(b: Batch, num: number, sha: string) {
+    const repo = b.repo;
+    return this.q.db
+      .transaction(() => {
+        if (
+          this.controls.stopped(repo) ||
+          !autonomousHold(b, num) ||
+          !this.currentLoopHold(b) ||
+          this.listForRepos([repo]).some((x) =>
+            x.recovery?.some((r) => r.pr === num && r.loopHead === sha),
+          )
+        )
+          return false;
+        if (
+          !this.q.db.run(
+            "UPDATE jobs SET state='queued',session=NULL WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state IN ('queued','waiting','hold','observing')",
+            [repo, num, sha],
+          ).changes
+        )
+          return false;
+        this.setResolution(b, {
+          pr: num,
+          sha,
+          status: "skipped",
+          loopHead: sha,
+          reason: "Revisión de Loop aprobada. Vuelve a la cola de integración.",
+        });
+        return true;
+      })
+      .immediate();
+  }
+
   private reconcileConcurrency() {
     const raw = Number(this.env.RECONCILE_CONCURRENCY);
     return Number.isInteger(raw) && raw > 0 ? raw : inspectConcurrency;
@@ -1215,6 +1265,7 @@ export class Worker {
           const source = await inspectSource(api, r, j.num, j.sha);
           if ("reason" in source) return { j, source };
           const base = await scopeBase();
+          if (this.loopAdmission?.(r, j.num, j.sha, base) === false) return;
           if (!this.admitted(api, r, source.item, base)) {
             if (priority) return;
             const repair = await this.repairPlan(r, source.item, base);
@@ -1729,7 +1780,7 @@ export class Worker {
         if (
           !(await advanceCloud(b as CloudBatch, {
             api,
-            request: this.request,
+            request: loopBudget(this.q.db).meter(this.request, b.repo, "review"),
             env: this.env,
             beforeSend,
             stopped,
@@ -2204,6 +2255,13 @@ export class Worker {
 
   async launch({ astraBatch, resumeRepair, automaticReview, ...plan }: Plan, failedPR?: number) {
     if (this.controls.stopped(plan.repo)) return;
+    if (
+      !plan.manual &&
+      plan.items.some(
+        (i) => this.loopAdmission?.(plan.repo, i.pr, i.head_sha, plan.base_sha) === false,
+      )
+    )
+      return;
     if (plan.scopeRepair) {
       if (astraBatch !== undefined || failedPR || resumeRepair || plan.items.length !== 1) return;
       return this.launchScopeRepair(plan);
@@ -2406,7 +2464,7 @@ export class Worker {
       const { sha256, evidence } = prepareReview(source, b.attempt, b.selector);
       if (!(await ready())) throw Error("Review interrupted");
       const proposal = await reviewAstra(
-        this.request,
+        loopBudget(this.q.db).meter(this.request, b.repo, "repair"),
         astraKey(b.repo, this.env),
         evidence,
         item.paths,
@@ -3717,7 +3775,10 @@ export class Worker {
     );
     const errors: unknown[] = [];
     while (queue.length) {
-      const slots = Math.min(budget.remaining, budget.parallelBatches - budget.activeRepos.length);
+      const slots = Math.min(
+        budget.remaining ?? budget.parallelBatches,
+        budget.parallelBatches - budget.activeRepos.length,
+      );
       if (slots <= 0) break;
       const group = queue
         .splice(0, slots)
