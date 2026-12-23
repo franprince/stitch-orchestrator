@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI } from "./dependency-ci";
+import { commitLock, lockRepair } from "./dependency-lock";
 import {
   active,
   candidate,
@@ -30,6 +31,7 @@ export class Dependencies {
     private db: Database,
     private enabled: string[],
     private client: (repo: string) => API = dependencyAPI,
+    private commit = commitLock,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
@@ -190,6 +192,19 @@ export class Dependencies {
       return result.failed || Date.now() - receipt.created > 15 * minute
         ? stop()
         : this.save(x, "review");
+    if (vote.verdict === "repair" && vote.path === "bun.lock") {
+      const file = change.files.find((f) => f.filename === "bun.lock");
+      const lock = file && (await lockRepair(api, x, file));
+      if (lock) {
+        if (!(await fresh())) return stop();
+        const record = await this.effects.once(repo, "dependency-lock", key, "once", () =>
+          this.commit(x, lock),
+        );
+        return record.state === "sent" && Date.now() - record.created < 5 * minute
+          ? this.save(x, "repair")
+          : stop();
+      }
+    }
     if (vote.verdict === "repair") return repair("recreate");
     if (vote.verdict === "obsolete") {
       const live = await fresh();
