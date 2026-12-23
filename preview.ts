@@ -632,6 +632,17 @@ const server = Bun.serve({
               "La sesión cambió o el formulario quedó desactualizado. Volvé al panel e intentá de nuevo.",
               403,
             );
+      if (pathname === "/dashboard/release-settings") {
+        const repo = form.get("repo") ?? "";
+        const result =
+          repos.includes(repo) && form.get("confirm") === repo
+            ? panel.releases.policies.change(repo, form)
+            : "invalid";
+        return Response.json(
+          { result, snapshot: panel.snapshot(csrf) },
+          { status: result === "saved" ? 200 : result === "stale" ? 409 : 400 },
+        );
+      }
       if (pathname === "/dashboard/logout")
         return Response.redirect(origin + "/dashboard/signed-out", 303);
       if (pathname === "/dashboard/selector") {
@@ -755,7 +766,9 @@ const server = Bun.serve({
               { status: 409 },
             )
           : Response.redirect(origin + "/dashboard?worker=blocked", 303);
-      const ok = panel.releases.enqueue(repo, "demo-" + Date.now());
+      const ok = form.has("retry")
+        ? panel.releases.retry(repo, form.get("retry")!)
+        : panel.releases.enqueue(repo, "demo-" + Date.now());
       const result = ok ? "queued" : "busy";
       return wantsJson
         ? Response.json({ result, snapshot: panel.snapshot(csrf) })
