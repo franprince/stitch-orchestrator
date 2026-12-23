@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
+import { checks, workflows } from "./ci-config";
 import { type API, GitHubError } from "./github";
+import { requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { defaultPolicy, nightly } from "./release-policy";
 import { releaseBranch } from "./release-recovery";
@@ -101,7 +103,8 @@ const change = (sha: string, parent: string) => ({
   parents: [{ sha: parent }],
   commit: { message: "feat: " + sha.slice(0, 5) },
 });
-function fixture() {
+function fixture(repo = "nihongo-renshuu") {
+  const owner = { full_name: fullName(repo), private: true };
   const db = new Queue().db;
   const writes: string[] = [];
   const old = change(before, main);
@@ -120,11 +123,12 @@ function fixture() {
   };
   const run = {
     id: 32,
+    actor: { login: "franprince" },
     run_attempt: 1,
     head_repository: owner,
     head_sha: synced,
     head_branch: pr.head.ref,
-    path: ".github/workflows/ci.yml",
+    path: ".github/workflows/" + workflows[repo],
     event: "pull_request",
     created_at: new Date(start + 2 * minute).toISOString(),
     pull_requests: [
@@ -144,6 +148,7 @@ function fixture() {
     job: "success",
     behind: false,
     fastForward: false,
+    pc: false,
   };
   const api: API = async (path, method, body) => {
     const write = (v: unknown) => {
@@ -228,22 +233,21 @@ function fixture() {
     if (path.startsWith("actions/runs?")) return { workflow_runs: [run] };
     if (path.endsWith("jobs?per_page=100"))
       return {
-        total_count: 1,
-        jobs: [
-          {
-            id: 17,
-            run_id: run.id,
-            run_attempt: 1,
-            name: "Verify",
-            head_sha: run.head_sha,
-            conclusion: control.job,
-            steps: [],
-            labels: ["ubuntu-latest"],
-            runner_id: 0,
-            runner_name: "",
-            check_run_url: "https://api.github.com/repos/" + fullName(repo) + "/check-runs/17",
-          },
-        ],
+        total_count: checks[repo].length,
+        jobs: checks[repo].map((name, i) => ({
+          id: 17 + i,
+          run_id: run.id,
+          run_attempt: 1,
+          name,
+          head_sha: run.head_sha,
+          conclusion: control.job,
+          steps: control.pc ? [{ conclusion: "success" }] : [],
+          labels: [control.pc ? "stitch-pc-" + run.id : "ubuntu-latest"],
+          runner_id: control.pc ? 500 + i : 0,
+          runner_name: "",
+          check_run_url:
+            "https://api.github.com/repos/" + fullName(repo) + "/check-runs/" + (17 + i),
+        })),
       };
     throw Error("Unexpected " + path);
   };
@@ -259,8 +263,97 @@ function fixture() {
     r.enqueue(repo, "later", new Date(start + minute), onlyPR);
     await tick(1);
   };
-  return { r, control, pr, run, writes, api, tick, latest, stale };
+  return { db, r, control, pr, run, writes, api, tick, latest, stale };
 }
+
+const store = "asaichi-coffee";
+async function storeRelease() {
+  const s = fixture(store);
+  s.db.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+  await s.stale(353);
+  await s.tick(2);
+  await s.tick(3);
+  s.run.conclusion = "failure";
+  s.control.job = "failure";
+  return s;
+}
+
+test("a verified private release survives restarts and needs a newer PC run with all checks", async () => {
+  const s = await storeRelease();
+  await Promise.all([s.tick(4), s.tick(4)]);
+  await s.tick(5);
+  expect(s.latest().state).toBe("checking");
+  expect(requests(s.db, [store])).toEqual([]);
+  const queued = () => requests(s.db, [], [store]);
+  expect(queued()).toEqual([
+    {
+      repo: fullName(store),
+      pr: 353,
+      head: synced,
+      base: main,
+      releaseDevelop: dev,
+      branch: "release/original",
+      workflow: ".github/workflows/checks.yml",
+      jobs: checks[store],
+      run: 32,
+      attempt: 1,
+      checkIds: [17, 18, 19, 20],
+    },
+  ]);
+  s.run.id++;
+  s.run.status = "queued";
+  await s.tick(6);
+  expect(queued()).toHaveLength(1);
+  s.run.status = "completed";
+  s.run.conclusion = "success";
+  s.control.job = "success";
+  expect((await gate(s.latest(), s.api)).state).toBe("blocked");
+  s.control.pc = true;
+  s.run.run_attempt = 2;
+  expect((await gate(s.latest(), s.api)).state).toBe("blocked");
+  s.run.run_attempt = 1;
+  s.run.pull_requests[0].base.sha = before;
+  expect((await gate(s.latest(), s.api)).state).toBe("waiting");
+  s.run.pull_requests[0].base.sha = main;
+  await s.tick(7);
+  expect(s.latest().reason?.code).toBe("prepared");
+  expect(queued()).toEqual([]);
+  expect(s.writes).not.toContain("pulls/353/merge");
+});
+
+test("release fallback respects pauses, actual job failures and candidate identity", async () => {
+  for (const scenario of [
+    "public",
+    "edited",
+    "review",
+    "runner",
+    "another actor",
+    "pause",
+    "second failure",
+  ]) {
+    const s = await storeRelease();
+    if (scenario === "public") s.run.head_repository.private = false;
+    if (scenario === "edited") s.pr.body += "extra";
+    if (scenario === "review") s.control.requested = true;
+    if (scenario === "runner") s.control.pc = true;
+    if (scenario === "another actor") s.run.actor.login = "other";
+    await s.tick(4);
+    if (scenario === "pause")
+      s.r.controls.change(
+        new URLSearchParams({ action: "stop", scope: store, revision: "0" }),
+        [store],
+        [store],
+        start + 5 * minute,
+      );
+    if (scenario === "second failure") {
+      s.run.id++;
+      await s.tick(5);
+      expect(s.latest().state).toBe("failed");
+    }
+    expect(requests(s.db, [], [store])).toEqual([]);
+    expect(s.writes).not.toContain("pulls/353/merge");
+  }
+});
 
 test("resume one known PR, regenerate notes, never accept the old run and require fresh jobs", async () => {
   const s = fixture();
