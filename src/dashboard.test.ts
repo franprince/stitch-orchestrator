@@ -11,7 +11,7 @@ import {
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
-import { classify, summarize } from "./metrics";
+import { batchSummaries, classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
 import { Queue } from "./queue";
 import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
@@ -15355,4 +15355,515 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     source: "worker",
     reason: "astra-pending",
   });
+});
+
+test("batchSummaries exposes sanitized scopeRepair metadata and omits it for standard batches", () => {
+  const baseSha = "a".repeat(40);
+  const headSha = "b".repeat(40);
+  const publishedSha = "a4c91e2".padEnd(40, "0");
+  const secretEvidence = "e".repeat(64);
+  const secretSession = "session-secret-12345";
+  const secretPath = "src/private/auth-guard.ts";
+
+  const makeBatch = (overrides: Record<string, any> = {}) =>
+    ({
+      id: "3fb26a90000000000000000000000001",
+      repo,
+      base_sha: baseSha,
+      items: [
+        {
+          pr: 272,
+          branch: "feat/filtro-nivel",
+          head_sha: headSha,
+          paths: [secretPath],
+          lines: 42,
+        },
+      ],
+      review: { model: "opus", reasons: ["scope-repair"], files: 1, lines: 42 },
+      attempt: 1,
+      started: Date.now() - 60_000,
+      state: "awaiting",
+      session: secretSession,
+      ...overrides,
+    }) as any;
+
+  const standard = makeBatch({ id: "10000000000000000000000000000000" });
+  const activeRepair = makeBatch({
+    id: "20000000000000000000000000000000",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+    },
+  });
+  const alternativeRepair = makeBatch({
+    id: "30000000000000000000000000000000",
+    isolatedFrom: activeRepair.id,
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      alternative: true,
+    },
+  });
+  const publishedRepair = makeBatch({
+    id: "3fb26a90000000000000000000000001",
+    state: "superseded",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: publishedSha,
+    },
+  });
+  const stoppedRepair = makeBatch({
+    id: "5802c070000000000000000000000001",
+    state: "waiting",
+    message: "Sin alternativa segura. Cambió el CI del PR durante la consulta.",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Altera regla de aislamiento de usuarios",
+        evidence: secretEvidence,
+      },
+      alternative: true,
+    },
+  });
+
+  const summaries = batchSummaries([
+    standard,
+    activeRepair,
+    alternativeRepair,
+    publishedRepair,
+    stoppedRepair,
+  ]);
+  expect(summaries[0].scopeRepair).toBeUndefined();
+  expect(summaries[1].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[2].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: true,
+    publishing: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[3].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: publishedSha,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[4].scopeRepair).toEqual({
+    reason: "Altera regla de aislamiento de usuarios",
+    alternative: true,
+    publishing: undefined,
+    branch: "feat/filtro-nivel",
+  });
+
+  const serialized = JSON.stringify(summaries);
+  expect(serialized).not.toContain(secretEvidence);
+  expect(serialized).not.toContain(secretSession);
+  expect(serialized).not.toContain(secretPath);
+});
+
+test("scope repair batches render dedicated stage badges, repair tracks, stop reasons, and detail card", () => {
+  type FakeNode = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    title: string;
+    href?: string;
+    children: FakeNode[];
+    attrs: Record<string, string>;
+    dataset: Record<string, string>;
+    parentElement?: { hidden: boolean };
+    lastElementChild?: { textContent: string };
+    open?: boolean;
+    value?: string;
+    options?: any[];
+    selectedOptions?: any[];
+    classList: {
+      add: (...cls: string[]) => void;
+      toggle: (cls: string, force?: boolean) => boolean;
+      contains: (cls: string) => boolean;
+    };
+    append: (...nodes: any[]) => void;
+    replaceChildren: (...nodes: any[]) => void;
+    setAttribute: (k: string, v: any) => void;
+    getAttribute: (k: string) => string | undefined;
+    removeAttribute: (k: string) => void;
+    querySelector: () => FakeNode | null;
+    querySelectorAll: () => any[];
+    closest: () => FakeNode | null;
+    addEventListener: () => void;
+    removeEventListener: () => void;
+    focus: () => void;
+    click: () => void;
+    showModal: () => void;
+    close: () => void;
+  };
+
+  const makeEl = (tag: string): FakeNode => {
+    const node: FakeNode = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      title: "",
+      value: "",
+      options: [],
+      selectedOptions: [{ textContent: "" }],
+      children: [],
+      attrs: {},
+      dataset: {},
+      parentElement: { hidden: false },
+      lastElementChild: { textContent: "" },
+      classList: {
+        add(...cls: string[]) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          node.className = [...set].join(" ");
+        },
+        toggle(cls: string, force?: boolean) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          const has = set.has(cls);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) set.add(cls);
+          else set.delete(cls);
+          node.className = [...set].join(" ");
+          return next;
+        },
+        contains(cls: string) {
+          return node.className.split(/\s+/).includes(cls);
+        },
+      },
+      append(...items: any[]) {
+        for (const item of items) {
+          if (item == null || item === false) continue;
+          if (typeof item === "string" || typeof item === "number") {
+            node.children.push({
+              ...makeEl("#text"),
+              textContent: String(item),
+            });
+          } else {
+            node.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items: any[]) {
+        node.children = [];
+        node.textContent = "";
+        node.append(...items);
+      },
+      setAttribute(k: string, v: any) {
+        node.attrs[k] = String(v);
+        if (k === "class") node.className = String(v);
+      },
+      getAttribute(k: string) {
+        return node.attrs[k];
+      },
+      removeAttribute(k: string) {
+        delete node.attrs[k];
+      },
+      querySelector: () => makeEl("div"),
+      querySelectorAll: () => [],
+      closest: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {},
+      click() {},
+      showModal() {
+        node.open = true;
+      },
+      close() {
+        node.open = false;
+      },
+    };
+    return node;
+  };
+
+  const textOf = (n: FakeNode): string =>
+    (n.textContent || "") + n.children.map((c) => textOf(c)).join(" ");
+  const findAll = (n: FakeNode, pred: (x: FakeNode) => boolean): FakeNode[] => {
+    const out: FakeNode[] = [];
+    if (pred(n)) out.push(n);
+    for (const c of n.children) out.push(...findAll(c, pred));
+    return out;
+  };
+
+  const elements = new Map<string, FakeNode>();
+  for (const id of [
+    "detail",
+    "detail-title",
+    "detail-content",
+    "detail-close",
+    "notice",
+    "repo",
+    "metrics",
+    "list",
+  ]) {
+    elements.set(id, makeEl(id === "detail" ? "dialog" : "div"));
+  }
+  const fakeDoc = {
+    getElementById: (id: string) => {
+      if (id.startsWith("i-")) return null;
+      let existing = elements.get(id);
+      if (!existing) {
+        existing = makeEl(id === "detail" ? "dialog" : "div");
+        elements.set(id, existing);
+      }
+      return existing;
+    },
+    createElement: (tag: string) => makeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeEl(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    activeElement: null,
+  };
+  const snapshot: Record<string, any> = {
+    ...sampleSnapshot(),
+    repos: [repo, "spoty-stats"],
+    batchRepos: [repo, "spoty-stats"],
+    stopped: [],
+    turns: [],
+    csrf: "csrf-scope",
+  };
+
+  const api = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    `${uiText("reasons.js")}
+    ${uiText("classification.js")}
+    ${uiText("batch-map.js")}
+    ${uiText("loops.js")}
+    ${uiText("processing.js")}
+    ${uiText("resolution.js")}
+    ${uiText("unblock.js")}
+    ${uiText("panel.js")}
+    return { batchStage, batchRow, pipeline, batchMap, renderBatchDetail };`,
+  )(
+    snapshot,
+    fakeDoc,
+    { onhashchange: null, scrollTo() {} },
+    { hash: "#resumen", pathname: "/dashboard", search: "" },
+    { replaceState() {} },
+    async () => ({ ok: true, json: async () => ({}) }),
+    class {
+      constructor(
+        public text: string,
+        public value: string,
+      ) {}
+    },
+    { escape: (s: string) => s },
+    () => 1,
+    () => {},
+    () => 1,
+  );
+
+  const started = Date.now() - 12 * 60_000;
+  const publishedSha = "a4c91e2".padEnd(40, "0");
+  const baseItem = {
+    pr: 272,
+    sha: "1111111".padEnd(40, "0"),
+    currentSha: "1111111".padEnd(40, "0"),
+    title: "Añadir filtro por nivel",
+    files: 2,
+    classification: { level: "simple", lines: 24, reasons: ["code"] },
+  };
+  const makeRepairBatch = (overrides: Record<string, any>) => ({
+    id: "3fb26a90000000000000000000000001",
+    repo,
+    started,
+    state: "awaiting",
+    attempt: 1,
+    review: { model: "opus", reasons: ["scope-repair"], files: 2, lines: 24 },
+    items: [baseItem],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+    ...overrides,
+  });
+
+  const activeRepair = makeRepairBatch({});
+  const alternativeRepair = makeRepairBatch({
+    isolatedFrom: "prev-batch-1",
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: true,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const publishingRepair = makeRepairBatch({
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      publishing: publishedSha,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const publishedRepair = makeRepairBatch({
+    state: "superseded",
+    message: "Corrección publicada. El nuevo commit requiere revisión y CI desde cero.",
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      publishing: publishedSha,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const stoppedRepair = makeRepairBatch({
+    id: "5802c070000000000000000000000001",
+    repo: "spoty-stats",
+    state: "waiting",
+    message: "Sin alternativa segura. Cambió el CI del PR durante la consulta.",
+    recovery: [
+      {
+        pr: 286,
+        sha: "2222222".padEnd(40, "0"),
+        status: "waiting",
+        reason: "Sin alternativa segura. Cambió el CI del PR durante la consulta.",
+      },
+    ],
+    items: [
+      {
+        pr: 286,
+        sha: "2222222".padEnd(40, "0"),
+        currentSha: "2222222".padEnd(40, "0"),
+        title: "Filtros de actividad",
+        files: 4,
+        classification: { level: "complex", lines: 180, reasons: ["code"] },
+      },
+    ],
+    scopeRepair: {
+      reason: "Altera regla de aislamiento de usuarios",
+      alternative: true,
+      branch: "feat/filtros-actividad",
+    },
+  });
+  const standardBatch = {
+    id: "5ab64110000000000000000000000001",
+    repo,
+    started,
+    state: "superseded",
+    attempt: 1,
+    review: { model: "sonnet", reasons: [], files: 2, lines: 24 },
+    items: [baseItem],
+  };
+
+  // 1. batchStage labels, colors, and distinct tooltips
+  expect(api.batchStage(activeRepair)[0]).toBe("Corrigiendo alcance");
+  expect(api.batchStage(activeRepair)[1]).toBe("purple");
+  expect(api.batchStage(alternativeRepair)[0]).toBe("Buscando alternativa");
+  expect(api.batchStage(alternativeRepair)[1]).toBe("purple");
+  expect(api.batchStage(publishingRepair)[0]).toBe("Publicando corrección");
+  expect(api.batchStage(publishingRepair)[1]).toBe("blue");
+  expect(api.batchStage(publishedRepair)[0]).toBe("Corrección publicada");
+  expect(api.batchStage(publishedRepair)[1]).toBe("green");
+  expect(api.batchStage(stoppedRepair)[0]).toBe("Corrección detenida");
+  expect(api.batchStage(stoppedRepair)[1]).toBe("orange");
+  expect(api.batchStage(stoppedRepair)[2]).toContain("no se reintentará automáticamente");
+  expect(api.batchStage(standardBatch)[0]).toBe("Reemplazado");
+
+  // 2. batchRow and pipeline
+  const publishedRow = api.batchRow(publishedRepair);
+  const publishedRowText = textOf(publishedRow);
+  expect(publishedRowText).toContain("Corrección de alcance");
+  expect(publishedRowText).toContain("Corrección publicada");
+  expect(publishedRowText).toContain("feat/filtro-nivel");
+  expect(publishedRowText).not.toContain("PR + CI");
+  expect(publishedRowText).not.toContain("develop");
+
+  const altRowText = textOf(api.batchRow(alternativeRepair));
+  expect(altRowText).toContain("Corrección de alcance");
+  expect(altRowText).not.toContain("Recuperación");
+
+  const stoppedRow = api.batchRow(stoppedRepair);
+  const stoppedRowText = textOf(stoppedRow);
+  expect(stoppedRowText).toContain("Corrección detenida");
+  expect(stoppedRowText).toContain("feat/filtros-actividad");
+  const inlineReasons = findAll(stoppedRow, (n) => n.className.includes("hold-reason"));
+  expect(inlineReasons.length).toBe(1);
+  expect(textOf(inlineReasons[0])).toContain("Sin alternativa segura");
+
+  const standardRowText = textOf(api.batchRow(standardBatch));
+  expect(standardRowText).toContain("PR + CI");
+  expect(standardRowText).toContain("develop");
+
+  // 3. batchMap
+  for (const [b, expectedCaption, expectedTone] of [
+    [activeRepair, "Pendiente", "live"],
+    [publishingRepair, "Publicando", "live"],
+    [publishedRepair, "Publicada", "done"],
+    [stoppedRepair, "Detenida", "paused"],
+  ] as const) {
+    const map = api.batchMap(b);
+    const mapText = textOf(map);
+    expect(map.className).toContain(expectedTone);
+    expect(mapText).toContain(b.scopeRepair.branch);
+    expect(mapText).toContain(expectedCaption);
+    expect(mapText).not.toContain("PR + CI");
+    expect(mapText).not.toContain("develop");
+    expect(mapText).not.toContain("Sin integrar");
+  }
+  const standardMapText = textOf(api.batchMap(standardBatch));
+  expect(standardMapText).toContain("PR + CI");
+  expect(standardMapText).toContain("develop");
+  expect(standardMapText).toContain("Sin integrar");
+
+  // 4. renderBatchDetail for published repair
+  api.renderBatchDetail({ batch: publishedRepair, recoveryNext: {} });
+  const publishedDetail = elements.get("detail-content")!;
+  expect(textOf(publishedDetail.children[0])).toBe("Lote 3fb26a9 · Corrección de alcance");
+  const publishedDetailText = textOf(publishedDetail);
+  expect(publishedDetailText).toContain("Corrección de alcance");
+  expect(publishedDetailText).toContain("Modifica verificación de permisos en sesión");
+  expect(publishedDetailText).toContain("feat/filtro-nivel");
+  expect(publishedDetailText).toContain("a4c91e2");
+  expect(publishedDetailText).toContain("No (primer intento)");
+  expect(publishedDetailText).not.toContain("PR de integración");
+  expect(publishedDetailText).not.toContain("develop · squash");
+  const commitLinks = findAll(
+    publishedDetail,
+    (n) => n.tagName === "A" && Boolean(n.href?.includes("/commit/" + publishedSha)),
+  );
+  expect(commitLinks.length).toBe(1);
+
+  // 5. renderBatchDetail for stopped repair (alternative attempt, no commit link, orange callout)
+  api.renderBatchDetail({ batch: stoppedRepair, recoveryNext: {} });
+  const stoppedDetail = elements.get("detail-content")!;
+  const stoppedDetailText = textOf(stoppedDetail);
+  expect(stoppedDetailText).toContain("Altera regla de aislamiento de usuarios");
+  expect(stoppedDetailText).toContain("Sí (alternativa independiente)");
+  expect(stoppedDetailText).toContain("no se reintentará automáticamente");
+  expect(stoppedDetailText).not.toContain("Commit publicado");
+  const callouts = findAll(stoppedDetail, (n) => n.className.includes("callout orange"));
+  expect(callouts.length).toBe(1);
+  expect(textOf(callouts[0])).toContain("Sin alternativa segura");
+
+  // 6. renderBatchDetail for standard batch remains unchanged
+  api.renderBatchDetail({ batch: standardBatch, recoveryNext: {} });
+  const standardDetailText = textOf(elements.get("detail-content")!);
+  expect(standardDetailText).toContain("Integración");
+  expect(standardDetailText).toContain("PR de integración");
+  expect(standardDetailText).toContain("develop · squash");
 });

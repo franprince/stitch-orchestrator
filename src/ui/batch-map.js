@@ -1,6 +1,17 @@
 // The expanded map shares the compact row's state and exact source revisions.
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
+  if (b.scopeRepair) {
+    if (b.state === "superseded")
+      return "Corrección de alcance publicada por Opus en la rama del PR. Requiere revisión y CI desde cero.";
+    if (b.state === "waiting")
+      return "Corrección de alcance detenida. No se ejecutará un reintento automático.";
+    if (b.scopeRepair.publishing)
+      return "Opus preparó la corrección. Confirmando publicación en la rama del PR.";
+    if (b.scopeRepair.alternative)
+      return "Opus consulta una alternativa independiente para el hallazgo de alcance.";
+    return "Opus prepara una corrección aislada para el hallazgo de alcance.";
+  }
   if (b.astra === "manual")
     return "Resolución con Astra interrumpida. Revisá el motivo antes de retomarla.";
   if (b.reassess === "inspection")
@@ -44,6 +55,7 @@ function mapNode(kind, phase, name, symbol, caption) {
 }
 
 function batchMap(b) {
+  const repair = Boolean(b.scopeRepair);
   const { ci, merge } = progress(b);
   const ciStatus = {
     current: b.waitingOnPC ? "CI en la PC" : "Validando CI",
@@ -73,12 +85,58 @@ function batchMap(b) {
   const sources = div("map-sources");
   const wires = join(b.items.length);
   const verdict = verdictKey(b);
-  const diagram = div(
-    "map-track",
-    sources,
-    wires,
-    span("mobile-join"),
-    div(
+  let nodes;
+  if (repair) {
+    const repairPhase =
+      b.state === "superseded"
+        ? "complete"
+        : b.state === "awaiting" && b.scopeRepair.publishing
+          ? "current"
+          : b.state === "waiting"
+            ? "stopped"
+            : "waiting";
+    const repairDestination =
+      repairPhase === "complete"
+        ? "Publicada"
+        : repairPhase === "current"
+          ? "Publicando"
+          : repairPhase === "stopped"
+            ? "Detenida"
+            : "Pendiente";
+    const repairCaption =
+      b.state === "superseded"
+        ? "Corrección"
+        : b.state === "waiting"
+          ? "Detenido"
+          : b.scopeRepair.publishing
+            ? "Publicando"
+            : b.scopeRepair.alternative
+              ? "Alternativa"
+              : "Corrección";
+    const repairBranch = b.scopeRepair.branch || b.originalBranch || "Rama del PR";
+    const repairBranchLabel =
+      (b.scopeRepair.branch || b.originalBranch) && typeof branchLink === "function"
+        ? branchLink(b.repo, repairBranch)
+        : repairBranch;
+    nodes = div(
+      "map-nodes repair",
+      mapNode(
+        "review",
+        repairPhase === "waiting" || repairPhase === "current" ? "pending" : repairPhase,
+        modelName(b) || "Opus",
+        icon("stitch"),
+        repairCaption,
+      ),
+      mapNode(
+        "destination",
+        repairPhase,
+        repairBranchLabel,
+        repairPhase === "complete" ? icon("check") : icon("branch"),
+        repairDestination,
+      ),
+    );
+  } else {
+    nodes = div(
       "map-nodes",
       mapNode(
         "review",
@@ -89,8 +147,9 @@ function batchMap(b) {
       ),
       mapNode("checks", ci, pr, nodeStatus(ci), ciStatus[ci]),
       mapNode("destination", merge, "develop", icon("branch"), destination),
-    ),
-  );
+    );
+  }
+  const diagram = div("map-track", sources, wires, span("mobile-join"), nodes);
   const note = div("map-note");
   note.setAttribute("aria-live", "polite");
   function highlight(index) {
@@ -158,8 +217,20 @@ function batchMap(b) {
   describe(-1);
   const state = batchStage(b)[0];
   diagram.setAttribute("role", "group");
-  diagram.setAttribute("aria-label", "PRs de origen, revisión, CI y destino");
-  const tone = b.state === "hold" ? "paused" : active.includes(b.state) ? "live" : "past";
+  diagram.setAttribute(
+    "aria-label",
+    repair
+      ? "PR de origen, corrección de alcance y rama destino"
+      : "PRs de origen, revisión, CI y destino",
+  );
+  const tone =
+    b.state === "hold" || (repair && b.state === "waiting")
+      ? "paused"
+      : repair && b.state === "superseded"
+        ? "done"
+        : active.includes(b.state)
+          ? "live"
+          : "past";
   return div(
     "batch-map " + tone,
     div("map-heading flex", el("h3", "", b.repo), span("", state)),

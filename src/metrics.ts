@@ -217,6 +217,12 @@ export function batchSummaries(history: Batch[]) {
       batch.astra &&
       (batch.astra.interrupted ? "manual" : (batch.astra.proposal?.verdict ?? "pending")),
     isolatedFrom: batch.isolatedFrom,
+    scopeRepair: batch.scopeRepair && {
+      reason: batch.scopeRepair.finding.reason,
+      alternative: Boolean(batch.scopeRepair.alternative),
+      publishing: batch.scopeRepair.publishing,
+      branch: batch.items[0]?.branch,
+    },
     recovery: batch.recovery,
     message: batch.message,
     ciUrl: batch.ciUrl,

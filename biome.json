@@ -66,6 +66,7 @@
         "globals": [
           "active",
           "batchStage",
+          "branchLink",
           "button",
           "cliDescription",
           "div",

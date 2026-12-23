@@ -826,6 +826,13 @@ time {
   align-items: center;
   grid-template-columns: var(--rail);
 }
+.pipeline.repair .node.branch {
+  grid-column: 5 / -1;
+  min-width: 0;
+}
+.pipeline.repair .node.branch .truncate {
+  min-width: 0;
+}
 .sources {
   display: grid;
   gap: 4px;
@@ -2962,6 +2969,12 @@ dialog .pink {
   }
   .pipeline {
     grid-template-columns: 31% 5% 28% 5% 31%;
+  }
+  .pipeline.repair {
+    grid-template-columns: 38% 8% minmax(0, 1fr);
+  }
+  .pipeline.repair .node.branch {
+    grid-column: auto;
   }
   .pipeline {
     --thread: #9274d4;
