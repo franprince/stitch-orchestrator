@@ -43,7 +43,7 @@ const schema = {
   required: ["verdict", "path", "reason"],
   additionalProperties: false,
 };
-export type ReviewResult = {
+type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "repair" | "obsolete" | "merged";
   note: string;
   path?: string;
@@ -265,6 +265,7 @@ export class LoopReview {
     const input = JSON.stringify(assessment);
     if (!current() || !(await verified()) || !current()) return hold("Cambió la tarea o el PR.");
     let vote: Verdict | undefined;
+    let codex = false;
     let routineProof: { patch: string; opinion?: string } | undefined;
     if (routine) {
       // Stitch edits its completion summary as work progresses. Claude
@@ -304,6 +305,7 @@ export class LoopReview {
         return { ...hold(result.note), pending: result.pending, queued: result.queued };
       vote = result.vote;
       routineProof = result.proof;
+      codex = !!result.codex;
     } else vote = await this.opinion(repo, subject, input, item.paths, current);
     if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
@@ -361,7 +363,7 @@ export class LoopReview {
             "routine-proof",
             repo + "/" + num,
             fingerprint(role, base, sha, digest),
-            async () => JSON.stringify(vote),
+            async () => JSON.stringify(codex ? { provider: "codex", vote } : vote),
           );
         await save("scope", sha256);
         if (
