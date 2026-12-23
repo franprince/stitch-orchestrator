@@ -15,7 +15,7 @@ const rejectedStatuses = new Set([400, 401, 403, 404, 429]);
 
 class RoutineError extends Error {
   readonly rejected: boolean;
-  constructor(status: number) {
+  constructor(readonly status: number) {
     super("Routine HTTP " + status);
     this.rejected = rejectedStatuses.has(status);
   }
@@ -23,6 +23,9 @@ class RoutineError extends Error {
 
 export const isRejected = (error: unknown): error is RoutineError =>
   error instanceof RoutineError && error.rejected;
+
+export const routineLimited = (error: unknown) =>
+  error instanceof RoutineError && error.status === 429;
 
 export async function fireRoutine(
   id: string,
