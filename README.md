@@ -207,7 +207,13 @@ En **Resumen → Mapa de lotes**, pulsá **Resolver** debajo de **Bloqueado**. S
 
 ## Releases de producción
 
-El worker consulta la hora de Buenos Aires en cada ciclo. Desde las 23:00 hasta antes de medianoche intenta encolar una release por día y repo, con identificador persistente nightly-AAAA-MM-DD. Sin cambios nuevos la omite. No duplica releases en curso ni reemplaza un PR de release abierto.
+En **Releases**, pulsá el horario debajo del proyecto para configurar la publicación. Solo se habilitan los proyectos de `RELEASE_REPOS`. Cada uno puede quedar en **Solo manual** o programarse por días y hora de Buenos Aires. Por defecto el worker busca cambios todos los días a las 23:00. La ventana dura una hora y mantiene la fecha local de inicio aunque cruce medianoche. Cada proyecto admite una solicitud programada por fecha y una sola release activa. Los horarios se guardan en SQLite y sobreviven al reinicio. Cambiar el horario no cancela una solicitud en curso.
+
+El tiempo máximo se configura entre 15 y 1440 minutos, con 180 por defecto. Las pausas no consumen ese tiempo. Para errores transitorios se admiten de 0 a 10 reintentos, con 4 por defecto. La espera inicial se configura entre 1 y 60 minutos y se duplica hasta 60. El worker respeta también la renovación del cupo REST de GitHub. Los límites se fijan al encolar la solicitud o al reintentar manualmente. El detalle muestra el error y el próximo intento.
+
+Si ya existe un PR, el worker verifica que sea el único de release en el repositorio y que coincida con su último candidato registrado. Si avanzó `develop`, comprueba el historial, la punta, la base, las revisiones y las notas originales antes de integrar el nuevo commit en la misma rama, sin forzar. Regenera las notas y exige una ejecución nueva del workflow sobre el PR, la base y la punta exactos. Los jobs omitidos o sin iniciar impiden el merge. Si cambió `main`, la rama fue modificada por fuera de Stitch o la actualización tiene conflictos, el worker se detiene. El respaldo de CI en la PC sigue reservado para integraciones a `develop`.
+
+**Reintentar release** retoma la última solicitud fallida o bloqueada. Tras un envío interrumpido el worker busca evidencia en GitHub antes de avanzar. Si no puede confirmar una escritura, conserva el bloqueo sin duplicarla. Después del merge, **Verificar producción** comprueba únicamente la publicación de ese commit.
 
 En la terminal del contenedor stitch-worker en Dokploy, dentro de /app, podés adelantar una release con una versión única.
 
@@ -216,11 +222,11 @@ bun run release nihongo-renshuu manual-20261217-1
 bun run status
 ```
 
-El comando agrega una solicitud a la misma SQLite que usa el proceso activo. Ejecutarlo en otro equipo no activa el worker remoto. No evita los checks. Para pausar publicaciones configurar RELEASE_REPOS vacío y redesplegar.
+El comando agrega una solicitud a la misma SQLite que usa el proceso activo. Ejecutarlo en otro equipo no activa el worker remoto. No evita los checks. Para detener también una solicitud en curso, pausá el proyecto. Para actualizar un PR verificado y comprobar el CI sin publicar en `main`, usá `bun src/service.ts refresh-release REPO NUMERO_DE_PR`. La solicitud no puede crear un PR ni hacer merge a producción.
 
 El worker crea release/VERSION desde el SHA de develop. Si hay commits exclusivos de main los incorpora en esa rama antes de abrir el PR contra main. Exige un workflow de PR de esa rama y SHA, jobs esperados exitosos, merge limpio, sin cambios solicitados ni movimiento de las ramas. Conserva la historia mediante merge commit. Esta política aplica al worker, no a terceros.
 
-Después del merge correlaciona el SHA con los workflows de main. Nihongo requiere CI, Release y un deployment Production exitoso de Vercel, incluyendo el commit de semantic-release si lo hay. Asaichi requiere Store checks y Post-deploy smoke. Los resultados aparecen en los logs de Dokploy y bun run status. A las tres horas del inicio pasa a blocked si no se confirmó. No hay rollback automático. Ante fallo inspeccionar el PR, los logs y el deploy antes de resolverlo. Spoty exige verify y Production health con la huella del build. Brave exige Koma tests y Publish Koma con el ZIP y su checksum.
+Después del merge correlaciona el SHA con los workflows de main. Nihongo requiere CI, Release y un deployment Production exitoso de Vercel, incluyendo el commit de semantic-release si lo hay. Asaichi requiere Store checks y Post-deploy smoke. Los resultados aparecen en los logs de Dokploy y bun run status. Si vence el plazo configurado sin confirmación, la release queda bloqueada. No hay rollback automático. Ante fallo inspeccionar el PR, los logs y el deploy antes de resolverlo. Spoty exige verify y Production health con la huella del build. Brave exige Koma tests y Publish Koma con el ZIP y su checksum.
 
 ### Notas de release
 

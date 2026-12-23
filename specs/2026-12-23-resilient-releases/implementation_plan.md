@@ -1,0 +1,7 @@
+# Release recovery implementation
+
+1. Persist validated schedules per enabled repository with revision checks. Calculate the one-hour window and next run using Buenos Aires dates, including midnight crossings. Snapshot timeout and retry policy at enqueue. Cover criteria 1 and 2 with clock and restart tests.
+2. Serialize remote effects using conditional SQLite state transitions. Record each write before sending it. Reconcile interrupted sends against GitHub before continuing, and persist bounded retry timing for transient reads. Keep separate active-time and CI clocks. Test criteria 2 and 3 with lost replies and competing workers.
+3. Match the one open release against the last recorded candidate, branches and reviews. Only merge verified forward changes from develop into the existing release branch. Rebuild notes and require a new matching workflow with all required jobs for the new head and base. Recheck before publication. Recover monitoring separately. Test criteria 3 to 5 with stale, foreign, failed, unstarted and green runs.
+4. Show project settings, next run, failure reasons and retry state on the private Releases page. Use the existing session, CSRF, project and pause checks. Validate criteria 1 to 6 with dashboard tests, the local preview and full repository checks.
+5. Publish through a checked PR. Verify merged CI, source and release provenance, deploy the worker once via Dokploy and verify running files and health. Check the stale PR through a refresh-only request with no permission to publish to main.
