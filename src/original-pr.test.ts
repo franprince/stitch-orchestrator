@@ -1460,3 +1460,24 @@ test("actionsGate extracts failing jobs with its conclusion list, handles API er
     expect((await gate(mismatch, async () => ({ jobs: [] }))).state).toBe("blocked");
   }
 });
+
+test("a previously unrecognized workflow resumes the existing approved session even after a long outage", async () => {
+  const s = sandbox();
+  s.config.workflow = workflow.replace("== github.repository", "!= github.repository");
+  const held = await s.step();
+  expect(held.message).toContain("configuración de CI");
+  held.started -= 9000000;
+  s.boot().save(held, "waiting", held.message);
+  s.config.workflow = workflow;
+  await s.boot().tick([repo]);
+  expect(s.latest()).toMatchObject({
+    state: "awaiting",
+    started: held.started,
+    session: held.session,
+  });
+  await s.step();
+  await s.step();
+  expect(s.latest().direct?.ci).toBeDefined();
+  expect(s.writes).toEqual(["POST issues/23/labels"]);
+  expect(s.calls).toHaveLength(0);
+});
