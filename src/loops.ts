@@ -523,6 +523,7 @@ export class Loops {
           error,
           ready,
           ...(board?.readOnly && { readOnly: true }),
+          ...(board?.baseBranch && { baseBranch: board.baseBranch }),
           at: snapshot?.at ?? 0,
           goals: board?.goals ?? [],
           waiting,

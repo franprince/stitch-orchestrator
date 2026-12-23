@@ -332,3 +332,16 @@ test("legacy manual choices retire on upgrade while explicit pauses survive", as
   await restored.tick();
   expect(starts).toEqual(["workspaces/first/tasks"]);
 });
+
+test("imported non-develop app preserves baseBranch on Board and Loops.view while staying read-only", async () => {
+  const { registry, boot } = fixture();
+  const thirdKey = (await registry.list()).find((a) => a.repo === "third-app")!.key!;
+  expect(await registry.importSelected([thirdKey], allow)).toBe("imported");
+  const { loops, registry: restored } = boot();
+  const board = await restored.api.read("third-app");
+  expect(board.readOnly).toBeTrue();
+  expect(board.baseBranch).toBe("main");
+  await loops.tick();
+  const project = loops.view().projects.find((p) => p.repo === "third-app")!;
+  expect(project).toMatchObject({ ready: true, readOnly: true, baseBranch: "main" });
+});

@@ -6666,7 +6666,14 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
     }
   }
   expect(get("detail").open).toBeFalse();
-  expect(get("loop-list").querySelectorAll("input")[0].disabled).toBeTrue();
+  expect(get("loop-list").querySelectorAll("input")).toHaveLength(0);
+  const rowButtons = get("loop-list").querySelectorAll("button");
+  expect(
+    rowButtons.some((b: any) => b.getAttribute("aria-label")?.startsWith("Ver detalle de ")),
+  ).toBeTrue();
+  expect(
+    rowButtons.some((b: any) => b.getAttribute("aria-label")?.startsWith("Iniciar ")),
+  ).toBeFalse();
   expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
 });
 
@@ -15355,4 +15362,212 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
     source: "worker",
     reason: "astra-pending",
   });
+});
+
+test("Loops read-only projects unlock detail modal, replace row controls, add sidebar/capacity indicators, and consolidate alerts", async () => {
+  const roA = "asaichi-coffee";
+  const roB = "spoty-stats";
+  const snapshot = sampleSnapshot({ loopRepos: [repo, roA, roB] });
+  const now = Date.now();
+  const board = {
+    active: 1,
+    limit: 5,
+    revision: 0,
+    automation: { [repo]: { enabled: true, astra: true } },
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        goals: [{ id: "g-w", title: "Rendimiento" }],
+        solutions: [
+          {
+            key: "w-1",
+            rank: 1,
+            title: "Cachear consulta",
+            problem: "Consultas repetidas",
+            summary: "Guardar resultado en memoria.",
+            goals: ["g-w"],
+            insights: ["i-w1"],
+            updated: now,
+            risk: "LOW",
+            size: "SMALL",
+            advice: { verdict: "suggest", reason: "Sin coincidencias." },
+          },
+        ],
+        tasks: [],
+      },
+      {
+        repo: roA,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "main",
+        goals: [{ id: "g-a", title: "Velocidad" }],
+        solutions: [
+          {
+            key: "ro-a-1",
+            rank: 1,
+            title: "Precargar mazo activo",
+            problem: "Optimizar carga inicial",
+            summary: "Resumen de la opción 1 para precarga.",
+            goals: ["g-a"],
+            insights: ["i-a1"],
+            updated: now,
+            risk: "LOW",
+            size: "MEDIUM",
+            advice: { verdict: "review", reason: "El título coincide con un PR abierto.", pr: 48 },
+          },
+          {
+            key: "ro-a-2",
+            rank: 2,
+            title: "Diferir mazos secundarios",
+            problem: "Optimizar carga inicial",
+            summary: "Resumen de la opción 2 diferida.",
+            goals: ["g-a"],
+            insights: ["i-a1"],
+            updated: now - 1000,
+            risk: "MEDIUM",
+            size: "SMALL",
+            advice: {
+              verdict: "readonly",
+              reason: "Sin tareas ni PRs coincidentes en main.",
+            },
+          },
+        ],
+        tasks: [],
+      },
+      {
+        repo: roB,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "master",
+        goals: [{ id: "g-b", title: "Accesibilidad" }],
+        solutions: [
+          {
+            key: "ro-b-1",
+            rank: 1,
+            title: "Mejorar contraste",
+            problem: "Contraste bajo en filtros",
+            summary: "Aumentar contraste de badges.",
+            goals: ["g-b"],
+            insights: ["i-b1"],
+            updated: now - 2000,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "readonly",
+              reason: "Sin tareas ni PRs coincidentes en master.",
+            },
+          },
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // Sidebar badges on read-only projects only
+  const summaries = nodes(get("loop-groups")).filter((n) => n.tagName === "SUMMARY");
+  const summaryFor = (name: string) => summaries.find((s) => text(s).includes(name));
+  expect(text(summaryFor(repo))).not.toContain("Solo lectura");
+  expect(text(summaryFor(roA))).toContain("Solo lectura");
+  expect(text(summaryFor(roB))).toContain("Solo lectura");
+
+  // Capacity summary includes read-only count in multi-project view
+  expect(get("loop-capacity").textContent).toContain("2 en solo lectura");
+
+  // Consolidated single read-only banner listing both repos
+  const alertNodes = get("loop-alerts").children;
+  expect(alertNodes).toHaveLength(1);
+  expect(text(alertNodes[0])).toContain(roA);
+  expect(text(alertNodes[0])).toContain(roB);
+  expect(text(alertNodes[0])).toContain("develop");
+
+  // Read-only pending rows: no checkboxes, no Iniciar, enabled title + Ver detalle
+  const rows = get("loop-list").children;
+  expect(rows).toHaveLength(3);
+  const roRowA = rows.find((r: any) => text(r).includes("Optimizar carga inicial"));
+  const roRowB = rows.find((r: any) => text(r).includes("Contraste bajo en filtros"));
+  const writableRow = rows.find((r: any) => text(r).includes("Consultas repetidas"));
+
+  expect(nodes(roRowA).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+  expect(nodes(roRowB).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+  expect(nodes(writableRow).filter((n) => n.tagName === "INPUT")).toHaveLength(1);
+  expect(text(roRowB)).toContain("Solo lectura");
+  expect(text(roRowB)).not.toContain("Sugerida");
+
+  const titleBtn = nodes(roRowA).find(
+    (n) => n.tagName === "BUTTON" && n.className === "loop-name",
+  );
+  const detailBtn = nodes(roRowA).find(
+    (n) =>
+      n.tagName === "BUTTON" &&
+      n.getAttribute("aria-label") === "Ver detalle de Optimizar carga inicial",
+  );
+  expect(titleBtn.disabled).toBeFalse();
+  expect(detailBtn).toBeDefined();
+  expect(detailBtn.disabled).toBeFalse();
+  expect(
+    nodes(roRowA).some(
+      (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label")?.startsWith("Iniciar "),
+    ),
+  ).toBeFalse();
+
+  // Open read-only modal via title click and verify focus restoration on close
+  titleBtn.focus();
+  titleBtn.click();
+  expect(get("detail").open).toBeTrue();
+  const modal = get("detail-content");
+  expect(text(modal)).toContain("Detalle de solución");
+  expect(text(modal)).toContain("Solo lectura");
+  expect(text(modal)).toContain("main");
+  const summaryEl = nodes(modal).find((n) => n.className === "loop-choice-summary");
+  expect(summaryEl?.textContent).toBe("Resumen de la opción 1 para precarga.");
+  expect(text(modal)).toContain("#48");
+  expect(text(modal)).toContain("Ver sugerencia en Stitch");
+  expect(nodes(modal).filter((n) => n.tagName === "FORM")).toHaveLength(0);
+  expect(
+    nodes(modal).some((n) => n.tagName === "BUTTON" && text(n).includes("Quitar")),
+  ).toBeFalse();
+  expect(
+    nodes(modal).some((n) => n.tagName === "BUTTON" && text(n).includes("Iniciar")),
+  ).toBeFalse();
+
+  // Switch solution in dropdown and verify summary & advisor update
+  const select = nodes(modal).find((n) => n.tagName === "SELECT");
+  expect(select).toBeDefined();
+  select.value = "ro-a-2";
+  select.onchange();
+  expect(summaryEl?.textContent).toBe("Resumen de la opción 2 diferida.");
+  expect(text(modal)).toContain("Opción 2 de 2");
+
+  // Close modal via Cerrar button and confirm focus returns to triggering title button
+  const closeBtn = nodes(modal).find(
+    (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Cerrar",
+  );
+  expect(closeBtn).toBeDefined();
+  closeBtn.click();
+  expect(get("detail").open).toBeFalse();
+  h.api.restoreDetailFocus();
+  expect(h.document.activeElement).toBe(titleBtn);
 });

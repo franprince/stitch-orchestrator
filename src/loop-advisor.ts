@@ -4,7 +4,7 @@ import type { Row } from "./metrics";
 type Pull = Row & { integrated: boolean };
 
 export type LoopAdvice = {
-  verdict: "suggest" | "review" | "reject" | "stale";
+  verdict: "suggest" | "review" | "reject" | "stale" | "readonly";
   reason: string;
   pr?: number;
 };
@@ -50,7 +50,14 @@ function sameGoal(task: LoopTask, row?: Pull) {
 // Index each project's history once. Only the owner can confirm whether
 // matching titles actually describe the same change.
 export function advisorFor(
-  project: { paused: boolean; ready: boolean; at: number; tasks: LoopTask[] },
+  project: {
+    paused: boolean;
+    ready: boolean;
+    at: number;
+    tasks: LoopTask[];
+    readOnly?: boolean;
+    baseBranch?: string;
+  },
   rows: Pull[] | undefined,
   now: number,
 ) {
@@ -67,8 +74,9 @@ export function advisorFor(
     if (key && (!previous || (previous.verdict === "review" && advice.verdict === "reject")))
       byTitle.set(key, advice);
   }
+  const baseBranch = project.baseBranch || "develop";
   for (const row of rows) {
-    if (row.base !== "develop") continue;
+    if (row.base !== baseBranch) continue;
     byPR.set(row.num, row);
     remember(row.title, sameTitle(row));
   }
@@ -106,6 +114,14 @@ export function advisorFor(
     }
     if (solution.risk !== "LOW" && solution.risk !== "MEDIUM")
       return review("Falta la evaluación de riesgo de Stitch.");
+    if (project.readOnly) {
+      return {
+        verdict: "readonly",
+        reason: project.baseBranch
+          ? `Sin tareas ni PRs coincidentes en ${project.baseBranch}. Configurá develop como rama base en Stitch para iniciar tareas.`
+          : "Sin tareas ni PRs coincidentes. Configurá develop como rama base en Stitch para iniciar tareas.",
+      };
+    }
     return {
       verdict: "suggest",
       reason: "Sin tareas en curso para el objetivo ni PRs con el mismo título.",

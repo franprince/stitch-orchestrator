@@ -3107,3 +3107,49 @@ test("a selection HTTP 429 cools down across restart, then rechecks and counts b
   expect(s.started).toEqual(["a"]);
   expect(next.capacity().credit).toMatchObject({ used: 2, remaining: 46, errors: 1 });
 });
+
+test("read-only projects match PRs against their workspace baseBranch and return neutral readonly advice when clean", async () => {
+  const { loops, source, db } = example();
+  source.readOnly = true;
+  source.baseBranch = "main";
+  source.solutions = [
+    { ...solution("open-main"), title: "Optimizar carga inicial" },
+    { ...solution("closed-main"), title: "Ajustar contraste de botones" },
+    { ...solution("high-risk"), title: "Reescribir capa de datos", risk: "HIGH" },
+    { ...solution("clean"), title: "Mejorar texto de ayuda" },
+  ];
+  const nowIso = new Date().toISOString();
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, nowIso]);
+  const insertPR = (num: number, title: string, state: string, base: string) =>
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        sha: "sha-" + num,
+        title,
+        updated: nowIso,
+        state,
+        base,
+        reviewed: false,
+        modified: false,
+        rejected: false,
+        conflict: false,
+      }),
+    ]);
+  insertPR(48, "Optimizar carga inicial", "OPEN", "main");
+  insertPR(49, "Ajustar contraste de botones", "CLOSED", "main");
+  insertPR(50, "Mejorar texto de ayuda", "OPEN", "develop");
+
+  await loops.tick();
+  const project = loops.view().projects[0];
+  expect(project.readOnly).toBeTrue();
+  expect(project.baseBranch).toBe("main");
+  const byId = new Map(project.solutions.map((s) => [s.id, s.advice]));
+  expect(byId.get("open-main")).toMatchObject({ verdict: "reject", pr: 48 });
+  expect(byId.get("closed-main")).toMatchObject({ verdict: "review", pr: 49 });
+  expect(byId.get("high-risk")).toMatchObject({ verdict: "review" });
+  expect(byId.get("clean")?.verdict).toBe("readonly");
+  expect(byId.get("clean")?.reason).toContain("main");
+});
