@@ -12,6 +12,7 @@ import {
 } from "./github";
 import { githubFeedback, postCodexReview } from "./github-review";
 import { ownRepo } from "./loop-api";
+import { loopBudget } from "./loop-budget";
 import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
 import type { Row } from "./metrics";
 import { ModelHTTPError } from "./openai-responses";
@@ -342,6 +343,7 @@ export class OrchestratorReviews {
         return "waiting";
       if (!existing) {
         if (!loopModelAvailable(ownRepo, this.env)) return "unconfigured";
+        if (!loopBudget(this.db).usage().remaining) return "backoff";
         const { evidence } = prepareReview(await fromGitHub(api, ownRepo, base, source.item));
         if (!current()) return "stale";
         if (
@@ -356,13 +358,19 @@ export class OrchestratorReviews {
           return "waiting";
         let reply: Awaited<ReturnType<typeof loopOpinion>>;
         try {
-          reply = await loopOpinion(ownRepo, this.env, this.request, true, {
-            instructions: primaryInstructions,
-            input: evidence,
-            schemaName: "pr_review",
-            schema: reviewSchema,
-            maxOutputTokens: 8192,
-          });
+          reply = await loopOpinion(
+            ownRepo,
+            this.env,
+            loopBudget(this.db).meter(this.request, ownRepo, "escalation"),
+            true,
+            {
+              instructions: primaryInstructions,
+              input: evidence,
+              schemaName: "pr_review",
+              schema: reviewSchema,
+              maxOutputTokens: 8192,
+            },
+          );
         } catch (error) {
           if (!(error instanceof ModelHTTPError && error.status === 429)) throw error;
           this.db.run(

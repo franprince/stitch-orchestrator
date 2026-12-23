@@ -550,6 +550,11 @@ test("a comment without findings can escalate once, never overriding a negative 
     expect(state.writes).toEqual([]);
     if (verdict === "changes")
       state.reviews.push({ id: 5, user: { login: "owner" }, state: "CHANGES_REQUESTED" });
+    if (verdict === "limited") {
+      expect(await boot().advance(candidate, authorized, allowScope)).toBe("backoff");
+      expect(calls).toBe(1);
+      db.run("UPDATE loop_provider_cooldown SET until=0");
+    }
     await boot().advance(candidate, authorized, allowScope);
     await boot().advance(candidate, authorized, allowScope);
     expect(calls).toBe(verdict === "limited" ? 2 : 1);

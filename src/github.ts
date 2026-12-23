@@ -1,3 +1,4 @@
+import { apiQuotas } from "./api-quotas";
 import { ownRepo } from "./loop-api";
 import { fullName, type Repo, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
@@ -184,6 +185,7 @@ function repository(repo: Repo, request?: typeof fetch): API {
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(30000),
     });
+    apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);
     // Reuse evidence only when GitHub has just confirmed that it is current.
     if (cached && res.status === 304) return JSON.parse(cached.json);
@@ -346,4 +348,44 @@ export async function changesRequested(
 
   // Exceeded maxPages without reaching the last page — fail closed.
   return true;
+}
+
+// This is a capability for one artifact of a selected Loop workspace. It
+// cannot register a batch target, change refs, or write to another PR.
+export function loopPullAPI(repo: string, pr: number, sha: string, request = fetch): API {
+  if (
+    !/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo) ||
+    !Number.isSafeInteger(pr) ||
+    pr < 1 ||
+    !/^[a-f0-9]{40}$/.test(sha)
+  )
+    throw Error("Invalid Loop PR");
+  const api = repository(repo, request);
+  const pull = "pulls/" + pr;
+  const reads = new Set([
+    pull,
+    "branches/develop",
+    "issues/" + pr + "/comments?per_page=100",
+    pull + "/reviews?per_page=100",
+    pull + "/comments?per_page=100",
+    "actions/workflows?per_page=100",
+    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    "commits/" + sha + "/check-runs?per_page=100",
+    "commits/" + sha + "/statuses?per_page=100",
+  ]);
+  return async (path, method = "GET") => {
+    if (
+      method === "GET" &&
+      (reads.has(path) ||
+        /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path) ||
+        new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
+        /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
+        /^actions\/runs\/[1-9]\d*\/jobs\?per_page=100$/.test(path))
+    )
+      return api(path);
+    if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
+      return api(path, method, { sha, merge_method: "merge" });
+    if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });
+    throw Error("Invalid Loop operation");
+  };
 }

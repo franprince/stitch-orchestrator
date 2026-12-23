@@ -244,6 +244,11 @@ export function processingFor({
     if (repo === ownRepo)
       return manualReview(row, quota.paused || stopped.includes("*") || stopped.includes(repo));
     const project = projects.get(repo);
+    if (!project && row.loopPR)
+      return {
+        status: "active",
+        reason: "Loop verifica el cambio, la revisión y el CI antes de integrar en develop.",
+      };
     if (!project) return manual("Este proyecto tiene los lotes automáticos desactivados.");
     if (row.resolution?.status === "closing") return manual("Verificando el cierre en GitHub.");
     if (row.resolution?.status === "observing")

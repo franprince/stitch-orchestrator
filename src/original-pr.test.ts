@@ -683,7 +683,28 @@ test("a Loop suggestion reaches review, fresh CI, merge and one Stitch notificat
     metrics,
     undefined,
     (repos) => worker.listForRepos(repos),
-    { repos: [repo] },
+    {
+      repos: [repo],
+      env: { OPENAI_API_KEY: "test" },
+      request: (async (_url: string) =>
+        Response.json({
+          model: "gpt-6.3-astra",
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify({ action: "start", choice: 1, reason: "Cambio útil." }),
+                },
+              ],
+            },
+          ],
+        })) as typeof fetch,
+    },
   );
   const notifications: string[] = [];
   const notify = () =>

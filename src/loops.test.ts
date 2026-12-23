@@ -449,8 +449,7 @@ test("a closed PR counts as integrated only for the revision delivered by a batc
 });
 
 test("a batch project starts a recommended suggestion without a manual request", async () => {
-  const { db, loops, source, started } = example([], { repos: [repo] });
-  db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
+  const { loops, source, started } = automaticExample();
   source.solutions = [solution("a")];
   await loops.tick();
   expect(loops.view().projects[0].ready).toBeTrue();
@@ -1061,6 +1060,11 @@ test("Loops.view() and POST /dashboard/loops avoid Metrics.rows(), skip metrics 
   }
 });
 
+const discardVote = {
+  action: "discard",
+  choice: 0,
+  reason: "Ya existe un cambio con el mismo título.",
+};
 function automaticExample(
   answer: unknown = { action: "start", choice: 1, reason: "Alcance acotado." },
 ) {
@@ -1115,16 +1119,16 @@ test("automatic starts use the best suggested alternative, share capacity and av
   await next.tick();
   expect(next.capacity()).toMatchObject({ active: 1, pending: 0 });
   expect(sent).toEqual(["b"]);
-  expect(requests).toHaveLength(0);
+  expect(requests).toHaveLength(1);
   source.tasks = [{ ...task("b", "COMPLETED"), insights: ["a"] }];
   await next.tick();
   expect(sent).toEqual(["b", "c"]);
   expect(next.view().projects[0].tasks.find((t) => t.assessment === "b")?.automatic).toContain(
-    "asesor",
+    "Astra",
   );
 });
 
-test("automatic suggestions defer to manual picks, preserve cancellation, and check the project switch at dispatch", async () => {
+test("automatic suggestions defer to manual picks, preserve cancellation, and check the credit limit at dispatch", async () => {
   const { loops, db, source, started, api, restart } = automaticExample();
   source.solutions = [solution("a"), solution("b", "a"), solution("c")];
   db.run("DELETE FROM fetched");
@@ -1135,7 +1139,7 @@ test("automatic suggestions defer to manual picks, preserve cancellation, and ch
   );
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
   api.check = async () => {
-    loops.saveLimit(5, 0, [repo]);
+    loops.saveLimit(5, 0, 0);
     return true;
   };
   await loops.tick();
@@ -1146,14 +1150,14 @@ test("automatic suggestions defer to manual picks, preserve cancellation, and ch
   expect(
     next.change(new URLSearchParams("action=settings&confirm=settings&limit=1&revision=1")),
   ).toBe("saved");
-  expect(next.capacity().automation[repo].enabled).toBeFalse();
+  expect(next.capacity().automation[repo].enabled).toBeTrue();
   const form = requestPicks("key-c");
   form.set("revision", "2");
   expect(next.change(form)).toBe("queued");
   await next.tick();
   expect(started).toEqual(["c"]);
   source.tasks = [task("c", "COMPLETED")];
-  next.saveLimit(5, 3, []);
+  next.saveLimit(5, 3, 48);
   await next.tick();
   expect(started).toEqual(["c"]);
 });
@@ -1352,11 +1356,12 @@ test("Stitch receives one discard reason per insight, including Astra decisions 
   }));
   await loops.tick();
   expect(started).toEqual([]);
+  await loops.tick();
   expect(discarded.map((d) => d.id)).toEqual(["a", "c"]);
-  expect(discarded[0].reason).toContain("mismo título");
+  expect(discarded[0].reason).toContain("Astra");
   expect(discarded[1].reason).toContain("Astra");
   await restart().tick();
-  expect(requests).toHaveLength(1);
+  expect(requests).toHaveLength(2);
   expect(discarded).toHaveLength(2);
   const mixed = automaticExample();
   mixed.source.solutions.push(solution("b", "a"));
@@ -1404,9 +1409,20 @@ test("a discarded insight is revalidated and dismissed with its etag and reason 
       throw Error("Unexpected URL");
     }) as typeof fetch,
   );
-  const loops = new Loops(db, [repo], client, () => false, new Metrics(db), undefined, undefined, {
-    repos: [repo],
-  });
+  const loops = new Loops(
+    db,
+    [repo],
+    client,
+    () => false,
+    new Metrics(db),
+    undefined,
+    undefined,
+    automaticExample({
+      action: "discard",
+      choice: 0,
+      reason: "El título coincide con un PR integrado.",
+    }).config,
+  );
   db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
   db.run("INSERT INTO metrics VALUES(?,?,?)", [
     repo,
@@ -1420,7 +1436,7 @@ test("a discarded insight is revalidated and dismissed with its etag and reason 
   expect(posts).toEqual([
     {
       path: insight.name + ":dismiss",
-      body: { etag: "etag1", dismissReason: "El título coincide con un PR integrado." },
+      body: { etag: "etag1", dismissReason: "Astra · El título coincide con un PR integrado." },
     },
   ]);
   expect(db.query("SELECT state FROM loop_dismissals").get()).toEqual({ state: "SENT" });
@@ -1449,11 +1465,11 @@ test("an unconfirmed dismissal cannot turn into an automatic start after restart
 });
 
 test("a rate-limited dismissal rechecks all alternatives before retrying", async () => {
-  const { loops, source, api, restart } = automaticExample();
+  const { loops, source, api, restart } = automaticExample(discardVote);
   source.tasks = [{ ...task("other"), title: "Proposal a" }];
   let sends = 0,
     checks = 0;
-  api.check = async () => ++checks !== 2;
+  api.check = async () => ++checks !== 3;
   api.dismiss = async () => {
     if (++sends === 1) throw new Refused("rate limited", 429);
   };
@@ -1464,12 +1480,11 @@ test("a rate-limited dismissal rechecks all alternatives before retrying", async
   await next.tick();
   await next.tick();
   expect(sends).toBe(2);
-  expect(checks).toBe(3);
+  expect(checks).toBe(4);
 });
 
 test("a rejected option cannot discard a shared insight from a wider proposal", async () => {
-  const { loops, source, discarded, config } = automaticExample();
-  config.env = {};
+  const { loops, source, discarded } = automaticExample(discardVote);
   source.solutions.push({ ...solution("b"), insights: ["a", "b"], risk: "HIGH" });
   source.tasks = [{ ...task("other"), title: "Proposal a" }];
   await loops.tick();
@@ -1493,16 +1508,17 @@ test("a second doubt waits for a new solution and does not rebill as tasks chang
   expect(started).toEqual([]);
   source.solutions[0].key = "a-v2";
   await loops.tick();
-  expect(started).toEqual(["a"]);
+  expect(requests).toHaveLength(3);
+  expect(started).toEqual([]);
 });
 
-test("nine same-goal suggestions fill five slots without charging Astra or starting a duplicate title", async () => {
+test("nine same-goal suggestions fill five slots through model decisions without starting a duplicate title", async () => {
   const { loops, source, requests, started } = automaticExample();
   source.solutions = Array.from({ length: 9 }, (_, index) => solution(String(index)));
   source.solutions[1].title = "  proposal  0   ";
-  await loops.tick();
+  for (let i = 0; i < 7; i++) await loops.tick();
   expect(started).toEqual(["0", "2", "3", "4", "5"]);
-  expect(requests).toHaveLength(0);
+  expect(requests).toHaveLength(6);
   expect(loops.capacity()).toMatchObject({ active: 5, pending: 0 });
 });
 
@@ -1541,18 +1557,19 @@ test("the orchestrator automates alongside configured batch projects", async () 
     metrics,
     undefined,
     undefined,
-    { repos: [repo, ownRepo] },
+    { ...automaticExample().config, env: { OPENAI_API_KEY: "test" }, repos: [repo, ownRepo] },
   );
+  await loops.tick();
   await loops.tick();
   expect(starts).toEqual([ownRepo, repo]);
   expect(Object.keys(loops.capacity().automation)).toEqual([ownRepo, repo]);
 });
 
-test("manual mode disables new starts, paid decisions and discards together", async () => {
-  const { loops, source, started, requests, discarded } = automaticExample();
+test("a review pause disables new starts, paid decisions and discards together", async () => {
+  const { loops, source, started, requests, discarded, config } = automaticExample();
   source.solutions.push(solution("b"), { ...solution("c"), risk: "HIGH" });
   source.tasks = [{ ...task("other"), goals: ["other"], title: "Proposal b" }];
-  loops.saveLimit(5, 0, [repo]);
+  config.ready = () => false;
   await loops.tick();
   expect(loops.view().projects[0].solutions.map((s) => s.advice.verdict)).toEqual([
     "suggest",
@@ -1582,7 +1599,8 @@ test("a GitHub sync that fails during preflight prevents both automatic starts a
 test("a stored legacy manual vote can be resolved without repeating the original evaluation", async () => {
   const s = automaticExample();
   s.source.solutions[0].risk = "HIGH";
-  s.api.check = async () => false;
+  let calls = 0;
+  s.api.check = async () => ++calls === 1;
   await s.loops.tick();
   s.db.run("UPDATE loop_decisions SET result=?", [
     JSON.stringify({ action: "manual", choice: 0, reason: "Revisar." }),
@@ -1689,10 +1707,10 @@ test("an escalated retry can start once and never reuses an old decision when pa
   s.db.run("UPDATE loop_decisions SET result=?,created=0 WHERE key LIKE 'strong:%'", [
     JSON.stringify({ error: true }),
   ]);
-  s.loops.saveLimit(1, s.loops.settings().revision, [repo]);
+  s.pause();
   await s.restart().tick();
   expect(s.requests).toHaveLength(2);
-  s.loops.saveLimit(1, s.loops.settings().revision, []);
+  s.pause(false);
   const original = s.config.request!;
   s.config.request = (async (url: string, init: RequestInit) => {
     const res = await original(url, init);
@@ -1733,7 +1751,7 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
     },
   ];
   for (const tc of cases) {
-    const s = automaticExample();
+    const s = automaticExample(discardVote);
     const failing = {
       ...solution("a"),
       problem: "Duplicated suggestion " + tc.name,
@@ -1756,6 +1774,8 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
     s.api.dismiss = async () => {
       throw tc.error;
     };
+    await s.loops.tick();
+    s.config.request = automaticExample().config.request;
     await s.loops.tick();
     const project = s.loops.view().projects[0];
     expect(project.error).toBeUndefined();
@@ -1787,7 +1807,7 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
 });
 
 test("successful dismissal removes suggestion only after SENT and exposes title, goals, reason, and state in Loops.view()", async () => {
-  const s = automaticExample();
+  const s = automaticExample(discardVote);
   s.source.solutions = [{ ...solution("a"), problem: "Redundant card fix", goals: ["goal"] }];
   s.source.tasks = [{ ...task("other"), title: "Proposal a" }];
   let presentDuringDismiss = false;
@@ -1976,7 +1996,8 @@ test("automatic view attaches automatic note only to the lower-ranked chosen alt
     { ...solution("b", "a"), rank: 2, risk: "HIGH" },
   ];
   // Hold dispatch during preflight so Astra records { action: "start", choice: 2 } while solutions remain pending.
-  s.api.check = async () => false;
+  let checks = 0;
+  s.api.check = async () => ++checks <= 2;
 
   await s.loops.tick();
   expect(s.started).toEqual([]);
@@ -2208,6 +2229,8 @@ test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches sna
     limit: full.limit,
     revision: full.revision,
     automation: full.automation,
+    credit: full.credit,
+    stitchRetryAt: 0,
     active: full.active,
     pending: expectedPending,
   });
@@ -2369,4 +2392,103 @@ test("Loops.view() memoizes by viewVersion(now) and invalidates on every state a
   const staleView = loops.view(true, now + 15 * 60_000 + 1);
   expect(snapshotCalls).toBe(snapsBeforeExpiry + 1);
   expect(staleView.projects[0].githubStale).toBeTrue();
+});
+
+test("a stale Stitch alternative prevents a paid consultation, including escalation", async () => {
+  const s = automaticExample({ action: "defer", choice: 0, reason: "Duda." });
+  s.source.solutions = ["a", "b"].map((id) => ({ ...solution(id, "a"), risk: "HIGH" }));
+  s.api.check = async (_r, _b, option) => option.id !== "b";
+  await s.loops.tick();
+  expect(s.requests).toHaveLength(0);
+  s.api.check = async () => true;
+  await s.loops.tick();
+  expect(s.requests).toHaveLength(1);
+  s.api.check = async () => false;
+  await s.restart().tick();
+  expect(s.requests).toHaveLength(1);
+});
+
+test("a Stitch 429 is retried after a durable cooldown with fresh policy and no repeated opinion", async () => {
+  const s = automaticExample();
+  s.source.solutions[0].risk = "HIGH";
+  const send = s.api.start;
+  let attempts = 0;
+  s.api.start = async (...args) => {
+    if (++attempts === 1) throw new Refused("Stitch 429", 429);
+    return send(...args);
+  };
+  await s.loops.tick();
+  const next = s.restart();
+  await next.tick();
+  expect(attempts).toBe(1);
+  expect(next.view().projects[0].solutions[0].automatic).toContain("Stitch limitó");
+  s.db.run("UPDATE loop_backoff SET until=0");
+  s.pause();
+  await next.tick();
+  expect(attempts).toBe(1);
+  s.pause(false);
+  await next.tick();
+  await next.tick();
+  expect(s.started).toEqual(["a"]);
+  expect(s.requests).toHaveLength(1);
+});
+
+test("automatic pickup rotates across busy projects in a cycle and after restart", async () => {
+  const { db } = new Queue();
+  const repos = ["first", "second", "third"];
+  const starts: string[] = [];
+  const metrics = new Metrics(db);
+  for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, new Date().toISOString()]);
+  let finished = false;
+  const boot = () =>
+    new Loops(
+      db,
+      repos,
+      {
+        read: async (r) => ({
+          ...sample(),
+          workspace: r,
+          solutions: ["1", "2", "3"].map((n) => solution(r + n)),
+          tasks: finished
+            ? starts.filter((id) => id.startsWith(r)).map((id) => task(id, "COMPLETED"))
+            : [],
+        }),
+        check: async () => true,
+        start: async (_r, _b, s) => {
+          starts.push(s.id);
+          return task(s.id);
+        },
+      },
+      () => false,
+      metrics,
+      4,
+      undefined,
+      { ...automaticExample().config, env: { OPENAI_API_KEY: "test" }, repos },
+    );
+  const loops = boot();
+  loops.saveLimit(2, 0);
+  await loops.tick();
+  await loops.tick();
+  expect(starts).toEqual(["first1", "second1"]);
+  finished = true;
+  await boot().tick();
+  await boot().tick();
+  expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
+});
+
+test("a selection HTTP 429 cools down across restart, then rechecks and counts both attempts", async () => {
+  const s = automaticExample();
+  const send = s.config.request;
+  s.config.request = (async (_url: string) => new Response("", { status: 429 })) as typeof fetch;
+  await s.loops.tick();
+  s.config.request = send;
+  const next = s.restart();
+  await next.tick();
+  expect(next.capacity().credit).toMatchObject({ used: 1, errors: 1 });
+  expect(s.requests).toHaveLength(0);
+  s.db.run("UPDATE loop_decisions SET created=0");
+  s.db.run("UPDATE loop_provider_cooldown SET until=0");
+  await next.tick();
+  expect(s.started).toEqual(["a"]);
+  expect(next.capacity().credit).toMatchObject({ used: 2, remaining: 46, errors: 1 });
 });

@@ -427,6 +427,7 @@ test("a rate limit pauses paid calls across restarts and resumes the same PR wit
   s.branch.sha = base;
   s.rateLimit(false);
   s.worker.q.db.run("UPDATE scope_backoff SET until=0");
+  s.worker.q.db.run("UPDATE loop_provider_cooldown SET until=0");
   s.worker.q.db.run("UPDATE astra_scope SET updated=0");
   await s.settle(restarted);
   expect(s.calls[1].input).toBe(s.calls[0].input);

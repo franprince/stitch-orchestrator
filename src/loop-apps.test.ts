@@ -29,14 +29,36 @@ function fixture() {
     ws("third", "third-app", "main"),
   ];
   const calls: string[] = [];
+  const starts: string[] = [];
+  const insight = { name: "i", title: "Improve", state: "ACTIVE", goals: ["g"] };
+  const assessment = {
+    name: "a",
+    title: "Fix",
+    insights: ["i"],
+    comparisonData: { axes: [{ risk: { level: "LOW" } }] },
+  };
   const hooks = { detail: (w: (typeof apps)[number]) => w };
   const request = (async (raw: string, init: RequestInit) => {
     const url = new URL(raw);
     expect(url.origin).toBe("https://jules.googleapis.com");
-    expect(init.method).toBe("GET");
+
     expect(init.redirect).toBe("error");
     const path = url.pathname.replace("/v2alpha/", "");
     calls.push(path);
+    if (init.method === "POST" && path.endsWith("/tasks")) {
+      starts.push(path);
+      return Response.json({
+        name: "t",
+        assessment: "a",
+        insights: ["i"],
+        goals: ["g"],
+        state: "QUEUED",
+      });
+    }
+    expect(init.method).toBe("GET");
+    if (path.endsWith("/goals/g")) return Response.json({ name: "g", title: "Goal" });
+    if (path.endsWith("/insights/i")) return Response.json(insight);
+    if (path.endsWith("/assessments/a")) return Response.json(assessment);
     if (path === "workspaces")
       return Response.json(
         url.searchParams.get("pageToken") === "two"
@@ -49,10 +71,9 @@ function fixture() {
     if (key === "goals") return Response.json({ goals: [{ name: "g", title: "Goal" }] });
     if (key === "insights")
       return Response.json({
-        insights: [{ name: "i", title: "Improve", state: "ACTIVE", goals: ["g"] }],
+        insights: [insight],
       });
-    if (key === "assessments")
-      return Response.json({ assessments: [{ name: "a", title: "Fix", insights: ["i"] }] });
+    if (key === "assessments") return Response.json({ assessments: [assessment] });
     if (key === "tasks") return Response.json({ tasks: [] });
     throw Error(path);
   }) as unknown as typeof fetch;
@@ -74,6 +95,7 @@ function fixture() {
       "test",
       request,
     );
+    panel.configured = true;
     const loops = new Loops(
       q.db,
       registry.repos,
@@ -82,13 +104,35 @@ function fixture() {
       panel.metrics,
       4,
       undefined,
-      { repos: [...enabled, ownRepo] },
+      {
+        repos: registry.repos,
+        cycle: { google: registry.api, batches: enabled, env: { OPENAI_API_KEY: "test" } },
+        env: { OPENAI_API_KEY: "test" },
+        request: (async (_url: string) =>
+          Response.json({
+            model: "gpt-6.3-astra",
+            status: "completed",
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                status: "completed",
+                content: [
+                  {
+                    type: "output_text",
+                    text: JSON.stringify({ action: "start", choice: 1, reason: "Cambio útil." }),
+                  },
+                ],
+              },
+            ],
+          })) as typeof fetch,
+      },
     );
     panel.loopApps = registry;
     panel.loops = loops;
     return { registry, panel, loops };
   };
-  return { ...boot(), boot, config, paused, apps, calls, hooks };
+  return { ...boot(), boot, config, paused, apps, calls, hooks, starts, db: q.db };
 }
 
 test("catalog pages are scoped to supported projects and never replace configured or ambiguous workspaces", async () => {
@@ -127,8 +171,8 @@ test("import persists only the selected apps, reads an unset base safely and lea
   expect(panel.scopes).toEqual(["brave-video-downloader", ownRepo, bookmark, "second-app"]);
   expect(panel.batchRepos).toEqual(["brave-video-downloader"]);
   expect(panel.publish).toEqual([]);
-  expect(loops.canAutomate(bookmark)).toBeFalse();
   await loops.tick();
+  expect(loops.canAutomate(bookmark)).toBeFalse();
   const view = loops.view().projects.find((p) => p.repo === bookmark)!;
   expect(view).toMatchObject({ ready: true, readOnly: true, goals: [{ id: "g", title: "Goal" }] });
   expect(
@@ -231,4 +275,60 @@ test("the private import route enforces session, origin and CSRF, then wakes bot
   expect((await send(form)).status).toBe(403);
   expect((await send({ ...form, csrf: result.csrf })).status).toBe(409);
   expect(wakes).toBe(1);
+});
+
+test("a selected app on develop gets automatic pickup immediately and after restart", async () => {
+  const { registry, loops, boot, starts, db, panel } = fixture();
+  const app = "second-app";
+  const key = (await registry.list()).find((a) => a.repo === app)!.key!;
+  expect(await registry.importSelected([key], allow)).toBe("imported");
+  db.run("INSERT INTO fetched VALUES(?,?)", [app, new Date().toISOString()]);
+  await loops.tick();
+  expect(starts).toEqual(["workspaces/second/tasks"]);
+  const restored = boot();
+  await restored.loops.tick();
+  expect(starts).toHaveLength(1);
+  for (const engine of [loops, restored.loops])
+    expect(engine.capacity().automation[app]?.enabled).toBe(true);
+  expect(panel.batchRepos).not.toContain(app);
+  expect(panel.publish).not.toContain(app);
+  expect(panel.worker.loopTargets?.(app)).toEqual([]);
+});
+
+test("legacy manual choices retire on upgrade while explicit pauses survive", async () => {
+  const { registry, panel, boot, apps, db, starts, loops, paused } = fixture();
+  const key = (await registry.list()).find((a) => a.repo === bookmark)!.key!;
+  await registry.importSelected([key], allow);
+  db.run("INSERT INTO fetched VALUES(?,?)", [bookmark, new Date().toISOString()]);
+  await loops.tick();
+  expect(starts).toEqual([]);
+  apps[2].repositories[0].config.baseBranch = "develop";
+  panel.metrics.recordSync(bookmark, "error");
+  await loops.tick();
+  const save = (repo: string, mode = "manual", rev = "0") =>
+    panel.changeWorker(
+      new URLSearchParams({
+        revision: rev,
+        action: "save",
+        limit: "6",
+        loopLimit: "5",
+        loopRevision: rev,
+        ["loopMode." + repo]: mode,
+      }),
+    );
+  expect(save("not-selected")).toBe("invalid");
+  expect(save(bookmark)).toBe("invalid");
+  db.run("UPDATE loop_settings SET data=json_set(data,'$.manualRepos',json(?))", [
+    JSON.stringify([bookmark]),
+  ]);
+  paused.add(bookmark);
+  panel.metrics.recordSync(bookmark, "ok");
+  const restored = boot().loops;
+  await restored.tick();
+  expect(restored.capacity().automation[bookmark]?.enabled).toBeTrue();
+  await restored.tick();
+  paused.clear();
+  expect(starts).toEqual([]);
+  await restored.tick();
+  expect(starts).toEqual(["workspaces/first/tasks"]);
 });
