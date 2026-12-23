@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { isGitHubRefusal } from "./github";
 import { Refused } from "./loop-api";
 import { ModelHTTPError } from "./openai-responses";
-import { isRejected } from "./routine";
+import { isRejected, routineLimited } from "./routine";
 
 export const fingerprint = (...values: unknown[]) =>
   createHash("sha256").update(JSON.stringify(values)).digest("hex");
@@ -52,6 +52,7 @@ export class LoopEffects {
           (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL) pending
         FROM loop_effects e
         WHERE repo=? AND kind='routine-review' AND created>? AND state='sent'
+          AND json_extract(result,'$.provider') IS NOT 'codex'
           AND e.rowid=(SELECT rowid FROM loop_effects
             WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
             ORDER BY created DESC,rowid DESC LIMIT 1)
@@ -60,9 +61,20 @@ export class LoopEffects {
       .all(repo, Date.now() - hour);
   }
 
+  codexState(repo: string, pr: number, sha: string) {
+    const receipt = this.latest(repo, "routine-review", repo + "/" + pr);
+    if (!receipt?.result) return;
+    const task = JSON.parse(receipt.result);
+    if (task.provider !== "codex" || task.sha !== sha || task.vote) return;
+    if (receipt.state === "retry") return "codex-queued" as const;
+    return task.failed || Date.now() - receipt.created >= hour
+      ? ("codex-unknown" as const)
+      : ("codex-running" as const);
+  }
+
   // Count unconfirmed claims as occupied. Read and reserve under the same
   // SQLite write lock, including while a previous worker is draining.
-  routineDelay(repo: string, subject: string, now: number, selection = false) {
+  routineDelay(repo: string, subject: string, now: number, skipSlots = false) {
     const counts = this.db
       .query<
         { total: number; local: number; busy: number; active: number },
@@ -78,6 +90,7 @@ export class LoopEffects {
         FROM loop_effects e
         WHERE kind IN ('routine-review','routine-scope','routine-opinion','routine-selection')
           AND state IN ('sent','unknown') AND created>?3
+          AND json_extract(result,'$.provider') IS NOT 'codex'
       ) SELECT count(*) total,count(*) FILTER (WHERE repo=?1) local,
         count(*) FILTER (WHERE running) busy,
         count(*) FILTER (WHERE running AND repo=?1) active FROM recent`,
@@ -85,9 +98,12 @@ export class LoopEffects {
       .get(repo, subject, now - hour)!;
     // Claude enforces these hourly trigger limits across all clients.
     if (counts.total >= 100 || counts.local >= 30)
-      return "Se espera la renovación del cupo horario de rutinas de Claude.";
-    if (!selection && (counts.busy >= reviewSlots.worker || counts.active >= reviewSlots.project))
-      return "Se espera un turno de revisión con Claude.";
+      return {
+        limited: true,
+        note: "Se espera la renovación del cupo horario de rutinas de Claude.",
+      };
+    if (!skipSlots && (counts.busy >= reviewSlots.worker || counts.active >= reviewSlots.project))
+      return { limited: false, note: "Se espera un turno de revisión con Claude." };
   }
 
   // Pin the first verified answer. A mutable result ref must never replace it.
@@ -114,6 +130,7 @@ export class LoopEffects {
     subject: string,
     revision: string,
     run: () => Promise<string> | Promise<void>,
+    codexOffer?: string,
   ) {
     const id = fingerprint(repo, kind, subject, revision);
     const now = Date.now();
@@ -126,16 +143,26 @@ export class LoopEffects {
     const claim = () =>
       this.db.run(
         `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'unknown',NULL)
-      ON CONFLICT(id) DO UPDATE SET state='unknown',attempts=attempts+1,created=excluded.created
+      ON CONFLICT(id) DO UPDATE SET state='unknown',attempts=attempts+1,created=excluded.created,result=NULL
       WHERE state='retry' AND created=?`,
         [id, repo, kind, subject, now, prior?.created ?? -1],
       );
+    // Only an explicit quota refusal or a full hourly window can transfer
+    // an unsent request. The original receipt arbitrates both providers.
+    const offer = (limited: boolean) =>
+      this.db.run("UPDATE loop_effects SET state='retry',result=? WHERE id=? AND state='unknown'", [
+        limited ? (codexOffer ?? null) : null,
+        id,
+      ]);
     const claimed =
-      kind === "routine-review" || kind === "routine-selection"
+      kind === "routine-review" || kind === "routine-selection" || kind === "routine-scope"
         ? this.db
             .transaction(() => {
-              const note = this.routineDelay(repo, subject, now, kind === "routine-selection");
-              return note ? { note } : claim();
+              const wait = this.routineDelay(repo, subject, now, kind !== "routine-review");
+              if (!wait) return claim();
+              if (!wait.limited || !codexOffer) return wait;
+              if (claim().changes) offer(true);
+              return { changes: 0 };
             })
             .immediate()
         : claim();
@@ -154,7 +181,7 @@ export class LoopEffects {
           isGitHubRefusal(error, [405, 409]) ||
           (error instanceof ModelHTTPError && [401, 403, 429].includes(error.status))
         )
-          this.db.run("UPDATE loop_effects SET state='retry' WHERE id=?", [id]);
+          offer(routineLimited(error));
         console.warn("Loop operation", repo, kind, read.get(id)?.state);
       }
     }

@@ -70,6 +70,32 @@ type Review = {
   };
 };
 
+export function routineVote(body: string, paths: string[], allowObsolete: boolean) {
+  const vote = decision(body, ["approve", "repair", "wait", "obsolete"] as const, paths);
+  if (
+    (vote.verdict === "obsolete" && !allowObsolete) ||
+    vote.reason.length > 500 ||
+    sensitivePatch(vote.reason) ||
+    /[<>\x60]|https?:|[\r\n]/i.test(vote.reason) ||
+    (vote.verdict !== "repair" && vote.path) ||
+    (vote.verdict === "repair" && !vote.path)
+  )
+    throw Error("Unsafe routine verdict");
+  return vote;
+}
+
+export type CodexOffer = {
+  provider: "codex";
+  purpose: "scope" | "review";
+  pr: number;
+  sha: string;
+  base: string;
+  patch: string;
+  context?: Review["context"];
+  proof?: Review["proof"];
+  autonomous: true;
+};
+
 export async function routineReview(
   effects: LoopEffects,
   api: API,
@@ -112,49 +138,84 @@ export async function routineReview(
   if (purpose !== "review") {
     const prior = effects.receipt(repo, "routine-proof", subject, reusable(purpose, evidence));
     if (prior?.state === "sent" && prior.result) {
-      const vote = decision(prior.result, ["approve"] as const, item.paths);
-      return { vote, note: vote.reason };
+      const saved = JSON.parse(prior.result);
+      const codex = saved.provider === "codex";
+      const vote = decision(
+        codex ? JSON.stringify(saved.vote) : prior.result,
+        ["approve"] as const,
+        item.paths,
+      );
+      return { vote, note: vote.reason, codex };
     }
   }
   const job = { pr: item.pr, head_sha: item.head_sha };
   const target = { base_sha: base };
   // Never send prompts, patches or credentials as part of the trigger text.
   // The routine reads the two immutable commits directly from its own repo.
-  let fired = false;
-  const receipt = await effects.once(repo, kind, subject, revision, async () => {
-    const id = randomBytes(16).toString("hex");
-    const payload = JSON.stringify({
-      mode: "loop-review",
+  // A Codex review may also establish scope, never a second opinion
+  // on GitHub Codex feedback. Store a digest, not the patch.
+  let offer: string | undefined;
+  if (purpose === "scope" || (purpose === "review" && proof && context)) {
+    const candidate: CodexOffer = {
+      provider: "codex",
       purpose,
-      id,
-      repository: fullName(repo),
-      ...job,
-      base: "develop",
-      ...target,
-      branch: "claude/review-" + id,
-      context,
-    });
-    if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
-    fired = true;
-    const started = Date.now();
-    const session = await fireRoutine(config.id, config.token, payload, request);
-    if (!session) throw Error("Unconfirmed trigger");
-    return JSON.stringify({
-      id,
-      session,
-      started,
       pr: item.pr,
       sha: item.head_sha,
-      proof,
+      base,
+      patch: proof?.patch ?? evidence,
+      context,
+      proof: proof && { patch: proof.patch, hold: proof.hold },
       autonomous: true,
-    });
-  });
+    };
+    const encoded = JSON.stringify(candidate);
+    if (!sensitivePatch(encoded.replaceAll('\\"', '"'))) offer = encoded;
+  }
+  let fired = false;
+  const receipt = await effects.once(
+    repo,
+    kind,
+    subject,
+    revision,
+    async () => {
+      const id = randomBytes(16).toString("hex");
+      const payload = JSON.stringify({
+        mode: "loop-review",
+        purpose,
+        id,
+        repository: fullName(repo),
+        ...job,
+        base: "develop",
+        ...target,
+        branch: "claude/review-" + id,
+        context,
+      });
+      if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
+      fired = true;
+      const started = Date.now();
+      const session = await fireRoutine(config.id, config.token, payload, request);
+      if (!session) throw Error("Unconfirmed trigger");
+      return JSON.stringify({
+        id,
+        session,
+        started,
+        pr: item.pr,
+        sha: item.head_sha,
+        proof,
+        autonomous: true,
+      });
+    },
+    offer,
+  );
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
+  if (receipt.state === "retry" && receipt.result)
+    return { note: "Cupo de Claude agotado. En cola para Codex en la PC.", queued: true };
   if (receipt.state === "retry")
     return { note: "Claude rechazó el envío. Se reintentará automáticamente." };
   if (receipt.state !== "sent" || !receipt.result)
     return { note: "Envío a Claude sin confirmar. No se repetirá." };
   const task: {
+    provider?: string;
+    failed?: boolean;
     id: string;
     session: string;
     started: number;
@@ -162,6 +223,14 @@ export async function routineReview(
     empty?: boolean;
     proof?: Review["proof"];
   } = JSON.parse(receipt.result);
+  const codex = task.provider === "codex";
+  if (codex && !task.vote)
+    return {
+      queued: true,
+      note: task.failed
+        ? "Revisión de Codex sin confirmar. No se repetirá."
+        : "Esperando la revisión de Codex en la PC.",
+    };
   const reply = task.vote
     ? { body: JSON.stringify(task.vote) }
     : fired
@@ -191,16 +260,7 @@ export async function routineReview(
       note: "Claude publicó una respuesta sin veredicto. Se comprobará la misma sesión sin duplicarla.",
     };
   }
-  const vote = decision(reply.body, ["approve", "repair", "wait", "obsolete"] as const, item.paths);
-  if (
-    (vote.verdict === "obsolete" && (purpose !== "review" || !proof || !context)) ||
-    vote.reason.length > 500 ||
-    sensitivePatch(vote.reason) ||
-    /[<>\x60]|https?:|[\r\n]/i.test(vote.reason) ||
-    (vote.verdict !== "repair" && vote.path) ||
-    (vote.verdict === "repair" && !vote.path)
-  )
-    throw Error("Unsafe routine verdict");
+  const vote = routineVote(reply.body, item.paths, purpose === "review" && !!proof && !!context);
   if (
     !task.vote &&
     !effects.confirm(
@@ -213,5 +273,5 @@ export async function routineReview(
     )
   )
     return { note: "Revalidando la respuesta de Claude." };
-  return { vote, note: vote.reason, proof: task.proof };
+  return { vote, note: vote.reason, proof: task.proof, codex };
 }
