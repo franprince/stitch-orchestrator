@@ -3168,8 +3168,8 @@ function releaseDetail(x) {
     content.push(notes);
   }
   if (["failed", "blocked"].includes(x.state)) {
-    const latest = data.releases?.find((r) => r.repo === x.repo);
-    const isLatest = Boolean(latest && latest.version === x.version && latest.start === x.start);
+    const latest = latestReleaseFor(x.repo);
+    const isLatest = isLatestRelease(x, latest);
     const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
     closeBtn.onclick = () => $("detail").close();
     if (!latest) {
@@ -3396,14 +3396,14 @@ function restoreReleaseTarget(requested) {
 }
 function confirmRepo() {
   const repo = $("target").value;
-  const latest = data.releases.find((x) => x.repo === repo);
+  const latest = data.releases?.find((x) => x.repo === repo) || null;
   const busy =
     latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
   $("confirmRepo").value = repo;
   $("warning").textContent =
     (busy ? "Ya hay una release en curso para " : "Publicar en producción · ") + repo;
   $("submit").disabled = !!busy || !repo;
-  if (typeof syncReleaseModal === "function") syncReleaseModal(repo, !!busy);
+  if (typeof syncReleaseModal === "function") syncReleaseModal(repo, !!busy, latest);
 }
 const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
 function onboardingInfo(entry) {
@@ -4369,12 +4369,13 @@ function syncFormCsrf(form, csrf) {
 }
 async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
+  const inModal = Boolean($("modal")?.contains?.(form));
+  if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
   const sentCsrf = body.get("csrf") ?? data.csrf;
   const inDetail = Boolean($("detail")?.contains?.(form));
-  const inModal = Boolean($("modal")?.contains?.(form));
   const modalMutation = form._modalMutation || null;
   const controls = [
     ...new Set([
@@ -4746,12 +4747,44 @@ function syncReleaseRetryInput() {
     releaseRetryInput.remove?.();
   }
 }
+function latestReleaseFor(repo) {
+  return data.releases?.find((r) => r.repo === repo) || null;
+}
+function isLatestRelease(release, latest = latestReleaseFor(release?.repo)) {
+  return Boolean(
+    release && latest && latest.version === release.version && latest.start === release.start,
+  );
+}
+function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) {
+  if (!retry) return "";
+  if (!latest) {
+    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
+  }
+  if (!isLatestRelease(retry, latest)) {
+    return (
+      "Ya existe una release posterior (" +
+      latest.version +
+      " · " +
+      releaseState(latest.state, latest.reason)[0] +
+      ")."
+    );
+  }
+  if (!["failed", "blocked"].includes(latest.state)) {
+    return (
+      "La release cambió de estado (" +
+      releaseState(latest.state, latest.reason)[0] +
+      "). Actualizá el panel."
+    );
+  }
+  return "";
+}
 function setReleaseRetry(release) {
   releaseRetry =
     release?.repo && release.version
       ? {
           repo: release.repo,
           version: release.version,
+          start: release.start,
           merge: Boolean(release.merge),
           onlyPR: Boolean(release.onlyPR),
         }
@@ -4764,9 +4797,10 @@ function setReleaseSubmitLabel(label) {
   if (releaseSubmitIcon) submitBtn.replaceChildren(releaseSubmitIcon, label);
   else submitBtn.textContent = label;
 }
-function syncReleaseModal(repo, busy) {
-  if (releaseRetry && repo !== releaseRetry.repo) setReleaseRetry(null);
+function syncReleaseModal(repo, busy, latest = latestReleaseFor(repo)) {
+  if (releaseRetry && repo && repo !== releaseRetry.repo) setReleaseRetry(null);
   const activeRetry = releaseRetry?.repo === repo ? releaseRetry : null;
+  const blockReason = activeRetry ? releaseRetryBlockReason(activeRetry, latest) : "";
   if (releaseTitleEl) {
     releaseTitleEl.textContent = activeRetry
       ? activeRetry.merge
@@ -4792,13 +4826,35 @@ function syncReleaseModal(repo, busy) {
         : "Reintentar release"
       : defaultReleaseSubmit,
   );
-  if (!busy && activeRetry) {
+  if (activeRetry && blockReason) {
+    $("warning").textContent = blockReason;
+    $("submit").disabled = true;
+  } else if (!busy && activeRetry) {
     $("warning").textContent = activeRetry.merge
       ? "Verificar producción · " + repo + " (" + activeRetry.version + ")"
       : activeRetry.onlyPR
         ? "Verificar sin publicar · " + repo + " (" + activeRetry.version + ")"
         : "Reintentar " + activeRetry.version + " · Publicar en producción · " + repo;
   }
+}
+function validateReleaseRetryBeforeSubmit() {
+  if (!releaseRetry) return true;
+  const repo = $("target")?.value || "";
+  if (repo !== releaseRetry.repo) return true;
+  const latest = latestReleaseFor(repo);
+  const busy = Boolean(
+    latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state),
+  );
+  const blockReason = releaseRetryBlockReason(releaseRetry, latest);
+  if (!busy && !blockReason) return true;
+  confirmRepo();
+  const message = blockReason || "Ya hay una release en curso para " + repo + ".";
+  if (releaseMutation) {
+    releaseMutation.setStale(message);
+  } else if ($("warning")) {
+    $("warning").textContent = message;
+  }
+  return false;
 }
 let releaseMutation = null;
 if (releaseForm) {

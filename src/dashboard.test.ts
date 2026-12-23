@@ -9655,6 +9655,7 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     ${unblockSource}
     ${source}
     return {
+      display,
       renderBatchDetail,
       releaseDetail,
       submitMutation,
@@ -10115,6 +10116,98 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
       "No se puede confirmar si esta release es la última del proyecto.",
     );
   }
+
+  // 3f. Updating releases with a newer release while #modal is open blocks retry without converting to manual release
+  api.getData().publish = [repo];
+  api.getData().stopped = [];
+  api.getData().releases = [latestFailed];
+  nextFetch = async () => Response.json({ commits: [], files: [] });
+  api.releaseDetail(latestFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalSubmit.disabled).toBeFalse();
+  expect(modalTitle.textContent).toBe("Reintentar release");
+  expect(modalSubmit.textContent).toBe("Reintentar release");
+
+  // Newer non-busy release arrives while #modal is open -> display() disables submit and keeps retry mode
+  api.getData().releases = [newerDone, latestFailed];
+  api.display();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalSubmit.disabled).toBeTrue();
+  expect(modalTitle.textContent).toBe("Reintentar release");
+  expect(modalSubmit.textContent).toBe("Reintentar release");
+  expect(modalWarning.textContent).toBe("Ya existe una release posterior (v1.1.0 · Desplegada).");
+  const retryInputAfterNewer = walk(modalForm).find(
+    (n) => n.tagName === "INPUT" && n.name === "retry",
+  );
+  expect(retryInputAfterNewer?.value).toBe(latestFailed.version);
+  expect(retryInputAfterNewer?.disabled).toBeFalse();
+  const requestsBeforeBlockedRetry = requests.length;
+  await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(requests.length).toBe(requestsBeforeBlockedRetry);
+  expect(modalDialog.open).toBeTrue();
+  expect(modalSubmit.disabled).toBeTrue();
+  expect(modalTitle.textContent).toBe("Reintentar release");
+  modalCancel.onclick();
+  expect(modalDialog.open).toBeFalse();
+
+  // Same version with newer start (even without display()) is blocked before submit without converting to manual release
+  api.getData().releases = [latestFailed];
+  api.releaseDetail(latestFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalSubmit.disabled).toBeFalse();
+  const sameVersionNewerStart = {
+    ...latestFailed,
+    start: latestFailed.start + 60_000,
+  };
+  api.getData().releases = [sameVersionNewerStart, latestFailed];
+  const requestsBeforeSameVersionNewerStart = requests.length;
+  let blockedPrevented = false;
+  modalForm.onsubmit({
+    currentTarget: modalForm,
+    preventDefault() {
+      blockedPrevented = true;
+    },
+    submitter: modalSubmit,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  expect(blockedPrevented).toBeTrue();
+  expect(requests.length).toBe(requestsBeforeSameVersionNewerStart);
+  expect(modalDialog.open).toBeTrue();
+  expect(modalSubmit.disabled).toBeTrue();
+  expect(modalTitle.textContent).toBe("Reintentar release");
+  expect(modalSubmit.textContent).toBe("Reintentar release");
+  expect(modalWarning.textContent).toContain("Ya existe una release posterior");
+  expect(walk(modalForm).find((n) => n.tagName === "INPUT" && n.name === "retry")?.value).toBe(
+    latestFailed.version,
+  );
+  modalCancel.onclick();
+  expect(modalDialog.open).toBeFalse();
+
+  // Missing latest release reference while #modal is open also blocks retry without converting to manual release
+  api.getData().releases = [latestFailed];
+  api.releaseDetail(latestFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  api.getData().releases = [];
+  api.display();
+  expect(modalSubmit.disabled).toBeTrue();
+  expect(modalTitle.textContent).toBe("Reintentar release");
+  expect(modalWarning.textContent).toContain(
+    "No se puede confirmar si esta release es la última del proyecto.",
+  );
+  const requestsBeforeMissingLatest = requests.length;
+  await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(requests.length).toBe(requestsBeforeMissingLatest);
+  modalCancel.onclick();
+  expect(modalDialog.open).toBeFalse();
 
   // 4. 401 on batch-recover redirects to /dashboard
   api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
