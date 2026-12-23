@@ -609,7 +609,7 @@ export class Loops {
           const goals = [...new Set(options.flatMap((s) => s.goals))];
           const reason = inventory.stitchRetryAt
             ? "Stitch limitó los pedidos."
-            : !inventory.credit.remaining
+            : !inventory.credit.remaining && !this.decisions!.subscription(p.repo)
               ? "Cupo de modelos agotado."
               : (this.cycle && !goals.length) ||
                   goals.some((id) => {
@@ -1214,22 +1214,24 @@ export class Loops {
     this.withAdvice(snap, this.githubFreshness(now), now, actions);
     // Honor explicit requests and cached decisions first. Rotate the single
     // new selection per poll across the live registry, including after restart.
-    const priority = { start: 0, discard: 1, ask: 2, wait: 3 };
+    const priority = (plan: Plan) =>
+      plan.action === "ask" && plan.question.routine?.poll
+        ? 2
+        : { start: 0, discard: 1, ask: 3, wait: 4 }[plan.action];
     const cursor = this.db
       .query<{ repo: string }, []>("SELECT repo FROM loop_cursor WHERE id=1")
       .get();
     const start = cursor ? this.repos.indexOf(cursor.repo) + 1 : 0;
     const rank = (r: string) =>
       (this.repos.indexOf(r) + this.repos.length - start) % this.repos.length;
-    actions.sort(
-      (a, b) => priority[a.plan.action] - priority[b.plan.action] || rank(a.repo) - rank(b.repo),
-    );
+    actions.sort((a, b) => priority(a.plan) - priority(b.plan) || rank(a.repo) - rank(b.repo));
     let active = snap.active;
     let asked = false;
     const startsByRepo = new Map<string, Solution[]>();
     for (const { repo, githubAt, plan: initial } of actions) {
       if (initial.action === "start" && active >= snap.limit) continue;
-      if (initial.action === "ask" && (asked || active >= snap.limit)) break;
+      const poll = initial.action === "ask" && initial.question.routine?.poll;
+      if (initial.action === "ask" && !poll && (asked || active >= snap.limit)) break;
       const snapshot = this.boards.get(repo)!;
       const { board } = snapshot;
       const first = initial.options[0];
@@ -1254,7 +1256,7 @@ export class Loops {
         return (
           !snapshot.error &&
           !this.retryAt() &&
-          (evaluated || this.budget.canSelect()) &&
+          (evaluated || this.decisions!.subscription(repo) || this.budget.canSelect()) &&
           !this.stopped(repo) &&
           this.canAutomate(repo) &&
           this.automation?.ready?.(repo) !== false &&
@@ -1278,23 +1280,24 @@ export class Loops {
         }
         return current();
       };
+      const verifyOptions = async (options: Plan["options"]) => {
+        for (const option of options)
+          if (!current() || !(await this.api.check(repo, board, option))) return false;
+        return current();
+      };
       let plan = initial;
       if (plan.action === "ask") {
-        try {
-          let valid = true;
-          for (const option of plan.options)
-            if (!current() || !(await this.api.check(repo, board, option))) {
-              valid = false;
-              break;
-            }
-          if (!valid || !current() || !(await verifyGoals())) continue;
-        } catch {
-          snapshot.error = "No se pudo verificar la solución.";
-          continue;
+        if (!poll) {
+          try {
+            if (!(await verifyOptions(plan.options)) || !(await verifyGoals())) continue;
+          } catch {
+            snapshot.error = "No se pudo verificar la solución.";
+            continue;
+          }
+          this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
+          asked = true;
         }
-        this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
-        asked = true;
-        await this.decisions!.ask(repo, plan.question);
+        await this.decisions!.ask(repo, plan.question, current);
         evaluated = true;
         if (!current()) continue;
         const project = snap.projects.find((p) => p.repo === repo)!;
@@ -1306,13 +1309,11 @@ export class Loops {
           await this.dismiss(repo, board, plan, current);
           continue;
         }
-        if (
-          plan.action !== "start" ||
-          active >= snap.limit ||
-          !(await this.api.check(repo, board, plan.item)) ||
-          !current()
-        )
-          continue;
+        if (plan.action !== "start" || active >= snap.limit) continue;
+        // Recheck all alternatives for a delayed decision. A rejected or
+        // superseded alternative changes the question Claude answered.
+        const options = this.decisions!.subscription(repo) ? plan.options : [plan.item];
+        if (!(await verifyOptions(options)) || !current()) continue;
         const { advice: _, ...item } = plan.item;
         // Automatic work never becomes a pending manual order. Reserve only
         // after rechecking the policy, capacity and current solution.
