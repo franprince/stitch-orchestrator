@@ -85,6 +85,7 @@ export class Loops {
   readonly budget;
   private cycle?: LoopCycle;
   private boards = new Map<string, Snapshot>();
+  private repoGeneration = new Map<string, number>();
   private dismissalErrors = new Map<string, Map<string, DismissalError>>();
   private decisions?: LoopDecisions;
   private running?: Promise<void>;
@@ -978,6 +979,7 @@ export class Loops {
   }
 
   forgetRepo(repo: string) {
+    this.repoGeneration.set(repo, (this.repoGeneration.get(repo) ?? 0) + 1);
     this.boards.delete(repo);
     this.dismissalErrors.delete(repo);
     this.db.run("UPDATE loop_orders SET state='CANCELLED' WHERE repo=? AND state='PENDING'", [
@@ -989,10 +991,15 @@ export class Loops {
 
   private async sync(repo: string) {
     if (this.stopped(repo) || !this.repos.includes(repo)) return;
+    const generation = this.repoGeneration.get(repo) ?? 0;
+    const current = () =>
+      !this.stopped(repo) &&
+      this.repos.includes(repo) &&
+      (this.repoGeneration.get(repo) ?? 0) === generation;
     const previous = this.boards.get(repo);
     try {
       const board = await this.api.read(repo);
-      if (this.stopped(repo) || !this.repos.includes(repo)) return;
+      if (!current()) return;
       const tasksByAssessment = new Map<string, LoopTask>();
       for (const t of board.tasks) {
         if (t.assessment && !tasksByAssessment.has(t.assessment)) {
@@ -1037,7 +1044,7 @@ export class Loops {
           `goals=${board.goals.length} waiting=${board.waiting?.length ?? 0} solutions=${board.solutions.length} tasks=${board.tasks.length}`,
         );
     } catch (err) {
-      if (this.stopped(repo) || !this.repos.includes(repo)) return;
+      if (!current()) return;
       if (!previous?.error) {
         const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
         console.warn("Stitch Loop sync failed", repo, status ? status[1] : "unknown");

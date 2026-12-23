@@ -3133,6 +3133,135 @@ test("removing an app mid-sync does not skip subsequent repositories in the same
   expect(loops.view().projects.every((p) => p.ready)).toBe(true);
 });
 
+test("removing and reimporting an app while api.read is pending discards the obsolete sync result and error", async () => {
+  // Case 1: Pre-removal read resolves after removal + reimport -> stale board is discarded.
+  const { db } = new Queue();
+  const repos = ["alpha"];
+  let readCalls = 0;
+  let releaseOldRead!: () => void;
+  const oldReadPending = new Promise<void>((resolve) => {
+    releaseOldRead = resolve;
+  });
+  let oldReadStarted!: () => void;
+  const oldReadReady = new Promise<void>((resolve) => {
+    oldReadStarted = resolve;
+  });
+
+  const loops = new Loops(
+    db,
+    repos,
+    {
+      read: async () => {
+        readCalls++;
+        if (readCalls === 1) {
+          oldReadStarted();
+          await oldReadPending;
+          return { ...sample(), workspace: "ws-old", solutions: [solution("old-1")] };
+        }
+        return { ...sample(), workspace: "ws-new", solutions: [solution("new-1")] };
+      },
+      check: async () => true,
+      start: async (_r, _b, s) => task(s.id),
+    },
+    () => false,
+    new Metrics(db),
+  );
+
+  const firstTick = loops.tick();
+  await oldReadReady;
+
+  repos.splice(repos.indexOf("alpha"), 1);
+  loops.forgetRepo("alpha");
+  repos.push("alpha");
+  const revisionAfterForget = loops.syncRevision;
+
+  releaseOldRead();
+  await firstTick;
+
+  expect(loops.syncRevision).toBe(revisionAfterForget);
+  const afterStaleRead = loops.view().projects.find((p) => p.repo === "alpha");
+  expect(afterStaleRead).toMatchObject({
+    repo: "alpha",
+    ready: false,
+    error: undefined,
+    at: 0,
+    solutions: [],
+    tasks: [],
+  });
+
+  // Subsequent sync reads the new registration cleanly.
+  await loops.tick();
+  const afterNewRead = loops.view().projects.find((p) => p.repo === "alpha");
+  expect(afterNewRead?.ready).toBe(true);
+  expect(afterNewRead?.solutions.map((s) => s.key)).toEqual(["key-new-1"]);
+
+  // Case 2: Pre-removal read rejects after removal + reimport -> previous board and error are NOT restored.
+  const db2 = new Queue().db;
+  const repos2 = ["alpha"];
+  let readCalls2 = 0;
+  let releaseFailingRead!: () => void;
+  const failingReadPending = new Promise<void>((resolve) => {
+    releaseFailingRead = resolve;
+  });
+  let failingReadStarted!: () => void;
+  const failingReadReady = new Promise<void>((resolve) => {
+    failingReadStarted = resolve;
+  });
+
+  const loops2 = new Loops(
+    db2,
+    repos2,
+    {
+      read: async () => {
+        readCalls2++;
+        if (readCalls2 === 1) {
+          return { ...sample(), workspace: "ws-old", solutions: [solution("old-1")] };
+        }
+        if (readCalls2 === 2) {
+          failingReadStarted();
+          await failingReadPending;
+          throw new Error("Stitch 500");
+        }
+        return { ...sample(), workspace: "ws-new", solutions: [solution("new-1")] };
+      },
+      check: async () => true,
+      start: async (_r, _b, s) => task(s.id),
+    },
+    () => false,
+    new Metrics(db2),
+  );
+
+  await loops2.tick();
+  expect(loops2.view().projects[0]?.solutions.map((s) => s.key)).toEqual(["key-old-1"]);
+
+  const failingTick = loops2.tick();
+  await failingReadReady;
+
+  repos2.splice(repos2.indexOf("alpha"), 1);
+  loops2.forgetRepo("alpha");
+  repos2.push("alpha");
+  const revisionAfterForget2 = loops2.syncRevision;
+
+  releaseFailingRead();
+  await failingTick;
+
+  expect(loops2.syncRevision).toBe(revisionAfterForget2);
+  const afterStaleError = loops2.view().projects.find((p) => p.repo === "alpha");
+  expect(afterStaleError).toMatchObject({
+    repo: "alpha",
+    ready: false,
+    error: undefined,
+    at: 0,
+    solutions: [],
+    tasks: [],
+  });
+
+  await loops2.tick();
+  const afterRecovery = loops2.view().projects.find((p) => p.repo === "alpha");
+  expect(afterRecovery?.ready).toBe(true);
+  expect(afterRecovery?.solutions.map((s) => s.key)).toEqual(["key-new-1"]);
+});
+
 test("removing an app while a pending order check is in flight prevents submission and still processes other repos", async () => {
   const { db } = new Queue();
   const repos = ["alpha", "beta"];
