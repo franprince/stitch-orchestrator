@@ -935,7 +935,7 @@ export class Dashboard {
     const detail = prDetailData(repo, num, rows, batches, { byPR, byBatch });
     if (!detail) return null;
     const decision = this.worker.scopeDecision(repo, num, detail.pr.sha);
-    return decision ? { ...detail, scopeDecision: decision } : detail;
+    return { ...detail, ...(decision ? { scopeDecision: decision } : {}) };
   }
   async handle(req: Request) {
     const u = new URL(req.url),
