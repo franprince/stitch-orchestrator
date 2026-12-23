@@ -975,12 +975,22 @@ export class Loops {
     if (imported || !this.running) this.wake();
   }
 
+  forgetRepo(repo: string) {
+    this.boards.delete(repo);
+    this.dismissalErrors.delete(repo);
+    this.db.run("UPDATE loop_orders SET state='CANCELLED' WHERE repo=? AND state='PENDING'", [
+      repo,
+    ]);
+    this.cachedView = undefined;
+    this.syncRevision++;
+  }
+
   private async sync(repo: string) {
-    if (this.stopped(repo)) return;
+    if (this.stopped(repo) || !this.repos.includes(repo)) return;
     const previous = this.boards.get(repo);
     try {
       const board = await this.api.read(repo);
-      if (this.stopped(repo)) return;
+      if (this.stopped(repo) || !this.repos.includes(repo)) return;
       const tasksByAssessment = new Map<string, LoopTask>();
       for (const t of board.tasks) {
         if (t.assessment && !tasksByAssessment.has(t.assessment)) {
@@ -1025,7 +1035,7 @@ export class Loops {
           `goals=${board.goals.length} waiting=${board.waiting?.length ?? 0} solutions=${board.solutions.length} tasks=${board.tasks.length}`,
         );
     } catch (err) {
-      if (this.stopped(repo)) return;
+      if (this.stopped(repo) || !this.repos.includes(repo)) return;
       if (!previous?.error) {
         const status = err instanceof Error && /^Stitch (\d{3})$/.exec(err.message);
         console.warn("Stitch Loop sync failed", repo, status ? status[1] : "unknown");

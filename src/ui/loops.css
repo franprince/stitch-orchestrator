@@ -31,17 +31,34 @@
 }
 .loop-app-list {
   display: grid;
-  gap: 6px;
+  gap: 18px;
   margin-top: 16px;
+}
+.loop-app-section {
+  display: grid;
+  gap: 8px;
+}
+.loop-app-section-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.loop-app-group {
+  display: grid;
+  gap: 8px;
 }
 .loop-app {
   display: flex;
   align-items: center;
   gap: 12px;
   margin: 0;
-  padding: 12px;
+  padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 9px;
+  background: color-mix(in srgb, var(--inset) 55%, var(--panel));
   cursor: pointer;
   overflow-wrap: anywhere;
 }
@@ -56,17 +73,6 @@
 .loop-app:has(:enabled):hover {
   border-color: var(--purple);
 }
-.loop-app:has(:disabled:not(:checked)) {
-  padding-block: 8px;
-}
-.loop-app:has(:disabled) > span {
-  display: flex;
-  flex: 1;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 2px 12px;
-}
 .loop-app input {
   flex: none;
   accent-color: var(--purple);
@@ -74,6 +80,68 @@
 .loop-app small {
   display: block;
   margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.loop-app-imported {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  cursor: default;
+}
+.loop-app-imported.is-confirming {
+  border-color: color-mix(in srgb, var(--purple) 45%, var(--line));
+}
+.loop-app-info {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.loop-app-name {
+  font-weight: 540;
+  color: var(--text);
+}
+.loop-app-remove {
+  flex: none;
+  height: 30px;
+  padding-inline: 12px;
+  font-size: 12px;
+}
+.loop-app-confirm {
+  display: flex;
+  flex-basis: 100%;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.loop-app-confirm-note {
+  margin-top: 0;
+  color: var(--soft);
+}
+.loop-app-confirm-actions {
+  gap: 8px;
+  margin-left: auto;
+}
+.loop-app-confirm-actions .btn {
+  height: 30px;
+  padding-inline: 12px;
+  font-size: 12px;
+}
+.loop-app-readonly {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  cursor: default;
+  background: color-mix(in srgb, var(--inset) 35%, transparent);
+  border-color: color-mix(in srgb, var(--line) 75%, transparent);
+  opacity: 0.72;
+}
+.loop-app-readonly .loop-app-name {
+  color: var(--soft);
+}
+.loop-app-badge {
+  margin-top: 0;
   color: var(--muted);
 }
 #loop-groups {

@@ -150,9 +150,9 @@ test("catalog pages are scoped to supported projects and never replace configure
   const rows = await registry.list();
   expect(rows.map((a) => [a.repo, a.status])).toEqual([
     [bookmark, "available"],
-    ["brave-video-downloader", "added"],
+    ["brave-video-downloader", "configured"],
     ["second-app", "ambiguous"],
-    [ownRepo, "added"],
+    [ownRepo, "configured"],
     ["third-app", "paused"],
   ]);
   expect(rows.filter((a) => a.key)).toHaveLength(1);
@@ -331,4 +331,141 @@ test("legacy manual choices retire on upgrade while explicit pauses survive", as
   expect(starts).toEqual([]);
   await restored.tick();
   expect(starts).toEqual(["workspaces/first/tasks"]);
+});
+
+test("imported apps classify as added, stay removable when omitted from Stitch catalog, and cannot remove server-configured repos", async () => {
+  const { registry, apps, boot, db } = fixture();
+  const key = (await registry.list()).find((a) => a.repo === bookmark)!.key!;
+  expect(await registry.importSelected([key], allow)).toBe("imported");
+
+  const listed = await registry.list();
+  expect(listed.find((a) => a.repo === bookmark)?.status).toBe("added");
+  expect(listed.find((a) => a.repo === "brave-video-downloader")?.status).toBe("configured");
+  expect(listed.find((a) => a.repo === ownRepo)?.status).toBe("configured");
+
+  // Remove the imported workspace from the remote Stitch catalog to simulate a stale import.
+  const idx = apps.findIndex((w) => w.name === "workspaces/first");
+  apps.splice(idx, 1);
+
+  const staleList = await registry.list();
+  expect(staleList.find((a) => a.repo === bookmark)).toEqual({
+    repo: bookmark,
+    branch: "",
+    status: "added",
+  });
+  expect(JSON.stringify(staleList)).not.toContain("workspaces/");
+
+  // Invalid names, duplicates, ownRepo, server-configured, and unauthorized requests are rejected.
+  expect(registry.removeSelected([], allow)).toBe("invalid");
+  expect(registry.removeSelected(["../bad"], allow)).toBe("invalid");
+  expect(registry.removeSelected([ownRepo], allow)).toBe("invalid");
+  expect(registry.removeSelected([bookmark, bookmark], allow)).toBe("invalid");
+  expect(registry.removeSelected(["brave-video-downloader"], allow)).toBe("stale");
+  expect(registry.removeSelected([bookmark], () => false)).toBe("stale");
+
+  // Stale import can be removed cleanly and stays gone across restarts.
+  expect(registry.removeSelected([bookmark], allow)).toBe("removed");
+  expect(registry.repos).not.toContain(bookmark);
+  expect(
+    db
+      .query<{ repo: string }, [string]>("SELECT repo FROM loop_imports WHERE repo=?")
+      .get(bookmark),
+  ).toBeNull();
+  expect(registry.removeSelected([bookmark], allow)).toBe("stale");
+  expect(boot().registry.repos).not.toContain(bookmark);
+});
+
+test("POST /dashboard/loops/apps action=remove enforces security checks, calls forgetRepo, and evicts from Dashboard.scopes", async () => {
+  const { panel, loops, registry, db } = fixture();
+  const sid = "c".repeat(64);
+  const session = { csrf: "tok-1", expires: Date.now() + 60000 };
+  panel.sessions.set(sid, session);
+  const send = (form?: Record<string, string>, origin = new URL(endpoint).origin) =>
+    panel.handle(
+      new Request(endpoint, {
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+        method: form ? "POST" : "GET",
+        body: form && new URLSearchParams(form),
+      }),
+    );
+
+  // Import bookmark-save first.
+  const { apps } = await (await send()).json();
+  const pick = apps.find((a: { repo: string }) => a.repo === bookmark).key;
+  const importedRes = await (
+    await send({ csrf: "tok-1", pick, confirm: "import:1" })
+  ).json();
+  expect(importedRes.result).toBe("imported");
+  const csrf = importedRes.csrf;
+  expect(panel.scopes).toContain(bookmark);
+
+  // Populate Loops state: board cache, pending local order, cachedView.
+  await loops.tick();
+  expect(loops.view().projects.some((p) => p.repo === bookmark)).toBeTrue();
+  db.run("INSERT INTO loop_orders VALUES(?,?,?,?,?,'PENDING')", [
+    bookmark,
+    "first",
+    "a-pending",
+    JSON.stringify({
+      id: "a-pending",
+      key: "k-pending",
+      title: "Pending",
+      problem: "Problem",
+      goals: ["g"],
+      insights: ["i"],
+    }),
+    Date.now(),
+  ]);
+  const revBefore = loops.syncRevision;
+
+  // Reject bad origin, bad CSRF, bad confirm, and non-removable server repo.
+  expect(
+    (
+      await send(
+        { action: "remove", repo: bookmark, confirm: "remove:1", csrf },
+        "https://evil.example",
+      )
+    ).status,
+  ).toBe(403);
+  expect(
+    (await send({ action: "remove", repo: bookmark, confirm: "remove:1", csrf: "wrong" })).status,
+  ).toBe(403);
+  expect(
+    (await send({ action: "remove", repo: bookmark, confirm: "remove:2", csrf })).status,
+  ).toBe(400);
+  expect(
+    (await send({ action: "remove", repo: ownRepo, confirm: "remove:1", csrf })).status,
+  ).toBe(400);
+  expect(
+    (
+      await send({
+        action: "remove",
+        repo: "brave-video-downloader",
+        confirm: "remove:1",
+        csrf,
+      })
+    ).status,
+  ).toBe(409);
+
+  // Valid removal rotates CSRF, clears Loops state, cancels pending order, and evicts from scopes.
+  const removedRes = await (
+    await send({ action: "remove", repo: bookmark, confirm: "remove:1", csrf })
+  ).json();
+  expect(removedRes.result).toBe("removed");
+  expect(removedRes.csrf).not.toBe(csrf);
+  expect(registry.repos).not.toContain(bookmark);
+  expect(panel.scopes).not.toContain(bookmark);
+  expect(loops.syncRevision).toBeGreaterThan(revBefore);
+  expect(loops.view().projects.some((p) => p.repo === bookmark)).toBeFalse();
+  expect(
+    db
+      .query<{ state: string }, [string, string]>(
+        "SELECT state FROM loop_orders WHERE repo=? AND assessment=?",
+      )
+      .get(bookmark, "a-pending")?.state,
+  ).toBe("CANCELLED");
+
+  const snap = panel.snapshot(removedRes.csrf);
+  expect(snap.loopRepos).not.toContain(bookmark);
+  expect(snap.prRepos).not.toContain(bookmark);
 });
