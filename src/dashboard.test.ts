@@ -575,7 +575,7 @@ test("worker and Loops settings save together, reject partial or stale edits and
     singleMinutes: "0",
     loopRevision: "0",
     loopLimit: "8",
-    ["loopMode." + repo]: "manual",
+    loopCredit: "12",
   };
   const invalidEdits: Record<string, string>[] = [
     { parallelBatches: "0" },
@@ -587,6 +587,9 @@ test("worker and Loops settings save together, reject partial or stale edits and
     { singleMinutes: "1.5" },
     { idleSeconds: "2e2" },
     { loopLimit: "21" },
+    { loopCredit: "-1" },
+    { loopCredit: "1.5" },
+    { loopCredit: "10000" },
     { ["loopMode." + repo]: "other" },
     { ["loopMode." + ownRepo]: "auto" },
     { "loopMode.spoty-stats": "manual" },
@@ -606,7 +609,8 @@ test("worker and Loops settings save together, reject partial or stale edits and
   expect(boot().view()).toMatchObject({
     revision: 1,
     limit: 8,
-    automation: { [repo]: { enabled: false } },
+    automation: { [repo]: { enabled: true } },
+    credit: { limit: 12 },
   });
   expect((await state()).loopCapacity).toMatchObject({
     revision: 1,
@@ -623,7 +627,7 @@ test("worker and Loops settings save together, reject partial or stale edits and
     batchSize: 7,
     limit: 100,
   });
-  const auto = { ...form, revision: "1", loopRevision: "1", ["loopMode." + repo]: "auto" };
+  const auto = { ...form, revision: "1", loopRevision: "1", loopCredit: "48" };
   expect((await send("/worker", auto)).status).toBe(303);
   expect(wakes).toBe(2);
   expect(boot().view()).toMatchObject({
@@ -3693,13 +3697,30 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
 
   const snap = sampleSnapshot({
     stopped: [],
+    apiQuotas: [
+      {
+        provider: "GitHub REST",
+        at: 1000,
+        limits: [{ unit: "pedidos", remaining: 134, limit: 5000, reset: null }],
+      },
+      { provider: "Stitch", at: 0, limits: [] },
+    ],
     loopCapacity: {
       active: 0,
       pending: 0,
       limit: 5,
       revision: 0,
+      credit: {
+        limit: 48,
+        used: 2,
+        remaining: 46,
+        purposes: {},
+        counts: {},
+        errors: 0,
+        unconfirmed: 0,
+      },
       automation: {
-        [repo]: { enabled: false, astra: true },
+        [repo]: { enabled: true, astra: true },
         "spoty-stats": { enabled: true, astra: false },
       },
     },
@@ -3794,9 +3815,11 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
   const limitsTab = findAll(detailContent, (el) => el.id === "service-tab-limits")[0];
   expect(limitsTab.getAttribute("aria-selected")).toBe("true");
   const limitsPanel = findAll(detailContent, (el) => el.id === "service-panel-limits")[0];
-  expect(findAll(limitsPanel, (el) => el.name === "loopMode." + repo)[0].value).toBe("manual");
-  expect(findAll(limitsPanel, (el) => el.name === "loopMode.spoty-stats")[0].value).toBe("auto");
+  expect(findAll(limitsPanel, (el) => el.name === "loopCredit")[0].value).toBe(48);
+  expect(findAll(limitsPanel, (el) => el.name?.startsWith("loopMode."))).toHaveLength(0);
   expect(textOf(limitsPanel)).toContain("Sin Astra");
+  expect(textOf(limitsPanel)).toContain("134 de 5000 pedidos");
+  expect(textOf(limitsPanel)).toContain("Cupo no disponible");
   const limitSubmits = findAll(
     limitsPanel,
     (el) => el.tagName === "BUTTON" && el.type === "submit",

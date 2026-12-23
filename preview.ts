@@ -496,6 +496,8 @@ for (const [i, repo] of loopRepos.entries()) {
   const goals = ["Accesibilidad", "Rendimiento", "Calidad del código"].map((title, n) => ({
     id: String(n),
     title,
+    health: n === 2 ? 3 : 1,
+    progress: n === 2 ? "Great" : "Evaluando sugerencias.",
   }));
   const first = {
     problem,

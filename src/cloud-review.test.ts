@@ -878,6 +878,7 @@ test("a primary Astra 429 waits across restarts and rechecks live inputs before 
     expect(s.calls).toHaveLength(0);
     const latest = s.current();
     latest.cloud!.jobs[0].retryAt = 1;
+    s.worker.q.db.run("UPDATE loop_provider_cooldown SET until=0");
     s.worker.save(latest, "awaiting");
     s.astra.verdict = "ok";
     s.signals.stale = stale;

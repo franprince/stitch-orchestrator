@@ -1,3 +1,4 @@
+import { apiQuotas } from "./api-quotas";
 // Callers can distinguish an explicit refusal from a request that may
 // already have been billed. Never include provider bodies in an error.
 export class ModelHTTPError extends Error {
@@ -73,6 +74,7 @@ export async function createOpenAIResponse({
       },
     }),
   });
+  apiQuotas.observe("OpenAI", res);
   if (!res.ok) throw new ModelHTTPError(res.status, "OpenAI Responses");
   const data = await res.json();
   const messages = Array.isArray(data?.output)

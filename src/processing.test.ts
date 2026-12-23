@@ -414,10 +414,9 @@ test("the Manual filter excludes an automated orchestrator Loop PR waiting for r
         "action=save&revision=0&limit=6&loopLimit=5&loopRevision=0&loopMode.stitch-orchestrator=manual",
       ),
     ),
-  ).toBe("save");
-  expect(status(95, ownRepo)?.status).toBe("manual");
-  expect(manual().total).toBe(5);
-  loops.saveLimit(5, 1, []);
+  ).toBe("invalid");
+  expect(status(95, ownRepo)?.status).toBe("active");
+  expect(manual().total).toBe(4);
   panel.metrics.recordSync(ownRepo, "error");
   expect(loops.automaticPRs(ownRepo).size).toBe(0);
   expect(status(95, ownRepo)?.status).toBe("blocked");

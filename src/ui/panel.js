@@ -995,7 +995,17 @@ function emptyList(groups, hasFilters, hasQuery, unassigned, otherCount, repo = 
       linkToPRs.href = "#prs";
       return linkToPRs;
     };
-    if (repo && outsideWorker(repo)) {
+    if (repo && data.loopCapacity?.automation?.[repo]?.enabled && !data.batchRepos.includes(repo)) {
+      box.append(
+        el("h3", "", "Revisión automática de Loops"),
+        el(
+          "p",
+          "",
+          "Los PRs vinculados a una tarea de Stitch se revisan e integran por separado en develop.",
+        ),
+        viewUnassigned || viewPRs(),
+      );
+    } else if (repo && outsideWorker(repo)) {
       box.append(
         el("h3", "", "Merge manual"),
         el("p", "", "Este repositorio revisa con Codex y requiere confirmación antes del merge."),
@@ -3395,8 +3405,13 @@ function reviewControls() {
   const form = workerForm("review-controls", "/dashboard/worker" + location.hash);
   form.noValidate = true;
   const setting = (name, title, unit, detail) => {
-    const [min, max] = ranges[name] || [1, 20];
-    const value = name === "loopLimit" ? loops.limit : data.quota[name];
+    const [min, max] = name === "loopCredit" ? [0, 9999] : ranges[name] || [1, 20];
+    const value =
+      name === "loopCredit"
+        ? loops.credit.limit
+        : name === "loopLimit"
+          ? loops.limit
+          : data.quota[name];
     const input =
       name === "batchSize" || name === "parallelBatches"
         ? el("select")
@@ -3447,44 +3462,60 @@ function reviewControls() {
     capacityNote,
   );
   const projects = Object.entries(loops?.automation ?? {});
-  if (projects.length) {
-    const summary = span("");
-    const switches = [];
-    const count = () => {
-      summary.textContent =
-        switches.filter((s) => s.value === "auto").length + " de " + projects.length + " proyectos";
-    };
+  if (loops?.credit || projects.length) {
+    const credit = loops.credit;
     const modes = settingsGroup(
-      "Inicio automático de Loops",
-      summary,
+      "Automatización de Loops",
+      span("", projects.length + " proyectos"),
       el(
         "p",
         "settings-note",
-        "El worker inicia sugerencias, informa descartes y pide una segunda opinión si hay dudas. Los PRs de Loop del orquestador se integran en develop tras la revisión y el CI. Se consume cupo de Stitch y Codex. Las consultas a modelos se facturan por API.",
+        "Todos los proyectos se procesan automáticamente hasta Great (+3). Usá Pausa para detener un proyecto. Las sesiones de Stitch, Codex y los lotes tienen cupos separados.",
       ),
     );
+    if (credit) {
+      modes.append(
+        setting(
+          "loopCredit",
+          "Consultas de modelos en 24 h",
+          "",
+          credit.used +
+            " usadas · " +
+            credit.remaining +
+            " disponibles" +
+            (credit.nextAt ? " · Próxima a partir de " + date(credit.nextAt) : ""),
+        ),
+      );
+      const { selection = 0, review = 0, scope = 0, repair = 0, escalation = 0 } = credit.purposes;
+      modes.append(
+        el(
+          "p",
+          "settings-note",
+          "Selección " +
+            selection +
+            " · Revisión " +
+            review +
+            " · Alcance " +
+            scope +
+            " · Corrección " +
+            repair +
+            " · Segunda opinión " +
+            escalation +
+            " · Errores HTTP " +
+            credit.errors +
+            " · Sin confirmar " +
+            credit.unconfirmed,
+        ),
+      );
+    }
     for (const [repo, mode] of projects) {
-      const select = el("select");
-      select.name = "loopMode." + repo;
-      select.setAttribute("aria-label", "Inicio de Loops en " + repo);
-      select.add(new Option("Automático", "auto"));
-      select.add(new Option("Manual", "manual"));
-      select.value = mode.enabled ? "auto" : "manual";
-      switches.push(select);
-      select.onchange = count;
       const name = span("", repo);
       if (!mode.astra)
         name.append(el("small", "muted", "Sin Astra ni Fable · evaluación en espera"));
-      modes.append(el("label", "loop-mode", name, select));
+      modes.append(
+        div("loop-mode", name, span("muted", (credit?.counts?.[repo] ?? 0) + " consultas")),
+      );
     }
-    count();
-    modes.append(
-      el(
-        "p",
-        "settings-note",
-        "Manual detiene los nuevos inicios, descartes y segundas opiniones automáticas de Loops. También detiene la revisión y el merge automáticos del propio orquestador. Las tareas en curso continúan.",
-      ),
-    );
     form.append(modes);
   }
   form.append(
@@ -3698,10 +3729,55 @@ function healthDetail(options = {}) {
       "El panel consulta los PRs cada minuto con Loops habilitado y cada cinco minutos en los demás casos.",
     ),
   ];
+  const quotas = data.apiQuotas ?? [];
   const limitsPanel = data.quota
     ? [
         ...(data.quota.nextAt
           ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))]
+          : []),
+        ...(quotas.length
+          ? [
+              settingsGroup(
+                "Cuotas de las API",
+                quotas.filter((q) => q.limits.length).length + " con datos",
+                el(
+                  "p",
+                  "muted",
+                  "Última respuesta con datos por proveedor. Los límites pueden variar por modelo o clave. No indican saldo de dinero ni créditos de la cuenta.",
+                ),
+                ...quotas.map((q) =>
+                  div(
+                    "api-reading",
+                    el("strong", "", q.provider),
+                    ...(q.limited ? [span("orange", "Último pedido limitado")] : []),
+                    ...q.limits.map((x) =>
+                      el(
+                        "p",
+                        x.remaining ? "" : "orange",
+                        x.remaining +
+                          " de " +
+                          x.limit +
+                          " " +
+                          x.unit +
+                          " disponibles al consultar" +
+                          (x.reset ? " · Reinicio " + date(x.reset) : ""),
+                      ),
+                    ),
+                    ...(!q.limits.length ? [span("muted", "Cupo no disponible")] : []),
+                    ...(q.at ? [span("muted", "Lectura " + date(q.at))] : []),
+                  ),
+                ),
+              ),
+              el(
+                "p",
+                "",
+                "Cupo local de lotes · " +
+                  data.quota.remaining +
+                  " de " +
+                  data.quota.limit +
+                  " disponibles en 24 h",
+              ),
+            ]
           : []),
         reviewControls(),
       ]

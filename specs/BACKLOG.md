@@ -1,0 +1,8 @@
+# Loop automation milestones
+
+1. Establish the Stitch API contract, reproduce the missed pickups and define safe terminal states.
+2. Give each selected project fair admission and each model call an auditable quota reservation.
+3. Reconcile task results with GitHub, request repairs, synchronize outcomes and run each drained goal again.
+4. Exercise the lifecycle offline and expose outstanding work, usage and waits on the dashboard.
+
+See [Loops to Great](2026-12-22-loops-to-great/spec.md).

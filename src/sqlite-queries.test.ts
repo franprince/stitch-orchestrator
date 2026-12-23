@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
 import { Dashboard } from "./dashboard";
 import {
@@ -514,6 +515,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     repos: enabledRepos,
     publish: ["nihongo-renshuu"],
     releases: baselineReleases,
+    apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
     csrf: "csrf-token",
   };
