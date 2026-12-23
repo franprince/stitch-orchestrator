@@ -9442,7 +9442,7 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     private entries: [string, string][];
     constructor(form: any) {
       this.entries = walk(form)
-        .filter((n) => n.tagName === "INPUT" && n.name)
+        .filter((n) => (n.tagName === "INPUT" || n.tagName === "SELECT") && n.name && !n.disabled)
         .map((n) => [n.name, String(n.value ?? "")]);
     }
     [Symbol.iterator]() {
@@ -9486,6 +9486,12 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   const modalForm = makeElement("", "form");
   modalForm.method = "post";
   modalForm.action = "/dashboard/release";
+  const modalTitle = document.getElementById("create-title");
+  modalTitle.tagName = "H2";
+  modalTitle.textContent = "Crear release manual";
+  const modalLead = makeElement("", "p");
+  modalLead.textContent =
+    "Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.";
   const modalTarget = document.getElementById("target");
   modalTarget.tagName = "SELECT";
   modalTarget.name = "repo";
@@ -9506,10 +9512,19 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   const modalSubmit = document.getElementById("submit");
   modalSubmit.tagName = "BUTTON";
   modalSubmit.type = "submit";
+  modalSubmit.textContent = "Encolar release";
   const modalActions = makeElement("", "div");
   modalActions.className = "dialog-actions flex";
   modalActions.append(modalCancel, modalSubmit);
-  modalForm.append(modalTarget, modalConfirm, modalCsrf, modalWarning, modalActions);
+  modalForm.append(
+    modalTitle,
+    modalLead,
+    modalTarget,
+    modalConfirm,
+    modalCsrf,
+    modalWarning,
+    modalActions,
+  );
   modalDialog.append(modalForm);
   modalDialog.querySelector = (sel: string) => (sel === "form" ? modalForm : makeElement());
   modalForm.querySelector = (sel: string) =>
@@ -9748,19 +9763,29 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   );
   expect(retryHandoffBtn).toBeTruthy();
   expect(retryHandoffBtn.disabled).toBeFalse();
+  expect(textOf(detailContent.children[footerIdx])).toContain(
+    "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.",
+  );
 
-  // Clicking Reintentar release… closes #detail, preselects repo in #modal with production warning, and focuses #target
+  // Clicking Reintentar release… closes #detail, preselects repo in #modal with retry version & copy, and focuses #target
   modalFocusedTarget = false;
   retryHandoffBtn.onclick();
   expect(detailDialog.open).toBeFalse();
   expect(modalDialog.open).toBeTrue();
   expect(modalTarget.value).toBe(repo);
   expect(modalConfirm.value).toBe(repo);
-  expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
+  expect(modalTitle.textContent).toBe("Reintentar release");
+  expect(modalLead.textContent).toBe(
+    "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.",
+  );
+  expect(modalSubmit.textContent).toBe("Reintentar release");
+  expect(modalWarning.textContent).toBe(
+    "Reintentar " + latestFailed.version + " · Publicar en producción · " + repo,
+  );
   expect(modalSubmit.disabled).toBeFalse();
   expect(modalFocusedTarget).toBeTrue();
 
-  // 3a. Release blocked (409) keeps #modal open and preserves #releases
+  // 3a. Release blocked (409) keeps #modal open, sends retry version, and preserves #releases
   nextFetch = async () =>
     Response.json(
       {
@@ -9771,11 +9796,13 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
       { status: 409 },
     );
   await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+  expect(requests[requests.length - 1].body.get("retry")).toBe(latestFailed.version);
   expect(modalDialog.open).toBeTrue();
   expect(modalSubmit.disabled).toBeTrue();
   expect(locationObj.hash).toBe("#releases");
 
-  // 3b. Release queued (200) closes #modal and keeps #releases
+  // 3b. Release queued (200) sends retry version, closes #modal, clears retry state, and keeps #releases
   nextFetch = async () =>
     Response.json({
       result: "queued",
@@ -9798,11 +9825,126 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   });
   await new Promise((r) => setTimeout(r, 10));
   expect(relPrevented).toBeTrue();
+  expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+  expect(requests[requests.length - 1].body.get("retry")).toBe(latestFailed.version);
   expect(modalDialog.open).toBeFalse();
   expect(document.getElementById("notice").firstElementChild.textContent).toContain(
     "Release en cola",
   );
   expect(locationObj.hash).toBe("#releases");
+
+  // 3b-ii. Merge retry preserves version and uses production-verification copy
+  const latestMergedFailed = {
+    ...latestFailed,
+    version: "v1.0.1-merged",
+    merge: "c".repeat(40),
+  };
+  api.getData().releases = [latestMergedFailed];
+  nextFetch = async () => Response.json({ commits: [], files: [] });
+  api.releaseDetail(latestMergedFailed);
+  const mergeRetryBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Verificar producción…",
+  );
+  expect(mergeRetryBtn).toBeTruthy();
+  expect(textOf(detailContent.children[detailContent.children.length - 1])).toContain(
+    "Solo comprueba la publicación del commit integrado.",
+  );
+  mergeRetryBtn.onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalTitle.textContent).toBe("Verificar producción");
+  expect(modalLead.textContent).toBe("Solo comprueba la publicación del commit integrado.");
+  expect(modalSubmit.textContent).toBe("Verificar producción");
+  expect(modalWarning.textContent).toBe(
+    "Verificar producción · " + repo + " (" + latestMergedFailed.version + ")",
+  );
+  nextFetch = async () =>
+    Response.json({ result: "queued", snapshot: { ...baseData, csrf: "csrf-3" } });
+  await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+  expect(requests[requests.length - 1].body.get("retry")).toBe(latestMergedFailed.version);
+  expect(modalDialog.open).toBeFalse();
+
+  // 3b-iii. onlyPR retry preserves version and uses verify-without-publishing copy
+  const latestOnlyPrFailed = {
+    ...latestFailed,
+    version: "v1.0.2-onlypr",
+    onlyPR: true,
+  };
+  api.getData().releases = [latestOnlyPrFailed];
+  nextFetch = async () => Response.json({ commits: [], files: [] });
+  api.releaseDetail(latestOnlyPrFailed);
+  const onlyPrRetryBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+  );
+  expect(onlyPrRetryBtn).toBeTruthy();
+  expect(textOf(detailContent.children[detailContent.children.length - 1])).toContain(
+    "Actualiza el PR y comprueba el CI sin publicar.",
+  );
+  onlyPrRetryBtn.onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalTitle.textContent).toBe("Reintentar verificación");
+  expect(modalLead.textContent).toBe("Actualiza el PR y comprueba el CI sin publicar.");
+  expect(modalSubmit.textContent).toBe("Reintentar release");
+  expect(modalWarning.textContent).toBe(
+    "Verificar sin publicar · " + repo + " (" + latestOnlyPrFailed.version + ")",
+  );
+  nextFetch = async () =>
+    Response.json({ result: "queued", snapshot: { ...baseData, csrf: "csrf-3" } });
+  await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+  expect(requests[requests.length - 1].body.get("retry")).toBe(latestOnlyPrFailed.version);
+  expect(modalDialog.open).toBeFalse();
+
+  // 3b-iv. Changing project, closing #modal, or opening #new clears retry so manual releases never send retry
+  const otherRepo = "franprince/other-app";
+  api.getData().publish = [repo, otherRepo];
+  api.getData().releases = [latestOnlyPrFailed];
+  nextFetch = async () => Response.json({ commits: [], files: [] });
+  api.releaseDetail(latestOnlyPrFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  // Changing target project clears retry and restores manual copy
+  modalTarget.value = otherRepo;
+  modalTarget.onchange();
+  expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalSubmit.textContent).toBe("Encolar release");
+  expect(modalWarning.textContent).toBe("Publicar en producción · " + otherRepo);
+  nextFetch = async () =>
+    Response.json({ result: "queued", snapshot: { ...baseData, csrf: "csrf-3" } });
+  await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+  expect(requests[requests.length - 1].body.get("repo")).toBe(otherRepo);
+  expect(requests[requests.length - 1].body.has("retry")).toBeFalse();
+  expect(modalDialog.open).toBeFalse();
+
+  // Closing via cancel clears retry; opening manual release via #new omits retry
+  api.getData().publish = [repo];
+  api.getData().releases = [latestFailed];
+  nextFetch = async () => Response.json({ commits: [], files: [] });
+  api.releaseDetail(latestFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  modalCancel.onclick();
+  expect(modalDialog.open).toBeFalse();
+  expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalSubmit.textContent).toBe("Encolar release");
+
+  document.getElementById("new").onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalSubmit.textContent).toBe("Encolar release");
+  expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
+  nextFetch = async () =>
+    Response.json({ result: "queued", snapshot: { ...baseData, csrf: "csrf-3" } });
+  await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(requests[requests.length - 1].url).toBe("/dashboard/release");
+  expect(requests[requests.length - 1].body.get("repo")).toBe(repo);
+  expect(requests[requests.length - 1].body.has("retry")).toBeFalse();
+  expect(modalDialog.open).toBeFalse();
 
   // 3c. Disabled guards on latest failed release (!publishEnabled, paused, busy)
   api.getData().publish = [];

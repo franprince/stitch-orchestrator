@@ -3224,16 +3224,23 @@ function releaseDetail(x) {
           ? "El proyecto está en pausa. Reanudalo para reintentar la release."
           : busy
             ? "Ya hay una release en curso para " + x.repo + "."
-            : "Encola una nueva release manual desde develop hacia main.";
-      const retryBtn = Object.assign(el("button", "btn primary", "Reintentar release…"), {
-        type: "button",
-        disabled,
-      });
+            : x.merge
+              ? "Solo comprueba la publicación del commit integrado."
+              : x.onlyPR
+                ? "Actualiza el PR y comprueba el CI sin publicar."
+                : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.";
+      const retryBtn = Object.assign(
+        el("button", "btn primary", x.merge ? "Verificar producción…" : "Reintentar release…"),
+        {
+          type: "button",
+          disabled,
+        },
+      );
       if (title) retryBtn.title = title;
       retryBtn.onclick = () => {
         detailReturnFocus = null;
         if ($("detail").open) $("detail").close();
-        openReleaseModal(x.repo);
+        openReleaseModal(x.repo, x);
       };
       content.push(
         div(
@@ -3341,6 +3348,7 @@ function confirmRepo() {
   $("warning").textContent =
     (busy ? "Ya hay una release en curso para " : "Publicar en producción · ") + repo;
   $("submit").disabled = !!busy || !repo;
+  if (typeof syncReleaseModal === "function") syncReleaseModal(repo, !!busy);
 }
 const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
 function onboardingInfo(entry) {
@@ -4477,7 +4485,7 @@ async function submitMutation(form, submitter, kind) {
     } else {
       notice(message, true);
     }
-    if (currentRelease() && payload?.snapshot) {
+    if (currentRelease() && payload?.snapshot && !modalMutation?.isLocked?.()) {
       guard.release();
       restoreReleaseTarget(body.get("repo"));
       refreshedModal = true;
@@ -4654,6 +4662,89 @@ $("repo").onchange = () => {
   display();
 };
 const releaseForm = $("modal").querySelector("form");
+const releaseTitleEl = $("create-title");
+const releaseLeadEl =
+  Array.from(releaseForm?.children || []).find((n) => n.tagName === "P" && !n.id && !n.className) ||
+  null;
+const releaseSubmitSvg = $("submit")?.querySelector?.("svg");
+const releaseSubmitIcon =
+  releaseSubmitSvg?.tagName?.toLowerCase?.() === "svg" ? releaseSubmitSvg : null;
+const defaultReleaseTitle = releaseTitleEl?.textContent || "Crear release manual";
+const defaultReleaseLead =
+  releaseLeadEl?.textContent ||
+  "Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.";
+const defaultReleaseSubmit = "Encolar release";
+let releaseRetry = null;
+let releaseRetryInput = null;
+function syncReleaseRetryInput() {
+  if (!releaseForm) return;
+  if (releaseRetry?.version) {
+    if (!releaseRetryInput) {
+      releaseRetryInput = Object.assign(el("input"), { type: "hidden", name: "retry" });
+    }
+    releaseRetryInput.disabled = false;
+    releaseRetryInput.value = releaseRetry.version;
+    if (!releaseForm.contains?.(releaseRetryInput)) releaseForm.append(releaseRetryInput);
+  } else if (releaseRetryInput) {
+    releaseRetryInput.value = "";
+    releaseRetryInput.disabled = true;
+    releaseRetryInput.remove?.();
+  }
+}
+function setReleaseRetry(release) {
+  releaseRetry =
+    release?.repo && release.version
+      ? {
+          repo: release.repo,
+          version: release.version,
+          merge: Boolean(release.merge),
+          onlyPR: Boolean(release.onlyPR),
+        }
+      : null;
+  syncReleaseRetryInput();
+}
+function setReleaseSubmitLabel(label) {
+  const submitBtn = $("submit");
+  if (!submitBtn) return;
+  if (releaseSubmitIcon) submitBtn.replaceChildren(releaseSubmitIcon, label);
+  else submitBtn.textContent = label;
+}
+function syncReleaseModal(repo, busy) {
+  if (releaseRetry && repo !== releaseRetry.repo) setReleaseRetry(null);
+  const activeRetry = releaseRetry?.repo === repo ? releaseRetry : null;
+  if (releaseTitleEl) {
+    releaseTitleEl.textContent = activeRetry
+      ? activeRetry.merge
+        ? "Verificar producción"
+        : activeRetry.onlyPR
+          ? "Reintentar verificación"
+          : "Reintentar release"
+      : defaultReleaseTitle;
+  }
+  if (releaseLeadEl) {
+    releaseLeadEl.textContent = activeRetry
+      ? activeRetry.merge
+        ? "Solo comprueba la publicación del commit integrado."
+        : activeRetry.onlyPR
+          ? "Actualiza el PR y comprueba el CI sin publicar."
+          : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar."
+      : defaultReleaseLead;
+  }
+  setReleaseSubmitLabel(
+    activeRetry
+      ? activeRetry.merge
+        ? "Verificar producción"
+        : "Reintentar release"
+      : defaultReleaseSubmit,
+  );
+  if (!busy && activeRetry) {
+    $("warning").textContent = activeRetry.merge
+      ? "Verificar producción · " + repo + " (" + activeRetry.version + ")"
+      : activeRetry.onlyPR
+        ? "Verificar sin publicar · " + repo + " (" + activeRetry.version + ")"
+        : "Reintentar " + activeRetry.version + " · Publicar en producción · " + repo;
+  }
+}
 let releaseMutation = null;
 if (releaseForm) {
   const releaseActions = releaseForm.querySelector(".dialog-actions");
@@ -4676,11 +4767,13 @@ if (releaseForm) {
   }
 }
 $("target").onchange = () => {
+  setReleaseRetry(null);
   releaseMutation?.setIdle();
   confirmRepo();
 };
-function openReleaseModal(requestedRepo) {
+function openReleaseModal(requestedRepo, retryRelease = null) {
   releaseDialog++;
+  setReleaseRetry(retryRelease);
   if ($("cancel")) $("cancel").disabled = false;
   if ($("target")) $("target").disabled = false;
   releaseMutation?.setIdle();
@@ -4695,7 +4788,15 @@ function openReleaseModal(requestedRepo) {
   else $("submit")?.focus?.({ preventScroll: true });
 }
 $("new").onclick = () => openReleaseModal();
-$("cancel").onclick = () => $("modal").close();
+$("cancel").onclick = () => {
+  setReleaseRetry(null);
+  confirmRepo();
+  $("modal").close();
+};
+$("modal").addEventListener?.("close", () => {
+  setReleaseRetry(null);
+  confirmRepo();
+});
 if (releaseForm) {
   releaseForm.onsubmit = (event) => {
     event.preventDefault();
