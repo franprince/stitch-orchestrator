@@ -9454,6 +9454,39 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   const detailDialog = document.getElementById("detail");
   const detailContent = document.getElementById("detail-content");
   detailDialog.append(detailContent);
+  // Wire #modal form elements just like real HTML markup so release handoff can submit via #modal
+  const modalDialog = document.getElementById("modal");
+  const modalForm = makeElement("", "form");
+  modalForm.method = "post";
+  modalForm.action = "/dashboard/release";
+  const modalTarget = document.getElementById("target");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  let modalFocusedTarget = false;
+  modalTarget.focus = () => {
+    modalFocusedTarget = true;
+  };
+  const modalConfirm = document.getElementById("confirmRepo");
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  const modalCsrf = makeElement("", "input");
+  modalCsrf.name = "csrf";
+  modalCsrf.value = "csrf-1";
+  const modalWarning = document.getElementById("warning");
+  const modalCancel = document.getElementById("cancel");
+  modalCancel.tagName = "BUTTON";
+  modalCancel.type = "button";
+  const modalSubmit = document.getElementById("submit");
+  modalSubmit.tagName = "BUTTON";
+  modalSubmit.type = "submit";
+  const modalActions = makeElement("", "div");
+  modalActions.className = "dialog-actions flex";
+  modalActions.append(modalCancel, modalSubmit);
+  modalForm.append(modalTarget, modalConfirm, modalCsrf, modalWarning, modalActions);
+  modalDialog.append(modalForm);
+  modalDialog.querySelector = (sel: string) => (sel === "form" ? modalForm : makeElement());
+  modalForm.querySelector = (sel: string) =>
+    sel === ".dialog-actions" ? modalActions : sel === "#release-feedback" ? null : makeElement();
 
   const replaced: string[] = [];
   const locationObj: any = {
@@ -9662,18 +9695,45 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   );
   expect(locationObj.hash).toBe("#lotes");
 
-  // 3. Release detail retry submits via JSON, closes detail on queued, and keeps #releases
+  // 3. Release detail hands off latest failed release to #modal, keeps .modal-footer below release-notes, and preserves #releases
   locationObj.hash = "#releases";
-  api.releaseDetail(baseData.releases[0]);
+  const latestFailed = {
+    ...baseData.releases[0],
+    pr: 188,
+    main: "a".repeat(40),
+    sha: "b".repeat(40),
+  };
+  api.getData().releases = [latestFailed];
+  nextFetch = async () => Response.json({ commits: [], files: [] });
+  api.releaseDetail(latestFailed);
   expect(detailDialog.open).toBeTrue();
-  const relForm = walk(detailContent).find(
-    (n) => n.tagName === "FORM" && n.action === "/dashboard/release",
+  // No inline /dashboard/release form inside #detail; .modal-footer must come after div.release-notes
+  expect(
+    walk(detailContent).find((n) => n.tagName === "FORM" && n.action === "/dashboard/release"),
+  ).toBeUndefined();
+  const notesIdx = detailContent.children.findIndex((n: any) => n.className === "release-notes");
+  const footerIdx = detailContent.children.findIndex((n: any) => n.className === "modal-footer");
+  expect(notesIdx).toBeGreaterThan(-1);
+  expect(footerIdx).toBe(detailContent.children.length - 1);
+  expect(footerIdx).toBeGreaterThan(notesIdx);
+  const retryHandoffBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
   );
-  expect(relForm).toBeTruthy();
-  const relSubmitBtn = relForm.querySelectorAll('button[type="submit"]')[0];
-  expect(relSubmitBtn.disabled).toBeFalse();
+  expect(retryHandoffBtn).toBeTruthy();
+  expect(retryHandoffBtn.disabled).toBeFalse();
 
-  // 3a. Release blocked (409) keeps detail open and requires a refresh
+  // Clicking Reintentar release… closes #detail, preselects repo in #modal with production warning, and focuses #target
+  modalFocusedTarget = false;
+  retryHandoffBtn.onclick();
+  expect(detailDialog.open).toBeFalse();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalTarget.value).toBe(repo);
+  expect(modalConfirm.value).toBe(repo);
+  expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
+  expect(modalSubmit.disabled).toBeFalse();
+  expect(modalFocusedTarget).toBeTrue();
+
+  // 3a. Release blocked (409) keeps #modal open and preserves #releases
   nextFetch = async () =>
     Response.json(
       {
@@ -9683,12 +9743,12 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
       },
       { status: 409 },
     );
-  await api.submitMutation(relForm, relSubmitBtn, "release");
-  expect(detailDialog.open).toBeTrue();
-  expect(relSubmitBtn.disabled).toBeTrue();
+  await api.submitMutation(modalForm, modalSubmit, "release");
+  expect(modalDialog.open).toBeTrue();
+  expect(modalSubmit.disabled).toBeTrue();
   expect(locationObj.hash).toBe("#releases");
 
-  // 3b. Release queued (200) closes detail modal and keeps #releases
+  // 3b. Release queued (200) closes #modal and keeps #releases
   nextFetch = async () =>
     Response.json({
       result: "queued",
@@ -9696,23 +9756,99 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
     });
   let relPrevented = false;
   api.getData().stopped = [];
-  api.releaseDetail(baseData.releases[0]);
-  const freshRelease = walk(detailContent).find(
-    (n) => n.tagName === "FORM" && n.action === "/dashboard/release",
-  );
-  freshRelease.onsubmit({
+  api.releaseDetail(latestFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(detailDialog.open).toBeFalse();
+  expect(modalDialog.open).toBeTrue();
+  modalForm.onsubmit({
+    currentTarget: modalForm,
     preventDefault() {
       relPrevented = true;
     },
-    submitter: freshRelease.querySelectorAll('button[type="submit"]')[0],
+    submitter: modalSubmit,
   });
   await new Promise((r) => setTimeout(r, 10));
   expect(relPrevented).toBeTrue();
-  expect(detailDialog.open).toBeFalse();
+  expect(modalDialog.open).toBeFalse();
   expect(document.getElementById("notice").firstElementChild.textContent).toContain(
     "Release en cola",
   );
   expect(locationObj.hash).toBe("#releases");
+
+  // 3c. Disabled guards on latest failed release (!publishEnabled, paused, busy)
+  api.getData().publish = [];
+  api.releaseDetail(latestFailed);
+  const disabledUnpub = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+  );
+  expect(disabledUnpub.disabled).toBeTrue();
+  expect(disabledUnpub.title).toBe("Releases no habilitadas");
+  expect(textOf(detailContent.children[detailContent.children.length - 1])).toContain(
+    "Las releases no están habilitadas para este proyecto.",
+  );
+
+  api.getData().publish = [repo];
+  api.getData().stopped = [repo];
+  api.releaseDetail(latestFailed);
+  const disabledPaused = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
+  );
+  expect(disabledPaused.disabled).toBeTrue();
+  expect(disabledPaused.title).toBe("Proyecto en pausa");
+  expect(textOf(detailContent.children[detailContent.children.length - 1])).toContain(
+    "El proyecto está en pausa. Reanudalo para reintentar la release.",
+  );
+  api.getData().stopped = [];
+
+  // 3d. Superseded failed/blocked release renders read-only footer with Ver última release below release-notes
+  const newerDone = {
+    repo,
+    version: "v1.1.0",
+    start: latestFailed.start + 60_000,
+    state: "done",
+    message: "Deployed",
+  };
+  const olderBlocked = {
+    repo,
+    version: "v0.9.0",
+    start: latestFailed.start - 60_000,
+    state: "blocked",
+    message: "Timeout",
+  };
+  api.getData().releases = [newerDone, latestFailed, olderBlocked];
+  api.releaseDetail(latestFailed);
+  expect(detailDialog.open).toBeTrue();
+  expect(
+    walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…"),
+  ).toBeUndefined();
+  const supNotesIdx = detailContent.children.findIndex((n: any) => n.className === "release-notes");
+  const supFooterIdx = detailContent.children.findIndex((n: any) => n.className === "modal-footer");
+  expect(supNotesIdx).toBeGreaterThan(-1);
+  expect(supFooterIdx).toBe(detailContent.children.length - 1);
+  expect(supFooterIdx).toBeGreaterThan(supNotesIdx);
+  const supFooter = detailContent.children[supFooterIdx];
+  expect(textOf(supFooter)).toContain("Ya existe una release posterior (v1.1.0 · Desplegada).");
+  const viewLatestBtn = walk(supFooter).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Ver última release",
+  );
+  expect(viewLatestBtn).toBeTruthy();
+
+  // Clicking Ver última release updates #detail to show the latest release
+  viewLatestBtn.onclick();
+  expect(detailDialog.open).toBeTrue();
+  expect(textOf(detailContent)).toContain("v1.1.0");
+  expect(textOf(detailContent)).toContain("Desplegada");
+
+  // Superseded blocked release also omits retry button and offers Ver última release
+  api.releaseDetail(olderBlocked);
+  expect(
+    walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…"),
+  ).toBeUndefined();
+  expect(
+    walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === "Ver última release"),
+  ).toBeTruthy();
 
   // 4. 401 on batch-recover redirects to /dashboard
   api.renderBatchDetail({ batch: eligibleBatch, recoveryNext: {} });
@@ -12754,20 +12890,27 @@ test("shared modal mutation controller covers recover, release retry, confirmRev
   expect(noticeEl.firstElementChild.textContent).toContain("No se pudo enviar la solicitud");
   env.clearNotice();
 
-  // --- 2. modalRetryForm (release): loading copy, 409 stale, network failure ---
+  // --- 2. releaseDetail handoff -> #modal releaseForm: loading copy, 409 stale, network failure ---
   env.releaseDetail({
     id: 1,
     repo,
+    version: "v1.0.0",
+    start: Date.now() - 60_000,
     state: "failed",
     reason: "ci-failed",
     updated: Date.now(),
   });
-  const releaseForm = walk(detailContent).find(
-    (n) => n.tagName === "FORM" && n.action === "/dashboard/release",
+  const detailRetryBtn = walk(detailContent).find(
+    (n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…",
   );
-  const releaseSubmit = releaseForm.querySelectorAll('button[type="submit"]')[0];
-  const releaseStatus = walk(releaseForm).find((n) => n.getAttribute("aria-live") === "polite");
-  const releaseAlert = walk(releaseForm).find((n) => n.getAttribute("role") === "alert");
+  expect(detailRetryBtn).toBeTruthy();
+  detailRetryBtn.onclick();
+  expect(detailDialog.open).toBeFalse();
+  expect(modalDialog.open).toBeTrue();
+  const releaseForm = modalForm;
+  const releaseSubmit = modalSubmit;
+  const releaseStatus = walk(releaseForm).find((n) => n.getAttribute?.("aria-live") === "polite");
+  const releaseAlert = walk(releaseForm).find((n) => n.getAttribute?.("role") === "alert");
   let resolveRel!: () => void;
   fetchHandler = () =>
     new Promise<Response>((resolve) => {
