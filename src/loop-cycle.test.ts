@@ -929,3 +929,64 @@ test("a partial or cross-project trigger configuration cannot switch to direct i
     expect(s.events).toEqual([]);
   }
 });
+
+test("an imported PR with an older GitHub base snapshot uses live develop and rechecks it before merging", async () => {
+  for (const scenario of [
+    "clean",
+    "diverged",
+    "unproven",
+    "moved",
+    "changed metadata",
+    "missing CI",
+  ]) {
+    const s = reviewFixture();
+    const old = "c".repeat(40);
+    s.pr.base.sha = old;
+    s.control.ci = scenario === "missing CI";
+    const mock = s.cycle.client!(repo, 8, head);
+    const compared: string[] = [];
+    let tip = base;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "branches/develop") return { commit: { sha: tip } };
+      if (path.startsWith("compare/")) {
+        compared.push(path);
+        if (path === "compare/" + old + "..." + base + "?per_page=1") {
+          if (scenario === "unproven") return {};
+          return {
+            base_commit: { sha: old },
+            merge_base_commit: { sha: scenario === "diverged" ? head : old },
+            status: scenario === "diverged" ? "diverged" : "ahead",
+            ahead_by: 3,
+            behind_by: scenario === "diverged" ? 1 : 0,
+            files: [],
+          };
+        }
+        if (path === "compare/" + base + "..." + head + "?per_page=1")
+          return {
+            ...(await s.api(path)),
+            base_commit: { sha: base },
+            merge_base_commit: { sha: old },
+          };
+        throw Error("Unexpected comparison");
+      }
+      if (path.startsWith("actions/workflows")) {
+        if (scenario === "moved") tip = "e".repeat(40);
+        if (scenario === "changed metadata") s.pr.base.sha = head;
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    if (scenario === "diverged" || scenario === "unproven") {
+      expect(s.events).toEqual([]);
+      continue;
+    }
+    expect(s.body()).toMatchObject({ base_sha: base, head_sha: head });
+    expect(compared).toContain("compare/" + base + "..." + head + "?per_page=1");
+    expect(compared).toContain("compare/" + old + "..." + base + "?per_page=1");
+    s.sign("verified");
+    await s.boot().tick();
+    expect(s.pr.merged).toBe(scenario === "clean");
+    expect(s.events.filter((e) => e.endsWith("/fire"))).toHaveLength(1);
+    expect(s.loops.capacity().credit.used).toBe(0);
+  }
+});

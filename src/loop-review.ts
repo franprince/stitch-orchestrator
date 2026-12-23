@@ -183,14 +183,24 @@ export class LoopReview {
     const target = pull.base?.sha;
     const valid = (p: Awaited<ReturnType<API>>) =>
       writablePR(p, repo, num, sha) && p.head.ref === item.branch && p.base.sha === target;
-    if (
-      !oid.test(base) ||
-      !oid.test(target) ||
-      !valid(pull) ||
-      (target !== base && repo !== ownRepo) ||
-      !current()
-    )
+    if (!oid.test(base) || !oid.test(target) || !valid(pull) || !current())
       return hold("Esperando la base actual de develop.");
+    // GitHub can retain an earlier base snapshot even on a clean PR. Prove
+    // ancestry before reviewing the live target. Never substitute the old
+    // snapshot for the base used by the diff, routine, CI or final check.
+    if (target !== base && repo !== ownRepo) {
+      const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
+      if (
+        ancestry?.base_commit?.sha !== target ||
+        ancestry.merge_base_commit?.sha !== target ||
+        ancestry.status !== "ahead" ||
+        ancestry.behind_by !== 0 ||
+        !Number.isSafeInteger(ancestry.ahead_by) ||
+        ancestry.ahead_by < 1 ||
+        !current()
+      )
+        return hold("Falta verificar el historial de develop.");
+    }
     const feedback = await githubFeedback(api, item);
     if (
       feedback.summary?.state === "RUNNING" ||
