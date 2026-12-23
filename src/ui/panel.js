@@ -3258,6 +3258,53 @@ function releaseDetail(x) {
   showDetail(x.repo, ...content);
   if (notes) void releaseNotes(x, notes);
 }
+function deploymentCard(repo, entry) {
+  const states = {
+    done: ["Desplegado", "green"],
+    running: ["En curso", "blue"],
+    building: ["En curso", "blue"],
+    pending: ["Pendiente", "orange"],
+    queued: ["En cola", "orange"],
+    error: ["Fallido", "pink"],
+    failed: ["Fallido", "pink"],
+    canceled: ["Cancelado", "muted"],
+    cancelled: ["Cancelado", "muted"],
+    empty: ["Sin despliegues", "muted"],
+  };
+  const status = states[entry?.status] ?? ["Sin datos", "muted"];
+  const mode = !entry
+    ? "Despliegue en Dokploy"
+    : entry.automatic
+      ? "Despliegue automático"
+      : "Despliegue manual";
+  const meta = div("deployment-meta flex");
+  if (entry) {
+    meta.append(icon("branch"), span("", entry.branch));
+    if (entry.at) {
+      const stamp = el("time", "", date(entry.at) + " ART");
+      stamp.dateTime = new Date(entry.at).toISOString();
+      stamp.title = "Inicio del último despliegue en Dokploy";
+      meta.append(stamp);
+    }
+  } else meta.append("Sin información de Dokploy");
+  const card = div(
+    "release-project deployment-card",
+    div(
+      "release-row flex",
+      project(repo, span("", mode)),
+      badge(entry?.staleSince ? ["Sin actualizar", "orange"] : status),
+    ),
+    meta,
+  );
+  if (entry?.staleSince)
+    card.append(
+      div(
+        "deployment-note",
+        "Último estado conocido · " + status[0] + " · Consulta " + date(entry.staleSince) + " ART",
+      ),
+    );
+  return card;
+}
 function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);
   const status = x
@@ -3306,11 +3353,19 @@ function showReleases(repos) {
     "unscheduled",
     !repos.some((repo) => data.publish.includes(repo)),
   );
-  $("all-releases").hidden = history;
-  $("history").hidden = !history;
-  $("release-heading").textContent = history ? "Última release por proyecto" : "Releases";
+  const direct = (repo) =>
+    !data.publish.includes(repo) && Object.hasOwn(data.deployments ?? {}, repo);
+  const onlyDirect = repos.length > 0 && repos.every(direct);
+  $("all-releases").hidden = history || (onlyDirect && !recent.length);
+  $("history").hidden = !history || (onlyDirect && !recent.length);
+  $("release-heading").textContent = onlyDirect
+    ? "Último despliegue"
+    : history
+      ? "Última release por proyecto"
+      : "Releases";
   $("projects").replaceChildren(
     ...repos.map((repo) => {
+      if (direct(repo)) return deploymentCard(repo, data.deployments[repo]);
       const latest = recent.find((x) => x.repo === repo);
       const row = releaseRow(repo, latest, true);
       const cfg = data.releaseSettings?.[repo];

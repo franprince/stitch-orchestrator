@@ -16,6 +16,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { directDeployments } from "./deployments";
 import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
@@ -107,6 +108,7 @@ export class Dashboard {
   lastTick = 0;
   configured = true;
   wake = () => {};
+  deploymentSource?: () => string;
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   loopApps?: LoopApps;
@@ -955,10 +957,14 @@ export class Dashboard {
       releases,
     };
   }
-  snapshot(
-    csrf: string,
-    state: ReturnType<Dashboard["stateVersionInfo"]> = this.stateVersionInfo(),
-  ) {
+  private snapshotState() {
+    // Deployment updates are independent of the SQLite snapshot and its query cache.
+    return {
+      ...this.stateVersionInfo(),
+      deployments: directDeployments(this.scopes, this.deploymentSource),
+    };
+  }
+  snapshot(csrf: string, state = this.snapshotState()) {
     const { version, loopCapacity } = state;
     let base: ReturnType<Dashboard["computeBaseSnapshot"]>;
     if (this.cachedSnapshot?.version === version) {
@@ -967,7 +973,13 @@ export class Dashboard {
       base = this.computeBaseSnapshot(version, loopCapacity);
       this.cachedSnapshot = { version, base };
     }
-    return { ...base, apiQuotas: apiQuotas.snapshot(), githubRetryAt: githubRetryAt(), csrf };
+    return {
+      ...base,
+      deployments: state.deployments,
+      apiQuotas: apiQuotas.snapshot(),
+      githubRetryAt: githubRetryAt(),
+      csrf,
+    };
   }
   listBatches(params: URLSearchParams) {
     const { rows, batches, stopped, byPR, latest } = this.loadState();
@@ -1087,10 +1099,11 @@ export class Dashboard {
       const refresh = path === "/dashboard/data";
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
-        const state = this.stateVersionInfo();
+        const state = this.snapshotState();
         const etag = weakEtag(
           path,
           state.version,
+          JSON.stringify(state.deployments ?? null),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,
