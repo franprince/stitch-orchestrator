@@ -907,3 +907,156 @@ test("loopPRRows extracts PR classification metadata for requested targets with 
     JSON.parse = origParse;
   }
 });
+
+test("loopPRStates and loopPRRows batch queries in chunks of 500 per repo with zero JSON.parse calls", () => {
+  const db = new Database(":memory:");
+  const metrics = new Metrics(db);
+  const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
+
+  const countMetricsQueries = () => {
+    let count = 0;
+    const wrapped = new WeakSet<object>();
+    const origQuery = db.query.bind(db);
+    db.query = ((sql: string) => {
+      const stmt = origQuery(sql);
+      if (sql.includes("FROM metrics") && !wrapped.has(stmt)) {
+        wrapped.add(stmt);
+        const origGet = stmt.get.bind(stmt);
+        const origAll = stmt.all.bind(stmt);
+        stmt.get = ((...args: unknown[]) => {
+          count++;
+          return origGet(...(args as []));
+        }) as typeof stmt.get;
+        stmt.all = ((...args: unknown[]) => {
+          count++;
+          return origAll(...(args as []));
+        }) as typeof stmt.all;
+      }
+      return stmt;
+    }) as typeof db.query;
+    return {
+      get count() {
+        return count;
+      },
+      reset() {
+        count = 0;
+      },
+      restore() {
+        db.query = origQuery;
+      },
+    };
+  };
+
+  db.transaction(() => {
+    for (const r of repos) {
+      for (let num = 1; num <= 250; num++) {
+        const state = num % 5 === 0 ? "OPEN" : num % 2 === 0 ? "MERGED" : "CLOSED";
+        const draft = num % 10 === 0;
+        db.run("INSERT INTO metrics VALUES(?,?,?)", [
+          r,
+          num,
+          JSON.stringify({
+            repo: r,
+            num,
+            sha: String(num).padStart(40, "0"),
+            base: "develop",
+            state,
+            draft,
+            conflict: false,
+            rejected: false,
+            reviewed: false,
+            updated: new Date(baseTime).toISOString(),
+          }),
+        ]);
+      }
+    }
+    // Additional PRs in the first repo to test >500 chunking (1,000 total in one repo).
+    for (let num = 251; num <= 1000; num++) {
+      const state = num % 4 === 0 ? "OPEN" : "MERGED";
+      db.run("INSERT INTO metrics VALUES(?,?,?)", [
+        repos[0],
+        num,
+        JSON.stringify({
+          repo: repos[0],
+          num,
+          sha: String(num).padStart(40, "a"),
+          base: "develop",
+          state,
+          draft: false,
+          conflict: false,
+          rejected: false,
+          reviewed: false,
+          updated: new Date(baseTime).toISOString(),
+        }),
+      ]);
+    }
+    // Row with null state must be omitted by both methods.
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      repos[0],
+      1001,
+      JSON.stringify({ repo: repos[0], num: 1001, state: null, draft: false }),
+    ]);
+  })();
+
+  const spy = countMetricsQueries();
+  let parses = 0;
+  const origParse = JSON.parse;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parses++;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+
+  try {
+    // Empty targets: 0 SQLite queries.
+    spy.reset();
+    expect(metrics.loopPRStates([]).size).toBe(0);
+    expect(spy.count).toBe(0);
+
+    spy.reset();
+    expect(metrics.loopPRRows([])).toEqual([]);
+    expect(spy.count).toBe(0);
+
+    // 1,000 PRs across 4 repos (250/repo) + duplicates + missing + null-state: 4 queries total.
+    const multiRepoTargets: { repo: string; num: number }[] = [];
+    for (const r of repos) {
+      for (let num = 1; num <= 250; num++) multiRepoTargets.push({ repo: r, num });
+      multiRepoTargets.push({ repo: r, num: 1 }); // duplicate
+      multiRepoTargets.push({ repo: r, num: 9999 }); // missing
+    }
+    multiRepoTargets.push({ repo: repos[0], num: 1001 }); // null state
+
+    spy.reset();
+    const multiStates = metrics.loopPRStates(multiRepoTargets);
+    expect(spy.count).toBe(4);
+    // Per repo: 250 PRs, 25 are OPEN+draft (multiples of 10), so 225 included * 4 = 900.
+    expect(multiStates.size).toBe(900);
+    expect(multiStates.has(repos[0] + "/1001")).toBe(false);
+    expect(multiStates.has(repos[0] + "/9999")).toBe(false);
+
+    spy.reset();
+    const multiRows = metrics.loopPRRows(multiRepoTargets);
+    expect(spy.count).toBe(4);
+    expect(multiRows).toHaveLength(1000);
+
+    // 1,000 PRs in a single repo + duplicates -> ceil(1000 / 500) = 2 queries.
+    const singleRepoTargets: { repo: string; num: number }[] = [];
+    for (let num = 1; num <= 1000; num++) singleRepoTargets.push({ repo: repos[0], num });
+    for (let num = 1; num <= 50; num++) singleRepoTargets.push({ repo: repos[0], num }); // duplicates
+
+    spy.reset();
+    const singleStates = metrics.loopPRStates(singleRepoTargets);
+    expect(spy.count).toBe(2);
+    // 1..250: 225 non-draft; 251..1000: 750 non-draft -> 975 total.
+    expect(singleStates.size).toBe(975);
+
+    spy.reset();
+    const singleRows = metrics.loopPRRows(singleRepoTargets);
+    expect(spy.count).toBe(2);
+    expect(singleRows).toHaveLength(1000);
+
+    expect(parses).toBe(0);
+  } finally {
+    JSON.parse = origParse;
+    spy.restore();
+  }
+});

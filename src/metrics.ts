@@ -298,6 +298,29 @@ function primarySummary(batch: Batch, pr: number) {
 }
 const repoSyncConcurrency = 4;
 const moreFilesConcurrency = 4;
+const loopPRChunkSize = 500;
+
+function forEachTargetChunk(
+  targets: Iterable<{ repo: string; num: number }>,
+  fn: (repo: string, chunk: number[]) => void,
+) {
+  const byRepo = new Map<string, Set<number>>();
+  for (const { repo, num } of targets) {
+    let nums = byRepo.get(repo);
+    if (!nums) {
+      nums = new Set<number>();
+      byRepo.set(repo, nums);
+    }
+    nums.add(num);
+  }
+  if (!byRepo.size) return;
+  for (const [repo, numSet] of byRepo) {
+    const nums = [...numSet];
+    for (let i = 0; i < nums.length; i += loopPRChunkSize) {
+      fn(repo, nums.slice(i, i + loopPRChunkSize));
+    }
+  }
+}
 
 export class Metrics {
   constructor(public db: Database) {
@@ -390,73 +413,81 @@ export class Metrics {
   }
   loopPRStates(targets: Iterable<{ repo: string; num: number }>) {
     const states = new Map<string, "closed" | "review">();
-    const seen = new Set<string>();
-    const stmt = this.db.query<{ state: string; draft: number | null }, [string, number]>(
-      `SELECT json_extract(data, '$.state') AS state, json_extract(data, '$.draft') AS draft
-       FROM metrics WHERE repo = ? AND num = ?`,
-    );
-    for (const { repo, num } of targets) {
-      const key = repo + "/" + num;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const pr = stmt.get(repo, num);
-      if (pr?.state === "MERGED" || pr?.state === "CLOSED") states.set(key, "closed");
-      if (pr?.state === "OPEN" && pr.draft === 0) states.set(key, "review");
-    }
+    forEachTargetChunk(targets, (repo, chunk) => {
+      const qs = chunk.map(() => "?").join(",");
+      const found = this.db
+        .query<{ num: number; state: string | null; draft: number | null }, (string | number)[]>(
+          `SELECT
+             num,
+             json_extract(data, '$.state') AS state,
+             json_extract(data, '$.draft') AS draft
+           FROM metrics
+           WHERE repo = ? AND num IN (${qs})`,
+        )
+        .all(repo, ...chunk);
+      for (const pr of found) {
+        const key = repo + "/" + pr.num;
+        if (pr.state === "MERGED" || pr.state === "CLOSED") states.set(key, "closed");
+        if (pr.state === "OPEN" && pr.draft === 0) states.set(key, "review");
+      }
+    });
     return states;
   }
   loopPRRows(targets: Iterable<{ repo: string; num: number }>): Row[] {
     const rows: Row[] = [];
-    const seen = new Set<string>();
-    const stmt = this.db.query<
-      {
-        state: string | null;
-        draft: number | null;
-        sha: string | null;
-        base: string | null;
-        conflict: number | null;
-        rejected: number | null;
-        reviewed: number | null;
-        codexReview: Row["codexReview"] | null;
-        reviewDecision: Row["reviewDecision"] | null;
-      },
-      [string, number]
-    >(
-      `SELECT
-         json_extract(data, '$.state') AS state,
-         json_extract(data, '$.draft') AS draft,
-         json_extract(data, '$.sha') AS sha,
-         json_extract(data, '$.base') AS base,
-         json_extract(data, '$.conflict') AS conflict,
-         json_extract(data, '$.rejected') AS rejected,
-         json_extract(data, '$.reviewed') AS reviewed,
-         json_extract(data, '$.codexReview') AS codexReview,
-         json_extract(data, '$.reviewDecision') AS reviewDecision
-       FROM metrics WHERE repo = ? AND num = ?`,
-    );
-    for (const { repo, num } of targets) {
-      const key = repo + "/" + num;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const pr = stmt.get(repo, num);
-      if (!pr?.state) continue;
-      rows.push({
-        repo: repo as Repo,
-        num,
-        title: "",
-        sha: pr.sha ?? "",
-        base: pr.base ?? "",
-        updated: "",
-        state: pr.state,
-        draft: pr.draft === 1,
-        conflict: pr.conflict === 1,
-        reviewed: pr.reviewed === 1,
-        codexReview: pr.codexReview ?? undefined,
-        reviewDecision: pr.reviewDecision ?? null,
-        modified: false,
-        rejected: pr.rejected === 1,
-      });
-    }
+    forEachTargetChunk(targets, (repo, chunk) => {
+      const qs = chunk.map(() => "?").join(",");
+      const found = this.db
+        .query<
+          {
+            num: number;
+            state: string | null;
+            draft: number | null;
+            sha: string | null;
+            base: string | null;
+            conflict: number | null;
+            rejected: number | null;
+            reviewed: number | null;
+            codexReview: Row["codexReview"] | null;
+            reviewDecision: Row["reviewDecision"] | null;
+          },
+          (string | number)[]
+        >(
+          `SELECT
+             num,
+             json_extract(data, '$.state') AS state,
+             json_extract(data, '$.draft') AS draft,
+             json_extract(data, '$.sha') AS sha,
+             json_extract(data, '$.base') AS base,
+             json_extract(data, '$.conflict') AS conflict,
+             json_extract(data, '$.rejected') AS rejected,
+             json_extract(data, '$.reviewed') AS reviewed,
+             json_extract(data, '$.codexReview') AS codexReview,
+             json_extract(data, '$.reviewDecision') AS reviewDecision
+           FROM metrics
+           WHERE repo = ? AND num IN (${qs})`,
+        )
+        .all(repo, ...chunk);
+      for (const pr of found) {
+        if (!pr.state) continue;
+        rows.push({
+          repo: repo as Repo,
+          num: pr.num,
+          title: "",
+          sha: pr.sha ?? "",
+          base: pr.base ?? "",
+          updated: "",
+          state: pr.state,
+          draft: pr.draft === 1,
+          conflict: pr.conflict === 1,
+          reviewed: pr.reviewed === 1,
+          codexReview: pr.codexReview ?? undefined,
+          reviewDecision: pr.reviewDecision ?? null,
+          modified: false,
+          rejected: pr.rejected === 1,
+        });
+      }
+    });
     return rows;
   }
   rowsForRepos(repos: Repo[]) {
