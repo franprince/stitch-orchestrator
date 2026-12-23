@@ -499,3 +499,44 @@ test("an ongoing release refreshes when develop advances during checks, respecti
   expect(s.writes).toEqual(["git/refs", "pulls", "merges"]);
   expect(s.latest().sha).toBe(synced);
 });
+
+test("maintenance coalesces develop changes and checks the existing release without publishing", async () => {
+  const s = fixture();
+  await s.tick(0);
+  s.r.save(s.latest(), "skipped", "verified", { code: "prepared" });
+  const poll = (n: number) => s.r.maintain(repo, new Date(start + n * minute));
+  expect(await poll(1)).toBeFalse();
+  s.control.head = dev;
+  expect(await poll(2)).toBeFalse();
+  expect(await poll(16)).toBeFalse();
+  s.control.requested = true;
+  expect(await poll(17)).toBeFalse();
+  s.control.requested = false;
+  expect(await poll(18)).toBeTrue();
+  expect(await poll(19)).toBeFalse();
+  expect(s.latest().onlyPR).toBe(353);
+  s.run.created_at = new Date(start + 21 * minute).toISOString();
+  for (const n of [19, 20, 21, 22]) await s.tick(n);
+  expect(s.latest()).toMatchObject({ state: "skipped", reason: { code: "prepared" }, sha: synced });
+  expect(s.writes).not.toContain("pulls/353/merge");
+  expect(await poll(45)).toBeFalse();
+});
+
+test("release maintenance respects a pause, manual scheduling, changed heads and uncertain writes", async () => {
+  for (const issue of ["paused", "manual", "head", "write", "blocked", "schedule"]) {
+    const s = fixture();
+    await s.tick(0);
+    const old = s.latest();
+    if (issue === "write") old.write = { op: "merge", at: start };
+    s.r.save(old, issue === "blocked" ? "blocked" : "skipped", "verified", { code: "prepared" });
+    if (issue === "paused")
+      s.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [repo, start]);
+    if (issue === "manual") s.r.policies.change(repo, form({ mode: "manual" }));
+    if (issue === "head") s.pr.head.sha = synced;
+    const time = issue === "schedule" ? Date.parse("2026-12-24T01:30:00Z") : start;
+    s.control.head = dev;
+    for (const n of [1, 20])
+      expect(await s.r.maintain(repo, new Date(time + n * minute))).toBeFalse();
+    expect(s.r.list()).toHaveLength(1);
+  }
+});
