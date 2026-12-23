@@ -126,13 +126,14 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     )
       return;
     if (!bot(c.author) || c.parents?.length !== 1) {
-      if (
-        !previous ||
-        c.author?.login !== "franprince" ||
-        c.parents?.length !== 2 ||
-        c.parents[0].sha !== previous
-      )
-        return;
+      if (!previous || c.author?.login !== "franprince" || c.parents?.[0]?.sha !== previous) return;
+      if (c.parents.length === 1) {
+        const lock = effects.receipt(x.repo, "dependency-lock", subject(x), "once");
+        if (lock?.state !== "sent" || lock.result !== c.sha) return;
+        previous = c.sha;
+        continue;
+      }
+      if (c.parents.length !== 2) return;
       const record = effects.receipt(
         x.repo,
         "dependency-sync",

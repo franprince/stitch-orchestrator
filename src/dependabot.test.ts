@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { checks } from "./ci-config";
 import { completeCodex } from "./codex-queue";
 import { Dependencies } from "./dependabot";
+import { restorePlatforms } from "./dependency-lock";
 import { candidate, claimDependency, projects } from "./dependency-review";
 import type { API } from "./github";
 import { requests } from "./pc-queue";
@@ -13,6 +14,10 @@ const base = "a".repeat(40),
   other = "c".repeat(40);
 const bot = { login: "dependabot[bot]", type: "Bot", id: 49699333 };
 const store = "asaichi-coffee";
+const original =
+  '    "binary": ["binary@1.0.0", "", { "os": "linux", "cpu": "arm", "libc": "glibc" }, "sha512-abc="],';
+const missing = original.replace(', "libc": "glibc"', "");
+const platformPatch = "-" + original + "\n+" + missing + "\n-old\n+new";
 function fixture(repo = store) {
   const db = new Worker(new Queue()).q.db;
   const dest = { full_name: fullName(repo), private: true };
@@ -88,6 +93,13 @@ function fixture(repo = store) {
       if (hooks.loseReply) throw Error("unknown");
       return method === "PATCH" ? { state: "closed", merged: false } : { merged: true, sha: other };
     }
+    if (path === "contents/bun.lock?ref=" + head)
+      return {
+        type: "file",
+        encoding: "base64",
+        sha: other,
+        content: Buffer.from(missing + "\nnew").toString("base64"),
+      };
     if (path.startsWith("pulls?")) return [pr];
     if (path === "pulls/12") return pr;
     if (path.startsWith("pulls/12/reviews?")) return reviews;
@@ -104,7 +116,10 @@ function fixture(repo = store) {
     throw Error(path);
   };
   const client = (r: string): API => (r === repo ? api : async () => []);
-  const worker = new Dependencies(db, enabled, client);
+  const worker = new Dependencies(db, enabled, client, async (x, lock) => {
+    writes.push([x.head, lock]);
+    return other;
+  });
   const claim = () => claimDependency(db, enabled, client);
   async function vote(verdict = "approve") {
     await worker.tick();
@@ -333,4 +348,53 @@ test("only real failures request bounded regeneration, unstarted jobs need the P
       expect(requests(f.db, [store])).toEqual([]);
     }
   }
+});
+
+test("native lock repair changes only exact former records and refuses mismatched integrity or versions", () => {
+  expect(restorePlatforms(platformPatch, missing + "\nnew")).toBe(original + "\nnew");
+  for (const altered of [
+    missing.replace("abc", "def"),
+    missing.replace("1.0.0", "1.0.1"),
+    missing.replace("arm", "x64"),
+  ]) {
+    expect(restorePlatforms("-" + original + "\n+" + altered, altered)).toBeUndefined();
+  }
+  expect(restorePlatforms(platformPatch, missing + "\n" + missing)).toBeUndefined();
+  expect(restorePlatforms(platformPatch, original)).toBeUndefined();
+});
+test("repair is one exact-head commit and the corrected evidence requires a new vote", async () => {
+  const f = fixture();
+  Object.assign(f.file, { filename: "bun.lock", patch: platformPatch, additions: 2, deletions: 2 });
+  await f.vote("repair");
+  await f.worker.tick();
+  f.expire();
+  await f.worker.tick();
+  expect(f.writes).toEqual([[head, original + "\nnew"]]);
+  const fixed = {
+    ...f.commit,
+    author: { ...bot, login: "franprince" },
+    sha: other,
+    parents: [{ sha: head }],
+  };
+  f.commits.push(fixed);
+  f.pr.head.sha = other;
+  f.pr.commits++;
+  Object.assign(f.file, { patch: "-old\n+new", sha: "d".repeat(40), additions: 1, deletions: 1 });
+  await f.worker.tick();
+  expect((await f.claim())?.change.files[0].patch).toBe("-old\n+new");
+  expect(f.writes).toHaveLength(1);
+});
+test("a signed but unrecorded user commit on a bot PR stays untouched", async () => {
+  const f = fixture();
+  f.commits.push({
+    ...f.commit,
+    author: { ...bot, login: "franprince" },
+    sha: other,
+    parents: [{ sha: head }],
+  });
+  f.pr.head.sha = other;
+  f.pr.commits++;
+  await f.worker.tick();
+  expect(await f.claim()).toBeNull();
+  expect(f.writes).toEqual([]);
 });

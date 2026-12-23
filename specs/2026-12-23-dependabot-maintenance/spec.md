@@ -9,3 +9,7 @@ Use one subscription assessment per distinct update. Respect pauses, current rev
 ## Spec refinement
 
 declined
+
+## Bun lockfile repair
+
+The first live review found a Bun update dropping glibc and musl metadata on unchanged native packages. A repair decision for a root bun.lock permits restoring those fields from the pinned target only where the entire package record otherwise matches. Preserve every resolution and integrity hash. Use a single expected-head commit, review the changed evidence and run fresh CI. Never execute package scripts in the worker.

@@ -51,6 +51,8 @@ El worker busca PRs de Dependabot a `develop` en los proyectos habilitados, el p
 
 El worker verifica la identidad de Dependabot, las firmas y el parche completo. Solo admite archivos de dependencias compatibles, imágenes y cambios de SHA de acciones existentes. Sincroniza ramas desactualizadas con el SHA esperado y reconoce los commits de sincronización por sus dos padres. La PC con `stitch-codex.service` usa la sesión de ChatGPT para revisar la evidencia filtrada. El veredicto queda asociado al contenido en `loop_effects`. Una respuesta perdida no dispara otra consulta.
 
+Si un cambio en `bun.lock` pierde la restricción de libc de un paquete idéntico en todo lo demás, el worker puede restaurarla desde `develop` tras un veredicto de corrección. El commit requiere el SHA esperado. El nuevo parche vuelve a revisión y necesita CI propio.
+
 El worker puede pedir una sola regeneración o rebase al bot y cerrar propuestas duplicadas o incompatibles con evidencia concreta. Antes de integrar, vuelve a comprobar el PR, las revisiones y la punta de `develop`. Exige una ejecución exitosa para ese PR, base y SHA. En Asaichi, la PC puede repetir los cuatro jobs tras confirmar un bloqueo de facturación y verificar que el workflow coincide con el de `develop`. Sin CI verificable, o si se necesita una migración o corrección externa, no se integra el cambio. Los estados quedan en `dependency_prs` y los cambios de estado aparecen como `Dependabot` en los logs.
 
 ## CI de respaldo en la PC
