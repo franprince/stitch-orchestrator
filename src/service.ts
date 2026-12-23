@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { Dashboard } from "./dashboard";
 import { statusResponse } from "./health";
 
@@ -76,6 +76,7 @@ if (cmd === "refresh-release") {
       (enabled.length || (process.env.STITCH_ACCESS_TOKEN && panel.login.ready)),
   );
   panel.configured = configured;
+  panel.deploymentSource = () => readFileSync(dir + "/deployments.json", "utf8");
   const stopped = (r: string) => worker.controls.stopped(r);
   const token = process.env.STITCH_ACCESS_TOKEN || "";
   const workspace = (repo: string) => process.env[workspaceKey(repo)] || "";
