@@ -9,7 +9,7 @@ import { fullName, Queue } from "./queue";
 import { BATCH_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { blockedReview } from "./review-report";
-import type { Batch } from "./worker";
+import { type Batch, Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
 const other = "spoty-stats";
@@ -1405,16 +1405,65 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
   expect(turn?.eligible).toBe(5);
 });
 
-test("Astra error and ci_failed Loop blocks preserve blocked status with retry until while disabling manual merge", async () => {
+test("Astra error and ci_failed Loop blocks preserve blocked status while disabling manual merge", async () => {
   const { panel, worker, pr, sync } = fixture();
   const cases = [
-    { num: 821, result: "error", expectedStatus: "blocked", delay: 5 * 60_000, failed: true },
-    { num: 822, result: "ci_failed", expectedStatus: "blocked", delay: 5 * 60_000, failed: true },
-    { num: 823, result: "refreshing", expectedStatus: "active", delay: 30_000, failed: false },
-    { num: 824, result: "updated", expectedStatus: "active", delay: 30_000, failed: false },
-    { num: 825, result: "unavailable", expectedStatus: "active", delay: 5 * 60_000, failed: false },
-    { num: 826, result: "backoff", expectedStatus: "active", delay: 5 * 60_000, failed: false },
-    { num: 827, result: "checking", expectedStatus: "active", delay: 60_000, failed: false },
+    {
+      num: 821,
+      result: "error",
+      expectedStatus: "blocked",
+      delay: 5 * 60_000,
+      failed: true,
+      showRetry: false,
+    },
+    {
+      num: 822,
+      result: "ci_failed",
+      expectedStatus: "blocked",
+      delay: 5 * 60_000,
+      failed: true,
+      showRetry: true,
+    },
+    {
+      num: 823,
+      result: "refreshing",
+      expectedStatus: "active",
+      delay: 30_000,
+      failed: false,
+      showRetry: true,
+    },
+    {
+      num: 824,
+      result: "updated",
+      expectedStatus: "active",
+      delay: 30_000,
+      failed: false,
+      showRetry: true,
+    },
+    {
+      num: 825,
+      result: "unavailable",
+      expectedStatus: "active",
+      delay: 5 * 60_000,
+      failed: false,
+      showRetry: true,
+    },
+    {
+      num: 826,
+      result: "backoff",
+      expectedStatus: "active",
+      delay: 5 * 60_000,
+      failed: false,
+      showRetry: true,
+    },
+    {
+      num: 827,
+      result: "checking",
+      expectedStatus: "active",
+      delay: 60_000,
+      failed: false,
+      showRetry: true,
+    },
   ] as const;
 
   panel.loops = new Loops(
@@ -1491,17 +1540,17 @@ test("Astra error and ci_failed Loop blocks preserve blocked status with retry u
     expect(row?.loopPR).toBe(true);
     expect(row?.loopManual).toBeUndefined();
     expect(row?.canMerge).toBe(false);
-    expect(row?.loopRetryAt).toBe(seenAt! + c.delay);
+    expect(row?.loopRetryAt).toBe(c.showRetry ? seenAt! + c.delay : undefined);
     expect(row?.loopFailed).toBe(c.failed ? true : undefined);
-    expect(row?.processing).toMatchObject({
-      status: c.expectedStatus,
-      until: seenAt! + c.delay,
-    });
+    expect(row?.processing?.status).toBe(c.expectedStatus);
+    expect(row?.processing?.until).toBe(c.showRetry ? seenAt! + c.delay : undefined);
   }
 
   const errorRow = rowOf(821);
-  expect(errorRow?.processing?.reason).toContain("reintentará automáticamente");
-  expect(errorRow?.processing?.reason).toContain("manualmente");
+  expect(errorRow?.processing?.reason).toBe(
+    "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+  );
+  expect(errorRow?.processing?.reason).not.toContain("reintentará automáticamente");
   expect(
     await panel.orchestratorAction(
       "merge",
@@ -1510,13 +1559,231 @@ test("Astra error and ci_failed Loop blocks preserve blocked status with retry u
     ),
   ).toEqual({ result: "stale" });
 
-  // Astra error automatically retries once the 5-minute timer expires.
-  let retried821 = 0;
+  // Internal re-check still runs once the 5-minute interval expires.
+  let rechecked821 = 0;
   panel.codex.advance = async (row) => {
-    if (row.num === 821) retried821++;
+    if (row.num === 821) rechecked821++;
     return "sent";
   };
   const errorStart = advanceTimestamps.get(821)!;
   await panel.advanceLoopPRs(errorStart + 5 * 60_000);
-  expect(retried821).toBe(1);
+  expect(rechecked821).toBe(1);
+});
+
+test("persisted Astra error stays blocked without retry timer, makes no new provider call after 5 minutes, and re-evaluates on manual retry", async () => {
+  const num = 831;
+  const head = sha(num);
+  const base = "a".repeat(40);
+  const path = "src/ui/loops.js";
+  const file = {
+    filename: path,
+    status: "modified",
+    patch: "@@ -1 +1 @@\n-old\n+new",
+    additions: 1,
+    deletions: 1,
+  };
+  const pull = {
+    state: "open",
+    number: num,
+    title: "Loop PR " + num,
+    created_at: "2026-01-01T00:00:00Z",
+    draft: false,
+    merged: false,
+    labels: [],
+    mergeable: true,
+    mergeable_state: "clean",
+    head: { ref: "stitch/" + num, repo: { full_name: fullName(ownRepo) }, sha: head },
+    base: { ref: "develop", sha: base },
+    changed_files: 1,
+    additions: 1,
+    deletions: 1,
+  };
+  let githubChecks = 0;
+  const api = async (p: string) => {
+    if (p === "pulls/" + num) {
+      githubChecks++;
+      return pull;
+    }
+    if (p === `pulls/${num}/files?per_page=100`) return [file];
+    if (p === "branches/develop") return { commit: { sha: base } };
+    if (p.startsWith("compare/"))
+      return {
+        base_commit: { sha: base },
+        merge_base_commit: { sha: base },
+        files: [file],
+      };
+    if (p.startsWith("actions/runs?")) return { workflow_runs: [] };
+    throw Error("Unexpected GitHub call: " + p);
+  };
+
+  let modelCalls = 0;
+  let modelReply = "not-valid-json";
+  const request = (async (_url: unknown, opts: { body: string }) => {
+    const body = JSON.parse(opts.body);
+    modelCalls++;
+    return Response.json({
+      status: "completed",
+      model: body.model,
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [{ type: "output_text", text: modelReply }],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  const worker = new Worker(new Queue(), () => api, request, { OPENAI_API_KEY: "test-key" });
+  const panel = new Dashboard(
+    worker,
+    new Releases(worker.q.db),
+    [repo, other, ownRepo],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+    [repo, other],
+  );
+  panel.lastTick = Date.now();
+  panel.codex.client = () => api;
+  panel.loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: [
+          {
+            id: "t-" + num,
+            title: "Loop " + num,
+            goals: ["goal"],
+            insights: ["idea"],
+            updated: 1,
+            state: "COMPLETED",
+            pr: num,
+          },
+        ],
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error("unexpected");
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+
+  await panel.metrics.sync(ownRepo, (async () =>
+    Response.json({
+      data: {
+        repository: {
+          pullRequests: {
+            nodes: [
+              {
+                number: num,
+                title: "PR " + num,
+                state: "OPEN",
+                isDraft: false,
+                baseRefName: "develop",
+                headRefName: "stitch/" + num,
+                headRefOid: head,
+                updatedAt: "2026-12-16T02:00:00Z",
+                additions: 1,
+                deletions: 1,
+                files: { totalCount: 1, nodes: [{ path, changeType: "MODIFIED" }] },
+                labels: { nodes: [] },
+                reviewDecision: "APPROVED",
+                reviews: {
+                  totalCount: 1,
+                  nodes: [
+                    {
+                      state: "APPROVED",
+                      author: { login: "chatgpt-codex-connector", __typename: "Bot" },
+                      commit: { oid: head },
+                    },
+                  ],
+                },
+                commits: { totalCount: 1 },
+              },
+            ],
+            pageInfo: { hasNextPage: false },
+          },
+        },
+      },
+    })) as unknown as typeof fetch);
+  await panel.loops.tick();
+
+  const rowOf = () =>
+    panel
+      .listPRs(new URLSearchParams("repo=" + ownRepo + "&pageSize=50"))
+      .items.find((r) => r.num === num);
+
+  // First tick starts Astra scope evaluation; invalid response persists verdict='error'.
+  const t0 = Date.now();
+  const firstDone = new Promise<void>((resolve) => {
+    worker.onWake = resolve;
+  });
+  await panel.advanceLoopPRs(t0);
+  await firstDone;
+  expect(modelCalls).toBe(1);
+  expect(worker.scopeDecision(ownRepo, num, head)).toMatchObject({
+    verdict: "error",
+    model: "Astra",
+    base,
+  });
+
+  // Next tick observes persisted 'error' and records a blocked state without retry timer.
+  const t1 = t0 + 30_000;
+  await panel.advanceLoopPRs(t1);
+  expect(modelCalls).toBe(1);
+  const blockedRow = rowOf();
+  expect(blockedRow?.loopPR).toBe(true);
+  expect(blockedRow?.loopManual).toBeUndefined();
+  expect(blockedRow?.loopFailed).toBe(true);
+  expect(blockedRow?.loopRetryAt).toBeUndefined();
+  expect(blockedRow?.canMerge).toBe(false);
+  expect(blockedRow?.processing).toEqual({
+    status: "blocked",
+    reason:
+      "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+  });
+  expect(
+    await panel.orchestratorAction(
+      "merge",
+      new URLSearchParams({ repo: ownRepo, pr: String(num), sha: head, confirm: "develop" }),
+      () => true,
+    ),
+  ).toEqual({ result: "stale" });
+
+  // After 5 minutes, internal advanceLoopPRs re-checks GitHub, but persisted error makes no new provider call.
+  const checksBefore = githubChecks;
+  const t2 = t1 + 5 * 60_000;
+  await panel.advanceLoopPRs(t2);
+  expect(githubChecks).toBeGreaterThan(checksBefore);
+  expect(modelCalls).toBe(1);
+  expect(rowOf()?.loopRetryAt).toBeUndefined();
+  expect(rowOf()?.processing?.until).toBeUndefined();
+  expect(rowOf()?.canMerge).toBe(false);
+
+  // Manual retry clears persisted error and loopBlock, allowing a fresh Astra evaluation.
+  modelReply = JSON.stringify({ verdict: "allow", reason: "Cambio acotado en interfaz." });
+  expect(panel.retryScope(new URLSearchParams({ repo: ownRepo, pr: String(num), sha: head }))).toBe(
+    "retried",
+  );
+  const retryDone = new Promise<void>((resolve) => {
+    worker.onWake = resolve;
+  });
+  await panel.advanceLoopPRs(t2 + 30_000);
+  await retryDone;
+  expect(modelCalls).toBe(2);
+  expect(worker.scopeDecision(ownRepo, num, head)).toMatchObject({
+    verdict: "allow",
+    model: "Astra",
+    base,
+  });
 });

@@ -414,7 +414,9 @@ export class Dashboard {
         pendingReview,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
-        ...(commitBlock?.retryAt && !loopManual && { loopRetryAt: commitBlock.retryAt }),
+        ...(commitBlock?.retryAt &&
+          !commitBlock.hideRetry &&
+          !loopManual && { loopRetryAt: commitBlock.retryAt }),
         ...(commitBlock?.failed && { loopFailed: true }),
         ...(loopManual && { loopManual: true }),
         ...(loopReassess && { loopReassess: true }),
@@ -524,7 +526,7 @@ export class Dashboard {
   }
   private loopBlocks = new Map<
     string,
-    { reason: string; manual: boolean; retryAt?: number; failed?: boolean }
+    { reason: string; manual: boolean; retryAt?: number; failed?: boolean; hideRetry?: boolean }
   >();
   private loopRevision = 0;
   private advancing = false;
@@ -649,10 +651,11 @@ export class Dashboard {
           if (result === "error")
             blocks.set(key, {
               reason:
-                "No se pudo confirmar la evaluación de Astra para este commit. El worker reintentará automáticamente o podés reintentarla manualmente.",
+                "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
               manual: false,
               failed: true,
               retryAt: now + 5 * 60_000,
+              hideRetry: true,
             });
         } catch {
           console.warn("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), "unavailable");

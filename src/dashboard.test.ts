@@ -15384,17 +15384,38 @@ test("processingInfo renders retry timestamps, switches timed active waits to cl
     batchId: null,
     loopPR: true,
     loopFailed: true,
-    loopRetryAt: futureUntil,
     loopBlock:
-      "No se pudo confirmar la evaluación de Astra para este commit. El worker reintentará automáticamente o podés reintentarla manualmente.",
+      "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
     eligibility: { status: "excluded", source: "worker", reasons: ["astra-error"] },
     processing: {
       status: "blocked",
       reason:
-        "No se pudo confirmar la evaluación de Astra para este commit. El worker reintentará automáticamente o podés reintentarla manualmente.",
-      until: futureUntil,
+        "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
     },
     codexReview: "APPROVED",
+    canMerge: false,
+  };
+  const ciFailedRow = {
+    repo: "stitch-orchestrator",
+    num: 606,
+    title: "CI failed Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "f".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopFailed: true,
+    loopRetryAt: futureUntil,
+    loopBlock:
+      "Falta un resultado válido y exitoso de ambos controles de CI. Se volverá a consultar GitHub.",
+    processing: {
+      status: "blocked",
+      reason:
+        "Falta un resultado válido y exitoso de ambos controles de CI. Se volverá a consultar GitHub.",
+      until: futureUntil,
+    },
     canMerge: false,
   };
   const backoffRow = {
@@ -15472,7 +15493,14 @@ test("processingInfo renders retry timestamps, switches timed active waits to cl
     canMerge: false,
   };
 
-  const rows = [astraErrorRow, backoffRow, runningRow, embeddedArtRow, expiredActiveRow];
+  const rows = [
+    astraErrorRow,
+    ciFailedRow,
+    backoffRow,
+    runningRow,
+    embeddedArtRow,
+    expiredActiveRow,
+  ];
   const snap = sampleSnapshot({
     repos: [repo],
     prRepos: [repo, "stitch-orchestrator"],
@@ -15489,7 +15517,7 @@ test("processingInfo renders retry timestamps, switches timed active waits to cl
           total: rows.length,
           page: 0,
           pageSize: 10,
-          counts: { "": rows.length, eligible: 1, active: 3, blocked: 1, manual: 0, closed: 0 },
+          counts: { "": rows.length, eligible: 1, active: 3, blocked: 2, manual: 0, closed: 0 },
           otherCount: 0,
         });
       }
@@ -15535,13 +15563,20 @@ test("processingInfo renders retry timestamps, switches timed active waits to cl
   );
   const rowByPr = (num: number) => prRows.find((r) => textOf(r).includes("#" + num));
 
-  // Timed blocked row (Astra error): renders HH:MM ART with full date tooltip and keeps reject icon.
+  // Persisted Astra error row: keeps reject icon and omits retry timestamp.
   const r601 = rowByPr(601);
-  const until601 = walk(r601).find((n) => String(n.className || "").includes("processing-until"));
-  expect(until601).toBeDefined();
-  expect(textOf(until601)).toBe(`Reintenta ${expectedTime} ART`);
-  expect(until601.title).toContain(expectedDate);
+  expect(
+    walk(r601).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
   expect(iconHrefs(r601)).toContain("#i-reject");
+
+  // Timed blocked row (ci_failed): renders HH:MM ART with full date tooltip and keeps reject icon.
+  const r606 = rowByPr(606);
+  const until606 = walk(r606).find((n) => String(n.className || "").includes("processing-until"));
+  expect(until606).toBeDefined();
+  expect(textOf(until606)).toBe(`Reintenta ${expectedTime} ART`);
+  expect(until606.title).toContain(expectedDate);
+  expect(iconHrefs(r606)).toContain("#i-reject");
 
   // Timed active row (backoff): switches pulse icon to clock and renders retry time.
   const r602 = rowByPr(602);
@@ -15572,7 +15607,7 @@ test("processingInfo renders retry timestamps, switches timed active waits to cl
   ).toBeUndefined();
   expect(iconHrefs(r605)).toContain("#i-pulse");
 
-  // PR detail modal for Astra error Loop PR shows retry button + retry time and omits manual merge button.
+  // PR detail modal for Astra error Loop PR shows manual retry button without retry timer and omits manual merge button.
   const open601 = walk(r601).find(
     (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "pr:stitch-orchestrator#601",
   );
@@ -15582,7 +15617,7 @@ test("processingInfo renders retry timestamps, switches timed active waits to cl
   const detailNode = h.elements.get("detail-content");
   const detailText = textOf(detailNode);
   expect(detailText).toContain("Reintentar evaluación de Astra");
-  expect(detailText).toContain(`Reintenta ${expectedTime} ART`);
+  expect(detailText).not.toContain(`Reintenta ${expectedTime} ART`);
   const detailButtons = walk(detailNode)
     .filter((n) => n.tagName === "BUTTON")
     .map((n) => textOf(n));
