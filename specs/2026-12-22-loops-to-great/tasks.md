@@ -21,3 +21,5 @@
 - [x] Prove older GitHub PR snapshots are ancestors before using live develop for assessment. Verify a dry run against current PR metadata and diffs for the affected imported app.
 - [x] Confirm live dispatch after the follow-up release. Bookmark Save #52 returned a verified repair and Stitch acknowledged the request.
 - [x] Reuse verified holds after unrelated target changes without carrying approvals across bases.
+- [x] Verify an approved repair and isolate the denied GitHub REST reads for the private import.
+- [x] Test and implement equivalent negative checks using the existing GitHub PR reader, then run repository verification.
