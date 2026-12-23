@@ -1639,6 +1639,7 @@ function createLoopPanel() {
         }
         for (const d of p.dismissals || []) {
           bucketTotals[5]++;
+          bucketByProject[5].set(p.repo, (bucketByProject[5].get(p.repo) || 0) + 1);
           for (const g of goals(p, d)) {
             const loopKey = p.repo + "/" + g.id;
             bucketByLoop[5].set(loopKey, (bucketByLoop[5].get(loopKey) || 0) + 1);
