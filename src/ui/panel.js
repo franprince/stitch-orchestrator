@@ -3129,19 +3129,9 @@ function editReleasePolicy(repo) {
   const retriesInput = number("retries", 0, 10);
   const retryMinutesInput = number("retryMinutes", 1, 60);
   const numericFields = [
-    [
-      timeoutInput,
-      15,
-      1440,
-      "Tiempo máximo debe ser un número entero entre 15 y 1440 minutos.",
-    ],
+    [timeoutInput, 15, 1440, "Tiempo máximo debe ser un número entero entre 15 y 1440 minutos."],
     [retriesInput, 0, 10, "Reintentos debe ser un número entero entre 0 y 10."],
-    [
-      retryMinutesInput,
-      1,
-      60,
-      "Espera inicial debe ser un número entero entre 1 y 60 minutos.",
-    ],
+    [retryMinutesInput, 1, 60, "Espera inicial debe ser un número entero entre 1 y 60 minutos."],
   ];
   const cancel = Object.assign(el("button", "btn", "Cancelar"), {
     type: "button",

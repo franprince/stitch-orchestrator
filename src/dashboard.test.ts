@@ -15803,4 +15803,3 @@ test("dashboardPage includes #next-release-repo in the schedule card", () => {
   const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
   expect(html).toContain('id="next-release-repo"');
 });
-
