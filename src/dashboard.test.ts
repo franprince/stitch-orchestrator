@@ -13315,13 +13315,25 @@ test("only the authenticated PR detail includes the current scope explanation", 
     reason,
   ]);
   expect((await send(route)).status).toBe(401);
+  expect((await send("/data")).status).toBe(401);
   await login();
   expect(await (await send(route)).json()).toMatchObject({
     scopeDecision: { verdict: "manual", model: "Astra", reason, base },
   });
-  expect(await (await send("/data")).text()).not.toContain(reason);
+  expect((await (await send("/data")).json()).rows[0]).toMatchObject({
+    num: 37,
+    eligibility: {
+      status: "excluded",
+      source: "worker",
+      reasons: ["astra-manual"],
+      astraReason: reason,
+      astraModel: "Astra",
+    },
+    processing: { status: "manual" },
+  });
   db.run("UPDATE metrics SET data=json_set(data,'$.sha',?) WHERE num=37", [base]);
   expect(await (await send(route)).text()).not.toContain(reason);
+  expect(await (await send("/data")).text()).not.toContain(reason);
 });
 
 test("PR table and detail modal show manual fallback controls and copy for handed-off Loop PRs while keeping transient waits automatic", async () => {
@@ -15216,4 +15228,108 @@ test("src/ui/loops.js sends If-None-Match, skips DOM rebuild on 304, clears ETag
   h.api.loopPanel.invalidate();
   await h.api.loopPanel.load();
   expect(loopGets[loopGets.length - 1]).toBeNull();
+});
+
+test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fresh planning entries, and transitions cleanly on retryAstraScope", () => {
+  const { panel } = setup();
+  const db = panel.worker.q.db;
+  const old = Date.now() - 600_000;
+  const sha = (n: number) => n.toString(16).padStart(40, "0");
+  const base = "f".repeat(40);
+  const saveRow = (num: number, extra: Record<string, unknown> = {}) =>
+    db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
+      repo,
+      num,
+      JSON.stringify({
+        repo,
+        num,
+        sha: sha(num),
+        state: "OPEN",
+        draft: false,
+        base: "develop",
+        scope: { status: "ok" },
+        eligibility: { status: "eligible", source: "preliminary" },
+        updated: new Date().toISOString(),
+        title: "PR " + num,
+        ...extra,
+      }),
+    ]);
+  const saveScope = (num: number, verdict: string, reason = "reason " + num) => {
+    const id = "batch-scope-" + num;
+    db.run("INSERT INTO astra_scope VALUES(?,?,?,NULL)", [id, verdict, old]);
+    db.run("INSERT INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+      id,
+      repo,
+      num,
+      sha(num),
+      base,
+      old,
+      "Astra",
+      reason,
+    ]);
+  };
+
+  saveRow(1);
+  saveRow(2);
+  saveRow(3);
+  saveRow(4);
+  saveRow(5);
+  saveScope(1, "manual", "Cambia permisos");
+  saveScope(2, "error", "Provider timeout");
+  saveScope(3, "sent", "Timed out in flight");
+  saveScope(4, "backoff", "Rate limit");
+  saveScope(5, "manual", "Old manual overridden by fresh scope-repair");
+
+  // Fresh planning entry for PR #5 must not be overridden by persisted astra_scope.
+  panel.worker.recordEligibility(repo, 5, sha(5), {
+    status: "waiting",
+    source: "worker",
+    reason: "scope-repair",
+  });
+
+  let batchCalls = 0;
+  let singleCalls = 0;
+  const origBatch = panel.worker.scopeDecisions.bind(panel.worker);
+  const origSingle = panel.worker.scopeDecision.bind(panel.worker);
+  panel.worker.scopeDecisions = (targets) => {
+    batchCalls++;
+    return origBatch(targets);
+  };
+  panel.worker.scopeDecision = (r, pr, head) => {
+    singleCalls++;
+    return origSingle(r, pr, head);
+  };
+
+  const list = panel.listPRs(new URLSearchParams({ integrated: "0" }));
+  expect(batchCalls).toBe(1);
+  expect(singleCalls).toBe(0);
+
+  const byNum = new Map(list.items.map((r) => [r.num, r]));
+  expect(byNum.get(1)?.processing).toMatchObject({ status: "manual" });
+  expect(byNum.get(2)?.eligibility).toMatchObject({ status: "excluded", reasons: ["astra-error"] });
+  expect(byNum.get(2)?.processing?.status).toBe("blocked");
+  expect(byNum.get(3)?.eligibility).toMatchObject({ status: "excluded", reasons: ["astra-error"] });
+  expect(byNum.get(3)?.processing?.status).toBe("blocked");
+  expect(byNum.get(4)?.eligibility).toMatchObject({ status: "waiting", reason: "astra-backoff" });
+  expect(byNum.get(5)?.eligibility).toMatchObject({ status: "waiting", reason: "scope-repair" });
+  expect(panel.prDetail(repo, 2)?.scopeDecision?.verdict).toBe("error");
+  expect(panel.prDetail(repo, 3)?.scopeDecision?.verdict).toBe("error");
+
+  // Retrying PR #2 clears the error receipt and transitions both PR list and PR detail to astra-pending.
+  expect(panel.worker.retryAstraScope(repo, 2, sha(2))).toBeTrue();
+  const afterRetry = panel.listPRs(new URLSearchParams({ integrated: "0" }));
+  const retriedRow = afterRetry.items.find((r) => r.num === 2);
+  expect(retriedRow?.eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-pending",
+  });
+  expect(retriedRow?.processing?.status).toBe("eligible");
+  const retriedDetail = panel.prDetail(repo, 2);
+  expect(retriedDetail?.scopeDecision).toBeUndefined();
+  expect(retriedDetail?.pr.eligibility).toEqual({
+    status: "waiting",
+    source: "worker",
+    reason: "astra-pending",
+  });
 });

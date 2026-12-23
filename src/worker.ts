@@ -467,6 +467,9 @@ export class Worker {
   scopeDecision(repo: Repo, pr: number, head: string) {
     return this.astraScope.latest(repo, pr, head);
   }
+  scopeDecisions(targets: readonly { repo: Repo; num: number; sha: string }[]) {
+    return this.astraScope.latestBatch(targets);
+  }
   retryAstraScope(repo: Repo, pr: number, head: string) {
     if (!this.astraScope.retry(repo, pr, head)) return false;
     this.recordEligibility(repo, pr, head, {
