@@ -3450,27 +3450,6 @@ dialog .selector-consent:has(input:disabled) {
   margin-top: 0;
   padding: 12px 14px;
 }
-.selector-panel .selector-feedback {
-  flex: 0 0 100%;
-  margin: 0;
-}
-.selector-panel .selector-feedback:empty {
-  position: absolute;
-  width: 0;
-  height: 0;
-  overflow: hidden;
-  padding: 0;
-  pointer-events: none;
-}
-.selector-panel .selector-feedback:not(:empty) {
-  background: var(--inset);
-  padding: 8px 12px;
-  border-radius: 8px;
-  color: var(--purple);
-}
-.selector-panel .selector-feedback.orange {
-  color: var(--orange);
-}
 .selector-panel .selector-actions .modal-feedback {
   flex: 0 0 100%;
   margin: 0;

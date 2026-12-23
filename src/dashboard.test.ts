@@ -4458,18 +4458,6 @@ test("panel.css pins .dialog-actions and .selector-panel .selector-actions as st
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
 
-test("panel.css styles .selector-feedback as a full-width sticky footer row that collapses without display:none", async () => {
-  const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
-  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*flex:\s*0 0 100%;/s);
-  expect(css).toMatch(/\.selector-panel \.selector-feedback\s*\{[^}]*margin:\s*0;/s);
-  const emptyRule = css.match(/\.selector-panel \.selector-feedback:empty\s*\{([^}]*)\}/s);
-  expect(emptyRule).not.toBeNull();
-  expect(emptyRule?.[1]).not.toMatch(/display:\s*none/i);
-  expect(css).toMatch(
-    /\.selector-panel \.selector-feedback:not\(:empty\)\s*\{[^}]*background:\s*var\(--inset\);/s,
-  );
-});
-
 test("selectorDetail renders .modal-feedback inside .selector-actions for preview, save, validation, and error states", async () => {
   type FakeNode = {
     tag: string;
