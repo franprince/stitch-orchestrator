@@ -1504,18 +1504,18 @@ function createLoopPanel() {
       const alerts = [];
       if (board.credit)
         $("loop-capacity").textContent +=
-          " · Modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
-      if (board.credit?.remaining === 0)
-        alerts.push(
-          el(
-            "p",
-            "",
-            "Cupo de modelos agotado." +
-              (board.credit.nextAt
-                ? " Se reanuda a partir de " + date(board.credit.nextAt) + "."
-                : ""),
-          ),
+          " · API de modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
+      if (board.credit?.remaining === 0) {
+        const credit = board.credit;
+        const warning = el(
+          "p",
+          "",
+          (credit.limit ? "Cupo de API agotado." : "Cupo de API en cero.") +
+            (credit.nextAt ? " Próxima consulta a partir de " + date(credit.nextAt) + "." : "") +
+            " Las revisiones con rutinas de Claude tienen cupo independiente.",
         );
+        alerts.push(warning);
+      }
       if (board.stitchRetryAt > Date.now())
         alerts.push(
           el("p", "", "Stitch limitó los pedidos hasta " + date(board.stitchRetryAt) + "."),

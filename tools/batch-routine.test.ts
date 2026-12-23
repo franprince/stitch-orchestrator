@@ -3,7 +3,12 @@ import { maxBatchSize } from "../src/batch-limits";
 import { ApprovedWorker } from "../src/fixtures/approved-worker";
 import { Queue } from "../src/queue";
 import { dispatch } from "../src/routine";
-import { batchInstructions, checkRoutine } from "./batch-routine";
+import {
+  batchInstructions,
+  checkRoutine,
+  loopInstructions,
+  sharedInstructions,
+} from "./batch-routine";
 
 const repo = "brave-video-downloader";
 const current = "franprince/video-downloader-plugin";
@@ -83,4 +88,20 @@ test("check the actual binding independently of batch and individual instruction
   ]) {
     expect(checkRoutine(repo, current, stale)).toEqual(["Instructions"]);
   }
+});
+
+test("shared Opus instructions bind both modes to one repo without changing the batch contract", () => {
+  const prompt = sharedInstructions(repo);
+  expect(prompt.startsWith(loopInstructions(repo))).toBeTrue();
+  expect(prompt.endsWith(batchInstructions(repo))).toBeTrue();
+  expect(checkRoutine(repo, current, prompt)).toEqual([]);
+  expect(checkRoutine(repo, current, prompt.replace(current, old))).toEqual(["Instructions"]);
+  expect(loopInstructions("stitch-orchestrator")).toContain(
+    "repository franprince/stitch-orchestrator,",
+  );
+  expect(loopInstructions("bookmark-save")).not.toContain("Stitch-Result:");
+  expect(prompt).toContain("sin pedir intervención humana");
+  expect(prompt).toContain("approve, repair u obsolete");
+  expect(prompt).toContain("nunca obsolete");
+  expect(prompt).not.toContain("usá wait");
 });

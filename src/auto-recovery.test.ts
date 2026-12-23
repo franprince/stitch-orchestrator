@@ -1900,3 +1900,30 @@ test("an obsolete inspection can be reviewed once, including an already isolated
     }
   }
 });
+
+test("a verified Loop handoff releases one idle job atomically and cannot override operator observation", () => {
+  const s = sandbox();
+  const p = s.source(1, "a");
+  const b = s.original([1]);
+  b.astra = { interrupted: true };
+  const reason = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
+  b.recovery = [{ pr: 1, sha: p.head.sha, status: "observing", reason }];
+  s.worker.save(b, "observing", reason);
+  expect(s.worker.resumeLoop(b, 1, hash("b"))).toBeFalse();
+  expect(s.worker.resumeLoop(b, 1, p.head.sha)).toBeTrue();
+  expect(s.worker.resumeLoop(b, 1, p.head.sha)).toBeFalse();
+  expect(s.worker.findById(b.id)?.state).toBe("superseded");
+  expect(s.q.list()[0].state).toBe("queued");
+  const c = s.original([1], "second");
+  c.recovery = [
+    {
+      pr: 1,
+      sha: p.head.sha,
+      status: "observing",
+      reason: "En observación hasta que lo retomes desde el panel.",
+    },
+  ];
+  s.worker.save(c, "observing", reason);
+  expect(s.worker.resumeLoop(c, 1, p.head.sha)).toBeFalse();
+  expect(s.q.list()[0].state).toBe("observing");
+});

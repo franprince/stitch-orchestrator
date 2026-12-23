@@ -3027,6 +3027,37 @@ test("automatic pickup rotates across busy projects in a cycle and after restart
   expect(starts).toEqual(["first1", "second1", "third1", "first2"]);
 });
 
+test("an explicit Astra 429 can use a configured independent provider on the next authorized selection", async () => {
+  const s = automaticExample();
+  const calls: string[] = [];
+  s.config.env!.ANTHROPIC_API_KEY = "test";
+  s.config.request = (async (url: string, init: RequestInit) => {
+    calls.push(url);
+    if (url.includes("openai")) return new Response("", { status: 429 });
+    const body = JSON.parse(String(init.body));
+    return Response.json({
+      model: body.model,
+      role: "assistant",
+      stop_reason: "end_turn",
+      content: [
+        { type: "text", text: JSON.stringify({ action: "start", choice: 1, reason: "Es útil." }) },
+      ],
+    });
+  }) as typeof fetch;
+  s.loops.saveLimit(2, 0, 1);
+  await s.loops.tick();
+  await s.restart().tick();
+  expect(calls).toHaveLength(1);
+  s.loops.saveLimit(2, 1, 2);
+  await s.restart().tick();
+  expect(calls).toEqual([
+    "https://api.openai.com/v1/responses",
+    "https://api.anthropic.com/v1/messages",
+  ]);
+  expect(s.started).toEqual(["a"]);
+  expect(s.loops.capacity().credit).toMatchObject({ used: 2, limit: 2, remaining: 0, errors: 1 });
+});
+
 test("a selection HTTP 429 cools down across restart, then rechecks and counts both attempts", async () => {
   const s = automaticExample();
   const send = s.config.request;

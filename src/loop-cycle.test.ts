@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { AstraScope } from "./astra-scope";
+import { inspectSource } from "./candidate";
 import type { API } from "./github";
 import {
   type Board,
@@ -11,9 +13,12 @@ import {
 import { LoopBudget, loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import type { CycleConfig } from "./loop-cycle";
+import { fingerprint, LoopEffects } from "./loop-effects";
+import { routineReview } from "./loop-routine";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { Queue } from "./queue";
+import type { Batch } from "./worker";
 
 const repo = "sample-app",
   base = "b".repeat(40),
@@ -185,13 +190,23 @@ function fixture() {
   }) as typeof fetch;
   const env = { OPENAI_API_KEY: "test" };
   const cycle: CycleConfig = { env, batches: [], request, client: () => api, google };
+  const history: Batch[] = [];
   const boot = () =>
-    new Loops(db, [repo], google, () => control.paused, metrics, 2, undefined, {
-      env,
-      request,
-      repos: [repo],
-      cycle,
-    });
+    new Loops(
+      db,
+      [repo],
+      google,
+      () => control.paused,
+      metrics,
+      2,
+      () => history,
+      {
+        env,
+        request,
+        repos: [repo],
+        cycle,
+      },
+    );
   const loops = boot();
   const add = () => {
     board.tasks = [];
@@ -208,8 +223,177 @@ function fixture() {
       },
     ];
   };
-  return { db, events, goal, task, board, pr, sync, control, google, api, boot, loops, cycle, add };
+  return {
+    db,
+    events,
+    goal,
+    task,
+    board,
+    pr,
+    sync,
+    control,
+    google,
+    api,
+    boot,
+    loops,
+    cycle,
+    add,
+    history,
+  };
 }
+
+test("no selection or provider can overdraw API credit, even with a legacy grant", async () => {
+  const s = fixture();
+  s.add();
+  s.loops.saveLimit(2, 0, 1);
+  s.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
+    repo,
+    "scope",
+    Date.now(),
+  ]);
+  s.db.run(
+    "CREATE TABLE IF NOT EXISTS loop_extra_selection (id INTEGER PRIMARY KEY, expires INTEGER NOT NULL)",
+  );
+  s.db.run("INSERT INTO loop_extra_selection VALUES(1,?)", [Date.now() + 300000]);
+  expect(
+    s.loops.change(
+      new URLSearchParams("action=extra-selection&confirm=extra-selection&revision=1"),
+    ),
+  ).toBe("invalid");
+  await s.boot().tick();
+  expect(s.events).toEqual([]);
+  for (const purpose of [
+    "selection",
+    "selection-escalation",
+    "review",
+    "scope",
+    "repair",
+    "escalation",
+  ] as const) {
+    const send = s.loops.budget.meter(s.cycle.request!, repo, purpose);
+    await expect(send("https://api.openai.com/v1/responses")).rejects.toThrow("Loop budget");
+    await expect(send("https://api.anthropic.com/v1/messages")).rejects.toThrow("Loop budget");
+  }
+  expect(s.loops.capacity().credit).toMatchObject({ used: 1, remaining: 0 });
+});
+
+function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "approve") {
+  const s = fixture();
+  s.loops.saveLimit(2, 0, 0);
+  s.cycle.env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "token",
+  };
+  let body: { id: string; branch: string } | undefined;
+  s.cycle.request = (async (url: string, init: RequestInit) => {
+    s.events.push(url);
+    body = JSON.parse(JSON.parse(String(init.body)).text);
+    return Response.json({ claude_code_session_id: "cse_verified" });
+  }) as typeof fetch;
+  let session = "wrong",
+    parent = base;
+  const commit = "d".repeat(40);
+  s.cycle.client = () => async (path, method, data) => {
+    if (path === "git/matching-refs/heads/" + body?.branch)
+      return [{ ref: "refs/heads/" + body?.branch, object: { type: "commit", sha: commit } }];
+    if (path === "commits/" + commit)
+      return {
+        sha: commit,
+        parents: [{ sha: parent }],
+        files: [],
+        stats: { total: 0 },
+        commit: {
+          message: [
+            "Stitch-Review: " + body?.id + " 8 " + head,
+            JSON.stringify({
+              verdict,
+              path: verdict === "repair" ? "src/calc.ts" : "",
+              reason: "Dictamen confirmado.",
+            }),
+            "",
+            "Claude-Session: https://claude.ai/code/session_" + session,
+          ].join("\n"),
+        },
+      };
+    return s.api(path, method, data);
+  };
+  return {
+    ...s,
+    body: () => body,
+    sign: (id: string, sha = base) => {
+      session = id;
+      parent = sha;
+    },
+  };
+}
+
+test("Claude routine reviews a Loop PR with zero API credit and requires its exact session, base and CI", async () => {
+  const s = reviewFixture();
+  await s.loops.tick();
+  expect(s.events).toEqual(["https://api.anthropic.com/v1/claude_code/routines/trig_scoped/fire"]);
+  const body = s.body();
+  expect(body).toMatchObject({
+    mode: "loop-review",
+    purpose: "review",
+    repository: "franprince/" + repo,
+    pr: 8,
+    base_sha: base,
+    head_sha: head,
+    branch: "claude/review-" + body!.id,
+  });
+  await s.boot().tick();
+  s.sign("verified", "e".repeat(40));
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.sign("verified");
+  s.control.ci = true;
+  const ciWait = s.boot();
+  await ciWait.tick();
+  expect(ciWait.pendingReview(repo, 8, head)).toEqual({
+    reason: "CI pendiente, omitido o sin verificar.",
+  });
+  expect(s.pr.merged).toBeFalse();
+  s.control.ci = false;
+  s.sign("ref-replaced-after-verification");
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events).toHaveLength(2);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("a queued review cannot consume every single credit as the rolling window frees it", async () => {
+  const s = fixture();
+  s.add();
+  s.board.tasks.push({ ...s.task, id: "other", assessment: "different", insights: ["other"] });
+  s.google.readTask = async () => structuredClone(s.board.tasks.find((t) => t.id === "other")!);
+  s.board.activeInsights!.push({ ...issue, id: "other" });
+  s.board.etags!.set("other", "e");
+  s.loops.saveLimit(2, 0, 2);
+  s.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
+    repo,
+    "review",
+    Date.now(),
+  ]);
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_decision", "start"]);
+  expect(s.loops.capacity().credit.remaining).toBe(0);
+});
+
+test("the last rolling credit finishes the selected start or repair without another model call", async () => {
+  for (const work of ["selection", "repair"]) {
+    const s = fixture();
+    if (work === "selection") s.add();
+    else s.control.verdict = "repair";
+    s.loops.saveLimit(2, 0, 1);
+    await s.loops.tick();
+    expect(s.events).toEqual(
+      work === "selection" ? ["loop_decision", "start"] : ["loop_review", "fix t"],
+    );
+    await s.boot().tick();
+    expect(s.events).toHaveLength(2);
+    expect(s.loops.capacity().credit).toMatchObject({ used: 1, remaining: 0 });
+  }
+});
 
 test("model pickup, repair, new review, merge without CI, Stitch resolution and fresh goal generation survive restarts", async () => {
   const s = fixture();
@@ -701,4 +885,350 @@ test("a changed task association invalidates a batch approval even at the same h
   await s.loops.tick();
   s.control.paused = false;
   expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+});
+
+test("an approved Loop review supplies scope once across restarts, never across changed revisions", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  s.cycle.env = {
+    STITCH_LOOP_OPUS_REPOS: repo,
+    SAMPLE_APP_OPUS_ROUTINE_ID: "trig_shared",
+    SAMPLE_APP_OPUS_ROUTINE_TOKEN: "test",
+  };
+  await s.loops.tick();
+  expect(s.events[0]).toEndWith("/trig_shared/fire");
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("running");
+  s.sign("verified");
+  const restarted = s.boot();
+  await restarted.tick();
+  expect(restarted.allowsReview(repo, 8, head, base)).toBeTrue();
+  const { item } = await inspectSource(s.api, repo, 8, head);
+  const scope = new AstraScope(
+    s.db,
+    s.cycle.env,
+    s.cycle.request!,
+    () => false,
+    () => {},
+  );
+  expect(scope.check(s.api, repo, item!, base)).toBe("pending");
+  await Bun.sleep(0);
+  expect(scope.check(s.api, repo, item!, base)).toBe("allow");
+  s.task.updated++;
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.pr.base.sha = "c".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+  s.pr.head.sha = "d".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.events).toHaveLength(3);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("only an explicit trigger refusal can be retried after cooldown, even if an API key is available", async () => {
+  for (const [status, expected] of [
+    [429, 2],
+    [500, 1],
+    [200, 1],
+  ] as const) {
+    const s = reviewFixture();
+    s.cycle.env!.OPENAI_API_KEY = "test";
+    s.loops.saveLimit(2, 1, 48);
+    s.cycle.request = (async (url: string) => {
+      s.events.push(url);
+      return Response.json({}, { status });
+    }) as typeof fetch;
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+    s.db.run("UPDATE loop_effects SET created=created-310000");
+    await s.boot().tick();
+    expect(s.events).toHaveLength(expected);
+    expect(s.events.every((url) => url.endsWith("/trig_scoped/fire"))).toBeTrue();
+    expect(s.loops.capacity().credit.used).toBe(0);
+  }
+});
+
+test("a partial or cross-project trigger configuration cannot switch to direct inference", async () => {
+  for (const invalid of [
+    { SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "" },
+    { OTHER_OPUS_ROUTINE_ID: "trig_scoped" },
+  ]) {
+    const s = reviewFixture();
+    s.loops.saveLimit(2, 1, 48);
+    Object.assign(s.cycle.env!, invalid, { OPENAI_API_KEY: "test" });
+    await s.loops.tick();
+    expect(s.events).toEqual([]);
+  }
+});
+
+test("an imported PR with an older GitHub base snapshot uses live develop and rechecks it before merging", async () => {
+  for (const scenario of [
+    "clean",
+    "diverged",
+    "unproven",
+    "moved",
+    "changed metadata",
+    "missing CI",
+  ]) {
+    const s = reviewFixture();
+    const old = "c".repeat(40);
+    s.pr.base.sha = old;
+    s.control.ci = scenario === "missing CI";
+    const mock = s.cycle.client!(repo, 8, head);
+    const compared: string[] = [];
+    let tip = base;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "branches/develop") return { commit: { sha: tip } };
+      if (path.startsWith("compare/")) {
+        compared.push(path);
+        if (path === "compare/" + old + "..." + base + "?per_page=1") {
+          if (scenario === "unproven") return {};
+          return {
+            base_commit: { sha: old },
+            merge_base_commit: { sha: scenario === "diverged" ? head : old },
+            status: scenario === "diverged" ? "diverged" : "ahead",
+            ahead_by: 3,
+            behind_by: scenario === "diverged" ? 1 : 0,
+            files: [],
+          };
+        }
+        if (path === "compare/" + base + "..." + head + "?per_page=1")
+          return {
+            ...(await s.api(path)),
+            base_commit: { sha: base },
+            merge_base_commit: { sha: old },
+          };
+        throw Error("Unexpected comparison");
+      }
+      if (path.startsWith("actions/workflows")) {
+        if (scenario === "moved") tip = "e".repeat(40);
+        if (scenario === "changed metadata") s.pr.base.sha = head;
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    if (scenario === "diverged" || scenario === "unproven") {
+      expect(s.events).toEqual([]);
+      continue;
+    }
+    expect(s.body()).toMatchObject({ base_sha: base, head_sha: head });
+    expect(compared).toContain("compare/" + base + "..." + head + "?per_page=1");
+    expect(compared).toContain("compare/" + old + "..." + base + "?per_page=1");
+    s.sign("verified");
+    await s.boot().tick();
+    expect(s.pr.merged).toBe(scenario === "clean");
+    expect(s.events.filter((e) => e.endsWith("/fire"))).toHaveLength(1);
+    expect(s.loops.capacity().credit.used).toBe(0);
+  }
+});
+
+test("a verified wait survives unrelated develop commits but changed evidence requires a fresh routine", async () => {
+  for (const change of ["task", "head", "overlap", "finding"]) {
+    const s = reviewFixture("wait");
+    await s.loops.tick();
+    s.sign("verified");
+    await s.boot().tick();
+    s.pr.base.sha = "c".repeat(40);
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(s.events).toHaveLength(1);
+    expect(restarted.pendingReview(repo, 8, head)).toEqual({ reason: "Dictamen confirmado." });
+    expect(restarted.allowsReview(repo, 8, head, s.pr.base.sha)).toBeFalse();
+    if (change === "task") s.task.title = "Different task";
+    if (change === "head") {
+      s.pr.head.sha = "e".repeat(40);
+      s.sync();
+    }
+    if (change === "finding")
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','FINDINGS')");
+    if (change === "overlap") {
+      const mock = s.cycle.client!(repo, 8, head);
+      s.cycle.client = () => async (path, method, data) => {
+        if (!path.startsWith("compare/")) return mock(path, method, data);
+        const fork = { sha: base };
+        const diff = await s.api(path);
+        if (path.startsWith("compare/" + base))
+          return { ...diff, base_commit: fork, merge_base_commit: fork };
+        return { ...diff, merge_base_commit: fork };
+      };
+    }
+    await s.boot().tick();
+    expect(s.events).toHaveLength(2);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a verified old wait gets exactly one new decision and an obsolete routine closes only the same verified PR", async () => {
+  const s = reviewFixture("obsolete");
+  await s.loops.tick();
+  s.db.run(
+    "UPDATE loop_effects SET result=json_set(json_remove(result,'$.autonomous'),'$.vote',json(?)) WHERE kind='routine-review'",
+    [JSON.stringify({ verdict: "wait", path: "", reason: "Decisión anterior." })],
+  );
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+  expect(s.pr.state).toBe("open");
+  s.sign("verified");
+  await s.boot().tick();
+  expect(s.events.slice(2)).toEqual(["close"]);
+  s.sync();
+  await s.boot().tick();
+  expect(s.events.slice(2)).toEqual(["close", "archive", "dismiss"]);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("a close decision cannot act on a new head, a paused task, or a PR that GitHub can no longer verify", async () => {
+  for (const change of ["head", "paused", "label", "draft", "base"]) {
+    const s = reviewFixture("obsolete");
+    await s.loops.tick();
+    s.sign("verified");
+    if (change === "head") s.pr.head.sha = "d".repeat(40);
+    if (change === "paused") s.control.paused = true;
+    if (change === "label") Object.assign(s.pr, { labels: [{ name: "rejected" }] });
+    if (change === "draft") s.pr.draft = true;
+    if (change === "base") s.pr.base.sha = "e".repeat(40);
+    await s.boot().tick();
+    expect(s.pr.state).toBe("open");
+    expect(s.events).not.toContain("close");
+  }
+});
+
+test("automatic review on a verified ancestor can close obsolete work, and only the worker closes it", async () => {
+  const s = reviewFixture("obsolete");
+  const old = "c".repeat(40);
+  const mock = s.cycle.client!(repo, 8, head);
+  s.cycle.client = () => async (path, method, data) => {
+    if (path === "pulls/8" && !method) return { ...s.pr, base: { ref: "develop", sha: old } };
+    if (path.startsWith("compare/" + old + "..."))
+      return {
+        base_commit: { sha: old },
+        merge_base_commit: { sha: old },
+        status: "ahead",
+        ahead_by: 2,
+        behind_by: 0,
+      };
+    return mock(path, method, data);
+  };
+  await s.loops.tick();
+  s.sign("verified");
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["close"]);
+});
+
+test("an interrupted machine assessment returns to the routine, while active and operator reservations stay untouched", async () => {
+  for (const mode of [
+    "repair",
+    "obsolete",
+    "approve",
+    "operator",
+    "integration",
+    "processing",
+    "changed",
+  ] as const) {
+    const s = reviewFixture(mode === "repair" || mode === "obsolete" ? mode : "approve");
+    s.cycle.batches = [repo];
+    let valid = true;
+    s.cycle.currentHold = () => valid;
+    s.cycle.resume = () => {
+      s.events.push("resume");
+      return true;
+    };
+    const reason = "No se pudo confirmar la resolución de Astra. Revisar manualmente.";
+    const b: Batch = {
+      repo,
+      id: "prior",
+      state: mode === "processing" ? "awaiting" : "observing",
+      started: 1,
+      base_sha: base,
+      attempt: 1,
+      items: [{ pr: 8, head_sha: head, paths: ["src/calc.ts"], lines: 2 }],
+      astra: { interrupted: true },
+      message: reason,
+      recovery: [
+        {
+          pr: 8,
+          sha: head,
+          status: "observing",
+          reason:
+            mode === "operator" ? "En observación hasta que lo retomes desde el panel." : reason,
+        },
+      ],
+    };
+    if (mode === "integration") b.pr = 123;
+    s.history.push(b);
+    await s.loops.tick();
+    if (["operator", "integration", "processing"].includes(mode)) {
+      expect(s.events).toEqual([]);
+      continue;
+    }
+    expect(s.events).toHaveLength(1);
+    s.sign("verified");
+    if (mode === "changed") valid = false;
+    await s.boot().tick();
+    expect(s.events.slice(1)).toEqual(
+      mode === "changed"
+        ? []
+        : [mode === "approve" ? "resume" : mode === "obsolete" ? "close" : "fix t"],
+    );
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("protected revisions can only request a narrower change on matching evidence, once", async () => {
+  for (const matched of [true, false]) {
+    const s = reviewFixture("repair");
+    s.db.run("UPDATE metrics SET data=json_set(data,'$.scope.status','sensitive')");
+    const mock = s.cycle.client!(repo, 8, head);
+    if (matched)
+      s.cycle.client = () => async (path, method, data) =>
+        path.includes("/files?")
+          ? [{ filename: "compose.yaml", status: "modified" }]
+          : mock(path, method, data);
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toEqual(matched ? ["fix t"] : []);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("a scope or second opinion cannot discard a PR, nor can a review without full evidence", async () => {
+  for (const purpose of ["scope", "opinion", "review"] as const) {
+    const s = reviewFixture();
+    const effects = new LoopEffects(s.db);
+    await effects.once(
+      repo,
+      "routine-" + purpose,
+      repo + "/8",
+      fingerprint(purpose, base, head, "e"),
+      async () =>
+        JSON.stringify({
+          vote: { verdict: "obsolete", path: "", reason: "Duplicado comprobado." },
+        }),
+    );
+    await expect(
+      routineReview(effects, s.api, s.cycle.env!, s.cycle.request!, {
+        purpose,
+        repo,
+        item: { pr: 8, head_sha: head, paths: ["src/calc.ts"] },
+        base,
+        evidence: "e",
+      }),
+    ).rejects.toThrow("Unsafe routine verdict");
+    expect(s.events).toEqual([]);
+  }
+});
+
+test("an inspection cannot be approved by a routine, even with zero API credit", async () => {
+  const s = reviewFixture();
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.scope.status','inspection')");
+  await s.loops.tick();
+  expect(s.body()).toMatchObject({ context: { repairOnly: expect.any(String) } });
+  s.sign("verified");
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["fix t"]);
+  expect(s.pr.merged).toBeFalse();
 });

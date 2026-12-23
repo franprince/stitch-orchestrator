@@ -10,3 +10,23 @@ Fran approved the revised [spec](spec.md) and implementation after the Chōwa re
 | 1–8        | Show progress, waits, provider quotas and usage in the private dashboard and document billing and rollout.                                                                                                                                                             | Dashboard tests, frozen install, strict Biome, TypeScript, Bun and Python CI tests                           |
 
 Run all lifecycle simulations with isolated SQLite databases and stubbed transports. Never send a test to a live model, modify a production workspace or publish a deployment during verification.
+
+## PR review follow-up
+
+Fran approved this extension of the existing plan on 2026-12-23.
+
+| Acceptance | Components and order                                                                                                                                                                               | Evidence                                                                                                         |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 9–10       | Extend LoopReview and LoopCycle with durable, repository-specific routine dispatch and poll the existing empty-commit protocol. Bind admission and the orchestrator opinion to immutable evidence. | Offline restart, wrong session and base, pending work, changed evidence, missing CI and duplicate delivery tests |
+| 11         | Enforce LoopBudget on inference, remove the selection override, support an unbounded daily batch setting and show the admission reason in Processing.                                              | Reproduce the 28 PR queue, test zero credit, mixed providers, unlimited sessions and pause precedence            |
+| 12         | Update routine instructions, verify the deployment source, preserve existing configuration and follow the manual rollout.                                                                          | Local gates, GitHub checks, production health, tick and dispatch receipts                                        |
+
+For acceptance 13 use the existing immutable GitHub compare read to verify ancestry in LoopReview. Exercise stale snapshots, concurrent edits, divergent history and movement during verification. Keep the orchestrator's own branch refresh and CI checks unchanged. Deliver the correction through the same reviewed deployment process.
+
+For acceptance 14, keep a separate fingerprint of the inputs to a hold, excluding only the target SHA. A verified wait can persist when that SHA changes without any relevant change. Test a restart and an unrelated merge followed by changed evidence. All positive decisions still use the exact revision.
+
+For acceptance 15 reproduce the two denied reads with a private import. Provide a fixed, read-only GitHub GraphQL query scoped to the selected PR in github.ts. Restrict its use in loop-ci.ts to explicit check permission failures with otherwise complete negative evidence. Test missing data, stale references, existing checks and workflow gates. Compare to the live PR summary before the checked rollout.
+
+For 16 update the Claude contract, restrict obsolete to full review and use the existing write-ahead PR close and Stitch reconciliation path after current evidence checks. For 17 distinguish old waits from actionable receipts, classify idle machine holds separately from operator observations and use the ordinary worker handoff after approval. Verify new heads, changed bases, pauses, invalid roles, closed PRs, active batches and restarts. For 18 compare live instructions and worker receipts before and after the manual rollout.
+
+For 19 split the dashboard view of unfinished routine tasks from admission. Exercise active, failed and ambiguous task links and confirm the worker still waits for fresh approval.

@@ -86,7 +86,13 @@ if (cmd === "release") {
       (repos) => worker.listForRepos(repos),
       {
         repos: apps.repos,
-        cycle: { google: apps.api, batches: requested, env: process.env },
+        cycle: {
+          google: apps.api,
+          batches: requested,
+          env: process.env,
+          resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
+          currentHold: (batch) => worker.currentLoopHold(batch),
+        },
         env: process.env,
         ready: (repo) => {
           const controls = worker.controls.read();

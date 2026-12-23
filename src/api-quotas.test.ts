@@ -1,6 +1,25 @@
 import { expect, test } from "bun:test";
 import { ApiQuotas } from "./api-quotas";
 
+test("a model refusal without rate headers reports only status and never assumes a balance", () => {
+  const q = new ApiQuotas();
+  q.observe("Anthropic", new Response("private", { status: 400 }), 55);
+  const reading = q.snapshot().find((r) => r.provider === "Anthropic");
+  expect(reading).toEqual({
+    provider: "Anthropic",
+    at: 55,
+    limits: [],
+    limited: false,
+    status: 400,
+  });
+  q.observe("OpenAI", new Response("private", { status: 429 }), 56);
+  expect(q.snapshot().find((r) => r.provider === "OpenAI")).toMatchObject({
+    limited: true,
+    status: 429,
+    limits: [],
+  });
+});
+
 test("passive API counters separate provider units and disclose only allowlisted values", () => {
   const q = new ApiQuotas();
   const observe = (headers: Record<string, string>) => new Response("", { headers });

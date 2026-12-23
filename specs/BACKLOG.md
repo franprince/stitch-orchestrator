@@ -6,3 +6,7 @@
 4. Exercise the lifecycle offline and expose outstanding work, usage and waits on the dashboard.
 
 See [Loops to Great](2026-12-22-loops-to-great/spec.md).
+
+5. Extend the review stage with subscription routines, verify idempotence and API quotas, then provision and deploy through the manual path.
+6. Verify the final GitHub gate on a repaired private import with the deployed token and exercise the same checked rollout.
+7. Remove review handoffs to an operator for linked Stitch PRs and verify autonomous decisions on existing holds.

@@ -6,6 +6,10 @@ export const defaultModelLimit = 48;
 const day = 86_400_000;
 type Purpose = "selection" | "review" | "scope" | "repair" | "escalation";
 type Entry = { repo: string; purpose: Purpose; started: number; outcome: string };
+const providerId = (url: string, credential: string) =>
+  createHash("sha256")
+    .update(url + "\0" + credential)
+    .digest("hex");
 
 // Count attempts, including interrupted requests. Deleting a failed decision
 // for an operator retry must never refund a possibly billed request.
@@ -45,6 +49,18 @@ export class LoopBudget {
       throw Error("Invalid credit limit");
     this.db.run("UPDATE loop_credit SET maximum=? WHERE id=1", [limit]);
   }
+  canSelect() {
+    return this.usage().remaining > 0;
+  }
+  cooling(provider: "OpenAI" | "Anthropic", key: string, now = Date.now()) {
+    const id =
+      provider === "OpenAI"
+        ? providerId("https://api.openai.com/v1/responses", "Bearer " + key)
+        : providerId("https://api.anthropic.com/v1/messages", key);
+    return !!this.db
+      .query("SELECT 1 FROM loop_provider_cooldown WHERE id=? AND until>?")
+      .get(id, now);
+  }
   get limit() {
     return this.db
       .query<{ maximum: number }, []>("SELECT maximum FROM loop_credit WHERE id=1")
@@ -78,7 +94,11 @@ export class LoopBudget {
 
   // Restrict the meter to direct inference endpoints. Routine sessions,
   // Codex mentions, Stitch jobs and ordinary reads have separate quotas.
-  meter(request: typeof fetch, repo: string, purpose: Purpose): typeof fetch {
+  meter(
+    request: typeof fetch,
+    repo: string,
+    purpose: Purpose | "selection-escalation",
+  ): typeof fetch {
     return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       if (
         input !== "https://api.openai.com/v1/responses" &&
@@ -87,11 +107,7 @@ export class LoopBudget {
         return request(input, init);
       const headers = new Headers(init?.headers);
       const credential = headers.get("authorization") ?? headers.get("x-api-key");
-      const provider = credential
-        ? createHash("sha256")
-            .update(input + "\0" + credential)
-            .digest("hex")
-        : undefined;
+      const provider = credential ? providerId(input, credential) : undefined;
       const id = this.db
         .transaction(() => {
           const now = Date.now();
@@ -102,10 +118,11 @@ export class LoopBudget {
               .get(provider, now)
           )
             throw new ModelHTTPError(429, "Provider cooldown");
-          if (!this.usage(now).remaining) throw new ModelHTTPError(429, "Loop budget");
+          const credit = this.usage(now);
+          if (!credit.remaining) throw new ModelHTTPError(429, "Loop budget");
           return this.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
             repo,
-            purpose,
+            purpose === "selection-escalation" ? "escalation" : purpose,
             now,
           ]).lastInsertRowid;
         })

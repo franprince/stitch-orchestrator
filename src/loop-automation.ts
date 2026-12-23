@@ -10,6 +10,7 @@ import {
   loopModelAvailable,
   loopOpinion,
   modelFailure,
+  preferFable,
 } from "./loop-model";
 export type LoopAutomation = {
   cycle?: CycleConfig;
@@ -307,7 +308,13 @@ export class LoopDecisions {
       row &&
       recorded?.failure === "http_429" &&
       (!strong || retried || !hasAstra(repo, this.config.env ?? {}));
-    if (rateLimited && now - row.created < 300000)
+    const env = this.config.env ?? {};
+    const fable = env.ANTHROPIC_API_KEY?.trim();
+    // A prior refusal authorizes no action. Rebuild the evidence for a
+    // separate provider on a later poll, with a separate budget reservation.
+    const fallback =
+      rateLimited && !strong && fable && !loopBudget(this.db).cooling("Anthropic", fable, now);
+    if (rateLimited && !fallback && now - row.created < 300000)
       return wait("El modelo limitó los pedidos. Se reintentará en cinco minutos.");
     // Old completed escalations stored only {error:true}. A NULL receipt
     // always means delivery is unknown. New attempts distinguish a rejected
@@ -359,14 +366,16 @@ export class LoopDecisions {
     if (rateLimited) {
       if (!this.available(repo) || q.input.length > 32000)
         return wait("Sin modelo disponible o contexto demasiado extenso.");
-      q.key = rowKey;
-      q.strong = !!strong;
+      q.key = fallback ? "strong:" + key : rowKey;
+      q.strong = !!strong || !!fallback;
       q.retry = !!retried;
       return {
         options,
         action: "ask",
         question: q,
-        reason: "Reintento tras el límite del modelo.",
+        reason: fallback
+          ? "Fable tras el límite de Astra."
+          : "Reintento tras el límite del modelo.",
       };
     }
     if (retry) {
@@ -398,7 +407,7 @@ export class LoopDecisions {
       !!this.db
         .query("SELECT 1 FROM loop_preferences WHERE profile=? AND learned>?")
         .get(q.profile, now - 30 * 86_400_000);
-    q.strong = !!first || q.learned || !hasAstra(repo, this.config.env ?? {});
+    q.strong = !!first || q.learned || preferFable(repo, env, loopBudget(this.db), now);
     if (q.strong) q.key = "strong:" + key;
     return { options, action: "ask", question: q, reason: "Pendiente de " + this.label(q) };
   }
@@ -456,7 +465,7 @@ export class LoopDecisions {
   }
 
   async ask(repo: string, q: Question) {
-    if (!loopBudget(this.db).usage().remaining) return;
+    if (!loopBudget(this.db).canSelect()) return;
     if (
       !this.db.run(
         `INSERT INTO loop_decisions VALUES(?,?,?,?,NULL)
@@ -476,7 +485,7 @@ export class LoopDecisions {
         loopBudget(this.db).meter(
           this.config.request ?? fetch,
           repo,
-          q.strong ? "escalation" : "selection",
+          q.strong ? "selection-escalation" : "selection",
         ),
         q.strong,
         {

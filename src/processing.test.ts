@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
-import { ownRepo } from "./loop-api";
+import { ownRepo, StitchLoops } from "./loop-api";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { pcWait } from "./pc-ci";
@@ -325,6 +325,158 @@ test("private snapshot explains the current revision separately from GitHub stat
   expect(status(270)?.reason).toContain("batch-2");
   await sync([pr(279, "src/new.ts", { headRefOid: sha(900) })]);
   expect(status(279)?.status).not.toBe("active");
+});
+
+test("exhausted Loop credit keeps pending reviews out of En curso even with free batch slots", async () => {
+  const { panel, worker, pr, sync, status, save } = fixture();
+  const app = "sample-app";
+  const projects = [app, ownRepo, repo];
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  const numbers = (r: string) =>
+    r === app ? Array.from({ length: 27 }, (_, i) => i + 1) : r === ownRepo ? [142] : [71, 72];
+  google.read = async (r) => ({
+    workspace: r,
+    goals: [],
+    solutions: [],
+    tasks: numbers(r).map((n) => ({
+      id: String(n),
+      pr: n,
+      state: "COMPLETED",
+      title: "Review",
+      updated: 1,
+      goals: [],
+      insights: [],
+    })),
+  });
+  const env = { OPENAI_API_KEY: "test" };
+  const loops = new Loops(worker.q.db, projects, google, () => false, panel.metrics, 2, undefined, {
+    repos: projects,
+    env,
+    cycle: { google, env, batches: [repo] },
+  });
+  panel.loops = loops;
+  for (const r of projects)
+    await sync(
+      numbers(r).map((n) => pr(n)),
+      r,
+    );
+  worker.q.db.run(
+    "UPDATE metrics SET data=json_set(data,'$.codexReview','COMMENTED') WHERE repo=?",
+    [ownRepo],
+  );
+  const started = Date.now() - 3_600_000;
+  worker.q.db.run("INSERT INTO loop_model_calls(repo,purpose,started) VALUES(?,?,?)", [
+    repo,
+    "scope",
+    started,
+  ]);
+  loops.saveLimit(5, 0, 1);
+  await loops.tick();
+  const counts = () => panel.listPRs(new URLSearchParams("processing=active")).processingCounts;
+  expect(counts()).toMatchObject({ active: 0, blocked: 30, eligible: 0 });
+  for (const [r, n] of [
+    [app, 27],
+    [ownRepo, 142],
+    [repo, 71],
+  ] as const) {
+    const value = status(n, r);
+    expect(value?.status).toBe("blocked");
+    expect(value?.reason).toMatch(/Cupo de modelos.*ART/);
+    expect(value?.until).toBe(started + 86_400_000);
+  }
+  save(72, "checking");
+  expect(status(72)?.status).toBe("active");
+  expect(status(72)?.reason).toContain("CI");
+  loops.saveLimit(5, 1, 0);
+  expect(status(1, app)?.reason).toContain("cero");
+  expect(status(1, app)?.until).toBeUndefined();
+  Object.assign(env, {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_sample",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "test",
+  });
+  loops.saveLimit(5, 2, 1);
+  expect(status(27, app)?.status).toBe("eligible");
+  expect(status(27, app)?.reason).toContain("rutina de Claude");
+  worker.q.db.run("UPDATE loop_model_calls SET started=0");
+  loops.saveLimit(5, 3, 1);
+  expect(status(71)?.status).toBe("eligible");
+  expect(status(1, app)?.reason).not.toContain("Cupo de modelos");
+});
+
+test("routine repairs stay visible while only completed tasks can enter integration", async () => {
+  const { panel, worker, pr, sync, status, save, row } = fixture();
+  const repos = [ownRepo, repo];
+  const google = new StitchLoops(
+    "test",
+    (r) => r,
+    () => false,
+  );
+  google.read = async (r) => ({
+    workspace: r,
+    goals: [],
+    solutions: [],
+    tasks: [1, 2, 3].map((n) => ({
+      id: String(n),
+      pr: n,
+      title: "Repair",
+      updated: 1,
+      goals: [],
+      insights: [],
+      state: n === 2 ? "FAILED" : "ACTIVE",
+      ambiguousPR: n === 3,
+    })),
+  });
+  const env = { STITCH_LOOP_OPUS_REPOS: repos.join(",") };
+  const loops = new Loops(
+    worker.q.db,
+    repos,
+    google,
+    () => false,
+    panel.metrics,
+    2,
+    () => worker.all(),
+    {
+      repos,
+      env,
+      cycle: {
+        google,
+        env,
+        batches: [repo],
+        client: () => async () => {
+          throw Error("No GitHub response");
+        },
+      },
+    },
+  );
+  panel.loops = loops;
+  for (const r of repos) await sync([pr(1), pr(2), pr(3)], r);
+  save(2, "waiting", {
+    message: "Archivo inesperado o renombrado en el resultado.",
+    recovery: [{ pr: 2, sha: sha(2), status: "waiting", reason: "Se espera una nueva revisión." }],
+  });
+  await loops.tick();
+  for (const r of repos) {
+    expect(status(1, r)).toMatchObject({
+      status: "active",
+      reason: expect.stringContaining("Stitch"),
+    });
+    expect(status(2, r)).toMatchObject({
+      status: "eligible",
+      reason: expect.stringContaining("rutina"),
+    });
+    expect(loops.loopPRs(r)).toBeUndefined();
+    expect(loops.automaticPRs(r).size).toBe(0);
+    expect(loops.allowsReview(r, 1, sha(1), sha(4))).toBeFalse();
+    expect(loops.allowsReview(r, 2, sha(2), sha(4))).toBeFalse();
+    expect(row(1, r).canMerge).toBeFalse();
+  }
+  expect(status(3, ownRepo)?.status).toBe("manual");
+  panel.metrics.recordSync(ownRepo, "error");
+  expect(status(1, ownRepo)?.status).toBe("blocked");
 });
 
 test("the Manual filter excludes an automated orchestrator Loop PR waiting for review", async () => {

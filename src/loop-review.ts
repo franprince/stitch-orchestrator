@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { maxAutoMergeLines } from "./batch-limits";
 import { inspectSource, writablePR } from "./candidate";
 import { sensitivePatch } from "./eligibility";
 import { type API, githubRetryAt, loopPullAPI } from "./github";
@@ -7,7 +8,8 @@ import { type Board, type LoopTask, ownRepo } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects } from "./loop-effects";
-import { hasAstra, loopModelAvailable, loopOpinion } from "./loop-model";
+import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
+import { routineReview, usesReviewRoutine } from "./loop-routine";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { inspectionOnly } from "./review-model";
@@ -44,6 +46,8 @@ const schema = {
 export type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "repair" | "obsolete" | "merged";
   note: string;
+  path?: string;
+  pending?: boolean;
   revision?: string;
   base?: string;
 };
@@ -75,7 +79,7 @@ export class LoopReview {
         repo,
         env,
         this.budget.meter(this.config.request ?? fetch, repo, "review"),
-        !hasAstra(repo, env),
+        preferFable(repo, env, this.budget),
         {
           instructions,
           input,
@@ -104,6 +108,7 @@ export class LoopReview {
     priorBlock: boolean,
     current: () => boolean,
     verified: () => Promise<boolean>,
+    recovery?: string,
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
     const inactive =
@@ -125,9 +130,12 @@ export class LoopReview {
           ? "Sin dictamen confirmado del modelo."
           : "Cupo de modelos agotado.",
       );
-    if (!loopModelAvailable(repo, this.config.env ?? {}))
-      return hold("Falta configurar Astra o Fable.");
-    if (!this.budget.usage().remaining) return noVote();
+    const env = this.config.env ?? {};
+    const routine = row?.state === "OPEN" && usesReviewRoutine(repo, env);
+    if (!routine) {
+      if (!loopModelAvailable(repo, env)) return hold("Falta configurar Astra o Fable.");
+      if (!this.budget.usage().remaining) return noVote();
+    }
     if (!row || row.state === "CLOSED") {
       if ((t.pr && !row) || t.ambiguousPR) return hold("Falta verificar el PR en GitHub.");
       if (!(await verified())) return hold("La tarea cambió.");
@@ -154,7 +162,8 @@ export class LoopReview {
       row.base !== "develop" ||
       !oid.test(sha) ||
       row.draft ||
-      row.scope?.status !== "ok" ||
+      (row.scope?.status !== "ok" &&
+        !(routine && (row.scope?.status === "inspection" || row.scope?.status === "sensitive"))) ||
       t.ambiguousPR
     )
       return hold("Esperando un PR verificable a develop.");
@@ -168,22 +177,63 @@ export class LoopReview {
     const api = (this.config.client ?? loopPullAPI)(repo, num, sha);
     const path = "pulls/" + num;
     const source = await inspectSource(api, repo, num, sha);
-    if (!source.item || inspectionOnly(source.item))
+    if (
+      !source.item &&
+      routine &&
+      source.status === "sensitive" &&
+      row.scope?.status === "sensitive" &&
+      !inactive &&
+      !row.rejected &&
+      current() &&
+      (await verified()) &&
+      current() &&
+      writablePR(await api(path), repo, num, sha) &&
+      current()
+    )
+      return {
+        action: "repair",
+        note: "Acotá la propuesta a los archivos de aplicación y pruebas permitidos. Excluí cambios de infraestructura, archivos protegidos, secretos y renombres. Conservá los controles y verificá el resultado en esta rama.",
+        revision: fingerprint(num, sha),
+      };
+    if (
+      !source.item ||
+      row.scope.status === "sensitive" ||
+      (!routine && inspectionOnly(source.item))
+    )
       return hold("Inspección protegida del cambio.");
     const item = source.item;
+    const repairOnly =
+      inspectionOnly(item) || row.scope?.status === "inspection"
+        ? "Reducí el cambio de backend a una mejora autónoma de hasta " +
+          maxAutoMergeLines +
+          " líneas con sus pruebas, sin eludir controles."
+        : recovery;
+    if (routine && item.exampleBlobs)
+      return hold("La plantilla de entorno requiere una revisión con datos ocultos.");
     const base = (await api("branches/develop")).commit.sha;
     const pull = await api(path);
     const target = pull.base?.sha;
     const valid = (p: Awaited<ReturnType<API>>) =>
       writablePR(p, repo, num, sha) && p.head.ref === item.branch && p.base.sha === target;
-    if (
-      !oid.test(base) ||
-      !oid.test(target) ||
-      !valid(pull) ||
-      (target !== base && repo !== ownRepo) ||
-      !current()
-    )
+    if (!oid.test(base) || !oid.test(target) || !valid(pull) || !current())
       return hold("Esperando la base actual de develop.");
+    // GitHub can retain an earlier base snapshot even on a clean PR. Prove
+    // ancestry before reviewing the live target. Never substitute the old
+    // snapshot for the base used by the diff, routine, CI or final check.
+    const verifyBase = async () => {
+      const ancestry = await api("compare/" + target + "..." + base + "?per_page=1");
+      return (
+        ancestry?.base_commit?.sha === target &&
+        ancestry.merge_base_commit?.sha === target &&
+        ancestry.status === "ahead" &&
+        ancestry.behind_by === 0 &&
+        Number.isSafeInteger(ancestry.ahead_by) &&
+        ancestry.ahead_by >= 1 &&
+        current()
+      );
+    };
+    if (target !== base && repo !== ownRepo && !(await verifyBase()))
+      return hold("Falta verificar el historial de develop.");
     const feedback = await githubFeedback(api, item);
     if (
       feedback.summary?.state === "RUNNING" ||
@@ -191,7 +241,7 @@ export class LoopReview {
       row.codexReview === "RUNNING"
     )
       return hold("Esperando la revisión de GitHub.");
-    const { evidence } = prepareReview(await fromGitHub(api, repo, base, item));
+    const { evidence, sha256 } = prepareReview(await fromGitHub(api, repo, base, item));
     const blocked =
       priorBlock ||
       row.conflict ||
@@ -202,16 +252,49 @@ export class LoopReview {
       feedback.requested ||
       feedback.verdict === "block" ||
       feedback.summary?.state === "FINDINGS";
-    const input = JSON.stringify({
+    const assessment = {
       task,
+      ...(repairOnly && { repairOnly }),
       change: JSON.parse(evidence),
       blocked: !!blocked,
       // A clean follow-up comment does not change the diff or its value.
       finding: feedback.path,
       review: blocked ? feedback.digest : undefined,
-    });
+    };
+    const input = JSON.stringify(assessment);
     if (!current() || !(await verified()) || !current()) return hold("Cambió la tarea o el PR.");
-    const vote = await this.opinion(repo, subject, input, item.paths, current);
+    let vote: Verdict | undefined;
+    let routineProof: { patch: string; opinion?: string } | undefined;
+    if (routine) {
+      const result = await routineReview(this.effects, api, env, this.config.request ?? fetch, {
+        repo,
+        item,
+        base,
+        purpose: "review",
+        evidence: fingerprint(board.workspace, input, t.assessment),
+        proof: {
+          patch: sha256,
+          // Only a hold can survive a new base with identical evidence.
+          // Keep the head, full proposal, concurrent patches and findings.
+          hold: fingerprint(board.workspace, t.assessment, {
+            ...assessment,
+            change: { ...assessment.change, base_sha: undefined },
+          }),
+          ...(feedback.verdict === "uncertain" &&
+            feedback.ids.length && { opinion: sha256 + feedback.digest }),
+        },
+        context: {
+          title: t.title.slice(0, 300),
+          goals: task.goals.slice(0, 5).map((g) => g.slice(0, 100)),
+          inactive,
+          blocked: !!blocked,
+          ...(repairOnly && { repairOnly }),
+        },
+      });
+      if (!result.vote) return { ...hold(result.note), pending: result.pending };
+      vote = result.vote;
+      routineProof = result.proof;
+    } else vote = await this.opinion(repo, subject, input, item.paths, current);
     if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
@@ -230,7 +313,9 @@ export class LoopReview {
     const key = board.workspace + "/pr/" + num;
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (vote.verdict === "obsolete") {
-      if (target !== base || !(await check())) return stale();
+      if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
+        return stale();
+      if (feedback.verdict === "pending" || !(await check()) || !current()) return stale();
       const receipt = await this.effects.once(repo, "close", key, sha, async () => {
         const p = await api(path, "PATCH", { state: "closed" });
         if (p?.number !== num || p.state !== "closed" || p.merged !== false || p.head?.sha !== sha)
@@ -244,20 +329,38 @@ export class LoopReview {
       );
     }
     if (inactive) return hold("La sugerencia ya no está activa. Se espera confirmar el descarte.");
-    if (vote.verdict === "repair" || blocked) {
+    if (vote.verdict === "repair" || blocked || repairOnly) {
       if (!(await check())) return stale();
       return {
         action: "repair",
+        path: routine && vote.verdict === "repair" ? vote.path : undefined,
         note:
           vote.verdict === "repair"
             ? vote.reason
-            : "Revisá los conflictos y hallazgos pendientes en GitHub.",
+            : repairOnly || "Revisá los conflictos y hallazgos pendientes en GitHub.",
         revision,
       };
     }
     if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
     if (repo === ownRepo || this.config.batches.includes(repo)) {
       if (!(await check())) return stale();
+      if (routineProof?.patch === sha256) {
+        const save = (role: string, digest: string) =>
+          this.effects.once(
+            repo,
+            "routine-proof",
+            repo + "/" + num,
+            fingerprint(role, base, sha, digest),
+            async () => JSON.stringify(vote),
+          );
+        await save("scope", sha256);
+        if (
+          repo === ownRepo &&
+          feedback.verdict === "uncertain" &&
+          routineProof.opinion === sha256 + feedback.digest
+        )
+          await save("opinion", routineProof.opinion);
+      }
       return {
         action: "handoff",
         note: "Cambio útil. Esperando revisión e integración del worker.",
@@ -266,7 +369,7 @@ export class LoopReview {
     }
     if (row.reviewDecision === "REVIEW_REQUIRED" || feedback.verdict === "uncertain")
       return hold("Esperando una revisión obligatoria.");
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!);
+    const ci = await loopCI(api, repo, num, sha, base, item.branch!).catch(() => "blocked");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
     if (ci === "failed") {
       if (!(await check())) return stale();

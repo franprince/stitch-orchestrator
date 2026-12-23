@@ -22,6 +22,7 @@ import {
 } from "./loop-automation";
 import { loopBudget } from "./loop-budget";
 import { LoopCycle } from "./loop-cycle";
+import { usesReviewRoutine } from "./loop-routine";
 import { classify, type Metrics } from "./metrics";
 import { waitingOnPC } from "./pc-ci";
 import type { Batch } from "./worker";
@@ -235,12 +236,33 @@ export class Loops {
 
   // Only a verified workspace artifact can opt a PR into Loop automation.
   // Neither a branch prefix nor text in a PR is sufficient.
-  loopPRs(repo: string, now = Date.now()): { linked: Set<number>; wait?: string } | undefined {
+  loopPRs(repo: string, now = Date.now()) {
+    return this.linkedPRs(repo, now, false);
+  }
+
+  // An accepted repair changes a completed task to ACTIVE. Show its progress
+  // without changing the set eligible for integration.
+  dashboardPRs(repo: string) {
+    return this.linkedPRs(repo, Date.now(), this.routineEnabled(repo));
+  }
+
+  private linkedPRs(
+    repo: string,
+    now: number,
+    display: boolean,
+  ): { linked: Set<number>; wait?: string } | undefined {
     const snapshot = this.boards.get(repo);
     if (!snapshot || !this.canAutomate(repo)) return;
     const linked = new Set<number>();
     for (const task of snapshot.board.tasks) {
-      if (task.pr && !task.ambiguousPR && task.state === "COMPLETED") linked.add(task.pr);
+      if (!task.pr || task.ambiguousPR) continue;
+      if (
+        task.state === "COMPLETED" ||
+        (display &&
+          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state) &&
+          !snapshot.board.tasks.some((other) => other.id !== task.id && other.pr === task.pr))
+      )
+        linked.add(task.pr);
     }
     if (!linked.size) return;
     // A pause or failed refresh suspends work without handing the PR back to Manual.
@@ -267,6 +289,22 @@ export class Loops {
       this.cycle.admitted(snap.board, repo, num, sha, base)
     );
   }
+  // For display on a freshly linked PR. A handoff may still proceed after
+  // spending the last credit. Dispatch also checks the current base above.
+  routineEnabled(repo: string) {
+    return !!this.cycle && usesReviewRoutine(repo, this.automation?.cycle?.env ?? {});
+  }
+  pendingReview(repo: string, num: number, sha: string) {
+    const board = this.boards.get(repo)?.board;
+    if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
+    if (!this.routineEnabled(repo)) return "api" as const;
+    const task = board.tasks.find((t) => t.pr === num);
+    if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
+    if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
+    const reason = task && this.cycle.held(repo, task.id, sha);
+    return reason ? { reason } : ("routine" as const);
+  }
+
   automaticPRs(repo: string, now = Date.now()) {
     const project = this.loopPRs(repo, now);
     if (!project || project.wait) return new Set<number>();
@@ -283,7 +321,14 @@ export class Loops {
     return Object.fromEntries(
       this.repos
         .filter((r) => this.canAutomate(r))
-        .map((r) => [r, { enabled: true, astra: this.decisions!.available(r) }]),
+        .map((r) => [
+          r,
+          {
+            enabled: true,
+            astra: this.decisions!.available(r),
+            ...(usesReviewRoutine(r, this.automation?.cycle?.env ?? {}) && { reviewRoutine: true }),
+          },
+        ]),
     );
   }
 
@@ -634,6 +679,7 @@ export class Loops {
   }
 
   viewVersion(now = Date.now()) {
+    const credit = this.budget.usage(now);
     const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
     const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
     const githubStamps = new Map<string, number>();
@@ -661,7 +707,7 @@ export class Loops {
       this.syncCycle,
       this.githubSyncing ? 1 : 0,
       githubRetryAt(),
-      this.budget.usage(now).used,
+      credit.used,
       this.retryAt(now),
       this.decisions?.retryCooldownKey(now) ?? "",
       repoState,
@@ -1044,8 +1090,24 @@ export class Loops {
       if (await this.submit(repo, board, item)) active++;
       if (this.boards.get(repo)!.error) break;
     }
-    const inventory = snap.pending.length ? this.snapshot() : snap;
+    let inventory = snap.pending.length ? this.snapshot() : snap;
     const revision = this.manualRevision;
+    // A backlog of reviews could otherwise take every newly freed slot.
+    // Alternate priority when the remaining credits fit in one review pass.
+    const selectFirst =
+      this.cycle &&
+      inventory.credit.remaining > 0 &&
+      inventory.credit.remaining <= 3 &&
+      inventory.active < inventory.limit &&
+      this.db
+        .query(
+          "SELECT 1 FROM (SELECT purpose FROM loop_model_calls ORDER BY id DESC LIMIT 1) WHERE purpose IN ('review','scope','repair')",
+        )
+        .get();
+    if (selectFirst) {
+      await this.automate(inventory);
+      inventory = this.snapshot();
+    }
     if (this.cycle && this.metrics && !this.retryAt()) {
       const github = this.githubFreshness(Date.now());
       const projects = inventory.projects.filter(
@@ -1099,6 +1161,7 @@ export class Loops {
       });
     }
     if (
+      !selectFirst &&
       revision === this.manualRevision &&
       Object.values(snap.automation).some((mode) => mode.enabled)
     )
@@ -1175,13 +1238,16 @@ export class Loops {
         )
       )
         continue;
+      // A selection may spend the last model credit. Its verdict still
+      // authorizes this one action, subject to all live policy checks.
+      let evaluated = false;
       const current = () => {
         const at = Date.now();
         const github = this.githubFreshness(at);
         return (
           !snapshot.error &&
           !this.retryAt() &&
-          this.budget.usage().remaining > 0 &&
+          (evaluated || this.budget.canSelect()) &&
           !this.stopped(repo) &&
           this.canAutomate(repo) &&
           this.automation?.ready?.(repo) !== false &&
@@ -1222,6 +1288,7 @@ export class Loops {
         this.db.run("INSERT OR REPLACE INTO loop_cursor VALUES(1,?)", [repo]);
         asked = true;
         await this.decisions!.ask(repo, plan.question);
+        evaluated = true;
         if (!current()) continue;
         const project = snap.projects.find((p) => p.repo === repo)!;
         plan = this.decisions!.plan(repo, board, project.tasks, plan.options);

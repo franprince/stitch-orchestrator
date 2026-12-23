@@ -42,3 +42,28 @@ Settled in round 1 — All selected projects may integrate reviewed Loop changes
 Settled in round 2 — Remove Manual mode. Preserve explicit pauses and stop new spending at the credit limit. Great is +3. Finish existing work and resume if the score drops. Default to 48 automatic model requests per rolling 24 hours.
 
 Fran confirmed the revised spec for implementation. Native Stitch runs, batch session quotas and model API calls are different units. The request budget counts direct model calls. The dashboard must distinguish them. The worker will not change Google’s own schedule. A stop request is not proof of termination.
+
+## Follow-up on 2026-12-23
+
+Fran approved extending the PR review stage to use subscription routines, preserving the API cap and avoiding repeated assessments. The worker had zero active batches while 28 PRs appeared active. All 28 needed a Loop review and the rolling API budget included historical usage. The review stage must distinguish an available Claude subscription from a paid inference key.
+
+9. For each configured project, send a scoped Claude routine the exact repository, PR, head, develop commit, review role and limited task context. Keep the existing four Opus integrations usable. Support dedicated routines for imported projects and the orchestrator. Only an independently correlated result may be used. A trigger response alone never authorizes a write.
+10. Persist the review claim before dispatch. Resume pending work before starting competing reviews. Reuse a verified opinion only for unchanged evidence. Changed commits or material findings need fresh review. Preserve scope restrictions, distinct Codex requirements, CI, pauses and release boundaries.
+11. Allow unlimited daily subscription sessions with operator pauses and concurrency intact. Enforce the rolling limit on every direct model call, including fallback and conflict fixes. Do not allow extra calls beyond the limit. Show a queued routine, an active session and an exhausted API budget distinctly.
+12. Verify offline first. Fran authorized updating the four existing Opus routines, adding the two missing review routines, configuring their triggers in Dokploy, shipping through a checked PR and deploying manually. Never store credentials in the repository.
+
+13. During rollout GitHub returned older develop snapshots for 29 of 30 open Bookmark Save PRs. An old snapshot may proceed only when GitHub proves it is an ancestor of the live target. Review against the exact live develop SHA, keep the full concurrent patch check, and revalidate both the current tip and the PR before any write. Divergence, missing evidence and stale CI stay blocked.
+
+14. A verified wait must not consume another subscription session after an unrelated target change. Recheck the task, PR head, proposal, concurrent changes and findings. A hold can only block work. Never reuse approval, scope permission or a repair instruction across bases.
+
+15. A repaired private import reached approval but GitHub denied both REST check reads. Keep the current token and preserve CI verification. Only an import with no declared workflow, an empty Actions catalog and no runs may use an independent GitHub PR summary to prove the absence of checks and statuses. Require the same repository, open PR, head, branch and live develop, a clean merge state and an error-free response. Keep ambiguous evidence blocked and visible without repeating a paid review.
+
+## Autonomous PR decisions
+
+Fran requested unattended decisions, fixes and closure for the configured routines and their existing PRs. The subscription budget and the checked deployment process remain in force.
+
+16. A verified full routine review must decide whether to advance a useful change, request a concrete repair in the original Stitch task or discard an obsolete, duplicate or demonstrably nonviable proposal. A lack of configured CI or an old visual report alone does not establish a defect. An inconclusive check, prompt, timeout or stale result cannot authorize a merge or closure. Only the orchestrator acts on the source PR.
+17. Revisit a previously verified wait once under the new contract. Keep completed approvals, repairs and live dispatches pinned to their evidence. Allow an autonomous decision on idle machine holds without overriding operator pauses, active integrations, ambiguous writes or required CI. Protected changes must be reduced to a safe proposal or declined. Preserve the owner, repository, task, revision and branch checks before acting.
+18. Deploy the change after testing and check the installed routine instructions, provider accounting and actual decisions. Do not change account permissions or enable parallel repair agents.
+
+19. Live verification found that a task under repair disappeared from the automatic queue as soon as Stitch marked it active. Show verified active work and eligible failed tasks under their current processing status. Keep merge admission restricted to completed tasks with fresh approval.

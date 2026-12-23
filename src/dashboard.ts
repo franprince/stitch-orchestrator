@@ -249,7 +249,7 @@ export class Dashboard {
     const batchRepoSet = new Set(this.batchRepos);
     const classified = classify(rows, history, planning);
     const linked = new Map(
-      [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.loopPRs(repo)]),
+      [...new Set(rows.map((r) => r.repo))].map((repo) => [repo, this.loops?.dashboardPRs(repo)]),
     );
     const hasOpenBatchRow = classified.some(
       (row) =>
@@ -296,9 +296,15 @@ export class Dashboard {
       const active = isActiveDevelopRow(row);
       const project = linked.get(row.repo);
       const automatic = !!project?.linked.has(row.num);
+      const pendingReview =
+        active && automatic && !project?.wait
+          ? this.loops?.pendingReview(row.repo, row.num, row.sha)
+          : undefined;
       const loopPR =
         automatic &&
-        (loopCandidate(row) || (row.repo !== ownRepo && !batchRepoSet.has(row.repo) && active));
+        (loopCandidate(row) ||
+          (row.repo === ownRepo && pendingReview === "stitch") ||
+          (row.repo !== ownRepo && !batchRepoSet.has(row.repo) && active));
       const commitBlock =
         row.repo === ownRepo && loopPR && !project?.wait && !codexPaused
           ? this.loopBlocks.get(row.num + ":" + row.sha)
@@ -333,7 +339,14 @@ export class Dashboard {
           (paused || isStopped(row.repo)
             ? "Las revisiones están en pausa."
             : (commitBlock?.reason ??
-              (row.scope?.status !== "ok" ? "Esperando verificación del cambio." : undefined))))
+              (row.scope?.status !== "ok" &&
+              !(
+                automatic &&
+                this.loops?.routineEnabled(row.repo) &&
+                (row.scope?.status === "inspection" || row.scope?.status === "sensitive")
+              )
+                ? "Esperando verificación del cambio."
+                : undefined))))
         : needsOpinion
           ? (project?.wait ?? resolution.astra)
           : undefined;
@@ -365,6 +378,7 @@ export class Dashboard {
         conflictFix && ["applying", "applied", "unknown"].includes(conflictFix.result);
       return {
         ...row,
+        pendingReview,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
         ...(commitBlock?.retryAt &&
@@ -519,8 +533,9 @@ export class Dashboard {
       for (const row of candidates.slice(0, 2)) {
         if (githubRetryAt()) break;
         const key = keyFor(row);
-        const current = () => {
+        const current = (base?: string) => {
           if (!this.configured || !this.loops?.automaticPRs(ownRepo).has(row.num)) return false;
+          if (base && !this.loops.allowsReview(ownRepo, row.num, row.sha, base)) return false;
           const latest = this.metrics.pullRows(ownRepo, row.num)[0];
           return (
             latest?.sha === row.sha &&
@@ -755,6 +770,7 @@ export class Dashboard {
     const { processing, turns } = processingFor({
       history,
       batchRepos: this.batchRepos,
+      credit: this.loops?.budget.usage(),
       quota,
       stopped,
       worker: this.worker,
@@ -779,7 +795,7 @@ export class Dashboard {
         }
       },
     ).map((row) => {
-      const { scope, ...view } = row;
+      const { scope, pendingReview, ...view } = row;
       return {
         ...view,
         processing: processing(row),

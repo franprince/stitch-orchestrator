@@ -1,4 +1,4 @@
-import { groupableRecovery, reservations } from "./auto-recovery";
+import { autonomousHold, groupableRecovery, reservations } from "./auto-recovery";
 import { includesRevision } from "./candidate";
 import { ownRepo } from "./loop-api";
 import type { Row } from "./metrics";
@@ -29,6 +29,7 @@ type Pull = Row & {
   resolution?: { status: string; reassess?: string };
   conflictFix?: { result: string };
   canMerge: boolean;
+  pendingReview?: "api" | "routine" | "running" | "stitch" | { reason: string };
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
@@ -39,6 +40,7 @@ type Context = {
   history: Batch[];
   batchRepos: string[];
   quota: ReturnType<Worker["budget"]>;
+  credit?: { remaining: number; nextAt: number | null };
   stopped: string[];
   publishing: string[];
   worker: Worker;
@@ -152,6 +154,7 @@ export function processingFor({
   history,
   batchRepos,
   quota,
+  credit,
   stopped,
   publishing,
   worker,
@@ -189,6 +192,33 @@ export function processingFor({
       ];
     }),
   );
+  const exhausted: Processing | undefined =
+    credit?.remaining === 0
+      ? {
+          status: "blocked",
+          ...(credit.nextAt
+            ? {
+                until: credit.nextAt,
+                reason:
+                  "Cupo de modelos por API agotado. Próxima consulta a partir de las " +
+                  localTime.format(credit.nextAt) +
+                  " ART.",
+              }
+            : { reason: "Cupo de modelos por API en cero. Revisá los límites del worker." }),
+        }
+      : undefined;
+  function reviewProgress(pending: Pull["pendingReview"]): Processing | undefined {
+    if (typeof pending === "object") return blocked(pending.reason);
+    if (pending === "api") return exhausted;
+    if (pending === "stitch")
+      return {
+        status: "active",
+        reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
+      };
+    if (pending === "running")
+      return { status: "active", reason: "Esperando el resultado de la rutina de Claude." };
+    if (pending === "routine") return eligible("En cola de revisión con la rutina de Claude.");
+  }
   function processing(row: Pull): Processing | undefined {
     if (row.integrated) return;
     if (row.state === "CLOSED")
@@ -221,11 +251,14 @@ export function processingFor({
         return { status: "active", reason: row.loopBlock, until: row.loopRetryAt };
       return blocked(row.loopBlock);
     }
+    const reviewWait = reviewProgress(row.pendingReview);
     if (repo === ownRepo && row.loopPR) {
       if (row.reviewAction?.status === "unknown")
         return blocked("Pedido a Codex sin confirmar. No se repetirá.");
       if (row.reviewDecision === "REVIEW_REQUIRED")
         return blocked("GitHub requiere una revisión para integrar.");
+      if (reviewWait && row.codexReview !== "RUNNING" && row.reviewAction?.status !== "sent")
+        return reviewWait;
       if (row.codexReview === "CLEAN" || row.codexReview === "APPROVED")
         return {
           status: "active",
@@ -245,12 +278,26 @@ export function processingFor({
       return manualReview(row, quota.paused || stopped.includes("*") || stopped.includes(repo));
     const project = projects.get(repo);
     if (!project && row.loopPR)
-      return {
-        status: "active",
-        reason: "Loop verifica el cambio, la revisión y el CI antes de integrar en develop.",
-      };
+      return (
+        reviewWait ?? {
+          status: "active",
+          reason: "Loop verifica el cambio, la revisión y el CI antes de integrar en develop.",
+        }
+      );
     if (!project) return manual("Este proyecto tiene los lotes automáticos desactivados.");
     if (row.resolution?.status === "closing") return manual("Verificando el cierre en GitHub.");
+    const idle = project.held.get(row.num);
+    if (
+      idle &&
+      autonomousHold(idle, row.num) &&
+      reviewWait &&
+      row.pendingReview !== "api" &&
+      !row.draft &&
+      !row.rejected &&
+      !project.stop &&
+      row.base === "develop"
+    )
+      return reviewWait;
     if (row.resolution?.status === "observing")
       return manual(
         project.held.get(row.num)?.recovery?.find((i) => i.pr === row.num)?.reason ??
@@ -315,6 +362,8 @@ export function processingFor({
     if (!queued && row.reviewAction?.error) return blocked(row.reviewAction.error);
     if (stop) return blocked(stop);
     if (limit) return blocked(limit);
+    if (reviewWait && !row.reviewAction?.error && row.reviewAction?.status !== "queued" && !batch)
+      return reviewWait;
     if (row.eligibility?.status === "waiting" && row.eligibility.reason === "scope-repair")
       return eligible(
         "Corrección aislada en cola con Opus. " +

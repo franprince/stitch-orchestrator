@@ -66,6 +66,7 @@ export class ConflictModels {
   constructor(
     private env: Record<string, string | undefined>,
     private request: typeof fetch,
+    private inference: (repo: string) => typeof fetch = () => request,
   ) {}
   private key(repo: string, family: Family) {
     if (providers[family] === "Anthropic") return this.env.ANTHROPIC_API_KEY?.trim();
@@ -106,7 +107,7 @@ export class ConflictModels {
     const input = JSON.stringify(blocks);
     const { model: resolvedModel, text } = anthropic
       ? await createAnthropicMessage({
-          request: this.request,
+          request: this.inference(repo),
           apiKey: key,
           model,
           instructions,
@@ -115,7 +116,7 @@ export class ConflictModels {
           schema,
         })
       : await createOpenAIResponse({
-          request: this.request,
+          request: this.inference(repo),
           apiKey: key,
           model,
           instructions,
