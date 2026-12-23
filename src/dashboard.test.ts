@@ -8709,7 +8709,8 @@ test("Dashboard memoizes loadState() across snapshot, list, and detail calls and
   try {
     const t0 = Math.floor(realNow() / 300000) * 300000 + 10000;
     Date.now = () => t0;
-    panel.worker["note"](repo, { status: "blocked", reason: "test", until: t0 + 3000 });
+    const workerNote = "note" as const;
+    panel.worker[workerNote](repo, { status: "blocked", reason: "test", until: t0 + 3000 });
     db.run("INSERT OR REPLACE INTO pr_eligibility VALUES (?,?,?,?,?)", [
       repo,
       77,

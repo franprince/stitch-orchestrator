@@ -8,4 +8,4 @@ if [ ! -x "$BIOME" ]; then
   exit 1
 fi
 
-exec "$BIOME" check --staged --no-errors-on-unmatched --error-on-warnings --diagnostic-level=warn --max-diagnostics=none
+exec "$BIOME" check --staged --no-errors-on-unmatched --error-on-warnings
