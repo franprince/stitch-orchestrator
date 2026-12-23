@@ -1404,3 +1404,119 @@ test("all open develop PRs hydrate persisted Astra verdicts after pr_eligibility
   const turn = panel.snapshot("csrf").turns.find((t) => t.repo === repo);
   expect(turn?.eligible).toBe(5);
 });
+
+test("Astra error and ci_failed Loop blocks preserve blocked status with retry until while disabling manual merge", async () => {
+  const { panel, worker, pr, sync } = fixture();
+  const cases = [
+    { num: 821, result: "error", expectedStatus: "blocked", delay: 5 * 60_000, failed: true },
+    { num: 822, result: "ci_failed", expectedStatus: "blocked", delay: 5 * 60_000, failed: true },
+    { num: 823, result: "refreshing", expectedStatus: "active", delay: 30_000, failed: false },
+    { num: 824, result: "updated", expectedStatus: "active", delay: 30_000, failed: false },
+    { num: 825, result: "unavailable", expectedStatus: "active", delay: 5 * 60_000, failed: false },
+    { num: 826, result: "backoff", expectedStatus: "active", delay: 5 * 60_000, failed: false },
+    { num: 827, result: "checking", expectedStatus: "active", delay: 60_000, failed: false },
+  ] as const;
+
+  panel.loops = new Loops(
+    worker.q.db,
+    [ownRepo],
+    {
+      read: async () => ({
+        workspace: "w",
+        goals: [],
+        solutions: [],
+        tasks: cases.map((c) => ({
+          id: "t-" + c.num,
+          title: "Loop " + c.num,
+          goals: ["goal"],
+          insights: ["idea"],
+          updated: 1,
+          state: "COMPLETED",
+          pr: c.num,
+        })),
+      }),
+      check: async () => false,
+      start: async () => {
+        throw Error("unexpected");
+      },
+    },
+    () => false,
+    panel.metrics,
+    undefined,
+    undefined,
+    { repos: [ownRepo] },
+  );
+
+  const approved = (num: number) => ({
+    reviewDecision: "APPROVED",
+    reviews: {
+      totalCount: 1,
+      nodes: [
+        {
+          state: "APPROVED",
+          author: { login: "chatgpt-codex-connector", __typename: "Bot" },
+          commit: { oid: sha(num) },
+        },
+      ],
+    },
+  });
+  await sync(
+    cases.map((c) => pr(c.num, "src/ui/loops.js", approved(c.num))),
+    ownRepo,
+  );
+  await panel.loops.tick();
+
+  const resultsByNum = new Map<number, string>(cases.map((c) => [c.num, c.result]));
+  const advanceTimestamps = new Map<number, number>();
+  let currentNow = Date.now();
+  panel.codex.advance = async (row) => {
+    advanceTimestamps.set(row.num, currentNow);
+    return resultsByNum.get(row.num) ?? "waiting";
+  };
+
+  for (let i = 0; i < Math.ceil(cases.length / 2); i++) {
+    await panel.advanceLoopPRs(currentNow);
+    currentNow += 30_000;
+  }
+
+  const rowOf = (num: number) =>
+    panel
+      .listPRs(new URLSearchParams("repo=" + ownRepo + "&pageSize=50"))
+      .items.find((r) => r.num === num);
+
+  for (const c of cases) {
+    const row = rowOf(c.num);
+    const seenAt = advanceTimestamps.get(c.num);
+    expect(seenAt).toBeNumber();
+    expect(row?.loopPR).toBe(true);
+    expect(row?.loopManual).toBeUndefined();
+    expect(row?.canMerge).toBe(false);
+    expect(row?.loopRetryAt).toBe(seenAt! + c.delay);
+    expect(row?.loopFailed).toBe(c.failed ? true : undefined);
+    expect(row?.processing).toMatchObject({
+      status: c.expectedStatus,
+      until: seenAt! + c.delay,
+    });
+  }
+
+  const errorRow = rowOf(821);
+  expect(errorRow?.processing?.reason).toContain("reintentará automáticamente");
+  expect(errorRow?.processing?.reason).toContain("manualmente");
+  expect(
+    await panel.orchestratorAction(
+      "merge",
+      new URLSearchParams({ repo: ownRepo, pr: "821", sha: sha(821), confirm: "develop" }),
+      () => true,
+    ),
+  ).toEqual({ result: "stale" });
+
+  // Astra error automatically retries once the 5-minute timer expires.
+  let retried821 = 0;
+  panel.codex.advance = async (row) => {
+    if (row.num === 821) retried821++;
+    return "sent";
+  };
+  const errorStart = advanceTimestamps.get(821)!;
+  await panel.advanceLoopPRs(errorStart + 5 * 60_000);
+  expect(retried821).toBe(1);
+});

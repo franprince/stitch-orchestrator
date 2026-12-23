@@ -256,6 +256,17 @@
   font-weight: 600;
   gap: 6px;
 }
+.processing-head {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.processing-until {
+  color: var(--soft);
+  font-size: 11.5px;
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .processing-info .icon {
   width: 15px;
   height: 15px;

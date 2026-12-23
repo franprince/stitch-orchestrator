@@ -414,9 +414,8 @@ export class Dashboard {
         pendingReview,
         ...(loopPR && { loopPR: true }),
         ...(loopBlock && { loopBlock }),
-        ...(commitBlock?.retryAt &&
-          !commitBlock.failed &&
-          !loopManual && { loopRetryAt: commitBlock.retryAt }),
+        ...(commitBlock?.retryAt && !loopManual && { loopRetryAt: commitBlock.retryAt }),
+        ...(commitBlock?.failed && { loopFailed: true }),
         ...(loopManual && { loopManual: true }),
         ...(loopReassess && { loopReassess: true }),
         conflictFix,
@@ -650,8 +649,9 @@ export class Dashboard {
           if (result === "error")
             blocks.set(key, {
               reason:
-                "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
-              manual: true,
+                "No se pudo confirmar la evaluación de Astra para este commit. El worker reintentará automáticamente o podés reintentarla manualmente.",
+              manual: false,
+              failed: true,
               retryAt: now + 5 * 60_000,
             });
         } catch {
