@@ -80,6 +80,13 @@ function safeReason(raw: string) {
 
 const retryMs = 5 * 60_000;
 const unconfirmed = "No se pudo confirmar la evaluación del modelo.";
+const displayVerdictSql = "CASE WHEN s.verdict='sent' THEN 'error' ELSE s.verdict END AS verdict";
+const visibleVerdictSql = "s.verdict!='sent' OR s.updated<=?";
+const retryableVerdictSql = "s.verdict='error' OR (s.verdict='sent' AND s.updated<=?)";
+
+function isRetryableVerdict(verdict: string, updated: number, cutoff: number) {
+  return verdict === "error" || (verdict === "sent" && updated <= cutoff);
+}
 
 // A branch name is never evidence. Both sides of the comparison are immutable.
 // The next planning pass rereads the PR instead of acting on a background result.
@@ -124,14 +131,34 @@ export class AstraScope {
       .query("SELECT 1 FROM scope_backoff WHERE provider=? AND until>?")
       .get(provider, Date.now());
   }
+  private saveDetails(details: {
+    id: string;
+    repo: string;
+    item: Pick<Item, "pr" | "head_sha">;
+    base: string;
+    started: number;
+    model: string;
+    reason: string;
+  }) {
+    this.db.run("INSERT OR REPLACE INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+      details.id,
+      details.repo,
+      details.item.pr,
+      details.item.head_sha,
+      details.base,
+      details.started,
+      details.model,
+      details.reason,
+    ]);
+  }
   // For display only. The admission path always checks the exact evidence key.
   latest(repo: string, pr: number, head: string) {
     return this.db
       .query<ScopeDecision, [string, number, string, number]>(
-        `SELECT CASE WHEN s.verdict='sent' THEN 'error' ELSE s.verdict END AS verdict,
+        `SELECT ${displayVerdictSql},
          base,model,reason,updated FROM astra_scope_details d
        JOIN astra_scope s ON s.id=d.id WHERE repo=? AND num=? AND head=?
-       AND (s.verdict!='sent' OR s.updated<=?)
+       AND (${visibleVerdictSql})
        ORDER BY started DESC,d.rowid DESC LIMIT 1`,
       )
       .get(repo, pr, head, Date.now() - retryMs);
@@ -168,12 +195,12 @@ export class AstraScope {
         >(
           `WITH targets(repo, num, head) AS (VALUES ${placeholders})
            SELECT d.repo, d.num, d.head, d.started, d.rowid AS row_id,
-             CASE WHEN s.verdict='sent' THEN 'error' ELSE s.verdict END AS verdict,
+             ${displayVerdictSql},
              d.base, d.model, d.reason, s.updated
            FROM targets t
            JOIN astra_scope_details d ON d.repo=t.repo AND d.num=t.num AND d.head=t.head
            JOIN astra_scope s ON s.id=d.id
-           WHERE s.verdict!='sent' OR s.updated<=?`,
+           WHERE ${visibleVerdictSql}`,
         )
         .all(...params);
       for (const row of rows) {
@@ -210,16 +237,14 @@ export class AstraScope {
           )
           .get(repo, pr, head);
         if (!latest || this.active.has(latest.id)) return false;
-        const retryable =
-          latest.verdict === "error" || (latest.verdict === "sent" && latest.updated <= cutoff);
-        if (!retryable) return false;
+        if (!isRetryableVerdict(latest.verdict, latest.updated, cutoff)) return false;
         const deleted = this.db.run(
           `DELETE FROM astra_scope
            WHERE id IN (
              SELECT d.id FROM astra_scope_details d
              JOIN astra_scope s ON s.id=d.id
              WHERE d.repo=? AND d.num=? AND d.head=?
-               AND (s.verdict='error' OR (s.verdict='sent' AND s.updated<=?))
+               AND (${retryableVerdictSql})
            )`,
           [repo, pr, head, cutoff],
         ).changes;
@@ -445,16 +470,15 @@ export class AstraScope {
           [id, verdict, now, sha256, prior ?? null],
         );
         if (saved.changes)
-          this.db.run("INSERT OR REPLACE INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
+          this.saveDetails({
             id,
             repo,
-            item.pr,
-            item.head_sha,
+            item,
             base,
-            now,
-            codex ? "Codex · ChatGPT" : "Claude · rutina",
-            safeReason(vote.reason),
-          ]);
+            started: now,
+            model: codex ? "Codex · ChatGPT" : "Claude · rutina",
+            reason: safeReason(vote.reason),
+          });
       })
       .immediate();
     this.routinePoll.delete(id);
@@ -499,16 +523,7 @@ export class AstraScope {
             [sha256, id, now],
           );
           if (!updated.changes) return false;
-          this.db.run("INSERT OR REPLACE INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
-            id,
-            repo,
-            item.pr,
-            item.head_sha,
-            base,
-            now,
-            model,
-            reason,
-          ]);
+          this.saveDetails({ id, repo, item, base, started: now, model, reason });
           return true;
         })
         .immediate();
@@ -565,16 +580,7 @@ export class AstraScope {
             [verdict, Date.now(), evidenceHash, id, now, phase],
           );
           if (saved.changes && phase === "sent")
-            this.db.run("INSERT OR REPLACE INTO astra_scope_details VALUES(?,?,?,?,?,?,?,?)", [
-              id,
-              repo,
-              item.pr,
-              item.head_sha,
-              base,
-              now,
-              model,
-              reason,
-            ]);
+            this.saveDetails({ id, repo, item, base, started: now, model, reason });
         })
         .immediate();
       if (failure) console.warn("Scope evaluation failed", repo, item.pr, model, failure);
