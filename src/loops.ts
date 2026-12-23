@@ -301,6 +301,8 @@ export class Loops {
     if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => t.pr === num);
     if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
+    const fallback = this.cycle.codexState(repo, num, sha);
+    if (fallback) return fallback;
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
     const reason = task && this.cycle.held(repo, task.id, sha);
     return reason ? { reason } : ("routine" as const);

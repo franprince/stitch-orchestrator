@@ -83,3 +83,11 @@ Fran authorized extending the existing six routines to select new Stitch work, r
 23. Prefer the repository's Claude routine for selection even with API credit available. Keep direct calls metered for projects without a routine. Do not switch to a paid key when a configured routine fails. For configured projects allow native Stitch assessment and generation at zero API credit. Preserve pauses, task capacity, queue priority and goal eligibility.
 24. Send only screened decision context. A routine chooses one viable alternative, discards a redundant group or defers. Only the worker may act. Bind the result to the repository, exact session, unique request, empty commit and original parent. Verify the current group, evidence, goals and task state before acting. Keep unknown sends reserved and share the hourly trigger limits with reviews.
 25. Show separate budget and selection status. Preserve all existing modes and credentials. Test offline, then verify a real selection and API counters in production after a checked release.
+
+## Codex subscription fallback
+
+Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoiding duplicate reviews and API spending, and shipping the tested change. The signed-in workstation can use the existing private CI SSH route. The server must never receive ChatGPT credentials.
+
+26. Offer a full PR review or PR scope check to Codex only on a confirmed Claude trigger rate limit or exhausted hourly allowance. Keep Claude primary. Never infer exhaustion from ordinary concurrency, permissions, a timeout, a missing result or a negative decision. Selection, integration batches and independent GitHub opinions retain their own rules.
+27. Use one durable reservation per exact review across providers. Only one worker may claim it. An unclaimed offer can return to Claude. A claimed review with unknown outcome cannot be sent again. Reuse a confirmed decision and revalidate all current evidence, CI and permissions before any effect.
+28. Run a restricted, subscription-only reviewer over the existing private transport. Validate the current PR and digest before handing over the patch. Reject unsafe or mismatched answers. Expose fallback status and verify the production worker and the local service without duplicating a live review.
