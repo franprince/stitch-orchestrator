@@ -16,6 +16,7 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { directDeployments } from "./deployments";
 import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
@@ -107,6 +108,7 @@ export class Dashboard {
   lastTick = 0;
   configured = true;
   wake = () => {};
+  deploymentSource?: () => string;
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   loopApps?: LoopApps;
@@ -951,13 +953,18 @@ export class Dashboard {
       }),
       repos: this.repos,
       publish: this.publish,
+      releaseSettings: this.releases.policies.view(this.publish),
       releases,
     };
   }
-  snapshot(
-    csrf: string,
-    state: ReturnType<Dashboard["stateVersionInfo"]> = this.stateVersionInfo(),
-  ) {
+  private snapshotState() {
+    // Deployment updates are independent of the SQLite snapshot and its query cache.
+    return {
+      ...this.stateVersionInfo(),
+      deployments: directDeployments(this.scopes, this.deploymentSource),
+    };
+  }
+  snapshot(csrf: string, state = this.snapshotState()) {
     const { version, loopCapacity } = state;
     let base: ReturnType<Dashboard["computeBaseSnapshot"]>;
     if (this.cachedSnapshot?.version === version) {
@@ -966,7 +973,13 @@ export class Dashboard {
       base = this.computeBaseSnapshot(version, loopCapacity);
       this.cachedSnapshot = { version, base };
     }
-    return { ...base, apiQuotas: apiQuotas.snapshot(), githubRetryAt: githubRetryAt(), csrf };
+    return {
+      ...base,
+      deployments: state.deployments,
+      apiQuotas: apiQuotas.snapshot(),
+      githubRetryAt: githubRetryAt(),
+      csrf,
+    };
   }
   listBatches(params: URLSearchParams) {
     const { rows, batches, stopped, byPR, latest } = this.loadState();
@@ -1086,10 +1099,11 @@ export class Dashboard {
       const refresh = path === "/dashboard/data";
       if (!session) return refresh ? respond("", 401) : respond(loginPage(false));
       if (refresh) {
-        const state = this.stateVersionInfo();
+        const state = this.snapshotState();
         const etag = weakEtag(
           path,
           state.version,
+          JSON.stringify(state.deployments ?? null),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,
@@ -1363,6 +1377,27 @@ export class Dashboard {
         fallback: { redirect: "/dashboard?recover=" + code },
       });
     }
+    if (path === "/dashboard/release-settings") {
+      const repo = form.get("repo") ?? "";
+      const result =
+        this.publish.includes(repo) && form.get("confirm") === repo
+          ? this.releases.policies.change(repo, form)
+          : "invalid";
+      if (result === "saved") this.wake();
+      return mutationResponse({
+        status: result === "saved" ? 200 : result === "stale" ? 409 : 400,
+        payload: {
+          result,
+          ...(result !== "saved" && {
+            error:
+              result === "stale"
+                ? "La configuración cambió. Volvé a abrir los ajustes."
+                : "Revisá los días, el horario y los límites.",
+          }),
+        },
+        fallback: { redirect: "/dashboard#releases" },
+      });
+    }
     if (path !== "/dashboard/release") return respond("", 404);
     const repo = form.get("repo") as Repo;
     if (!this.publish.includes(repo) || form.get("confirm") !== repo)
@@ -1387,7 +1422,19 @@ export class Dashboard {
         fallback: { redirect: "/dashboard?worker=blocked" },
       });
     const version = "manual-" + new Date().toISOString().replace(/\D/g, "").slice(0, 14);
-    const ok = this.releases.enqueue(repo, version);
+    const retry = form.get("retry");
+    const ok =
+      retry === null ? this.releases.enqueue(repo, version) : this.releases.retry(repo, retry);
+    if (ok) this.wake();
+    if (!ok && retry !== null)
+      return mutationResponse({
+        status: 409,
+        payload: {
+          result: "stale",
+          error: "La release cambió o ya hay otra en curso. Actualizá el panel.",
+        },
+        fallback: { redirect: "/dashboard#releases" },
+      });
     const result = ok ? "queued" : "busy";
     return mutationResponse({
       payload: { result },

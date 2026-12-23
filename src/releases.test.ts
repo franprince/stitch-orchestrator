@@ -481,6 +481,8 @@ test("retry a nightly description after restart without creating the release bra
   expect(first.notes(repo, x.version)).toBeNull();
   const next = new Releases(db, client);
   await next.tick([repo], date);
+  expect(writes).toEqual(["git/refs"]);
+  await next.tick([repo], new Date(+date + 60000));
   expect(writes).toEqual(["git/refs", "pulls"]);
   expect(next.list()[0].state).toBe("checking");
   expect(next.notes(repo, x.version)?.changes[0].title).toContain("new exercise");
