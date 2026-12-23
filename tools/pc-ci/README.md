@@ -4,6 +4,14 @@ El worker comprueba los jobs de GitHub Actions tras la revisión. Si un job obli
 
 El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesión local de `gh` para confirmar la anotación de facturación de cada fallo, el workflow, la rama, la base y la punta. Solo entonces agrega `stitch-ci-pc`. Un fallo real conserva la corrección habitual. Cada job de la nueva ejecución usa una VM descartable, de a una, con una etiqueta exclusiva para esa ejecución y registro JIT del repositorio. Cada lote nuevo empieza en GitHub.
 
+## Releases de Asaichi Coffee
+
+Para `asaichi-coffee` habilitado en `RELEASE_REPOS`, el worker puede ofrecer a la PC el último candidato verificado de `release/*` a `main`. La PC comprueba la rama, el PR abierto, los tres commits y el workflow de la punta contra el de `develop`. Antes de agregar la etiqueta comprueba la anotación de facturación de cada job fallido. Una respuesta perdida conserva la reserva por ejecución e intento.
+
+La nueva ejecución debe incluir Verify, Security audit, Integration tests y Container image con la etiqueta exclusiva `stitch-pc-ID`. Todos deben ejecutarse con éxito para la misma base y punta. Una pausa, un cambio de commit, un fallo de pruebas o un intento ambiguo impiden usar ese resultado. Si la PC está desconectada, rige el plazo configurado para la release. Los pushes a `main`, el backup y las pruebas de producción siguen en GitHub.
+
+Primero integrá el workflow de Asaichi en `develop`. Actualizá `agent.py` con el servicio local inactivo entre jobs, reiniciá el servicio y desplegá el worker. Para verificar sin publicar, usá `bun --no-env-file src/service.ts refresh-release asaichi-coffee 353` dentro del worker. Compará la ejecución inicial, sus anotaciones y los cuatro resultados de la nueva ejecución con los commits del PR. La verificación solo puede actualizar el PR de release existente.
+
 ## Instalar en Linux x86-64
 
 Se necesitan KVM, QEMU con red de usuario, qemu-img, dosfstools, mtools, Python 3, gh, SSH y systemd de usuario. La sesión del propietario necesita administrar runners de cada repo privado, leer checks y gestionar etiquetas. La cuenta SSH ya debe poder ejecutar Docker mediante sudo sin interacción. Verificá la clave del host antes de activar el servicio. No copies credenciales a la VM. La cuenta del host tiene acceso privilegiado y solo debe ejecutar archivos revisados. El invitado tiene Docker y sudo, así que sus reglas de red sirven de precaución adicional y no garantizan aislamiento de la LAN ante código hostil.
