@@ -1,17 +1,19 @@
 /* Magnified route for one attempt. Keep the overview's compact rows in place. */
 #detail:has(.batch-map) {
   --map-pad: clamp(16px, 3vw, 34px);
+  --dialog-pad-x: var(--map-pad);
+  --dialog-pad-y: 26px;
+  --dialog-surface: #111219;
   --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   width: min(990px, 100% - 32px);
-  padding: 26px var(--map-pad);
-  background: #111219;
+  background: var(--dialog-surface);
 }
 #detail:has(.batch-map) #detail-title {
   font: 12px / 1.5 var(--mono);
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--muted);
-  margin: 0 40px 7px 0;
+  margin: 0;
 }
 .batch-map {
   --thread: #baadff;
@@ -262,8 +264,8 @@
 }
 @media (max-width: 680px) {
   #detail:has(.batch-map) {
+    --dialog-pad-y: 20px;
     width: calc(100% - 20px);
-    padding-block: 20px;
     max-height: 93dvh;
   }
   #detail:has(.batch-map) #detail-title {

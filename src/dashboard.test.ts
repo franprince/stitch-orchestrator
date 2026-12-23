@@ -4444,16 +4444,26 @@ test("batchDetail and prDetail open #detail immediately with aria-busy loading s
   expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
 });
 
-test("panel.css pins .dialog-actions and .selector-panel .selector-actions as sticky opaque footers", async () => {
+test("panel.css adopts a flex-column dialog shell with pinned header, scroll body, and docked footers", async () => {
   const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s);
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*background:\s*var\(--panel\);/s);
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s);
+  expect(css).toMatch(/dialog\s*\{[^}]*max-height:\s*88dvh;[^}]*overflow:\s*hidden;/s);
+  expect(css).toMatch(/dialog\[open\]\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s);
+  expect(css).toMatch(/\.dialog-header\s*\{[^}]*flex:\s*0 0 auto;[^}]*display:\s*flex;/s);
   expect(css).toMatch(
-    /\.selector-panel \.selector-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s,
+    /\.dialog-body\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/s,
   );
-  expect(css).toMatch(
-    /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
+  const actionsRule = css.match(/(?:^|\n)\.dialog-actions\s*\{([^}]*)\}/s);
+  expect(actionsRule).not.toBeNull();
+  expect(actionsRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(actionsRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(actionsRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
+  expect(actionsRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
+  const selectorActionsRule = css.match(/\.selector-panel \.selector-actions\s*\{([^}]*)\}/s);
+  expect(selectorActionsRule).not.toBeNull();
+  expect(selectorActionsRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(selectorActionsRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(selectorActionsRule?.[1]).toMatch(
+    /background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/,
   );
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
@@ -11796,15 +11806,17 @@ test("Loops submitForm aborts deferred POST if #detail is dismissed during waiti
   );
 });
 
-test("loops.css pins .loop-modal-footer with .loop-error and .dialog-actions as a sticky opaque footer", async () => {
+test("loops.css docks .loop-modal-footer with .loop-error and .dialog-actions inside a flex-column .loop-form", async () => {
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
   expect(css).toMatch(
-    /\.loop-form \.loop-modal-footer\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*z-index:\s*2;/s,
+    /\.loop-form\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s,
   );
-  expect(css).toMatch(/\.loop-form \.loop-modal-footer\s*\{[^}]*background:\s*var\(--panel\);/s);
-  expect(css).toMatch(
-    /\.loop-form \.loop-modal-footer\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s,
-  );
+  const footerRule = css.match(/\.loop-form \.loop-modal-footer\s*\{([^}]*)\}/s);
+  expect(footerRule).not.toBeNull();
+  expect(footerRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(footerRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(footerRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
+  expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
   expect(css).toMatch(/\.loop-form \.loop-error:empty\s*\{[^}]*display:\s*none;/s);
 });
 
