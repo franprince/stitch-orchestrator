@@ -3228,33 +3228,58 @@ function deploymentCard(repo, entry) {
     : entry.automatic
       ? "Despliegue automático"
       : "Despliegue manual";
-  const meta = div("deployment-meta flex");
+  const badges = div("release-badges flex", badge(status));
+  if (entry?.staleSince) badges.append(span("badge orange stale-tag", "Sin actualizar"));
+  const path = div("deployment-path flex", span("deployment-pipeline", "Dokploy"));
+  const meta = div("deployment-meta flex", path);
   if (entry) {
-    meta.append(icon("branch"), span("", entry.branch));
-    if (entry.at) {
+    if (entry.branch) {
+      const branch = branchLink(repo, entry.branch);
+      branch.className = "deployment-branch flex";
+      branch.title = "Abrir rama " + entry.branch + " en GitHub";
+      path.append(branch);
+    }
+    if (entry.staleSince) {
+      const note = el(
+        "time",
+        "deployment-note",
+        "Última consulta · " + timeOfDay(entry.staleSince) + " ART",
+      );
+      note.dateTime = new Date(entry.staleSince).toISOString();
+      note.title = entry.at
+        ? "Última consulta " +
+          date(entry.staleSince) +
+          " ART · Último despliegue " +
+          date(entry.at) +
+          " ART"
+        : "Última consulta " + date(entry.staleSince) + " ART";
+      meta.append(note);
+    } else if (entry.at) {
       const stamp = el("time", "", date(entry.at) + " ART");
       stamp.dateTime = new Date(entry.at).toISOString();
       stamp.title = "Inicio del último despliegue en Dokploy";
       meta.append(stamp);
     }
-  } else meta.append("Sin información de Dokploy");
-  const card = div(
+  } else {
+    path.append(span("deployment-empty", "Sin estado reciente de Dokploy"));
+    const repoLink = externalLink(githubBase(repo), "GitHub", icon("external"));
+    repoLink.className = "deployment-link flex";
+    repoLink.setAttribute("aria-label", "Abrir " + repo + " en GitHub");
+    const retry = button(
+      "deployment-refresh flex",
+      "Actualizar estado de " + repo,
+      () => refresh({ manual: true }),
+      icon("refresh"),
+      "Actualizar",
+    );
+    retry.type = "button";
+    meta.append(div("deployment-actions flex", repoLink, retry));
+  }
+  return div(
     "release-project deployment-card",
-    div(
-      "release-row flex",
-      project(repo, span("", mode)),
-      badge(entry?.staleSince ? ["Sin actualizar", "orange"] : status),
-    ),
+    div("release-row flex", project(repo, span("", mode)), badges),
     meta,
   );
-  if (entry?.staleSince)
-    card.append(
-      div(
-        "deployment-note",
-        "Último estado conocido · " + status[0] + " · Consulta " + date(entry.staleSince) + " ART",
-      ),
-    );
-  return card;
 }
 function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);
