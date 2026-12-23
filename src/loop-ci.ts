@@ -1,4 +1,4 @@
-import { checks, matchesRunPR, workflows } from "./ci-config";
+import { checks, matchesRunPR, prRunsPath, runJobsPath, workflows } from "./ci-config";
 import { type API, GitHubError, type LoopPullAPI } from "./github";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
@@ -55,7 +55,7 @@ export async function loopCI(
   if (!oid.test(base) || !oid.test(head)) return "blocked";
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
     api("actions/workflows?per_page=100"),
-    api("actions/runs?event=pull_request&head_sha=" + head + "&per_page=100"),
+    api(prRunsPath(head)),
     api("commits/" + head + "/check-runs?per_page=100").catch(restricted("checks=read")),
     api("commits/" + head + "/statuses?per_page=100").catch(restricted("statuses=read")),
   ]);
@@ -138,7 +138,7 @@ export async function loopCI(
     if (latest.get(run.path) !== run.id) continue;
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion))
       return "blocked";
-    const result = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+    const result = await api(runJobsPath(run.id));
     if (
       !Array.isArray(result?.jobs) ||
       !result.jobs.length ||
