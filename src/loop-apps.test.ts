@@ -392,9 +392,7 @@ test("POST /dashboard/loops/apps action=remove enforces security checks, calls f
   // Import bookmark-save first.
   const { apps } = await (await send()).json();
   const pick = apps.find((a: { repo: string }) => a.repo === bookmark).key;
-  const importedRes = await (
-    await send({ csrf: "tok-1", pick, confirm: "import:1" })
-  ).json();
+  const importedRes = await (await send({ csrf: "tok-1", pick, confirm: "import:1" })).json();
   expect(importedRes.result).toBe("imported");
   const csrf = importedRes.csrf;
   expect(panel.scopes).toContain(bookmark);
@@ -430,12 +428,12 @@ test("POST /dashboard/loops/apps action=remove enforces security checks, calls f
   expect(
     (await send({ action: "remove", repo: bookmark, confirm: "remove:1", csrf: "wrong" })).status,
   ).toBe(403);
-  expect(
-    (await send({ action: "remove", repo: bookmark, confirm: "remove:2", csrf })).status,
-  ).toBe(400);
-  expect(
-    (await send({ action: "remove", repo: ownRepo, confirm: "remove:1", csrf })).status,
-  ).toBe(400);
+  expect((await send({ action: "remove", repo: bookmark, confirm: "remove:2", csrf })).status).toBe(
+    400,
+  );
+  expect((await send({ action: "remove", repo: ownRepo, confirm: "remove:1", csrf })).status).toBe(
+    400,
+  );
   expect(
     (
       await send({
