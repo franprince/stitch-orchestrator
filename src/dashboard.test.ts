@@ -6771,6 +6771,9 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   const text = allText(dialog());
   expect(text).toContain("Gestionar apps de Loops");
   expect(text).toContain(
+    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
+  );
+  expect(text).toContain(
     "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.",
   );
   expect(text).toContain("Importadas (1)");
@@ -6811,6 +6814,83 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   expect(get("detail").open).toBeFalse();
   expect(get("repo").children.some((o: { value: string }) => o.value === importedRepo)).toBeFalse();
   expect(allText(get("loop-groups"))).not.toContain(importedRepo);
+});
+
+test("Gestionar apps shows import impact warning only when available apps exist", async () => {
+  const warning =
+    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
+  const removalNote = "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, "bookmark-save"] }),
+    prRepos: [repo, "bookmark-save"],
+    canImportLoops: true,
+  };
+  let appsPayload: Array<Record<string, unknown>> = [
+    { repo: "bookmark-save", branch: "develop", status: "added" },
+    { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+    { repo, branch: "main", status: "configured" },
+  ];
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops/apps") return Response.json({ apps: appsPayload });
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 0,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // With available apps: import warning and removal explanation are both visible before confirming.
+  await get("loop-import").onclick();
+  const withAvailable = allText(dialog());
+  expect(withAvailable).toContain(warning);
+  expect(withAvailable).toContain(removalNote);
+  expect(withAvailable).not.toContain("Elegí qué apps ver");
+  const submitWithAvailable = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Importar");
+  expect(submitWithAvailable?.hidden).toBeFalse();
+
+  // Without available apps: import warning is absent, while removal explanation remains visible.
+  appsPayload = [
+    { repo: "bookmark-save", branch: "develop", status: "added" },
+    { repo, branch: "main", status: "configured" },
+  ];
+  await get("loop-import").onclick();
+  const withoutAvailable = allText(dialog());
+  expect(withoutAvailable).not.toContain(warning);
+  expect(withoutAvailable).not.toContain("consumen créditos");
+  expect(withoutAvailable).toContain("No hay apps nuevas disponibles para importar.");
+  expect(withoutAvailable).toContain(removalNote);
+  const submitWithoutAvailable = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Importar");
+  expect(submitWithoutAvailable?.hidden).toBeTrue();
 });
 
 test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {

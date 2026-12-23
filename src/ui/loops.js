@@ -569,8 +569,9 @@ function createLoopPanel() {
     const other = apps.filter(
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
     );
-    status.textContent =
-      "Elegí qué apps ver en Loops y Pull requests. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
+    status.textContent = available.length
+      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
     submit.hidden = !available.length;
     if (!available.length) cancel.textContent = "Cerrar";
 
