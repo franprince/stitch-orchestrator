@@ -10,6 +10,7 @@ import {
 } from "./ci";
 import { mapWithConcurrency } from "./concurrency";
 import { type API, changesRequested, GitHubError, github, githubRetryAt } from "./github";
+import { pcWait } from "./pc-ci";
 import { builtins, fullName, type Repo } from "./queue";
 import { ReviewControls } from "./quota";
 import { formatReleaseReason, type ReleaseReason } from "./reasons";
@@ -99,7 +100,9 @@ export async function gate(x: Release, api: API): Promise<GateResult> {
       pr: x.pr,
       base: "main",
       branch: releaseBranch(x),
-      ...(x.refreshed && { fresh: { base: x.main!, since: x.ciStart!, after: x.ciAfter ?? 0 } }),
+      ...((x.refreshed || x.repo === "asaichi-coffee") && {
+        fresh: { base: x.main!, since: x.ciStart ?? x.start, after: x.ciAfter ?? 0, pc: x.pc },
+      }),
     },
     api,
   );
@@ -423,6 +426,7 @@ export class Releases {
     x.ciStart = prior.ciStart ?? prior.start;
     x.refreshed = prior.refreshed;
     x.ciAfter = prior.ciAfter;
+    x.pc = prior.pc;
     x.notesFrom = prior.notesFrom;
     x.pr = prior.pr;
     x.main = prior.main;
@@ -769,6 +773,32 @@ export class Releases {
     }
     const verdict = await gate(x, api);
     if (verdict.runUrl) x.ciUrl = verdict.runUrl;
+    if (verdict.pc || x.pc) {
+      if (
+        !openCandidate(x, p) ||
+        p.base.repo.private !== true ||
+        p.head.repo.private !== true ||
+        !validSha(x.dev) ||
+        !validSha(x.main) ||
+        !validSha(x.sha)
+      )
+        return this.stop(x, "candidate_changed");
+      const version = x.sourceVersion ?? x.version;
+      const notes = await this.describe(x, api);
+      if (
+        p.title !== "Release " + version ||
+        p.body !==
+          renderNotes({ repo: x.repo, version, dev: x.dev, main: x.main, sha: x.sha }, notes)
+      )
+        return this.stop(x, "candidate_changed");
+      if (verdict.state === "waiting") {
+        if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
+        const message = verdict.pc ? pcWait : "Esperando los cuatro checks de la PC en GitHub.";
+        if (verdict.pc) x.pc = verdict.pc;
+        if (x.message !== message) this.save(x, "checking", message);
+        return;
+      }
+    }
     if (verdict.state === "failed" || verdict.state === "blocked")
       return this.save(x, verdict.state, verdict.detail || "Release CI", {
         code: "release_ci",
@@ -793,7 +823,7 @@ export class Releases {
       });
     if (x.onlyPR)
       return this.save(x, "skipped", "CI verificado sin publicar.", { code: "prepared" });
-    if (x.refreshed || x.sourceVersion) {
+    if (x.refreshed || x.sourceVersion || x.pc) {
       const latest = await api("pulls/" + x.pr);
       if (
         !openCandidate(x, latest) ||
