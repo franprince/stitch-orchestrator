@@ -15,6 +15,8 @@
 - [x] Verify durable claims, review reuse, refusals, changed evidence and independent gates.
 - [x] Update the routine protocol, dashboard guidance and operator instructions.
 - [x] Run the repository checks before publishing the worker PR.
-- [ ] Verify remote checks and merge the reviewed change before the manual rollout.
+- [x] Verify remote checks and merge the reviewed change before the manual rollout.
 - [x] Verify the two new routines and four extended routines, update the Stitch models, and verify the saved Dokploy settings.
-- [ ] Verify worker health and real progress after deployment.
+- [x] Verify worker health and real progress after deployment. The first release confirmed a repair request and a scope handoff with no direct model calls.
+- [x] Prove older GitHub PR snapshots are ancestors before using live develop for assessment. Verify a dry run against current PR metadata and diffs for the affected imported app.
+- [ ] Confirm live dispatch after the follow-up release.
