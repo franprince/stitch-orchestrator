@@ -43,7 +43,7 @@ const schema = {
   required: ["verdict", "path", "reason"],
   additionalProperties: false,
 };
-export type ReviewResult = {
+type ReviewResult = {
   action: "complete" | "hold" | "handoff" | "repair" | "obsolete" | "merged";
   note: string;
   path?: string;

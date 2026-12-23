@@ -58,14 +58,14 @@ const schema = {
   additionalProperties: false,
 };
 export type ScopeResult = "allow" | "manual" | "error" | "pending" | "unavailable" | "backoff";
-export type ScopeDecision = {
+type ScopeDecision = {
   verdict: string;
   base: string;
   model: string;
   reason: string;
   updated: number;
 };
-export type ScopeTarget = {
+type ScopeTarget = {
   repo: string;
   num: number;
   sha: string;
