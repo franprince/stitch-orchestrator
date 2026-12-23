@@ -1,4 +1,4 @@
-import { matchesRunPR } from "./ci-config";
+import { matchesRunPR, prRunsPath, runJobsPath } from "./ci-config";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
@@ -8,9 +8,6 @@ const required = [
   ["ci.yml", "Verify"],
   ["container-release.yml", "Build and smoke test container"],
 ] as const;
-
-const runList = (head: string) =>
-  "actions/runs?event=pull_request&head_sha=" + head + "&per_page=100";
 
 // A green rollup can include skipped jobs. Require the actual jobs of the
 // latest matching PR run in each workflow, even when GitHub reports clean.
@@ -22,7 +19,7 @@ export async function orchestratorCI(
   branch: string,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "ci_failed";
-  const runs = await api(runList(head));
+  const runs = await api(prRunsPath(head));
   if (!Array.isArray(runs?.workflow_runs) || runs.total_count !== runs.workflow_runs.length)
     return "ci_failed";
   for (const [workflow, name] of required) {
@@ -42,7 +39,7 @@ export async function orchestratorCI(
     if (["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status))
       return "checking";
     if (run.status !== "completed" || run.conclusion !== "success") return "ci_failed";
-    const response = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+    const response = await api(runJobsPath(run.id));
     if (!Array.isArray(response?.jobs) || response.jobs.length !== response.total_count)
       return "ci_failed";
     const jobs = response.jobs.filter((j: { name?: string }) => j.name === name);

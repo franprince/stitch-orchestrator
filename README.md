@@ -280,6 +280,30 @@ Cada repositorio tiene un disparador API de [Claude Code](https://code.claude.co
 - El worker retoma las esperas automáticas de una sola fuente sin integración activa. Si se aprueba la recuperación, libera la reserva una vez por commit para volver a pasar por la cola ordinaria. Las pausas del operador, los cierres inciertos y las integraciones activas permanecen reservados.
 - **Pull requests** distingue revisiones en cola, sesiones en curso y bloqueos. El límite de API sigue vigente para todas las consultas directas, incluidas las selecciones y revisiones sin rutina. En el campo de API, cero impide cualquier gasto nuevo por esa vía.
 
+#### Respaldo de revisiones con la suscripción de ChatGPT
+
+Cuando Claude rechaza el disparo con HTTP 429 o se llena el cupo horario, la PC puede tomar una revisión de PR o una consulta de alcance de los cuatro proyectos de lotes, `bookmark-save` y `stitch-orchestrator`. La selección, los lotes y las opiniones independientes conservan sus reglas. Si Claude ya aceptó el pedido, hay una respuesta incierta o solo faltan turnos simultáneos, el worker espera. Nunca se inicia otra revisión por una demora.
+
+La PC consulta al worker por SSH cada 30 segundos mientras está libre. Antes de reservar el trabajo, el worker vuelve a verificar las pausas, el PR, la base, la punta y el resumen criptográfico del parche. La reserva es exclusiva. Si la PC está desconectada y nadie lo tomó, se puede reintentar con Claude. Tras la reserva se permite reenviar el mismo resultado, nunca repetir la inferencia. Una respuesta perdida o inválida queda bloqueada. Una aprobación también cubre el alcance del mismo parche. El worker verifica de nuevo la tarea y los controles habituales antes de actuar.
+
+El servicio usa una sola sesión a la vez de Codex CLI con [inicio de sesión de ChatGPT](https://learn.chatgpt.com/docs/auth). Ejecuta una revisión estática en un directorio temporal sin claves de API. Recibe solo el contexto de la tarea y los parches verificados. Las credenciales de ChatGPT permanecen en la PC. Rigen los límites y ajustes de consumo de la cuenta. El cupo de API del panel se mantiene aparte.
+
+Con Bun, Codex y el acceso SSH del [servicio de CI](tools/pc-ci/) ya configurados, instalá desde el commit verificado después de desplegar el worker.
+
+```sh
+codex login status
+dest="$HOME/.local/share/stitch-codex"
+install -d -m 700 "$dest" "$dest/tools" "$dest/src"
+install -m 600 tools/codex-fallback.ts "$dest/tools/"
+install -m 600 src/review-cli.ts "$dest/src/"
+install -m 644 tools/stitch-codex.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-codex.service
+journalctl --user -u stitch-codex.service -n 10 --no-pager
+```
+
+Confirmá que el inicio de sesión indique `Logged in using ChatGPT`. El servicio registra `idle` si la cola está vacía y `confirmed` al guardar un veredicto. Para desactivarlo, esperá a que termine el trabajo en curso y ejecutá `systemctl --user disable --now stitch-codex.service`. Conservá las reservas existentes.
+
 #### PRs de Loop
 
 El worker revisa como máximo dos candidatos del orquestador cada 30 segundos y prioriza los que llevan más tiempo sin comprobar. Revalida las lecturas REST con GitHub antes de reutilizarlas. Si se agota el cupo REST, respeta el plazo de GitHub y mantiene independientes las consultas del panel por GraphQL y la sincronización de Stitch.
