@@ -2,10 +2,10 @@
 // All labels, including GitHub titles, go through text nodes.
 function mapReason(b) {
   if (b.scopeRepair) {
-    if (b.state === "superseded" && b.scopeRepair.publishing)
+    if (b.state === "superseded" && b.scopeRepair.published)
       return "Corrección de alcance publicada por Opus en la rama del PR. Requiere revisión y CI desde cero.";
     if (b.state === "superseded")
-      return "Intento de corrección de alcance reemplazado por una alternativa posterior.";
+      return "Intento de corrección de alcance reemplazado; ya no está vigente.";
     if (b.state === "hold")
       return "Corrección de alcance en pausa. Revisá el motivo antes de continuar.";
     if (b.state === "waiting")
@@ -94,7 +94,7 @@ function batchMap(b) {
   let nodes;
   if (repair) {
     const repairPhase =
-      b.state === "superseded" && b.scopeRepair.publishing
+      b.state === "superseded" && b.scopeRepair.published
         ? "complete"
         : b.state === "superseded"
           ? "replaced"
@@ -116,7 +116,7 @@ function batchMap(b) {
                 ? "Detenida"
                 : "Pendiente";
     const repairCaption =
-      b.state === "superseded" && b.scopeRepair.publishing
+      b.state === "superseded" && b.scopeRepair.published
         ? "Corrección"
         : b.state === "superseded"
           ? "Reemplazado"
@@ -244,7 +244,7 @@ function batchMap(b) {
   const tone =
     b.state === "hold" || (repair && b.state === "waiting")
       ? "paused"
-      : repair && b.state === "superseded" && b.scopeRepair.publishing
+      : repair && b.state === "superseded" && b.scopeRepair.published
         ? "done"
         : active.includes(b.state)
           ? "live"

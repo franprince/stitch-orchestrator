@@ -222,16 +222,16 @@ function batchStage(batch) {
       ];
     }
     if (batch.state === "superseded") {
-      if (batch.scopeRepair.publishing)
+      if (batch.scopeRepair.published)
         return [
           "Corrección publicada",
           "green",
           "La corrección se publicó en la rama del PR de origen. El nuevo commit requiere revisión y CI desde cero.",
         ];
       return [
-        "Reemplazado por alternativa",
+        "Corrección reemplazada",
         "muted",
-        "Este intento de corrección de alcance fue reemplazado por una alternativa posterior.",
+        "Este intento de corrección de alcance fue reemplazado y ya no está vigente.",
       ];
     }
     if (batch.state === "hold")
@@ -411,14 +411,14 @@ function verdictLabel(batch, item) {
   }
   if (batch?.scopeRepair) {
     const [label, color, symbol, title] =
-      batch.state === "superseded" && batch.scopeRepair.publishing
+      batch.state === "superseded" && batch.scopeRepair.published
         ? ["Corrección", "green", "check", "Corrección publicada en la rama del PR de origen."]
         : batch.state === "superseded"
           ? [
               "Reemplazado",
               "muted",
               "reject",
-              "Este intento de corrección de alcance fue reemplazado por una alternativa posterior.",
+              "Este intento de corrección de alcance fue reemplazado y ya no está vigente.",
             ]
           : batch.state === "hold"
             ? ["En pausa", "orange", "pause", "Corrección de alcance en pausa."]
@@ -725,7 +725,7 @@ function progress(batch) {
 }
 function scopeRepairTrack(batch) {
   const phase =
-    batch.state === "superseded" && batch.scopeRepair.publishing
+    batch.state === "superseded" && batch.scopeRepair.published
       ? "complete"
       : batch.state === "superseded"
         ? "replaced"
@@ -1937,7 +1937,7 @@ function renderBatchDetail(detail) {
       ),
     );
   const cause = formatBatchReason(b);
-  if (cause && !(b.scopeRepair && b.state === "superseded" && b.scopeRepair.publishing)) {
+  if (cause && !(b.scopeRepair && b.state === "superseded" && b.scopeRepair.published)) {
     content.push(
       (b.state === "hold" && !b.recovery) || (b.scopeRepair && b.state === "waiting")
         ? div("callout orange", icon("info"), el("p", "", cause))
@@ -2062,7 +2062,11 @@ function renderBatchDetail(detail) {
   const sourceItem = b.items[0];
   const repairBranch = b.scopeRepair?.branch || b.originalBranch;
   const repairCommit =
-    b.state === "superseded" || b.state === "awaiting" ? b.scopeRepair?.publishing : "";
+    b.state === "superseded"
+      ? b.scopeRepair?.published
+      : b.state === "awaiting"
+        ? b.scopeRepair?.publishing
+        : "";
   const integration = b.scopeRepair
     ? div(
         "integration scope-repair",

@@ -15410,6 +15410,18 @@ test("batchSummaries exposes sanitized scopeRepair metadata and omits it for sta
       alternative: true,
     },
   });
+  const publishingRepair = makeBatch({
+    id: "35000000000000000000000000000000",
+    state: "awaiting",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: publishedSha,
+    },
+  });
   const publishedRepair = makeBatch({
     id: "3fb26a90000000000000000000000001",
     state: "superseded",
@@ -15420,6 +15432,49 @@ test("batchSummaries exposes sanitized scopeRepair metadata and omits it for sta
         evidence: secretEvidence,
       },
       publishing: publishedSha,
+    },
+  });
+  const intendedSha = "d00d1e0".padEnd(40, "0");
+  const stoppedWithIntendedCommit = makeBatch({
+    id: "4fb26a90000000000000000000000001",
+    state: "waiting",
+    message: "No se pudo confirmar la publicación de la corrección.",
+    recovery: [
+      {
+        pr: 272,
+        sha: headSha,
+        status: "waiting",
+        reason: "No se pudo confirmar la publicación de la corrección.",
+      },
+    ],
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: intendedSha,
+    },
+  });
+  const supersededAfterUnconfirmedPublish = makeBatch({
+    id: "4fb26a90000000000000000000000002",
+    state: "superseded",
+    message: "No se pudo confirmar la publicación de la corrección.",
+    recovery: [
+      {
+        pr: 272,
+        sha: headSha,
+        status: "skipped",
+        reason: "Llegó una nueva revisión en el PR.",
+      },
+    ],
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: intendedSha,
     },
   });
   const stoppedRepair = makeBatch({
@@ -15440,7 +15495,10 @@ test("batchSummaries exposes sanitized scopeRepair metadata and omits it for sta
     standard,
     activeRepair,
     alternativeRepair,
+    publishingRepair,
     publishedRepair,
+    stoppedWithIntendedCommit,
+    supersededAfterUnconfirmedPublish,
     stoppedRepair,
   ]);
   expect(summaries[0].scopeRepair).toBeUndefined();
@@ -15448,24 +15506,49 @@ test("batchSummaries exposes sanitized scopeRepair metadata and omits it for sta
     reason: "Modifica verificación de permisos en sesión",
     alternative: false,
     publishing: undefined,
+    published: undefined,
     branch: "feat/filtro-nivel",
   });
   expect(summaries[2].scopeRepair).toEqual({
     reason: "Modifica verificación de permisos en sesión",
     alternative: true,
     publishing: undefined,
+    published: undefined,
     branch: "feat/filtro-nivel",
   });
   expect(summaries[3].scopeRepair).toEqual({
     reason: "Modifica verificación de permisos en sesión",
     alternative: false,
     publishing: publishedSha,
+    published: undefined,
     branch: "feat/filtro-nivel",
   });
   expect(summaries[4].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    published: publishedSha,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[5].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[6].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[7].scopeRepair).toEqual({
     reason: "Altera regla de aislamiento de usuarios",
     alternative: true,
     publishing: undefined,
+    published: undefined,
     branch: "feat/filtro-nivel",
   });
 
@@ -15473,6 +15556,7 @@ test("batchSummaries exposes sanitized scopeRepair metadata and omits it for sta
   expect(serialized).not.toContain(secretEvidence);
   expect(serialized).not.toContain(secretSession);
   expect(serialized).not.toContain(secretPath);
+  expect(serialized).not.toContain(intendedSha);
 });
 
 test("scope repair batches render dedicated stage badges, repair tracks, stop reasons, and detail card", () => {
@@ -15727,10 +15811,52 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     scopeRepair: {
       reason: "Modifica verificación de permisos en sesión",
       alternative: false,
-      publishing: publishedSha,
+      published: publishedSha,
       branch: "feat/filtro-nivel",
     },
   });
+  const intendedUnconfirmedSha = "d00d1e0".padEnd(40, "0");
+  const [supersededAfterUnconfirmedSummary] = batchSummaries([
+    {
+      id: "4fb26a90000000000000000000000009",
+      repo,
+      base_sha: "a".repeat(40),
+      items: [
+        {
+          pr: 272,
+          branch: "feat/filtro-nivel",
+          head_sha: baseItem.sha,
+          paths: ["src/filter.ts"],
+          lines: 24,
+        },
+      ],
+      review: { model: "opus", reasons: ["scope-repair"], files: 1, lines: 24 },
+      attempt: 1,
+      started,
+      state: "superseded",
+      message: "No se pudo confirmar la publicación de la corrección.",
+      recovery: [
+        {
+          pr: 272,
+          sha: baseItem.sha,
+          status: "skipped",
+          reason: "Llegó una nueva revisión en el PR.",
+        },
+      ],
+      scopeRepair: {
+        finding: {
+          head: baseItem.sha,
+          reason: "Modifica verificación de permisos en sesión",
+          evidence: "e".repeat(64),
+        },
+        publishing: intendedUnconfirmedSha,
+      },
+    } as any,
+  ]);
+  const supersededAfterUnconfirmed = {
+    ...supersededAfterUnconfirmedSummary,
+    items: [baseItem],
+  };
   const supersededWithoutPublish = makeRepairBatch({
     id: "4ac91b20000000000000000000000001",
     state: "superseded",
@@ -15817,9 +15943,15 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   expect(api.batchStage(publishedRepair)[0]).toBe("Corrección publicada");
   expect(api.batchStage(publishedRepair)[1]).toBe("green");
   const supersededStage = api.batchStage(supersededWithoutPublish);
-  expect(supersededStage[0]).toBe("Reemplazado por alternativa");
+  expect(supersededStage[0]).toBe("Corrección reemplazada");
   expect(supersededStage[1]).toBe("muted");
+  expect(supersededStage.join(" ")).not.toMatch(/alternativa/i);
   noPublishOrActive(supersededStage.join(" "));
+  const unconfirmedStage = api.batchStage(supersededAfterUnconfirmed);
+  expect(unconfirmedStage[0]).toBe("Corrección reemplazada");
+  expect(unconfirmedStage[1]).toBe("muted");
+  expect(unconfirmedStage.join(" ")).not.toMatch(/alternativa/i);
+  noPublishOrActive(unconfirmedStage.join(" "));
   const heldStage = api.batchStage(heldRepair);
   expect(heldStage[0]).toBe("Corrección en pausa");
   expect(heldStage[1]).toBe("orange");
@@ -15842,16 +15974,32 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   const supersededRow = api.batchRow(supersededWithoutPublish);
   const supersededRowText = textOf(supersededRow);
   expect(supersededRowText).toContain("Corrección de alcance");
-  expect(supersededRowText).toContain("Reemplazado por alternativa");
+  expect(supersededRowText).toContain("Corrección reemplazada");
   expect(supersededRowText).toContain("Reemplazado");
   expect(supersededRowText).toContain("feat/filtro-nivel");
   expect(supersededRowText).not.toContain("PR + CI");
   expect(supersededRowText).not.toContain("develop");
+  expect(supersededRowText).not.toMatch(/alternativa/i);
   noPublishOrActive(supersededRowText);
   const supersededDest = findAll(supersededRow, (n) => n.className.includes("node branch"));
   expect(supersededDest.length).toBe(1);
   expect(supersededDest[0].className).toContain("replaced");
   expect(supersededDest[0].title).toBe("feat/filtro-nivel · Reemplazada");
+
+  const unconfirmedRow = api.batchRow(supersededAfterUnconfirmed);
+  const unconfirmedRowText = textOf(unconfirmedRow);
+  expect(unconfirmedRowText).toContain("Corrección de alcance");
+  expect(unconfirmedRowText).toContain("Corrección reemplazada");
+  expect(unconfirmedRowText).toContain("feat/filtro-nivel");
+  expect(unconfirmedRowText).not.toContain("PR + CI");
+  expect(unconfirmedRowText).not.toContain("develop");
+  expect(unconfirmedRowText).not.toContain(intendedUnconfirmedSha.slice(0, 7));
+  expect(unconfirmedRowText).not.toMatch(/alternativa/i);
+  noPublishOrActive(unconfirmedRowText);
+  const unconfirmedDest = findAll(unconfirmedRow, (n) => n.className.includes("node branch"));
+  expect(unconfirmedDest.length).toBe(1);
+  expect(unconfirmedDest[0].className).toContain("replaced");
+  expect(unconfirmedDest[0].title).toBe("feat/filtro-nivel · Reemplazada");
 
   const heldRow = api.batchRow(heldRepair);
   const heldRowText = textOf(heldRow);
@@ -15895,13 +16043,14 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
     [publishingRepair, "Publicando", "live"],
     [publishedRepair, "Publicada", "done"],
     [supersededWithoutPublish, "Reemplazada", "past"],
+    [supersededAfterUnconfirmed, "Reemplazada", "past"],
     [heldRepair, "En pausa", "paused"],
     [stoppedRepair, "Detenida", "paused"],
   ] as const) {
     const map = api.batchMap(b);
     const mapText = textOf(map);
     expect(map.className).toContain(expectedTone);
-    expect(mapText).toContain(b.scopeRepair.branch);
+    expect(mapText).toContain(b.scopeRepair!.branch!);
     expect(mapText).toContain(expectedCaption);
     expect(mapText).not.toContain("PR + CI");
     expect(mapText).not.toContain("develop");
@@ -15910,9 +16059,18 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   const supersededMap = api.batchMap(supersededWithoutPublish);
   expect(supersededMap.className).not.toContain("done");
   const supersededMapText = textOf(supersededMap);
-  expect(supersededMapText).toContain("Reemplazado por alternativa");
+  expect(supersededMapText).toContain("Corrección reemplazada");
   expect(supersededMapText).toContain("Reemplazada");
+  expect(supersededMapText).not.toMatch(/alternativa/i);
   noPublishOrActive(supersededMapText);
+
+  const unconfirmedMap = api.batchMap(supersededAfterUnconfirmed);
+  expect(unconfirmedMap.className).not.toContain("done");
+  const unconfirmedMapText = textOf(unconfirmedMap);
+  expect(unconfirmedMapText).toContain("Corrección reemplazada");
+  expect(unconfirmedMapText).toContain("Reemplazada");
+  expect(unconfirmedMapText).not.toMatch(/alternativa/i);
+  noPublishOrActive(unconfirmedMapText);
 
   const heldMap = api.batchMap(heldRepair);
   const heldMapText = textOf(heldMap);
@@ -15943,15 +16101,35 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   );
   expect(commitLinks.length).toBe(1);
 
-  // 4b. renderBatchDetail for superseded repair without publishing (replaced by alternative)
+  // 4b. renderBatchDetail for superseded repair without confirmed publication
   api.renderBatchDetail({ batch: supersededWithoutPublish, recoveryNext: {} });
   const supersededDetail = elements.get("detail-content")!;
   const supersededDetailText = textOf(supersededDetail);
-  expect(supersededDetailText).toContain("Reemplazado por alternativa");
-  expect(supersededDetailText).toContain("alternativa posterior");
+  expect(supersededDetailText).toContain("Corrección reemplazada");
+  expect(supersededDetailText).toContain("ya no está vigente");
   expect(supersededDetailText).toContain("feat/filtro-nivel");
   expect(supersededDetailText).not.toContain("Commit publicado");
+  expect(supersededDetailText).not.toContain("alternativa posterior");
   noPublishOrActive(supersededDetailText);
+
+  // 4b-ii. renderBatchDetail for repair stopped with intended commit and later superseded
+  api.renderBatchDetail({ batch: supersededAfterUnconfirmed, recoveryNext: {} });
+  const unconfirmedDetail = elements.get("detail-content")!;
+  const unconfirmedDetailText = textOf(unconfirmedDetail);
+  expect(unconfirmedDetailText).toContain("Corrección reemplazada");
+  expect(unconfirmedDetailText).toContain("ya no está vigente");
+  expect(unconfirmedDetailText).toContain("Llegó una nueva revisión en el PR.");
+  expect(unconfirmedDetailText).toContain("feat/filtro-nivel");
+  expect(unconfirmedDetailText).not.toContain("Commit publicado");
+  expect(unconfirmedDetailText).not.toContain("Commit por publicar");
+  expect(unconfirmedDetailText).not.toContain(intendedUnconfirmedSha.slice(0, 7));
+  expect(unconfirmedDetailText).not.toContain("alternativa posterior");
+  expect(unconfirmedDetailText).not.toContain("Corrección publicada");
+  const unconfirmedCommitLinks = findAll(
+    unconfirmedDetail,
+    (n) => n.tagName === "A" && Boolean(n.href?.includes("/commit/")),
+  );
+  expect(unconfirmedCommitLinks.length).toBe(0);
 
   // 4c. renderBatchDetail for held repair (paused, orange callout, no publish/active text)
   api.renderBatchDetail({ batch: heldRepair, recoveryNext: {} });

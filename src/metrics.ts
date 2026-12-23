@@ -220,7 +220,11 @@ export function batchSummaries(history: Batch[]) {
     scopeRepair: batch.scopeRepair && {
       reason: batch.scopeRepair.finding.reason,
       alternative: Boolean(batch.scopeRepair.alternative),
-      publishing: batch.scopeRepair.publishing,
+      publishing: batch.state === "awaiting" ? batch.scopeRepair.publishing : undefined,
+      published:
+        batch.state === "superseded" && !batch.recovery?.length
+          ? batch.scopeRepair.publishing
+          : undefined,
       branch: batch.items[0]?.branch,
     },
     recovery: batch.recovery,
