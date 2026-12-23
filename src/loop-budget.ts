@@ -6,6 +6,10 @@ export const defaultModelLimit = 48;
 const day = 86_400_000;
 type Purpose = "selection" | "review" | "scope" | "repair" | "escalation";
 type Entry = { repo: string; purpose: Purpose; started: number; outcome: string };
+const providerId = (url: string, credential: string) =>
+  createHash("sha256")
+    .update(url + "\0" + credential)
+    .digest("hex");
 
 // Count attempts, including interrupted requests. Deleting a failed decision
 // for an operator retry must never refund a possibly billed request.
@@ -56,6 +60,15 @@ export class LoopBudget {
   canSelect() {
     const credit = this.usage();
     return credit.remaining > 0 || !!credit.selectionUntil;
+  }
+  cooling(provider: "OpenAI" | "Anthropic", key: string, now = Date.now()) {
+    const id =
+      provider === "OpenAI"
+        ? providerId("https://api.openai.com/v1/responses", "Bearer " + key)
+        : providerId("https://api.anthropic.com/v1/messages", key);
+    return !!this.db
+      .query("SELECT 1 FROM loop_provider_cooldown WHERE id=? AND until>?")
+      .get(id, now);
   }
   get limit() {
     return this.db
@@ -112,11 +125,7 @@ export class LoopBudget {
         return request(input, init);
       const headers = new Headers(init?.headers);
       const credential = headers.get("authorization") ?? headers.get("x-api-key");
-      const provider = credential
-        ? createHash("sha256")
-            .update(input + "\0" + credential)
-            .digest("hex")
-        : undefined;
+      const provider = credential ? providerId(input, credential) : undefined;
       const id = this.db
         .transaction(() => {
           const now = Date.now();

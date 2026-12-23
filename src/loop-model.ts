@@ -1,4 +1,5 @@
 import { createAnthropicMessage } from "./anthropic-messages";
+import type { LoopBudget } from "./loop-budget";
 import { createOpenAIResponse, InvalidModelResponse, ModelHTTPError } from "./openai-responses";
 import { astraKey } from "./review-selector";
 
@@ -15,6 +16,18 @@ export function hasAstra(repo: string, env: Environment) {
 
 export function loopModelAvailable(repo: string, env: Environment) {
   return !!env.ANTHROPIC_API_KEY?.trim() || hasAstra(repo, env);
+}
+
+// A rate-limited primary is unavailable for every project sharing its key.
+// Only an independent configured provider may be used during that window.
+export function preferFable(repo: string, env: Environment, budget: LoopBudget, now = Date.now()) {
+  if (!hasAstra(repo, env)) return true;
+  const key = env.ANTHROPIC_API_KEY?.trim();
+  return (
+    !!key &&
+    budget.cooling("OpenAI", astraKey(repo, env), now) &&
+    !budget.cooling("Anthropic", key, now)
+  );
 }
 
 export function escalationModel(env: Environment) {

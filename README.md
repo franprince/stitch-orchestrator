@@ -251,6 +251,8 @@ El worker necesita acceso al workspace, a GitHub y a un modelo. Astra usa `OPENA
 
 El turno de selección rota entre repositorios y persiste tras reinicios. Cada sondeo permite una nueva consulta de selección y hasta tres inspecciones de tareas en proyectos distintos. Los pedidos explícitos en cola conservan prioridad. Una entrega ambigua se guarda antes de volver a consultar al proveedor. El worker evita duplicar envíos cuando desconoce el resultado.
 
+Si Astra rechaza una selección con HTTP 429, un sondeo posterior puede evaluar la propuesta actual con Fable cuando está configurado y tiene cupo. El worker vuelve a verificar la propuesta y reserva otra consulta dentro del mismo presupuesto. Durante la espera de Astra, las selecciones y revisiones de Loop pueden usar Fable. El panel muestra el estado HTTP observado aunque falten los contadores del proveedor.
+
 #### Cuotas y gasto
 
 Abrí **Loops → Configuración → Límites**. **Automatización de Loops** muestra cuántos pedidos se reservaron por proyecto y por operación, los errores, los envíos sin confirmar, el saldo disponible y la próxima liberación de cupo cuando se agota. El límite inicial es **48 pedidos en las últimas 24 horas** entre todos los proyectos. Cero suspende nuevos gastos. El cupo se libera a medida que vence cada reserva. Al migrar, se incorporan los registros identificables del último día. Las facturas anteriores pueden incluir otras consultas.
