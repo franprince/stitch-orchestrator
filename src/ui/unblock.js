@@ -711,7 +711,7 @@ function unblockDialog(rows) {
       } finally {
         running = false;
         clearCloseConfirm();
-        if (typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
+        if (current() && typeof setDetailBeforeClose === "function") setDetailBeforeClose(null);
       }
       if (!current()) return refresh();
       if (secondPass) {

@@ -631,6 +631,13 @@ function dialogHarness(
         retryAt +
         ".",
     );
+  const showDetail = (_title: string, panel: MockNode) => {
+    if (shownPanel && shownPanel !== panel) shownPanel.isConnected = false;
+    panel.isConnected = true;
+    setDetailBeforeClose(null);
+    shownPanel = panel;
+    detail.open = true;
+  };
   const client = new Function(
     "data",
     "fetch",
@@ -675,10 +682,7 @@ function dialogHarness(
     (_repo: string, _num: number, text: string) => el("a", "", text),
     conflictModelSelect,
     (r: { num: number }) => div("conflict-preview", "preview #" + r.num),
-    (_title: string, panel: MockNode) => {
-      setDetailBeforeClose(null);
-      shownPanel = panel;
-    },
+    showDetail,
     setDetailBeforeClose,
     githubRestRetryAt,
     syncGithubRetryAt,
@@ -711,6 +715,8 @@ function dialogHarness(
     getFocused: () => focused,
     hasCloseGuard: () => detailBeforeClose !== null,
     getSyncedRetryAts: () => syncedRetryAts,
+    showDetail,
+    setDetailBeforeClose,
     attemptClose,
     makeNode,
     findAll,
@@ -1491,6 +1497,82 @@ test("confirming inline close banner stops pending sends and closes #detail", as
   // Only the in-flight request ran; PR #13 and #14 were never sent
   expect(calls).toEqual(["astra/12"]);
   expect(h.getRefreshed()).toBeGreaterThanOrEqual(1);
+});
+
+test("settling an aborted pass after 'Detener y cerrar' preserves a newer dialog's close guard", async () => {
+  const { panel } = fixture();
+  const sid = [...panel.sessions.keys()][0]!;
+  const data = panel.snapshot(panel.sessions.get(sid)!.csrf);
+  const firstReady = Promise.withResolvers<void>();
+  const firstRelease = Promise.withResolvers<void>();
+  const calls: string[] = [];
+
+  const send = async (path: string, { body }: { body: URLSearchParams }) => {
+    const key = body.get("action") + "/" + body.get("pr");
+    calls.push(key);
+    if (key === "astra/12") {
+      firstReady.resolve();
+      await firstRelease.promise;
+    }
+    return panel.handle(
+      new Request(origin + path, {
+        method: "POST",
+        body,
+        headers: { cookie: "__Host-stitch=" + sid, origin },
+      }),
+    );
+  };
+
+  const h = dialogHarness(send, data);
+  const rows = [12, 13].map((n) => data.rows.find((r) => r.num === n)!);
+  h.client.unblockDialog(rows);
+  const root = h.getPanel();
+
+  for (const g of h.findAll(root, (n) => n.className === "unblock-group")) {
+    const [, ...rowInputs] = h.findAll(g, (n) => n.tag === "input");
+    for (const input of rowInputs) {
+      input.checked = true;
+      input.onchange?.();
+    }
+  }
+  h.findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!.onclick?.();
+  for (const consent of h.findAll(root, (n) => n.tag === "input")) {
+    consent.checked = true;
+    consent.onchange?.();
+  }
+  const execPromise = h
+    .findAll(root, (n) => n.tag === "button" && n.className.includes("primary"))[0]!
+    .onclick?.() as unknown as Promise<void>;
+
+  await firstReady.promise;
+  expect(h.attemptClose("dismiss")).toBeFalse();
+  const confirmBanner = h.findAll(root, (n) => n.className.includes("pause-confirm"))[0]!;
+  const [, stopAndCloseBtn] = h.findAll(confirmBanner, (n) => n.tag === "button");
+  stopAndCloseBtn.onclick?.();
+  expect(h.detail.open).toBeFalse();
+  expect(h.hasCloseGuard()).toBeFalse();
+
+  // Another dialog (e.g. selectorDetail) opens and registers its own close guard before the old request finishes
+  const otherPanel = h.makeNode("div", "selector-panel");
+  h.showDetail("Selector de modelos", otherPanel);
+  let otherGuardCalls = 0;
+  h.setDetailBeforeClose(() => {
+    otherGuardCalls++;
+    return false;
+  });
+  expect(h.detail.open).toBeTrue();
+  expect(h.hasCloseGuard()).toBeTrue();
+  expect(root.isConnected).toBeFalse();
+
+  // When the old in-flight request settles, it must not clear the newer dialog's close guard
+  firstRelease.resolve();
+  await execPromise;
+
+  expect(calls).toEqual(["astra/12"]);
+  expect(h.hasCloseGuard()).toBeTrue();
+  expect(h.attemptClose("cancel")).toBeFalse();
+  expect(otherGuardCalls).toBe(1);
+  expect(h.detail.open).toBeTrue();
 });
 
 test("rate_limited defers remaining discards without extra REST calls while letting astra and propose finish with accurate counts", async () => {
