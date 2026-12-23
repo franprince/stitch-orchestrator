@@ -1,11 +1,4 @@
-import {
-  hasCompleteJobList,
-  hasCompleteRunList,
-  isCompletedRunJob,
-  isMatchingPRRun,
-  prRunsPath,
-  runJobsPath,
-} from "./ci-config";
+import { matchesRunPR, prRunsPath, runJobsPath } from "./ci-config";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
@@ -27,22 +20,34 @@ export async function orchestratorCI(
 ) {
   if (!oid.test(base) || !oid.test(head)) return "ci_failed";
   const runs = await api(prRunsPath(head));
-  if (!hasCompleteRunList(runs)) return "ci_failed";
+  if (!Array.isArray(runs?.workflow_runs) || runs.total_count !== runs.workflow_runs.length)
+    return "ci_failed";
   for (const [workflow, name] of required) {
     const run = runs.workflow_runs
       .filter((r: { path?: string }) => r.path === ".github/workflows/" + workflow)
       .sort((a: { id: number }, b: { id: number }) => b.id - a.id)[0];
-    if (!isMatchingPRRun(run, { repoFullName: fullName(ownRepo), pr: num, base, head, branch }))
+    if (
+      !Number.isSafeInteger(run?.id) ||
+      run.id < 1 ||
+      run.event !== "pull_request" ||
+      run.head_repository?.full_name !== fullName(ownRepo) ||
+      run.head_sha !== head ||
+      run.head_branch !== branch ||
+      !matchesRunPR(run, num, base, head)
+    )
       return "ci_failed";
     if (["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status))
       return "checking";
     if (run.status !== "completed" || run.conclusion !== "success") return "ci_failed";
     const response = await api(runJobsPath(run.id));
-    if (!hasCompleteJobList(response)) return "ci_failed";
+    if (!Array.isArray(response?.jobs) || response.jobs.length !== response.total_count)
+      return "ci_failed";
     const jobs = response.jobs.filter((j: { name?: string }) => j.name === name);
     if (
       jobs.length !== 1 ||
-      !isCompletedRunJob(jobs[0], run.id, head) ||
+      jobs[0].run_id !== run.id ||
+      jobs[0].head_sha !== head ||
+      jobs[0].status !== "completed" ||
       jobs[0].conclusion !== "success"
     )
       return "ci_failed";

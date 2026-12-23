@@ -1,13 +1,4 @@
-import {
-  checks,
-  hasCompleteJobList,
-  hasCompleteRunList,
-  isCompletedRunJob,
-  isMatchingPRRun,
-  prRunsPath,
-  runJobsPath,
-  workflows,
-} from "./ci-config";
+import { checks, matchesRunPR, prRunsPath, runJobsPath, workflows } from "./ci-config";
 import { type API, GitHubError, type LoopPullAPI } from "./github";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
@@ -71,7 +62,8 @@ export async function loopCI(
   if (
     !Array.isArray(catalog?.workflows) ||
     catalog.total_count !== catalog.workflows.length ||
-    !hasCompleteRunList(runs)
+    !Array.isArray(runs?.workflow_runs) ||
+    runs.total_count !== runs.workflow_runs.length
   )
     return "blocked";
   // A fine-grained token can read the PR rollup but lack one or both
@@ -121,8 +113,14 @@ export async function loopCI(
   const latest = new Map<string, number>();
   for (const run of runs.workflow_runs) {
     if (
-      !run?.path ||
-      !isMatchingPRRun(run, { repoFullName: fullName(repo), pr: num, base, head, branch })
+      !Number.isSafeInteger(run?.id) ||
+      run.id < 1 ||
+      !run.path ||
+      run.head_sha !== head ||
+      run.head_branch !== branch ||
+      run.event !== "pull_request" ||
+      run.head_repository?.full_name !== fullName(repo) ||
+      !matchesRunPR(run, num, base, head)
     )
       return "blocked";
     latest.set(run.path, Math.max(run.id, latest.get(run.path) ?? 0));
@@ -141,11 +139,18 @@ export async function loopCI(
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion))
       return "blocked";
     const result = await api(runJobsPath(run.id));
-    if (!hasCompleteJobList(result) || !result.jobs.length) return "blocked";
+    if (
+      !Array.isArray(result?.jobs) ||
+      !result.jobs.length ||
+      result.jobs.length !== result.total_count
+    )
+      return "blocked";
     const names = new Set<string>();
     for (const job of result.jobs) {
       if (
-        !isCompletedRunJob(job, run.id, head) ||
+        job?.run_id !== run.id ||
+        job.head_sha !== head ||
+        job.status !== "completed" ||
         !["success", "failure"].includes(job.conclusion) ||
         !job.name ||
         job.name === "Await integration"
