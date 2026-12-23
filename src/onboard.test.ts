@@ -319,3 +319,34 @@ test("Stitch feedback rejects invalid workspaces before requests, retries 401/40
   });
   expect(timeoutPosts).toBe(1);
 });
+
+test("the multiline release guard preserves the private PC route and the develop-only review label", () => {
+  const guard = `on:
+  pull_request:
+    branches: [develop, main]
+    types: [opened, synchronize, reopened, labeled]
+jobs:
+  verify:
+    name: Verify
+    if: >-
+      \${{ (github.event.action != 'labeled' && !startsWith(github.head_ref, 'stitch/'))
+      || (github.event.action == 'labeled'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && ((github.event.label.name == 'stitch-ci' && github.base_ref == 'develop')
+              || (github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true
+                  && github.actor == github.repository_owner
+                  && (github.base_ref == 'develop'
+                      || (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')))))) }}`;
+  expect(inspectWorkflow(guard, ["Verify"])).toBeTrue();
+  for (const term of [
+    "github.event.repository.private",
+    "github.actor",
+    "github.event.pull_request.head.repo.full_name",
+    "'develop'",
+    "'release/'",
+    "'main'",
+    "'stitch-ci-pc'",
+  ]) {
+    expect(() => inspectWorkflow(guard.replace(term, "true"), ["Verify"])).toThrow();
+  }
+});

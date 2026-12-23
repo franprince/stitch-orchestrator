@@ -470,3 +470,11 @@ Para verificar esta regla ejecutar `bun --no-env-file test src/equivalence.test.
 ### Recuperación manual excepcional
 
 Si un lote sin PR de integración se pausó solo por un test omitido, comparar manualmente el archivo completo del PR con el de develop. Tras confirmar equivalencia se puede configurar RECHECK_BATCH con cuatro campos separados por dos puntos en orden de ID completo del lote, ruta del test, SHA del blob de origen y SHA del blob equivalente en la base. El worker confirma sesión, resultado, rutas, PRs y ambos blobs. Solo admite un test .test.ts o .test.tsx y el PR debe incluir otros cambios. La autorización se guarda en SQLite al pasar a En cola. Retirar la variable tras esa transición. El worker prepara una revisión nueva al quedar cupo, valida la base actual y mantiene el CI habitual.
+
+### Mantenimiento de PRs abiertos
+
+Cada cinco minutos, incluso mientras otro lote ocupa el turno, el worker actualiza la cola de ramas `stitch/` de cada proyecto con lotes habilitados. La sincronización conserva las sesiones y no consume una revisión. Si el validador vuelve a reconocer el workflow, se comprueban la sesión, la rama de resultado, la base y el commit antes de retomar un PR aprobado. Si avanzó `develop`, se exige una revisión sobre la nueva base. Una ejecución ya en cola en la PC conserva la reserva del intento original.
+
+El worker retira un PR de integración reemplazado solo si coinciden el lote registrado, el autor, el número, la rama, el commit y las referencias a los PRs de origen. Cada origen debe haberse integrado en `develop` directamente o mediante un reemplazo registrado y confirmado en GitHub. No se tocan borradores, PRs sin registro, integraciones con comentarios o revisiones pendientes ni ramas modificadas. Una respuesta incierta al cierre queda reservada en `pr_retirements`. Comprobá el estado en GitHub antes de intervenir.
+
+Para releases programadas, si el último candidato verificado o con un fallo de CI sigue abierto y `develop` permanece estable durante quince minutos, se puede actualizar el mismo PR y pedir CI nuevo. Se reserva tiempo para la próxima publicación y se respetan las pausas y el modo manual. Esta comprobación no publica en `main`.
