@@ -24,3 +24,5 @@ Fran approved this extension of the existing plan on 2026-12-23.
 For acceptance 13 use the existing immutable GitHub compare read to verify ancestry in LoopReview. Exercise stale snapshots, concurrent edits, divergent history and movement during verification. Keep the orchestrator's own branch refresh and CI checks unchanged. Deliver the correction through the same reviewed deployment process.
 
 For acceptance 14, keep a separate fingerprint of the inputs to a hold, excluding only the target SHA. A verified wait can persist when that SHA changes without any relevant change. Test a restart and an unrelated merge followed by changed evidence. All positive decisions still use the exact revision.
+
+For acceptance 15 reproduce the two denied reads with a private import. Provide a fixed, read-only GitHub GraphQL query scoped to the selected PR in github.ts. Restrict its use in loop-ci.ts to explicit check permission failures with otherwise complete negative evidence. Test missing data, stale references, existing checks and workflow gates. Compare to the live PR summary before the checked rollout.

@@ -331,7 +331,7 @@ export class LoopReview {
     }
     if (row.reviewDecision === "REVIEW_REQUIRED" || feedback.verdict === "uncertain")
       return hold("Esperando una revisión obligatoria.");
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!);
+    const ci = await loopCI(api, repo, num, sha, base, item.branch!).catch(() => "blocked");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
     if (ci === "failed") {
       if (!(await check())) return stale();
