@@ -22,3 +22,5 @@ Fran approved this extension of the existing plan on 2026-12-23.
 | 12         | Update routine instructions, verify the deployment source, preserve existing configuration and follow the manual rollout.                                                                          | Local gates, GitHub checks, production health, tick and dispatch receipts                                        |
 
 For acceptance 13 use the existing immutable GitHub compare read to verify ancestry in LoopReview. Exercise stale snapshots, concurrent edits, divergent history and movement during verification. Keep the orchestrator's own branch refresh and CI checks unchanged. Deliver the correction through the same reviewed deployment process.
+
+For acceptance 14, keep a separate fingerprint of the inputs to a hold, excluding only the target SHA. A verified wait can persist when that SHA changes without any relevant change. Test a restart and an unrelated merge followed by changed evidence. All positive decisions still use the exact revision.

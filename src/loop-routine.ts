@@ -50,7 +50,7 @@ type Review = {
   item: Pick<Item, "pr" | "head_sha" | "paths">;
   base: string;
   evidence: string;
-  proof?: { patch: string; opinion?: string };
+  proof?: { patch: string; opinion?: string; hold: string };
   context?: { title: string; goals: string[]; inactive: boolean; blocked: boolean };
 };
 
@@ -65,6 +65,18 @@ export async function routineReview(
   const subject = repo + "/" + item.pr;
   const revision = fingerprint(purpose, base, item.head_sha, evidence);
   const kind = "routine-" + purpose;
+  if (purpose === "review" && proof?.hold) {
+    const last = effects.latest(repo, kind, subject);
+    if (last?.state === "sent" && last.result) {
+      const prior = JSON.parse(last.result);
+      // This path can only return a hold. Approvals and proposed repairs
+      // always go through the exact head and base receipt below.
+      if (prior.vote?.verdict === "wait" && prior.proof?.hold === proof.hold) {
+        const vote = decision(JSON.stringify(prior.vote), ["wait"] as const, item.paths);
+        return { note: vote.reason };
+      }
+    }
+  }
   // A full review covers scope, and can answer an already outstanding
   // second opinion only when it saw exactly that GitHub feedback.
   const reusable = (role: string, digest: string) => fingerprint(role, base, item.head_sha, digest);

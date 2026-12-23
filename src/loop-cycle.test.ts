@@ -248,7 +248,7 @@ test("no selection or provider can overdraw API credit, even with a legacy grant
   expect(s.loops.capacity().credit).toMatchObject({ used: 1, remaining: 0 });
 });
 
-function reviewFixture() {
+function reviewFixture(verdict: "approve" | "wait" = "approve") {
   const s = fixture();
   s.loops.saveLimit(2, 0, 0);
   s.cycle.env = {
@@ -276,7 +276,7 @@ function reviewFixture() {
         commit: {
           message: [
             "Stitch-Review: " + body?.id + " 8 " + head,
-            JSON.stringify({ verdict: "approve", path: "", reason: "Cambio seguro." }),
+            JSON.stringify({ verdict, path: "", reason: "Dictamen confirmado." }),
             "",
             "Claude-Session: https://claude.ai/code/session_" + session,
           ].join("\n"),
@@ -988,5 +988,41 @@ test("an imported PR with an older GitHub base snapshot uses live develop and re
     expect(s.pr.merged).toBe(scenario === "clean");
     expect(s.events.filter((e) => e.endsWith("/fire"))).toHaveLength(1);
     expect(s.loops.capacity().credit.used).toBe(0);
+  }
+});
+
+test("a verified wait survives unrelated develop commits but changed evidence requires a fresh routine", async () => {
+  for (const change of ["task", "head", "overlap", "finding"]) {
+    const s = reviewFixture("wait");
+    await s.loops.tick();
+    s.sign("verified");
+    await s.boot().tick();
+    s.pr.base.sha = "c".repeat(40);
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(s.events).toHaveLength(1);
+    expect(restarted.pendingReview(repo, 8, head)).toEqual({ reason: "Dictamen confirmado." });
+    expect(restarted.allowsReview(repo, 8, head, s.pr.base.sha)).toBeFalse();
+    if (change === "task") s.task.title = "Different task";
+    if (change === "head") {
+      s.pr.head.sha = "e".repeat(40);
+      s.sync();
+    }
+    if (change === "finding")
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','FINDINGS')");
+    if (change === "overlap") {
+      const mock = s.cycle.client!(repo, 8, head);
+      s.cycle.client = () => async (path, method, data) => {
+        if (!path.startsWith("compare/")) return mock(path, method, data);
+        const fork = { sha: base };
+        const diff = await s.api(path);
+        if (path.startsWith("compare/" + base))
+          return { ...diff, base_commit: fork, merge_base_commit: fork };
+        return { ...diff, merge_base_commit: fork };
+      };
+    }
+    await s.boot().tick();
+    expect(s.events).toHaveLength(2);
+    expect(s.pr.merged).toBeFalse();
   }
 });
