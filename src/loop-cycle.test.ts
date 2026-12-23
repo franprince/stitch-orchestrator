@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
 import { inspectSource } from "./candidate";
-import type { API } from "./github";
+import { claimCodex, completeCodex } from "./codex-queue";
+import { type API, selectionAPI } from "./github";
 import {
   type Board,
   type Generation,
@@ -17,7 +18,9 @@ import { fingerprint, LoopEffects } from "./loop-effects";
 import { routineReview } from "./loop-routine";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
+import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
+import { fromGitHub } from "./review-patch";
 import type { Batch } from "./worker";
 
 const repo = "sample-app",
@@ -191,6 +194,7 @@ function fixture() {
   const env = { OPENAI_API_KEY: "test" };
   const cycle: CycleConfig = { env, batches: [], request, client: () => api, google };
   const history: Batch[] = [];
+  const selection = { client: api };
   const boot = () =>
     new Loops(
       db,
@@ -204,6 +208,7 @@ function fixture() {
         env,
         request,
         repos: [repo],
+        selectionClient: () => selection.client,
         cycle,
       },
     );
@@ -231,6 +236,7 @@ function fixture() {
     board,
     pr,
     sync,
+    selection,
     control,
     google,
     api,
@@ -1403,4 +1409,412 @@ test("subscription review claims share capacity across repositories and restarts
   await send("fourth", 1);
   expect(s.events).toHaveLength(13);
   expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+function selectionFixture() {
+  const s = fixture();
+  s.add();
+  s.loops.saveLimit(2, 0, 0);
+  s.cycle.env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "routine-token",
+  };
+  const payloads: { id: string; branch: string; context: { options: { title: string }[] } }[] = [];
+  const response = {
+    session: "session_selected",
+    parent: base,
+    files: 0,
+    extra: "",
+    action: "start",
+    choice: 1,
+    reason: "Mejora concreta.",
+    visible: true,
+  };
+  s.cycle.request = (async (url: string, init: RequestInit) => {
+    s.events.push(url);
+    payloads.push(JSON.parse(JSON.parse(String(init.body)).text));
+    return Response.json({ claude_code_session_id: "cse_selected" });
+  }) as typeof fetch;
+  s.selection.client = async (path) => {
+    if (path === "branches/develop") return { commit: { sha: base } };
+    const task = payloads[0];
+    if (path === "git/matching-refs/heads/" + task.branch)
+      return response.visible
+        ? [{ ref: "refs/heads/" + task.branch, object: { type: "commit", sha: head } }]
+        : [];
+    if (path === "commits/" + head)
+      return {
+        sha: head,
+        parents: [{ sha: response.parent }],
+        files: Array(response.files),
+        stats: { total: 0 },
+        commit: {
+          message: [
+            "Stitch-Selection: " + task.id,
+            "",
+            JSON.stringify({
+              action: response.action,
+              choice: response.choice,
+              reason: response.reason,
+            }),
+            response.extra,
+            "Claude-Session: https://claude.ai/code/" + response.session,
+          ].join("\n"),
+        },
+      };
+    throw Error(path);
+  };
+  return { ...s, payloads, response };
+}
+
+test("Claude selects an alternative once across restarts with no direct API or with credit still available", async () => {
+  for (const limit of [0, 48]) {
+    const s = selectionFixture();
+    if (limit) {
+      s.loops.saveLimit(2, 1, limit);
+      s.cycle.env = {
+        STITCH_LOOP_OPUS_REPOS: repo,
+        SAMPLE_APP_OPUS_ROUTINE_ID: "trig_select",
+        SAMPLE_APP_OPUS_ROUTINE_TOKEN: "shared",
+      };
+    }
+    s.board.solutions.push({ ...s.board.solutions[0], key: "k2", id: "b", title: "Second" });
+    s.response.choice = 2;
+    s.google.start = async (_repo, _board, item) => {
+      s.events.push("start " + item.id);
+      return { ...s.task, state: "ACTIVE", assessment: item.id };
+    };
+    await s.loops.tick();
+    expect(s.payloads).toHaveLength(1);
+    expect(s.events).toEqual([
+      "https://api.anthropic.com/v1/claude_code/routines/trig_select/fire",
+    ]);
+    const payload = s.payloads[0];
+    expect(payload).toMatchObject({
+      mode: "loop-select",
+      repository: "franprince/sample-app",
+      base: "develop",
+      base_sha: base,
+      branch: "claude/select-" + payload.id,
+    });
+    expect(payload.context.options.map((o) => o.title)).toEqual(["Improve", "Second"]);
+    expect(JSON.stringify(payload)).not.toMatch(/workspace|routine-token|assessment|etag/);
+    expect(s.loops.view().projects[0].solutions[0].automatic).toContain("rutina de Claude");
+    s.response.visible = false;
+    await s.boot().tick();
+    s.response.visible = true;
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(s.events.slice(1)).toEqual(["start b"]);
+    expect(s.loops.capacity().credit.used).toBe(0);
+  }
+});
+
+test("a malformed, mismatched or unsafe selection never authorizes work or another fire", async () => {
+  const s = selectionFixture();
+  await s.loops.tick();
+  const ok = { ...s.response };
+  for (const change of [
+    { parent: head },
+    { session: "session_other" },
+    { files: 1 },
+    { choice: 2 },
+    { action: "discard" },
+    { reason: "https://example.com" },
+    { extra: "second decision" },
+    { action: "manual", choice: 0 },
+  ]) {
+    Object.assign(s.response, ok, change);
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+  }
+  Object.assign(s.response, ok);
+  await s.boot().tick();
+  expect(s.events.slice(1)).toEqual(["start"]);
+});
+
+test("selection rechecks goal, all alternatives, capacity, pauses and changed insights before a start", async () => {
+  const s = selectionFixture();
+  s.board.solutions.push({ ...s.board.solutions[0], key: "k2", id: "b", title: "Other" });
+  await s.loops.tick();
+  s.control.paused = true;
+  await s.boot().tick();
+  s.control.paused = false;
+  s.google.readGoal = async () => ({ ...s.goal, health: 3 });
+  await s.boot().tick();
+  s.google.readGoal = async () => s.goal;
+  s.google.check = async (_repo, _board, item) => item.id !== "b";
+  await s.boot().tick();
+  s.google.check = async () => true;
+  s.board.tasks = [
+    { ...s.task, goals: [], insights: [], state: "ACTIVE", assessment: "another", pr: undefined },
+  ];
+  s.loops.saveLimit(1, 1, 0);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.board.tasks = [];
+  s.board.etags!.set("i", "changed");
+  await s.boot().tick();
+  expect(s.payloads).toHaveLength(2);
+  expect(s.payloads[0].id).not.toBe(s.payloads[1].id);
+  expect(s.events).toHaveLength(2);
+});
+
+test("Claude may discard or defer, but cannot start a known duplicate", async () => {
+  for (const action of ["discard", "defer", "start"]) {
+    const s = selectionFixture();
+    s.response.action = action;
+    s.response.choice = action === "start" ? 1 : 0;
+    if (action === "start") s.board.solutions[0].title = s.task.title;
+    await s.loops.tick();
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(s.events.slice(1)).toEqual(action === "discard" ? ["dismiss"] : []);
+    expect(s.payloads).toHaveLength(1);
+  }
+});
+
+test("subscription selection shares hourly review limits, retries a refusal and reserves uncertain delivery", async () => {
+  const s = selectionFixture();
+  for (let i = 0; i < 30; i++)
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,'routine-review',?,?,1,'sent',?)", [
+      "r" + i,
+      repo,
+      "ref" + i,
+      Date.now(),
+      '{"vote":{}}',
+    ]);
+  await s.loops.tick();
+  expect(s.events).toHaveLength(0);
+  expect(s.loops.view().projects[0].solutions[0].automatic).toContain("horario");
+  s.db.run("UPDATE loop_effects SET created=0");
+  s.cycle.request = (async (_url: string) => {
+    s.events.push("trigger");
+    if (s.events.length === 1) return new Response("", { status: 429 });
+    throw Error("timeout");
+  }) as typeof fetch;
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["trigger"]);
+  s.db.run("UPDATE loop_effects SET created=0");
+  await s.boot().tick();
+  s.db.run("UPDATE loop_effects SET created=0");
+  await s.boot().tick();
+  expect(s.events).toEqual(["trigger", "trigger"]);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+test("incomplete bindings, stale preflight and sensitive input cannot fall back to paid selection", async () => {
+  const s = selectionFixture();
+  s.loops.saveLimit(2, 1, 48);
+  s.google.check = async () => false;
+  await s.loops.tick();
+  s.google.check = async () => true;
+  s.board.solutions[0].summary = 'password="private-example"';
+  await s.boot().tick();
+  s.board.solutions[0].summary = "Safe";
+  delete s.cycle.env!.SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN;
+  await s.boot().tick();
+  expect(s.events).toEqual([]);
+  expect(s.loops.capacity().credit.used).toBe(0);
+  expect(() => selectionAPI(repo)("pulls/8", "PATCH")).toThrow();
+  expect(() => selectionAPI(repo)("git/matching-refs/heads/claude/select-../")).toThrow();
+});
+
+test("Stitch can request alternatives and refresh drained goals using a routine at zero credit", async () => {
+  const s = selectionFixture();
+  s.board.solutions = [];
+  s.board.waiting = [issue];
+  await s.loops.tick();
+  await s.boot().tick();
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["assess i", "generate g"]);
+  expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+function overflowFixture(status = 429) {
+  const s = reviewFixture();
+  s.cycle.request = (async (url: string) => {
+    s.events.push(url);
+    if (status === 0) throw Error("lost reply");
+    return new Response("", { status });
+  }) as typeof fetch;
+  const take = () => claimCodex(s.db, s.cycle.env!, () => s.api);
+  return { ...s, take };
+}
+const approval = JSON.stringify({ verdict: "approve", path: "", reason: "Cambio verificado." });
+
+test("a Claude 429 transfers exactly once across PCs and restarts, pins the verdict and keeps CI", async () => {
+  const s = overflowFixture();
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  const jobs = (await Promise.all([s.take(), s.take()])).filter((x) => x !== null);
+  expect(jobs).toHaveLength(1);
+  const job = jobs[0];
+  expect(job.change).toMatchObject({ repo, pr: 8, head_sha: head, base_sha: base });
+  expect(job.context?.title).toBe(s.task.title);
+  expect(JSON.stringify(job)).not.toContain("token");
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-running");
+  expect(new LoopEffects(s.db).recentReviews(repo)).toEqual([]);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  expect(s.pr.merged).toBeFalse();
+  expect(completeCodex(s.db, { ...job, claim: "f".repeat(32), review: approval })).toBeFalse();
+  expect(completeCodex(s.db, { ...job, review: approval })).toBeTrue();
+  expect(completeCodex(s.db, { ...job, review: approval })).toBeTrue();
+  expect(
+    completeCodex(s.db, { ...job, review: approval.replace("approve", "obsolete") }),
+  ).toBeFalse();
+  s.control.ci = true;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+  s.control.ci = false;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events).toHaveLength(2);
+  expect(s.loops.capacity().credit.used).toBe(0);
+  expect(await s.take()).toBeNull();
+});
+
+test("ordinary concurrency, accepted sessions, credentials and ambiguous sends do not offer a duplicate", async () => {
+  for (const status of [0, 200, 401, 403, 404, 500]) {
+    const s = overflowFixture(status);
+    await s.loops.tick();
+    expect(await s.take()).toBeNull();
+    expect(s.events).toHaveLength(1);
+  }
+  const s = reviewFixture();
+  await s.loops.tick();
+  for (let i = 0; i < 4; i++)
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,'routine-review',?,?,1,'unknown',NULL)", [
+      "busy" + i,
+      repo,
+      "busy" + i,
+      Date.now(),
+    ]);
+  s.pr.base.sha = "e".repeat(40);
+  await s.boot().tick();
+  expect(await claimCodex(s.db, s.cycle.env!, () => s.api)).toBeNull();
+  expect(s.events).toHaveLength(1);
+});
+
+test("hourly exhaustion offers Codex without sending to Claude and unclaimed offers can return to Claude", async () => {
+  for (const local of [true, false]) {
+    const s = reviewFixture();
+    for (let i = 0; i < (local ? 30 : 100); i++)
+      s.db.run("INSERT INTO loop_effects VALUES(?,?,'routine-selection',?,?,1,'sent','{}')", [
+        "full" + i,
+        local ? repo : "other",
+        "full" + i,
+        Date.now(),
+      ]);
+    await s.loops.tick();
+    expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+    expect(s.events).toEqual([]);
+    if (local) expect(await claimCodex(s.db, s.cycle.env!, () => s.api)).toBeTruthy();
+    s.db.run("UPDATE loop_effects SET created=created-3601000");
+    await s.boot().tick();
+    expect(s.events).toHaveLength(local ? 0 : 1);
+    expect(await claimCodex(s.db, s.cycle.env!, () => s.api)).toBeNull();
+  }
+});
+
+test("Codex claims respect pauses, current PR, exact patch, current task and configured subscription", async () => {
+  const s = overflowFixture();
+  await s.loops.tick();
+  expect(await claimCodex(s.db, {}, () => s.api)).toBeNull();
+  s.db.run("INSERT INTO pauses VALUES(?,?,NULL)", [repo, Date.now()]);
+  expect(await s.take()).toBeNull();
+  s.db.run("UPDATE pauses SET ended=1");
+  s.pr.draft = true;
+  expect(await s.take()).toBeNull();
+  s.pr.draft = false;
+  s.pr.base.sha = "e".repeat(40);
+  expect(await s.take()).toBeNull();
+  s.pr.base.sha = base;
+  const [file] = await s.api("pulls/8/files?per_page=100");
+  const patch = file.patch;
+  file.patch = patch + "1";
+  expect(await s.take()).toBeNull();
+  file.patch = patch;
+  s.task.assessment = "another";
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+  const job = await s.take();
+  expect(job).toBeTruthy();
+  expect(await s.take()).toBeNull();
+  s.pr.head.sha = "c".repeat(40);
+  s.sync();
+  expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+});
+
+test("malformed, unsafe and missing replies never release a Codex reservation", async () => {
+  for (const review of [
+    null,
+    "bad",
+    approval.replace("verificado", "https://x"),
+    JSON.stringify({ verdict: "repair", path: "bad.ts", reason: "Cambiá esto." }),
+  ]) {
+    const s = overflowFixture();
+    await s.loops.tick();
+    const job = (await s.take())!;
+    expect(completeCodex(s.db, { ...job, review })).toBeFalse();
+    expect(completeCodex(s.db, { ...job, review: approval })).toBeFalse();
+    expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-unknown");
+    s.db.run("UPDATE loop_effects SET created=0");
+    await s.boot().tick();
+    expect(await s.take()).toBeNull();
+    expect(s.events).toHaveLength(1);
+  }
+});
+
+test("a Codex approval covers scope once but never gives an independent opinion on Codex", async () => {
+  const s = overflowFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  const job = (await s.take())!;
+  expect(completeCodex(s.db, { ...job, review: approval })).toBeTrue();
+  await s.boot().tick();
+  const item = (await inspectSource(s.api, repo, 8, head)).item!;
+  const { sha256 } = prepareReview(await fromGitHub(s.api, repo, base, item));
+  const check = (purpose: "scope" | "opinion") =>
+    routineReview(new LoopEffects(s.db), s.api, s.cycle.env!, s.cycle.request!, {
+      purpose,
+      repo,
+      item,
+      base,
+      evidence: sha256,
+    });
+  expect(await check("scope")).toMatchObject({ codex: true, vote: { verdict: "approve" } });
+  expect(s.events).toHaveLength(1);
+  expect((await check("opinion")).vote).toBeUndefined();
+  expect(await s.take()).toBeNull();
+  expect(s.events).toHaveLength(2);
+});
+
+test("a limited scope review can use Codex but cannot close a PR", async () => {
+  const s = overflowFixture();
+  const item = (await inspectSource(s.api, repo, 8, head)).item!;
+  const { sha256 } = prepareReview(await fromGitHub(s.api, repo, base, item));
+  const check = () =>
+    routineReview(new LoopEffects(s.db), s.api, s.cycle.env!, s.cycle.request!, {
+      purpose: "scope",
+      repo,
+      item,
+      base,
+      evidence: sha256,
+    });
+  await check();
+  const job = (await s.take())!;
+  expect(job.purpose).toBe("scope");
+  expect(
+    completeCodex(s.db, { ...job, review: approval.replace("approve", "obsolete") }),
+  ).toBeFalse();
+  expect((await check()).vote).toBeUndefined();
+  expect(s.events).toHaveLength(1);
 });

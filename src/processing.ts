@@ -29,7 +29,15 @@ type Pull = Row & {
   resolution?: { status: string; reassess?: string };
   conflictFix?: { result: string };
   canMerge: boolean;
-  pendingReview?: "api" | "routine" | "running" | "stitch" | { reason: string };
+  pendingReview?:
+    | "codex-queued"
+    | "codex-running"
+    | "codex-unknown"
+    | "api"
+    | "routine"
+    | "running"
+    | "stitch"
+    | { reason: string };
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
@@ -215,6 +223,15 @@ export function processingFor({
         status: "active",
         reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
       };
+    if (pending === "codex-queued")
+      return eligible("Cupo de Claude agotado. En cola para Codex en la PC.");
+    if (pending === "codex-running")
+      return {
+        status: "active",
+        reason: "Codex está revisando el PR con la suscripción de ChatGPT.",
+      };
+    if (pending === "codex-unknown")
+      return blocked("Revisión de Codex sin confirmar. No se repetirá.");
     if (pending === "running")
       return { status: "active", reason: "Esperando el resultado de la rutina de Claude." };
     if (pending === "routine") return eligible("En cola de revisión con la rutina de Claude.");

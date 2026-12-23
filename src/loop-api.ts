@@ -13,7 +13,7 @@ export type Goal = {
   updated?: string;
   progress?: string;
 };
-export const runningGoal = (g: Goal) => !!g.states?.length;
+const runningGoal = (g: Goal) => !!g.states?.length;
 export const accepting = (g: Goal) => g.health !== 3 && !g.blocked && !runningGoal(g);
 export type Generation = {
   executionId: string;
