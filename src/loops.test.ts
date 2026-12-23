@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import {
   type Board,
@@ -2392,6 +2396,586 @@ test("Loops.view() memoizes by viewVersion(now) and invalidates on every state a
   const staleView = loops.view(true, now + 15 * 60_000 + 1);
   expect(snapshotCalls).toBe(snapsBeforeExpiry + 1);
   expect(staleView.projects[0].githubStale).toBeTrue();
+});
+
+test("loop_orders indexes satisfy unseen, created, and pending queries without temp B-trees", () => {
+  const { db } = new Queue();
+  new Loops(
+    db,
+    [repo],
+    {
+      read: async () => sample(),
+      check: async () => true,
+      start: async () => task("a"),
+    },
+    () => false,
+  );
+
+  const explain = (sql: string) =>
+    db
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all()
+      .map((r) => r.detail)
+      .join(" ");
+
+  const unseenPlan = explain(
+    "SELECT * FROM loop_orders WHERE repo='nihongo-renshuu' AND workspace='w' AND state != 'SEEN' ORDER BY created, rowid",
+  );
+  expect(unseenPlan).toContain("idx_loop_orders_unseen");
+  expect(unseenPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+
+  const createdPlan = explain("SELECT * FROM loop_orders ORDER BY created, rowid");
+  expect(createdPlan).toContain("idx_loop_orders_created");
+  expect(createdPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+
+  const pendingPlan = explain(
+    "SELECT * FROM loop_orders WHERE state='PENDING' AND repo='nihongo-renshuu' AND workspace='w'",
+  );
+  expect(pendingPlan).toContain("idx_loop_orders_state_repo_workspace");
+  expect(pendingPlan).not.toContain("SCAN loop_orders");
+  expect(pendingPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+});
+
+test("Loops.sync() preserves SEEN receipts across absent reads so reappearing suggestions stay reserved, and retains expired orders", async () => {
+  const { db } = new Queue();
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  let started = 0;
+
+  let board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: [solution("sol-live", "ins-sol")],
+    waiting: [],
+    tasks: [task("seen-in-tasks", "COMPLETED")],
+  };
+
+  const loops = new Loops(
+    db,
+    [repo],
+    {
+      read: async () => structuredClone(board),
+      check: async () => true,
+      start: async () => {
+        started++;
+        return task("started");
+      },
+    },
+    () => false,
+  );
+
+  const insertOrder = (
+    assessment: string,
+    state: string,
+    created: number,
+    insight = assessment,
+    automatic?: string,
+  ) => {
+    const item = { ...solution(assessment, insight), ...(automatic ? { automatic } : {}) };
+    db.run("INSERT OR REPLACE INTO loop_orders VALUES(?,?,?,?,?,?)", [
+      repo,
+      "w",
+      assessment,
+      JSON.stringify(item),
+      created,
+      state,
+    ]);
+  };
+
+  // SEEN order whose task and suggestion are absent from the first board read.
+  insertOrder("seen-absent", "SEEN", now - 40 * day, "ins-absent");
+  // SEEN order referenced by a completed task with an automatic label.
+  insertOrder("seen-in-tasks", "SEEN", now - 40 * day, "ins-task-gone", "Auto label");
+
+  // Expired (>30 days) terminal orders absent from the board (must be preserved).
+  insertOrder("old-skipped", "SKIPPED", now - 45 * day, "ins-old-1");
+  insertOrder("old-cancelled", "CANCELLED", now - 45 * day, "ins-old-2");
+  insertOrder("old-refused", "REFUSED", now - 45 * day, "ins-old-3");
+
+  // Sync 1: seen-absent and all expired terminal orders are absent from the board.
+  await loops.tick();
+
+  const remainingAfterFirstSync = db
+    .query<{ assessment: string; state: string }, []>(
+      "SELECT assessment, state FROM loop_orders ORDER BY assessment",
+    )
+    .all();
+  expect(remainingAfterFirstSync).toEqual([
+    { assessment: "old-cancelled", state: "CANCELLED" },
+    { assessment: "old-refused", state: "REFUSED" },
+    { assessment: "old-skipped", state: "SKIPPED" },
+    { assessment: "seen-absent", state: "SEEN" },
+    { assessment: "seen-in-tasks", state: "SEEN" },
+  ]);
+
+  // Sync 2: the suggestion for seen-absent reappears (by assessment ID and by overlapping insight).
+  board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: [
+      solution("sol-live", "ins-sol"),
+      solution("seen-absent", "ins-new"),
+      solution("sol-overlap-reappeared", "ins-absent"),
+    ],
+    waiting: [{ id: "ins-absent", title: "Reappeared waiting", goals: ["goal"], updated: 2 }],
+    tasks: [task("seen-in-tasks", "COMPLETED")],
+  };
+  await loops.tick();
+
+  const view = loops.view();
+  const proj = view.projects[0];
+  // The preserved SEEN receipt must still reserve both reappearing solutions and the waiting insight.
+  expect(proj.solutions.map((s) => s.id)).toEqual(["sol-live"]);
+  expect(proj.waiting).toEqual([]);
+  expect(proj.tasks.find((t) => t.assessment === "seen-in-tasks")?.automatic).toBe("Auto label");
+
+  // Attempting to manually start the reappeared suggestion must be rejected as stale.
+  const startRes = loops.change(
+    new URLSearchParams({
+      action: "start",
+      revision: String(view.revision),
+      pick: "key-seen-absent",
+      confirm: "1",
+    }),
+  );
+  expect(startRes).toBe("stale");
+  await loops.tick();
+  expect(started).toBe(0);
+
+  // All expired orders and SEEN receipts remain intact after subsequent syncs.
+  const remainingAfterSecondSync = db
+    .query<{ assessment: string; state: string }, []>(
+      "SELECT assessment, state FROM loop_orders ORDER BY assessment",
+    )
+    .all();
+  expect(remainingAfterSecondSync).toEqual(remainingAfterFirstSync);
+});
+
+test("Loops.snapshot() Set/Map lookups match reference linear scan across all order states", async () => {
+  const { db } = new Queue();
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: [
+      solution("sol-free", "ins-free"),
+      solution("sol-by-id", "ins-other"),
+      solution("sol-by-ins", "ins-shared"),
+      solution("sol-skipped-ok", "ins-skipped"),
+      solution("sol-cancelled-ok", "ins-cancelled"),
+      solution("sol-refused-ok", "ins-refused"),
+    ],
+    waiting: [
+      { id: "ins-wait-free", title: "W1", goals: ["goal"], updated: 1 },
+      { id: "ins-wait-reserved", title: "W2", goals: ["goal"], updated: 2 },
+      { id: "ins-skipped", title: "W3", goals: ["goal"], updated: 3 },
+    ],
+    tasks: [task("acc-matched", "ACTIVE"), task("seen-auto", "COMPLETED")],
+  };
+
+  const loops = new Loops(
+    db,
+    [repo],
+    {
+      read: async () => structuredClone(board),
+      check: async () => true,
+      start: async () => task("x"),
+    },
+    () => false,
+  );
+  await loops.tick();
+
+  const orders: Array<{
+    assessment: string;
+    state: string;
+    created: number;
+    item: Solution & { automatic?: string };
+  }> = [
+    { assessment: "pend-2", state: "PENDING", created: 200, item: solution("pend-2", "ins-p2") },
+    { assessment: "pend-1", state: "PENDING", created: 100, item: solution("pend-1", "ins-p1") },
+    {
+      assessment: "unk-1",
+      state: "UNKNOWN",
+      created: 150,
+      item: solution("unk-1", "ins-wait-reserved"),
+    },
+    {
+      assessment: "acc-matched",
+      state: "ACCEPTED",
+      created: 120,
+      item: { ...solution("acc-matched", "ins-am"), automatic: "Auto active" },
+    },
+    {
+      assessment: "acc-unmatched",
+      state: "ACCEPTED",
+      created: 130,
+      item: solution("acc-unmatched", "ins-shared"),
+    },
+    {
+      assessment: "sol-by-id",
+      state: "SEEN",
+      created: 140,
+      item: solution("sol-by-id", "ins-sbid"),
+    },
+    {
+      assessment: "seen-auto",
+      state: "SEEN",
+      created: 145,
+      item: { ...solution("seen-auto", "ins-sa"), automatic: "Auto done" },
+    },
+    {
+      assessment: "ord-skip",
+      state: "SKIPPED",
+      created: 160,
+      item: solution("ord-skip", "ins-skipped"),
+    },
+    {
+      assessment: "ord-cancel",
+      state: "CANCELLED",
+      created: 170,
+      item: solution("ord-cancel", "ins-cancelled"),
+    },
+    {
+      assessment: "ord-refuse",
+      state: "REFUSED",
+      created: 180,
+      item: solution("ord-refuse", "ins-refused"),
+    },
+  ];
+  for (const o of orders) {
+    db.run("INSERT OR REPLACE INTO loop_orders VALUES(?,?,?,?,?,?)", [
+      repo,
+      "w",
+      o.assessment,
+      JSON.stringify(o.item),
+      o.created,
+      o.state,
+    ]);
+  }
+
+  const snap = loops["snapshot"]();
+  const proj = snap.projects[0];
+
+  // Solutions filtered by reserved assessment ID (sol-by-id) and reserved insight (ins-shared),
+  // while SKIPPED/CANCELLED/REFUSED do not block solutions.
+  expect(proj.solutions.map((s) => s.id)).toEqual([
+    "sol-free",
+    "sol-skipped-ok",
+    "sol-cancelled-ok",
+    "sol-refused-ok",
+  ]);
+  // Waiting filtered by reserved insight (ins-wait-reserved), not by SKIPPED (ins-skipped).
+  expect(proj.waiting.map((w) => w.id)).toEqual(["ins-wait-free", "ins-skipped"]);
+  // Pending ordered by created ascending.
+  expect(snap.pending.map((o) => o.item.id)).toEqual(["pend-1", "pend-2"]);
+  // Automatic labels attached to board tasks.
+  expect(proj.tasks.find((t) => t.assessment === "acc-matched")?.automatic).toBe("Auto active");
+  expect(proj.tasks.find((t) => t.assessment === "seen-auto")?.automatic).toBe("Auto done");
+  // Matched ACCEPTED is not duplicated; unmatched ACCEPTED, UNKNOWN, PENDING, SKIPPED, CANCELLED, REFUSED appear.
+  const localIds = proj.tasks.filter((t) => t.id.startsWith("key-")).map((t) => t.id);
+  expect(localIds).toEqual([
+    "key-pend-1",
+    "key-acc-unmatched",
+    "key-unk-1",
+    "key-ord-skip",
+    "key-ord-cancel",
+    "key-ord-refuse",
+    "key-pend-2",
+  ]);
+  // active: acc-matched (ACTIVE board task) + acc-unmatched (ACCEPTED) + unk-1 (UNKNOWN) = 3
+  expect(snap.active).toBe(3);
+});
+
+test("Loops.runChange() skips snapshot() on settings/cancel, runs snapshot() outside BEGIN IMMEDIATE, and detects concurrent staleness", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "loops-lock-"));
+  const dbPath = join(dir, "queue.sqlite");
+  const db1 = new Database(dbPath);
+  const db2 = new Database(dbPath);
+  try {
+    db1.run("PRAGMA journal_mode=WAL");
+    const metrics = new Metrics(db1);
+    const now = Date.now();
+    metrics.recordSync(repo, "ok", new Date(now).toISOString());
+    db1.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date(now).toISOString()]);
+
+    const board: Board = {
+      workspace: "w",
+      goals: [{ id: "goal", title: "Loop" }],
+      solutions: [solution("a"), solution("b")],
+      tasks: [task("done", "CANCELLED")],
+    };
+    const loops = new Loops(
+      db1,
+      [repo],
+      {
+        read: async () => structuredClone(board),
+        check: async () => true,
+        start: async () => task("a"),
+      },
+      () => false,
+      metrics,
+    );
+    await loops.tick();
+
+    let snapshotCalls = 0;
+    let inTxDuringSnapshot: boolean[] = [];
+    let onSnapshot: (() => void) | undefined;
+    const origSnapshot = loops["snapshot"].bind(loops);
+    loops["snapshot"] = (...args) => {
+      snapshotCalls++;
+      inTxDuringSnapshot.push(db1.inTransaction);
+      const res = origSnapshot(...args);
+      onSnapshot?.();
+      return res;
+    };
+
+    // 1. settings skips snapshot() completely.
+    snapshotCalls = 0;
+    const saveRes = loops.change(
+      new URLSearchParams({
+        action: "settings",
+        revision: "0",
+        limit: "8",
+        confirm: "settings",
+      }),
+    );
+    expect(saveRes).toBe("saved");
+    expect(snapshotCalls).toBe(0);
+    expect(loops.settings()).toMatchObject({ limit: 8, revision: 1 });
+
+    // 2. start runs snapshot() outside BEGIN IMMEDIATE.
+    snapshotCalls = 0;
+    inTxDuringSnapshot = [];
+    const startRes = loops.change(
+      new URLSearchParams({
+        action: "start",
+        revision: "1",
+        pick: "key-a",
+        confirm: "1",
+      }),
+    );
+    expect(startRes).toBe("queued");
+    expect(snapshotCalls).toBe(1);
+    expect(inTxDuringSnapshot).toEqual([false]);
+
+    // 3. cancel skips snapshot() completely and cancels the PENDING order.
+    snapshotCalls = 0;
+    const cancelRes = loops.change(
+      new URLSearchParams({
+        action: "cancel",
+        revision: "1",
+        confirm: "key-a",
+      }),
+    );
+    expect(cancelRes).toBe("cancelled");
+    expect(snapshotCalls).toBe(0);
+    expect(
+      db1
+        .query<{ state: string }, [string]>("SELECT state FROM loop_orders WHERE assessment=?")
+        .get("a")?.state,
+    ).toBe("CANCELLED");
+
+    // 4. archive runs snapshot() outside BEGIN IMMEDIATE.
+    const archiveKey = loops.view().projects[0].tasks.find((t) => t.id === "t-done")!.archiveKey!;
+    snapshotCalls = 0;
+    inTxDuringSnapshot = [];
+    const archRes = loops.change(
+      new URLSearchParams({
+        action: "archive",
+        revision: "1",
+        pick: archiveKey,
+        confirm: "archive:1",
+      }),
+    );
+    expect(archRes).toBe("archived");
+    expect(snapshotCalls).toBe(1);
+    expect(inTxDuringSnapshot).toEqual([false]);
+
+    // 5. Concurrent write from a second SQLite connection (PRAGMA data_version) triggers "stale".
+    onSnapshot = () => {
+      db2.run("INSERT OR REPLACE INTO loop_orders VALUES(?,?,?,?,?,?)", [
+        repo,
+        "w",
+        "concurrent",
+        JSON.stringify(solution("concurrent")),
+        Date.now(),
+        "SEEN",
+      ]);
+    };
+    const staleByDataVersion = loops.change(
+      new URLSearchParams({
+        action: "start",
+        revision: "1",
+        pick: "key-b",
+        confirm: "1",
+      }),
+    );
+    onSnapshot = undefined;
+    expect(staleByDataVersion).toBe("stale");
+    expect(
+      db1
+        .query<{ state: string }, [string]>("SELECT state FROM loop_orders WHERE assessment=?")
+        .get("b"),
+    ).toBeNull();
+
+    // 6. Concurrent settings().revision bump between snapshot() and BEGIN IMMEDIATE triggers "stale".
+    onSnapshot = () => {
+      db2.run("UPDATE loop_settings SET data=? WHERE id=1", [
+        JSON.stringify({ limit: 9, revision: 2 }),
+      ]);
+    };
+    const staleByRevision = loops.change(
+      new URLSearchParams({
+        action: "start",
+        revision: "1",
+        pick: "key-b",
+        confirm: "1",
+      }),
+    );
+    onSnapshot = undefined;
+    expect(staleByRevision).toBe("stale");
+    expect(
+      db1
+        .query<{ state: string }, [string]>("SELECT state FROM loop_orders WHERE assessment=?")
+        .get("b"),
+    ).toBeNull();
+  } finally {
+    db2.close();
+    db1.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Loops.snapshot() and Loops.sync() stay indexed and preserve all 3,000 historical orders", async () => {
+  const { db } = new Queue();
+  const now = Date.now();
+  const day = 24 * 60 * 60 * 1000;
+  const board: Board = {
+    workspace: "w",
+    goals: [{ id: "goal", title: "Loop" }],
+    solutions: Array.from({ length: 40 }, (_, i) => solution(`sol-${i}`, `ins-sol-${i}`)),
+    waiting: Array.from({ length: 40 }, (_, i) => ({
+      id: `ins-wait-${i}`,
+      title: `W ${i}`,
+      goals: ["goal"],
+      updated: 1,
+    })),
+    tasks: Array.from({ length: 40 }, (_, i) => task(`live-task-${i}`, "COMPLETED")),
+  };
+  const loops = new Loops(
+    db,
+    [repo],
+    {
+      read: async () => structuredClone(board),
+      check: async () => true,
+      start: async () => task("x"),
+    },
+    () => false,
+  );
+  await loops.tick();
+
+  // Seed 3,000 historical orders (2,500 stale SEEN + 460 expired terminal + 40 live SEEN).
+  db.transaction(() => {
+    const stmt = db.query("INSERT OR REPLACE INTO loop_orders VALUES(?,?,?,?,?,?)");
+    for (let i = 0; i < 2500; i++) {
+      stmt.run(
+        repo,
+        "w",
+        `stale-seen-${i}`,
+        JSON.stringify(solution(`stale-seen-${i}`, `ins-stale-${i}`)),
+        now - (60 + (i % 30)) * day,
+        "SEEN",
+      );
+    }
+    for (let i = 0; i < 460; i++) {
+      const state = i % 3 === 0 ? "SKIPPED" : i % 3 === 1 ? "CANCELLED" : "REFUSED";
+      stmt.run(
+        repo,
+        "w",
+        `expired-${i}`,
+        JSON.stringify(solution(`expired-${i}`, `ins-exp-${i}`)),
+        now - 45 * day,
+        state,
+      );
+    }
+    for (let i = 0; i < 40; i++) {
+      stmt.run(
+        repo,
+        "w",
+        `live-task-${i}`,
+        JSON.stringify({ ...solution(`live-task-${i}`, `ins-live-${i}`), automatic: "Auto" }),
+        now - i * 1000,
+        "SEEN",
+      );
+    }
+  })();
+
+  let allOrdersCalls = 0;
+  const origAllOrders = loops["allOrders"].bind(loops);
+  loops["allOrders"] = (...args) => {
+    allOrdersCalls++;
+    return origAllOrders(...args);
+  };
+
+  const unseenRowCounts: number[] = [];
+  const origUnseenOrders = loops["unseenOrders"].bind(loops);
+  loops["unseenOrders"] = (...args) => {
+    const rows = origUnseenOrders(...args);
+    unseenRowCounts.push(rows.length);
+    return rows;
+  };
+
+  // With 3,000 historical orders present, SQLite still uses the targeted indexes without temp B-trees.
+  const explain = (sql: string) =>
+    db
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all()
+      .map((r) => r.detail)
+      .join(" ");
+  const createdPlan = explain("SELECT * FROM loop_orders ORDER BY created, rowid");
+  expect(createdPlan).toContain("idx_loop_orders_created");
+  expect(createdPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+  const unseenPlan = explain(
+    "SELECT * FROM loop_orders WHERE repo='nihongo-renshuu' AND workspace='w' AND state != 'SEEN' ORDER BY created, rowid",
+  );
+  expect(unseenPlan).toContain("idx_loop_orders_unseen");
+  expect(unseenPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+
+  // With all 3,000 rows retained, snapshot() reads loop_orders once via idx_loop_orders_created
+  // and computes filtered views and automatic labels in a single pass.
+  const snapBefore = loops["snapshot"]();
+  expect(allOrdersCalls).toBe(1);
+  expect(snapBefore.projects[0].solutions).toHaveLength(40);
+  expect(snapBefore.projects[0].waiting).toHaveLength(40);
+  expect(snapBefore.projects[0].tasks).toHaveLength(500);
+  expect(
+    snapBefore.projects[0].tasks.filter((t) => t.id.startsWith("t-") && t.automatic === "Auto"),
+  ).toHaveLength(40);
+  expect(snapBefore.pending).toHaveLength(0);
+  expect(snapBefore.active).toBe(0);
+
+  // Sync scans only the 460 non-SEEN rows (skipping all 2,540 SEEN rows), performs zero writes in
+  // steady state, and preserves all 3,000 rows without deleting SEEN or expired terminal orders.
+  const changesBeforeSync = db
+    .query<{ changes: number }, []>("SELECT total_changes() AS changes")
+    .get()!.changes;
+  await loops["sync"](repo);
+  const changesAfterSync = db
+    .query<{ changes: number }, []>("SELECT total_changes() AS changes")
+    .get()!.changes;
+  expect(unseenRowCounts).toEqual([460]);
+  expect(changesAfterSync).toBe(changesBeforeSync);
+  const remaining = db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM loop_orders").get()!.c;
+  expect(remaining).toBe(3000);
+
+  // Steady-state snapshot() after sync() remains single-query and produces identical counts.
+  allOrdersCalls = 0;
+  const snapAfter = loops["snapshot"]();
+  expect(allOrdersCalls).toBe(1);
+  expect(snapAfter.projects[0].solutions).toHaveLength(40);
+  expect(snapAfter.projects[0].waiting).toHaveLength(40);
+  expect(snapAfter.projects[0].tasks).toHaveLength(500);
+  expect(snapAfter.pending).toHaveLength(0);
+  expect(snapAfter.active).toBe(0);
 });
 
 test("a stale Stitch alternative prevents a paid consultation, including escalation", async () => {
