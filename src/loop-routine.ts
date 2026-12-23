@@ -29,7 +29,7 @@ export function usesReviewRoutine(repo: string, env: Env) {
 
 // Keep credentials scoped to the configured repository. A partially configured
 // routine must never cause an implicit switch to key-billed inference.
-function credentials(repo: string, env: Env) {
+export function routineCredentials(repo: string, env: Env) {
   const prefix = prefixFor(repo, env);
   const id = env[prefix + "ID"];
   const token = env[prefix + "TOKEN"]?.trim();
@@ -42,6 +42,15 @@ function credentials(repo: string, env: Env) {
   )
     throw Error("Invalid Loop routine configuration");
   return { id, token };
+}
+
+export function selectionReady(repo: string, env: Env) {
+  try {
+    routineCredentials(repo, env);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 type Review = {
@@ -68,7 +77,7 @@ export async function routineReview(
   request: typeof fetch,
   { repo, item, base, purpose, evidence, legacyEvidence, context, proof }: Review,
 ) {
-  const config = credentials(repo, env);
+  const config = routineCredentials(repo, env);
   const subject = repo + "/" + item.pr;
   let revision = fingerprint(purpose, base, item.head_sha, evidence);
   const kind = "routine-" + purpose;

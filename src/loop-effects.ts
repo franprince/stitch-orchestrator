@@ -62,7 +62,7 @@ export class LoopEffects {
 
   // Count unconfirmed claims as occupied. Read and reserve under the same
   // SQLite write lock, including while a previous worker is draining.
-  private reviewDelay(repo: string, subject: string, now: number) {
+  routineDelay(repo: string, subject: string, now: number, selection = false) {
     const counts = this.db
       .query<
         { total: number; local: number; busy: number; active: number },
@@ -76,7 +76,7 @@ export class LoopEffects {
           AND (state='unknown' OR
           (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL)) running
         FROM loop_effects e
-        WHERE kind IN ('routine-review','routine-scope','routine-opinion')
+        WHERE kind IN ('routine-review','routine-scope','routine-opinion','routine-selection')
           AND state IN ('sent','unknown') AND created>?3
       ) SELECT count(*) total,count(*) FILTER (WHERE repo=?1) local,
         count(*) FILTER (WHERE running) busy,
@@ -86,7 +86,7 @@ export class LoopEffects {
     // Claude enforces these hourly trigger limits across all clients.
     if (counts.total >= 100 || counts.local >= 30)
       return "Se espera la renovación del cupo horario de rutinas de Claude.";
-    if (counts.busy >= reviewSlots.worker || counts.active >= reviewSlots.project)
+    if (!selection && (counts.busy >= reviewSlots.worker || counts.active >= reviewSlots.project))
       return "Se espera un turno de revisión con Claude.";
   }
 
@@ -131,10 +131,10 @@ export class LoopEffects {
         [id, repo, kind, subject, now, prior?.created ?? -1],
       );
     const claimed =
-      kind === "routine-review"
+      kind === "routine-review" || kind === "routine-selection"
         ? this.db
             .transaction(() => {
-              const note = this.reviewDelay(repo, subject, now);
+              const note = this.routineDelay(repo, subject, now, kind === "routine-selection");
               return note ? { note } : claim();
             })
             .immediate()

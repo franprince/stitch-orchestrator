@@ -1,9 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import type { API } from "./github";
 import type { LoopAdvice } from "./loop-advisor";
 import { type Board, type LoopTask, type Solution, terminal } from "./loop-api";
 import { loopBudget } from "./loop-budget";
 import type { CycleConfig } from "./loop-cycle";
+import { fingerprint, LoopEffects } from "./loop-effects";
 import {
   escalationModel,
   hasAstra,
@@ -12,7 +14,17 @@ import {
   modelFailure,
   preferFable,
 } from "./loop-model";
+import { selectionReady, usesReviewRoutine } from "./loop-routine";
+import {
+  type Decision,
+  parseDecision,
+  type Selection,
+  selectionPlan,
+  selectWithRoutine,
+} from "./loop-selection";
+
 export type LoopAutomation = {
+  selectionClient?: (repo: string) => API;
   cycle?: CycleConfig;
   repos: readonly string[];
   ready?: (repo: string) => boolean;
@@ -21,8 +33,8 @@ export type LoopAutomation = {
 };
 
 type Option = Solution & { advice: LoopAdvice };
-type Decision = { action: "start" | "discard" | "defer"; choice: number; reason: string };
 type Question = {
+  routine?: Selection;
   key: string;
   input: string;
   evidence: string;
@@ -69,31 +81,6 @@ const schema = {
   required: ["action", "choice", "reason"],
   additionalProperties: false,
 };
-
-function parseDecision(value: unknown, count: number): Decision {
-  if (
-    !value ||
-    typeof value !== "object" ||
-    !("action" in value) ||
-    !("choice" in value) ||
-    !("reason" in value)
-  )
-    throw Error("Invalid Loop decision");
-  // Old workers stored a single, final "manual" vote for this version.
-  const action = value.action === "manual" ? "defer" : value.action;
-  if (
-    Object.keys(value).length !== 3 ||
-    (action !== "start" && action !== "discard" && action !== "defer") ||
-    typeof value.choice !== "number" ||
-    !Number.isSafeInteger(value.choice) ||
-    (value.action === "start" ? value.choice < 1 || value.choice > count : value.choice !== 0) ||
-    typeof value.reason !== "string" ||
-    !value.reason.trim() ||
-    value.reason.length > 500
-  )
-    throw Error("Invalid Loop decision");
-  return { action, choice: value.choice, reason: value.reason.trim() };
-}
 
 function question(
   key: string,
@@ -143,11 +130,13 @@ function question(
 
 export class LoopDecisions {
   private active = new Set<string>();
+  private effects: LoopEffects;
   private retryCooldownStmt;
   constructor(
     private db: Database,
     private config: LoopAutomation,
   ) {
+    this.effects = new LoopEffects(db);
     db.run(`
       CREATE TABLE IF NOT EXISTS loop_decisions (
         key TEXT PRIMARY KEY, repo TEXT NOT NULL, created INTEGER NOT NULL, evidence TEXT NOT NULL, result TEXT
@@ -180,6 +169,14 @@ export class LoopDecisions {
   retryCooldownKey(now = Date.now()): string {
     const row = this.retryCooldownStmt.get(now - 5 * 60_000);
     return row?.count ? `${row.count}:${row.earliest ?? 0}` : "0";
+  }
+
+  private get routineEnv() {
+    return this.config.cycle?.env ?? this.config.env ?? {};
+  }
+
+  subscription(repo: string) {
+    return usesReviewRoutine(repo, this.routineEnv);
   }
 
   available(repo: string) {
@@ -293,6 +290,7 @@ export class LoopDecisions {
       { result: string | null; evidence: string; created: number },
       [string]
     >("SELECT result,evidence,created FROM loop_decisions WHERE key=?");
+    const subscription = this.subscription(repo);
     const first = read.get(key);
     const strong = read.get("strong:" + key);
     const retryKey = "retry:strong:" + key;
@@ -314,7 +312,7 @@ export class LoopDecisions {
     // separate provider on a later poll, with a separate budget reservation.
     const fallback =
       rateLimited && !strong && fable && !loopBudget(this.db).cooling("Anthropic", fable, now);
-    if (rateLimited && !fallback && now - row.created < 300000)
+    if (!subscription && rateLimited && !fallback && now - row.created < 300000)
       return wait("El modelo limitó los pedidos. Se reintentará en cinco minutos.");
     // Old completed escalations stored only {error:true}. A NULL receipt
     // always means delivery is unknown. New attempts distinguish a rejected
@@ -333,10 +331,13 @@ export class LoopDecisions {
           "http_422",
           "http_429",
         ].includes(recorded.failure));
-    if (retry && now - strong.created < 5 * 60_000)
+    if (!subscription && retry && now - strong.created < 5 * 60_000)
       return wait("Segunda opinión fallida. Se reintentará tras cinco minutos.");
     if (
-      (recorded?.error && !retry && !rateLimited) ||
+      (recorded?.error &&
+        !retry &&
+        !rateLimited &&
+        !(subscription && /^http_(400|401|403|404|413|422|429)$/.test(recorded.failure))) ||
       (recorded?.action === "manual" &&
         recorded.reason === "No se pudo confirmar la decisión. Revisá la sugerencia.")
     )
@@ -363,6 +364,38 @@ export class LoopDecisions {
       return wait("La opción coincide con trabajo existente.");
     const review = viable.length ? viable : ranked;
     const q = question(key, repo, board, tasks, review);
+    // An existing, final decision for the same alternatives needs no new session.
+    const cached =
+      recorded && !recorded.error && row?.evidence === q.evidence
+        ? parseDecision(recorded.decision ?? recorded, review.length)
+        : undefined;
+    const apply = (result: Decision, label: string): Plan => {
+      const reason = label + " · " + result.reason;
+      if (result.action === "start" && !viable.length)
+        return wait("La opción coincide con trabajo existente.");
+      if (result.action === "start")
+        return { options, action: "start", item: review[result.choice - 1], reason };
+      if (result.action === "discard") return discard(reason);
+      return wait(reason);
+    };
+    if (cached && cached.action !== "defer") return apply(cached, recorded.label ?? "Astra");
+    if (subscription) {
+      if (!selectionReady(repo, this.routineEnv))
+        return wait("Configuración de la rutina de Claude incompleta.");
+      // Bind the decision to all alternatives (including excluded duplicates),
+      // insight versions and goals, even when their display text is unchanged.
+      const revision = fingerprint(
+        q.evidence,
+        options.map((o) => [o.key, o.advice]),
+        options[0].insights.map((id) => board.etags?.get(id)),
+        options[0].goals.map((id) => board.goals.find((g) => g.id === id)?.updated),
+      );
+      const state = selectionPlan(this.effects, repo, key, revision, q.input, now);
+      if ("decision" in state) return apply(state.decision, "Claude · rutina");
+      if (!("selection" in state)) return wait(state.reason);
+      q.routine = state.selection;
+      return { options, action: "ask", question: q, reason: state.reason };
+    }
     if (rateLimited) {
       if (!this.available(repo) || q.input.length > 32000)
         return wait("Sin modelo disponible o contexto demasiado extenso.");
@@ -388,15 +421,8 @@ export class LoopDecisions {
       q.strong = true;
       return { options, action: "ask", question: q, reason: "Pendiente de " + this.label(q) };
     }
-    if (recorded && row?.evidence === q.evidence) {
-      const result = parseDecision(recorded.decision ?? recorded, review.length);
-      const reason = (recorded.label ?? "Astra") + " · " + result.reason;
-      if (result.action === "start" && !viable.length)
-        return wait("La opción coincide con trabajo existente.");
-      if (result.action === "start")
-        return { options, action: "start", item: review[result.choice - 1], reason };
-      if (result.action === "discard") return discard(reason);
-      if (strong) return wait(reason);
+    if (cached) {
+      if (strong) return apply(cached, recorded.label ?? "Astra");
       q.doubt = true;
     }
     if (strong) return wait("Cambió el contexto tras la segunda evaluación.");
@@ -464,7 +490,22 @@ export class LoopDecisions {
       .immediate();
   }
 
-  async ask(repo: string, q: Question) {
+  async ask(repo: string, q: Question, current: () => boolean) {
+    if (q.routine) {
+      await selectWithRoutine(
+        this.effects,
+        repo,
+        { key: q.key, routine: q.routine, input: q.input, count: q.options.length },
+        {
+          env: this.routineEnv,
+          request: this.config.cycle?.request ?? this.config.request ?? fetch,
+          client: this.config.selectionClient,
+        },
+        current,
+      );
+      return;
+    }
+    if (this.subscription(repo)) return;
     if (!loopBudget(this.db).canSelect()) return;
     if (
       !this.db.run(
