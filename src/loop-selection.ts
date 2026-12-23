@@ -74,8 +74,8 @@ export function selectionPlan(
     /<\/?routine-fire-payload/i.test(input)
   )
     return { reason: "Contexto sensible o demasiado extenso para la rutina de Claude." };
-  const note = effects.routineDelay(repo, key, now, true);
-  if (note) return { reason: note };
+  const wait = effects.routineDelay(repo, key, now, true);
+  if (wait) return { reason: wait.note };
   return { selection: { revision, poll: false }, reason: "Pendiente de la rutina de Claude." };
 }
 
