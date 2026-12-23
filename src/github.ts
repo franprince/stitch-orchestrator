@@ -479,3 +479,36 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
   };
   return scoped;
 }
+
+// A registered project may have no general batch writer. Restrict this
+// capability to dependency maintenance and never accept model-provided text.
+export function dependencyAPI(repo: string, request = fetch): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, request);
+  return (path, method = "GET", body) => {
+    if (
+      method === "GET" &&
+      !body &&
+      /^(pulls[/?]|branches\/develop$|actions\/|compare\/|contents\/)/.test(path) &&
+      !path.includes("/../")
+    )
+      return api(path);
+    const value = body as Record<string, unknown> | undefined;
+    const sha = value?.sha ?? value?.expected_head_sha;
+    if (method === "PUT" && typeof sha === "string" && /^[a-f0-9]{40}$/.test(sha)) {
+      if (/^pulls\/[1-9]\d*\/merge$/.test(path) && value?.sha === sha)
+        return api(path, method, { sha, merge_method: "merge" });
+      if (/^pulls\/[1-9]\d*\/update-branch$/.test(path) && value?.expected_head_sha === sha)
+        return api(path, method, { expected_head_sha: sha });
+    }
+    if (method === "PATCH" && /^pulls\/[1-9]\d*$/.test(path) && value?.state === "closed")
+      return api(path, method, { state: "closed" });
+    if (
+      method === "POST" &&
+      /^issues\/[1-9]\d*\/comments$/.test(path) &&
+      (value?.body === "@dependabot rebase" || value?.body === "@dependabot recreate")
+    )
+      return api(path, method, { body: value.body });
+    throw Error("Invalid dependency operation");
+  };
+}
