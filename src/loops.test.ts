@@ -3107,3 +3107,146 @@ test("a selection HTTP 429 cools down across restart, then rechecks and counts b
   expect(s.started).toEqual(["a"]);
   expect(next.capacity().credit).toMatchObject({ used: 2, remaining: 46, errors: 1 });
 });
+
+test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chunks instead of O(N) queries", async () => {
+  const { db } = new Queue();
+  const repo = "nihongo-renshuu";
+  const metrics = new Metrics(db);
+  const now = new Date().toISOString();
+  db.run("INSERT INTO fetched VALUES(?,?)", [repo, now]);
+
+  const totalPRs = 600;
+  const openCount = 50;
+  const tasks: LoopTask[] = [];
+  db.transaction(() => {
+    for (let num = 1; num <= totalPRs; num++) {
+      const state = num <= openCount ? "OPEN" : "MERGED";
+      db.run("INSERT INTO metrics VALUES(?,?,?)", [
+        repo,
+        num,
+        JSON.stringify({
+          repo,
+          num,
+          sha: String(num).padStart(40, "0"),
+          base: "develop",
+          state,
+          draft: false,
+          conflict: false,
+          rejected: false,
+          reviewed: false,
+          updated: "2026-12-18T00:00:00Z",
+        }),
+      ]);
+      tasks.push({
+        id: `t-${num}`,
+        title: `Task ${num}`,
+        goals: ["g"],
+        insights: ["i"],
+        updated: 1,
+        state: "COMPLETED",
+        pr: num,
+      });
+    }
+  })();
+
+  const google = {
+    read: async () => ({ workspace: "w", goals: [], solutions: [], tasks }),
+    check: async () => false,
+    start: async () => {
+      throw Error("unexpected");
+    },
+    readGoal: async () => {
+      throw Error("unexpected");
+    },
+    generation: async () => {
+      throw Error("unexpected");
+    },
+    generate: async () => {
+      throw Error("unexpected");
+    },
+    assess: async () => {
+      throw Error("unexpected");
+    },
+    insight: async () => {
+      throw Error("unexpected");
+    },
+    resolve: async () => {
+      throw Error("unexpected");
+    },
+    dismiss: async () => {
+      throw Error("unexpected");
+    },
+    readTask: async () => {
+      throw Error("unexpected");
+    },
+    message: async () => {
+      throw Error("unexpected");
+    },
+    archiveTask: async () => {
+      throw Error("unexpected");
+    },
+    workspaceBranch: async () => "develop",
+  };
+
+  const loops = new Loops(
+    db,
+    [repo],
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos: [repo],
+      cycle: {
+        google,
+        env: {},
+        batches: [repo],
+        client: () => async () => {
+          throw Error("No GitHub response");
+        },
+      },
+    },
+  );
+  await loops.tick();
+
+  let metricsQueries = 0;
+  const wrapped = new WeakSet<object>();
+  const origQuery = db.query.bind(db);
+  db.query = ((sql: string) => {
+    const stmt = origQuery(sql);
+    if (sql.includes("FROM metrics") && !wrapped.has(stmt)) {
+      wrapped.add(stmt);
+      const origGet = stmt.get.bind(stmt);
+      const origAll = stmt.all.bind(stmt);
+      stmt.get = ((...args: unknown[]) => {
+        metricsQueries++;
+        return origGet(...(args as []));
+      }) as typeof stmt.get;
+      stmt.all = ((...args: unknown[]) => {
+        metricsQueries++;
+        return origAll(...(args as []));
+      }) as typeof stmt.all;
+    }
+    return stmt;
+  }) as typeof db.query;
+
+  try {
+    // Loops.view(): ceil(600/500) = 2 queries for loopPRStates + ceil(50/500) = 1 query for loopPRRows = 3.
+    metricsQueries = 0;
+    const view = loops.view();
+    expect(metricsQueries).toBe(3);
+    expect(view.projects[0].tasks.filter((t) => t.readyForReview)).toHaveLength(openCount);
+    expect(view.projects[0].tasks.filter((t) => Boolean(t.archiveKey))).toHaveLength(
+      totalPRs - openCount,
+    );
+
+    // Loops.automaticPRs(): ceil(600/500) = 2 queries for loopPRRows.
+    metricsQueries = 0;
+    const auto = loops.automaticPRs(repo);
+    expect(metricsQueries).toBe(2);
+    expect(auto.size).toBe(0);
+  } finally {
+    db.query = origQuery;
+  }
+});
