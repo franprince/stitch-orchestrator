@@ -1749,9 +1749,9 @@ function restoreDetailFocus() {
 function openHelp() {
   const help = $("help");
   if (!help.open) help.showModal();
+  help.scrollTop = 0;
   const body = help.querySelector?.(".dialog-body");
   if (body) body.scrollTop = 0;
-  else help.scrollTop = 0;
   const guide = $("guide");
   guide.tabIndex = -1;
   guide.focus({ preventScroll: true });
@@ -1811,6 +1811,7 @@ function showDetail(title, ...content) {
     detailContent.replaceChildren(body, ...footerItems);
   }
   if (!detail.open) detail.showModal();
+  detail.scrollTop = 0;
   const scroller = detailContent.querySelector?.(".dialog-body");
   if (scroller) scroller.scrollTop = 0;
   else detailContent.scrollTop = 0;
@@ -4550,8 +4551,10 @@ $("new").onclick = () => {
   if ($("target")) $("target").disabled = false;
   releaseMutation?.setIdle();
   confirmRepo();
-  $("modal").showModal();
-  const modalBody = $("modal").querySelector?.(".dialog-body");
+  const modal = $("modal");
+  modal.showModal();
+  modal.scrollTop = 0;
+  const modalBody = modal.querySelector?.(".dialog-body");
   if (modalBody) modalBody.scrollTop = 0;
   $("target").focus({ preventScroll: true });
 };

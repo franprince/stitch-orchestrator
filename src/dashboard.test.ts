@@ -2679,6 +2679,8 @@ function createPanelHarness(
       mode,
       showStatus,
       healthDetail,
+      openHelp,
+      showDetail,
       confirmMerge,
       confirmReview,
       resolutionDialog,
@@ -15402,7 +15404,7 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
   });
 });
 
-test("conflictDialog preview resets .dialog-body scrollTop to 0 and keeps .dialog-actions inside .resolution-panel", async () => {
+test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0 and keeps .dialog-actions inside .resolution-panel", async () => {
   type FakeNode = {
     tagName: string;
     className: string;
@@ -15612,7 +15614,7 @@ test("conflictDialog preview resets .dialog-body scrollTop to 0 and keeps .dialo
 
   conflictDialog(pr);
 
-  // Simulate user having scrolled down in .dialog-body (and stale scrollTop on #detail) before preview loads.
+  // Simulate user having scrolled down in .dialog-body and #detail (e.g. max-height: 560px whole-dialog scroll) before preview loads.
   dialogBody.scrollTop = 420;
   detail.scrollTop = 180;
 
@@ -15627,7 +15629,7 @@ test("conflictDialog preview resets .dialog-body scrollTop to 0 and keeps .dialo
   await generateBtn!.onclick?.();
 
   expect(dialogBody.scrollTop).toBe(0);
-  expect(detail.scrollTop).toBe(180);
+  expect(detail.scrollTop).toBe(0);
   const actions = walk(dialogBody).find((n) => n.className.includes("dialog-actions"));
   expect(actions).toBeTruthy();
   expect(actions?.closest(".resolution-panel")).not.toBeNull();
@@ -15636,4 +15638,93 @@ test("conflictDialog preview resets .dialog-body scrollTop to 0 and keeps .dialo
     .map((n) => textOf(n));
   expect(actionButtons).toContain("Descartar propuesta");
   expect(actionButtons).toContain("Aplicar al PR");
+});
+
+test("openHelp, showDetail, and manual release #modal reset scrollTop on both <dialog> and .dialog-body", () => {
+  const { api, document } = createPanelHarness(sampleSnapshot());
+
+  const makeDialogBody = (owner: any) => {
+    const body = {
+      tagName: "DIV",
+      className: "dialog-body",
+      scrollTop: 0,
+      children: [] as any[],
+      append(...items: any[]) {
+        this.children.push(...items);
+      },
+      replaceChildren(...items: any[]) {
+        this.children = [...items];
+      },
+    };
+    owner.querySelector = (sel: string) => (sel === ".dialog-body" ? body : null);
+    return body;
+  };
+
+  // 1. openHelp resets both #help and #help .dialog-body
+  const helpDialog = document.getElementById("help");
+  const helpBody = makeDialogBody(helpDialog);
+  helpDialog.scrollTop = 240;
+  helpBody.scrollTop = 360;
+  api.openHelp();
+  expect(helpDialog.open).toBeTrue();
+  expect(helpDialog.scrollTop).toBe(0);
+  expect(helpBody.scrollTop).toBe(0);
+
+  // 2. showDetail resets both #detail and .dialog-body on initial open and when switching views while open
+  const detailDialog = document.getElementById("detail");
+  const detailContent = document.getElementById("detail-content");
+  detailContent.querySelector = (sel: string) => {
+    if (sel !== ".dialog-body") return null;
+    const findBody = (node: any): any => {
+      if (!node || typeof node !== "object") return null;
+      if (typeof node.className === "string" && node.className.split(/\s+/).includes("dialog-body"))
+        return node;
+      for (const child of node.children ?? []) {
+        const hit = findBody(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    for (const child of detailContent.children ?? []) {
+      const hit = findBody(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  detailDialog.scrollTop = 190;
+  api.showDetail("Primera vista", { tagName: "P", className: "", textContent: "Contenido 1" });
+  expect(detailDialog.open).toBeTrue();
+  expect(detailDialog.scrollTop).toBe(0);
+  const firstBody = detailContent.querySelector(".dialog-body");
+  expect(firstBody).toBeTruthy();
+  expect(firstBody.scrollTop).toBe(0);
+
+  // Simulate scrolling both #detail (short viewport) and a reused self-shelled .dialog-body before switching views
+  detailDialog.scrollTop = 275;
+  firstBody.scrollTop = 310;
+  const selfShelledBody = {
+    tagName: "DIV",
+    className: "dialog-body",
+    scrollTop: 415,
+    children: [] as any[],
+  };
+  const selfShelledPanel = {
+    tagName: "DIV",
+    className: "selector-panel",
+    children: [selfShelledBody],
+  };
+  api.showDetail("Selector de modelos", selfShelledPanel);
+  expect(detailDialog.scrollTop).toBe(0);
+  expect(selfShelledBody.scrollTop).toBe(0);
+
+  // 3. Opening manual release #modal resets both #modal and #modal .dialog-body
+  const modalDialog = document.getElementById("modal");
+  const modalBody = makeDialogBody(modalDialog);
+  modalDialog.scrollTop = 165;
+  modalBody.scrollTop = 290;
+  document.getElementById("new").onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalDialog.scrollTop).toBe(0);
+  expect(modalBody.scrollTop).toBe(0);
 });
