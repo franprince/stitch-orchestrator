@@ -74,6 +74,9 @@ export class LoopCycle {
     const entry = this.holds.get(repo + "/" + id);
     return entry?.sha === sha ? entry.reason : undefined;
   }
+  codexState(repo: string, pr: number, sha: string) {
+    return this.effects.codexState(repo, pr, sha);
+  }
   reviewing(repo: string, id: string, sha: string) {
     return this.pending.get(repo)?.get(id) === sha;
   }

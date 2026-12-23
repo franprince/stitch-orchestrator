@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
 import { inspectSource } from "./candidate";
+import { claimCodex, completeCodex } from "./codex-queue";
 import { type API, selectionAPI } from "./github";
 import {
   type Board,
@@ -17,7 +18,9 @@ import { fingerprint, LoopEffects } from "./loop-effects";
 import { routineReview } from "./loop-routine";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
+import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
+import { fromGitHub } from "./review-patch";
 import type { Batch } from "./worker";
 
 const repo = "sample-app",
@@ -1630,4 +1633,188 @@ test("Stitch can request alternatives and refresh drained goals using a routine 
   await s.boot().tick();
   expect(s.events).toEqual(["assess i", "generate g"]);
   expect(s.loops.capacity().credit.used).toBe(0);
+});
+
+function overflowFixture(status = 429) {
+  const s = reviewFixture();
+  s.cycle.request = (async (url: string) => {
+    s.events.push(url);
+    if (status === 0) throw Error("lost reply");
+    return new Response("", { status });
+  }) as typeof fetch;
+  const take = () => claimCodex(s.db, s.cycle.env!, () => s.api);
+  return { ...s, take };
+}
+const approval = JSON.stringify({ verdict: "approve", path: "", reason: "Cambio verificado." });
+
+test("a Claude 429 transfers exactly once across PCs and restarts, pins the verdict and keeps CI", async () => {
+  const s = overflowFixture();
+  await s.loops.tick();
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+  const jobs = (await Promise.all([s.take(), s.take()])).filter((x) => x !== null);
+  expect(jobs).toHaveLength(1);
+  const job = jobs[0];
+  expect(job.change).toMatchObject({ repo, pr: 8, head_sha: head, base_sha: base });
+  expect(job.context?.title).toBe(s.task.title);
+  expect(JSON.stringify(job)).not.toContain("token");
+  expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-running");
+  expect(new LoopEffects(s.db).recentReviews(repo)).toEqual([]);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  expect(s.pr.merged).toBeFalse();
+  expect(completeCodex(s.db, { ...job, claim: "f".repeat(32), review: approval })).toBeFalse();
+  expect(completeCodex(s.db, { ...job, review: approval })).toBeTrue();
+  expect(completeCodex(s.db, { ...job, review: approval })).toBeTrue();
+  expect(
+    completeCodex(s.db, { ...job, review: approval.replace("approve", "obsolete") }),
+  ).toBeFalse();
+  s.control.ci = true;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+  s.control.ci = false;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+  expect(s.events).toHaveLength(2);
+  expect(s.loops.capacity().credit.used).toBe(0);
+  expect(await s.take()).toBeNull();
+});
+
+test("ordinary concurrency, accepted sessions, credentials and ambiguous sends do not offer a duplicate", async () => {
+  for (const status of [0, 200, 401, 403, 404, 500]) {
+    const s = overflowFixture(status);
+    await s.loops.tick();
+    expect(await s.take()).toBeNull();
+    expect(s.events).toHaveLength(1);
+  }
+  const s = reviewFixture();
+  await s.loops.tick();
+  for (let i = 0; i < 4; i++)
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,'routine-review',?,?,1,'unknown',NULL)", [
+      "busy" + i,
+      repo,
+      "busy" + i,
+      Date.now(),
+    ]);
+  s.pr.base.sha = "e".repeat(40);
+  await s.boot().tick();
+  expect(await claimCodex(s.db, s.cycle.env!, () => s.api)).toBeNull();
+  expect(s.events).toHaveLength(1);
+});
+
+test("hourly exhaustion offers Codex without sending to Claude and unclaimed offers can return to Claude", async () => {
+  for (const local of [true, false]) {
+    const s = reviewFixture();
+    for (let i = 0; i < (local ? 30 : 100); i++)
+      s.db.run("INSERT INTO loop_effects VALUES(?,?,'routine-selection',?,?,1,'sent','{}')", [
+        "full" + i,
+        local ? repo : "other",
+        "full" + i,
+        Date.now(),
+      ]);
+    await s.loops.tick();
+    expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-queued");
+    expect(s.events).toEqual([]);
+    if (local) expect(await claimCodex(s.db, s.cycle.env!, () => s.api)).toBeTruthy();
+    s.db.run("UPDATE loop_effects SET created=created-3601000");
+    await s.boot().tick();
+    expect(s.events).toHaveLength(local ? 0 : 1);
+    expect(await claimCodex(s.db, s.cycle.env!, () => s.api)).toBeNull();
+  }
+});
+
+test("Codex claims respect pauses, current PR, exact patch, current task and configured subscription", async () => {
+  const s = overflowFixture();
+  await s.loops.tick();
+  expect(await claimCodex(s.db, {}, () => s.api)).toBeNull();
+  s.db.run("INSERT INTO pauses VALUES(?,?,NULL)", [repo, Date.now()]);
+  expect(await s.take()).toBeNull();
+  s.db.run("UPDATE pauses SET ended=1");
+  s.pr.draft = true;
+  expect(await s.take()).toBeNull();
+  s.pr.draft = false;
+  s.pr.base.sha = "e".repeat(40);
+  expect(await s.take()).toBeNull();
+  s.pr.base.sha = base;
+  const [file] = await s.api("pulls/8/files?per_page=100");
+  const patch = file.patch;
+  file.patch = patch + "1";
+  expect(await s.take()).toBeNull();
+  file.patch = patch;
+  s.task.assessment = "another";
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
+  const job = await s.take();
+  expect(job).toBeTruthy();
+  expect(await s.take()).toBeNull();
+  s.pr.head.sha = "c".repeat(40);
+  s.sync();
+  expect(completeCodex(s.db, { ...job!, review: approval })).toBeTrue();
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+});
+
+test("malformed, unsafe and missing replies never release a Codex reservation", async () => {
+  for (const review of [
+    null,
+    "bad",
+    approval.replace("verificado", "https://x"),
+    JSON.stringify({ verdict: "repair", path: "bad.ts", reason: "Cambiá esto." }),
+  ]) {
+    const s = overflowFixture();
+    await s.loops.tick();
+    const job = (await s.take())!;
+    expect(completeCodex(s.db, { ...job, review })).toBeFalse();
+    expect(completeCodex(s.db, { ...job, review: approval })).toBeFalse();
+    expect(s.loops.pendingReview(repo, 8, head)).toBe("codex-unknown");
+    s.db.run("UPDATE loop_effects SET created=0");
+    await s.boot().tick();
+    expect(await s.take()).toBeNull();
+    expect(s.events).toHaveLength(1);
+  }
+});
+
+test("a Codex approval covers scope once but never gives an independent opinion on Codex", async () => {
+  const s = overflowFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  const job = (await s.take())!;
+  expect(completeCodex(s.db, { ...job, review: approval })).toBeTrue();
+  await s.boot().tick();
+  const item = (await inspectSource(s.api, repo, 8, head)).item!;
+  const { sha256 } = prepareReview(await fromGitHub(s.api, repo, base, item));
+  const check = (purpose: "scope" | "opinion") =>
+    routineReview(new LoopEffects(s.db), s.api, s.cycle.env!, s.cycle.request!, {
+      purpose,
+      repo,
+      item,
+      base,
+      evidence: sha256,
+    });
+  expect(await check("scope")).toMatchObject({ codex: true, vote: { verdict: "approve" } });
+  expect(s.events).toHaveLength(1);
+  expect((await check("opinion")).vote).toBeUndefined();
+  expect(await s.take()).toBeNull();
+  expect(s.events).toHaveLength(2);
+});
+
+test("a limited scope review can use Codex but cannot close a PR", async () => {
+  const s = overflowFixture();
+  const item = (await inspectSource(s.api, repo, 8, head)).item!;
+  const { sha256 } = prepareReview(await fromGitHub(s.api, repo, base, item));
+  const check = () =>
+    routineReview(new LoopEffects(s.db), s.api, s.cycle.env!, s.cycle.request!, {
+      purpose: "scope",
+      repo,
+      item,
+      base,
+      evidence: sha256,
+    });
+  await check();
+  const job = (await s.take())!;
+  expect(job.purpose).toBe("scope");
+  expect(
+    completeCodex(s.db, { ...job, review: approval.replace("approve", "obsolete") }),
+  ).toBeFalse();
+  expect((await check()).vote).toBeUndefined();
+  expect(s.events).toHaveLength(1);
 });
