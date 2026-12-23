@@ -219,12 +219,33 @@ export class Loops {
 
   // Only a verified workspace artifact can opt a PR into Loop automation.
   // Neither a branch prefix nor text in a PR is sufficient.
-  loopPRs(repo: string, now = Date.now()): { linked: Set<number>; wait?: string } | undefined {
+  loopPRs(repo: string, now = Date.now()) {
+    return this.linkedPRs(repo, now, false);
+  }
+
+  // An accepted repair changes a completed task to ACTIVE. Show its progress
+  // without changing the set eligible for integration.
+  dashboardPRs(repo: string) {
+    return this.linkedPRs(repo, Date.now(), this.routineEnabled(repo));
+  }
+
+  private linkedPRs(
+    repo: string,
+    now: number,
+    display: boolean,
+  ): { linked: Set<number>; wait?: string } | undefined {
     const snapshot = this.boards.get(repo);
     if (!snapshot || !this.canAutomate(repo)) return;
     const linked = new Set<number>();
     for (const task of snapshot.board.tasks) {
-      if (task.pr && !task.ambiguousPR && task.state === "COMPLETED") linked.add(task.pr);
+      if (!task.pr || task.ambiguousPR) continue;
+      if (
+        task.state === "COMPLETED" ||
+        (display &&
+          ["ACTIVE", "PENDING", "FAILED", "BLOCKED", "AWAITING_USER_INPUT"].includes(task.state) &&
+          !snapshot.board.tasks.some((other) => other.id !== task.id && other.pr === task.pr))
+      )
+        linked.add(task.pr);
     }
     if (!linked.size) return;
     // A pause or failed refresh suspends work without handing the PR back to Manual.
@@ -261,6 +282,7 @@ export class Loops {
     if (!this.cycle || !board || this.cycle.admitted(board, repo, num, sha)) return;
     if (!this.routineEnabled(repo)) return "api" as const;
     const task = board.tasks.find((t) => t.pr === num);
+    if (task?.state === "ACTIVE" || task?.state === "PENDING") return "stitch" as const;
     if (task && this.cycle.reviewing(repo, task.id, sha)) return "running" as const;
     const reason = task && this.cycle.held(repo, task.id, sha);
     return reason ? { reason } : ("routine" as const);

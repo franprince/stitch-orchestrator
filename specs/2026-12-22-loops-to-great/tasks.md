@@ -29,3 +29,4 @@
 - [x] Compare the live prompt, Claude behavior controls, worker verdicts and PR holds.
 - [x] Implement restricted decisions, a one-time transition for old waits and autonomous handling of idle reviews.
 - [x] Verify the decision matrix and repository gates and synchronize the production routine prompts.
+- [x] Show active Stitch work and failed tasks awaiting a routine without admitting unfinished PRs for integration.

@@ -29,7 +29,7 @@ type Pull = Row & {
   resolution?: { status: string; reassess?: string };
   conflictFix?: { result: string };
   canMerge: boolean;
-  pendingReview?: "api" | "routine" | "running" | { reason: string };
+  pendingReview?: "api" | "routine" | "running" | "stitch" | { reason: string };
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
@@ -207,6 +207,18 @@ export function processingFor({
             : { reason: "Cupo de modelos por API en cero. Revisá los límites del worker." }),
         }
       : undefined;
+  function reviewProgress(pending: Pull["pendingReview"]): Processing | undefined {
+    if (typeof pending === "object") return blocked(pending.reason);
+    if (pending === "api") return exhausted;
+    if (pending === "stitch")
+      return {
+        status: "active",
+        reason: "Stitch está trabajando en la tarea del PR. Se verificará el próximo commit.",
+      };
+    if (pending === "running")
+      return { status: "active", reason: "Esperando el resultado de la rutina de Claude." };
+    if (pending === "routine") return eligible("En cola de revisión con la rutina de Claude.");
+  }
   function processing(row: Pull): Processing | undefined {
     if (row.integrated) return;
     if (row.state === "CLOSED")
@@ -239,19 +251,7 @@ export function processingFor({
         return { status: "active", reason: row.loopBlock, until: row.loopRetryAt };
       return blocked(row.loopBlock);
     }
-    const reviewWait =
-      typeof row.pendingReview === "object"
-        ? blocked(row.pendingReview.reason)
-        : row.pendingReview === "api"
-          ? exhausted
-          : row.pendingReview === "running"
-            ? {
-                status: "active" as const,
-                reason: "Esperando el resultado de la rutina de Claude.",
-              }
-            : row.pendingReview === "routine"
-              ? eligible("En cola de revisión con la rutina de Claude.")
-              : undefined;
+    const reviewWait = reviewProgress(row.pendingReview);
     if (repo === ownRepo && row.loopPR) {
       if (row.reviewAction?.status === "unknown")
         return blocked("Pedido a Codex sin confirmar. No se repetirá.");
