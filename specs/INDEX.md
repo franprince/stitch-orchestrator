@@ -1,5 +1,8 @@
 # Specifications
 
-| Date       | Slug                                                | Status | Summary                                                                                     |
-| ---------- | --------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------- |
-| 2026-12-22 | [loops-to-great](2026-12-22-loops-to-great/spec.md) | Done   | Run each Stitch goal through task selection, review, repair and reconciliation until Great. |
+| Date       | Slug                                                        | Status | Summary                                                                                     |
+| ---------- | ----------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------- |
+| 2026-12-22 | [loops-to-great](2026-12-22-loops-to-great/spec.md)         | Done   | Run each Stitch goal through task selection, review, repair and reconciliation until Great. |
+| 2026-12-23 | [resilient-releases](2026-12-23-resilient-releases/spec.md) | Done   | Configure publishing per project and recover verified release work without duplicating it.  |
+| 2026-12-23 | [deployment-status](2026-12-23-deployment-status/spec.md)   | Done   | Show production deployment modes and results alongside releases.                            |
+| 2026-12-23 | [Release PC CI](2026-12-23-release-pc-ci/spec.md)           | Done   | Retry billing-blocked checks on verified private Asaichi release PRs.                       |
