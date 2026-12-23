@@ -2652,28 +2652,26 @@ test("Loops.snapshot() Set/Map lookups match reference linear scan across all or
     ]);
   }
 
-  const snap = (loops as any).snapshot();
+  const snap = loops["snapshot"]();
   const proj = snap.projects[0];
 
   // Solutions filtered by reserved assessment ID (sol-by-id) and reserved insight (ins-shared),
   // while SKIPPED/CANCELLED/REFUSED do not block solutions.
-  expect(proj.solutions.map((s: any) => s.id)).toEqual([
+  expect(proj.solutions.map((s) => s.id)).toEqual([
     "sol-free",
     "sol-skipped-ok",
     "sol-cancelled-ok",
     "sol-refused-ok",
   ]);
   // Waiting filtered by reserved insight (ins-wait-reserved), not by SKIPPED (ins-skipped).
-  expect(proj.waiting.map((w: any) => w.id)).toEqual(["ins-wait-free", "ins-skipped"]);
+  expect(proj.waiting.map((w) => w.id)).toEqual(["ins-wait-free", "ins-skipped"]);
   // Pending ordered by created ascending.
-  expect(snap.pending.map((o: any) => o.item.id)).toEqual(["pend-1", "pend-2"]);
+  expect(snap.pending.map((o) => o.item.id)).toEqual(["pend-1", "pend-2"]);
   // Automatic labels attached to board tasks.
-  expect(proj.tasks.find((t: any) => t.assessment === "acc-matched")?.automatic).toBe(
-    "Auto active",
-  );
-  expect(proj.tasks.find((t: any) => t.assessment === "seen-auto")?.automatic).toBe("Auto done");
+  expect(proj.tasks.find((t) => t.assessment === "acc-matched")?.automatic).toBe("Auto active");
+  expect(proj.tasks.find((t) => t.assessment === "seen-auto")?.automatic).toBe("Auto done");
   // Matched ACCEPTED is not duplicated; unmatched ACCEPTED, UNKNOWN, PENDING, SKIPPED, CANCELLED, REFUSED appear.
-  const localIds = proj.tasks.filter((t: any) => t.id.startsWith("key-")).map((t: any) => t.id);
+  const localIds = proj.tasks.filter((t) => t.id.startsWith("key-")).map((t) => t.id);
   expect(localIds).toEqual([
     "key-pend-1",
     "key-acc-unmatched",
@@ -2721,8 +2719,8 @@ test("Loops.runChange() skips snapshot() on settings/cancel, runs snapshot() out
     let snapshotCalls = 0;
     let inTxDuringSnapshot: boolean[] = [];
     let onSnapshot: (() => void) | undefined;
-    const origSnapshot = (loops as any).snapshot.bind(loops);
-    (loops as any).snapshot = (...args: any[]) => {
+    const origSnapshot = loops["snapshot"].bind(loops);
+    loops["snapshot"] = (...args) => {
       snapshotCalls++;
       inTxDuringSnapshot.push(db1.inTransaction);
       const res = origSnapshot(...args);
@@ -2847,7 +2845,7 @@ test("Loops.runChange() skips snapshot() on settings/cancel, runs snapshot() out
   }
 });
 
-test("Loops.snapshot() and Loops.sync() keep p50 latency bounded at 3,000 historical orders", async () => {
+test("Loops.snapshot() and Loops.sync() stay indexed and preserve all 3,000 historical orders", async () => {
   const { db } = new Queue();
   const now = Date.now();
   const day = 24 * 60 * 60 * 1000;
@@ -2911,38 +2909,73 @@ test("Loops.snapshot() and Loops.sync() keep p50 latency bounded at 3,000 histor
     }
   })();
 
-  const median = (samples: number[]) => {
-    const sorted = [...samples].sort((a, b) => a - b);
-    return sorted[Math.floor(sorted.length / 2)];
+  let allOrdersCalls = 0;
+  const origAllOrders = loops["allOrders"].bind(loops);
+  loops["allOrders"] = (...args) => {
+    allOrdersCalls++;
+    return origAllOrders(...args);
   };
 
-  // Even before pruning (3,000 rows), snapshot() with idx_loop_orders_created + Set/Map is fast.
-  const prePruneSnapshots: number[] = [];
-  for (let i = 0; i < 15; i++) {
-    const t0 = performance.now();
-    (loops as any).snapshot();
-    prePruneSnapshots.push(performance.now() - t0);
-  }
-  expect(median(prePruneSnapshots)).toBeLessThan(20);
+  const unseenRowCounts: number[] = [];
+  const origUnseenOrders = loops["unseenOrders"].bind(loops);
+  loops["unseenOrders"] = (...args) => {
+    const rows = origUnseenOrders(...args);
+    unseenRowCounts.push(rows.length);
+    return rows;
+  };
 
-  // Sync preserves all 3,000 rows without deleting SEEN or expired terminal orders.
-  await (loops as any).sync(repo);
+  // With 3,000 historical orders present, SQLite still uses the targeted indexes without temp B-trees.
+  const explain = (sql: string) =>
+    db
+      .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+      .all()
+      .map((r) => r.detail)
+      .join(" ");
+  const createdPlan = explain("SELECT * FROM loop_orders ORDER BY created, rowid");
+  expect(createdPlan).toContain("idx_loop_orders_created");
+  expect(createdPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+  const unseenPlan = explain(
+    "SELECT * FROM loop_orders WHERE repo='nihongo-renshuu' AND workspace='w' AND state != 'SEEN' ORDER BY created, rowid",
+  );
+  expect(unseenPlan).toContain("idx_loop_orders_unseen");
+  expect(unseenPlan).not.toContain("USE TEMP B-TREE FOR ORDER BY");
+
+  // With all 3,000 rows retained, snapshot() reads loop_orders once via idx_loop_orders_created
+  // and computes filtered views and automatic labels in a single pass.
+  const snapBefore = loops["snapshot"]();
+  expect(allOrdersCalls).toBe(1);
+  expect(snapBefore.projects[0].solutions).toHaveLength(40);
+  expect(snapBefore.projects[0].waiting).toHaveLength(40);
+  expect(snapBefore.projects[0].tasks).toHaveLength(500);
+  expect(
+    snapBefore.projects[0].tasks.filter((t) => t.id.startsWith("t-") && t.automatic === "Auto"),
+  ).toHaveLength(40);
+  expect(snapBefore.pending).toHaveLength(0);
+  expect(snapBefore.active).toBe(0);
+
+  // Sync scans only the 460 non-SEEN rows (skipping all 2,540 SEEN rows), performs zero writes in
+  // steady state, and preserves all 3,000 rows without deleting SEEN or expired terminal orders.
+  const changesBeforeSync = db
+    .query<{ changes: number }, []>("SELECT total_changes() AS changes")
+    .get()!.changes;
+  await loops["sync"](repo);
+  const changesAfterSync = db
+    .query<{ changes: number }, []>("SELECT total_changes() AS changes")
+    .get()!.changes;
+  expect(unseenRowCounts).toEqual([460]);
+  expect(changesAfterSync).toBe(changesBeforeSync);
   const remaining = db.query<{ c: number }, []>("SELECT COUNT(*) AS c FROM loop_orders").get()!.c;
   expect(remaining).toBe(3000);
 
-  // Steady-state sync() (indexed unseen scan) and snapshot() (indexed created scan + Set/Map) stay bounded.
-  const syncSamples: number[] = [];
-  const snapSamples: number[] = [];
-  for (let i = 0; i < 20; i++) {
-    const t0 = performance.now();
-    await (loops as any).sync(repo);
-    syncSamples.push(performance.now() - t0);
-    const t1 = performance.now();
-    (loops as any).snapshot();
-    snapSamples.push(performance.now() - t1);
-  }
-  expect(median(syncSamples)).toBeLessThan(10);
-  expect(median(snapSamples)).toBeLessThan(20);
+  // Steady-state snapshot() after sync() remains single-query and produces identical counts.
+  allOrdersCalls = 0;
+  const snapAfter = loops["snapshot"]();
+  expect(allOrdersCalls).toBe(1);
+  expect(snapAfter.projects[0].solutions).toHaveLength(40);
+  expect(snapAfter.projects[0].waiting).toHaveLength(40);
+  expect(snapAfter.projects[0].tasks).toHaveLength(500);
+  expect(snapAfter.pending).toHaveLength(0);
+  expect(snapAfter.active).toBe(0);
 });
 
 test("a stale Stitch alternative prevents a paid consultation, including escalation", async () => {
