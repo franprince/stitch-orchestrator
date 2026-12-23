@@ -303,23 +303,28 @@ const loopPRChunkSize = 500;
 function forEachTargetChunk(
   targets: Iterable<{ repo: string; num: number }>,
   fn: (repo: string, chunk: number[]) => void,
-) {
+): string[] {
   const byRepo = new Map<string, Set<number>>();
+  const order: string[] = [];
   for (const { repo, num } of targets) {
     let nums = byRepo.get(repo);
     if (!nums) {
       nums = new Set<number>();
       byRepo.set(repo, nums);
     }
-    nums.add(num);
+    if (!nums.has(num)) {
+      nums.add(num);
+      order.push(repo + "/" + num);
+    }
   }
-  if (!byRepo.size) return;
+  if (!byRepo.size) return order;
   for (const [repo, numSet] of byRepo) {
     const nums = [...numSet];
     for (let i = 0; i < nums.length; i += loopPRChunkSize) {
       fn(repo, nums.slice(i, i + loopPRChunkSize));
     }
   }
+  return order;
 }
 
 export class Metrics {
@@ -412,8 +417,8 @@ export class Metrics {
     return rows.sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
   }
   loopPRStates(targets: Iterable<{ repo: string; num: number }>) {
-    const states = new Map<string, "closed" | "review">();
-    forEachTargetChunk(targets, (repo, chunk) => {
+    const fetched = new Map<string, "closed" | "review">();
+    const order = forEachTargetChunk(targets, (repo, chunk) => {
       const qs = chunk.map(() => "?").join(",");
       const found = this.db
         .query<{ num: number; state: string | null; draft: number | null }, (string | number)[]>(
@@ -427,15 +432,20 @@ export class Metrics {
         .all(repo, ...chunk);
       for (const pr of found) {
         const key = repo + "/" + pr.num;
-        if (pr.state === "MERGED" || pr.state === "CLOSED") states.set(key, "closed");
-        if (pr.state === "OPEN" && pr.draft === 0) states.set(key, "review");
+        if (pr.state === "MERGED" || pr.state === "CLOSED") fetched.set(key, "closed");
+        if (pr.state === "OPEN" && pr.draft === 0) fetched.set(key, "review");
       }
     });
+    const states = new Map<string, "closed" | "review">();
+    for (const key of order) {
+      const state = fetched.get(key);
+      if (state) states.set(key, state);
+    }
     return states;
   }
   loopPRRows(targets: Iterable<{ repo: string; num: number }>): Row[] {
-    const rows: Row[] = [];
-    forEachTargetChunk(targets, (repo, chunk) => {
+    const fetched = new Map<string, Row>();
+    const order = forEachTargetChunk(targets, (repo, chunk) => {
       const qs = chunk.map(() => "?").join(",");
       const found = this.db
         .query<
@@ -470,7 +480,7 @@ export class Metrics {
         .all(repo, ...chunk);
       for (const pr of found) {
         if (!pr.state) continue;
-        rows.push({
+        fetched.set(repo + "/" + pr.num, {
           repo: repo as Repo,
           num: pr.num,
           title: "",
@@ -488,6 +498,11 @@ export class Metrics {
         });
       }
     });
+    const rows: Row[] = [];
+    for (const key of order) {
+      const row = fetched.get(key);
+      if (row) rows.push(row);
+    }
     return rows;
   }
   rowsForRepos(repos: Repo[]) {

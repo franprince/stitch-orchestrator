@@ -1054,6 +1054,50 @@ test("loopPRStates and loopPRRows batch queries in chunks of 500 per repo with z
     expect(spy.count).toBe(2);
     expect(singleRows).toHaveLength(1000);
 
+    // Interleaved repos, unordered PR numbers (spanning >500 chunk boundary in repos[0]),
+    // duplicates, missing rows, draft rows, and null-state rows:
+    // must preserve exact first-appearance order AND batched query counts.
+    const interleavedTargets: { repo: string; num: number }[] = [];
+    for (let num = 600; num >= 1; num--) {
+      interleavedTargets.push({ repo: repos[0], num });
+      if (num <= 250) {
+        const otherRepo = repos[(num % 3) + 1];
+        interleavedTargets.push({ repo: otherRepo, num });
+      }
+    }
+    // Duplicates of earlier items, missing items, and null-state item interleaved at the end.
+    interleavedTargets.push(
+      { repo: repos[1], num: 1 },
+      { repo: repos[0], num: 600 },
+      { repo: repos[2], num: 9999 },
+      { repo: repos[0], num: 1001 },
+    );
+
+    const expectedRowKeys: string[] = [];
+    const expectedStateKeys: string[] = [];
+    const seen = new Set<string>();
+    for (const { repo, num } of interleavedTargets) {
+      const key = `${repo}/${num}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (num === 9999 || (repo === repos[0] && num === 1001)) continue;
+      expectedRowKeys.push(key);
+      const isDraftOpen = num <= 250 && num % 10 === 0;
+      if (!isDraftOpen) expectedStateKeys.push(key);
+    }
+
+    // repos[0] has 601 unique targets (ceil(601 / 500) = 2 queries),
+    // repos[1..3] each have <= 85 unique targets (1 query each) -> 5 queries total.
+    spy.reset();
+    const interleavedStates = metrics.loopPRStates(interleavedTargets);
+    expect(spy.count).toBe(5);
+    expect([...interleavedStates.keys()]).toEqual(expectedStateKeys);
+
+    spy.reset();
+    const interleavedRows = metrics.loopPRRows(interleavedTargets);
+    expect(spy.count).toBe(5);
+    expect(interleavedRows.map((row) => `${row.repo}/${row.num}`)).toEqual(expectedRowKeys);
+
     expect(parses).toBe(0);
   } finally {
     JSON.parse = origParse;
