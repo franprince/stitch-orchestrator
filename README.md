@@ -45,6 +45,24 @@ if: >-
 
 El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para disparar el [evento de GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). La etiqueta por sí sola nunca autoriza un merge. Hace falta una ejecución nueva del workflow previsto para ese PR, base, rama y SHA, con todos los jobs obligatorios exitosos. El reintento de Opus usa el SHA que falló y vuelve a aplicar la etiqueta tras publicar la corrección. Para probar el flujo sin servicios externos ejecutá `bun --no-env-file test src/original-pr.test.ts`.
 
+## Actualizaciones de Dependabot
+
+El worker busca PRs de Dependabot a `develop` en los proyectos habilitados, el propio orquestador y las apps importadas en Loops. Lee el registro en cada ciclo. Procesa un PR por proyecto a la vez y respeta las pausas. Un import necesita permisos de GitHub y CI de PR para poder integrarse.
+
+El worker verifica la identidad de Dependabot, las firmas y el parche completo. Solo admite archivos de dependencias compatibles, imágenes y cambios de SHA de acciones existentes. Sincroniza ramas desactualizadas con el SHA esperado y reconoce los commits de sincronización por sus dos padres. La PC con `stitch-codex.service` usa la sesión de ChatGPT para revisar la evidencia filtrada. El veredicto queda asociado al contenido en `loop_effects`. Una respuesta perdida no dispara otra consulta.
+
+Si un cambio en `bun.lock` pierde la restricción de libc de un paquete idéntico en todo lo demás, el worker puede restaurarla desde `develop` tras un veredicto de corrección. El commit requiere el SHA esperado. El nuevo parche vuelve a revisión y necesita CI propio.
+
+El worker puede pedir una sola regeneración o rebase al bot y cerrar propuestas duplicadas o incompatibles con evidencia concreta. Antes de integrar, vuelve a comprobar el PR, las revisiones y la punta de `develop`. Exige una ejecución exitosa para ese PR, base y SHA. En Asaichi, la PC puede repetir los cuatro jobs tras confirmar un bloqueo de facturación y verificar que el workflow coincide con el de `develop`. Sin CI verificable, o si se necesita una migración o corrección externa, no se integra el cambio. Los estados quedan en `dependency_prs` y los cambios de estado aparecen como `Dependabot` en los logs.
+
+### Diagnóstico de CI de Dependabot
+
+Un fallo real de un job genera un diagnóstico de Codex por combinación de parche, base, punta, ejecución e intento. La PC recibe el parche filtrado y señales extraídas de los pasos fallidos. Los logs completos y las URL firmadas se descartan en el worker. Un rechazo de facturación sigue el flujo de CI de respaldo.
+
+En una actualización de Alpine, el worker vincula el paso fallido con el Dockerfile del workflow en `develop`. Si apk informa que el paquete requiere la siguiente versión menor, Codex puede seleccionar el ajuste del pin conservando la restricción. También puede pedir que Dependabot regenere un manifiesto o un lockfile, o cerrar una propuesta con incompatibilidad comprobada. Un error de red o una prueba fallida sin relación demostrada con la dependencia dejan el PR abierto y el worker sigue comprobando GitHub.
+
+El worker valida de nuevo el intento, el diagnóstico, el PR y las revisiones antes de escribir. Usa el SHA esperado y solo admite un commit de ajuste de CI por PR. Cada cambio efectivo requiere revisión de la nueva evidencia y CI exitoso para esa punta y base. El estado `diagnosing` aparece en `dependency_prs` y la decisión queda en `loop_effects` como `dependency-diagnosis`.
+
 ## CI de respaldo en la PC
 
 Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos y los PRs sin revisión quedan fuera del respaldo de lotes. Las releases verificadas de Asaichi Coffee tienen un control separado.
@@ -470,3 +488,11 @@ Para verificar esta regla ejecutar `bun --no-env-file test src/equivalence.test.
 ### Recuperación manual excepcional
 
 Si un lote sin PR de integración se pausó solo por un test omitido, comparar manualmente el archivo completo del PR con el de develop. Tras confirmar equivalencia se puede configurar RECHECK_BATCH con cuatro campos separados por dos puntos en orden de ID completo del lote, ruta del test, SHA del blob de origen y SHA del blob equivalente en la base. El worker confirma sesión, resultado, rutas, PRs y ambos blobs. Solo admite un test .test.ts o .test.tsx y el PR debe incluir otros cambios. La autorización se guarda en SQLite al pasar a En cola. Retirar la variable tras esa transición. El worker prepara una revisión nueva al quedar cupo, valida la base actual y mantiene el CI habitual.
+
+### Mantenimiento de PRs abiertos
+
+Cada cinco minutos, incluso mientras otro lote ocupa el turno, el worker actualiza la cola de ramas `stitch/` de cada proyecto con lotes habilitados. La sincronización conserva las sesiones y no consume una revisión. Si el validador vuelve a reconocer el workflow, se comprueban la sesión, la rama de resultado, la base y el commit antes de retomar un PR aprobado. Si avanzó `develop`, se exige una revisión sobre la nueva base. Una ejecución ya en cola en la PC conserva la reserva del intento original.
+
+El worker retira un PR de integración reemplazado solo si coinciden el lote registrado, el autor, el número, la rama, el commit y las referencias a los PRs de origen. Cada origen debe haberse integrado en `develop` directamente o mediante un reemplazo registrado y confirmado en GitHub. No se tocan borradores, PRs sin registro, integraciones con comentarios o revisiones pendientes ni ramas modificadas. Una respuesta incierta al cierre queda reservada en `pr_retirements`. Comprobá el estado en GitHub antes de intervenir.
+
+Para releases programadas, si el último candidato verificado o con un fallo de CI sigue abierto y `develop` permanece estable durante quince minutos, se puede actualizar el mismo PR y pedir CI nuevo. Se reserva tiempo para la próxima publicación y se respetan las pausas y el modo manual. Esta comprobación no publica en `main`.
