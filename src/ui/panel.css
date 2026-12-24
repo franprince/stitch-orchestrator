@@ -288,8 +288,8 @@ h1 {
 }
 .board-grid {
   display: grid;
-  grid-template-columns: 1.28fr 0.96fr minmax(340px, 1.9fr) 1.16fr 1fr;
-  gap: clamp(12px, 1.4vw, 24px);
+  grid-template-columns: 1.25fr 0.87fr minmax(340px, 1.82fr) 1fr 0.87fr 1fr;
+  gap: clamp(10px, 1.1vw, 18px);
   align-items: center;
   padding: 10px var(--board-pad);
   border-top: 1px solid var(--line);
@@ -383,7 +383,7 @@ h1 {
 }
 .queue-counts {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: 1fr 1fr 1.14fr 1fr;
   gap: 6px;
 }
 .board-grid .queue-count {
@@ -482,9 +482,9 @@ h1 {
   gap: 5px;
   color: var(--purple);
 }
-@media (max-width: 1160px) {
+@media (max-width: 1280px) {
   .board-grid {
-    grid-template-columns: 1.25fr 1fr minmax(300px, 1.8fr) 1.1fr 1fr;
+    grid-template-columns: 1.25fr 0.92fr minmax(308px, 1.8fr) 1fr 0.86fr 1fr;
     gap: 10px;
   }
   .board-grid .project-info strong {
@@ -501,7 +501,7 @@ h1 {
     width: 23px;
   }
 }
-@media (max-width: 1020px) {
+@media (max-width: 1120px) {
   .board-area {
     display: block;
   }
@@ -510,7 +510,7 @@ h1 {
     display: none;
   }
   .board-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
     padding-block: 15px;
   }
@@ -573,6 +573,10 @@ h1 {
   .board-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 10px;
+  }
+  .board-row .board-work,
+  .board-row > .board-na:nth-child(4) {
+    grid-column: 1 / -1;
   }
   .board-row .queue-counts {
     grid-area: 2 / 1 / 3 / -1;
