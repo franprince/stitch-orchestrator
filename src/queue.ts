@@ -64,6 +64,12 @@ export class Queue {
         draft INTEGER, active INTEGER, state TEXT DEFAULT 'queued', session TEXT,
         PRIMARY KEY(repo,num,sha)
       );
+      CREATE INDEX IF NOT EXISTS idx_jobs_active_queue
+        ON jobs(created, repo, num)
+        WHERE active=1 OR state IN ('starting','running','unknown');
+      CREATE INDEX IF NOT EXISTS idx_jobs_in_flight
+        ON jobs(state)
+        WHERE state IN ('starting','running','unknown');
       CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
     `);
   }
