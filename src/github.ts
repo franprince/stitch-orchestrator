@@ -1,7 +1,7 @@
 import { apiQuotas } from "./api-quotas";
 import { jobLog } from "./dependency-log";
 import { ownRepo } from "./loop-api";
-import { fullName, type Repo, slug, targets } from "./queue";
+import { builtins, fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
@@ -444,6 +444,13 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
         /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
     )
       return api(path);
+    if (
+      method === "PUT" &&
+      path === pull + "/update-branch" &&
+      repo !== ownRepo &&
+      !Object.hasOwn(builtins, repo)
+    )
+      return api(path, method, { expected_head_sha: sha });
     if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
       return api(path, method, { sha, merge_method: "merge" });
     if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });

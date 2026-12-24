@@ -249,6 +249,14 @@ test("Loop write capability pins the artifact and forbids ref, release and unrel
   }) as typeof fetch;
   const sha = "a".repeat(40);
   const api = loopPullAPI("imported", 8, sha, request);
+  await api("pulls/8/update-branch", "PUT", { expected_head_sha: "wrong", force: true });
+  await expect(
+    loopPullAPI(ownRepo, 8, sha, request)("pulls/8/update-branch", "PUT"),
+  ).rejects.toThrow();
+  await expect(
+    loopPullAPI("spoty-stats", 8, sha, request)("pulls/8/update-branch", "PUT"),
+  ).rejects.toThrow();
+  await expect(api("pulls/7/update-branch", "PUT")).rejects.toThrow();
   await api("pulls/8/merge", "PUT", { sha: "wrong" });
   await api("pulls/8", "PATCH", { base: "main" });
   for (const [path, method] of [
@@ -261,6 +269,8 @@ test("Loop write capability pins the artifact and forbids ref, release and unrel
     await expect(api(path, method)).rejects.toThrow();
   await expect(loopPullAPI(ownRepo, 8, sha, request)("pulls/8/merge", "PUT")).rejects.toThrow();
   expect(calls).toEqual([
+    "PUT /repos/franprince/imported/pulls/8/update-branch " +
+      JSON.stringify({ expected_head_sha: sha }),
     "PUT /repos/franprince/imported/pulls/8/merge " +
       JSON.stringify({ sha, merge_method: "merge" }),
     'PATCH /repos/franprince/imported/pulls/8 {"state":"closed"}',
