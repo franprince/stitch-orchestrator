@@ -177,26 +177,20 @@ describe("bounded concurrent repository sync", () => {
     const timeoutSpy = spyOn(AbortSignal, "timeout");
     spies.push(timeoutSpy);
 
-    const spawnSpy = spyOn(Bun, "spawn").mockImplementation((() => {
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode("[]"));
-          controller.close();
-        },
-      });
-      return { stdout: stream, exited: Promise.resolve(0) } as any;
-    }) as any);
+    const realSpawn = Bun.spawn;
+    const cli: { spawn: (...args: Parameters<typeof realSpawn>) => ReturnType<typeof realSpawn> } =
+      Bun;
+    const spawnSpy = spyOn(cli, "spawn").mockImplementation((_args, opts) =>
+      realSpawn(["echo", "[]"], opts),
+    );
     spies.push(spawnSpy);
 
-    await githubCli(allRepos[0])("pulls?state=open");
+    expect(await githubCli(allRepos[0])("pulls?state=open")).toEqual([]);
     expect(timeoutSpy).toHaveBeenCalledWith(30000);
     spawnSpy.mockRestore();
     timeoutSpy.mockRestore();
 
     // Now simulate a hung CLI subprocess on one repo with a short test timeout.
-    const realSpawn = Bun.spawn;
-    const cli: { spawn: (...args: Parameters<typeof realSpawn>) => ReturnType<typeof realSpawn> } =
-      Bun;
     spies.push(
       spyOn(cli, "spawn").mockImplementation((_args, opts) => realSpawn(["sleep", "30"], opts)),
     );
