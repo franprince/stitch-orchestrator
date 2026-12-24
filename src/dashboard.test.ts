@@ -16278,6 +16278,97 @@ test("Loops read-only suggestion combining duplicate and clean options prioritiz
   expect(nodes(filteredRows[0]).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
 });
 
+test("Loops advisorHelp, README operator guide, and Loops spec document base-branch matching, Solo lectura verdict, and Ver detalle inspection", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const now = Date.now();
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    projects: [
+      {
+        repo,
+        at: now,
+        ready: true,
+        readOnly: true,
+        baseBranch: "main",
+        goals: [{ id: "g-1", title: "Calidad" }],
+        solutions: [
+          {
+            key: "s-1",
+            rank: 1,
+            title: "Mejorar ayuda",
+            problem: "Ayuda incompleta",
+            summary: "Actualizar textos de ayuda.",
+            goals: ["g-1"],
+            insights: ["i-1"],
+            updated: now,
+            risk: "LOW",
+            size: "SMALL",
+            advice: {
+              verdict: "readonly",
+              reason:
+                "Sin tareas ni PRs coincidentes en main. Configurá develop como rama base en Stitch para iniciar tareas.",
+            },
+          },
+        ],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...(el?.children ?? []).filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  const helpBtn = nodes(get("loop-advisor")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "loop-advisor-help",
+  );
+  expect(helpBtn).toBeDefined();
+  helpBtn.click();
+
+  const helpCopy = text(get("detail-content"));
+  expect(helpCopy).toContain("rama base");
+  expect(helpCopy).not.toContain("hacia develop");
+  expect(helpCopy).toContain("Solo lectura");
+  expect(helpCopy).toContain("Ver detalle");
+
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  const loopsSectionStart = readme.indexOf("### Loops del panel privado");
+  const loopsSectionEnd = readme.indexOf("## Panel privado", loopsSectionStart);
+  expect(loopsSectionStart).toBeGreaterThan(-1);
+  expect(loopsSectionEnd).toBeGreaterThan(loopsSectionStart);
+  const loopsGuide = readme.slice(loopsSectionStart, loopsSectionEnd);
+  expect(loopsGuide).toContain("**Solo lectura**");
+  expect(loopsGuide).toContain("**Ver detalle**");
+  expect(loopsGuide).toContain("**Detalle de solución**");
+  expect(loopsGuide).toContain("rama base del proyecto");
+  expect(loopsGuide).not.toContain("abierto o integrado en `develop`");
+
+  const loopsSpec = await Bun.file(
+    new URL("../specs/2026-12-22-loops-to-great/spec.md", import.meta.url),
+  ).text();
+  expect(loopsSpec).toContain("baseBranch");
+  expect(loopsSpec).toContain("Solo lectura");
+  expect(loopsSpec).toContain("Ver detalle");
+  expect(loopsSpec).toContain("Detalle de solución");
+});
+
 test("batchSummaries exposes sanitized scopeRepair metadata and omits it for standard batches", () => {
   const baseSha = "a".repeat(40);
   const headSha = "b".repeat(40);

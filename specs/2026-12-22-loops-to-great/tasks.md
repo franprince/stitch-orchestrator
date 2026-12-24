@@ -55,3 +55,8 @@
 
 - [x] 29. Verify base-only refresh scheduling, restart behavior and material changes in `src/loop-cycle.test.ts`.
 - [x] 30. Verify that a second timeout waits for evidence and a failed replacement preserves the CI retry in `src/loop-cycle.test.ts` and `src/worker.test.ts`.
+
+## Read-only inspection and base-branch advice
+
+- [x] 31. Verify `baseBranch` preservation, base-branch PR matching, and neutral `readonly` (`Solo lectura`) advice in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 32. Verify read-only `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.

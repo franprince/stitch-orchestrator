@@ -1509,7 +1509,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia develop. Los modelos deciden qué iniciar y descartar. Podés pausar el proyecto desde Configuración.",
+        "El asesor compara cada solución con las tareas del proyecto y los PRs de Stitch hacia la rama base del proyecto (develop por defecto). Los modelos deciden qué iniciar y descartar. Podés pausar el proyecto desde Configuración.",
       ),
       el(
         "p",
@@ -1539,7 +1539,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Cada sugerencia se cuenta una vez. Podés comparar las alternativas al confirmar. Las que figuran sin solución se pueden iniciar cuando Stitch publique una opción disponible.",
+        "Cada sugerencia se cuenta una vez. Podés comparar las alternativas al confirmar o desde Ver detalle en proyectos de solo lectura. Las que figuran sin solución se pueden iniciar cuando Stitch publique una opción disponible.",
       ),
     );
   }
