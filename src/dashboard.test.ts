@@ -2767,6 +2767,8 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      editReleasePolicy,
+      showReleases,
       submitMutation,
       restoreDetailFocus,
       loopPanel,
@@ -15742,6 +15744,319 @@ test("importApps sets dataset.sync on the Sincronizando notice and refresh() cle
   expect(noticeBox.hidden).toBeTrue();
   expect(noticeBox.dataset.sync).toBeUndefined();
   expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("editReleasePolicy uses inline validation, hides time in manual mode, and preserves valid schedule payload", async () => {
+  const { send, login } = setup();
+  await login();
+  const initialData = await (await send("/data")).json();
+  const nextAt = Date.UTC(2026, 11, 24, 2, 0, 0);
+
+  class PolicyFormData {
+    entries: Array<[string, string]> = [];
+    constructor(form: any) {
+      const walkInputs = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          if (node.type === "checkbox" && !node.checked) return;
+          this.entries.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) walkInputs(child);
+      };
+      walkInputs(form);
+    }
+    append(k: string, v: string) {
+      this.entries.push([k, String(v)]);
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  let fetchCalls = 0;
+  let lastSubmittedBody: Record<string, string> | null = null;
+  const h = createPanelHarness(
+    sampleSnapshot({
+      csrf: initialData.csrf,
+      publish: [repo],
+      releaseSettings: {
+        [repo]: {
+          revision: 0,
+          scheduled: true,
+          days: [1, 2, 3, 4, 5],
+          time: "23:00",
+          timeoutMinutes: 60,
+          retries: 2,
+          retryMinutes: 5,
+          nextAt,
+        },
+      },
+    }),
+    {
+      manualTimers: true,
+      formData: PolicyFormData,
+      fetchImpl: async (url, init) => {
+        fetchCalls++;
+        const params = new URLSearchParams(init?.body ?? "");
+        lastSubmittedBody = Object.fromEntries(params.entries());
+        const path = String(url).replace("/dashboard", "");
+        return send(path, lastSubmittedBody, origin, { accept: "application/json" });
+      },
+    },
+  );
+
+  const detailEl = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detailEl.append(detailContent);
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  h.api.editReleasePolicy(repo);
+  const form = findAll(detailContent, (el) => el.tagName === "FORM")[0];
+  expect(form).toBeDefined();
+  expect(form.noValidate).toBeTrue();
+
+  const mode = findAll(form, (el) => el.tagName === "SELECT" && el.name === "mode")[0];
+  const timeInput = findAll(form, (el) => el.tagName === "INPUT" && el.name === "time")[0];
+  const timeRow = findAll(
+    form,
+    (el) => el.tagName === "LABEL" && (el.children ?? []).includes(timeInput),
+  )[0];
+  const daysFieldset = findAll(form, (el) => el.tagName === "FIELDSET")[0];
+  const checkboxes = findAll(
+    daysFieldset,
+    (el) => el.tagName === "INPUT" && el.type === "checkbox",
+  );
+  const daysError = findAll(form, (el) => el.id === "policy-days-error")[0];
+  const hint = findAll(form, (el) => el.className === "footer-hint")[0];
+  const timeoutInput = findAll(form, (el) => el.name === "timeoutMinutes")[0];
+  const retriesInput = findAll(form, (el) => el.name === "retries")[0];
+  const retryMinutesInput = findAll(form, (el) => el.name === "retryMinutes")[0];
+  const modalAlert = findAll(form, (el) => el.className.includes("modal-alert"))[0];
+
+  expect(checkboxes).toHaveLength(7);
+  expect(daysError.hidden).toBeTrue();
+  expect(hint.textContent).toContain("La ventana dura una hora.");
+
+  // 1. Uncheck all weekdays and submit in scheduled mode -> inline error, no fetch, no native tooltip.
+  for (const box of checkboxes) box.checked = false;
+  daysFieldset.onchange?.({ type: "change" });
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(daysError.hidden).toBeFalse();
+  expect(daysError.textContent).toBe("Elegí al menos un día.");
+  expect(daysFieldset.getAttribute("aria-invalid")).toBe("true");
+  expect(h.document.activeElement).toBe(checkboxes[0]);
+
+  // 2. Selecting any weekday immediately clears the inline error.
+  checkboxes[0].checked = true;
+  daysFieldset.onchange?.({ type: "change" });
+  expect(daysError.hidden).toBeTrue();
+  expect(daysError.textContent).toBe("");
+  expect(daysFieldset.getAttribute("aria-invalid")).toBeNull();
+
+  // 3. Out-of-bounds numeric values are caught inline before submitMutation.
+  timeoutInput.value = "5";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(timeoutInput.getAttribute("aria-invalid")).toBe("true");
+  expect(textOf(modalAlert)).toContain("15");
+  expect(h.document.activeElement).toBe(timeoutInput);
+  timeoutInput.value = "60";
+  timeoutInput.oninput?.({ type: "input" });
+  expect(timeoutInput.getAttribute("aria-invalid")).toBeNull();
+
+  retriesInput.value = "11";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(retriesInput.getAttribute("aria-invalid")).toBe("true");
+  retriesInput.value = "2";
+  retriesInput.oninput?.({ type: "input" });
+
+  retryMinutesInput.value = "0";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(retryMinutesInput.getAttribute("aria-invalid")).toBe("true");
+  retryMinutesInput.value = "5";
+  retryMinutesInput.oninput?.({ type: "input" });
+
+  // 4. Submitting an invalid time shows an inline error, and switching to Solo manual
+  //    clears the time error, hides Hora de Buenos Aires and Días de publicación, updates hint,
+  //    preserves last valid time & days even if zero days were checked, and saves with HTTP 200.
+  timeInput.value = "21:30";
+  timeInput.oninput?.({ type: "input" });
+  timeInput.value = "99:99";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(timeInput.getAttribute("aria-invalid")).toBe("true");
+  expect(textOf(modalAlert)).toBe("Elegí un horario válido en formato HH:MM.");
+  expect(h.document.activeElement).toBe(timeInput);
+
+  for (const box of checkboxes) box.checked = false;
+  daysFieldset.onchange?.({ type: "change" });
+  mode.value = "manual";
+  mode.onchange?.({ type: "change" });
+  expect(timeRow.hidden).toBeTrue();
+  expect(timeInput.value).toBe("21:30");
+  expect(timeInput.getAttribute("aria-invalid")).toBeNull();
+  expect(textOf(modalAlert)).toBe("");
+  expect(daysFieldset.hidden).toBeTrue();
+  expect(daysError.hidden).toBeTrue();
+  expect(hint.textContent).not.toContain("La ventana dura una hora.");
+  expect(hint.textContent).toContain("manual");
+
+  form.setAttribute("action", "/dashboard/release-settings");
+  form.onsubmit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(fetchCalls).toBe(1);
+  expect(lastSubmittedBody).toMatchObject({
+    repo,
+    mode: "manual",
+    time: "21:30",
+    days: "1",
+    timeoutMinutes: "60",
+    retries: "2",
+    retryMinutes: "5",
+  });
+});
+
+test("showReleases attributes next scheduled project(s) and splits active retry footer from policy settings", () => {
+  const nextEarly = Date.UTC(2026, 11, 24, 2, 0, 0);
+  const nextLate = Date.UTC(2026, 11, 25, 2, 0, 0);
+  const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+
+  const makeRelease = (r: string, extra: Record<string, unknown> = {}) => ({
+    repo: r,
+    version: "nightly-2026-12-23",
+    state: "failed",
+    start: Date.UTC(2026, 11, 23, 23, 0, 0),
+    updated: Date.UTC(2026, 11, 23, 23, 5, 0),
+    retryAt: null,
+    ...extra,
+  });
+
+  const snap = sampleSnapshot({
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [],
+    releases: [makeRelease(repo, { retryAt }), makeRelease(secondRepo, { state: "done" })],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextLate,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const h = createPanelHarness(snap, { manualTimers: true });
+  const detailContent = h.document.getElementById("detail-content");
+  const projectsEl = h.document.getElementById("projects");
+  const nextRepoEl = h.document.getElementById("next-release-repo");
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+  const modalTitle = () => textOf(findAll(detailContent, (el) => el.id === "detail-title")[0]);
+
+  // 1. Single earliest unpaused project is shown under Próxima ventana.
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(nextRepoEl.hidden).toBeFalse();
+  expect(nextRepoEl.textContent).toBe(repo);
+
+  // 2. Active retryAt splits the footer: Reintento opens releaseDetail, settings icon opens editReleasePolicy.
+  const cards = projectsEl.children;
+  expect(cards).toHaveLength(3);
+  const retryCard = cards[0];
+  const retryFooter = findAll(retryCard, (el) => el.className.includes("policy-footer"))[0];
+  expect(retryFooter).toBeDefined();
+  const retryBtn = findAll(retryFooter, (el) => el.className.includes("policy-retry"))[0];
+  const settingsBtn = findAll(retryFooter, (el) => el.className.includes("policy-settings"))[0];
+  expect(textOf(retryBtn)).toContain("Reintento ·");
+  expect(settingsBtn.getAttribute("aria-label")).toBe("Configurar releases de " + repo);
+
+  retryBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe(repo);
+  expect(textOf(detailContent)).toContain("nightly-2026-12-23");
+  expect(
+    findAll(detailContent, (el) => el.tagName === "FORM" && el.className === "release-policy"),
+  ).toHaveLength(0);
+
+  settingsBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe("Releases · " + repo);
+  expect(
+    findAll(detailContent, (el) => el.tagName === "FORM" && el.className === "release-policy"),
+  ).toHaveLength(1);
+
+  // 3. Non-retry card keeps single .policy-edit button.
+  const normalCard = cards[1];
+  expect(findAll(normalCard, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
+  expect(findAll(normalCard, (el) => el.className.includes("policy-edit"))).toHaveLength(1);
+
+  // 4. Multiple projects sharing earliest nextAt render "<repo> y N más".
+  h.api.getData().releaseSettings[secondRepo].nextAt = nextEarly;
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(nextRepoEl.hidden).toBeFalse();
+  expect(nextRepoEl.textContent).toBe(repo + " y 1 más");
+
+  // 5. No scheduled project hides #next-release-repo.
+  h.api.showReleases([thirdRepo]);
+  expect(nextRepoEl.hidden).toBeTrue();
+  expect(nextRepoEl.textContent).toBe("");
+});
+
+test("dashboardPage includes #next-release-repo in the schedule card", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('id="next-release-repo"');
 });
 
 test("Loops surfaces blocked/error goals globally, separates calm info/healthy progress, localizes health labels, and marks collapsed blocked projects", async () => {
