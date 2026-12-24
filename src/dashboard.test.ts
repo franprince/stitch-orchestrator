@@ -437,9 +437,14 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
 test("Releases renders each direct deployment, including failed, running and stale attempts", async () => {
   const { login, send, panel } = setupWithLoops([ownRepo, "bookmark-save"]);
   await login();
-  const createdAt = new Date(Date.now() - 600000).toISOString();
-  let observedAt = Date.now(),
+  let createdAt = new Date(Date.now() - 600000).toISOString(),
+    observedAt = Date.now(),
     status = "running";
+  const formatART = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
   panel.deploymentSource = () =>
     JSON.stringify({
       observedAt,
@@ -476,28 +481,44 @@ test("Releases renders each direct deployment, including failed, running and sta
   );
   status = "error";
   expect((await projects()).at(-1)).toContain("Fallido");
-  observedAt -= 200000;
+  observedAt = Date.now() - 36 * 3600000;
+  createdAt = new Date(observedAt - 3 * 3600000).toISOString();
+  const expectedDeploy = formatART.format(new Date(createdAt)) + " ART";
+  const expectedPoll = "Última consulta · " + formatART.format(new Date(observedAt)) + " ART";
   const staleNodes = await projectNodes();
   const staleDone = String(staleNodes.at(-2));
   const staleFailed = String(staleNodes.at(-1));
-  expect(staleDone).toMatch(
-    /Desplegado.*Sin actualizar.*Dokploy.*develop.*Última consulta · \d{2}:\d{2} ART/,
-  );
+  expect(staleDone).toContain("Desplegado");
+  expect(staleDone).toContain("Sin actualizar");
+  expect(staleDone).toContain("Dokploy");
+  expect(staleDone).toContain("develop");
+  expect(staleDone).toContain(expectedDeploy);
+  expect(staleDone).toContain(expectedPoll);
   expect(staleDone).not.toContain("Último estado conocido");
-  expect(staleFailed).toMatch(
-    /Fallido.*Sin actualizar.*Dokploy.*develop.*Última consulta · \d{2}:\d{2} ART/,
-  );
+  expect(staleFailed).toContain("Fallido");
+  expect(staleFailed).toContain("Sin actualizar");
+  expect(staleFailed).toContain("Dokploy");
+  expect(staleFailed).toContain("develop");
+  expect(staleFailed).toContain(expectedDeploy);
+  expect(staleFailed).toContain(expectedPoll);
   const failedBadges = walk(
     staleNodes.at(-1),
     (n) => typeof n.className === "string" && n.className.split(" ").includes("badge"),
   );
   expect(failedBadges.map((n) => n.className)).toEqual(["badge pink", "badge orange stale-tag"]);
+  const deployTimes = walk(
+    staleNodes.at(-1),
+    (n) => n.dateTime === createdAt && n.title === "Inicio del último despliegue en Dokploy",
+  );
+  expect(deployTimes).toHaveLength(1);
+  expect(String(deployTimes[0])).toBe(expectedDeploy);
   const noteNodes = walk(
     staleNodes.at(-1),
     (n) => typeof n.className === "string" && n.className.includes("deployment-note"),
   );
   expect(noteNodes).toHaveLength(1);
-  expect(String(noteNodes[0])).toMatch(/^Última consulta · \d{2}:\d{2} ART$/);
+  expect(String(noteNodes[0])).toBe(expectedPoll);
+  expect(noteNodes[0].dateTime).toBe(new Date(observedAt).toISOString());
   panel.deploymentSource = () => "";
   const nullNodes = await projectNodes();
   const nullLinks = walk(nullNodes.at(-2), (n) => typeof n.href === "string");

@@ -3239,22 +3239,7 @@ function deploymentCard(repo, entry) {
       branch.title = "Abrir rama " + entry.branch + " en GitHub";
       path.append(branch);
     }
-    if (entry.staleSince) {
-      const note = el(
-        "time",
-        "deployment-note",
-        "Última consulta · " + timeOfDay(entry.staleSince) + " ART",
-      );
-      note.dateTime = new Date(entry.staleSince).toISOString();
-      note.title = entry.at
-        ? "Última consulta " +
-          date(entry.staleSince) +
-          " ART · Último despliegue " +
-          date(entry.at) +
-          " ART"
-        : "Última consulta " + date(entry.staleSince) + " ART";
-      meta.append(note);
-    } else if (entry.at) {
+    if (entry.at) {
       const stamp = el("time", "", date(entry.at) + " ART");
       stamp.dateTime = new Date(entry.at).toISOString();
       stamp.title = "Inicio del último despliegue en Dokploy";
@@ -3275,11 +3260,22 @@ function deploymentCard(repo, entry) {
     retry.type = "button";
     meta.append(div("deployment-actions flex", repoLink, retry));
   }
-  return div(
+  const card = div(
     "release-project deployment-card",
     div("release-row flex", project(repo, span("", mode)), badges),
     meta,
   );
+  if (entry?.staleSince) {
+    const note = el(
+      "time",
+      "deployment-note",
+      "Última consulta · " + date(entry.staleSince) + " ART",
+    );
+    note.dateTime = new Date(entry.staleSince).toISOString();
+    note.title = "Última consulta exitosa a Dokploy";
+    card.append(note);
+  }
+  return card;
 }
 function releaseRow(repo, x, showPause = false) {
   const enabled = data.publish.includes(repo);

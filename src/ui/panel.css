@@ -3648,7 +3648,11 @@ dialog .selector-consent:has(input:disabled) {
   margin-left: auto;
 }
 .deployment-note {
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
   color: color-mix(in srgb, var(--orange) 86%, var(--muted));
+  overflow-wrap: anywhere;
 }
 .policy-edit {
   border: 0;
