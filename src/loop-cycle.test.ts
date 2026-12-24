@@ -1990,3 +1990,44 @@ test("a limited scope review can use Codex but cannot close a PR", async () => {
   expect((await check()).vote).toBeUndefined();
   expect(s.events).toHaveLength(1);
 });
+
+test("context invalidation between insight validation and resumption suppresses archive, resolve, dismiss, and assess effects", async () => {
+  for (const mode of ["archive", "resolve", "dismiss", "assess"] as const) {
+    const s = fixture();
+    if (mode === "archive" || mode === "dismiss") {
+      s.pr.state = "closed";
+      s.sync();
+      if (mode === "dismiss") s.task.remoteArchived = true;
+      await new LoopEffects(s.db).once(repo, "close", "w/pr/8", head, async () => "closed");
+    } else if (mode === "resolve") {
+      s.pr.merged = true;
+      s.pr.state = "closed";
+      s.sync();
+    } else {
+      s.board.tasks = [];
+      s.board.waiting = [issue];
+    }
+    let insightCalls = 0;
+    s.google.insight = () => {
+      insightCalls++;
+      return new Promise((resolve) => {
+        queueMicrotask(() => {
+          resolve({ state: s.control.remote, etag: "e" });
+          queueMicrotask(() => {
+            s.control.paused = true;
+          });
+        });
+      });
+    };
+    await s.loops.tick();
+    expect(insightCalls).toBe(1);
+    expect(s.control.paused).toBeTrue();
+    expect(s.events).toEqual([]);
+    const effects = s.db
+      .query<{ kind: string }, [string, string]>(
+        "SELECT kind FROM loop_effects WHERE repo=? AND kind!=?",
+      )
+      .all(repo, "close");
+    expect(effects).toEqual([]);
+  }
+});
