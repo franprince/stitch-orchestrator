@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -68,6 +69,10 @@ class Release(unittest.TestCase):
         for key, wrong in (("run_attempt", 1), ("conclusion", "skipped"), ("head_sha", LIVE), ("steps", [])):
             with patch.dict(jobs[0], {key: wrong}), self.assertRaises(ValueError):
                 source.verified_run(SHA)
+        with patch.dict(runs[1], status="in_progress", conclusion=None), self.assertRaises(source.PendingChecks):
+            source.verified_run(SHA)
+        with patch.dict(runs[1], conclusion="failure"), self.assertRaisesRegex(ValueError, "Unsuccessful"):
+            source.verified_run(SHA)
         runs.pop()
         with self.assertRaises(ValueError):
             source.verified_run(SHA)
@@ -233,3 +238,108 @@ class ProductionBoundary(unittest.TestCase):
             with patch.dict(self.row, {key: wrong}), self.assertRaises(ValueError):
                 self.site.select(OLD, NEW, "base")
         self.assertFalse(self.writes)
+
+
+class Prefetch(unittest.TestCase):
+    @patch.dict("os.environ", STITCH_SSH="target")
+    @patch("ui_release.run", return_value=SHA + "\n")
+    def test_pinned_vps_pull_and_revision(self, run):
+        for invalid in ("latest", NEW + " extra", NEW + "\n"):
+            with self.assertRaises(ValueError):
+                ui.prefetch(invalid, SHA)
+        run.assert_not_called()
+        ui.prefetch(NEW, SHA)
+        args = run.call_args.args
+        self.assertEqual(args[-2], "target")
+        self.assertIn("sudo -n docker pull " + source.IMAGE + "@" + NEW, args[-1])
+        self.assertIn("org.opencontainers.image.revision", args[-1])
+        run.return_value = LIVE
+        with self.assertRaisesRegex(ValueError, "revision"):
+            ui.prefetch(NEW, SHA)
+
+    @patch("sys.argv", ["ui_rollout.py", "--apply"])
+    @patch("ui_release.tip", return_value=SHA)
+    @patch("ui_release.History")
+    @patch("ui_release.release")
+    @patch("ui_rollout.Production")
+    @patch("ui_rollout.prefetch")
+    def test_pending_pull_failure_and_stale_tip_do_not_select(self, pull, production, release, history, tip):
+        history.return_value.latest_ui.return_value = SHA
+        site = production.return_value
+        site.baseline.return_value = dict(old=OLD, live=LIVE)
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", UI_STATE=root):
+            release.side_effect = source.PendingChecks("Container release")
+            ui.main()
+            pull.assert_not_called()
+            site.baseline.assert_not_called()
+            release.side_effect = None
+            release.return_value = NEW, (7, 1)
+            pull.side_effect = ConnectionError()
+            with self.assertRaises(ConnectionError):
+                ui.main()
+            pull.assert_called_once_with(NEW, SHA)
+            pull.side_effect = None
+            tip.side_effect = [SHA, SHA, LIVE]
+            with patch("ui_release.verified_run", return_value=(7, 1)), self.assertRaisesRegex(ValueError, "Stale"):
+                ui.main()
+            self.assertFalse((Path(root) / "attempt.json").exists())
+        site.select.assert_not_called()
+        site.deploy.assert_not_called()
+
+
+class LatestUI(unittest.TestCase):
+    def test_unrelated_followup_preserves_exact_merge_but_mixed_ui_blocks(self):
+        with tempfile.TemporaryDirectory() as root:
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                    text=True).strip()
+
+            def commit(name, text):
+                (Path(root) / name).write_text(text)
+                git("add", ".")
+                git("commit", "-qm", text)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q", "-b", "develop")
+            history = object.__new__(source.History)
+            history.path = str(Path(root) / ".git")
+            (Path(root) / "src").mkdir()
+            commit("src/page.ts", "base")
+            git("switch", "-qc", "help")
+            commit("src/page.ts", "help")
+            git("switch", "-q", "develop")
+            git("merge", "--no-ff", "-qm", "merge help", "help")
+            merge = git("rev-parse", "HEAD")
+            tip = commit("src/worker.ts", "worker only")
+            self.assertEqual(history.latest_ui(tip), merge)
+            (Path(root) / "src/page.ts").write_text("new page")
+            mixed = commit("src/worker.ts", "mixed")
+            self.assertEqual(history.latest_ui(mixed), mixed)
+            self.assertFalse(history.dashboard(mixed))
+            build = commit("Dockerfile.ui", "new image")
+            self.assertEqual(history.latest_ui(build), build)
+            self.assertFalse(history.dashboard(build))
+
+    @patch("sys.argv", ["ui_rollout.py", "--apply"])
+    @patch("ui_release.tip", return_value=LIVE)
+    @patch("ui_release.History")
+    @patch("ui_release.release", return_value=(NEW, (7, 1)))
+    @patch("ui_release.verified_run", return_value=(7, 1))
+    @patch("ui_rollout.Production")
+    @patch("ui_rollout.prefetch")
+    def test_use_only_ui_digest_once_across_non_ui_merges(self, pull, production, checks, release, history, tip):
+        history.return_value.latest_ui.return_value = SHA
+        site = Fixture()
+        site.baseline = lambda: dict(old=OLD, live="previous", previous="base", worker="worker")
+        production.return_value = site
+        with tempfile.TemporaryDirectory() as root, patch.dict("os.environ", UI_STATE=root):
+            ui.main()
+            tip.return_value = "c" * 40
+            ui.main()
+            state = json.loads((Path(root) / "attempt.json").read_text())
+            self.assertEqual((state["phase"], state["sha"], state["tip"]), ("done", SHA, tip.return_value))
+        pull.assert_called_once_with(NEW, SHA)
+        release.assert_called_once_with(SHA)
+        self.assertEqual(site.writes, [NEW])

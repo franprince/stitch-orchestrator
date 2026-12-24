@@ -79,6 +79,14 @@ class History:
     def git(self, *args):
         return run("git", "--git-dir", self.path, *args)
 
+    def latest_ui(self, tip):
+        # A later backend-only merge must neither suppress nor replace a pending UI release.
+        paths = sorted(BUILD | {"src/ui"})
+        sha = self.git("log", "--first-parent", "-1", "--format=%H", tip, "--", *paths).strip()
+        require(SHA.fullmatch(sha), "Missing UI history")
+        require(not self.git("diff", "--name-only", sha, tip, "--", *paths), "UI inputs changed")
+        return sha
+
     def dashboard(self, sha, pending=False):
         parents = self.git("show", "-s", "--format=%P", sha).split()
         paths = set(self.git("diff", "--no-renames", "--name-only", "-z", sha + "^1", sha)
@@ -99,6 +107,10 @@ class History:
         return all(self.dashboard(commit, pending=True) for commit in chain[1:chain.index(live)])
 
 
+class PendingChecks(ValueError):
+    """A matching push run has not reached a terminal state."""
+
+
 def verified_run(sha):
     data = api(f"/actions/runs?head_sha={sha}&event=push&branch=develop&per_page=100")
     rows = data["workflow_runs"]
@@ -109,9 +121,12 @@ def verified_run(sha):
         if path not in JOBS:
             continue
         require(path not in found and row["head_sha"] == sha and row["event"] == "push"
-                and row["head_branch"] == "develop" and row["head_repository"]["full_name"] == REPO
-                and row["status"] == "completed" and row["conclusion"] == "success",
-                "Push checks not ready")
+                and row["head_branch"] == "develop" and row["head_repository"]["full_name"] == REPO,
+                "Unexpected push run")
+        if row["status"] in ("queued", "in_progress", "waiting", "pending", "requested"):
+            raise PendingChecks(path)
+        require(row["status"] == "completed" and row["conclusion"] == "success",
+                "Unsuccessful push checks")
         key = row["id"], row["run_attempt"]
         result = api("/actions/runs/%d/attempts/%d/jobs?per_page=100" % key)
         jobs = result["jobs"]

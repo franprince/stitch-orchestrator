@@ -53,17 +53,17 @@ La prueba usa una red Docker interna sin publicar puertos. En un contenedor temp
 
 ## Despliegue automático de stitch-ui
 
-El temporizador de usuario de la PC revisa la punta de `develop` cada minuto. Funciona separado de CI y del worker. GitHub Actions sigue publicando las dos imágenes sin credenciales del VPS. Si la PC está apagada, al volver revisa solo la punta vigente. Una pestaña abierta necesita recargarse para incorporar el código nuevo.
+El temporizador de usuario de la PC revisa la punta de `develop` cada minuto. Funciona separado de CI y del worker. GitHub Actions sigue publicando las dos imágenes sin credenciales del VPS. Si la PC está apagada, al volver busca el último cambio de la imagen de UI en la historia del primer padre de la punta vigente. Una pestaña abierta necesita recargarse para incorporar el código nuevo.
 
 - Se exige un PR integrado con commit de merge de dos padres. Se compara el árbol completo con el primer padre, incluidas eliminaciones y ambos lados de un cambio de nombre. [La lista permitida](../tools/pc-ci/ui_release.py) incluye `src/page.ts`, los scripts propios del panel, estilos del panel, ilustraciones, íconos y recursos. Pueden acompañarlos documentación, las pruebas del dashboard y declaraciones de globals de `batch-map.js` en Biome.
-- Documentación o pruebas solas, pushes directos, backend, API, lógica compartida, configuración, CI y cambios mixtos quedan fuera. Si hay un cambio mixto pendiente que afecta a la imagen del panel, hace falta desplegarlo manualmente antes de retomar la automatización. Los cambios intermedios ajenos a la imagen de UI se ignoran.
-- Se comprueban los jobs reales de CI y Container release para el push, el artefacto del intento, el digest de UI y la procedencia para ese SHA y workflow. Un job omitido, otra punta o una firma inválida impiden el despliegue.
-- El controlador exige que la UI actual esté sana y corresponda a su digest, que el Compose directo coincida con la copia revisada y que ambos destinos tengan auto deploy apagado. Solo cambia `STITCH_UI_DIGEST`. Comprueba el historial por identificador del pedido, el digest y revisión del contenedor, la salud de Docker y las tres rutas públicas de la primera activación. Compara el ID, arranque y contador de reinicios del worker.
+- Documentación o pruebas solas, pushes directos, backend, API, lógica compartida, configuración, CI y cambios mixtos quedan fuera. Si hay un cambio mixto pendiente que afecta a la imagen del panel, hace falta desplegarlo manualmente antes de retomar la automatización. Si un merge posterior solo tocó archivos ajenos a la imagen, se conserva el candidato pendiente y se comprueba que sus archivos de construcción y ejecución coincidan con los de la punta actual. Se usa el digest del merge exclusivo de UI. Un cambio de punta durante la comprobación interrumpe el intento y obliga a reevaluar en el próximo ciclo.
+- Se comprueban los jobs reales de CI y Container release para el push, el artefacto del intento, el digest de UI y la procedencia para ese SHA y workflow. Mientras los jobs siguen en cola o en ejecución, vuelve a comprobarlos en el siguiente ciclo. Un job omitido, otra punta o una firma inválida impiden el despliegue.
+- El controlador exige que la UI actual esté sana y corresponda a su digest, que el Compose directo coincida con la copia revisada y que ambos destinos tengan auto deploy apagado. Antes de cambiar `STITCH_UI_DIGEST`, la PC solicita al Docker del VPS la descarga por digest y verifica la etiqueta de revisión contra el SHA del merge. Si falla la descarga, la configuración anterior sigue intacta. Comprueba el historial por identificador del pedido, el digest y revisión del contenedor, la salud de Docker y las tres rutas públicas de la primera activación. Compara el ID, arranque y contador de reinicios del worker.
 - Ante un fallo confirmado del deploy o de las comprobaciones posteriores, restaura y verifica el digest anterior. Si no puede confirmar el resultado, detecta otra operación o falla la reversión, deja el intento pendiente para conciliación. Nunca reinicia el worker. La verificación pública usa la pantalla de acceso y deja los datos privados protegidos.
 
 ### Activación después del merge
 
-1. Verificá y desplegá manualmente la imagen de UI del merge inicial, que incluye cambios mixtos de herramientas y ayuda. Confirmá la base sana según la primera activación. Dejá el worker intacto.
+1. Verificá y desplegá manualmente la imagen de UI del merge inicial, que incluye cambios mixtos de herramientas y ayuda. Confirmá la base sana según la primera activación. Si el registro rechaza la descarga de Compose, ejecutá en el VPS `sudo -n docker pull "ghcr.io/franprince/stitch-orchestrator@${STITCH_UI_DIGEST}"` con el digest de UI verificado antes de desplegar. Dejá el worker intacto.
 2. En la PC con Python 3, systemd de usuario, Git, sesión de `gh` con verificación de atestaciones, acceso de lectura a GHCR, SSH con host conocido y el CLI local de Dokploy configurado, instalá una copia revisada desde la raíz. El controlador usa el cliente del plugin Dokploy 1.0.0. Volvé a revisar y copiar los archivos si cambia el controlador, el plugin o el Compose.
 
 ```sh
@@ -73,7 +73,7 @@ install -m 600 tools/pc-ci/ui_release.py tools/pc-ci/ui_rollout.py deploy/dokplo
 install -m 644 tools/pc-ci/stitch-ui.service tools/pc-ci/stitch-ui.timer "$HOME/.config/systemd/user/"
 ```
 
-3. Creá `$dir/host.env` con permisos 0600 y estos valores locales. Usá el SSH de la PC con permiso para `sudo -n docker ps` y `sudo -n docker inspect`. Usá una sola instalación activa. No incluyas tokens ni claves en este archivo.
+3. Creá `$dir/host.env` con permisos 0600 y estos valores locales. El usuario SSH de la PC necesita ejecutar con `sudo -n` los comandos `docker ps`, `docker inspect`, `docker pull` y `docker image inspect`. Verificá que el Docker del VPS pueda leer la imagen de GHCR con ese usuario y sudo. Dokploy puede usar un acceso diferente. Dejá desactivada la descarga forzada de imágenes en el Compose para que use el digest ya descargado. Usá una sola instalación activa. No incluyas tokens ni claves en este archivo.
 
 ```ini
 STITCH_SSH=<destino SSH del VPS>
