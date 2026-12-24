@@ -9619,22 +9619,27 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   modalSubmit.tagName = "BUTTON";
   modalSubmit.type = "submit";
   modalSubmit.textContent = "Encolar release";
+  const modalBody = makeElement("", "div");
+  modalBody.className = "dialog-body";
+  modalBody.append(modalLead, modalTarget, modalConfirm, modalWarning);
   const modalActions = makeElement("", "div");
   modalActions.className = "dialog-actions flex";
   modalActions.append(modalCancel, modalSubmit);
-  modalForm.append(
-    modalTitle,
-    modalLead,
-    modalTarget,
-    modalConfirm,
-    modalCsrf,
-    modalWarning,
-    modalActions,
-  );
-  modalDialog.append(modalForm);
-  modalDialog.querySelector = (sel: string) => (sel === "form" ? modalForm : makeElement());
+  const modalFooter = makeElement("", "div");
+  modalFooter.className = "modal-footer";
+  modalFooter.append(modalActions);
+  modalForm.append(modalCsrf, modalBody, modalFooter);
+  modalDialog.append(modalTitle, modalForm);
+  modalDialog.querySelector = (sel: string) =>
+    sel === "form" ? modalForm : sel === ".dialog-body" ? modalBody : makeElement();
   modalForm.querySelector = (sel: string) =>
-    sel === ".dialog-actions" ? modalActions : sel === "#release-feedback" ? null : makeElement();
+    sel === ".dialog-body"
+      ? modalBody
+      : sel === ".dialog-actions"
+        ? modalActions
+        : sel === "#release-feedback"
+          ? null
+          : makeElement();
 
   const replaced: string[] = [];
   const locationObj: any = {
@@ -10020,6 +10025,9 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   modalTarget.value = otherRepo;
   modalTarget.onchange();
   expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalLead.textContent).toBe(
+    "Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.",
+  );
   expect(modalSubmit.textContent).toBe("Encolar release");
   expect(modalWarning.textContent).toBe("Publicar en producción · " + otherRepo);
   nextFetch = async () =>
@@ -10042,6 +10050,9 @@ test("renderBatchDetail, releaseDetail, and submitMutation unify detail-modal JS
   modalCancel.onclick();
   expect(modalDialog.open).toBeFalse();
   expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalLead.textContent).toBe(
+    "Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.",
+  );
   expect(modalSubmit.textContent).toBe("Encolar release");
 
   document.getElementById("new").onclick();
@@ -17031,4 +17042,407 @@ test("loops UI prioritizes blocked message over legacy Great progress when healt
   expect(text(alerts[1])).toContain(`${repo} · Latencia · Stitch solicita información.`);
   expect(text(alerts[1])).not.toContain("Óptimo");
   expect(text(alerts[1])).not.toContain("Great");
+});
+
+test("release retry handoff updates #modal .dialog-body intro and restores on close", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-test");
+  expect(html).toMatch(
+    /<dialog id="modal" aria-labelledby="create-title">\s*<div class="dialog-header">\s*<h2 id="create-title" tabindex="-1">Crear release manual<\/h2>[\s\S]*?<\/div>\s*<form class="dialog-form" method="post" action="\/dashboard\/release">[\s\S]*?<div class="dialog-body">\s*<p>Si hay cambios, Stitch creará una rama desde develop\. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción\.<\/p>[\s\S]*?<\/div>\s*<div class="modal-footer">/,
+  );
+
+  const source = uiText("panel.js");
+  const reasonsSource = uiText("reasons.js");
+  const batchMapSource = uiText("batch-map.js");
+  const loopsSource = uiText("loops.js");
+  const processingSource = uiText("processing.js");
+  const resolutionSource = uiText("resolution.js");
+  const unblockSource = uiText("unblock.js");
+
+  const repo = "franprince/demo-app";
+  const defaultLead =
+    "Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.";
+  const elements = new Map<string, any>();
+
+  function makeClassList(el: any) {
+    return {
+      add: (...c: string[]) => {
+        const set = new Set((el.className || "").split(/\s+/).filter(Boolean));
+        for (const x of c) set.add(x);
+        el.className = [...set].join(" ");
+      },
+      remove: (...c: string[]) => {
+        const set = new Set((el.className || "").split(/\s+/).filter(Boolean));
+        for (const x of c) set.delete(x);
+        el.className = [...set].join(" ");
+      },
+      toggle: (c: string, force?: boolean) => {
+        const set = new Set((el.className || "").split(/\s+/).filter(Boolean));
+        const next = force ?? !set.has(c);
+        if (next) set.add(c);
+        else set.delete(c);
+        el.className = [...set].join(" ");
+        return next;
+      },
+      contains: (c: string) => (el.className || "").split(/\s+/).filter(Boolean).includes(c),
+    };
+  }
+
+  function walk(node: any): any[] {
+    if (!node || typeof node !== "object") return [];
+    const out: any[] = [node];
+    for (const child of node.children ?? []) out.push(...walk(child));
+    return out;
+  }
+
+  function matchesSelector(node: any, sel: string): boolean {
+    if (!node || typeof node !== "object") return false;
+    if (sel.startsWith("#")) return node.id === sel.slice(1);
+    if (sel.startsWith(".")) {
+      return (node.className || "").split(/\s+/).filter(Boolean).includes(sel.slice(1));
+    }
+    return node.tagName === sel.toUpperCase();
+  }
+
+  function makeElement(id = "", tag = "div") {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, ((e?: any) => void)[]>();
+    const el: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      value: "",
+      hidden: false,
+      disabled: false,
+      open: false,
+      scrollTop: 0,
+      children: [] as any[],
+      parentNode: null as any,
+      style: {},
+      dataset: {},
+      options: [] as any[],
+      add(opt: any) {
+        this.options.push(opt);
+      },
+      append(...nodes: any[]) {
+        for (const n of nodes) {
+          if (n && typeof n === "object") n.parentNode = this;
+          this.children.push(n);
+        }
+      },
+      replaceChildren(...nodes: any[]) {
+        this.children = [];
+        this.append(...nodes);
+        this.textContent = nodes
+          .map((n) => (typeof n === "string" ? n : n?.textContent || ""))
+          .join("");
+      },
+      replaceWith(node: any) {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) {
+          if (node && typeof node === "object") node.parentNode = this.parentNode;
+          this.parentNode.children.splice(idx, 1, node);
+        }
+        this.parentNode = null;
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      contains(target: any) {
+        return walk(this).includes(target);
+      },
+      querySelector(sel: string) {
+        const descendants = walk(this).slice(1);
+        return descendants.find((n) => matchesSelector(n, sel)) ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const descendants = walk(this).slice(1);
+        return descendants.filter((n) => matchesSelector(n, sel));
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+      addEventListener(type: string, fn: (e?: any) => void) {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      dispatchEvent(type: string) {
+        for (const fn of listeners.get(type) ?? []) fn({ target: this });
+      },
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        const wasOpen = this.open;
+        this.open = false;
+        if (wasOpen) {
+          this.onclose?.();
+          this.dispatchEvent("close");
+        }
+      },
+      focus() {},
+      closest(sel: string) {
+        let cur: any = this;
+        while (cur) {
+          if (matchesSelector(cur, sel)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+    };
+    el.classList = makeClassList(el);
+    return el;
+  }
+
+  const document: any = {
+    hidden: false,
+    body: makeElement("", "body"),
+    activeElement: null,
+    getElementById(id: string) {
+      if (!elements.has(id)) elements.set(id, makeElement(id));
+      return elements.get(id);
+    },
+    createElement(tag: string) {
+      return makeElement("", tag);
+    },
+    createElementNS(_ns: string, tag: string) {
+      return makeElement("", tag);
+    },
+    querySelector(sel: string) {
+      if (sel === "dialog[open]") {
+        return [elements.get("detail"), elements.get("modal")].find((d) => d?.open) ?? null;
+      }
+      return null;
+    },
+    querySelectorAll(sel: string) {
+      if (sel === "dialog") {
+        return [document.getElementById("detail"), document.getElementById("modal")];
+      }
+      return [];
+    },
+    addEventListener() {},
+  };
+
+  // Real #notice dismiss button required at panel.js init
+  const noticeDismiss = makeElement("", "button");
+  noticeDismiss.className = "dismiss";
+  document.getElementById("notice").append(noticeDismiss);
+
+  // Real #detail structure
+  const detailDialog = document.getElementById("detail");
+  detailDialog.tagName = "DIALOG";
+  const detailTitle = document.getElementById("detail-title");
+  detailTitle.tagName = "H2";
+  const detailContent = document.getElementById("detail-content");
+  detailDialog.append(detailTitle, detailContent);
+
+  // Real #modal structure matching src/page.ts (intro <p> nested inside .dialog-body, NOT direct child of <form>)
+  const modalDialog = document.getElementById("modal");
+  modalDialog.tagName = "DIALOG";
+  const modalHeader = makeElement("", "div");
+  modalHeader.className = "dialog-header";
+  const modalTitle = document.getElementById("create-title");
+  modalTitle.tagName = "H2";
+  modalTitle.textContent = "Crear release manual";
+  modalHeader.append(modalTitle);
+
+  const modalForm = makeElement("", "form");
+  modalForm.className = "dialog-form";
+  modalForm.method = "post";
+  modalForm.action = "/dashboard/release";
+
+  const modalCsrf = makeElement("", "input");
+  modalCsrf.type = "hidden";
+  modalCsrf.name = "csrf";
+  modalCsrf.value = "csrf-1";
+
+  const modalBody = makeElement("", "div");
+  modalBody.className = "dialog-body";
+  const modalLead = makeElement("", "p");
+  modalLead.textContent = defaultLead;
+  const modalLabel = makeElement("", "label");
+  const modalTarget = document.getElementById("target");
+  modalTarget.tagName = "SELECT";
+  modalTarget.name = "repo";
+  modalLabel.append(modalTarget);
+  const modalConfirm = document.getElementById("confirmRepo");
+  modalConfirm.tagName = "INPUT";
+  modalConfirm.name = "confirm";
+  const modalRoute = makeElement("", "div");
+  modalRoute.className = "route flex";
+  const modalWarning = document.getElementById("warning");
+  modalWarning.tagName = "P";
+  modalBody.append(modalLead, modalLabel, modalConfirm, modalRoute, modalWarning);
+
+  const modalFooter = makeElement("", "div");
+  modalFooter.className = "modal-footer";
+  const modalFeedback = document.getElementById("release-feedback");
+  modalFeedback.className = "modal-feedback";
+  const modalActions = makeElement("", "div");
+  modalActions.className = "dialog-actions flex";
+  const modalCancel = document.getElementById("cancel");
+  modalCancel.tagName = "BUTTON";
+  modalCancel.type = "button";
+  const modalSubmit = document.getElementById("submit");
+  modalSubmit.tagName = "BUTTON";
+  modalSubmit.type = "submit";
+  modalSubmit.textContent = "Encolar release";
+  modalActions.append(modalCancel, modalSubmit);
+  modalFooter.append(modalFeedback, modalActions);
+
+  modalForm.append(modalCsrf, modalBody, modalFooter);
+  modalDialog.append(modalHeader, modalForm);
+
+  // Sanity-check: intro <p> is NOT a direct child of <form>, matching the real page
+  expect(modalForm.children.includes(modalLead)).toBeFalse();
+  expect(modalBody.children.includes(modalLead)).toBeTrue();
+
+  const baseData: Record<string, any> = sampleSnapshot();
+  baseData.csrf = "csrf-1";
+  baseData.batchRepos = [repo];
+  baseData.publish = [repo];
+  baseData.stopped = [];
+  baseData.releases = [];
+
+  const api = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "FormData",
+    "AbortSignal",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    `${classificationSource}
+    ${reasonsSource}
+    ${batchMapSource}
+    ${loopsSource}
+    ${processingSource}
+    ${resolutionSource}
+    ${unblockSource}
+    ${source}
+    return {
+      releaseDetail,
+      getData: () => data,
+    };`,
+  )(
+    baseData,
+    document,
+    { addEventListener() {}, setTimeout: () => 1, clearTimeout() {} },
+    { hash: "#releases", search: "", replace() {}, reload() {} },
+    { replaceState() {} },
+    async () => Response.json({ commits: [], files: [] }),
+    FormData,
+    AbortSignal,
+    function Option(text: string, value: string) {
+      return { text, value };
+    },
+    { escape: (s: string) => s },
+    () => 1,
+    () => {},
+    () => 1,
+  );
+
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  // 1. Standard retry (neither merge nor onlyPR)
+  const standardFailed = {
+    repo,
+    version: "v2.0.0",
+    start: Date.now() - 60_000,
+    state: "failed",
+    message: "CI failed",
+  };
+  api.getData().releases = [standardFailed];
+  api.releaseDetail(standardFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalTitle.textContent).toBe("Reintentar release");
+  expect(modalLead.textContent).toBe(
+    "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.",
+  );
+  expect(modalSubmit.textContent).toBe("Reintentar release");
+  expect(modalWarning.textContent).toBe("Reintentar v2.0.0 · Publicar en producción · " + repo);
+  // Closing #modal restores manual release intro copy and labels
+  modalDialog.close();
+  expect(modalDialog.open).toBeFalse();
+  expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalLead.textContent).toBe(defaultLead);
+  expect(modalSubmit.textContent).toBe("Encolar release");
+  expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
+
+  // 2. Verify-without-publishing (onlyPR) retry
+  const onlyPrFailed = {
+    ...standardFailed,
+    version: "v2.0.1-onlypr",
+    onlyPR: true,
+  };
+  api.getData().releases = [onlyPrFailed];
+  api.releaseDetail(onlyPrFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Reintentar release…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalTitle.textContent).toBe("Reintentar verificación");
+  expect(modalLead.textContent).toBe("Actualiza el PR y comprueba el CI sin publicar.");
+  expect(modalLead.textContent).not.toContain("creará una rama");
+  expect(modalLead.textContent).not.toContain("hará merge en main");
+  expect(modalSubmit.textContent).toBe("Reintentar release");
+  expect(modalWarning.textContent).toBe("Verificar sin publicar · " + repo + " (v2.0.1-onlypr)");
+  // Closing via #cancel restores manual release intro copy and labels
+  modalCancel.onclick();
+  expect(modalDialog.open).toBeFalse();
+  expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalLead.textContent).toBe(defaultLead);
+  expect(modalSubmit.textContent).toBe("Encolar release");
+  expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
+
+  // 3. Post-merge production verification (merge) retry
+  const mergedFailed = {
+    ...standardFailed,
+    version: "v2.0.2-merged",
+    merge: "c".repeat(40),
+  };
+  api.getData().releases = [mergedFailed];
+  api.releaseDetail(mergedFailed);
+  walk(detailContent)
+    .find((n) => n.tagName === "BUTTON" && textOf(n) === "Verificar producción…")
+    .onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalTitle.textContent).toBe("Verificar producción");
+  expect(modalLead.textContent).toBe("Solo comprueba la publicación del commit integrado.");
+  expect(modalLead.textContent).not.toContain("creará una rama");
+  expect(modalLead.textContent).not.toContain("hará merge en main");
+  expect(modalSubmit.textContent).toBe("Verificar producción");
+  expect(modalWarning.textContent).toBe("Verificar producción · " + repo + " (v2.0.2-merged)");
+  // Closing #modal restores manual release intro copy and labels
+  modalDialog.close();
+  expect(modalDialog.open).toBeFalse();
+  expect(modalTitle.textContent).toBe("Crear release manual");
+  expect(modalLead.textContent).toBe(defaultLead);
+  expect(modalSubmit.textContent).toBe("Encolar release");
+  expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
 });

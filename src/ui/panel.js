@@ -4888,10 +4888,11 @@ $("repo").onchange = () => {
   display();
 };
 const releaseForm = $("modal").querySelector("form");
+const releaseBodyEl = releaseForm?.querySelector?.(".dialog-body");
 const releaseTitleEl = $("create-title");
-const releaseLeadEl =
-  Array.from(releaseForm?.children || []).find((n) => n.tagName === "P" && !n.id && !n.className) ||
-  null;
+const findReleaseLead = (box) =>
+  Array.from(box?.children || []).find((n) => n.tagName === "P" && !n.id && !n.className) || null;
+const releaseLeadEl = findReleaseLead(releaseBodyEl) || findReleaseLead(releaseForm);
 const releaseSubmitSvg = $("submit")?.querySelector?.("svg");
 const releaseSubmitIcon =
   releaseSubmitSvg?.tagName?.toLowerCase?.() === "svg" ? releaseSubmitSvg : null;
