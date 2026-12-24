@@ -261,18 +261,29 @@ export class Dependencies {
         const live = await fresh();
         if (live?.mergeable === true) return live;
       };
+      let verified = seen.evidence;
       const verify = async () => {
-        const evidence = await diagnosisFor(api, this.effects, x, change.files, gate.failures);
+        const evidence =
+          verified ?? (await diagnosisFor(api, this.effects, x, change.files, gate.failures));
         if (evidence.proof !== seen.proof || evidence.signature !== seen.signature)
           throw Error("Changed CI evidence");
+        verified = evidence;
         return evidence;
       };
       const retry = async () => {
         if (change.files.some((f) => f.filename.startsWith(".github/"))) return stop();
-        const state = await retryDependency(api, this.effects, x, gate.failures, seen, async () => {
-          await verify();
-          return currentFailure();
-        });
+        const state = await retryDependency(
+          api,
+          this.effects,
+          x,
+          gate.failures,
+          seen,
+          async () => {
+            await verify();
+            return currentFailure();
+          },
+          currentFailure,
+        );
         return this.save(x, state);
       };
       if (seen.transient) return retry();

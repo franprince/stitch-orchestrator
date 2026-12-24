@@ -1207,6 +1207,168 @@ test("approved Loop checks retain a billing request and require a matching green
   expect(await gate(true)).toBe("passed");
 });
 
+test("failing private runs fetch attempt jobs once in dependencyCI for both real and unstarted failures", async () => {
+  for (const started of [false, true]) {
+    const f = fixture();
+    const x = { repo: store, pr: 12, head, base, branch: f.pr.head.ref };
+    f.run.conclusion = "failure";
+    for (const j of f.jobs) {
+      j.conclusion = "failure";
+      j.steps = started ? [failedStep] : [];
+      if (!started) j.runner_id = 0;
+    }
+    const jobPaths: string[] = [];
+    const tracked: API = async (path, method, body) => {
+      if (path.includes("/jobs?")) jobPaths.push(path);
+      return f.api(path, method, body);
+    };
+    const gate = await dependencyCI(tracked, x);
+    expect(jobPaths).toEqual(["actions/runs/42/attempts/1/jobs?per_page=100"]);
+    if (started) {
+      expect(gate.state).toBe("failed");
+      if (gate.state === "failed") expect(gate.failures).toHaveLength(checks[store].length);
+    } else {
+      expect(gate).toEqual({
+        state: "waiting",
+        pc: { run: 42, attempt: 1, checkIds: [60, 61, 62, 63] },
+      });
+    }
+  }
+});
+
+test("first-sight and cached transient retries deduplicate diagnosis, job fetches and post-label log downloads", async () => {
+  // First-sight transient failure retry: 1 log fetch (diagnosisFor), 3 dependencyCI runs, 3 jobs fetches
+  {
+    const f = fixture();
+    f.enableClaude();
+    f.hooks.workflow = JSON.stringify({
+      on: {
+        pull_request: {
+          branches: ["develop"],
+          types: ["opened", "synchronize", "reopened", "labeled"],
+        },
+      },
+      jobs: Object.fromEntries(
+        checks[store].map((name, i) => [
+          "j" + i,
+          {
+            name,
+            if: "!startsWith(github.head_ref, 'stitch/') || (github.event.action == 'labeled' && github.event.label.name == 'stitch-ci' && github.base_ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository)",
+          },
+        ]),
+      ),
+    });
+    f.hooks.logs = "2026-12-23T23:54:00Z HTTP 503 Service unavailable";
+    f.run.conclusion = f.jobs[0].conclusion = "failure";
+    f.jobs[0].steps = [failedStep];
+    await f.vote();
+
+    const realNow = Date.now;
+    let sawLogs = false;
+    let afterLogsCalls = 0;
+    const paths: string[] = [];
+    const tracked: API = async (path, method = "GET", body) => {
+      if (method === "GET") paths.push(path);
+      const res = await f.api(path, method, body);
+      if (/^actions\/jobs\/\d+\/logs$/.test(path)) sawLogs = true;
+      return res;
+    };
+    const worker = new Dependencies(f.db, [store], (r) => (r === store ? tracked : async () => []));
+    try {
+      Date.now = () => {
+        if (!sawLogs) return realNow();
+        afterLogsCalls++;
+        return realNow() + (afterLogsCalls > 1 ? 2 * 60_000 : 0);
+      };
+      await worker.tick();
+    } finally {
+      Date.now = realNow;
+    }
+    expect(f.writes).toEqual([retryPost]);
+    expect(paths.filter((p) => /^actions\/jobs\/\d+\/logs$/.test(p))).toHaveLength(1);
+    expect(paths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(3);
+    expect(paths.filter((p) => p.includes("/jobs?"))).toEqual([
+      "actions/runs/42/attempts/1/jobs?per_page=100",
+      "actions/runs/42/attempts/1/jobs?per_page=100",
+      "actions/runs/42/attempts/1/jobs?per_page=100",
+    ]);
+  }
+
+  // Later-tick cached receipt retry: 1 pre-reservation log fetch, 3 dependencyCI runs, 3 jobs fetches
+  {
+    const f = await networkFailure();
+    ageAttempt(f);
+    const paths: string[] = [];
+    const tracked: API = async (path, method = "GET", body) => {
+      if (method === "GET") paths.push(path);
+      return f.api(path, method, body);
+    };
+    const worker = new Dependencies(f.db, [store], (r) => (r === store ? tracked : async () => []));
+    await worker.tick();
+    expect(f.writes).toEqual([retryPost]);
+    expect(paths.filter((p) => /^actions\/jobs\/\d+\/logs$/.test(p))).toHaveLength(1);
+    expect(paths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(3);
+    expect(paths.filter((p) => p.includes("/jobs?"))).toEqual([
+      "actions/runs/42/attempts/1/jobs?per_page=100",
+      "actions/runs/42/attempts/1/jobs?per_page=100",
+      "actions/runs/42/attempts/1/jobs?per_page=100",
+    ]);
+  }
+});
+
+test("post-prepareLabel PR or CI state changes abort requestCI without re-downloading logs", async () => {
+  for (const mode of [
+    "head",
+    "base",
+    "review",
+    "unmergeable",
+    "busy",
+    "queued",
+    "attempt",
+  ] as const) {
+    const f = await networkFailure();
+    ageAttempt(f);
+    let repoBusy = false;
+    let afterLabel = false;
+    const postLabelPaths: string[] = [];
+    const tracked: API = async (path, method = "GET", body) => {
+      if (afterLabel && method === "GET") postLabelPaths.push(path);
+      const res = await f.api(path, method, body);
+      if (path === "labels/stitch-ci" && method === "GET") {
+        afterLabel = true;
+        if (mode === "head") f.pr.head.sha = other;
+        if (mode === "base") f.branch.commit.sha = other;
+        if (mode === "review")
+          f.reviews.push({
+            state: "CHANGES_REQUESTED",
+            author_association: "OWNER",
+            user: { id: 1 },
+          });
+        if (mode === "unmergeable") f.pr.mergeable = false;
+        if (mode === "busy") repoBusy = true;
+        if (mode === "queued")
+          f.runs.push({ ...structuredClone(f.run), id: 43, status: "queued", conclusion: "" });
+        if (mode === "attempt") {
+          f.run.run_attempt = 2;
+          for (const j of f.jobs) j.run_attempt = 2;
+        }
+      }
+      return res;
+    };
+    const worker = new Dependencies(f.db, [store], (r) => (r === store ? tracked : async () => []));
+    await worker.tick(() => repoBusy);
+    expect(f.writes).toEqual([]);
+    const dispatch = f.db
+      .query<{ state: string }, []>(
+        "SELECT state FROM loop_effects WHERE kind='dependency-dispatch'",
+      )
+      .get();
+    expect(dispatch?.state).toBe("unknown");
+    expect(postLabelPaths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(1);
+    expect(postLabelPaths.filter((p) => /^actions\/jobs\/\d+\/logs$/.test(p))).toHaveLength(0);
+  }
+});
+
 async function nativeFixture(repo: string) {
   const f = fixture(repo);
   f.db.run("CREATE TABLE loop_imports(repo TEXT)");
