@@ -63,6 +63,8 @@ La [PC de respaldo](tools/pc-ci/README.md) detecta los repositorios que habilit�
 
 La plantilla reconoce proyectos de Node con npm, pnpm o Bun y archivo de bloqueo, Python con uv o requirements, Go, Rust y `make test`. Si no encuentra una verificación compatible, el PR queda sin integrar. En Bookmark Save y las nuevas instalaciones privadas, ante un bloqueo de facturación confirmado, la PC ejecuta la misma verificación en una VM descartable. Los errores de pruebas siguen el diagnóstico habitual. Si el proyecto privado ya tiene CI de PR compatible, la PC abre un PR para adaptar sus workflows de Ubuntu. Conserva los comandos, los nombres de los jobs y las condiciones de publicación. Los repositorios públicos ejecutan CI en GitHub.
 
+En PRs de Loops con **Stitch verify**, una tarea que terminó después de un pedido de corrección puede volver a revisión con la misma punta si ya tenía aprobación y no se registró un defecto en ese commit. El worker vuelve a exigir aprobación vigente y verificación del respaldo. Si GitHub conserva el rechazo de facturación junto al éxito, la PC comprueba el rechazo, el job de reemplazo y los demás checks. Si cambia la base, se solicita CI en GitHub con `stitch-ci` antes de evaluar otro respaldo.
+
 Una sola etiqueta solicita todas las ejecuciones correspondientes al mismo PR. La PC verifica las anotaciones de facturación y vuelve a comprobar cada workflow antes de iniciar la VM. El worker exige que se ejecuten y pasen todos los jobs de PR de cada workflow para la base y la punta vigentes. Consultá los [requisitos y exclusiones del respaldo](tools/pc-ci/README.md#workflows-propios).
 
 ### Diagnóstico de CI de Dependabot

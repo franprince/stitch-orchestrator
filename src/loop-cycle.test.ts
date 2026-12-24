@@ -2451,3 +2451,33 @@ test("LoopCycle.finish parallelizes workspace, readTask, and per-insight reads p
   expect(dismissed).toEqual(["i1", "i2", "i3"]);
   expect(s.events).toEqual(["archive", "dismiss", "dismiss", "dismiss"]);
 });
+
+test("a completed routine with a sent same-head request can return to managed CI, never replay the repair", async () => {
+  const s = reviewFixture();
+  await s.loops.tick();
+  s.sign("verified");
+  s.control.ci = true;
+  await s.boot().tick();
+  const effects = new LoopEffects(s.db);
+  await effects.once(repo, "fix", "w/t", fingerprint(8, head), async () => "sent");
+  s.task.updated = Date.now() + 1000;
+  const next = s.boot();
+  await next.tick();
+  expect(next.pendingReview(repo, 8, head)).toEqual({ reason: expect.stringContaining("CI") });
+  expect(s.events).toHaveLength(1);
+  expect(s.pr.merged).toBeFalse();
+  s.control.ci = false;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+  s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+    fingerprint(repo, "w", "t", "a", 8),
+    head,
+    "{}",
+  ]);
+  const defect = s.boot();
+  await defect.tick();
+  expect(defect.pendingReview(repo, 8, head)).toEqual({
+    reason: expect.stringContaining("Esperando otro commit"),
+  });
+  expect(s.events).toHaveLength(1);
+});
