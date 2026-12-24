@@ -4,3 +4,5 @@
 4. Verify both test suites and roll out the dispatcher, application and worker. Check live deployment and queue health.
 5. Revisit completed requests in Loop review. Bind PC confirmation to the exact imported PR, revisions and job IDs over the existing SSH channel. Keep the merge decision in the worker.
 6. Test refusal, expiry, unrelated failures, changed bases and duplicate protection. Verify the rollout separately against Bookmark Save.
+7. Separate the PC read window from confirmation validity. Prioritize an unread confirmation only for the current project, PR and commit. Exercise slow rotations with an isolated database.
+8. Reuse the verified ancestor and Loop effects receipt to synchronize a blocked managed PR once. Exercise changed heads, conflicts, altered workflow files and replay.
