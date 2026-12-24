@@ -75,6 +75,7 @@
           "join",
           "levels",
           "link",
+          "modelIcon",
           "modelName",
           "nodeStatus",
           "otherPRs",

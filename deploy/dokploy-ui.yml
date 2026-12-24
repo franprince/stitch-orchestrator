@@ -1,0 +1,25 @@
+# Separate Compose project. Keep the existing stitch-worker application and its host route.
+services:
+  stitch-ui:
+    image: ghcr.io/franprince/stitch-orchestrator@${STITCH_UI_DIGEST:?Set the verified UI digest}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      STITCH_WORKER_ORIGIN: ${STITCH_WORKER_ORIGIN:?Set the private worker origin including port 3180}
+    networks: [dokploy-network]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.stitch-dashboard-ui.entrypoints: websecure
+      traefik.http.routers.stitch-dashboard-ui.tls: "true"
+      traefik.http.routers.stitch-dashboard-ui.priority: "1000"
+      traefik.http.routers.stitch-dashboard-ui.rule: >-
+        Host(`stitch.franprince.dev`) && (Method(`GET`) || Method(`HEAD`)) &&
+        (Path(`/dashboard`) || Path(`/assets/inter.woff2`) || Path(`/assets/observatory.png`))
+      traefik.http.routers.stitch-dashboard-ui.service: stitch-dashboard-ui
+      traefik.http.services.stitch-dashboard-ui.loadbalancer.server.port: "3181"
+networks:
+  dokploy-network:
+    external: true

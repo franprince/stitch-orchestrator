@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
 import { ConflictFixes } from "./conflict-fixes";
+import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
 import {
   type BaseBatchSummary,
   batchDetailData,
@@ -27,6 +28,7 @@ import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
 import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
+import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
@@ -40,12 +42,10 @@ import {
   reviewRequestKey,
   reviewTarget,
 } from "./review-requests";
-import { assetPolicy } from "./ui/frame";
 import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "./worker";
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
-const cookie = "__Host-stitch";
 
 function weakEtag(...parts: string[]) {
   const hash = createHash("sha256");
@@ -111,6 +111,7 @@ export class Dashboard {
   configured = true;
   wake = () => {};
   deploymentSource?: () => string;
+  postMerge = new PostMergeChecks();
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   loopApps?: LoopApps;
@@ -968,10 +969,11 @@ export class Dashboard {
     };
   }
   private snapshotState() {
-    // Deployment updates are independent of the SQLite snapshot and its query cache.
+    // Deployments and post-merge checks are independent of the SQLite snapshot and its query cache.
     return {
       ...this.stateVersionInfo(),
       deployments: directDeployments(this.scopes, this.deploymentSource),
+      postMerge: this.postMerge.snapshot(this.scopes),
     };
   }
   snapshot(csrf: string, state = this.snapshotState()) {
@@ -986,6 +988,7 @@ export class Dashboard {
     return {
       ...base,
       deployments: state.deployments,
+      postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
       apiQuotas: apiQuotas.snapshot(),
       githubRetryAt: githubRetryAt(),
       csrf,
@@ -1014,18 +1017,7 @@ export class Dashboard {
   async handle(req: Request) {
     const u = new URL(req.url),
       path = u.pathname;
-    const headers = new Headers({
-      "Cache-Control": "private, no-store",
-      "X-Robots-Tag": "noindex, nofollow",
-      "Referrer-Policy": "no-referrer",
-      "X-Content-Type-Options": "nosniff",
-      "Content-Type": "text/html; charset=utf-8",
-    });
-    const nonce = random();
-    headers.set(
-      "Content-Security-Policy",
-      `default-src 'none'; ${assetPolicy} connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
-    );
+    const { headers, nonce } = dashboardHeaders();
     const respond = (body: string, status = 200) => new Response(body, { headers, status });
     const json = (body: unknown, status = 200) => {
       headers.set("Content-Type", "application/json; charset=utf-8");
@@ -1048,8 +1040,7 @@ export class Dashboard {
     if (!this.login.ready) return respond("No disponible", 503);
     const now = Date.now();
     for (const [k, v] of this.sessions) if (v.expires <= now) this.sessions.delete(k);
-    const sid =
-      req.headers.get("cookie")?.match(/(?:^|;\s*)__Host-stitch=([a-f0-9]{64})(?:;|$)/)?.[1] || "";
+    const sid = dashboardSession(req);
     const session = this.sessions.get(sid);
     if (req.method === "GET" && path === "/dashboard/loops/apps") {
       if (!session) return respond("", 401);
@@ -1114,6 +1105,7 @@ export class Dashboard {
           path,
           state.version,
           JSON.stringify(state.deployments ?? null),
+          JSON.stringify(state.postMerge),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,

@@ -6,6 +6,7 @@ import { dependencyCI } from "./dependency-ci";
 import { restorePlatforms } from "./dependency-lock";
 import { candidate, claimDependency, projects } from "./dependency-review";
 import type { API } from "./github";
+import { confirmChecks, pendingChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
 import { managedProjects, requests } from "./pc-queue";
@@ -1204,7 +1205,33 @@ test("approved Loop checks retain a billing request and require a matching green
   finishPC(f);
   expect(await gate(false)).toBe("blocked");
   expect(requests(f.db, [])).toHaveLength(0);
+  const [request] = pendingChecks(f.db, [repo]);
+  expect(request).toMatchObject({
+    repo: fullName(repo),
+    pr: 12,
+    head,
+    base,
+    branch,
+    original: { run: 42, attempt: 1, checkIds: [60] },
+    run: 43,
+    job: 65,
+  });
+  expect(pendingChecks(f.db, [])).toEqual([]);
+  expect(confirmChecks(f.db, request.id)).toBeTrue();
+  expect(await gate(false)).toBe("passed");
+  expect(pendingChecks(f.db, [repo])).toEqual([]);
+  f.db.run("UPDATE loop_checks SET confirmed=1");
+  expect(await gate(false)).toBe("blocked");
+  expect(confirmChecks(f.db, request.id)).toBeTrue();
+  f.jobs[0].id++;
+  expect(await gate(false)).toBe("blocked");
+  expect(confirmChecks(f.db, request.id)).toBeFalse();
   expect(await gate(true)).toBe("passed");
+  f.run.pull_requests[0].base.sha = other;
+  expect(await gate(true)).toBe("blocked");
+  const [refresh] = pendingChecks(f.db, [repo]);
+  expect(refresh.refresh).toBe(43);
+  expect(confirmChecks(f.db, refresh.id)).toBeFalse();
 });
 
 test("failing private runs fetch attempt jobs once in dependencyCI for both real and unstarted failures", async () => {
