@@ -3,22 +3,31 @@ import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import { unrelatedWorkflow } from "./loop-ci";
-import { orchestratorCI } from "./orchestrator-ci";
+import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { fullName } from "./queue";
 
-type Gate = { state: "passed" | "waiting" | "blocked" | "failed"; pc?: PCRequest };
+export type FailedJob = {
+  workflow: string;
+  run: number;
+  attempt: number;
+  id: number;
+  name: string;
+  steps: { name: string; start: number; end: number }[];
+};
+type Gate =
+  | { state: "passed" | "waiting" | "blocked"; pc?: PCRequest }
+  | { state: "failed"; failures: FailedJob[] };
 const blocked: Gate = { state: "blocked" };
 // Only the latest run per workflow counts. A successful rollup can be
 // entirely skipped. Require an actual execution pinned to this PR and base.
 export async function dependencyCI(api: API, x: Dependency, previous?: PCRequest): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
+  const required = new Map<string, readonly string[]>();
   if (repo === ownRepo) {
-    const result = await orchestratorCI(api, pr, head, base, branch);
-    return {
-      state: result === "passed" ? "passed" : result === "checking" ? "waiting" : "blocked",
-    };
-  }
+    for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
+  } else if (workflows[repo]) required.set(".github/workflows/" + workflows[repo], checks[repo]);
+  const failures: FailedJob[] = [];
   const runs = await api(prRunsPath(head));
   if (
     !Array.isArray(runs?.workflow_runs) ||
@@ -26,7 +35,6 @@ export async function dependencyCI(api: API, x: Dependency, previous?: PCRequest
     runs.total_count !== runs.workflow_runs.length
   )
     return blocked;
-  const expected = workflows[repo] && ".github/workflows/" + workflows[repo];
   const latest = new Map<string, number>();
   for (const r of runs.workflow_runs) {
     if (
@@ -41,8 +49,8 @@ export async function dependencyCI(api: API, x: Dependency, previous?: PCRequest
       return blocked;
     latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
   }
-  if (expected && !latest.has(expected)) return blocked;
-  if (!expected) {
+  for (const path of required.keys()) if (!latest.has(path)) return blocked;
+  if (!required.size) {
     // Imports have no hard-coded job contract. Prove that every missing
     // workflow is unrelated to PRs from the trusted base.
     const catalog = await api("actions/workflows?per_page=100");
@@ -72,7 +80,7 @@ export async function dependencyCI(api: API, x: Dependency, previous?: PCRequest
     )
       return blocked;
     const store =
-      repo === "asaichi-coffee" && r.path === expected && r.head_repository.private === true;
+      repo === "asaichi-coffee" && required.has(r.path) && r.head_repository.private === true;
     if (["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status)) {
       return {
         state: "waiting",
@@ -96,27 +104,71 @@ export async function dependencyCI(api: API, x: Dependency, previous?: PCRequest
     let failed = false;
     for (const j of result.jobs) {
       if (
+        repo === ownRepo &&
+        r.path === ".github/workflows/container-release.yml" &&
+        j?.name === "Publish attested GHCR image" &&
+        j.conclusion === "skipped" &&
+        j.status === "completed" &&
+        j.run_id === r.id &&
+        j.run_attempt === r.run_attempt &&
+        j.head_sha === head
+      )
+        continue;
+      if (
         j?.run_id !== r.id ||
         j.run_attempt !== r.run_attempt ||
         j.head_sha !== head ||
         j.status !== "completed" ||
         !(j.runner_id > 0) ||
-        !j.steps?.length ||
+        !Array.isArray(j.steps) ||
+        !j.steps.length ||
         !j.name ||
         j.name === "Await integration" ||
         !["success", "failure"].includes(j.conclusion)
       )
         return blocked;
       names.push(j.name);
-      if (j.conclusion === "failure") failed = true;
+      if (j.conclusion === "failure") {
+        if (
+          !Number.isSafeInteger(j.id) ||
+          j.id < 1 ||
+          typeof j.name !== "string" ||
+          j.name.length > 200 ||
+          !/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(r.path)
+        )
+          return blocked;
+        const steps: FailedJob["steps"] = [];
+        for (const step of j.steps) {
+          if (step?.conclusion !== "failure") continue;
+          const start = Date.parse(step.started_at);
+          const end = Date.parse(step.completed_at);
+          if (
+            typeof step.name !== "string" ||
+            step.name.length > 256 ||
+            !Number.isFinite(start) ||
+            !Number.isFinite(end) ||
+            end < start
+          )
+            return blocked;
+          steps.push({ name: step.name, start, end });
+        }
+        if (!steps.length || steps.length > 10) return blocked;
+        failures.push({
+          workflow: r.path,
+          run: r.id,
+          attempt: r.run_attempt,
+          id: j.id,
+          name: j.name,
+          steps,
+        });
+        failed = true;
+      }
     }
-    if (
-      r.path === expected &&
-      checks[repo].some((name) => names.filter((n) => n === name).length !== 1)
-    )
+    if (required.get(r.path)?.some((name) => names.filter((n) => n === name).length !== 1))
       return blocked;
-    if (failed && r.conclusion === "failure") return { state: "failed" };
-    if (failed || r.conclusion !== "success") return blocked;
+    if (failed !== (r.conclusion === "failure")) return blocked;
   }
+  if (failures.length > 5) return blocked;
+  if (failures.length) return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };
   return { state: "passed" };
 }

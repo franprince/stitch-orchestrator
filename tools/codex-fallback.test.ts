@@ -47,3 +47,25 @@ test("idle or malformed jobs cannot start a model and a lost model response stay
   expect(status).toBe("held");
   expect(calls).toBe(1);
 });
+
+test("subscription CI diagnosis forwards only screened evidence and the bound response", async () => {
+  const context = { fix: { action: "adjust-apk-pin", path: "Dockerfile" } };
+  const review = JSON.stringify({
+    verdict: "repair",
+    path: "Dockerfile",
+    reason: "Ajustar el pin.",
+  });
+  expect(
+    await poll(
+      async (command, body) => {
+        if (command === "claim") return { ...job, purpose: "dependency-ci", context };
+        expect(JSON.parse(body!)).toEqual({ id: job.id, claim: job.claim, review });
+        return true;
+      },
+      async (input) => {
+        expect(input).toEqual({ purpose: "dependency-ci", context, change: job.change });
+        return { model: "codex", durationMs: 1, review };
+      },
+    ),
+  ).toBe("confirmed");
+});

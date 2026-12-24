@@ -51,7 +51,17 @@ El worker busca PRs de Dependabot a `develop` en los proyectos habilitados, el p
 
 El worker verifica la identidad de Dependabot, las firmas y el parche completo. Solo admite archivos de dependencias compatibles, imágenes y cambios de SHA de acciones existentes. Sincroniza ramas desactualizadas con el SHA esperado y reconoce los commits de sincronización por sus dos padres. La PC con `stitch-codex.service` usa la sesión de ChatGPT para revisar la evidencia filtrada. El veredicto queda asociado al contenido en `loop_effects`. Una respuesta perdida no dispara otra consulta.
 
+Si un cambio en `bun.lock` pierde la restricción de libc de un paquete idéntico en todo lo demás, el worker puede restaurarla desde `develop` tras un veredicto de corrección. El commit requiere el SHA esperado. El nuevo parche vuelve a revisión y necesita CI propio.
+
 El worker puede pedir una sola regeneración o rebase al bot y cerrar propuestas duplicadas o incompatibles con evidencia concreta. Antes de integrar, vuelve a comprobar el PR, las revisiones y la punta de `develop`. Exige una ejecución exitosa para ese PR, base y SHA. En Asaichi, la PC puede repetir los cuatro jobs tras confirmar un bloqueo de facturación y verificar que el workflow coincide con el de `develop`. Sin CI verificable, o si se necesita una migración o corrección externa, no se integra el cambio. Los estados quedan en `dependency_prs` y los cambios de estado aparecen como `Dependabot` en los logs.
+
+### Diagnóstico de CI de Dependabot
+
+Un fallo real de un job genera un diagnóstico de Codex por combinación de parche, base, punta, ejecución e intento. La PC recibe el parche filtrado y señales extraídas de los pasos fallidos. Los logs completos y las URL firmadas se descartan en el worker. Un rechazo de facturación sigue el flujo de CI de respaldo.
+
+En una actualización de Alpine, el worker vincula el paso fallido con el Dockerfile del workflow en `develop`. Si apk informa que el paquete requiere la siguiente versión menor, Codex puede seleccionar el ajuste del pin conservando la restricción. También puede pedir que Dependabot regenere un manifiesto o un lockfile, o cerrar una propuesta con incompatibilidad comprobada. Un error de red o una prueba fallida sin relación demostrada con la dependencia dejan el PR abierto y el worker sigue comprobando GitHub.
+
+El worker valida de nuevo el intento, el diagnóstico, el PR y las revisiones antes de escribir. Usa el SHA esperado y solo admite un commit de ajuste de CI por PR. Cada cambio efectivo requiere revisión de la nueva evidencia y CI exitoso para esa punta y base. El estado `diagnosing` aparece en `dependency_prs` y la decisión queda en `loop_effects` como `dependency-diagnosis`.
 
 ## CI de respaldo en la PC
 

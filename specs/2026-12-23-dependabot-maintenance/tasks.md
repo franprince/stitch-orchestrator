@@ -4,3 +4,7 @@
 - [x] Persist subscription reviews and bounded repair attempts.
 - [x] Gate merges on fresh checks and extend private dispatch.
 - [x] Verify worker and dispatcher behavior.
+- [x] Restore unchanged native package constraints on a verified Bun repair and test against the observed lockfile.
+- [x] Capture verified failed jobs and minimal evidence.
+- [x] Enable one subscription diagnosis per failure and bounded corrective writes.
+- [x] Prove rejection, repair, closure and fresh CI behavior including the #425 regression.

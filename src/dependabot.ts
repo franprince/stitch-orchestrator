@@ -1,11 +1,14 @@
 import type { Database } from "bun:sqlite";
 import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI } from "./dependency-ci";
+import { failureKey } from "./dependency-diagnosis";
+import { commitDependency, lockRepair } from "./dependency-lock";
 import {
   active,
   candidate,
   current,
   type Dependency,
+  diagnosisFor,
   inspect,
   offer,
   projects,
@@ -18,10 +21,11 @@ import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
 import { oid } from "./review-patch";
 
-type Status = "sync" | "review" | "waiting" | "repair" | "blocked" | "closed" | "merged";
+type Status =
+  "diagnosing" | "sync" | "review" | "waiting" | "repair" | "blocked" | "closed" | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
 const minute = 60000;
-const running = (s: Status) => ["sync", "review", "waiting"].includes(s);
+const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].includes(s);
 
 export class Dependencies {
   private effects: LoopEffects;
@@ -30,6 +34,7 @@ export class Dependencies {
     private db: Database,
     private enabled: string[],
     private client: (repo: string) => API = dependencyAPI,
+    private commit = commitDependency,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
@@ -65,7 +70,7 @@ export class Dependencies {
   busy(repo: string) {
     return !!this.db
       .query(
-        "SELECT 1 FROM dependency_prs WHERE repo=? AND status IN ('sync','review','waiting') AND updated>?",
+        "SELECT 1 FROM dependency_prs WHERE repo=? AND status IN ('sync','review','waiting','diagnosing') AND updated>?",
       )
       .get(repo, Date.now() - 3 * minute);
   }
@@ -139,16 +144,19 @@ export class Dependencies {
     const stop = () => this.save(x, "blocked");
     if (!evidence) return stop();
     const { patch, p, change, stale } = evidence;
-    const fresh = async () => {
+    const fresh = async (sync = false) => {
       const live = await current(api, x);
-      return !busy(repo) && active(this.controls, repo) && projects(this.db, this.enabled).has(repo)
+      return (sync || live?.base.sha === base) &&
+        !busy(repo) &&
+        active(this.controls, repo) &&
+        projects(this.db, this.enabled).has(repo)
         ? live
         : undefined;
     };
     const repair = async (command: "rebase" | "recreate") => {
       // One regeneration per PR, including across restarts, new heads
       // and uncertain GitHub replies. Never post free-form reviewer output.
-      if (!(await fresh())) return stop();
+      if (!(await fresh(command === "rebase"))) return stop();
       const receipt = await this.effects.once(repo, "dependency-repair", key, "once", async () => {
         await api("issues/" + pr + "/comments", "POST", { body: "@dependabot " + command });
         return command;
@@ -159,7 +167,7 @@ export class Dependencies {
     };
     if (stale) {
       if (p.mergeable === false) return repair("rebase");
-      if (p.mergeable !== true || !(await fresh())) return stop();
+      if (p.mergeable !== true || !(await fresh(true))) return stop();
       const record = await this.effects.once(
         repo,
         "dependency-sync",
@@ -184,14 +192,28 @@ export class Dependencies {
       offer(this.db, x, patch);
       return this.save(x, "review");
     }
+    if (receipt.state !== "sent") return stop();
     const result = JSON.parse(receipt.result ?? "{}");
     const vote: ReturnType<typeof routineVote> | undefined = result.vote;
     if (!vote)
       return result.failed || Date.now() - receipt.created > 15 * minute
         ? stop()
         : this.save(x, "review");
+    if (vote.verdict === "repair" && vote.path === "bun.lock") {
+      const file = change.files.find((f) => f.filename === "bun.lock");
+      const lock = file && (await lockRepair(api, x, file));
+      if (lock) {
+        if (!(await fresh())) return stop();
+        const record = await this.effects.once(repo, "dependency-lock", key, "once", () =>
+          this.commit(x, lock),
+        );
+        return record.state === "sent" && Date.now() - record.created < 5 * minute
+          ? this.save(x, "repair")
+          : stop();
+      }
+    }
     if (vote.verdict === "repair") return repair("recreate");
-    if (vote.verdict === "obsolete") {
+    const close = async () => {
       const live = await fresh();
       if (!live || live.base.sha !== base) return stop();
       const closed = await this.effects.once(repo, "dependency-close", key, head, async () => {
@@ -200,12 +222,45 @@ export class Dependencies {
         return head;
       });
       return closed.state === "sent" ? this.save(x, "closed") : stop();
-    }
+    };
+    if (vote.verdict === "obsolete") return close();
     if (vote.verdict !== "approve" || p.mergeable !== true) return stop();
     const prior =
       old?.head === head && old.base === base && old.pc ? JSON.parse(old.pc) : undefined;
     const gate = await dependencyCI(api, x, prior);
-    if (gate.state === "failed") return repair("recreate");
+    if (gate.state === "failed") {
+      const failure = failureKey(x, patch, gate.failures);
+      const prior = this.effects.receipt(repo, "dependency-diagnosis", key, failure);
+      if (!prior || prior.state === "retry") {
+        if (!(await fresh())) return stop();
+        offer(this.db, x, patch, gate.failures);
+        return this.save(x, "diagnosing");
+      }
+      if (prior.state !== "sent") return stop();
+      const task = JSON.parse(prior.result ?? "{}");
+      const decision: ReturnType<typeof routineVote> | undefined = task.vote;
+      if (!decision)
+        return task.failed || Date.now() - prior.created > 15 * minute
+          ? stop()
+          : this.save(x, "diagnosing");
+      if (decision.verdict !== "repair" && decision.verdict !== "obsolete") return stop();
+      // Read the failed job again after the model returns. A newer rerun,
+      // replaced log, changed file or newly raised review invalidates the action.
+      const evidence = await diagnosisFor(api, this.effects, x, change.files, gate.failures);
+      if (evidence.proof !== task.proof) return stop();
+      const latest = await dependencyCI(api, x);
+      if (latest.state !== "failed" || failureKey(x, patch, latest.failures) !== failure)
+        return stop();
+      if (decision.verdict === "obsolete") return evidence.context.canClose ? close() : stop();
+      if (!evidence.context.fix || decision.path !== evidence.context.fix.path) return stop();
+      if (evidence.context.fix.action === "regenerate") return repair("recreate");
+      const fix = evidence.fix;
+      if (!fix || !(await fresh())) return stop();
+      const result = await this.effects.once(repo, "dependency-fix", key, "once", () =>
+        this.commit(x, fix.contents, fix.path),
+      );
+      return result.state === "sent" ? this.save(x, "repair") : stop();
+    }
     if (gate.state === "waiting") {
       if (
         gate.pc &&
