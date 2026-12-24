@@ -8,3 +8,6 @@
 - [x] Capture verified failed jobs and minimal evidence.
 - [x] Enable one subscription diagnosis per failure and bounded corrective writes.
 - [x] Prove rejection, repair, closure and fresh CI behavior including the #425 regression.
+- [x] Deduplicate diagnoses and retry transient jobs safely.
+- [x] Handle inconclusive Codex results through the repository Claude routine.
+- [x] Exercise recovery, rejection, rate limits, lost replies, restarts and fresh CI in isolation.

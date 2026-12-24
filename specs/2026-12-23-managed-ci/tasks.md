@@ -1,0 +1,3 @@
+- [x] Verify the Bookmark Save PR workflow and both billing paths.
+- [x] Verify enrollment, dispatch, current check requirements and rejection cases.
+- [x] Document the dispatcher installation and prepare the rollout checks.

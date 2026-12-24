@@ -3,6 +3,8 @@ import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI } from "./dependency-ci";
 import { failureKey } from "./dependency-diagnosis";
 import { commitDependency, lockRepair } from "./dependency-lock";
+import { dependencyDecision } from "./dependency-opinion";
+import { observeFailure, retryDependency, retryFloor } from "./dependency-retry";
 import {
   active,
   candidate,
@@ -10,19 +12,25 @@ import {
   type Dependency,
   diagnosisFor,
   inspect,
-  offer,
   projects,
   subject,
 } from "./dependency-review";
 import { type API, dependencyAPI, GitHubError } from "./github";
 import { fingerprint, LoopEffects } from "./loop-effects";
-import type { routineVote } from "./loop-routine";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
 import { oid } from "./review-patch";
 
 type Status =
-  "diagnosing" | "sync" | "review" | "waiting" | "repair" | "blocked" | "closed" | "merged";
+  | "unresolved"
+  | "diagnosing"
+  | "sync"
+  | "review"
+  | "waiting"
+  | "repair"
+  | "blocked"
+  | "closed"
+  | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
 const minute = 60000;
 const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].includes(s);
@@ -35,6 +43,8 @@ export class Dependencies {
     private enabled: string[],
     private client: (repo: string) => API = dependencyAPI,
     private commit = commitDependency,
+    private env: Record<string, string | undefined> = {},
+    private request: typeof fetch = fetch,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
@@ -124,7 +134,7 @@ export class Dependencies {
       const x = { repo, pr, base, ...ref };
       try {
         const state = await this.advance(api, x, old, busy);
-        if (state !== "blocked") break;
+        if (state !== "blocked" && state !== "unresolved") break;
       } catch (e) {
         this.save(x, "blocked");
         console.warn(
@@ -186,19 +196,19 @@ export class Dependencies {
         : stop();
     }
     if (p.base.sha !== base) return stop();
-    const receipt = this.effects.receipt(repo, "dependency-review", key, patch);
-    if (!receipt || receipt.state === "retry") {
-      if (!(await fresh())) return stop();
-      offer(this.db, x, patch);
-      return this.save(x, "review");
-    }
-    if (receipt.state !== "sent") return stop();
-    const result = JSON.parse(receipt.result ?? "{}");
-    const vote: ReturnType<typeof routineVote> | undefined = result.vote;
-    if (!vote)
-      return result.failed || Date.now() - receipt.created > 15 * minute
-        ? stop()
-        : this.save(x, "review");
+    const review = {
+      db: this.db,
+      effects: this.effects,
+      api,
+      x,
+      patch,
+      env: this.env,
+      request: this.request,
+      paths: change.files.map((f) => f.filename),
+    };
+    const vote = await dependencyDecision({ ...review, fresh: async () => !!(await fresh()) });
+    if (vote === "pending") return this.save(x, "review");
+    if (vote === "unresolved" || vote.verdict === "wait") return this.save(x, "unresolved");
     if (vote.verdict === "repair" && vote.path === "bun.lock") {
       const file = change.files.find((f) => f.filename === "bun.lock");
       const lock = file && (await lockRepair(api, x, file));
@@ -227,30 +237,47 @@ export class Dependencies {
     if (vote.verdict !== "approve" || p.mergeable !== true) return stop();
     const prior =
       old?.head === head && old.base === base && old.pc ? JSON.parse(old.pc) : undefined;
-    const gate = await dependencyCI(api, x, prior);
+    const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
     if (gate.state === "failed") {
-      const failure = failureKey(x, patch, gate.failures);
-      const prior = this.effects.receipt(repo, "dependency-diagnosis", key, failure);
-      if (!prior || prior.state === "retry") {
-        if (!(await fresh())) return stop();
-        offer(this.db, x, patch, gate.failures);
-        return this.save(x, "diagnosing");
-      }
-      if (prior.state !== "sent") return stop();
-      const task = JSON.parse(prior.result ?? "{}");
-      const decision: ReturnType<typeof routineVote> | undefined = task.vote;
-      if (!decision)
-        return task.failed || Date.now() - prior.created > 15 * minute
-          ? stop()
-          : this.save(x, "diagnosing");
+      const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);
+      const currentFailure = async () => {
+        const latest = await dependencyCI(api, x);
+        if (latest.state !== "failed" || failureKey(x, patch, latest.failures) !== seen.attempt)
+          return;
+        const live = await fresh();
+        if (live?.mergeable === true) return live;
+      };
+      const verify = async () => {
+        const evidence = await diagnosisFor(api, this.effects, x, change.files, gate.failures);
+        if (evidence.proof !== seen.proof || evidence.signature !== seen.signature)
+          throw Error("Changed CI evidence");
+        return evidence;
+      };
+      const retry = async () => {
+        if (change.files.some((f) => f.filename.startsWith(".github/"))) return stop();
+        const state = await retryDependency(api, this.effects, x, gate.failures, seen, async () => {
+          await verify();
+          return currentFailure();
+        });
+        return this.save(x, state);
+      };
+      if (seen.transient) return retry();
+      const decision = await dependencyDecision({
+        ...review,
+        fresh: async () => !!(await currentFailure()),
+        ci: {
+          attempt: seen.attempt,
+          revision: seen.revision,
+          signature: seen.signature,
+          proof: seen.proof,
+          context: async () => (await verify()).context,
+        },
+      });
+      if (decision === "pending") return this.save(x, "diagnosing");
+      if (decision === "unresolved" || decision.verdict === "wait") return retry();
       if (decision.verdict !== "repair" && decision.verdict !== "obsolete") return stop();
-      // Read the failed job again after the model returns. A newer rerun,
-      // replaced log, changed file or newly raised review invalidates the action.
-      const evidence = await diagnosisFor(api, this.effects, x, change.files, gate.failures);
-      if (evidence.proof !== task.proof) return stop();
-      const latest = await dependencyCI(api, x);
-      if (latest.state !== "failed" || failureKey(x, patch, latest.failures) !== failure)
-        return stop();
+      const evidence = await verify();
+      if (!(await currentFailure())) return stop();
       if (decision.verdict === "obsolete") return evidence.context.canClose ? close() : stop();
       if (!evidence.context.fix || decision.path !== evidence.context.fix.path) return stop();
       if (evidence.context.fix.action === "regenerate") return repair("recreate");
