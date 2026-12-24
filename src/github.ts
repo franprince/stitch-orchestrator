@@ -88,10 +88,13 @@ export function orchestratorReviewAPI(pr: number, request?: typeof fetch): API {
       (reads.includes(path) ||
         routineRead(path) ||
         /^contents\/biome\.json\?ref=[a-f0-9]{40}$/.test(path) ||
+        /^contents\/\.github\/workflows\/(?:ci|container-release)\.yml\?ref=[a-f0-9]{40}$/.test(
+          path,
+        ) ||
         new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
         /^actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/jobs\?per_page=100$/.test(path))
+        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
     )
       return api(path);
     if (
