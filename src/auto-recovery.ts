@@ -6,12 +6,13 @@ import { mapWithConcurrency } from "./concurrency";
 import type { API } from "./github";
 import { pcWait } from "./pc-ci";
 import { fullName } from "./queue";
-import { inspectionOnly } from "./review-model";
+import { inspectionOnly, primaryTier } from "./review-model";
 import { oid } from "./review-patch";
 import {
   blockedReview,
   mismatchedSession,
   rejectionLabel,
+  remoteReviewFailed,
   remoteReviewTimeout,
 } from "./review-report";
 import type { Batch } from "./worker";
@@ -24,6 +25,66 @@ export type Resolution = {
   next?: string;
   loopHead?: string;
 };
+
+export const astraReviewWait = "Astra limitó la revisión. Se reintentará cuando haya cupo.";
+
+// A retryAt is written only after a confirmed refusal. Never release a
+// project while a mention, validation or integration may still be running.
+export function throttledReviews(b: Batch) {
+  if (
+    b.manual ||
+    b.items.some((i) => i.queuedReview?.manual) ||
+    b.cloud?.phase !== "review" ||
+    b.cloud.jobs.length !== b.items.length ||
+    !b.primaryReviews ||
+    b.session ||
+    b.pr ||
+    b.direct ||
+    b.previous_pr ||
+    b.head ||
+    b.reviewVerdict ||
+    b.reviewFix ||
+    b.scopeRepair ||
+    b.astra ||
+    b.sourceFailures?.length ||
+    b.reason ||
+    b.localDispatchPending ||
+    b.dispatchRejected
+  )
+    return;
+  const refused = new Map<number, { retryAt: number; tier: ReturnType<typeof primaryTier> }>();
+  for (const { pr, head_sha } of b.items) {
+    const job = b.cloud.jobs.find((j) => j.pr === pr && j.head_sha === head_sha);
+    if (!job) return;
+    const vote = b.primaryReviews.find((v) => v.pr === pr && v.head_sha === head_sha);
+    if (vote) {
+      if (vote.verdict !== "ok" || !job.primary || vote.sha256 !== job.sha256) return;
+      continue;
+    }
+    if (
+      job.reviewer !== "astra" ||
+      !job.retryAt ||
+      job.retryAt < 0 ||
+      !Number.isSafeInteger(job.retryAt) ||
+      job.primary ||
+      job.task ||
+      job.commentId ||
+      job.validating
+    )
+      return;
+    refused.set(pr, { retryAt: job.retryAt, tier: primaryTier(job.reasons) });
+  }
+  if (refused.size) return refused;
+}
+
+export function deferredReviews(b: Batch) {
+  if (
+    b.message === astraReviewWait ||
+    b.message === remoteReviewTimeout ||
+    b.message === remoteReviewFailed
+  )
+    return throttledReviews(b);
+}
 
 export const held = (b: Batch) => ["hold", "recovering", "waiting", "observing"].includes(b.state);
 
@@ -58,6 +119,7 @@ export function autonomousHold(b: Batch, pr: number) {
   return (
     b.state === "waiting" &&
     r.status === "waiting" &&
+    !deferredReviews(b) &&
     (b.message === remoteReviewTimeout || !!b.scopeRepair || recoverable(b))
   );
 }
