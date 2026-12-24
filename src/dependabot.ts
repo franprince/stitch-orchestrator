@@ -62,6 +62,16 @@ export class Dependencies {
     const start =
       old && old.base === x.base && old.head === x.head && running(old.status) ? old.started : now;
     const state = running(status) && now - start > 35 * minute ? "blocked" : status;
+    // A rollup or diagnosis can take another tick after the runners finish.
+    // Retain evidence separately from eligibility for dispatch.
+    const held =
+      old?.pc &&
+      old.branch === x.branch &&
+      old.head === x.head &&
+      old.base === x.base &&
+      !["merged", "closed", "sync", "repair"].includes(state)
+        ? JSON.parse(old.pc)
+        : undefined;
     this.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
       x.repo,
       x.pr,
@@ -71,7 +81,11 @@ export class Dependencies {
       state,
       start,
       now,
-      state === "waiting" && pc ? JSON.stringify(pc) : null,
+      state === "waiting" && pc
+        ? JSON.stringify(pc)
+        : held?.custom
+          ? JSON.stringify({ ...held, inactive: true })
+          : null,
     ]);
     if (old?.status !== state || old.head !== x.head)
       console.log("Dependabot", x.repo, x.pr, x.head.slice(0, 8), state);
@@ -241,24 +255,35 @@ export class Dependencies {
     if (gate.state === "failed") {
       const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);
       const currentFailure = async () => {
-        const latest = await dependencyCI(api, x);
+        const latest = await dependencyCI(api, x, prior);
         if (latest.state !== "failed" || failureKey(x, patch, latest.failures) !== seen.attempt)
           return;
         const live = await fresh();
         if (live?.mergeable === true) return live;
       };
+      let verified = seen.evidence;
       const verify = async () => {
-        const evidence = await diagnosisFor(api, this.effects, x, change.files, gate.failures);
+        const evidence =
+          verified ?? (await diagnosisFor(api, this.effects, x, change.files, gate.failures));
         if (evidence.proof !== seen.proof || evidence.signature !== seen.signature)
           throw Error("Changed CI evidence");
+        verified = evidence;
         return evidence;
       };
       const retry = async () => {
         if (change.files.some((f) => f.filename.startsWith(".github/"))) return stop();
-        const state = await retryDependency(api, this.effects, x, gate.failures, seen, async () => {
-          await verify();
-          return currentFailure();
-        });
+        const state = await retryDependency(
+          api,
+          this.effects,
+          x,
+          gate.failures,
+          seen,
+          async () => {
+            await verify();
+            return currentFailure();
+          },
+          currentFailure,
+        );
         return this.save(x, state);
       };
       if (seen.transient) return retry();

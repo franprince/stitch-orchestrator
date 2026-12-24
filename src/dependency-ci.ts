@@ -11,6 +11,7 @@ import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
 import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
+import { nativeRequest, nativeResult, pushOnly } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
 import { builtins, fullName } from "./queue";
@@ -65,7 +66,8 @@ export async function dependencyCI(
   }
   const managed = !Object.hasOwn(builtins, repo) && repo !== ownRepo && latest.has(managedWorkflow);
   if (managed && !(await trustedCI(api, base, head))) return blocked;
-  if (managed && inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
+  if (inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
+  const custom = !managed && repo !== "asaichi-coffee";
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
   for (const cursor of floor) {
     const id = latest.get(cursor.workflow) ?? 0;
@@ -78,7 +80,13 @@ export async function dependencyCI(
     if (id <= cursor.run && !sameRun)
       return Date.now() - cursor.created < 5 * 60_000 ? { state: "waiting" } : blocked;
   }
-  if (!required.size || managed) {
+  if (
+    !required.size ||
+    managed ||
+    (custom &&
+      repo !== ownRepo &&
+      runs.workflow_runs.some((r: any) => r.head_repository.private === true))
+  ) {
     // Imports have no hard-coded job contract. Prove that every missing
     // workflow is unrelated to PRs from the trusted base.
     const catalog = await api("actions/workflows?per_page=100");
@@ -90,6 +98,7 @@ export async function dependencyCI(
       return blocked;
     let matched = false;
     for (const flow of catalog.workflows) {
+      if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") return blocked;
       if (latest.has(flow.path)) matched = true;
       else if (
         flow.path !== "dynamic/dependabot/dependabot-updates" &&
@@ -112,6 +121,11 @@ export async function dependencyCI(
       required.set(managedWorkflow, managedJobs);
     }
   }
+  if (custom) {
+    const current = runs.workflow_runs.filter((r: any) => latest.get(r.path) === r.id);
+    const pc = await nativeRequest(api, x, current, required, previous);
+    if (pc) return { state: "waiting", pc };
+  }
   for (const r of runs.workflow_runs) {
     if (latest.get(r.path) !== r.id) continue;
     if (
@@ -132,12 +146,19 @@ export async function dependencyCI(
       };
     }
     if (r.status !== "completed") return blocked;
-    if (store && r.conclusion === "failure") {
-      const pc = await unstarted(api, repo, head, r, required.get(r.path));
-      if (pc) return { state: "waiting", pc };
-    }
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
-    const result = await api(runJobsPath(r.id));
+    let result: any;
+    if (store && r.conclusion === "failure") {
+      result = await api(
+        "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
+      );
+      const pc = result
+        ? await unstarted(api, repo, head, r, required.get(r.path), result)
+        : undefined;
+      if (pc) return { state: "waiting", pc };
+    } else {
+      result = await api(runJobsPath(r.id));
+    }
     if (
       !Array.isArray(result?.jobs) ||
       !result.total_count ||
@@ -146,6 +167,7 @@ export async function dependencyCI(
       return blocked;
     const names: string[] = [];
     let failed = false;
+    if (custom && !(await nativeResult(api, x, r, result.jobs, previous))) return blocked;
     for (const j of result.jobs) {
       if (
         repo === ownRepo &&
@@ -156,6 +178,18 @@ export async function dependencyCI(
         j.run_id === r.id &&
         j.run_attempt === r.run_attempt &&
         j.head_sha === head
+      )
+        continue;
+      if (
+        custom &&
+        repo !== ownRepo &&
+        j?.conclusion === "skipped" &&
+        j.status === "completed" &&
+        j.head_sha === head &&
+        j.run_id === r.id &&
+        j.run_attempt === r.run_attempt &&
+        !required.get(r.path)?.includes(j.name) &&
+        (await pushOnly(api, x, r.path, j.name))
       )
         continue;
       if (
@@ -231,7 +265,10 @@ export async function dependencyCI(
         failed = true;
       }
     }
-    if (required.get(r.path)?.some((name) => names.filter((n) => n === name).length !== 1))
+    if (
+      !names.length ||
+      required.get(r.path)?.some((name) => names.filter((n) => n === name).length !== 1)
+    )
       return blocked;
     if (failed !== (r.conclusion === "failure")) return blocked;
   }

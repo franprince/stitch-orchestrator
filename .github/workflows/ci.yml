@@ -20,7 +20,7 @@ concurrency:
 jobs:
   verify:
     name: Verify
-    runs-on: ubuntu-latest
+    runs-on: "${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true && github.actor == github.repository_owner && github.base_ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stitch/') || startsWith(github.head_ref, 'claude/stitch-') || (startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.user.id == 49699333 && github.event.pull_request.user.login == 'dependabot[bot]') || (github.head_ref == 'codex/custom-pc-ci' && github.event.pull_request.user.login == github.repository_owner)) && format('stitch-pc-{0}', github.run_id) || 'ubuntu-latest' }}"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
