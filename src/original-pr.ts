@@ -251,7 +251,7 @@ export function originalGate(api: API, b: Batch) {
       branch,
       sha: b.head,
       start: ci!.start,
-      original: { pr: b.pr!, base: b.base_sha, after: ci!.after },
+      original: { pr: b.pr!, base: b.base_sha, after: ci!.after, retry: !!b.retryAfter },
     },
     api,
   );

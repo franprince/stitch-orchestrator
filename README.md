@@ -85,11 +85,19 @@ Mientras la PC comprueba un PR original o una integración aprobada, los demás 
 
 Los lotes individuales aprobados que quedaron en **En espera automática** por `Candidate or inputs stale` o `Inputs changed` se recuperan cuando avanza `develop`. El worker comprueba que sigue vigente el mismo commit del PR y encola una revisión por base nueva. Vuelve a validar el resultado y exige CI nuevo. Si el PR original ya esperaba el respaldo, el panel muestra **CI en la PC** y lo cuenta **En curso** mientras se comprueban los resultados.
 
+### Reintentos de CI de los lotes
+
+Si GitHub limita las consultas o falla temporalmente la lectura de Actions, el worker conserva la revisión en curso y vuelve a consultar en otro ciclo. Se mantiene el plazo de la revisión. Una respuesta de envío incierta sigue reservada.
+
+Si la ejecución termina con `cancelled`, `timed_out` o `startup_failure`, el worker comprueba los jobs y sus pasos. En el PR de origen, una interrupción sin fallos comprobados permite seguir a revisión cuando el propietario inició la ejecución del mismo PR y commit. El candidato necesita CI nuevo.
+
+En un PR original o de integración ya aprobado con el workflow compatible con `stitch-ci`, el worker puede volver a pedir CI **una vez por lote** si la ejecución se interrumpió sin fallos en los jobs ni en sus pasos. Comprueba de nuevo el PR, las revisiones, la base y el commit. Conserva la sesión y el intento de corrección de Opus. No repite el pedido si ya hubo un reintento, hay un respaldo de PC reservado o se pierde la respuesta. Para integrar exige otra ejecución con los jobs requeridos completados con éxito en el nuevo intento.
+
 En **Lotes**, abrí el detalle del lote y elegí **Integración → Reintentar CI** cuando un intento haya fallado o se haya cancelado y el lote esté en espera por CI. El worker comprueba que la revisión siga vigente, que no haya otro intento en curso y que sigan iguales los PRs, el commit y la base. Vuelve a solicitar los checks en GitHub sobre el mismo PR. Si el nuevo intento queda bloqueado por facturación en un repositorio privado, se aplica el mismo respaldo en la PC. Si se pierde la respuesta de GitHub, revisá Actions. El worker conserva el identificador del intento anterior para evitar duplicados.
 
 ## Corrección de CI
 
-El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Salvo el caso de los jobs que no arrancaron descrito arriba, una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de iniciar la integración y antes del merge.
+El worker consulta la última ejecución de `pull_request` del workflow configurado para la rama y el SHA de cada PR de origen. Las ramas `stitch/` suelen omitir los tests. Si no hay ejecución o se omitió, el lote puede seguir a revisión. Si está pendiente o el resultado es incierto, el worker espera. Para ejecuciones interrumpidas se aplican las [reglas de reintento](#reintentos-de-ci-de-los-lotes). Salvo el caso de los jobs que no arrancaron descrito arriba, una ejecución fallida interrumpe la revisión normal, incluso si es anterior al lote. El worker vuelve a comprobar el origen antes de iniciar la integración y antes del merge.
 
 Si el fallo ya existe al armar el lote, Opus recibe el PR por separado sin esperar el plazo de agrupación. Si aparece después, el lote pasa a **Corrección en cola** y conserva los SHA y los límites de sesiones. El pedido de corrección mantiene `mode=batch` y añade `ci_fix` con la instrucción y los PRs, SHA, ejecuciones, intentos y enlaces afectados en `source_failures`. Para corregir el CI de una integración también se conserva `previous_pr`. Los logs no se incluyen en el pedido.
 
