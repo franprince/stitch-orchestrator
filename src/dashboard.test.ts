@@ -19839,3 +19839,99 @@ test("release retry handoff updates #modal .dialog-body intro and restores on cl
   expect(modalSubmit.textContent).toBe("Encolar release");
   expect(modalWarning.textContent).toBe("Publicar en producción · " + repo);
 });
+
+test("post-merge data is private, project scoped and part of conditional refresh", async () => {
+  const { panel, login, send } = setup();
+  let reads = 0;
+  panel.postMerge.snapshot = (repos) => {
+    reads++;
+    expect(repos).toEqual(panel.scopes);
+    return { [repo]: { at: reads, sha: "a".repeat(40), branch: "main", runs: [], original: [] } };
+  };
+  expect((await send("/data")).status).toBe(401);
+  expect(reads).toBe(0);
+  await login();
+  const first = await send("/data");
+  const next = await send("/data", undefined, origin, {
+    "if-none-match": first.headers.get("etag")!,
+  });
+  expect(next.status).toBe(200);
+  expect((await next.json()).postMerge[repo].at).toBeGreaterThan(
+    (await first.json()).postMerge[repo].at,
+  );
+});
+
+test("post-merge detail keeps failed first attempts separate from successful PC checks", () => {
+  const run = {
+    id: 135,
+    attempt: 1,
+    state: "success",
+    name: "Checks",
+    jobs: [{ name: "Smoke", state: "success", runner: "PC" }],
+  };
+  const entry = {
+    at: Date.now(),
+    sha: "a".repeat(40),
+    branch: "main",
+    runs: [run],
+    original: [
+      {
+        ...run,
+        id: 134,
+        state: "failure",
+        jobs: [{ name: "Smoke", state: "failure", runner: null }],
+      },
+    ],
+  };
+  const h = createPanelHarness({ ...sampleSnapshot(), postMerge: { [repo]: entry } });
+  const button = collectNodes(
+    h.elements.get("project-board"),
+    (n) => n.className === "board-post-merge",
+  )[0];
+  expect(collectText(button)).toContain("PasóPC · main");
+  button.click();
+  const dialog = h.elements.get("detail-content");
+  expect(collectText(dialog)).toContain("Intento original en GitHub");
+  expect(collectText(dialog)).toContain("Sin ejecutar");
+  expect(collectNodes(dialog, (n) => n.href?.includes("/actions/runs/135/attempts/1")).length).toBe(
+    1,
+  );
+});
+
+test("post-merge labels do not infer success or a runner from queued, absent or stale evidence", () => {
+  const run = {
+    id: 7,
+    attempt: 1,
+    name: "CI",
+    state: "success",
+    jobs: [{ name: "Verify", state: "success", runner: "GitHub" }],
+  };
+  for (const [runs, stale, label] of [
+    [[], false, "Sin checks"],
+    [[{ ...run, jobs: [] }], false, "Sin confirmar"],
+    [[{ ...run, state: "pending", jobs: [] }], false, "En colaSin ejecutar"],
+    [[{ ...run, state: "cancelled", jobs: [] }], false, "CanceladoSin ejecutar"],
+    [
+      [{ ...run, jobs: [...run.jobs, { name: "Test", state: "skipped", runner: null }] }],
+      false,
+      "ParcialGitHub",
+    ],
+    [[run], true, "Sin actualizar"],
+  ] as const) {
+    const entry = {
+      at: Date.now(),
+      sha: "a".repeat(40),
+      branch: "main",
+      runs,
+      original: [],
+      stale,
+    };
+    const h = createPanelHarness({ ...sampleSnapshot(), postMerge: { [repo]: entry } });
+    const button = collectNodes(
+      h.elements.get("project-board"),
+      (n) => n.className === "board-post-merge",
+    )[0];
+    expect(collectText(button)).toContain(label);
+    expect(collectText(button)).not.toContain("Pasó");
+  }
+});

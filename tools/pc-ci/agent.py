@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 import native
 import production
 import postmerge
-from enroll import OWNER, SETUP, VERIFY, WORKFLOW, reconcile
+from enroll import OWNER, SETUP, VERIFY, WORKFLOW, green, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
 LABEL = "stitch-ci-pc"
@@ -108,12 +108,16 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False, completion=None):
+def queue(managed=False, completion=None, ack=None):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
               'sudo -n docker exec "$id" bun src/')
-    if completion:
+    if ack is not None:
+        if not re.fullmatch("[a-f0-9]{64}", ack):
+            raise ValueError("Invalid Loop request")
+        remote += "loop-checks.ts " + ack
+    elif completion:
         merge, head, run = completion
         if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (merge, head)) or type(run) is not int or run <= 0:
             raise ValueError("Invalid production result")
@@ -125,7 +129,7 @@ def queue(managed=False, completion=None):
     output = subprocess.check_output(
         ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
          "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion else 25)
-    if not completion:
+    if not completion and ack is None:
         return json.loads(output)
 
 
@@ -383,6 +387,123 @@ def postmerge_step(schedule):
     return bool(due[1:])
 
 
+
+def loop_check(request, get):
+    """Verify only the pinned Loop workflow. Refuse partial or unrelated results."""
+    q = dict(request, loop=True, workflow=WORKFLOW, jobs=VERIFY)
+    if (q["repo"] not in MANAGED or target_base(q) != "develop"
+            or not re.fullmatch("[0-9a-f]{64}", q["id"])):
+        return
+    pr = get("/pulls/%d" % q["pr"])
+    if (not current(q, pr) or pr["mergeable"] is not True
+            or get("/branches/develop")["commit"]["sha"] != q["base"]):
+        return
+    path = "/contents/" + WORKFLOW + "?ref="
+    candidate = get(path + q["head"])
+    if (hashlib.sha256(base64.b64decode(candidate["content"])).hexdigest() not in postmerge.MANAGED
+            or get(path + q["base"])["sha"] != candidate["sha"]):
+        return
+    runs = get("/actions/runs?" + urlencode(dict(event="pull_request", head_sha=q["head"], per_page=100)))
+    if len(runs["workflow_runs"]) != runs["total_count"]:
+        return
+    history = sorted((r for r in runs["workflow_runs"] if r["path"] == WORKFLOW),
+                     key=lambda r: r["id"], reverse=True)
+    if not history or history[0]["status"] != "completed":
+        return
+    latest = history[0]
+    if "refresh" in q:
+        old = latest["pull_requests"]
+        if len(old) == 1 and latest["id"] == q["refresh"]:
+            base = old[0]["base"]["sha"]
+            if base != q["base"] and same_run(dict(q, base=base), latest):
+                return "refresh"
+        return
+    if (not same_run(q, latest) or latest["id"] != q["run"] or latest["run_attempt"] != 1
+            or latest["actor"]["login"] != OWNER or latest["conclusion"] != "success"
+            or pr["mergeable_state"] != "clean" or len(history) < 2):
+        return
+    original = q["original"]
+    if (history[1]["id"] != original["run"] or original["run"] >= latest["id"]
+            or len(original["checkIds"]) != 1):
+        return
+    jobs = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
+    if jobs["total_count"] != 1 or len(jobs["jobs"]) != 1:
+        return
+    job = jobs["jobs"][0]
+    if (job["id"] != q["job"] or job["labels"] != ["stitch-pc-%d" % latest["id"]]
+            or not green(latest, job)):
+        return
+
+    # Earlier bases may also have billing refusals. Prove every failed
+    # check individually, and require the current pair's exact check IDs.
+    path = "/commits/" + q["head"]
+    status = get(path + "/status?per_page=100")
+    if status["total_count"] != len(status["statuses"]) or any(s["state"] != "success" for s in status["statuses"]):
+        return
+    checks = get(path + "/check-runs?filter=all&per_page=100")
+    items = checks["check_runs"]
+    if (checks["total_count"] != len(items) or len(set(c["id"] for c in items)) != len(items)
+            or any(c["status"] != "completed" or c["head_sha"] != q["head"] for c in items)
+            or q["job"] not in {c["id"] for c in items if c["conclusion"] == "success"}):
+        return
+    if any(c["conclusion"] not in ("success", "failure") for c in items):
+        return
+    failed = {c["id"] for c in items if c["conclusion"] == "failure"}
+    if not failed.issuperset(original["checkIds"]):
+        return
+    for run in history[1:]:
+        if run["conclusion"] != "failure":
+            continue
+        payload = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (run["id"], run["run_attempt"]))
+        if payload["total_count"] != 1 or len(payload["jobs"]) != 1:
+            return
+        refused = payload["jobs"][0]["id"]
+        if run["id"] == original["run"]:
+            previous = dict(q, **original)
+        else:
+            if len(run["pull_requests"]) != 1:
+                return
+            previous = dict(q, base=run["pull_requests"][0]["base"]["sha"],
+                            run=run["id"], attempt=run["run_attempt"], checkIds=[refused])
+        if refused not in failed or not rejected(previous, run, payload["jobs"], get):
+            return
+        failed.remove(refused)
+    if not failed and get("/branches/develop")["commit"]["sha"] == q["base"]:
+        return "confirm"
+
+
+def process_loop(request):
+    repo = request["repo"]
+    action = loop_check(request, lambda path: api(repo, path))
+    if not action:
+        return False
+    directory = queue(managed=True)
+    if repo not in projects(directory) or request not in directory.get("loopChecks", []):
+        return False
+    if action == "confirm":
+        queue(ack=request["id"])
+        return True
+    # Trigger the ordinary hosted workflow once per new base. Only the
+    # existing verified billing path can request a runner.
+    folder = HOME / "dispatched"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    receipt = folder / ("refresh-" + request["id"])
+    if receipt.exists():
+        return False
+    label = "stitch-ci"
+    if not any(entry["name"] == label for entry in api(repo, "/labels?per_page=100")):
+        api(repo, "/labels", {"name": label, "color": "2451a4"}, "POST")
+    pr = api(repo, "/pulls/%d" % request["pr"])
+    if not current(request, pr) or pr["mergeable"] is not True:
+        return False
+    path = "/issues/%d/labels" % request["pr"]
+    receipt.touch(exist_ok=False)
+    if any(entry["name"] == label for entry in pr["labels"]):
+        api(repo, path + "/" + label, method="DELETE")
+    api(repo, path, {"labels": [label]}, "POST")
+    return True
+
+
 def main():
     next_check = {}
     merged = {}
@@ -406,6 +527,13 @@ def main():
                     delay = 8
                 except Exception as exc:
                     print("Production verification deferred", type(exc).__name__, flush=True)
+            for check in directory.get("loopChecks", []):
+                try:
+                    if process_loop(check):
+                        print("Loop CI", check["repo"], check["pr"], flush=True)
+                        delay = 8
+                except Exception as exc:
+                    print("Loop verification deferred", type(exc).__name__, flush=True)
             for q in queue():
                 try:
                     if process(q):
