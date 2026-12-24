@@ -39,6 +39,60 @@ function createLoopPanel() {
     const [label, color] = scopeInfo(value);
     return span("badge " + color + " loop-scope", label);
   };
+  function stitchGoalUrl(repo, goalId) {
+    if (!goalId) return "";
+    return "https://stitch.google.com/loop/franprince/" + githubRepo(repo) + "/loops/" + goalId;
+  }
+  function stitchGoalLink(repo, goalId, className, label) {
+    const href = stitchGoalUrl(repo, goalId);
+    if (!href) return null;
+    const a = externalLink(href, label, icon("external"));
+    a.className = className;
+    return a;
+  }
+  function goalHealthInfo(health) {
+    if (typeof health !== "number") return null;
+    if (health === 3) return { label: "Óptimo", tone: "healthy" };
+    if (health >= 1) return { label: "Bien", tone: "good" };
+    if (health === 0) return { label: "Estable", tone: "neutral" };
+    if (health >= -2) return { label: "En riesgo", tone: "risk" };
+    return { label: "Crítico", tone: "critical" };
+  }
+  function goalProgressTone(g) {
+    if (g.blocked) return "blocked";
+    if (
+      g.progressTone === "healthy" ||
+      g.progressTone === "info" ||
+      g.progressTone === "blocked" ||
+      g.progressTone === "error"
+    ) {
+      return g.progressTone;
+    }
+    if (g.health === 3) return "healthy";
+    return "info";
+  }
+  function goalProgressText(g, tone) {
+    const raw =
+      g.progress ||
+      (tone === "blocked"
+        ? "Stitch solicita información."
+        : tone === "error"
+          ? "No se pudo confirmar el estado del objetivo."
+          : "");
+    const normalized =
+      raw === "Great"
+        ? "Óptimo"
+        : raw.startsWith("Great · ")
+          ? "Óptimo · " + raw.slice("Great · ".length)
+          : raw;
+    if (
+      (g.blocked || tone === "blocked") &&
+      (normalized === "Óptimo" || normalized.startsWith("Óptimo · "))
+    ) {
+      return "Stitch solicita información.";
+    }
+    return normalized;
+  }
   function stitchInsightUrl(repo, goalId, insightId) {
     if (!goalId || !insightId) return "";
     return (
@@ -1360,17 +1414,19 @@ function createLoopPanel() {
     const nav = $("loop-groups");
     const all = "Todos los loops";
     $("loop-metric").textContent = counts.label;
-    const entry = (key, name, caption) => {
-      const b = button("loop-option flex", "", () => choose(key), span("", name), caption);
+    const entry = (key, nameNode, caption, tooltip) => {
+      const b = button("loop-option flex", "", () => choose(key), nameNode, caption);
       b.setAttribute("aria-pressed", String(key === loop));
+      if (tooltip) b.title = tooltip;
       b.dataset.focusKey = "loop-group:" + (key || "all");
       b.dataset.focusFallback = "loop-group:all";
       return b;
     };
     select.replaceChildren(new Option(all + " (" + counts.total + ")", ""));
-    nav.replaceChildren(div("loop-groups-pin", entry("", all, span("", counts.total))));
+    nav.replaceChildren(div("loop-groups-pin", entry("", span("", all), span("", counts.total))));
     for (const p of projects) {
       const projectCount = counts.byProject?.get(p.repo) || 0;
+      const blockedCount = p.goals.filter((g) => g.blocked).length;
       const group = el("details", "loop-group" + (projectCount === 0 ? " is-empty" : ""));
       const opt = Object.assign(el("optgroup"), {
         label: p.repo + " (" + projectCount + ")",
@@ -1382,6 +1438,14 @@ function createLoopPanel() {
         "flex",
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
         span("", p.repo),
+        ...(blockedCount
+          ? [
+              span(
+                "loop-group-blocked",
+                blockedCount + (blockedCount === 1 ? " bloqueado" : " bloqueados"),
+              ),
+            ]
+          : []),
         span("loop-group-count", projectCount),
         icon("down"),
       );
@@ -1398,11 +1462,28 @@ function createLoopPanel() {
       for (const g of p.goals) {
         const loopKey = p.repo + "/" + g.id;
         const count = counts.byLoop.get(loopKey) || 0;
-        const label =
-          g.title +
-          (g.health === 3 ? " · Great" : typeof g.health === "number" ? " · " + g.health : "");
-        group.append(entry(loopKey, label, span("muted", count)));
-        opt.append(new Option(label + " (" + count + ")", loopKey));
+        const health = goalHealthInfo(g.health);
+        const labelNode = health
+          ? span(
+              "loop-option-label",
+              g.title,
+              span("loop-goal-health is-" + health.tone, " · " + health.label),
+            )
+          : span("loop-option-label", g.title);
+        const captionNode = g.blocked
+          ? span(
+              "loop-option-end flex",
+              span("loop-goal-blocked", "Bloqueado"),
+              span("muted", count),
+            )
+          : span("muted", count);
+        const tooltipParts = [];
+        if (health) tooltipParts.push("Salud: " + health.label + " (" + g.health + "/3)");
+        if (g.blocked) tooltipParts.push("Bloqueado: Stitch solicita información.");
+        group.append(entry(loopKey, labelNode, captionNode, tooltipParts.join(" · ")));
+        const selectLabel =
+          g.title + (health ? " · " + health.label : "") + (g.blocked ? " · Bloqueado" : "");
+        opt.append(new Option(selectLabel + " (" + count + ")", loopKey));
       }
       if (!p.goals.length)
         group.append(span("muted", p.error || (p.paused ? "En pausa" : "Sin loops")));
@@ -1514,6 +1595,7 @@ function createLoopPanel() {
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
       const alerts = [];
+      const goalStatuses = [];
       if (board.credit)
         $("loop-capacity").textContent +=
           " · API de modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
@@ -1551,8 +1633,32 @@ function createLoopPanel() {
           continue;
         }
         for (const g of p.goals) {
-          if (g.progress && (loop === p.repo + "/" + g.id || (!loop && projects.length === 1)))
-            alerts.push(el("p", "", g.title + " · " + g.progress));
+          const tone = goalProgressTone(g);
+          const message = goalProgressText(g, tone);
+          const urgent = g.blocked || tone === "blocked" || tone === "error";
+          if (urgent) {
+            const alertTone = g.blocked || tone === "blocked" ? "blocked" : "error";
+            const copy = span(
+              "loop-alert-copy flex",
+              icon("warning"),
+              span("", p.repo + " · " + g.title + " · " + message),
+            );
+            const row = el("p", "loop-alert-goal loop-alert-" + alertTone + " flex", copy);
+            const stitchLink = stitchGoalLink(p.repo, g.id, "loop-stitch-link", "Ver en Stitch");
+            if (stitchLink) row.append(stitchLink);
+            alerts.push(row);
+          } else if (
+            message &&
+            (loop === p.repo + "/" + g.id || (!loop && projects.length === 1))
+          ) {
+            const statusTone = tone === "healthy" ? "healthy" : "info";
+            const copy = span(
+              "loop-alert-copy flex",
+              icon(statusTone === "healthy" ? "check" : "clock"),
+              span("", p.repo + " · " + g.title + " · " + message),
+            );
+            goalStatuses.push(el("p", "loop-alert-goal loop-alert-" + statusTone + " flex", copy));
+          }
         }
         if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
         else if (p.at && Date.now() - p.at > 6 * 60_000)
@@ -1601,7 +1707,7 @@ function createLoopPanel() {
         }
       }
       if (error) alerts.unshift(el("p", "", error));
-      $("loop-alerts").replaceChildren(...alerts);
+      $("loop-alerts").replaceChildren(...alerts, ...goalStatuses);
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];

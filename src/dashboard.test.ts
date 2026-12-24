@@ -15743,3 +15743,288 @@ test("importApps sets dataset.sync on the Sincronizando notice and refresh() cle
   expect(noticeBox.dataset.sync).toBeUndefined();
   expect(noticeBox.dataset.scope).toBeUndefined();
 });
+
+test("Loops surfaces blocked/error goals globally, separates calm info/healthy progress, localizes health labels, and marks collapsed blocked projects", async () => {
+  const repoB = "asaichi-coffee";
+  const snapshot = sampleSnapshot({ loopRepos: [repo, repoB] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: {
+      [repo]: { enabled: true, astra: true },
+      [repoB]: { enabled: true, astra: true },
+    },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          {
+            id: "g-opt",
+            title: "Accesibilidad",
+            health: 3,
+            progress: "Óptimo",
+            progressTone: "healthy",
+          },
+          {
+            id: "g-blk",
+            title: "Práctica de lectura",
+            health: 1,
+            blocked: true,
+            progress: "Stitch solicita información.",
+            progressTone: "blocked",
+          },
+          {
+            id: "g-info",
+            title: "Rendimiento",
+            health: -1,
+            progress: "Stitch está analizando el objetivo.",
+            progressTone: "info",
+          },
+          {
+            id: "g-err",
+            title: "Estabilidad",
+            health: -3,
+            progress: "Configuración de la rutina de Claude incompleta.",
+            progressTone: "error",
+          },
+          {
+            id: "g-stable",
+            title: "Seguridad",
+            health: 0,
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+      {
+        repo: repoB,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          // Legacy snapshot missing progressTone: falls back using blocked and health === 3
+          {
+            id: "b-blk",
+            title: "Menú móvil",
+            health: -2,
+            blocked: true,
+          },
+          {
+            id: "b-legacy-great",
+            title: "Checkout",
+            health: 3,
+            progress: "Great",
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  // 1. Default multi-project view ("Todos los loops") surfaces blocked & error goals globally,
+  //    with repo + goal title + Ver en Stitch link, and hides routine info / healthy progress.
+  const defaultAlerts = get("loop-alerts").children;
+  expect(defaultAlerts).toHaveLength(3);
+  expect(defaultAlerts[0].className).toContain("loop-alert-blocked");
+  expect(text(defaultAlerts[0])).toContain(
+    `${repo} · Práctica de lectura · Stitch solicita información.`,
+  );
+  const blockedLink = nodes(defaultAlerts[0]).find((n) => n.tagName === "A");
+  expect(blockedLink?.href).toBe(`https://stitch.google.com/loop/franprince/${repo}/loops/g-blk`);
+
+  expect(defaultAlerts[1].className).toContain("loop-alert-error");
+  expect(text(defaultAlerts[1])).toContain(
+    `${repo} · Estabilidad · Configuración de la rutina de Claude incompleta.`,
+  );
+
+  // Fallback for legacy snapshot missing progressTone and progress with blocked: true
+  expect(defaultAlerts[2].className).toContain("loop-alert-blocked");
+  expect(text(defaultAlerts[2])).toContain(`${repoB} · Menú móvil · Stitch solicita información.`);
+
+  // Routine info and healthy progress must NOT appear in multi-project Todos los loops
+  expect(text(get("loop-alerts"))).not.toContain("Stitch está analizando el objetivo.");
+  expect(text(get("loop-alerts"))).not.toContain("Óptimo");
+  expect(text(get("loop-alerts"))).not.toContain("Great");
+
+  // 2. Sidebar & mobile #loop-select show localized es-AR health labels and Bloqueado markers,
+  //    never raw -3..2 integers or English "Great".
+  const sidebarText = text(get("loop-groups"));
+  expect(sidebarText).toContain("Accesibilidad");
+  expect(sidebarText).toContain("Óptimo");
+  expect(sidebarText).toContain("Bien");
+  expect(sidebarText).toContain("Estable");
+  expect(sidebarText).toContain("En riesgo");
+  expect(sidebarText).toContain("Crítico");
+  expect(sidebarText).toContain("Bloqueado");
+  expect(sidebarText).not.toContain("Great");
+  expect(sidebarText).not.toContain("· -1");
+  expect(sidebarText).not.toContain("· -2");
+  expect(sidebarText).not.toContain("· -3");
+
+  const selectOptions = get("loop-select").children.flatMap((c: any) =>
+    c.tagName === "OPTGROUP" ? c.children.map((o: any) => o.text) : [c.text],
+  );
+  expect(selectOptions).toContain("Accesibilidad · Óptimo (0)");
+  expect(selectOptions).toContain("Práctica de lectura · Bien · Bloqueado (0)");
+  expect(selectOptions).toContain("Rendimiento · En riesgo (0)");
+  expect(selectOptions).toContain("Estabilidad · Crítico (0)");
+  expect(selectOptions).toContain("Seguridad · Estable (0)");
+  expect(selectOptions).toContain("Menú móvil · En riesgo · Bloqueado (0)");
+  expect(selectOptions).toContain("Checkout · Óptimo (0)");
+  expect(selectOptions.join("\n")).not.toContain("Great");
+
+  // Goal buttons include scale context tooltip on hover
+  const optBtn = nodes(get("loop-groups")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === `loop-group:${repo}/g-opt`,
+  );
+  expect(optBtn?.title).toContain("Salud: Óptimo (3/3)");
+  const blkBtn = nodes(get("loop-groups")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === `loop-group:${repo}/g-blk`,
+  );
+  expect(blkBtn?.title).toContain("Salud: Bien (1/3)");
+  expect(blkBtn?.title).toContain("Bloqueado");
+
+  // 3. Collapsed project headers include compact blocked count indicator
+  const groups = get("loop-groups").children.filter((c: any) => c.tagName === "DETAILS");
+  expect(groups).toHaveLength(2);
+  expect(groups[0].open).toBeFalse();
+  expect(groups[1].open).toBeFalse();
+  expect(text(groups[0].children[0])).toContain("1 bloqueado");
+  expect(text(groups[1].children[0])).toContain("1 bloqueado");
+
+  // 4. Selecting a single routine-progress loop renders calm neutral .loop-alert-info
+  const infoBtn = nodes(get("loop-groups")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === `loop-group:${repo}/g-info`,
+  );
+  infoBtn.click();
+  const infoStrips = get("loop-alerts").children.filter((c: any) =>
+    c.className.includes("loop-alert-info"),
+  );
+  expect(infoStrips).toHaveLength(1);
+  expect(text(infoStrips[0])).toContain(
+    `${repo} · Rendimiento · Stitch está analizando el objetivo.`,
+  );
+
+  // 5. Selecting a single healthy loop (including legacy "Great" without progressTone)
+  //    renders positive .loop-alert-healthy with Spanish "Óptimo"
+  const legacyHealthyBtn = nodes(get("loop-groups")).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === `loop-group:${repoB}/b-legacy-great`,
+  );
+  legacyHealthyBtn.click();
+  const healthyStrips = get("loop-alerts").children.filter((c: any) =>
+    c.className.includes("loop-alert-healthy"),
+  );
+  expect(healthyStrips).toHaveLength(1);
+  expect(text(healthyStrips[0])).toContain(`${repoB} · Checkout · Óptimo`);
+  expect(text(healthyStrips[0])).not.toContain("Great");
+
+  // 6. CSS keeps routine/healthy non-warning styles and hides .loop-group-blocked when expanded
+  const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
+  expect(css).toMatch(/\.loop-group\[open\]\s+\.loop-group-blocked\s*\{[^}]*display:\s*none;/s);
+  expect(css).toMatch(/#loop-alerts\s+\.loop-alert-info\s*\{[^}]*color:\s*var\(--muted\);/s);
+  expect(css).toMatch(/#loop-alerts\s+\.loop-alert-healthy\s*\{[^}]*color:\s*var\(--green\);/s);
+});
+
+test("loops UI prioritizes blocked message over legacy Great progress when health is 3 without explicit tone", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: {
+      [repo]: { enabled: true, astra: true },
+    },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          {
+            id: "g-legacy-blk-great",
+            title: "Calidad",
+            health: 3,
+            blocked: true,
+            progress: "Great",
+          },
+          {
+            id: "g-legacy-blk-great-status",
+            title: "Latencia",
+            health: 3,
+            blocked: true,
+            progress: "Great · Stitch está trabajando.",
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  const alerts = get("loop-alerts").children;
+  expect(alerts).toHaveLength(2);
+
+  expect(alerts[0].className).toContain("loop-alert-blocked");
+  expect(text(alerts[0])).toContain(`${repo} · Calidad · Stitch solicita información.`);
+  expect(text(alerts[0])).not.toContain("Óptimo");
+  expect(text(alerts[0])).not.toContain("Great");
+  const link0 = nodes(alerts[0]).find((n) => n.tagName === "A");
+  expect(link0?.href).toBe(
+    `https://stitch.google.com/loop/franprince/${repo}/loops/g-legacy-blk-great`,
+  );
+
+  expect(alerts[1].className).toContain("loop-alert-blocked");
+  expect(text(alerts[1])).toContain(`${repo} · Latencia · Stitch solicita información.`);
+  expect(text(alerts[1])).not.toContain("Óptimo");
+  expect(text(alerts[1])).not.toContain("Great");
+});
