@@ -242,6 +242,7 @@ const releases = `<section id="publication" class="card">
       <div class="flex">${icon("clock")}Próxima ventana</div>
       <strong id="next-release">—</strong>
       <span id="next-release-day">Buenos Aires</span>
+      <small id="next-release-repo" hidden></small>
     </div>
     <div id="projects"></div>
   </div>
