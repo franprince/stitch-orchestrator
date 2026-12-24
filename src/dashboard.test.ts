@@ -15822,6 +15822,133 @@ test("openHelp, showDetail, and manual release #modal reset scrollTop on both <d
   expect(modalBody.scrollTop).toBe(0);
 });
 
+test("showDetail with real .dialog-header keeps title and confirmation actions outside .dialog-body and updates title across views", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-test");
+  expect(html).toMatch(
+    /<dialog id="detail" aria-labelledby="detail-title">\s*<div class="dialog-header">\s*<h2 id="detail-title" tabindex="-1"><\/h2>[\s\S]*?<button class="quiet dismiss"[\s\S]*?<\/div>\s*<div id="detail-content"><\/div>\s*<\/dialog>/,
+  );
+
+  const { api, document } = createPanelHarness(sampleSnapshot());
+  const detailDialog = document.getElementById("detail");
+  const detailHeader = document.createElement("div");
+  detailHeader.className = "dialog-header";
+  const detailTitle = document.getElementById("detail-title");
+  detailTitle.tagName = "H2";
+  detailTitle.tabIndex = -1;
+  const dismissBtn = document.createElement("button");
+  dismissBtn.className = "quiet dismiss";
+  const detailContent = document.getElementById("detail-content");
+
+  detailHeader.append(detailTitle, dismissBtn);
+  detailTitle.parentNode = detailHeader;
+  dismissBtn.parentNode = detailHeader;
+  detailDialog.append(detailHeader, detailContent);
+  detailHeader.parentNode = detailDialog;
+  detailContent.parentNode = detailDialog;
+
+  const hasClass = (node: any, cls: string) =>
+    typeof node?.className === "string" && node.className.split(/\s+/).includes(cls);
+  const findAll = (root: any, pred: (n: any) => boolean): any[] => {
+    const out: any[] = [];
+    const visit = (node: any) => {
+      if (!node || typeof node !== "object") return;
+      if (pred(node)) out.push(node);
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(root);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  const mergeRow = {
+    repo: ownRepo,
+    num: 12,
+    sha: "a".repeat(40),
+    title: "Test PR",
+    base: "develop",
+    codexReview: "CLEAN",
+    canMerge: true,
+  };
+  api.confirmMerge(mergeRow);
+
+  expect(detailDialog.open).toBeTrue();
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Mergear en develop");
+  expect(document.activeElement).toBe(detailTitle);
+  expect(detailContent.contains(detailTitle)).toBeFalse();
+  expect(detailContent.classList.contains("dialog-shell")).toBeFalse();
+  expect(detailContent.children).toHaveLength(2);
+
+  const [mergeBody, mergeFooter] = detailContent.children;
+  expect(hasClass(mergeBody, "dialog-body")).toBeTrue();
+  expect(hasClass(mergeFooter, "modal-footer")).toBeTrue();
+  expect(findAll(mergeBody, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => hasClass(n, "modal-footer"))).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => hasClass(n, "dialog-actions"))).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => n.tagName === "BUTTON")).toHaveLength(0);
+  expect(textOf(mergeBody)).toContain(`${ownRepo} #12`);
+  expect(textOf(mergeBody)).toContain("integrará este PR en develop");
+
+  const mergeActions = findAll(mergeFooter, (n) => hasClass(n, "dialog-actions"));
+  expect(mergeActions).toHaveLength(1);
+  const mergeButtons = findAll(mergeActions[0], (n) => n.tagName === "BUTTON").map((n) =>
+    textOf(n),
+  );
+  expect(mergeButtons).toContain("Cancelar");
+  expect(mergeButtons).toContain("Confirmar merge");
+
+  const codexRow = {
+    repo: ownRepo,
+    num: 13,
+    sha: "b".repeat(40),
+    title: "Codex PR",
+    base: "develop",
+    state: "OPEN",
+    reviewAction: { kind: "codex", status: "ready" },
+  };
+  api.confirmReview(codexRow);
+
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Revisión de Codex sin merge");
+  expect(document.activeElement).toBe(detailTitle);
+  expect(detailContent.children).toHaveLength(2);
+
+  const [reviewBody, reviewFooter] = detailContent.children;
+  expect(hasClass(reviewBody, "dialog-body")).toBeTrue();
+  expect(hasClass(reviewFooter, "modal-footer")).toBeTrue();
+  expect(findAll(reviewBody, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(0);
+  expect(findAll(reviewBody, (n) => hasClass(n, "dialog-actions"))).toHaveLength(0);
+  expect(textOf(reviewBody)).toContain(`${ownRepo} #13`);
+
+  const reviewActions = findAll(reviewFooter, (n) => hasClass(n, "dialog-actions"));
+  expect(reviewActions).toHaveLength(1);
+  const reviewButtons = findAll(reviewActions[0], (n) => n.tagName === "BUTTON").map((n) =>
+    textOf(n),
+  );
+  expect(reviewButtons).toContain("Cancelar");
+  expect(reviewButtons).toContain("Pedir revisión");
+
+  const selectorPanel = document.createElement("div");
+  selectorPanel.className = "selector-panel";
+  api.showDetail("Selector de modelos", selectorPanel);
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Selector de modelos");
+  expect(detailContent.classList.contains("dialog-shell")).toBeTrue();
+  expect(detailContent.children).toEqual([selectorPanel]);
+  expect(findAll(detailContent, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(
+    0,
+  );
+
+  api.confirmMerge(mergeRow);
+  expect(detailContent.classList.contains("dialog-shell")).toBeFalse();
+  expect(detailTitle.textContent).toBe("Mergear en develop");
+});
+
 test("only an authorized release project can change its own schedule at the current revision", async () => {
   const { send, login, panel } = setup();
   const settings = {
