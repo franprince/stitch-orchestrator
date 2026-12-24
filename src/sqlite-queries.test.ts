@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
 import { Dashboard } from "./dashboard";
@@ -9,13 +13,16 @@ import {
   queryBatches,
   queryPRs,
 } from "./dashboard-query";
+import { Dependencies } from "./dependabot";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import { Loops } from "./loops";
+import { loopFallback } from "./managed-ci";
 import { batchSummaries, classify } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { OrchestratorReviews } from "./orchestrator-reviews";
 import { pcWait } from "./pc-ci";
+import { requests } from "./pc-queue";
 import { processingFor } from "./processing";
 import { Queue } from "./queue";
 import { quota } from "./quota";
@@ -2635,5 +2642,221 @@ test("loopTargets scans and parses O(active) rows regardless of 2,000 closed PRs
   expect(eligibilityCalls).toBe(0);
   expect(codexReceiptsCalls).toBe(0);
   expect(allByKeyCalls).toBe(0);
+  q.db.close();
+});
+
+test("pc-queue requests() and fallback tables use indexes without temp B-trees and preserve superseding semantics", () => {
+  const q = new Queue();
+  const worker = new Worker(q);
+  const deps = new Dependencies(q.db, repos);
+  const importedRepo = "imported-app";
+  const now = Date.now();
+
+  // Initialize loop_pc table and its index via writer path.
+  loopFallback(q.db, importedRepo, 99, "stitch/loop-99", "a".repeat(40), "b".repeat(40)).save({
+    run: 77,
+    attempt: 1,
+    checkIds: [101],
+  });
+
+  // Register imported project in review_controls and registry so managedProjects() includes it.
+  q.db.run("INSERT OR REPLACE INTO review_controls VALUES(1,?)", [
+    JSON.stringify({ paused: false, caps: {} }),
+  ]);
+  q.db.run(
+    "CREATE TABLE IF NOT EXISTS projects(repo TEXT PRIMARY KEY, owner TEXT, base TEXT, imported INTEGER)",
+  );
+  q.db.run("INSERT OR REPLACE INTO projects VALUES(?,?,?,?)", [
+    importedRepo,
+    "franprince",
+    "develop",
+    now,
+  ]);
+
+  // Seed historical completed batches and fallback PR rows so SQLite statistics are non-trivial.
+  q.db.transaction(() => {
+    const insBatch = q.db.prepare("INSERT INTO batches VALUES(?,?)");
+    for (let i = 0; i < 500; i++) {
+      const repo = repos[i % repos.length];
+      insBatch.run(
+        `hist-${i}`,
+        JSON.stringify({
+          id: `hist-${i}`,
+          repo,
+          base_sha: "b".repeat(40),
+          head: "c".repeat(40),
+          items: [{ pr: 1000 + i, head_sha: "c".repeat(40), paths: ["src/a.ts"] }],
+          attempt: 1,
+          started: now - (600 - i) * 1000,
+          state: "done",
+          pr: 2000 + i,
+        }),
+      );
+    }
+    const insDep = q.db.prepare("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)");
+    for (let i = 0; i < 200; i++) {
+      insDep.run(
+        "asaichi-coffee",
+        100 + i,
+        `dependabot/npm-${i}`,
+        "b".repeat(40),
+        "d".repeat(40),
+        i === 199 ? "waiting" : "merged",
+        now - 3600_000,
+        i === 199 ? now - 10_000 : now - (300 - i) * 60_000,
+        i === 199 ? JSON.stringify({ run: 88, attempt: 1, checkIds: [202] }) : null,
+      );
+    }
+  })();
+
+  // Seed waiting-on-PC batches and a newer awaiting batch that supersedes the first hold batch.
+  const makeWaitingBatch = (
+    id: string,
+    repo: string,
+    pr: number,
+    itemPrs: number[],
+    state: "hold" | "waiting",
+  ) => ({
+    id,
+    repo,
+    base_sha: "1".repeat(40),
+    head: "2".repeat(40),
+    items: itemPrs.map((p) => ({ pr: p, head_sha: "2".repeat(40), paths: ["src/x.ts"] })),
+    attempt: 1,
+    started: now,
+    state,
+    message: pcWait,
+    reviewVerdict: "ok" as const,
+    session: `sess-${id}`,
+    pr,
+    pc: { run: pr * 10, attempt: 1, checkIds: [pr] },
+  });
+
+  const holdSuperseded = makeWaitingBatch("hold-old", "asaichi-coffee", 11, [1, 2], "hold");
+  const waitingKeptFirst = makeWaitingBatch("wait-kept-1", "asaichi-coffee", 12, [3], "waiting");
+  const waitingSupersededByWaiting = makeWaitingBatch(
+    "wait-old",
+    "nihongo-renshuu",
+    13,
+    [4],
+    "waiting",
+  );
+  const waitingKeptSecond = makeWaitingBatch("wait-new", "nihongo-renshuu", 14, [4, 5], "waiting");
+
+  worker.save(holdSuperseded, "hold", pcWait);
+  worker.save(waitingKeptFirst, "waiting", pcWait);
+  worker.save(waitingSupersededByWaiting, "waiting", pcWait);
+  // Newer awaiting batch covering PR #2 must supersede hold-old.
+  worker.save(
+    {
+      ...holdSuperseded,
+      id: "awaiting-newer",
+      items: [{ pr: 2, head_sha: "3".repeat(40), paths: ["src/x.ts"] }],
+      pc: undefined,
+    },
+    "awaiting",
+  );
+  worker.save(waitingKeptSecond, "waiting", pcWait);
+
+  // Spy on SQLite queries executed by requests() and deps.busy().
+  const executed: { sql: string; params: any[] }[] = [];
+  const origQuery = q.db.query.bind(q.db);
+  (q.db as any).query = (sql: string) => {
+    const stmt = origQuery(sql);
+    const origAll = stmt.all.bind(stmt);
+    const origGet = stmt.get.bind(stmt);
+    stmt.all = (...args: any[]) => {
+      executed.push({ sql, params: args });
+      return origAll(...args);
+    };
+    stmt.get = (...args: any[]) => {
+      executed.push({ sql, params: args });
+      return origGet(...args);
+    };
+    return stmt;
+  };
+
+  const result = requests(
+    q.db,
+    ["asaichi-coffee", "nihongo-renshuu"],
+    [],
+    ["asaichi-coffee", "nihongo-renshuu", importedRepo],
+  );
+  expect(deps.busy("asaichi-coffee")).toBe(true);
+  (q.db as any).query = origQuery;
+
+  // Verify exact superseding semantics and ascending rowid ordering for batch items,
+  // followed by dependency_prs and loop_pc fallback items.
+  expect(result.map((r) => ({ repo: r.repo, pr: r.pr, run: r.run }))).toEqual([
+    { repo: "franprince/asaichi-coffee", pr: 12, run: 120 },
+    { repo: "franprince/nihongo-renshuu", pr: 14, run: 140 },
+    { repo: "franprince/asaichi-coffee", pr: 299, run: 88 },
+    { repo: "franprince/imported-app", pr: 99, run: 77 },
+  ]);
+
+  // Verify EXPLAIN QUERY PLAN for batches candidate query, dependency_prs, loop_pc, and deps.busy().
+  const batchesCandidateQuery = executed.find(
+    (e) => /\bFROM\s+batches\b/i.test(e.sql) && e.sql.includes("$.state"),
+  );
+  expect(batchesCandidateQuery).toBeDefined();
+  const batchesPlan = explain(
+    q.db,
+    batchesCandidateQuery!.sql,
+    ...batchesCandidateQuery!.params,
+  ).join(" | ");
+  expect(batchesPlan).toContain("SEARCH batches USING INDEX idx_batches_repo_state");
+  expect(batchesPlan).not.toMatch(/\bSCAN batches\b/);
+
+  const depQueueQuery = executed.find(
+    (e) => /\bFROM\s+dependency_prs\b/i.test(e.sql) && e.sql.includes("ORDER BY updated DESC"),
+  );
+  expect(depQueueQuery).toBeDefined();
+  const depQueuePlan = explain(q.db, depQueueQuery!.sql, ...depQueueQuery!.params).join(" | ");
+  expect(depQueuePlan).toContain(
+    "SEARCH dependency_prs USING INDEX idx_dependency_prs_repo_updated",
+  );
+  expect(depQueuePlan).not.toContain("TEMP B-TREE");
+
+  const depBusyQuery = executed.find(
+    (e) => /\bFROM\s+dependency_prs\b/i.test(e.sql) && e.sql.includes("SELECT 1"),
+  );
+  expect(depBusyQuery).toBeDefined();
+  const depBusyPlan = explain(q.db, depBusyQuery!.sql, ...depBusyQuery!.params).join(" | ");
+  expect(depBusyPlan).toContain(
+    "SEARCH dependency_prs USING INDEX idx_dependency_prs_repo_updated",
+  );
+  expect(depBusyPlan).not.toContain("TEMP B-TREE");
+
+  const loopPcQuery = executed.find((e) => /\bFROM\s+loop_pc\b/i.test(e.sql));
+  expect(loopPcQuery).toBeDefined();
+  const loopPcPlan = explain(q.db, loopPcQuery!.sql, ...loopPcQuery!.params).join(" | ");
+  expect(loopPcPlan).toContain("SEARCH loop_pc USING INDEX idx_loop_pc_repo_updated");
+  expect(loopPcPlan).not.toContain("TEMP B-TREE");
+
+  // Verify read-only compatibility against a database that has none of the new/expression indexes.
+  const dir = mkdtempSync(join(tmpdir(), "pc-queue-ro-"));
+  try {
+    const dbPath = join(dir, "queue.sqlite");
+    const writerDb = new Database(dbPath);
+    writerDb.run("CREATE TABLE pauses(scope TEXT, started INTEGER, ended INTEGER)");
+    writerDb.run("CREATE TABLE review_controls(id INTEGER PRIMARY KEY, data TEXT)");
+    writerDb.run("CREATE TABLE batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+    writerDb.run("INSERT INTO batches VALUES(?,?)", [
+      waitingKeptFirst.id,
+      JSON.stringify(waitingKeptFirst),
+    ]);
+    writerDb.close();
+
+    const roDb = new Database(dbPath, { readonly: true });
+    try {
+      expect(requests(roDb, ["asaichi-coffee"])).toMatchObject([
+        { repo: "franprince/asaichi-coffee", pr: 12, run: 120 },
+      ]);
+    } finally {
+      roDb.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   q.db.close();
 });

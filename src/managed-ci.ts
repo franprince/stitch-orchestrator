@@ -41,6 +41,7 @@ export function loopFallback(
   db.run(
     "CREATE TABLE IF NOT EXISTS loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
   );
+  db.run("CREATE INDEX IF NOT EXISTS idx_loop_pc_repo_updated ON loop_pc(repo, updated DESC)");
   const row = db
     .query<{ pc: string }, [string, number, string, string, string]>(
       "SELECT pc FROM loop_pc WHERE repo=? AND pr=? AND branch=? AND head=? AND base=?",

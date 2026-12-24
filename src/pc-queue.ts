@@ -35,7 +35,6 @@ export function requests(
   publish: string[] = [],
   registered = enabled,
 ) {
-  const covered = new Set<string>();
   const ready = [];
   const paused = new Set(
     db
@@ -44,27 +43,65 @@ export function requests(
       .map((r) => r.scope),
   );
   if (paused.has("*")) return [];
-  const rows = db.query<{ data: string }, []>("SELECT data FROM batches ORDER BY rowid DESC").all();
-  for (const row of rows) {
-    const b: Batch = JSON.parse(row.data);
-    if (!Object.hasOwn(builtins, b.repo) || !enabled.includes(b.repo) || paused.has(b.repo))
-      continue;
-    const ids = b.items.map((i) => b.repo + "/" + i.pr);
-    const newer = ids.some((id) => covered.has(id));
-    for (const id of ids) covered.add(id);
-    if (newer || !waitingOnPC(b)) continue;
-    ready.push({
-      repo: fullName(b.repo),
-      pr: b.pr,
-      branch: b.direct?.branch ?? "claude/stitch-" + b.id,
-      base: b.base_sha,
-      head: b.head,
-      workflow: ".github/workflows/" + workflows[b.repo],
-      jobs: checks[b.repo],
-      ...b.pc,
-    });
+  const batchRepos = [...new Set(enabled)].filter(
+    (r) => Object.hasOwn(builtins, r) && !paused.has(r),
+  );
+  if (batchRepos.length) {
+    const placeholders = batchRepos.map(() => "?").join(",");
+    const rows = db
+      .query<{ rowid: number; data: string }, string[]>(
+        `SELECT rowid, data FROM batches
+         WHERE json_extract(data, '$.repo') IN (${placeholders})
+           AND json_extract(data, '$.state') IN ('hold', 'waiting')
+           AND json_extract(data, '$.pc') IS NOT NULL
+         ORDER BY rowid DESC`,
+      )
+      .all(...batchRepos);
+    const candidates = [];
+    for (const row of rows) {
+      const b: Batch = JSON.parse(row.data);
+      if (!waitingOnPC(b)) continue;
+      candidates.push({ rowid: row.rowid, batch: b });
+    }
+    if (candidates.length) {
+      const minCandidateRowid = candidates[candidates.length - 1].rowid;
+      const candidateRepos = [...new Set(candidates.map(({ batch }) => batch.repo))];
+      const newerPlaceholders = candidateRepos.map(() => "?").join(",");
+      const latestRowidByPR = new Map<string, number>();
+      const newerRows = db
+        .query<{ rowid: number; data: string }, (string | number)[]>(
+          `SELECT rowid, data FROM batches
+           WHERE json_extract(data, '$.repo') IN (${newerPlaceholders})
+             AND rowid > ?`,
+        )
+        .all(...candidateRepos, minCandidateRowid);
+      for (const row of newerRows) {
+        const b: Batch = JSON.parse(row.data);
+        for (const item of b.items) {
+          const key = b.repo + "/" + item.pr;
+          const prev = latestRowidByPR.get(key);
+          if (prev === undefined || row.rowid > prev) latestRowidByPR.set(key, row.rowid);
+        }
+      }
+      for (const { rowid, batch: b } of candidates) {
+        const superseded = b.items.some(
+          (item) => (latestRowidByPR.get(b.repo + "/" + item.pr) ?? -1) > rowid,
+        );
+        if (superseded) continue;
+        ready.push({
+          repo: fullName(b.repo),
+          pr: b.pr,
+          branch: b.direct?.branch ?? "claude/stitch-" + b.id,
+          base: b.base_sha,
+          head: b.head,
+          workflow: ".github/workflows/" + workflows[b.repo],
+          jobs: checks[b.repo],
+          ...b.pc,
+        });
+      }
+      ready.reverse();
+    }
   }
-  ready.reverse();
   const repo = "asaichi-coffee";
   const imported = managedProjects(db, registered);
   for (const project of [repo, ...imported]) {
