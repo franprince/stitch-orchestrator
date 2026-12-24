@@ -3114,6 +3114,740 @@ test("a selection HTTP 429 cools down across restart, then rechecks and counts b
   expect(next.capacity().credit).toMatchObject({ used: 2, remaining: 46, errors: 1 });
 });
 
+test("removing an app mid-sync does not skip subsequent repositories in the same cycle", async () => {
+  const { db } = new Queue();
+  const repos = ["alpha", "beta", "gamma"];
+  const synced: string[] = [];
+  let loops!: Loops;
+  const api: LoopAPI = {
+    read: async (r) => {
+      synced.push(r);
+      if (r === "alpha") {
+        repos.splice(repos.indexOf("alpha"), 1);
+        loops.forgetRepo("alpha");
+      }
+      return { ...sample(), workspace: r, solutions: [solution(r + "-1")] };
+    },
+    check: async () => true,
+    start: async (_r, _b, s) => task(s.id),
+  };
+  loops = new Loops(db, repos, api, () => false, new Metrics(db), 1);
+  await loops.tick();
+
+  expect(synced).toEqual(["alpha", "beta", "gamma"]);
+  expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta", "gamma"]);
+  expect(loops.view().projects.every((p) => p.ready)).toBe(true);
+});
+
+test("removing and reimporting an app while api.read is pending discards the obsolete sync result and error", async () => {
+  // Case 1: Pre-removal read resolves after removal + reimport -> stale board is discarded.
+  const { db } = new Queue();
+  const repos = ["alpha"];
+  let readCalls = 0;
+  let releaseOldRead!: () => void;
+  const oldReadPending = new Promise<void>((resolve) => {
+    releaseOldRead = resolve;
+  });
+  let oldReadStarted!: () => void;
+  const oldReadReady = new Promise<void>((resolve) => {
+    oldReadStarted = resolve;
+  });
+
+  const loops = new Loops(
+    db,
+    repos,
+    {
+      read: async () => {
+        readCalls++;
+        if (readCalls === 1) {
+          oldReadStarted();
+          await oldReadPending;
+          return { ...sample(), workspace: "ws-old", solutions: [solution("old-1")] };
+        }
+        return { ...sample(), workspace: "ws-new", solutions: [solution("new-1")] };
+      },
+      check: async () => true,
+      start: async (_r, _b, s) => task(s.id),
+    },
+    () => false,
+    new Metrics(db),
+  );
+
+  const firstTick = loops.tick();
+  await oldReadReady;
+
+  repos.splice(repos.indexOf("alpha"), 1);
+  loops.forgetRepo("alpha");
+  repos.push("alpha");
+  const revisionAfterForget = loops.syncRevision;
+
+  releaseOldRead();
+  await firstTick;
+
+  expect(loops.syncRevision).toBe(revisionAfterForget);
+  const afterStaleRead = loops.view().projects.find((p) => p.repo === "alpha");
+  expect(afterStaleRead).toMatchObject({
+    repo: "alpha",
+    ready: false,
+    error: undefined,
+    at: 0,
+    solutions: [],
+    tasks: [],
+  });
+
+  // Subsequent sync reads the new registration cleanly.
+  await loops.tick();
+  const afterNewRead = loops.view().projects.find((p) => p.repo === "alpha");
+  expect(afterNewRead?.ready).toBe(true);
+  expect(afterNewRead?.solutions.map((s) => s.key)).toEqual(["key-new-1"]);
+
+  // Case 2: Pre-removal read rejects after removal + reimport -> previous board and error are NOT restored.
+  const db2 = new Queue().db;
+  const repos2 = ["alpha"];
+  let readCalls2 = 0;
+  let releaseFailingRead!: () => void;
+  const failingReadPending = new Promise<void>((resolve) => {
+    releaseFailingRead = resolve;
+  });
+  let failingReadStarted!: () => void;
+  const failingReadReady = new Promise<void>((resolve) => {
+    failingReadStarted = resolve;
+  });
+
+  const loops2 = new Loops(
+    db2,
+    repos2,
+    {
+      read: async () => {
+        readCalls2++;
+        if (readCalls2 === 1) {
+          return { ...sample(), workspace: "ws-old", solutions: [solution("old-1")] };
+        }
+        if (readCalls2 === 2) {
+          failingReadStarted();
+          await failingReadPending;
+          throw new Error("Stitch 500");
+        }
+        return { ...sample(), workspace: "ws-new", solutions: [solution("new-1")] };
+      },
+      check: async () => true,
+      start: async (_r, _b, s) => task(s.id),
+    },
+    () => false,
+    new Metrics(db2),
+  );
+
+  await loops2.tick();
+  expect(loops2.view().projects[0]?.solutions.map((s) => s.key)).toEqual(["key-old-1"]);
+
+  const failingTick = loops2.tick();
+  await failingReadReady;
+
+  repos2.splice(repos2.indexOf("alpha"), 1);
+  loops2.forgetRepo("alpha");
+  repos2.push("alpha");
+  const revisionAfterForget2 = loops2.syncRevision;
+
+  releaseFailingRead();
+  await failingTick;
+
+  expect(loops2.syncRevision).toBe(revisionAfterForget2);
+  const afterStaleError = loops2.view().projects.find((p) => p.repo === "alpha");
+  expect(afterStaleError).toMatchObject({
+    repo: "alpha",
+    ready: false,
+    error: undefined,
+    at: 0,
+    solutions: [],
+    tasks: [],
+  });
+
+  await loops2.tick();
+  const afterRecovery = loops2.view().projects.find((p) => p.repo === "alpha");
+  expect(afterRecovery?.ready).toBe(true);
+  expect(afterRecovery?.solutions.map((s) => s.key)).toEqual(["key-new-1"]);
+});
+
+test("removing an app while a pending order check is in flight prevents submission and still processes other repos", async () => {
+  const { db } = new Queue();
+  const repos = ["alpha", "beta"];
+  const started: string[] = [];
+  const checked: string[] = [];
+  let removeDuringCheck = false;
+  let loops!: Loops;
+  const api: LoopAPI = {
+    read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+    check: async (r) => {
+      checked.push(r);
+      if (r === "alpha" && removeDuringCheck) {
+        repos.splice(repos.indexOf("alpha"), 1);
+        loops.forgetRepo("alpha");
+      }
+      return true;
+    },
+    start: async (r, _b, s) => {
+      started.push(`${r}:${s.id}`);
+      return task(s.id);
+    },
+  };
+  loops = new Loops(db, repos, api, () => false, new Metrics(db));
+  await loops.tick();
+  expect(loops.change(requestPicks("key-alpha-1", "key-beta-1"))).toBe("queued");
+
+  removeDuringCheck = true;
+  await loops.tick();
+
+  expect(checked).toEqual(["alpha", "beta"]);
+  expect(started).toEqual(["beta:beta-1"]);
+  expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta"]);
+
+  // Also verify error path when api.check rejects after the repo was removed mid-flight.
+  const db2 = new Queue().db;
+  const repos2 = ["alpha", "beta"];
+  const started2: string[] = [];
+  let remove2 = false;
+  let loops2!: Loops;
+  loops2 = new Loops(
+    db2,
+    repos2,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async (r) => {
+        if (r === "alpha" && remove2) {
+          repos2.splice(repos2.indexOf("alpha"), 1);
+          loops2.forgetRepo("alpha");
+          throw new Error("check failed");
+        }
+        return true;
+      },
+      start: async (r, _b, s) => {
+        started2.push(`${r}:${s.id}`);
+        return task(s.id);
+      },
+    },
+    () => false,
+    new Metrics(db2),
+  );
+  await loops2.tick();
+  expect(loops2.change(requestPicks("key-alpha-1", "key-beta-1"))).toBe("queued");
+  remove2 = true;
+  await loops2.tick();
+  expect(started2).toEqual(["beta:beta-1"]);
+});
+
+test("removing an app with a pending review stops Stitch/GitHub actions for it and still processes other projects", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const repos = ["alpha", "beta"];
+  const now = new Date().toISOString();
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  for (const r of repos) {
+    db.run("INSERT INTO fetched VALUES(?,?)", [r, now]);
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      r,
+      8,
+      JSON.stringify({
+        repo: r,
+        num: 8,
+        title: "Task " + r,
+        state: "OPEN",
+        base: "develop",
+        sha: head,
+        scope: { status: "ok" },
+        updated: now,
+      }),
+    ]);
+  }
+
+  const events: string[] = [];
+  let releaseAlphaReview!: () => void;
+  const alphaReviewPending = new Promise<void>((resolve) => {
+    releaseAlphaReview = resolve;
+  });
+  let alphaEntered!: () => void;
+  const alphaReady = new Promise<void>((resolve) => {
+    alphaEntered = resolve;
+  });
+
+  const makeBoard = (r: string): Board => ({
+    workspace: "ws-" + r,
+    goals: [{ id: "goal", title: "Loop", updated: "1" }],
+    solutions: [],
+    activeInsights: [{ id: "ins-" + r, title: "Insight " + r, goals: ["goal"], updated: 1 }],
+    etags: new Map([["ins-" + r, "etag-1"]]),
+    tasks: [
+      {
+        id: "task-" + r,
+        assessment: "ass-" + r,
+        goals: ["goal"],
+        insights: ["ins-" + r],
+        title: "Task " + r,
+        state: "COMPLETED",
+        updated: 10,
+        pr: 8,
+      },
+    ],
+  });
+
+  const google = {
+    read: async (r: string) => makeBoard(r),
+    check: async () => true,
+    start: async (r: string, _b: Board, s: Solution) => {
+      events.push(`start:${r}:${s.id}`);
+      return task(s.id);
+    },
+    readGoal: async () => ({ id: "goal", title: "Loop", updated: "1" }),
+    readTask: async (r: string) => {
+      events.push(`readTask:${r}`);
+      if (r === "alpha") {
+        alphaEntered();
+        await alphaReviewPending;
+      }
+      return makeBoard(r).tasks[0];
+    },
+    workspaceBranch: async () => "develop",
+    generation: async () => undefined,
+    generate: async (r: string) => {
+      events.push(`generate:${r}`);
+      return "1";
+    },
+    assess: async (r: string) => {
+      events.push(`assess:${r}`);
+    },
+    insight: async (r: string) => {
+      events.push(`insight:${r}`);
+      return { state: "ACTIVE", etag: "etag-1" };
+    },
+    resolve: async (r: string) => {
+      events.push(`resolve:${r}`);
+    },
+    dismiss: async (r: string) => {
+      events.push(`dismiss:${r}`);
+    },
+    archiveTask: async (r: string) => {
+      events.push(`archive:${r}`);
+    },
+    message: async (r: string) => {
+      events.push(`message:${r}`);
+      return "msg";
+    },
+  };
+
+  const client =
+    (r: string) =>
+    async (path: string, method = "GET") => {
+      events.push(`github:${r}:${method}:${path}`);
+      const pr = {
+        number: 8,
+        state: "open",
+        draft: false,
+        merged: false,
+        labels: [],
+        changed_files: 1,
+        additions: 1,
+        deletions: 1,
+        head: { sha: head, ref: "stitch/test", repo: { full_name: "franprince/" + r } },
+        base: { sha: base, ref: "develop" },
+        mergeable: true,
+        mergeable_state: "clean",
+      };
+      const files = [
+        {
+          filename: "src/calc.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 1,
+          patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
+        },
+      ];
+      if (path === "pulls/8") return pr;
+      if (path === "branches/develop") return { commit: pr.base };
+      if (path === "pulls/8/files?per_page=100") return files;
+      if (path.startsWith("compare/"))
+        return { base_commit: pr.base, merge_base_commit: pr.base, files };
+      if (path.includes("check-runs?")) return { check_runs: [], total_count: 0 };
+      if (path.startsWith("actions/workflows?")) return { workflows: [], total_count: 0 };
+      if (path.startsWith("actions/runs?")) return { workflow_runs: [], total_count: 0 };
+      return [];
+    };
+
+  const reviewRequest = (async (_url: string, init: RequestInit) => {
+    const name = JSON.parse(String(init.body)).text.format.name;
+    const answer =
+      name === "loop_decision"
+        ? { action: "start", choice: 1, reason: "Arreglar." }
+        : { verdict: "repair", path: "src/calc.ts", reason: "Falta corregir." };
+    return Response.json({
+      status: "completed",
+      model: "gpt-6.3-astra",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: JSON.stringify(answer) }],
+        },
+      ],
+    });
+  }) as typeof fetch;
+
+  const env = { OPENAI_API_KEY: "test" };
+  const loops = new Loops(
+    db,
+    repos,
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos,
+      env,
+      request: reviewRequest,
+      cycle: {
+        env,
+        batches: [],
+        client,
+        google,
+        request: reviewRequest,
+      },
+    },
+  );
+
+  const running = loops.tick();
+  await alphaReady;
+  // Remove alpha while its review verification is pending in-flight.
+  repos.splice(repos.indexOf("alpha"), 1);
+  loops.forgetRepo("alpha");
+  releaseAlphaReview();
+  await running;
+
+  // Alpha must not send any subsequent Stitch writes or GitHub writes after removal.
+  expect(
+    events.filter(
+      (e) =>
+        e.includes(":alpha") &&
+        (e.startsWith("message:") ||
+          e.startsWith("archive:") ||
+          e.startsWith("resolve:") ||
+          e.startsWith("dismiss:") ||
+          e.startsWith("start:") ||
+          e.includes(":POST:") ||
+          e.includes(":PATCH:")),
+    ),
+  ).toEqual([]);
+  // Beta must still complete its review and send its repair message in the same cycle.
+  expect(events).toContain("message:beta");
+  expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta"]);
+});
+
+test("removing an app whose review throws does not crash on the deleted board or abort other projects", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const repos = ["alpha", "beta"];
+  const now = new Date().toISOString();
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  for (const r of repos) {
+    db.run("INSERT INTO fetched VALUES(?,?)", [r, now]);
+    db.run("INSERT INTO metrics VALUES(?,?,?)", [
+      r,
+      8,
+      JSON.stringify({
+        repo: r,
+        num: 8,
+        title: "Task " + r,
+        state: "OPEN",
+        base: "develop",
+        sha: head,
+        scope: { status: "ok" },
+        updated: now,
+      }),
+    ]);
+  }
+  const makeBoard = (r: string): Board => ({
+    workspace: "ws-" + r,
+    goals: [{ id: "goal", title: "Loop", updated: "1" }],
+    solutions: [],
+    activeInsights: [{ id: "ins-" + r, title: "Insight " + r, goals: ["goal"], updated: 1 }],
+    etags: new Map([["ins-" + r, "etag-1"]]),
+    tasks: [
+      {
+        id: "task-" + r,
+        assessment: "ass-" + r,
+        goals: ["goal"],
+        insights: ["ins-" + r],
+        title: "Task " + r,
+        state: "COMPLETED",
+        updated: 10,
+        pr: 8,
+      },
+    ],
+  });
+  const events: string[] = [];
+  let loops!: Loops;
+  const google = {
+    read: async (r: string) => makeBoard(r),
+    check: async () => true,
+    start: async (_r: string, _b: Board, s: Solution) => task(s.id),
+    readGoal: async () => ({ id: "goal", title: "Loop", updated: "1" }),
+    readTask: async (r: string) => {
+      if (r === "alpha") {
+        repos.splice(repos.indexOf("alpha"), 1);
+        loops.forgetRepo("alpha");
+        throw new Error("boom after removal");
+      }
+      return makeBoard(r).tasks[0];
+    },
+    workspaceBranch: async () => "develop",
+    generation: async () => undefined,
+    generate: async () => "1",
+    assess: async () => {},
+    insight: async () => ({ state: "ACTIVE" as const, etag: "etag-1" }),
+    resolve: async () => {},
+    dismiss: async () => {},
+    archiveTask: async () => {},
+    message: async (r: string) => {
+      events.push(`message:${r}`);
+      return "msg";
+    },
+  };
+  const client = (r: string) => async (path: string) => {
+    const pr = {
+      number: 8,
+      state: "open",
+      draft: false,
+      merged: false,
+      labels: [],
+      changed_files: 1,
+      additions: 1,
+      deletions: 1,
+      head: { sha: head, ref: "stitch/test", repo: { full_name: "franprince/" + r } },
+      base: { sha: base, ref: "develop" },
+      mergeable: true,
+      mergeable_state: "clean",
+    };
+    const files = [
+      {
+        filename: "src/calc.ts",
+        status: "modified",
+        additions: 1,
+        deletions: 1,
+        patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
+      },
+    ];
+    if (path === "pulls/8") return pr;
+    if (path === "branches/develop") return { commit: pr.base };
+    if (path === "pulls/8/files?per_page=100") return files;
+    if (path.startsWith("compare/"))
+      return { base_commit: pr.base, merge_base_commit: pr.base, files };
+    if (path.includes("check-runs?")) return { check_runs: [], total_count: 0 };
+    if (path.startsWith("actions/workflows?")) return { workflows: [], total_count: 0 };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [], total_count: 0 };
+    return [];
+  };
+  const reviewRequest = (async () =>
+    Response.json({
+      status: "completed",
+      model: "gpt-6.3-astra",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ verdict: "repair", path: "src/calc.ts", reason: "Fix." }),
+            },
+          ],
+        },
+      ],
+    })) as unknown as typeof fetch;
+  const env = { OPENAI_API_KEY: "test" };
+  loops = new Loops(
+    db,
+    repos,
+    google,
+    () => false,
+    metrics,
+    4,
+    () => [],
+    {
+      repos,
+      env,
+      request: reviewRequest,
+      cycle: { env, batches: [], client, google, request: reviewRequest },
+    },
+  );
+
+  await loops.tick();
+  expect(events).toEqual(["message:beta"]);
+  expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta"]);
+});
+
+test("removing an app during automate stops actions for it and continues processing remaining repos", async () => {
+  const { db } = new Queue();
+  const metrics = new Metrics(db);
+  const repos = ["alpha", "beta"];
+  const now = new Date().toISOString();
+  for (const r of repos) db.run("INSERT INTO fetched VALUES(?,?)", [r, now]);
+  const started: string[] = [];
+  let loops!: Loops;
+  loops = new Loops(
+    db,
+    repos,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async (r) => {
+        if (r === "alpha") {
+          repos.splice(repos.indexOf("alpha"), 1);
+          loops.forgetRepo("alpha");
+        }
+        return true;
+      },
+      start: async (r, _b, s) => {
+        started.push(`${r}:${s.id}`);
+        return task(s.id);
+      },
+    },
+    () => false,
+    metrics,
+    4,
+    undefined,
+    { ...automaticExample().config, env: { OPENAI_API_KEY: "test" }, repos },
+  );
+
+  await loops.tick();
+  expect(started).toEqual(["beta:beta-1"]);
+  expect(loops.view().projects.map((p) => p.repo)).toEqual(["beta"]);
+});
+
+test("removing an app during manual submit cancels the order on 429 even after re-importing, while active apps still retry", async () => {
+  // Case 1: App is removed during api.start(), Stitch returns 429, then app is re-imported later.
+  const { db } = new Queue();
+  const repos = ["alpha"];
+  let startCalls = 0;
+  let loops!: Loops;
+  loops = new Loops(
+    db,
+    repos,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async () => true,
+      start: async (_r, _b, s) => {
+        startCalls++;
+        if (startCalls === 1) {
+          repos.splice(repos.indexOf("alpha"), 1);
+          loops.forgetRepo("alpha");
+          throw new Refused("Stitch 429", 429);
+        }
+        return task(s.id);
+      },
+    },
+    () => false,
+    new Metrics(db),
+  );
+
+  await loops.tick();
+  expect(loops.change(requestPicks("key-alpha-1"))).toBe("queued");
+  await loops.tick();
+
+  expect(startCalls).toBe(1);
+  expect(
+    db.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("CANCELLED");
+  expect(loops.capacity().stitchRetryAt).toBeGreaterThan(Date.now());
+
+  // Re-import alpha and clear backoff: the old manual order must NOT be retried without new confirmation.
+  repos.push("alpha");
+  db.run("DELETE FROM loop_backoff");
+  await loops.tick();
+  expect(startCalls).toBe(1);
+  expect(loops.view().projects.map((p) => p.repo)).toEqual(["alpha"]);
+  expect(loops.view().projects[0].solutions.map((s) => s.key)).toEqual(["key-alpha-1"]);
+
+  // Case 2: App is removed AND re-imported while api.start() is still in-flight before 429 rejects.
+  const db2 = new Queue().db;
+  const repos2 = ["alpha"];
+  let startCalls2 = 0;
+  let loops2!: Loops;
+  loops2 = new Loops(
+    db2,
+    repos2,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async () => true,
+      start: async (_r, _b, s) => {
+        startCalls2++;
+        if (startCalls2 === 1) {
+          repos2.splice(repos2.indexOf("alpha"), 1);
+          loops2.forgetRepo("alpha");
+          repos2.push("alpha");
+          throw new Refused("Stitch 429", 429);
+        }
+        return task(s.id);
+      },
+    },
+    () => false,
+    new Metrics(db2),
+  );
+
+  await loops2.tick();
+  expect(loops2.change(requestPicks("key-alpha-1"))).toBe("queued");
+  await loops2.tick();
+
+  expect(startCalls2).toBe(1);
+  expect(
+    db2.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("CANCELLED");
+
+  db2.run("DELETE FROM loop_backoff");
+  await loops2.tick();
+  expect(startCalls2).toBe(1);
+
+  // Case 3: App stays active during api.start() 429 -> order returns to PENDING and retries after backoff.
+  const db3 = new Queue().db;
+  const repos3 = ["alpha"];
+  let startCalls3 = 0;
+  const loops3 = new Loops(
+    db3,
+    repos3,
+    {
+      read: async (r) => ({ ...sample(), workspace: r, solutions: [solution(r + "-1")] }),
+      check: async () => true,
+      start: async (_r, _b, s) => {
+        startCalls3++;
+        if (startCalls3 === 1) throw new Refused("Stitch 429", 429);
+        return task(s.id);
+      },
+    },
+    () => false,
+    new Metrics(db3),
+  );
+
+  await loops3.tick();
+  expect(loops3.change(requestPicks("key-alpha-1"))).toBe("queued");
+  await loops3.tick();
+
+  expect(startCalls3).toBe(1);
+  expect(
+    db3.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("PENDING");
+
+  db3.run("DELETE FROM loop_backoff");
+  await loops3.tick();
+  expect(startCalls3).toBe(2);
+  expect(
+    db3.query<{ state: string }, []>("SELECT state FROM loop_orders WHERE repo='alpha'").get()
+      ?.state,
+  ).toBe("ACCEPTED");
+});
+
 test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chunks instead of O(N) queries", async () => {
   const { db } = new Queue();
   const repo = "nihongo-renshuu";
