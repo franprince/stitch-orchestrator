@@ -27,6 +27,8 @@ type ReviewAction = {
 export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   loopPR?: boolean;
   loopBlock?: string;
+  loopRetryAt?: number;
+  loopFailed?: boolean;
   loopManual?: boolean;
   conflictFix?: { result?: string; [key: string]: unknown };
   resolution?: ReturnType<BlockResolutions["action"]>;
