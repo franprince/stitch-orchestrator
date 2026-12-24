@@ -2271,6 +2271,7 @@ function restoreFocusIfUnfocused(target, { activeElement = null, force = false }
 function restoreDetailFocus() {
   const target = detailReturnFocus;
   detailReturnFocus = null;
+  if (document.querySelector("dialog[open]")) return;
   restoreFocusTarget(target, { force: true });
 }
 function openHelp() {
@@ -3879,51 +3880,95 @@ function releaseDetail(x) {
   if (x.lastError) detailFields.push(["Último error", x.lastError]);
   if (technicalDetail) detailFields.push(["Detalle técnico", technicalDetail]);
   content.push(fields(...detailFields));
-  if (
-    ["failed", "blocked"].includes(x.state) &&
-    data.releases.find((r) => r.repo === x.repo)?.version === x.version
-  ) {
-    const publishEnabled = data.publish.includes(x.repo);
-    const paused = stopped(x.repo);
-    const latest = data.releases.find((r) => r.repo === x.repo);
-    const busy =
-      latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
-    content.push(
-      modalRetryForm({
-        kind: "release",
-        fields: [
-          ["repo", x.repo],
-          ["confirm", x.repo],
-          ["retry", x.version],
-        ],
-        label: x.merge ? "Verificar producción" : "Reintentar release",
-        disabled: !publishEnabled || paused || !!busy,
-        title: !publishEnabled
-          ? "Releases no habilitadas"
-          : paused
-            ? "Proyecto en pausa"
-            : busy
-              ? "Ya hay una release en curso"
-              : "",
-        hint: !publishEnabled
-          ? "Las releases no están habilitadas para este proyecto."
-          : paused
-            ? "El proyecto está en pausa. Reanudalo para reintentar la release."
-            : busy
-              ? "Ya hay una release en curso para " + x.repo + "."
-              : x.merge
-                ? "Solo comprueba la publicación del commit integrado."
-                : x.onlyPR
-                  ? "Actualiza el PR y comprueba el CI sin publicar."
-                  : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.",
-      }),
-    );
-  }
   let notes = null;
   if (x.pr && x.main && x.sha) {
     notes = div("release-notes", "Cargando cambios…");
     notes.setAttribute("aria-live", "polite");
     content.push(notes);
+  }
+  if (["failed", "blocked"].includes(x.state)) {
+    const latest = latestReleaseFor(x.repo);
+    const isLatest = isLatestRelease(x, latest);
+    const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
+    closeBtn.onclick = () => $("detail").close();
+    if (!latest) {
+      content.push(
+        div(
+          "modal-footer",
+          div("dialog-actions flex", closeBtn),
+          el(
+            "p",
+            "footer-hint",
+            "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.",
+          ),
+        ),
+      );
+    } else if (!isLatest) {
+      const latestBtn = Object.assign(el("button", "btn primary", "Ver última release"), {
+        type: "button",
+      });
+      latestBtn.onclick = () => releaseDetail(latest);
+      content.push(
+        div(
+          "modal-footer",
+          div("dialog-actions flex", closeBtn, latestBtn),
+          el(
+            "p",
+            "footer-hint",
+            "Ya existe una release posterior (" +
+              latest.version +
+              " · " +
+              releaseState(latest.state, latest.reason)[0] +
+              ").",
+          ),
+        ),
+      );
+    } else {
+      const publishEnabled = data.publish.includes(x.repo);
+      const paused = stopped(x.repo);
+      const busy =
+        latest &&
+        ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
+      const disabled = !publishEnabled || paused || !!busy;
+      const title = !publishEnabled
+        ? "Releases no habilitadas"
+        : paused
+          ? "Proyecto en pausa"
+          : busy
+            ? "Ya hay una release en curso"
+            : "";
+      const hint = !publishEnabled
+        ? "Las releases no están habilitadas para este proyecto."
+        : paused
+          ? "El proyecto está en pausa. Reanudalo para reintentar la release."
+          : busy
+            ? "Ya hay una release en curso para " + x.repo + "."
+            : x.merge
+              ? "Solo comprueba la publicación del commit integrado."
+              : x.onlyPR
+                ? "Actualiza el PR y comprueba el CI sin publicar."
+                : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.";
+      const retryBtn = Object.assign(
+        el("button", "btn primary", x.merge ? "Verificar producción…" : "Reintentar release…"),
+        {
+          type: "button",
+          disabled,
+        },
+      );
+      if (title) retryBtn.title = title;
+      retryBtn.onclick = () => {
+        detailReturnFocus = null;
+        if ($("detail").open) $("detail").close();
+        openReleaseModal(x.repo, x);
+      };
+      content.push(
+        div(
+          "modal-footer",
+          div("dialog-actions flex", closeBtn, retryBtn),
+          el("p", "footer-hint" + (disabled ? " orange" : ""), hint),
+        ),
+      );
+    }
   }
   showDetail(x.repo, ...content);
   if (notes) void releaseNotes(x, notes);
@@ -4120,13 +4165,14 @@ function restoreReleaseTarget(requested) {
 }
 function confirmRepo() {
   const repo = $("target").value;
-  const latest = data.releases.find((x) => x.repo === repo);
+  const latest = data.releases?.find((x) => x.repo === repo) || null;
   const busy =
     latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
   $("confirmRepo").value = repo;
   $("warning").textContent =
     (busy ? "Ya hay una release en curso para " : "Publicar en producción · ") + repo;
   $("submit").disabled = !!busy || !repo;
+  if (typeof syncReleaseModal === "function") syncReleaseModal(repo, !!busy, latest);
 }
 const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
 function onboardingInfo(entry) {
@@ -5098,12 +5144,13 @@ function syncFormCsrf(form, csrf) {
 }
 async function submitMutation(form, submitter, kind) {
   if (form.dataset.busy === "1") return;
+  const inModal = Boolean($("modal")?.contains?.(form));
+  if (kind === "release" && inModal && !validateReleaseRetryBeforeSubmit()) return;
   const body = new URLSearchParams();
   for (const [name, value] of new FormData(form, submitter || undefined))
     body.append(name, String(value));
   const sentCsrf = body.get("csrf") ?? data.csrf;
   const inDetail = Boolean($("detail")?.contains?.(form));
-  const inModal = Boolean($("modal")?.contains?.(form));
   const modalMutation = form._modalMutation || null;
   const controls = [
     ...new Set([
@@ -5269,7 +5316,7 @@ async function submitMutation(form, submitter, kind) {
     } else {
       notice(message, true);
     }
-    if (currentRelease() && payload?.snapshot) {
+    if (currentRelease() && payload?.snapshot && !modalMutation?.isLocked?.()) {
       guard.release();
       restoreReleaseTarget(body.get("repo"));
       refreshedModal = true;
@@ -5455,6 +5502,145 @@ $("repo").onchange = () => {
   display();
 };
 const releaseForm = $("modal").querySelector("form");
+const releaseBodyEl = releaseForm?.querySelector?.(".dialog-body");
+const releaseTitleEl = $("create-title");
+const findReleaseLead = (box) =>
+  Array.from(box?.children || []).find((n) => n.tagName === "P" && !n.id && !n.className) || null;
+const releaseLeadEl = findReleaseLead(releaseBodyEl) || findReleaseLead(releaseForm);
+const releaseSubmitSvg = $("submit")?.querySelector?.("svg");
+const releaseSubmitIcon =
+  releaseSubmitSvg?.tagName?.toLowerCase?.() === "svg" ? releaseSubmitSvg : null;
+const defaultReleaseTitle = releaseTitleEl?.textContent || "Crear release manual";
+const defaultReleaseLead =
+  releaseLeadEl?.textContent ||
+  "Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.";
+const defaultReleaseSubmit = "Encolar release";
+let releaseRetry = null;
+let releaseRetryInput = null;
+function syncReleaseRetryInput() {
+  if (!releaseForm) return;
+  if (releaseRetry?.version) {
+    if (!releaseRetryInput) {
+      releaseRetryInput = Object.assign(el("input"), { type: "hidden", name: "retry" });
+    }
+    releaseRetryInput.disabled = false;
+    releaseRetryInput.value = releaseRetry.version;
+    if (!releaseForm.contains?.(releaseRetryInput)) releaseForm.append(releaseRetryInput);
+  } else if (releaseRetryInput) {
+    releaseRetryInput.value = "";
+    releaseRetryInput.disabled = true;
+    releaseRetryInput.remove?.();
+  }
+}
+function latestReleaseFor(repo) {
+  return data.releases?.find((r) => r.repo === repo) || null;
+}
+function isLatestRelease(release, latest = latestReleaseFor(release?.repo)) {
+  return Boolean(
+    release && latest && latest.version === release.version && latest.start === release.start,
+  );
+}
+function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) {
+  if (!retry) return "";
+  if (!latest) {
+    return "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.";
+  }
+  if (!isLatestRelease(retry, latest)) {
+    return (
+      "Ya existe una release posterior (" +
+      latest.version +
+      " · " +
+      releaseState(latest.state, latest.reason)[0] +
+      ")."
+    );
+  }
+  if (!["failed", "blocked"].includes(latest.state)) {
+    return (
+      "La release cambió de estado (" +
+      releaseState(latest.state, latest.reason)[0] +
+      "). Actualizá el panel."
+    );
+  }
+  return "";
+}
+function setReleaseRetry(release) {
+  releaseRetry =
+    release?.repo && release.version
+      ? {
+          repo: release.repo,
+          version: release.version,
+          start: release.start,
+          merge: Boolean(release.merge),
+          onlyPR: Boolean(release.onlyPR),
+        }
+      : null;
+  syncReleaseRetryInput();
+}
+function setReleaseSubmitLabel(label) {
+  const submitBtn = $("submit");
+  if (!submitBtn) return;
+  if (releaseSubmitIcon) submitBtn.replaceChildren(releaseSubmitIcon, label);
+  else submitBtn.textContent = label;
+}
+function syncReleaseModal(repo, busy, latest = latestReleaseFor(repo)) {
+  if (releaseRetry && repo && repo !== releaseRetry.repo) setReleaseRetry(null);
+  const activeRetry = releaseRetry?.repo === repo ? releaseRetry : null;
+  const blockReason = activeRetry ? releaseRetryBlockReason(activeRetry, latest) : "";
+  if (releaseTitleEl) {
+    releaseTitleEl.textContent = activeRetry
+      ? activeRetry.merge
+        ? "Verificar producción"
+        : activeRetry.onlyPR
+          ? "Reintentar verificación"
+          : "Reintentar release"
+      : defaultReleaseTitle;
+  }
+  if (releaseLeadEl) {
+    releaseLeadEl.textContent = activeRetry
+      ? activeRetry.merge
+        ? "Solo comprueba la publicación del commit integrado."
+        : activeRetry.onlyPR
+          ? "Actualiza el PR y comprueba el CI sin publicar."
+          : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar."
+      : defaultReleaseLead;
+  }
+  setReleaseSubmitLabel(
+    activeRetry
+      ? activeRetry.merge
+        ? "Verificar producción"
+        : "Reintentar release"
+      : defaultReleaseSubmit,
+  );
+  if (activeRetry && blockReason) {
+    $("warning").textContent = blockReason;
+    $("submit").disabled = true;
+  } else if (!busy && activeRetry) {
+    $("warning").textContent = activeRetry.merge
+      ? "Verificar producción · " + repo + " (" + activeRetry.version + ")"
+      : activeRetry.onlyPR
+        ? "Verificar sin publicar · " + repo + " (" + activeRetry.version + ")"
+        : "Reintentar " + activeRetry.version + " · Publicar en producción · " + repo;
+  }
+}
+function validateReleaseRetryBeforeSubmit() {
+  if (!releaseRetry) return true;
+  const repo = $("target")?.value || "";
+  if (repo !== releaseRetry.repo) return true;
+  const latest = latestReleaseFor(repo);
+  const busy = Boolean(
+    latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state),
+  );
+  const blockReason = releaseRetryBlockReason(releaseRetry, latest);
+  if (!busy && !blockReason) return true;
+  confirmRepo();
+  const message = blockReason || "Ya hay una release en curso para " + repo + ".";
+  if (releaseMutation) {
+    releaseMutation.setStale(message);
+  } else if ($("warning")) {
+    $("warning").textContent = message;
+  }
+  return false;
+}
 let releaseMutation = null;
 if (releaseForm) {
   const releaseActions = releaseForm.querySelector(".dialog-actions");
@@ -5477,24 +5663,40 @@ if (releaseForm) {
   }
 }
 $("target").onchange = () => {
+  setReleaseRetry(null);
   releaseMutation?.setIdle();
   confirmRepo();
 };
-$("new").onclick = () => {
+function openReleaseModal(requestedRepo, retryRelease = null) {
   releaseDialog++;
-  if ($("repo").value) $("target").value = $("repo").value;
+  setReleaseRetry(retryRelease);
   if ($("cancel")) $("cancel").disabled = false;
   if ($("target")) $("target").disabled = false;
   releaseMutation?.setIdle();
-  confirmRepo();
+  if (requestedRepo) {
+    restoreReleaseTarget(requestedRepo);
+  } else {
+    if ($("repo").value) $("target").value = $("repo").value;
+    confirmRepo();
+  }
   const modal = $("modal");
   modal.showModal();
   modal.scrollTop = 0;
   const modalBody = modal.querySelector?.(".dialog-body");
   if (modalBody) modalBody.scrollTop = 0;
-  $("target").focus({ preventScroll: true });
+  if ($("target")) $("target").focus({ preventScroll: true });
+  else $("submit")?.focus?.({ preventScroll: true });
+}
+$("new").onclick = () => openReleaseModal();
+$("cancel").onclick = () => {
+  setReleaseRetry(null);
+  confirmRepo();
+  $("modal").close();
 };
-$("cancel").onclick = () => $("modal").close();
+$("modal").addEventListener?.("close", () => {
+  setReleaseRetry(null);
+  confirmRepo();
+});
 if (releaseForm) {
   releaseForm.onsubmit = (event) => {
     event.preventDefault();
