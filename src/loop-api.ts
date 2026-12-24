@@ -4,7 +4,7 @@ import { fullName } from "./queue";
 import { stitchHeaders } from "./stitch";
 
 export const ownRepo = "stitch-orchestrator";
-export type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
+type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
 export type Goal = {
   id: string;
   title: string;
