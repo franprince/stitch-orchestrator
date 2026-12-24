@@ -179,7 +179,10 @@ function conflictDialog(r) {
       mutation.feedback,
       actions(close, discard, apply),
     );
-    $("detail").scrollTop = 0;
+    const detail = $("detail");
+    if (detail) detail.scrollTop = 0;
+    const scroller = panel.closest?.(".dialog-body") || detail?.querySelector?.(".dialog-body");
+    if (scroller) scroller.scrollTop = 0;
   }
 
   async function send(action, params = {}) {
