@@ -414,12 +414,12 @@ export class LoopCycle {
         const status = statuses.get(g.id);
         if (status || g.health === 3 || !noWork(board, g.id))
           this.streak.clear.run(board.workspace + "/" + g.id);
-        if (g.health === 3) {
-          g.progress = status ? "Óptimo · " + status : "Óptimo";
-          g.progressTone = "healthy";
-        } else if (g.blocked) {
+        if (g.blocked) {
           g.progress = "Stitch solicita información.";
           g.progressTone = "blocked";
+        } else if (g.health === 3) {
+          g.progress = status ? "Óptimo · " + status : "Óptimo";
+          g.progressTone = "healthy";
         } else if (!accepting(g)) {
           g.progress = "Stitch está analizando el objetivo.";
           g.progressTone = "info";
@@ -427,10 +427,9 @@ export class LoopCycle {
           g.progress = status;
           g.progressTone = "info";
         } else if (!this.canSelect(repo)) {
-          g.progress = usesReviewRoutine(repo, this.config.env ?? {})
-            ? "Configuración de la rutina de Claude incompleta."
-            : credits;
-          g.progressTone = "error";
+          const routine = usesReviewRoutine(repo, this.config.env ?? {});
+          g.progress = routine ? "Configuración de la rutina de Claude incompleta." : credits;
+          g.progressTone = routine ? "error" : "info";
         } else if (!noWork(board, g.id)) {
           const issues = board.waiting?.filter((i) => i.goals.includes(g.id)) ?? [];
           const issue =
