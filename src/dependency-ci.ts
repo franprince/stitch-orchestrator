@@ -1,11 +1,19 @@
-import { checks, matchesRunPR, prRunsPath, runJobsPath, workflows } from "./ci-config";
+import {
+  checks,
+  inferredCI,
+  matchesRunPR,
+  prRunsPath,
+  runJobsPath,
+  unrelatedWorkflow,
+  workflows,
+} from "./ci-config";
 import type { Dependency } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
-import { unrelatedWorkflow } from "./loop-ci";
+import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
-import { fullName } from "./queue";
+import { builtins, fullName } from "./queue";
 
 export type FailedJob = {
   workflow: string;
@@ -55,6 +63,9 @@ export async function dependencyCI(
       return blocked;
     latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
   }
+  const managed = !Object.hasOwn(builtins, repo) && repo !== ownRepo && latest.has(managedWorkflow);
+  if (managed && !(await trustedCI(api, base, head))) return blocked;
+  if (managed && inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
   for (const cursor of floor) {
     const id = latest.get(cursor.workflow) ?? 0;
@@ -67,7 +78,7 @@ export async function dependencyCI(
     if (id <= cursor.run && !sameRun)
       return Date.now() - cursor.created < 5 * 60_000 ? { state: "waiting" } : blocked;
   }
-  if (!required.size) {
+  if (!required.size || managed) {
     // Imports have no hard-coded job contract. Prove that every missing
     // workflow is unrelated to PRs from the trusted base.
     const catalog = await api("actions/workflows?per_page=100");
@@ -87,6 +98,19 @@ export async function dependencyCI(
         return blocked;
     }
     if (!matched) return blocked;
+    if (managed) {
+      if (
+        !catalog.workflows.some(
+          (flow: { path: string; state: string }) =>
+            flow.path === managedWorkflow && flow.state === "active",
+        )
+      )
+        return blocked;
+      // Explicit project requirements remain mandatory even when the
+      // configured path happens to be the managed workflow.
+      if (required.get(managedWorkflow)?.some((job) => !managedJobs.includes(job))) return blocked;
+      required.set(managedWorkflow, managedJobs);
+    }
   }
   for (const r of runs.workflow_runs) {
     if (latest.get(r.path) !== r.id) continue;
@@ -96,8 +120,11 @@ export async function dependencyCI(
       r.run_attempt < 1
     )
       return blocked;
+    const shared = managed && r.path === managedWorkflow;
     const store =
-      repo === "asaichi-coffee" && required.has(r.path) && r.head_repository.private === true;
+      (shared || repo === "asaichi-coffee") &&
+      required.has(r.path) &&
+      r.head_repository.private === true;
     if (["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status)) {
       return {
         state: "waiting",
@@ -106,7 +133,7 @@ export async function dependencyCI(
     }
     if (r.status !== "completed") return blocked;
     if (store && r.conclusion === "failure") {
-      const pc = await unstarted(api, repo, head, r);
+      const pc = await unstarted(api, repo, head, r, required.get(r.path));
       if (pc) return { state: "waiting", pc };
     }
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
@@ -144,6 +171,29 @@ export async function dependencyCI(
         !["success", "failure"].includes(j.conclusion)
       )
         return blocked;
+      if (shared) {
+        if (
+          result.jobs.length !== 1 ||
+          j.name !== managedJobs[0] ||
+          !Array.isArray(j.labels) ||
+          j.labels.length !== 1
+        )
+          return blocked;
+        const pc =
+          j.labels[0] === "stitch-pc-" + r.id &&
+          r.actor?.login === "franprince" &&
+          r.run_attempt === 1 &&
+          store;
+        if (!pc && j.labels[0] !== "ubuntu-24.04") return blocked;
+        if (
+          j.conclusion === "success" &&
+          !j.steps.some(
+            (s: { name: string; conclusion: string }) =>
+              s.name === "Run project checks" && s.conclusion === "success",
+          )
+        )
+          return blocked;
+      }
       names.push(j.name);
       if (j.conclusion === "failure") {
         if (
