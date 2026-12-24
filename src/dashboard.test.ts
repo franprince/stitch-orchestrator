@@ -2757,6 +2757,8 @@ function createPanelHarness(
       mode,
       showStatus,
       healthDetail,
+      openHelp,
+      showDetail,
       confirmMerge,
       confirmReview,
       resolutionDialog,
@@ -2767,6 +2769,8 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      editReleasePolicy,
+      showReleases,
       submitMutation,
       restoreDetailFocus,
       loopPanel,
@@ -4522,16 +4526,51 @@ test("batchDetail and prDetail open #detail immediately with aria-busy loading s
   expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
 });
 
-test("panel.css pins .dialog-actions and .selector-panel .selector-actions as sticky opaque footers", async () => {
+test("panel.css adopts a flex-column dialog shell with pinned header, scroll body, and docked footers", async () => {
   const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s);
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*background:\s*var\(--panel\);/s);
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s);
+  expect(css).toMatch(/dialog\s*\{[^}]*max-height:\s*88dvh;[^}]*overflow:\s*hidden;/s);
+  expect(css).toMatch(/dialog\[open\]\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s);
+  expect(css).toMatch(/\.dialog-header\s*\{[^}]*flex:\s*0 0 auto;[^}]*display:\s*flex;/s);
   expect(css).toMatch(
-    /\.selector-panel \.selector-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s,
+    /\.dialog-body\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/s,
   );
-  expect(css).toMatch(
-    /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
+  const actionsRule = css.match(/(?:^|\n)\.dialog-actions\s*\{([^}]*)\}/s);
+  expect(actionsRule).not.toBeNull();
+  expect(actionsRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(actionsRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(actionsRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
+  expect(actionsRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
+  const resolutionBodyRule = css.match(
+    /\.dialog-body:has\(\.resolution-panel \.dialog-actions\)\s*\{([^}]*)\}/s,
+  );
+  expect(resolutionBodyRule).not.toBeNull();
+  expect(resolutionBodyRule?.[1]).toMatch(/padding-bottom:\s*0;/);
+  expect(resolutionBodyRule?.[1]).toMatch(/scroll-padding-bottom:/);
+  const resolutionActionsRule = css.match(
+    /\.dialog-body \.resolution-panel \.dialog-actions\s*\{([^}]*)\}/s,
+  );
+  expect(resolutionActionsRule).not.toBeNull();
+  expect(resolutionActionsRule?.[1]).toMatch(/position:\s*sticky;/);
+  expect(resolutionActionsRule?.[1]).toMatch(/bottom:\s*0;/);
+  expect(resolutionActionsRule?.[1]).toMatch(
+    /background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/,
+  );
+  expect(resolutionActionsRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
+  const selectorActionsRule = css.match(/\.selector-panel \.selector-actions\s*\{([^}]*)\}/s);
+  expect(selectorActionsRule).not.toBeNull();
+  expect(selectorActionsRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(selectorActionsRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(selectorActionsRule?.[1]).toMatch(
+    /background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/,
+  );
+  const lowHeightBlock = css.match(/@media\s*\(max-height:\s*\d+px\)\s*\{([\s\S]*?)\n\}/);
+  expect(lowHeightBlock).not.toBeNull();
+  expect(lowHeightBlock?.[1]).toMatch(/dialog\s*\{[^}]*overflow-y:\s*auto;/s);
+  expect(lowHeightBlock?.[1]).toMatch(
+    /dialog \.dialog-body[\s\S]*?\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/s,
+  );
+  expect(lowHeightBlock?.[1]).toMatch(
+    /dialog \.dialog-body \.resolution-panel \.dialog-actions\s*\{[^}]*position:\s*static;/s,
   );
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
@@ -11890,16 +11929,26 @@ test("Loops submitForm aborts deferred POST if #detail is dismissed during waiti
   );
 });
 
-test("loops.css pins .loop-modal-footer with .loop-error and .dialog-actions as a sticky opaque footer", async () => {
+test("loops.css docks .loop-modal-footer with .loop-error and .dialog-actions inside a flex-column .loop-form", async () => {
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
   expect(css).toMatch(
-    /\.loop-form \.loop-modal-footer\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*z-index:\s*2;/s,
+    /\.loop-form\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s,
   );
-  expect(css).toMatch(/\.loop-form \.loop-modal-footer\s*\{[^}]*background:\s*var\(--panel\);/s);
-  expect(css).toMatch(
-    /\.loop-form \.loop-modal-footer\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s,
-  );
+  const footerRule = css.match(/\.loop-form \.loop-modal-footer\s*\{([^}]*)\}/s);
+  expect(footerRule).not.toBeNull();
+  expect(footerRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(footerRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(footerRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
+  expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
   expect(css).toMatch(/\.loop-form \.loop-error:empty\s*\{[^}]*display:\s*none;/s);
+  expect(css).toMatch(
+    /\.dialog-body \.loop-form\s*\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/s,
+  );
+  expect(css).toMatch(/\.dialog-body \.loop-form \.dialog-body\s*\{[^}]*padding:\s*0;/s);
+  expect(css).toMatch(/\.dialog-body \.loop-form \.dialog-body:empty\s*\{[^}]*display:\s*none;/s);
+  expect(css).toMatch(
+    /\.dialog-body \.loop-form \.loop-modal-footer\s*\{[^}]*padding:\s*16px 0 0;[^}]*background:\s*transparent;/s,
+  );
 });
 
 test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups, history toggle, selection actions, checkboxes, and live refreshes", async () => {
@@ -15718,6 +15767,458 @@ test("processingInfo renders retry timestamps, switches timed active waits to cl
   expect(detailButtons.some((t) => /merge|integrar/i.test(t))).toBe(false);
 });
 
+test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0 and keeps .dialog-actions inside .resolution-panel", async () => {
+  type FakeNode = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    type: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    href: string;
+    open?: boolean;
+    scrollTop: number;
+    isConnected: boolean;
+    parentNode: FakeNode | null;
+    children: (FakeNode | string)[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    append: (...items: (FakeNode | string | null | undefined)[]) => void;
+    replaceChildren: (...items: (FakeNode | string | null | undefined)[]) => void;
+    setAttribute: (name: string, value: string) => void;
+    getAttribute: (name: string) => string | null;
+    querySelector: (selector: string) => FakeNode | null;
+    querySelectorAll: (selector: string) => FakeNode[];
+    closest: (selector: string) => FakeNode | null;
+    addEventListener: () => void;
+    close: () => void;
+  };
+  const walk = (root: FakeNode): FakeNode[] => {
+    const out: FakeNode[] = [root];
+    for (const child of root.children) {
+      if (child && typeof child === "object") out.push(...walk(child));
+    }
+    return out;
+  };
+  const textOf = (node: FakeNode): string =>
+    node.textContent +
+    node.children.map((child) => (typeof child === "string" ? child : textOf(child))).join("");
+  const matchesClass = (node: FakeNode, cls: string) => node.className.split(/\s+/).includes(cls);
+  const makeNode = (tag: string, className = ""): FakeNode => {
+    const node: FakeNode = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: "",
+      type: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      href: "",
+      scrollTop: 0,
+      isConnected: true,
+      parentNode: null,
+      children: [],
+      attrs: new Map(),
+      append(...items) {
+        for (const item of items) {
+          if (item === null || item === undefined) continue;
+          if (typeof item === "object") item.parentNode = node;
+          node.children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        for (const child of node.children) {
+          if (child && typeof child === "object") child.parentNode = null;
+        }
+        node.children = [];
+        node.append(...items);
+      },
+      setAttribute(name, value) {
+        node.attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return node.attrs.get(name) ?? null;
+      },
+      querySelector(selector) {
+        if (selector.startsWith(".")) {
+          const cls = selector.slice(1);
+          return walk(node).find((n) => n !== node && matchesClass(n, cls)) ?? null;
+        }
+        return null;
+      },
+      querySelectorAll(selector) {
+        const tags = new Set(selector.split(",").map((s) => s.trim().toUpperCase()));
+        return walk(node).filter((n) => n !== node && tags.has(n.tagName));
+      },
+      closest(selector) {
+        if (!selector.startsWith(".")) return null;
+        const cls = selector.slice(1);
+        let cur: FakeNode | null = node;
+        while (cur) {
+          if (matchesClass(cur, cls)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      addEventListener() {},
+      close() {
+        node.open = false;
+      },
+    };
+    return node;
+  };
+  const el = (tag: string, className = "", ...kids: (FakeNode | string)[]) => {
+    const node = makeNode(tag, className);
+    if (kids.length === 1 && typeof kids[0] === "string") node.textContent = kids[0];
+    else node.append(...kids);
+    return node;
+  };
+  const div = (className = "", ...kids: (FakeNode | string)[]) => el("div", className, ...kids);
+  const span = (className = "", ...kids: (FakeNode | string)[]) => el("span", className, ...kids);
+  const button = (
+    className: string,
+    title: string,
+    onclick: () => void,
+    ...kids: (FakeNode | string)[]
+  ) => {
+    const node = el("button", className, ...kids);
+    node.setAttribute("title", title);
+    node.onclick = onclick;
+    return node;
+  };
+
+  const detail = makeNode("dialog");
+  detail.open = true;
+  const detailContent = makeNode("div");
+  const dialogBody = makeNode("div", "dialog-body");
+  detailContent.append(dialogBody);
+  detail.append(detailContent);
+
+  const { conflictDialog } = new Function(
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "icon",
+    "link",
+    "fields",
+    "reviewModels",
+    "createModalMutation",
+    "postForm",
+    "displayList",
+    "githubRepo",
+    "showDetail",
+    "refresh",
+    "wirePrDialogTrigger",
+    `${uiText("conflicts.js")}
+    return { conflictDialog };`,
+  )(
+    (id: string) => (id === "detail" ? detail : null),
+    el,
+    div,
+    span,
+    button,
+    (name: string) => el("svg", `icon icon-${name}`),
+    (repo: string, num: number, label: string) => el("a", "", `${repo}#${num} ${label}`),
+    (...entries: [string, string][]) =>
+      el("dl", "fields", ...entries.map(([k, v]) => el("dd", "", `${k}:${v}`))),
+    { opus: "Claude Opus", gpt: "GPT-5.4" },
+    () => ({
+      feedback: div("modal-feedback"),
+      setIdle() {},
+      setSubmitting() {},
+      setStale() {},
+      setError() {},
+    }),
+    async () => ({
+      reloaded: false,
+      stale: false,
+      data: {
+        result: "proposed",
+        id: "prop-1",
+        model: "Claude Opus",
+        branch: "feature/long-conflict",
+        base: "bbbbbbb1234567890",
+        blocks: Array.from({ length: 6 }, (_, i) => ({
+          id: `H${i + 1}`,
+          path: `src/file-${i + 1}.ts`,
+          pr: `const prLine${i + 1} = true;`,
+          develop: `const devLine${i + 1} = false;`,
+          text: `const mergedLine${i + 1} = true;`,
+          before: "// before\n",
+          after: "\n// after",
+        })),
+      },
+    }),
+    () => {},
+    (repo: string) => repo,
+    (_title: string, ...content: FakeNode[]) => {
+      dialogBody.replaceChildren(...content);
+      dialogBody.scrollTop = 0;
+    },
+    () => {},
+    (btn: FakeNode) => btn,
+  );
+
+  const pr = {
+    repo: "stitch-orchestrator",
+    num: 42,
+    title: "Long conflict proposal",
+    sha: "a".repeat(40),
+    base: "develop",
+    conflictFix: {
+      result: "ready",
+      models: [{ family: "opus", provider: "Anthropic", available: true }],
+    },
+  };
+
+  conflictDialog(pr);
+
+  // Simulate user having scrolled down in .dialog-body and #detail (e.g. max-height: 560px whole-dialog scroll) before preview loads.
+  dialogBody.scrollTop = 420;
+  detail.scrollTop = 180;
+
+  const checkbox = walk(dialogBody).find((n) => n.tagName === "INPUT" && n.type === "checkbox");
+  const generateBtn = walk(dialogBody).find(
+    (n) => n.tagName === "BUTTON" && n.textContent === "Generar propuesta",
+  );
+  expect(checkbox).toBeTruthy();
+  expect(generateBtn).toBeTruthy();
+  checkbox!.checked = true;
+  checkbox!.onchange?.();
+  await generateBtn!.onclick?.();
+
+  expect(dialogBody.scrollTop).toBe(0);
+  expect(detail.scrollTop).toBe(0);
+  const actions = walk(dialogBody).find((n) => n.className.includes("dialog-actions"));
+  expect(actions).toBeTruthy();
+  expect(actions?.closest(".resolution-panel")).not.toBeNull();
+  const actionButtons = walk(actions!)
+    .filter((n) => n.tagName === "BUTTON")
+    .map((n) => textOf(n));
+  expect(actionButtons).toContain("Descartar propuesta");
+  expect(actionButtons).toContain("Aplicar al PR");
+});
+
+test("openHelp, showDetail, and manual release #modal reset scrollTop on both <dialog> and .dialog-body", () => {
+  const { api, document } = createPanelHarness(sampleSnapshot());
+
+  const makeDialogBody = (owner: any) => {
+    const body = {
+      tagName: "DIV",
+      className: "dialog-body",
+      scrollTop: 0,
+      children: [] as any[],
+      append(...items: any[]) {
+        this.children.push(...items);
+      },
+      replaceChildren(...items: any[]) {
+        this.children = [...items];
+      },
+    };
+    owner.querySelector = (sel: string) => (sel === ".dialog-body" ? body : null);
+    return body;
+  };
+
+  // 1. openHelp resets both #help and #help .dialog-body
+  const helpDialog = document.getElementById("help");
+  const helpBody = makeDialogBody(helpDialog);
+  helpDialog.scrollTop = 240;
+  helpBody.scrollTop = 360;
+  api.openHelp();
+  expect(helpDialog.open).toBeTrue();
+  expect(helpDialog.scrollTop).toBe(0);
+  expect(helpBody.scrollTop).toBe(0);
+
+  // 2. showDetail resets both #detail and .dialog-body on initial open and when switching views while open
+  const detailDialog = document.getElementById("detail");
+  const detailContent = document.getElementById("detail-content");
+  detailContent.querySelector = (sel: string) => {
+    if (sel !== ".dialog-body") return null;
+    const findBody = (node: any): any => {
+      if (!node || typeof node !== "object") return null;
+      if (typeof node.className === "string" && node.className.split(/\s+/).includes("dialog-body"))
+        return node;
+      for (const child of node.children ?? []) {
+        const hit = findBody(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    for (const child of detailContent.children ?? []) {
+      const hit = findBody(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  detailDialog.scrollTop = 190;
+  api.showDetail("Primera vista", { tagName: "P", className: "", textContent: "Contenido 1" });
+  expect(detailDialog.open).toBeTrue();
+  expect(detailDialog.scrollTop).toBe(0);
+  const firstBody = detailContent.querySelector(".dialog-body");
+  expect(firstBody).toBeTruthy();
+  expect(firstBody.scrollTop).toBe(0);
+
+  // Simulate scrolling both #detail (short viewport) and a reused self-shelled .dialog-body before switching views
+  detailDialog.scrollTop = 275;
+  firstBody.scrollTop = 310;
+  const selfShelledBody = {
+    tagName: "DIV",
+    className: "dialog-body",
+    scrollTop: 415,
+    children: [] as any[],
+  };
+  const selfShelledPanel = {
+    tagName: "DIV",
+    className: "selector-panel",
+    children: [selfShelledBody],
+  };
+  api.showDetail("Selector de modelos", selfShelledPanel);
+  expect(detailDialog.scrollTop).toBe(0);
+  expect(selfShelledBody.scrollTop).toBe(0);
+
+  // 3. Opening manual release #modal resets both #modal and #modal .dialog-body
+  const modalDialog = document.getElementById("modal");
+  const modalBody = makeDialogBody(modalDialog);
+  modalDialog.scrollTop = 165;
+  modalBody.scrollTop = 290;
+  document.getElementById("new").onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalDialog.scrollTop).toBe(0);
+  expect(modalBody.scrollTop).toBe(0);
+});
+
+test("showDetail with real .dialog-header keeps title and confirmation actions outside .dialog-body and updates title across views", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-test");
+  expect(html).toMatch(
+    /<dialog id="detail" aria-labelledby="detail-title">\s*<div class="dialog-header">\s*<h2 id="detail-title" tabindex="-1"><\/h2>[\s\S]*?<button class="quiet dismiss"[\s\S]*?<\/div>\s*<div id="detail-content"><\/div>\s*<\/dialog>/,
+  );
+
+  const { api, document } = createPanelHarness(sampleSnapshot());
+  const detailDialog = document.getElementById("detail");
+  const detailHeader = document.createElement("div");
+  detailHeader.className = "dialog-header";
+  const detailTitle = document.getElementById("detail-title");
+  detailTitle.tagName = "H2";
+  detailTitle.tabIndex = -1;
+  const dismissBtn = document.createElement("button");
+  dismissBtn.className = "quiet dismiss";
+  const detailContent = document.getElementById("detail-content");
+
+  detailHeader.append(detailTitle, dismissBtn);
+  detailTitle.parentNode = detailHeader;
+  dismissBtn.parentNode = detailHeader;
+  detailDialog.append(detailHeader, detailContent);
+  detailHeader.parentNode = detailDialog;
+  detailContent.parentNode = detailDialog;
+
+  const hasClass = (node: any, cls: string) =>
+    typeof node?.className === "string" && node.className.split(/\s+/).includes(cls);
+  const findAll = (root: any, pred: (n: any) => boolean): any[] => {
+    const out: any[] = [];
+    const visit = (node: any) => {
+      if (!node || typeof node !== "object") return;
+      if (pred(node)) out.push(node);
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(root);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  const mergeRow = {
+    repo: ownRepo,
+    num: 12,
+    sha: "a".repeat(40),
+    title: "Test PR",
+    base: "develop",
+    codexReview: "CLEAN",
+    canMerge: true,
+  };
+  api.confirmMerge(mergeRow);
+
+  expect(detailDialog.open).toBeTrue();
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Mergear en develop");
+  expect(document.activeElement).toBe(detailTitle);
+  expect(detailContent.contains(detailTitle)).toBeFalse();
+  expect(detailContent.classList.contains("dialog-shell")).toBeFalse();
+  expect(detailContent.children).toHaveLength(2);
+
+  const [mergeBody, mergeFooter] = detailContent.children;
+  expect(hasClass(mergeBody, "dialog-body")).toBeTrue();
+  expect(hasClass(mergeFooter, "modal-footer")).toBeTrue();
+  expect(findAll(mergeBody, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => hasClass(n, "modal-footer"))).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => hasClass(n, "dialog-actions"))).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => n.tagName === "BUTTON")).toHaveLength(0);
+  expect(textOf(mergeBody)).toContain(`${ownRepo} #12`);
+  expect(textOf(mergeBody)).toContain("integrará este PR en develop");
+
+  const mergeActions = findAll(mergeFooter, (n) => hasClass(n, "dialog-actions"));
+  expect(mergeActions).toHaveLength(1);
+  const mergeButtons = findAll(mergeActions[0], (n) => n.tagName === "BUTTON").map((n) =>
+    textOf(n),
+  );
+  expect(mergeButtons).toContain("Cancelar");
+  expect(mergeButtons).toContain("Confirmar merge");
+
+  const codexRow = {
+    repo: ownRepo,
+    num: 13,
+    sha: "b".repeat(40),
+    title: "Codex PR",
+    base: "develop",
+    state: "OPEN",
+    reviewAction: { kind: "codex", status: "ready" },
+  };
+  api.confirmReview(codexRow);
+
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Revisión de Codex sin merge");
+  expect(document.activeElement).toBe(detailTitle);
+  expect(detailContent.children).toHaveLength(2);
+
+  const [reviewBody, reviewFooter] = detailContent.children;
+  expect(hasClass(reviewBody, "dialog-body")).toBeTrue();
+  expect(hasClass(reviewFooter, "modal-footer")).toBeTrue();
+  expect(findAll(reviewBody, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(0);
+  expect(findAll(reviewBody, (n) => hasClass(n, "dialog-actions"))).toHaveLength(0);
+  expect(textOf(reviewBody)).toContain(`${ownRepo} #13`);
+
+  const reviewActions = findAll(reviewFooter, (n) => hasClass(n, "dialog-actions"));
+  expect(reviewActions).toHaveLength(1);
+  const reviewButtons = findAll(reviewActions[0], (n) => n.tagName === "BUTTON").map((n) =>
+    textOf(n),
+  );
+  expect(reviewButtons).toContain("Cancelar");
+  expect(reviewButtons).toContain("Pedir revisión");
+
+  const selectorPanel = document.createElement("div");
+  selectorPanel.className = "selector-panel";
+  api.showDetail("Selector de modelos", selectorPanel);
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Selector de modelos");
+  expect(detailContent.classList.contains("dialog-shell")).toBeTrue();
+  expect(detailContent.children).toEqual([selectorPanel]);
+  expect(findAll(detailContent, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(
+    0,
+  );
+
+  api.confirmMerge(mergeRow);
+  expect(detailContent.classList.contains("dialog-shell")).toBeFalse();
+  expect(detailTitle.textContent).toBe("Mergear en develop");
+});
+
 test("only an authorized release project can change its own schedule at the current revision", async () => {
   const { send, login, panel } = setup();
   const settings = {
@@ -15768,6 +16269,327 @@ test("only an authorized release project can change its own schedule at the curr
   expect((await send("/release", retry, origin, json)).status).toBe(200);
   expect(panel.releases.list()).toHaveLength(1);
   expect(panel.releases.list()[0]).toMatchObject({ state: "monitoring", merge: x.merge });
+});
+
+test("editReleasePolicy uses inline validation, hides time in manual mode, and preserves valid schedule payload", async () => {
+  const { send, login } = setup();
+  await login();
+  const initialData = await (await send("/data")).json();
+  const nextAt = Date.UTC(2026, 11, 24, 2, 0, 0);
+
+  class PolicyFormData {
+    entries: Array<[string, string]> = [];
+    constructor(form: any) {
+      const walkInputs = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          if (node.type === "checkbox" && !node.checked) return;
+          this.entries.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) walkInputs(child);
+      };
+      walkInputs(form);
+    }
+    append(k: string, v: string) {
+      this.entries.push([k, String(v)]);
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  let fetchCalls = 0;
+  let lastSubmittedBody: Record<string, string> | null = null;
+  const h = createPanelHarness(
+    sampleSnapshot({
+      csrf: initialData.csrf,
+      publish: [repo],
+      releaseSettings: {
+        [repo]: {
+          revision: 0,
+          scheduled: true,
+          days: [1, 2, 3, 4, 5],
+          time: "23:00",
+          timeoutMinutes: 60,
+          retries: 2,
+          retryMinutes: 5,
+          nextAt,
+        },
+      },
+    }),
+    {
+      manualTimers: true,
+      formData: PolicyFormData,
+      fetchImpl: async (url, init) => {
+        fetchCalls++;
+        const params = new URLSearchParams(init?.body ?? "");
+        lastSubmittedBody = Object.fromEntries(params.entries());
+        const path = String(url).replace("/dashboard", "");
+        return send(path, lastSubmittedBody, origin, { accept: "application/json" });
+      },
+    },
+  );
+
+  const detailEl = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detailEl.append(detailContent);
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  h.api.editReleasePolicy(repo);
+  const form = findAll(detailContent, (el) => el.tagName === "FORM")[0];
+  expect(form).toBeDefined();
+  expect(form.noValidate).toBeTrue();
+
+  const mode = findAll(form, (el) => el.tagName === "SELECT" && el.name === "mode")[0];
+  const timeInput = findAll(form, (el) => el.tagName === "INPUT" && el.name === "time")[0];
+  const timeRow = findAll(
+    form,
+    (el) => el.tagName === "LABEL" && (el.children ?? []).includes(timeInput),
+  )[0];
+  const daysFieldset = findAll(form, (el) => el.tagName === "FIELDSET")[0];
+  const checkboxes = findAll(
+    daysFieldset,
+    (el) => el.tagName === "INPUT" && el.type === "checkbox",
+  );
+  const daysError = findAll(form, (el) => el.id === "policy-days-error")[0];
+  const hint = findAll(form, (el) => el.className === "footer-hint")[0];
+  const timeoutInput = findAll(form, (el) => el.name === "timeoutMinutes")[0];
+  const retriesInput = findAll(form, (el) => el.name === "retries")[0];
+  const retryMinutesInput = findAll(form, (el) => el.name === "retryMinutes")[0];
+  const modalAlert = findAll(form, (el) => el.className.includes("modal-alert"))[0];
+
+  expect(checkboxes).toHaveLength(7);
+  expect(daysError.hidden).toBeTrue();
+  expect(hint.textContent).toContain("La ventana dura una hora.");
+
+  // 1. Uncheck all weekdays and submit in scheduled mode -> inline error, no fetch, no native tooltip.
+  for (const box of checkboxes) box.checked = false;
+  daysFieldset.onchange?.({ type: "change" });
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(daysError.hidden).toBeFalse();
+  expect(daysError.textContent).toBe("Elegí al menos un día.");
+  expect(daysFieldset.getAttribute("aria-invalid")).toBe("true");
+  expect(h.document.activeElement).toBe(checkboxes[0]);
+
+  // 2. Selecting any weekday immediately clears the inline error.
+  checkboxes[0].checked = true;
+  daysFieldset.onchange?.({ type: "change" });
+  expect(daysError.hidden).toBeTrue();
+  expect(daysError.textContent).toBe("");
+  expect(daysFieldset.getAttribute("aria-invalid")).toBeNull();
+
+  // 3. Out-of-bounds numeric values are caught inline before submitMutation.
+  timeoutInput.value = "5";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(timeoutInput.getAttribute("aria-invalid")).toBe("true");
+  expect(textOf(modalAlert)).toContain("15");
+  expect(h.document.activeElement).toBe(timeoutInput);
+  timeoutInput.value = "60";
+  timeoutInput.oninput?.({ type: "input" });
+  expect(timeoutInput.getAttribute("aria-invalid")).toBeNull();
+
+  retriesInput.value = "11";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(retriesInput.getAttribute("aria-invalid")).toBe("true");
+  retriesInput.value = "2";
+  retriesInput.oninput?.({ type: "input" });
+
+  retryMinutesInput.value = "0";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(retryMinutesInput.getAttribute("aria-invalid")).toBe("true");
+  retryMinutesInput.value = "5";
+  retryMinutesInput.oninput?.({ type: "input" });
+
+  // 4. Submitting an invalid time shows an inline error, and switching to Solo manual
+  //    clears the time error, hides Hora de Buenos Aires and Días de publicación, updates hint,
+  //    preserves last valid time & days even if zero days were checked, and saves with HTTP 200.
+  timeInput.value = "21:30";
+  timeInput.oninput?.({ type: "input" });
+  timeInput.value = "99:99";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(timeInput.getAttribute("aria-invalid")).toBe("true");
+  expect(textOf(modalAlert)).toBe("Elegí un horario válido en formato HH:MM.");
+  expect(h.document.activeElement).toBe(timeInput);
+
+  for (const box of checkboxes) box.checked = false;
+  daysFieldset.onchange?.({ type: "change" });
+  mode.value = "manual";
+  mode.onchange?.({ type: "change" });
+  expect(timeRow.hidden).toBeTrue();
+  expect(timeInput.value).toBe("21:30");
+  expect(timeInput.getAttribute("aria-invalid")).toBeNull();
+  expect(textOf(modalAlert)).toBe("");
+  expect(daysFieldset.hidden).toBeTrue();
+  expect(daysError.hidden).toBeTrue();
+  expect(hint.textContent).not.toContain("La ventana dura una hora.");
+  expect(hint.textContent).toContain("manual");
+
+  form.setAttribute("action", "/dashboard/release-settings");
+  form.onsubmit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(fetchCalls).toBe(1);
+  expect(lastSubmittedBody).toMatchObject({
+    repo,
+    mode: "manual",
+    time: "21:30",
+    days: "1",
+    timeoutMinutes: "60",
+    retries: "2",
+    retryMinutes: "5",
+  });
+});
+
+test("showReleases attributes next scheduled project(s) and splits active retry footer from policy settings", () => {
+  const nextEarly = Date.UTC(2026, 11, 24, 2, 0, 0);
+  const nextLate = Date.UTC(2026, 11, 25, 2, 0, 0);
+  const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+
+  const makeRelease = (r: string, extra: Record<string, unknown> = {}) => ({
+    repo: r,
+    version: "nightly-2026-12-23",
+    state: "failed",
+    start: Date.UTC(2026, 11, 23, 23, 0, 0),
+    updated: Date.UTC(2026, 11, 23, 23, 5, 0),
+    retryAt: null,
+    ...extra,
+  });
+
+  const snap = sampleSnapshot({
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [],
+    releases: [makeRelease(repo, { retryAt }), makeRelease(secondRepo, { state: "done" })],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextLate,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const h = createPanelHarness(snap, { manualTimers: true });
+  const detailContent = h.document.getElementById("detail-content");
+  const projectsEl = h.document.getElementById("projects");
+  const nextRepoEl = h.document.getElementById("next-release-repo");
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+  const modalTitle = () => textOf(findAll(detailContent, (el) => el.id === "detail-title")[0]);
+
+  // 1. Single earliest unpaused project is shown under Próxima ventana.
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(nextRepoEl.hidden).toBeFalse();
+  expect(nextRepoEl.textContent).toBe(repo);
+
+  // 2. Active retryAt splits the footer: Reintento opens releaseDetail, settings icon opens editReleasePolicy.
+  const cards = projectsEl.children;
+  expect(cards).toHaveLength(3);
+  const retryCard = cards[0];
+  const retryFooter = findAll(retryCard, (el) => el.className.includes("policy-footer"))[0];
+  expect(retryFooter).toBeDefined();
+  const retryBtn = findAll(retryFooter, (el) => el.className.includes("policy-retry"))[0];
+  const settingsBtn = findAll(retryFooter, (el) => el.className.includes("policy-settings"))[0];
+  expect(textOf(retryBtn)).toContain("Reintento ·");
+  expect(settingsBtn.getAttribute("aria-label")).toBe("Configurar releases de " + repo);
+
+  retryBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe(repo);
+  expect(textOf(detailContent)).toContain("nightly-2026-12-23");
+  expect(
+    findAll(
+      detailContent,
+      (el) =>
+        el.tagName === "FORM" && findAll(el, (c) => c.className === "release-policy").length > 0,
+    ),
+  ).toHaveLength(0);
+
+  settingsBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe("Releases · " + repo);
+  expect(
+    findAll(
+      detailContent,
+      (el) =>
+        el.tagName === "FORM" && findAll(el, (c) => c.className === "release-policy").length > 0,
+    ),
+  ).toHaveLength(1);
+
+  // 3. Non-retry card keeps single .policy-edit button.
+  const normalCard = cards[1];
+  expect(findAll(normalCard, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
+  expect(findAll(normalCard, (el) => el.className.includes("policy-edit"))).toHaveLength(1);
+
+  // 4. Multiple projects sharing earliest nextAt render "<repo> y N más".
+  h.api.getData().releaseSettings[secondRepo].nextAt = nextEarly;
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(nextRepoEl.hidden).toBeFalse();
+  expect(nextRepoEl.textContent).toBe(repo + " y 1 más");
+
+  // 5. No scheduled project hides #next-release-repo.
+  h.api.showReleases([thirdRepo]);
+  expect(nextRepoEl.hidden).toBeTrue();
+  expect(nextRepoEl.textContent).toBe("");
+});
+
+test("dashboardPage includes #next-release-repo in the schedule card", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('id="next-release-repo"');
 });
 
 test("Loops surfaces blocked/error goals globally, separates calm info/healthy progress, localizes health labels, and marks collapsed blocked projects", async () => {
