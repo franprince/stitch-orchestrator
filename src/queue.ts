@@ -70,6 +70,9 @@ export class Queue {
       CREATE INDEX IF NOT EXISTS idx_jobs_in_flight
         ON jobs(state)
         WHERE state IN ('starting','running','unknown');
+      CREATE INDEX IF NOT EXISTS idx_jobs_repo_active
+        ON jobs(repo)
+        WHERE active=1;
       CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
       CREATE TABLE IF NOT EXISTS sync_order(
         repo TEXT PRIMARY KEY,
@@ -98,7 +101,6 @@ export class Queue {
       seq !== undefined && Number.isSafeInteger(seq) && seq > 0 ? seq : undefined;
     return this.db
       .transaction(() => {
-        let order: number;
         if (explicitOrder !== undefined) {
           const current = this.db
             .query<{ committed_seq: number }, [string]>(
@@ -106,11 +108,8 @@ export class Queue {
             )
             .get(repo);
           if (current && current.committed_seq >= explicitOrder) return false;
-          order = explicitOrder;
-        } else {
-          order = this.reserveSeq(repo);
         }
-        this.db.run("UPDATE jobs SET active=0 WHERE repo=?", [repo]);
+        this.db.run("UPDATE jobs SET active=0 WHERE repo=? AND active=1", [repo]);
         const add = this.db.prepare(`INSERT INTO jobs(repo,num,sha,title,created,draft,active)
         VALUES(?,?,?,?,?,?,1) ON CONFLICT(repo,num,sha) DO UPDATE SET
         active=1,title=excluded.title,draft=excluded.draft`);
@@ -118,13 +117,23 @@ export class Queue {
           add.run(repo, p.number, p.head.sha, p.title, p.created_at, Number(p.draft));
         const synced = new Date(timestamp ?? Date.now()).toISOString();
         this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [repo, synced]);
-        this.db.run(
-          `INSERT INTO sync_order(repo,next_seq,committed_seq) VALUES(?,?,?)
-           ON CONFLICT(repo) DO UPDATE SET
-             next_seq=MAX(next_seq,excluded.next_seq),
-             committed_seq=MAX(committed_seq,excluded.committed_seq)`,
-          [repo, order, order],
-        );
+        if (explicitOrder !== undefined) {
+          this.db.run(
+            `INSERT INTO sync_order(repo,next_seq,committed_seq) VALUES(?,?,?)
+             ON CONFLICT(repo) DO UPDATE SET
+               next_seq=MAX(next_seq,excluded.next_seq),
+               committed_seq=MAX(committed_seq,excluded.committed_seq)`,
+            [repo, explicitOrder, explicitOrder],
+          );
+        } else {
+          this.db.run(
+            `INSERT INTO sync_order(repo,next_seq,committed_seq) VALUES(?,1,1)
+             ON CONFLICT(repo) DO UPDATE SET
+               next_seq=MAX(next_seq,committed_seq)+1,
+               committed_seq=MAX(next_seq,committed_seq)+1`,
+            [repo],
+          );
+        }
         return true;
       })
       .immediate();
