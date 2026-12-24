@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type API, githubCli } from "./github";
 import { builtins, fullName, type Pull, Queue, type Repo } from "./queue";
 import { dispatch } from "./routine";
@@ -75,6 +75,36 @@ describe("parseSyncConcurrency", () => {
     expect(mainSrc).toContain("SYNC_CONCURRENCY");
     expect(serviceSrc).not.toContain("SYNC_CONCURRENCY");
     expect(workerSrc).not.toContain("SYNC_CONCURRENCY");
+  });
+
+  test("specs/INDEX.md links the bounded concurrent sync spec with matching default", () => {
+    const root = join(import.meta.dir, "..");
+    const specsDir = join(root, "specs");
+    const index = readFileSync(join(specsDir, "INDEX.md"), "utf8");
+    const linkMatch = index.match(/\]\(([^)]*bounded-concurrent-sync\/spec\.md)\)/);
+    expect(linkMatch).not.toBeNull();
+
+    const specRelPath = linkMatch![1];
+    const specDir = join(specsDir, dirname(specRelPath));
+    expect(existsSync(join(specDir, "spec.md"))).toBe(true);
+    expect(existsSync(join(specDir, "implementation_plan.md"))).toBe(true);
+    expect(existsSync(join(specDir, "tasks.md"))).toBe(true);
+
+    const spec = readFileSync(join(specDir, "spec.md"), "utf8");
+    const defaultMatch = spec.match(/DEFAULT_SYNC_CONCURRENCY\s*=\s*(\d+)/);
+    expect(defaultMatch).not.toBeNull();
+    expect(Number(defaultMatch![1])).toBe(DEFAULT_SYNC_CONCURRENCY);
+
+    expect(spec).toContain("SYNC_CONCURRENCY");
+    expect(spec).toContain("sync_order");
+    expect(spec).toContain("beginSync");
+    expect(spec).toMatch(/failure|isolation/i);
+    expect(spec).toMatch(/order|committed_seq/i);
+
+    const readme = readFileSync(join(root, "README.md"), "utf8");
+    const readmeDefaultMatch = readme.match(/valor por defecto `(\d+)`/);
+    expect(readmeDefaultMatch).not.toBeNull();
+    expect(Number(readmeDefaultMatch![1])).toBe(DEFAULT_SYNC_CONCURRENCY);
   });
 });
 
