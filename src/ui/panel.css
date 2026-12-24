@@ -1597,26 +1597,18 @@ button.release-row:hover {
 dialog {
   --dialog-pad-x: 28px;
   --dialog-pad-y: 28px;
-  padding: var(--dialog-pad-y) var(--dialog-pad-x);
+  --dialog-surface: var(--panel);
+  padding: 0;
   max-height: 88dvh;
   width: min(478px, 100% - 28px);
   max-width: none;
   border: 1px solid #36384a;
   border-radius: 18px;
   box-shadow: 0 18px 72px #06071188;
-  background: var(--panel);
+  background: var(--dialog-surface);
   color: var(--text);
+  overflow: hidden;
   overflow-wrap: anywhere;
-  scroll-padding-bottom: calc(84px + var(--dialog-pad-y, 28px));
-}
-dialog:has(.dialog-actions, .modal-footer, .selector-actions) {
-  padding-bottom: 0;
-}
-dialog#detail:has(.batch-map):has(.dialog-actions, .modal-footer, .selector-actions) {
-  --dialog-pad-x: var(--map-pad, 28px);
-  --dialog-pad-y: 26px;
-  --dialog-surface: #111219;
-  padding-bottom: 0;
 }
 #list[aria-busy="true"] {
   opacity: 0.6;
@@ -1633,6 +1625,8 @@ dialog#detail:has(.batch-map):has(.dialog-actions, .modal-footer, .selector-acti
   color: var(--blue);
 }
 dialog[open] {
+  display: flex;
+  flex-direction: column;
   animation: enter 0.17s ease-out;
 }
 @keyframes enter {
@@ -1648,10 +1642,50 @@ dialog::backdrop {
 body:has(dialog[open]) {
   overflow: hidden;
 }
+.dialog-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px var(--dialog-pad-x) 16px;
+  background: var(--dialog-surface, var(--panel));
+  border-bottom: 1px solid var(--line);
+}
+.dialog-header h2 {
+  margin: 0;
+  min-width: 0;
+}
+.dialog-header .dismiss {
+  position: static;
+  flex: none;
+  margin-right: -6px;
+}
+#detail-content,
+.dialog-form,
+.selector-panel,
+.selector-editor,
+.service-status,
+.review-controls {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px var(--dialog-pad-x) var(--dialog-pad-y);
+  overscroll-behavior: contain;
+}
+.dialog-body > :first-child {
+  margin-top: 0;
+}
 .dismiss {
-  position: absolute;
-  top: 16px;
-  right: 16px;
+  flex: none;
 }
 #detail:has(.release-notes) {
   width: min(690px, 100% - 28px);
@@ -1699,8 +1733,9 @@ body:has(dialog[open]) {
   margin-top: 8px;
 }
 dialog h2 {
-  font-size: 22px;
-  margin: 0 26px 18px 0;
+  font-size: 20px;
+  line-height: 1.25;
+  margin: 0;
 }
 dialog h3 {
   margin-block: 24px 10px;
@@ -1727,25 +1762,59 @@ dialog a .icon {
   width: 16px;
 }
 .dialog-actions {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  margin-top: 26px;
-  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  flex: 0 0 auto;
   padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
-  background: var(--panel);
+  background: var(--dialog-surface, var(--panel));
   border-top: 1px solid var(--line);
   justify-content: flex-end;
 }
+.dialog-body .dialog-actions {
+  margin-top: 20px;
+  padding: 16px 0 0;
+  background: transparent;
+}
+.dialog-body:has(.resolution-panel .dialog-actions) {
+  padding-bottom: 0;
+  scroll-padding-bottom: calc(84px + var(--dialog-pad-y, 28px));
+}
+.dialog-body .resolution-panel .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  margin-top: 20px;
+  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
+  background: var(--dialog-surface, var(--panel));
+  border-top: 1px solid var(--line);
+}
+.service-status > p {
+  flex: 0 0 auto;
+  margin: 14px var(--dialog-pad-x) 0;
+}
 .service-tabs {
+  flex: 0 0 auto;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
-  margin-bottom: 18px;
+  margin: 16px var(--dialog-pad-x) 0;
   border-radius: 12px;
   background: var(--inset);
   border: 1px solid var(--border);
+}
+.service-panel:not([hidden]) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px var(--dialog-pad-x) var(--dialog-pad-y);
+  overscroll-behavior: contain;
+}
+.service-panel:has(.review-controls):not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
 }
 .service-tab {
   display: inline-flex;
@@ -2078,12 +2147,9 @@ dialog .settings-note {
   color: var(--green);
 }
 .review-controls .modal-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  margin: 16px calc(var(--dialog-pad-x, 28px) * -1) 0;
+  flex: 0 0 auto;
   padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
-  background: var(--panel);
+  background: var(--dialog-surface, var(--panel));
   border-top: 1px solid var(--line);
 }
 .review-controls .dialog-actions {
@@ -2307,22 +2373,16 @@ dialog .pink {
   text-decoration: underline;
 }
 .modal-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  margin-top: 22px;
-  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
+  flex: 0 0 auto;
   padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
   background: var(--dialog-surface, var(--panel));
   border-top: 1px solid var(--line);
 }
 .modal-footer .dialog-actions {
-  position: static;
   margin: 0;
   padding: 0;
   border-top: 0;
   background: transparent;
-  box-shadow: none;
 }
 .modal-feedback {
   display: grid;
@@ -2382,7 +2442,9 @@ dialog .pink {
   flex-wrap: wrap;
 }
 #notice .dismiss {
+  position: absolute;
   top: 50%;
+  right: 16px;
   transform: translateY(-50%);
 }
 #notice .notice-action {
@@ -3391,6 +3453,25 @@ dialog .pink {
 #detail:has(.selector-panel) {
   width: min(650px, 100% - 28px);
 }
+.selector-panel > .text-link {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  margin: 14px var(--dialog-pad-x) 0;
+}
+.selector-panel > label {
+  flex: 0 0 auto;
+  margin: 12px 0 0;
+  padding: 0 var(--dialog-pad-x) 14px;
+  border-bottom: 1px solid var(--line);
+}
+.selector-panel .dialog-body {
+  padding-top: 14px;
+}
+.selector-panel .dialog-body > h3:first-child {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
 .selector-panel .selector-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3427,15 +3508,11 @@ dialog .pink {
   font-size: 14px;
 }
 .selector-panel .selector-actions {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 18px;
-  margin-inline: calc(var(--dialog-pad-x, 28px) * -1);
   padding: 16px var(--dialog-pad-x, 28px) var(--dialog-pad-y, 28px);
-  background: var(--panel);
+  background: var(--dialog-surface, var(--panel));
   border-top: 1px solid var(--line);
   justify-content: flex-end;
 }
@@ -3523,34 +3600,14 @@ dialog .selector-consent:has(input:disabled) {
     font-size: 16px;
   }
 }
-.dialog-actions,
-.modal-footer,
-.selector-panel .selector-actions,
-.loop-form .loop-modal-footer {
-  box-shadow: 0 -10px 24px -12px #05050c99;
-}
-.dialog-actions::before,
-.modal-footer::before,
-.selector-panel .selector-actions::before,
-.loop-form .loop-modal-footer::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: calc(100% + 1px);
-  height: 24px;
-  pointer-events: none;
-  background: linear-gradient(to bottom, transparent, var(--dialog-surface, var(--panel)));
-}
-.modal-footer .dialog-actions,
-.loop-form .loop-modal-footer .dialog-actions {
-  box-shadow: none;
-}
-.modal-footer .dialog-actions::before,
-.loop-form .loop-modal-footer .dialog-actions::before {
-  content: none;
-}
 @media (max-width: 760px), (pointer: coarse) {
+  dialog {
+    --dialog-pad-x: 20px;
+    --dialog-pad-y: 20px;
+  }
+  .dialog-header {
+    padding: 12px var(--dialog-pad-x);
+  }
   #worker {
     min-height: 44px;
     padding-block: 6px;
@@ -3563,12 +3620,8 @@ dialog .selector-consent:has(input:disabled) {
     min-width: 44px;
     min-height: 44px;
   }
-  .dismiss {
-    top: 10px;
+  #notice .dismiss {
     right: 10px;
-  }
-  dialog h2 {
-    margin-right: 40px;
   }
   .switch {
     height: auto;
@@ -3578,7 +3631,6 @@ dialog .selector-consent:has(input:disabled) {
     min-height: 44px;
   }
 }
-
 .release-project {
   display: flex;
   flex-direction: column;
@@ -3762,5 +3814,28 @@ dialog .selector-consent:has(input:disabled) {
   .policy-settings {
     min-width: 44px;
     min-height: 44px;
+  }
+}
+@media (max-height: 560px) {
+  dialog {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  dialog #detail-content,
+  dialog .dialog-form,
+  dialog .selector-panel,
+  dialog .selector-editor,
+  dialog .service-status,
+  dialog .review-controls,
+  dialog .loop-form,
+  dialog .dialog-body,
+  dialog .service-panel:not([hidden]),
+  dialog .service-panel:has(.review-controls):not([hidden]) {
+    flex: 0 0 auto;
+    min-height: auto;
+    overflow: visible;
+  }
+  dialog .dialog-body .resolution-panel .dialog-actions {
+    position: static;
   }
 }
