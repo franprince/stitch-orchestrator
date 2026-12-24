@@ -81,8 +81,21 @@ describe("parseSyncConcurrency", () => {
     const root = join(import.meta.dir, "..");
     const specsDir = join(root, "specs");
     const index = readFileSync(join(specsDir, "INDEX.md"), "utf8");
-    const linkMatch = index.match(/\]\(([^)]*bounded-concurrent-sync\/spec\.md)\)/);
+    expect(index).not.toMatch(/^(<{7}|={7}|>{7})/m);
+
+    const linkMatch = index.match(/\[[^\]]+\]\(([^)]*bounded-concurrent-sync\/spec\.md)\)/);
     expect(linkMatch).not.toBeNull();
+
+    const slugCells = index
+      .split("\n")
+      .filter((line) => line.startsWith("| 20"))
+      .map((line) => line.split("|")[2]?.trim() ?? "");
+    const otherMaxSlugWidth = Math.max(
+      ...slugCells
+        .filter((cell) => !cell.includes("bounded-concurrent-sync/spec.md"))
+        .map((cell) => cell.length),
+    );
+    expect(linkMatch![0].length).toBeLessThanOrEqual(otherMaxSlugWidth);
 
     const specRelPath = linkMatch![1];
     const specDir = join(specsDir, dirname(specRelPath));

@@ -371,6 +371,15 @@ function modelName(batch, item) {
     ? "Mixto"
     : reviewModels[[...models][0]] || (batch.cloud ? "Cloud" : "CLI");
 }
+function modelIcon(name) {
+  if (name === reviewModels.codex) return "codex";
+  if ([reviewModels.astra, reviewModels.luna, reviewModels.terra].includes(name)) return "openai";
+  if (
+    [reviewModels.opus, reviewModels.sonnet, reviewModels.haiku, reviewModels.fable].includes(name)
+  )
+    return "claude";
+  return name === "Mixto" ? "layers" : "stitch";
+}
 function cliDescription(primary) {
   const validation = {
     pending: "Esperando a Opus",
@@ -395,7 +404,7 @@ function cliDescription(primary) {
 function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
-  const label = span("flex model-name", span("burst"), name);
+  const label = span("flex model-name", icon(modelIcon(name)), name);
   label.title = batch?.scopeRepair
     ? batch.review
       ? "Corrección de alcance con " + name + " · " + selection(batch.review)
