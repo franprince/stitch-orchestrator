@@ -5,6 +5,7 @@ import { ConflictFixes } from "./conflict-fixes";
 import {
   type BaseBatchSummary,
   batchDetailData,
+  type ClassifiedRow,
   computeCharts,
   computeProcessingCounts,
   computeSummary,
@@ -26,6 +27,7 @@ import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
 import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
+import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
 import type { OnboardingStatus } from "./reasons";
@@ -818,7 +820,7 @@ export class Dashboard {
         .filter(publishing)
         .map((r) => r.repo),
     });
-    const rows = this.reviewRows(
+    const rows: ClassifiedRow[] = this.reviewRows(
       history,
       this.metrics.rowsForRepos(prRepos),
       stopped,
@@ -856,6 +858,11 @@ export class Dashboard {
       };
     });
     const turnList = turns(rows);
+    const integrations = integrationRows(this.worker, this.batchRepos);
+    if (integrations.length) {
+      rows.push(...integrations);
+      rows.sort((a, b) => b.updated.localeCompare(a.updated));
+    }
     const byPR = indexRows(rows);
     const latest = latestBatches(batches);
     const byBatch = indexBatches(batches);

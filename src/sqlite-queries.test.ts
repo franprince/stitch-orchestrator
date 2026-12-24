@@ -2840,6 +2840,9 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
     const writerDb = new Database(dbPath);
     writerDb.run("CREATE TABLE pauses(scope TEXT, started INTEGER, ended INTEGER)");
     writerDb.run("CREATE TABLE review_controls(id INTEGER PRIMARY KEY, data TEXT)");
+    writerDb.run("INSERT INTO review_controls VALUES(1,?)", [
+      JSON.stringify({ paused: false, caps: {} }),
+    ]);
     writerDb.run("CREATE TABLE batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
     writerDb.run("INSERT INTO batches VALUES(?,?)", [
       waitingKeptFirst.id,

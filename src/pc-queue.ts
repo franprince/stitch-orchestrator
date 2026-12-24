@@ -13,6 +13,12 @@ import type { Batch } from "./worker";
 // Only explicit registry entries can authorize additional PC targets.
 // Read controls without initializing a writer on this read-only connection.
 export function managedProjects(db: Database, enabled: string[]) {
+  return activeProjects(db, enabled).filter(
+    (repo) => repo !== ownRepo && !Object.hasOwn(builtins, repo),
+  );
+}
+
+export function activeProjects(db: Database, enabled: string[]) {
   const settings = db
     .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
     .get();
@@ -21,11 +27,7 @@ export function managedProjects(db: Database, enabled: string[]) {
   if (controls.paused) return [];
   const paused = db.query("SELECT 1 FROM pauses WHERE scope IN ('*',?) AND ended IS NULL");
   return [...projects(db, enabled)].filter(
-    (repo) =>
-      repo !== ownRepo &&
-      !Object.hasOwn(builtins, repo) &&
-      controls.caps[repo] !== 0 &&
-      !paused.get(repo),
+    (repo) => controls.caps[repo] !== 0 && !paused.get(repo),
   );
 }
 
@@ -43,9 +45,8 @@ export function requests(
       .map((r) => r.scope),
   );
   if (paused.has("*")) return [];
-  const batchRepos = [...new Set(enabled)].filter(
-    (r) => Object.hasOwn(builtins, r) && !paused.has(r),
-  );
+  const active = new Set(activeProjects(db, registered));
+  const batchRepos = [...new Set(enabled)].filter((r) => active.has(r));
   if (batchRepos.length) {
     const placeholders = batchRepos.map(() => "?").join(",");
     const rows = db
@@ -60,7 +61,7 @@ export function requests(
     const candidates = [];
     for (const row of rows) {
       const b: Batch = JSON.parse(row.data);
-      if (!waitingOnPC(b)) continue;
+      if (!waitingOnPC(b) || (!Object.hasOwn(builtins, b.repo) && !b.pc.custom)) continue;
       candidates.push({ rowid: row.rowid, batch: b });
     }
     if (candidates.length) {
@@ -94,8 +95,9 @@ export function requests(
           branch: b.direct?.branch ?? "claude/stitch-" + b.id,
           base: b.base_sha,
           head: b.head,
-          workflow: ".github/workflows/" + workflows[b.repo],
-          jobs: checks[b.repo],
+          ...(b.pc.custom
+            ? { ...b.pc.custom[0], batch: true }
+            : { workflow: ".github/workflows/" + workflows[b.repo], jobs: checks[b.repo] }),
           ...b.pc,
         });
       }
@@ -103,11 +105,10 @@ export function requests(
     }
   }
   const repo = "asaichi-coffee";
-  const imported = managedProjects(db, registered);
-  for (const project of [repo, ...imported]) {
+  for (const project of active) {
     const store = project === repo;
     if (paused.has(project) || (store && !registered.includes(project))) continue;
-    for (const table of store ? ["dependency_prs"] : ["dependency_prs", "loop_pc"]) {
+    for (const table of ["dependency_prs", "loop_pc"]) {
       if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
         continue;
       const dependency = table === "dependency_prs";
@@ -125,7 +126,10 @@ export function requests(
         )
         .all(project, Date.now() - 180000);
       for (const { pr, branch, base, head, pc } of rows) {
-        const { run, attempt, checkIds } = JSON.parse(pc);
+        const { run, attempt, checkIds, custom, inactive } = JSON.parse(pc);
+        if (inactive) continue;
+        if (!custom && !store && (project === ownRepo || Object.hasOwn(builtins, project)))
+          continue;
         ready.push({
           repo: fullName(project),
           pr,
@@ -133,8 +137,12 @@ export function requests(
           head,
           base,
           ...(dependency ? { dependabot: true } : { loop: true }),
-          workflow: store ? ".github/workflows/" + workflows[repo] : managedWorkflow,
-          jobs: store ? checks[repo] : managedJobs,
+          ...(custom
+            ? { custom, workflow: custom[0].workflow, jobs: custom[0].jobs }
+            : {
+                workflow: store ? ".github/workflows/" + workflows[repo] : managedWorkflow,
+                jobs: store ? checks[repo] : managedJobs,
+              }),
           run,
           attempt,
           checkIds,
@@ -189,7 +197,10 @@ if (import.meta.main) {
   console.log(
     JSON.stringify(
       process.argv[2] === "managed"
-        ? { projects: managedProjects(db, enabled).map(fullName) }
+        ? {
+            projects: managedProjects(db, enabled).map(fullName),
+            fallback: activeProjects(db, enabled).map(fullName),
+          }
         : requests(
             db,
             enabled.filter((r) => active.includes(r)),
