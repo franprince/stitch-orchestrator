@@ -1177,6 +1177,19 @@ export class Dashboard {
       form.get("csrf") === session.csrf;
     if (path === "/dashboard/loops/apps") {
       if (!this.loopApps || !this.loops) return respond("", 503);
+      const action = form.get("action");
+      if (action === "remove") {
+        const repos = form.getAll("repo");
+        if (form.get("confirm") !== "remove:" + repos.length) return respond("", 400);
+        const result = this.loopApps.removeSelected(repos, authorized);
+        return actionResponse(session, headers, result, {
+          rotate: true,
+          onSuccess: () => {
+            for (const repo of repos) this.loops!.forgetRepo(repo);
+          },
+        });
+      }
+      if (action && action !== "import") return respond("", 400);
       const picks = form.getAll("pick");
       if (form.get("confirm") !== "import:" + picks.length) return respond("", 400);
       try {
