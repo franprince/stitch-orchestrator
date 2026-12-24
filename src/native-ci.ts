@@ -13,6 +13,20 @@ const selectors = new Set([
 ]);
 const path = /^\.github\/workflows\/[\w.-]+\.ya?ml$/;
 const pending = new Set(["pending", "queued", "waiting", "in_progress", "requested"]);
+const unrelatedLabelDynamicName =
+  /^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*&&\s*github\.event\.action\s*==\s*'labeled'\s*&&\s*github\.event\.label\.name\s*!=\s*'stitch-ci'(?:\s*&&\s*github\.event\.label\.name\s*!=\s*'stitch-ci-pc')?\s*&&\s*'Ignore unrelated label'\s*\|\|\s*'([^'$]+)'\s*\}\}$/;
+
+function resolveJobName(rawName: unknown, jobId: string): unknown {
+  if (typeof rawName !== "string") return rawName ?? jobId;
+  const trimmed = rawName.trim();
+  if (!trimmed) return jobId;
+  const matched = unrelatedLabelDynamicName.exec(trimmed);
+  if (matched) {
+    const activeName = matched[1].trim();
+    if (activeName && activeName !== "Ignore unrelated label") return activeName;
+  }
+  return rawName;
+}
 
 async function definition(api: API, x: Dependency, workflow: string) {
   if (!path.test(workflow)) return;
@@ -43,7 +57,7 @@ async function definition(api: API, x: Dependency, workflow: string) {
     Array.isArray(config.on.pull_request?.types) &&
     config.on.pull_request.types.includes("labeled");
   for (const [id, job] of Object.entries(config.jobs) as [string, any][]) {
-    const name = job.name ?? id;
+    const name = resolveJobName(job.name, id);
     const condition = String(job.if ?? "")
       .trim()
       .replace(/^\$\{\{\s*(.*?)\s*\}\}$/, "$1");
@@ -52,7 +66,7 @@ async function definition(api: API, x: Dependency, workflow: string) {
         condition,
       )
     ) {
-      ignored.add(name);
+      if (typeof name === "string") ignored.add(name);
       continue;
     }
     if (
@@ -167,6 +181,7 @@ export async function nativeRequest(
         typeof j.name !== "string" ||
         !j.name ||
         j.name === "Await integration" ||
+        j.name === "Ignore unrelated label" ||
         j.name.length > 200 ||
         jobs.includes(j.name)
       )

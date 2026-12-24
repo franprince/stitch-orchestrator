@@ -177,7 +177,8 @@ export async function loopCI(
         job.status !== "completed" ||
         !["success", "failure"].includes(job.conclusion) ||
         !job.name ||
-        job.name === "Await integration"
+        job.name === "Await integration" ||
+        job.name === "Ignore unrelated label"
       )
         return "blocked";
       if (job.conclusion === "failure") return run.conclusion === "failure" ? "failed" : "blocked";

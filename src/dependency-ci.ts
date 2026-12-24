@@ -202,6 +202,7 @@ export async function dependencyCI(
         !j.steps.length ||
         !j.name ||
         j.name === "Await integration" ||
+        j.name === "Ignore unrelated label" ||
         !["success", "failure"].includes(j.conclusion)
       )
         return blocked;
