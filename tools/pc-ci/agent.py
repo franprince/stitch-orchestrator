@@ -206,9 +206,11 @@ def decide(q, get):
         path = "/contents/" + WORKFLOW + "?ref="
         candidate = get(path + q["head"])
         content = base64.b64decode(candidate["content"])
-        # The initial Bookmark rollout used single-quoted version strings.
-        if (content != TEMPLATE and hashlib.sha256(content).hexdigest()
-                != "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7"):
+        # Keep the initial template and Bookmark rollout eligible.
+        if content != TEMPLATE and hashlib.sha256(content).hexdigest() not in {
+            "319b9e38ceb72d83d2ddf37ccd26eabe5ce76e17ce9294a09b03d506b7e0b0a0",
+            "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
+        }:
             return
         if q.get("setup"):
             if original["actor"]["login"] != OWNER:
