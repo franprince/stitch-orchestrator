@@ -26,6 +26,20 @@ sudo -n docker inspect -f '{{.Config.Image}} {{.State.Health.Status}} {{index .C
 """
 
 
+def prefetch(digest, sha):
+    """Use the VPS Docker login for GHCR. Never send credentials to Compose."""
+    require(DIGEST.fullmatch(digest) and SHA.fullmatch(sha), "Invalid UI reference")
+    image = IMAGE + "@" + digest
+    remote = ("set -eu\n"
+              f"sudo -n docker pull {image} >/dev/null\n"
+              "sudo -n docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.revision\"}}' "
+              + image)
+    revision = source.run("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                          "-oConnectTimeout=8", "-oForwardAgent=no", "--", os.environ["STITCH_SSH"], remote)
+    require(revision.strip() == sha, "Unexpected downloaded UI revision")
+    print("Verified UI image on VPS", sha)
+
+
 def public_health():
     for path, status in (("/dashboard", 200), ("/dashboard/data", 401), ("/health", 200)):
         connection = http.client.HTTPSConnection("stitch.franprince.dev", timeout=6)
@@ -200,30 +214,41 @@ def main():
         if state and state["phase"] not in {"aborted", "done", "reverted", "manual"}:
             require(args.apply, "Pending UI recovery")
             return advance(site, path, state, lambda: False)
-        sha = source.tip()
-        if args.apply and state.get("sha") == sha:
+        tip = source.tip()
+        if args.apply and state.get("tip") == tip:
             return
         history = source.History(root / "history.git")
+        sha = history.latest_ui(tip)
+        if args.apply and state.get("sha") == sha and state["phase"] in {"done", "reverted", "manual"}:
+            save(path, dict(state, tip=tip), state["phase"])
+            return
+        print("Latest UI change", sha, "on develop", tip)
         if not history.dashboard(sha):
             print("Manual or no dashboard change", sha)
             if args.apply:
-                save(path, {"sha": sha}, "manual")
+                save(path, {"sha": sha, "tip": tip}, "manual")
             else:
                 print("Healthy baseline", site.baseline()["live"])
             return
-        digest, key = source.release(sha)
+        try:
+            digest, key = source.release(sha)
+        except source.PendingChecks as pending:
+            print("Waiting for push checks", sha, pending)
+            return
         baseline = site.baseline()
         if baseline["old"] == digest:
             require(baseline["live"] == sha, "Unexpected UI revision")
             if args.apply:
-                save(path, {"sha": sha}, "done")
+                save(path, {"sha": sha, "tip": tip}, "done")
             return
         require(history.compatible(baseline["live"], sha), "Pending mixed UI change, deploy manually")
         print("Verified UI candidate", sha, digest)
         if args.apply:
             def fresh():
-                return source.verified_run(sha) == key and source.tip() == sha
-            rollout(site, path, baseline, sha, digest, fresh)
+                return source.verified_run(sha) == key and source.tip() == tip
+            require(source.tip() == tip, "Stale release before pull")
+            prefetch(digest, sha)
+            rollout(site, path, dict(baseline, tip=tip), sha, digest, fresh)
 
 
 if __name__ == "__main__":
