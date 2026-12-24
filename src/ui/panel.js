@@ -198,9 +198,79 @@ const reviewModels = {
   terra: "Terra",
   fable: "Fable",
 };
+function declinedFirstScopeRepair(batch) {
+  return Boolean(
+    batch?.scopeRepair &&
+      !batch.scopeRepair.alternative &&
+      !batch.scopeRepair.publishing &&
+      batch.state === "waiting" &&
+      !batch.pr &&
+      (batch.reason?.code === "review_blocked" ||
+        batch.message === "Claude bloqueó el lote durante la revisión."),
+  );
+}
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
+  if (batch.scopeRepair) {
+    if (batch.state === "awaiting") {
+      if (batch.scopeRepair.publishing)
+        return [
+          "Publicando corrección",
+          "blue",
+          "Opus preparó una corrección segura. El worker confirma la publicación en la rama del PR de origen.",
+        ];
+      if (batch.scopeRepair.alternative)
+        return [
+          "Buscando alternativa",
+          "purple",
+          "Opus evalúa una alternativa independiente para corregir el hallazgo de alcance sin afectar las garantías de develop.",
+        ];
+      return [
+        "Corrigiendo alcance",
+        "purple",
+        "Opus prepara una corrección aislada en la rama del PR de origen para resolver el hallazgo de alcance.",
+      ];
+    }
+    if (batch.state === "superseded") {
+      if (batch.scopeRepair.published)
+        return [
+          "Corrección publicada",
+          "green",
+          "La corrección se publicó en la rama del PR de origen. El nuevo commit requiere revisión y CI desde cero.",
+        ];
+      return [
+        "Corrección reemplazada",
+        "muted",
+        "Este intento de corrección de alcance fue reemplazado y ya no está vigente.",
+      ];
+    }
+    if (batch.state === "hold")
+      return [
+        "Corrección en pausa",
+        "orange",
+        "La corrección de alcance está en pausa. Revisá el motivo antes de continuar.",
+      ];
+    if (batch.state === "waiting") {
+      if (declinedFirstScopeRepair(batch))
+        return [
+          "Corrección detenida",
+          "orange",
+          "Opus rechazó el primer intento. El worker puede intentar una única alternativa independiente si las condiciones siguen vigentes.",
+        ];
+      return [
+        "Corrección detenida",
+        "orange",
+        "La corrección automática de alcance se detuvo y no se reintentará automáticamente.",
+      ];
+    }
+    if (batch.state === "recovering")
+      return [
+        "Recuperación en cola",
+        "blue",
+        "Llegó un nuevo commit en el PR de origen. La recuperación está en cola para reevaluar la nueva revisión.",
+      ];
+  }
   if (batch.waitingOnPC) {
     const wait = data.turns?.find((t) => t.status === "pc" && t.batchId === batch.id);
     return [
@@ -290,6 +360,7 @@ function classification(item) {
   return chip;
 }
 function modelName(batch, item) {
+  if (batch?.scopeRepair) return reviewModels[batch.review?.model] || reviewModels.opus;
   if (batch?.astra) return reviewModels.astra;
   if (fixingCI(batch)) return reviewModels.opus;
   if (!batch && hasCodex(item)) return reviewModels.codex;
@@ -325,15 +396,19 @@ function modelLabel(batch, item) {
   const name = modelName(batch, item);
   if (!name) return span("muted", batch ? "Sin registro" : "—");
   const label = span("flex model-name", span("burst"), name);
-  label.title = batch?.astra
-    ? mapReason(batch)
-    : !batch
-      ? "Review de Codex en GitHub para este commit"
-      : batch.cli || batch.cloud
-        ? item?.primary
-          ? cliDescription(item.primary)
-          : "Revisión por PR"
-        : "Rutina de Claude " + name + " · " + selection(batch.review);
+  label.title = batch?.scopeRepair
+    ? batch.review
+      ? "Corrección de alcance con " + name + " · " + selection(batch.review)
+      : "Corrección de alcance con " + name
+    : batch?.astra
+      ? mapReason(batch)
+      : !batch
+        ? "Review de Codex en GitHub para este commit"
+        : batch.cli || batch.cloud
+          ? item?.primary
+            ? cliDescription(item.primary)
+            : "Revisión por PR"
+          : "Rutina de Claude " + name + " · " + selection(batch.review);
   return label;
 }
 function verdictKey(batch, item) {
@@ -357,6 +432,69 @@ function verdictLabel(batch, item) {
       return span("verdict " + color, label);
     }
     if (item.reviewAction?.status === "sent") return span("verdict blue", "Solicitada");
+  }
+  if (batch?.scopeRepair) {
+    const paused =
+      (active.includes(batch.state) || Boolean(batch.waitingOnPC)) && stopped(batch.repo);
+    const [label, color, symbol, title] = paused
+      ? [
+          "En pausa",
+          "orange",
+          "pause",
+          "Corrección de alcance en pausa hasta que se reanude el proyecto.",
+        ]
+      : batch.state === "superseded" && batch.scopeRepair.published
+        ? ["Corrección", "green", "check", "Corrección publicada en la rama del PR de origen."]
+        : batch.state === "superseded"
+          ? [
+              "Reemplazado",
+              "muted",
+              "reject",
+              "Este intento de corrección de alcance fue reemplazado y ya no está vigente.",
+            ]
+          : batch.state === "hold"
+            ? ["En pausa", "orange", "pause", "Corrección de alcance en pausa."]
+            : batch.state === "waiting"
+              ? [
+                  "Detenido",
+                  "orange",
+                  "pause",
+                  declinedFirstScopeRepair(batch)
+                    ? "Opus rechazó el primer intento. Puede evaluarse una única alternativa."
+                    : "Corrección de alcance detenida.",
+                ]
+              : batch.state === "recovering"
+                ? [
+                    "En recuperación",
+                    "blue",
+                    "refresh",
+                    "Llegó un nuevo commit en el PR. La recuperación está en cola para reevaluarlo.",
+                  ]
+                : batch.state === "awaiting" && batch.scopeRepair.publishing
+                  ? [
+                      "Publicando",
+                      "blue",
+                      "clock",
+                      "Confirmando publicación en la rama del PR de origen.",
+                    ]
+                  : batch.state === "awaiting" && batch.scopeRepair.alternative
+                    ? [
+                        "Alternativa",
+                        "purple",
+                        "refresh",
+                        "Opus busca una alternativa independiente.",
+                      ]
+                    : batch.state === "awaiting"
+                      ? ["Corrección", "purple", "refresh", "Opus prepara una corrección aislada."]
+                      : [
+                          "Sin actividad",
+                          "muted",
+                          "clock",
+                          "Intento de corrección de alcance inactivo.",
+                        ];
+    const result = span("flex verdict " + color, icon(symbol), label);
+    result.title = title;
+    return result;
   }
   const key = verdictKey(batch, item);
   const [label, color, symbol] = Object.hasOwn(verdicts, key) ? verdicts[key] : verdicts.unknown;
@@ -631,7 +769,57 @@ function progress(batch) {
   const merge = merged ? "complete" : state === "merging" ? "current" : "waiting";
   return { ci, merge };
 }
+function scopeRepairTrack(batch) {
+  const paused =
+    (active.includes(batch.state) || Boolean(batch.waitingOnPC)) && stopped(batch.repo);
+  const phase = paused
+    ? "stopped"
+    : batch.state === "superseded" && batch.scopeRepair.published
+      ? "complete"
+      : batch.state === "superseded"
+        ? "replaced"
+        : batch.state === "awaiting" && batch.scopeRepair.publishing
+          ? "current"
+          : batch.state === "waiting" || batch.state === "hold"
+            ? "stopped"
+            : "waiting";
+  const caption =
+    paused || batch.state === "hold"
+      ? "En pausa"
+      : batch.state === "recovering"
+        ? "En cola"
+        : phase === "complete"
+          ? "Publicada"
+          : phase === "replaced"
+            ? "Reemplazada"
+            : phase === "current"
+              ? "Publicando"
+              : phase === "stopped"
+                ? "Detenida"
+                : "Pendiente";
+  const branch = batch.scopeRepair.branch || batch.originalBranch || "Rama del PR";
+  return { phase, caption, branch };
+}
 function pipeline(batch) {
+  if (batch.scopeRepair) {
+    const { phase, caption, branch } = scopeRepairTrack(batch);
+    const destination = div(
+      "node branch " + phase,
+      icon("branch"),
+      span("truncate", branch),
+      nodeStatus(phase),
+    );
+    destination.title = branch + " · " + caption;
+    return div(
+      "pipeline repair",
+      div("sources", ...batch.items.map((item) => source(batch, item))),
+      join(batch.items.length),
+      span("mobile-join"),
+      reviewNode(batch),
+      span("edge " + phase),
+      destination,
+    );
+  }
   const { ci, merge } = progress(batch);
   const { pr } = batch;
   const integration = pr ? link(batch.repo, pr, icon("merge"), "#" + pr) : span("", "PR + CI");
@@ -659,13 +847,15 @@ function batchRow(b) {
   const suffix =
     totalItems !== b.items.length
       ? " · " + b.items.length + " de " + totalItems + " PRs"
-      : b.attempt > 1
-        ? " · Reintento"
-        : b.manual
-          ? " · Manual"
-          : b.isolatedFrom || b.items.some((i) => i.parentBatch)
-            ? " · Recuperación"
-            : "";
+      : b.scopeRepair
+        ? " · Corrección de alcance"
+        : b.attempt > 1
+          ? " · Reintento"
+          : b.manual
+            ? " · Manual"
+            : b.isolatedFrom || b.items.some((i) => i.parentBatch)
+              ? " · Recuperación"
+              : "";
   const more = button(
     "quiet more",
     "Ampliar mapa · " + number + " de " + b.repo,
@@ -676,7 +866,8 @@ function batchRow(b) {
   more.setAttribute("aria-haspopup", "dialog");
   more.dataset.focusKey = "batch:" + b.id;
   const outcome = div("outcome", badge(state));
-  const holdSummary = b.state === "hold" ? formatBatchReason(b) : "";
+  const holdSummary =
+    b.state === "hold" || (b.scopeRepair && b.state === "waiting") ? formatBatchReason(b) : "";
   if (holdSummary) {
     const holdReason = span("hold-reason truncate", holdSummary);
     holdReason.title = holdSummary;
@@ -1830,7 +2021,8 @@ function renderBatchDetail(detail) {
   const b = detail.batch;
   const content = [batchMap(b), el("p", "", batchStage(b)[2] || "")];
   const originals = div("originals", el("h3", "", "PRs de origen"));
-  const branchName = b.originalBranch || "claude/stitch-" + b.id;
+  const repairBranch = b.scopeRepair ? b.scopeRepair.branch || b.originalBranch || "" : "";
+  const branchName = b.scopeRepair ? repairBranch : b.originalBranch || "claude/stitch-" + b.id;
   const targets = batchSources([b]).filter(canUnblock);
   if (targets.length > 1)
     originals.append(
@@ -1844,9 +2036,9 @@ function renderBatchDetail(detail) {
       ),
     );
   const cause = formatBatchReason(b);
-  if (cause) {
+  if (cause && !(b.scopeRepair && b.state === "superseded" && b.scopeRepair.published)) {
     content.push(
-      b.state === "hold" && !b.recovery
+      (b.state === "hold" && !b.recovery) || (b.scopeRepair && b.state === "waiting")
         ? div("callout orange", icon("info"), el("p", "", cause))
         : el("p", b.recovery ? "muted" : "orange", cause),
     );
@@ -1866,19 +2058,22 @@ function renderBatchDetail(detail) {
       ),
     );
   }
-  const branchLabel = b.originalBranch
-    ? "Rama " + b.originalBranch
-    : "Rama claude/stitch-" + b.id.slice(0, 7);
-  const branchAnchor = branchLink(b.repo, branchName, branchLabel);
-  branchAnchor.title = branchName;
-  links.append(branchAnchor);
+  if (branchName) {
+    const branchLabel =
+      repairBranch || b.originalBranch
+        ? "Rama " + branchName
+        : "Rama claude/stitch-" + b.id.slice(0, 7);
+    const branchAnchor = branchLink(b.repo, branchName, branchLabel);
+    branchAnchor.title = branchName;
+    links.append(branchAnchor);
+  }
   const ciHref =
     safeGitHubUrl(b.repo, b.ciUrl) ||
     (b.pr ? githubBase(b.repo) + "/pull/" + b.pr + "/checks" : "");
   if (ciHref) {
     links.append(externalLink(ciHref, "Ver checks en Actions", icon("external")));
   }
-  content.push(links);
+  if (links.children.length) content.push(links);
   for (const item of b.items) {
     const current = Boolean(item.currentSha && matchesRevision(item, item.currentSha));
     const sourceName = "#" + item.pr + (current && item.title ? " · " + item.title : "");
@@ -1965,35 +2160,74 @@ function renderBatchDetail(detail) {
     if (current && r && r.batchId === b.id && canShowReviewAction(r)) info.append(reviewAction(r));
     originals.append(info);
   }
-  const integration = div(
-    "integration",
-    el("h3", "", "Integración"),
-    fields(
-      [
-        b.originalBranch ? "PR original" : "PR de integración",
-        b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear",
-      ],
-      ["Destino", "develop · squash"],
-      ["Inicio", date(b.started)],
-      ["Intento", b.attempt + " de 2"],
-      ["Rama", branchLink(b.repo, branchName)],
-      ...(b.review
-        ? [
-            [
-              "Cambios",
-              b.review.files +
-                " " +
-                plural(b.review.files, "archivo", "archivos") +
-                " · " +
-                b.review.lines +
-                " " +
-                plural(b.review.lines, "línea", "líneas"),
-            ],
-            ["Criterio del lote", selection(b.review)],
-          ]
-        : []),
-    ),
-  );
+  const sourceItem = b.items[0];
+  const repairCommit =
+    b.state === "superseded"
+      ? b.scopeRepair?.published
+      : b.state === "awaiting"
+        ? b.scopeRepair?.publishing
+        : "";
+  const integration = b.scopeRepair
+    ? div(
+        "integration scope-repair",
+        el("h3", "", "Corrección de alcance"),
+        fields(
+          [
+            "PR de origen",
+            sourceItem
+              ? link(b.repo, sourceItem.pr, "#" + sourceItem.pr, icon("external"))
+              : "Sin registro",
+          ],
+          ["Rama de origen", repairBranch ? branchLink(b.repo, repairBranch) : "Sin registro"],
+          ["Hallazgo de alcance", b.scopeRepair.reason || "Sin detalle"],
+          [
+            "Intento alternativo",
+            b.scopeRepair.alternative ? "Sí (alternativa independiente)" : "No (primer intento)",
+          ],
+          ...(repairCommit
+            ? [
+                [
+                  b.state === "superseded" ? "Commit publicado" : "Commit por publicar",
+                  externalLink(
+                    githubBase(b.repo) + "/commit/" + repairCommit,
+                    repairCommit.slice(0, 7),
+                    icon("external"),
+                  ),
+                ],
+              ]
+            : []),
+          ["Inicio", date(b.started)],
+        ),
+      )
+    : div(
+        "integration",
+        el("h3", "", "Integración"),
+        fields(
+          [
+            b.originalBranch ? "PR original" : "PR de integración",
+            b.pr ? link(b.repo, b.pr, "#" + b.pr, icon("external")) : "Sin crear",
+          ],
+          ["Destino", "develop · squash"],
+          ["Inicio", date(b.started)],
+          ["Intento", b.attempt + " de 2"],
+          ["Rama", branchLink(b.repo, branchName)],
+          ...(b.review
+            ? [
+                [
+                  "Cambios",
+                  b.review.files +
+                    " " +
+                    plural(b.review.files, "archivo", "archivos") +
+                    " · " +
+                    b.review.lines +
+                    " " +
+                    plural(b.review.lines, "línea", "líneas"),
+                ],
+                ["Criterio del lote", selection(b.review)],
+              ]
+            : []),
+        ),
+      );
   if (b.retryHead) integration.append(ciRetryButton(b));
   content.push(div("map-details", originals, integration));
   if (detail.parent) content.push(batchLink(detail.parent, "Lote de origen"));
@@ -2030,7 +2264,12 @@ function renderBatchDetail(detail) {
       );
     }
   }
-  showDetail("Lote " + b.id.slice(0, 7) + " · " + ago(b.started), ...content);
+  showDetail(
+    "Lote " +
+      b.id.slice(0, 7) +
+      (b.scopeRepair ? " · Corrección de alcance" : " · " + ago(b.started)),
+    ...content,
+  );
 }
 function modalRetryForm({ kind, fields, label, disabled, title, hint }) {
   const form = el("form", "modal-footer");
@@ -2088,9 +2327,11 @@ async function fetchDetail(url, onSuccess, onError) {
 async function batchDetail(batchOrId) {
   const id = typeof batchOrId === "string" ? batchOrId : batchOrId.id;
   const title =
-    typeof batchOrId === "object" && batchOrId?.started
-      ? "Lote " + id.slice(0, 7) + " · " + ago(batchOrId.started)
-      : "Lote " + id.slice(0, 7);
+    typeof batchOrId === "object" && batchOrId?.scopeRepair
+      ? "Lote " + id.slice(0, 7) + " · Corrección de alcance"
+      : typeof batchOrId === "object" && batchOrId?.started
+        ? "Lote " + id.slice(0, 7) + " · " + ago(batchOrId.started)
+        : "Lote " + id.slice(0, 7);
   showDetail(
     title,
     div("detail-loading flex", span("spinner"), span("", "Cargando detalle del lote…")),

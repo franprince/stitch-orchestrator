@@ -66,6 +66,7 @@
         "globals": [
           "active",
           "batchStage",
+          "branchLink",
           "button",
           "cliDescription",
           "div",
@@ -83,6 +84,7 @@
           "selection",
           "sourceLabel",
           "span",
+          "stopped",
           "verdictKey",
           "verdicts"
         ]
@@ -172,6 +174,7 @@
           "button",
           "byBatch",
           "data",
+          "date",
           "displayList",
           "div",
           "el",
@@ -181,7 +184,8 @@
           "page",
           "plural",
           "span",
-          "time"
+          "time",
+          "timeOfDay"
         ]
       },
       "linter": {
