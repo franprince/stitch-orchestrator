@@ -16,6 +16,7 @@ import { loopBudget } from "./loop-budget";
 import { LoopEffects } from "./loop-effects";
 import { escalationModel, loopModelAvailable, loopOpinion } from "./loop-model";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
+import { loopFallback } from "./managed-ci";
 import type { Row } from "./metrics";
 import { ModelHTTPError } from "./openai-responses";
 import { onlyBrowserGlobals, orchestratorCI } from "./orchestrator-ci";
@@ -220,7 +221,14 @@ export class OrchestratorReviews {
     if (limited) return { ok: false, response: { result: "rate_limited", retryAt: limited } };
     const api = this.controls.guard(ownRepo, this.client(num));
     if (automatic) {
-      const ci = await orchestratorCI(api, num, sha, automatic.base, automatic.branch);
+      const ci = await orchestratorCI(
+        api,
+        num,
+        sha,
+        automatic.base,
+        automatic.branch,
+        loopFallback(this.db, ownRepo, num, automatic.branch, sha, automatic.base),
+      );
       if (ci !== "passed") return { ok: false, response: { result: ci } };
     }
     const error = await this.check(api, num, sha, action, automatic);
