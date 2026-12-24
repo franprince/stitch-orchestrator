@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
+import { Dashboard } from "./dashboard";
 import type { API } from "./github";
+import { GitHubLogin } from "./oauth";
 import { maintainPulls } from "./pr-maintenance";
 import { fullName, Queue } from "./queue";
+import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
 
 const repo = "asaichi-coffee",
@@ -161,6 +164,7 @@ test("no cleanup of unverified, changing, paused, rejected or still needed integ
     "draft",
     "title",
     "body",
+    "append",
     "source",
     "open",
     "branch",
@@ -181,6 +185,7 @@ test("no cleanup of unverified, changing, paused, rejected or still needed integ
     if (issue === "draft") p.draft = true;
     if (issue === "title") p.title = "edited";
     if (issue === "body") p.body = "edited";
+    if (issue === "append") p.body += "Keep this integration open";
     if (issue === "source") s.sources[1].head.ref = "stitch/other";
     if (issue === "open") s.sources[0].state = "open";
     if (issue === "branch") p.base = { ...p.base, ref: "main" };
@@ -215,4 +220,156 @@ test("a newer planning snapshot wins when inventory reads overlap", async () => 
   };
   await maintainPulls(worker, repo);
   expect(s.q.list().map((j) => j.num)).toEqual([92]);
+});
+
+test("a verified Vercel preview is routine activity on a delivered integration", async () => {
+  const s = setup();
+  const records = s.integration.body.trimEnd().split("\n").slice(1);
+  s.integration.body = [
+    "Stitch batch " + id,
+    "",
+    "Notes",
+    "",
+    "<details>",
+    "<summary>Commits de origen</summary>",
+    "",
+    "```text",
+    ...records,
+    "```",
+    "",
+    "</details>",
+  ].join("\r\n");
+  s.integration.comments = 1;
+  const worker = s.boot();
+  const api = worker.client(repo);
+  worker.client = () => async (path, method, body) =>
+    path === "issues/3/comments?per_page=100"
+      ? [{ user: { login: "vercel[bot]", id: 35613825, type: "Bot" }, body: "[vc]: #preview" }]
+      : api(path, method, body);
+  expect(await maintainPulls(worker, repo)).toEqual([3]);
+});
+
+test("legacy origins end at EOF and predate persisted branch names", async () => {
+  const s = setup();
+  s.integration.body = s.integration.body.trimEnd();
+  s.next.body = s.next.body.trimEnd();
+  for (const item of s.batch.items) Reflect.deleteProperty(item, "branch");
+  s.boot().save(s.batch, "superseded");
+  s.sources[0].merged = false;
+  s.mergedReplacement();
+  expect(await s.run()).toEqual([3]);
+});
+
+test("only tracked integrations get a read-only dashboard row and a reason when cleanup waits", async () => {
+  const s = setup();
+  s.sources[0].state = "open";
+  await s.run();
+  const worker = s.boot();
+  const panel = new Dashboard(
+    worker,
+    new Releases(s.q.db),
+    [repo],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+    [repo],
+  );
+  const row = panel.prDetail(repo, 3)?.pr;
+  expect(row).toMatchObject({ batchId: id, processing: { status: "blocked" }, canMerge: false });
+  expect(row?.processing?.reason).toContain("origen");
+  expect(row?.reviewAction).toBeUndefined();
+  expect(row?.resolution).toBeUndefined();
+  expect(row?.conflictFix).toBeUndefined();
+  expect(panel.snapshot("test").rows.map((r) => r.num)).toEqual([3]);
+  expect(panel.metrics.openPullRows(repo)).toEqual([]);
+  expect(worker.q.list().map((r) => r.num)).toEqual([7]);
+  s.sources[0].state = "closed";
+  await s.run();
+  expect(panel.prDetail(repo, 3)).toBeNull();
+});
+
+test("a spoofed preview or a new human comment prevents cleanup", async () => {
+  for (const change of ["account", "type", "marker", "discussion"]) {
+    const s = setup();
+    s.integration.comments = 1;
+    const worker = s.boot();
+    const api = worker.client(repo);
+    let reads = 0;
+    worker.client = () => async (path, method, body) => {
+      if (!path.startsWith("issues/3/comments?")) return api(path, method, body);
+      const user = {
+        login: "vercel[bot]",
+        type: change === "type" ? "User" : "Bot",
+        id: change === "account" ? 1 : 35613825,
+      };
+      const preview = { user, body: change === "marker" ? "Other" : "[vc]: #preview" };
+      if (change === "discussion" && ++reads === 2)
+        return [preview, { user: { login: "human" }, body: "Wait" }];
+      return [preview];
+    };
+    await maintainPulls(worker, repo);
+    expect(s.writes).toEqual([]);
+  }
+});
+
+test("a legacy verdict requires the matching result, session, parent and scope", async () => {
+  const s = setup();
+  delete s.batch.reviewVerdict;
+  const worker = s.boot();
+  worker.save(s.batch, "superseded");
+  const api = worker.client(repo);
+  const result = {
+    sha: head,
+    parents: [{ sha: s.batch.base_sha }],
+    files: ["file1", "file2"].map((filename) => ({ filename, patch: "+change" })),
+    stats: { total: 2 },
+    commit: { message: "Stitch-Result: " + id + " ok\nClaude-Session: https://claude.ai/code/ok" },
+  };
+  let commit = result;
+  worker.client = () => async (path, method, body) =>
+    path === "commits/" + head ? commit : api(path, method, body);
+  for (const bad of [
+    { commit: { message: result.commit.message.replace(" ok", " blocked") } },
+    { commit: { message: result.commit.message.replace("/ok", "/other") } },
+    { parents: [{ sha: head }] },
+    { files: result.files.slice(1) },
+  ]) {
+    commit = { ...result, ...bad };
+    expect(await maintainPulls(worker, repo)).toEqual([]);
+    expect(s.writes).toEqual([]);
+  }
+  commit = result;
+  expect(await maintainPulls(worker, repo)).toEqual([3]);
+});
+
+test("newer sources require verified ancestry and delivery of the new revision", async () => {
+  const s = setup();
+  const worker = s.boot();
+  const api = worker.client(repo);
+  const old = s.sources[0].head.sha;
+  const latest = "f".repeat(40);
+  s.sources[0].head.sha = latest;
+  s.sources[0].merged = false;
+  const comparison = {
+    status: "ahead",
+    behind_by: 0,
+    base_commit: { sha: old },
+    merge_base_commit: { sha: old },
+  };
+  worker.client = () => async (path, method, body) =>
+    path === "compare/" + old + "..." + latest + "?per_page=1"
+      ? comparison
+      : api(path, method, body);
+  s.mergedReplacement();
+  expect(await maintainPulls(worker, repo)).toEqual([]);
+  s.batch.items[0].head_sha = latest;
+  s.next.body = s.next.body.replace(old, latest);
+  s.mergedReplacement();
+  comparison.merge_base_commit.sha = head;
+  expect(await maintainPulls(worker, repo)).toEqual([]);
+  comparison.merge_base_commit.sha = old;
+  comparison.status = "diverged";
+  expect(await maintainPulls(worker, repo)).toEqual([]);
+  expect(s.writes).toEqual([]);
+  comparison.status = "ahead";
+  expect(await maintainPulls(worker, repo)).toEqual([3]);
 });

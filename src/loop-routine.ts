@@ -60,6 +60,7 @@ type Review = {
   item: Pick<Item, "pr" | "head_sha" | "paths">;
   base: string;
   evidence: string;
+  claimRefresh?: () => boolean;
   legacyEvidence?: string;
   proof?: { patch: string; opinion?: string; hold: string };
   context?: {
@@ -93,6 +94,7 @@ export type CodexOffer = {
   pr: number;
   sha: string;
   base: string;
+  refreshBase?: string;
   patch: string;
   context?: Review["context"];
   proof?: Review["proof"];
@@ -104,12 +106,24 @@ export async function routineReview(
   api: API,
   env: Env,
   request: typeof fetch,
-  { repo, item, base, purpose, evidence, legacyEvidence, context, proof, signal }: Review,
+  {
+    repo,
+    item,
+    base,
+    purpose,
+    evidence,
+    legacyEvidence,
+    context,
+    proof,
+    claimRefresh,
+    signal,
+  }: Review,
 ) {
   const config = routineCredentials(repo, env);
   const subject = repo + "/" + item.pr;
   let revision = fingerprint(purpose, base, item.head_sha, evidence);
   const kind = "routine-" + purpose;
+  let refreshBase: string | undefined;
   if (purpose === "review" && proof?.hold) {
     // Honor old reservations, even unconfirmed ones, on a rolling upgrade.
     if (legacyEvidence && !effects.receipt(repo, kind, subject, revision)) {
@@ -132,6 +146,18 @@ export async function routineReview(
       if (prior.autonomous && prior.vote?.verdict === "wait" && prior.proof?.hold === proof.hold) {
         const vote = decision(JSON.stringify(prior.vote), ["wait"] as const, item.paths);
         return { note: vote.reason };
+      }
+      // Only the base changed. The old approval may defer a new session,
+      // but it can never satisfy the exact revision check below.
+      if (
+        !original &&
+        prior.vote?.verdict === "approve" &&
+        prior.proof?.hold === proof.hold &&
+        prior.proof.patch !== proof.patch
+      ) {
+        if (claimRefresh?.() === false || effects.pendingRefresh(repo, base))
+          return { queued: true, note: "Esperando turno para revisar la nueva base de develop." };
+        refreshBase = base;
       }
     }
   }
@@ -165,6 +191,7 @@ export async function routineReview(
       pr: item.pr,
       sha: item.head_sha,
       base,
+      refreshBase,
       patch: proof?.patch ?? evidence,
       context,
       proof: proof && { patch: proof.patch, hold: proof.hold },
@@ -203,6 +230,7 @@ export async function routineReview(
         started,
         pr: item.pr,
         sha: item.head_sha,
+        refreshBase,
         proof,
         autonomous: true,
       });

@@ -190,6 +190,24 @@ export class LoopCycle {
     let checked = 0;
     let direct = false;
     let reviewed = 0;
+    // Renew stale approvals at the pace of integration. New evidence and
+    // collection of existing sessions still have all the parallel slots.
+    let refreshAvailable = !history.some(
+      (b) =>
+        b.repo === repo &&
+        ["awaiting", "checking", "merging", "closing", "retryQueued", "requeued"].includes(b.state),
+    );
+    const claimRefresh = () => {
+      if (!refreshAvailable) return false;
+      refreshAvailable = false;
+      return true;
+    };
+    const holdReview = (t: LoopTask, row: Row, reason: string) => {
+      this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+      this.holds.set(repo + "/" + t.id, { sha: row.sha, reason });
+      pending.delete(t.id);
+      waiting(t, reason);
+    };
     for (const t of relevant) {
       if (!current()) return;
       if (!board.tasks.some((v) => v.id === t.id)) {
@@ -253,9 +271,21 @@ export class LoopCycle {
             ? reservation
             : undefined;
         const eligible = () => current() && (!idle || this.config.currentHold?.(idle) === true);
+        // A queued CI reconstruction still needs current Loop admission.
+        // The existing attempt retains exclusive control of writes.
+        const retry =
+          batch?.state === "retryQueued" &&
+          row?.state === "OPEN" &&
+          t.state === "COMPLETED" &&
+          this.config.batches.includes(repo) &&
+          !batch.manual &&
+          !reservation
+            ? batch
+            : undefined;
         if (
           !idle &&
           !closing &&
+          !retry &&
           ((reservation?.state === "observing" && row?.state === "OPEN") ||
             (batch &&
               (!["hold", "discarded", "superseded"].includes(batch.state) ||
@@ -267,11 +297,16 @@ export class LoopCycle {
           continue;
         }
         const verified = async () => {
-          if (!(await this.workspace(ctx))) return false;
-          const live = await this.api.readTask(repo, board, t.id);
-          if (!current()) return false;
-          for (const k of t.insights) {
-            const insight = await this.api.insight(repo, board, k);
+          if (!current() || board.readOnly) return false;
+          const [ok, live, insights] = await Promise.all([
+            this.workspace(ctx),
+            this.api.readTask(repo, board, t.id),
+            Promise.all(t.insights.map((k) => this.api.insight(repo, board, k))),
+          ]);
+          if (!ok || !current()) return false;
+          for (let i = 0; i < t.insights.length; i++) {
+            const k = t.insights[i];
+            const insight = insights[i];
             if (
               active.has(k)
                 ? insight.state !== "ACTIVE" ||
@@ -302,6 +337,53 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, false));
           continue;
         }
+        // Older workers could supersede an integration before creating
+        // its successor. The planner cannot consume approvals for that job.
+        if (
+          row?.state === "OPEN" &&
+          batch?.state === "superseded" &&
+          batch.pr &&
+          !batch.recovery?.length &&
+          (!t.insights.length || isLive(t))
+        ) {
+          holdReview(
+            t,
+            row,
+            "Falta confirmar el reemplazo de la integración #" + batch.pr + " para este commit.",
+          );
+          continue;
+        }
+        const mustRevise =
+          idle &&
+          row &&
+          idle.items[0].head_sha === row.sha &&
+          (idle.reviewVerdict === "blocked" || idle.scopeRepair);
+        // resumeLoop can release a given head only once. A second timeout
+        // or inconclusive assessment supplies no defect for Stitch to fix.
+        if (
+          idle &&
+          row &&
+          t.state === "COMPLETED" &&
+          !mustRevise &&
+          (!t.insights.length || isLive(t)) &&
+          !row.conflict &&
+          !row.rejected &&
+          row.codexReview !== "FINDINGS" &&
+          row.codexReview !== "CHANGES_REQUESTED" &&
+          row.reviewDecision !== "CHANGES_REQUESTED" &&
+          history.some(
+            (b) =>
+              b.repo === repo &&
+              b.recovery?.some((r) => r.pr === row.num && r.loopHead === row.sha),
+          )
+        ) {
+          holdReview(
+            t,
+            row,
+            "Revisión sin veredicto tras el reintento. Se espera nueva evidencia.",
+          );
+          continue;
+        }
         const remote = subscription && row?.state === "OPEN";
         if ((remote ? reviewed >= reviewSlots.project : direct) || !ctx.claimReview(remote)) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
@@ -327,14 +409,6 @@ export class LoopCycle {
           if (!eligible()) return;
         }
         if (row) this.approved.delete(repo + "/" + row.num + "/" + row.sha);
-        const mustRevise =
-          idle &&
-          row &&
-          (history.some((b) =>
-            b.recovery?.some((r) => r.pr === row.num && r.loopHead === row.sha),
-          ) ||
-            (idle.items[0].head_sha === row.sha &&
-              (idle.reviewVerdict === "blocked" || idle.scopeRepair)));
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
         const result = await this.review.inspect(
           repo,
@@ -344,11 +418,16 @@ export class LoopCycle {
           batch?.reviewVerdict === "blocked" || t.state !== "COMPLETED",
           eligible,
           verified,
-          mustRevise
-            ? "El intento anterior quedó bloqueado. Corregí la causa en el PR original con una alternativa segura y pruebas."
-            : undefined,
-          row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
-          signal,
+          {
+            recovery: mustRevise
+              ? "El intento anterior quedó bloqueado. Corregí la causa en el PR original con una alternativa segura y pruebas."
+              : undefined,
+            priorRegression:
+              row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
+            claimRefresh,
+            retryBase: retry?.base_sha,
+            signal,
+          },
         );
         if (!eligible()) {
           if (signal?.aborted) {
@@ -357,6 +436,8 @@ export class LoopCycle {
           }
           return;
         }
+        if (result.action === "merged" || (result.action === "handoff" && pending.has(t.id)))
+          refreshAvailable = false;
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         pending.delete(t.id);
@@ -381,7 +462,7 @@ export class LoopCycle {
         if (result.action === "repair") {
           // inspect already metered this verdict. A repair message to
           // Stitch does not require a second direct model request.
-          if (!(await verified()) || !eligible()) {
+          if ((!result.verified && !(await verified())) || !eligible()) {
             waiting(t, syncing);
             continue;
           }
@@ -519,22 +600,26 @@ export class LoopCycle {
 
   private async finish(ctx: Context, t: LoopTask, integrated: boolean) {
     const { repo, board, current } = ctx;
-    if (!(await this.workspace(ctx))) return syncing;
-    const remote = await this.api.readTask(repo, board, t.id);
-    if (!current() || !sameTaskSnapshot(remote, t) || !terminal.has(remote.state)) return syncing;
-    if (
-      t.insights.some((key) =>
-        board.tasks.some(
-          (other) => other.id !== t.id && other.insights.includes(key) && !other.remoteArchived,
-        ),
-      )
-    )
-      return "Sugerencia compartida por varias tareas.";
+    if (!current() || board.readOnly) return syncing;
+    const shared = t.insights.some((key) =>
+      board.tasks.some(
+        (other) => other.id !== t.id && other.insights.includes(key) && !other.remoteArchived,
+      ),
+    );
+    const activeKeys = shared
+      ? []
+      : t.insights.filter((key) => board.activeInsights?.some((i) => i.id === key));
+    const [ok, remote, initialEtags] = await Promise.all([
+      this.workspace(ctx),
+      this.api.readTask(repo, board, t.id),
+      Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key))),
+    ]);
+    if (!ok || !current() || !sameTaskSnapshot(remote, t) || !terminal.has(remote.state))
+      return syncing;
+    if (shared) return "Sugerencia compartida por varias tareas.";
+    let etags = initialEtags;
     if (!integrated && !remote.remoteArchived && current()) {
-      for (const key of t.insights) {
-        if (!board.activeInsights?.some((i) => i.id === key)) continue;
-        if (!(await this.activeInsightEtag(ctx, key)) || !current()) return syncing;
-      }
+      if (etags.some((etag) => !etag) || !current()) return syncing;
       const result = await this.effects.once(
         repo,
         "archive",
@@ -543,11 +628,12 @@ export class LoopCycle {
         () => this.api.archiveTask(repo, board, t.id),
       );
       if (result.state !== "sent") return unknown;
+      etags = await Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key)));
     }
     // Never resolve a shared issue based on one of several owners.
-    for (const key of t.insights) {
-      if (!board.activeInsights?.some((i) => i.id === key)) continue;
-      const etag = await this.activeInsightEtag(ctx, key);
+    for (let i = 0; i < activeKeys.length; i++) {
+      const key = activeKeys[i];
+      const etag = etags[i];
       if (!current() || !etag) return syncing;
       const receipt = await this.effects.once(
         repo,

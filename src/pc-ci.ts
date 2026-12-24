@@ -4,7 +4,9 @@ import { fullName } from "./queue";
 import type { Batch } from "./worker";
 
 export const pcWait = "GitHub no inició los checks. Esperando verificación de cupo desde la PC.";
-export type PCRequest = { run: number; attempt: number; checkIds: number[] };
+type Refusal = { run: number; attempt: number; checkIds: number[] };
+export type NativeFlow = Refusal & { workflow: string; jobs: string[] };
+export type PCRequest = Refusal & { custom?: NativeFlow[] };
 export function waitingOnPC(b: Batch): b is Batch & { pc: PCRequest; pr: number; head: string } {
   return (
     (b.state === "hold" || b.state === "waiting") &&
@@ -25,6 +27,7 @@ export async function unstarted(
   sha: string,
   run: any,
   required: readonly string[] = checks[repo],
+  payload?: { jobs?: any[]; total_count?: number },
 ): Promise<PCRequest | undefined> {
   if (
     run?.status !== "completed" ||
@@ -38,9 +41,20 @@ export async function unstarted(
     run.head_repository.full_name !== fullName(repo)
   )
     return;
-  const { jobs, total_count } = await api(
-    "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-  );
+  const result =
+    payload !== undefined
+      ? (payload ?? {})
+      : await api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100");
+  return refusedJobs(result, repo, sha, run, required);
+}
+
+export function refusedJobs(
+  { jobs, total_count }: { jobs?: any[]; total_count?: number },
+  repo: string,
+  sha: string,
+  run: { id: number; run_attempt: number },
+  required: readonly string[],
+) {
   if (
     !Array.isArray(jobs) ||
     jobs.length !== total_count ||
