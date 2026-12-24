@@ -22,6 +22,7 @@ import { Metrics } from "./metrics";
 import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
 import { fromGitHub } from "./review-patch";
+import { remoteReviewTimeout } from "./review-report";
 import type { Batch } from "./worker";
 
 const repo = "sample-app",
@@ -1357,6 +1358,107 @@ test("an interrupted machine assessment returns to the routine, while active and
   }
 });
 
+function reviewBatch(state: string): Batch {
+  return {
+    repo,
+    id: "prior",
+    state,
+    started: 1,
+    base_sha: base,
+    attempt: 1,
+    items: [{ pr: 8, head_sha: head, paths: ["src/calc.ts"], lines: 2 }],
+  };
+}
+
+test("a second timeout on a resumed head cannot manufacture a repair or another review", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  s.cycle.currentHold = () => true;
+  s.cycle.resume = () => {
+    s.events.push("resume");
+    return true;
+  };
+  s.history.push(
+    {
+      ...reviewBatch("waiting"),
+      id: "second",
+      message: remoteReviewTimeout,
+      recovery: [{ pr: 8, sha: head, status: "waiting", reason: remoteReviewTimeout }],
+    },
+    {
+      ...reviewBatch("superseded"),
+      recovery: [{ pr: 8, sha: head, loopHead: head, status: "skipped", reason: "resumed" }],
+    },
+  );
+  await s.loops.tick();
+  s.sign("verified");
+  const next = s.boot();
+  await next.tick();
+  expect(s.events).toEqual([]);
+  expect(next.allowsReview(repo, 8, head, base)).toBeFalse();
+  expect(next.pendingReview(repo, 8, head)).toMatchObject({
+    reason: expect.stringContaining("veredicto"),
+  });
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','FINDINGS')");
+  await s.boot().tick();
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.messages).toHaveLength(1);
+  s.pr.head.sha = "f".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.events.filter((event) => event.endsWith("/fire"))).toHaveLength(2);
+  expect(s.body()).toMatchObject({ head_sha: s.pr.head.sha });
+});
+
+test("a queued CI retry can regain exact admission on restart without repeating its review", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  expect(s.loops.allowsReview(repo, 8, head, base)).toBeTrue();
+  s.history.push({ ...reviewBatch("retryQueued"), pr: 9, reviewVerdict: "ok" });
+  const next = s.boot();
+  await next.tick();
+  expect(next.allowsReview(repo, 8, head, base)).toBeTrue();
+  s.pr.base.sha = "c".repeat(40);
+  const changed = s.boot();
+  await changed.tick();
+  expect(changed.allowsReview(repo, 8, head, s.pr.base.sha)).toBeFalse();
+  expect(s.events).toHaveLength(1);
+});
+
+test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
+  for (const verdict of ["repair", "obsolete"] as const) {
+    const s = reviewFixture(verdict);
+    s.cycle.batches = [repo];
+    s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    await s.loops.tick();
+    s.sign("verified");
+    await s.boot().tick();
+    expect(s.pr.state).toBe("open");
+    expect(s.messages).toEqual([]);
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+  }
+});
+
+test("a superseded integration without a replacement cannot churn reviews on every new base", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  s.history.push({ ...reviewBatch("superseded"), pr: 9, reviewVerdict: "ok" });
+  for (const c of ["c", "d", "e"]) {
+    s.pr.base.sha = c.repeat(40);
+    const next = s.boot();
+    await next.tick();
+    expect(next.allowsReview(repo, 8, head, s.pr.base.sha)).toBeFalse();
+  }
+  expect(s.events).toHaveLength(1);
+});
+
 test("protected revisions can only request a narrower change on matching evidence, once", async () => {
   for (const matched of [true, false]) {
     const s = reviewFixture("repair");
@@ -1416,7 +1518,7 @@ test("an inspection cannot be approved by a routine, even with zero API credit",
 function parallelFixture(count: number) {
   const s = reviewFixture();
   s.cycle.batches = [repo];
-  const sessions = new Map<number, { id: string; branch: string }>();
+  const sessions = new Map<number, { id: string; branch: string; base_sha: string }>();
   const replies = new Map<number, string>();
   const fired: number[] = [];
   const inspected: number[] = [];
@@ -1449,7 +1551,7 @@ function parallelFixture(count: number) {
     if (path === "commits/" + commit)
       return {
         sha: commit,
-        parents: [{ sha: base }],
+        parents: [{ sha: session!.base_sha }],
         files: [],
         stats: { total: 0 },
         commit: {
@@ -1493,6 +1595,68 @@ test("parallel routine reviews survive a restart and finish out of order while a
   expect(s.fired).toEqual([8, 9, 10, 11, 12, 13]);
   expect(s.events).toEqual(["fix task-10"]);
   expect(loop.capacity().credit.used).toBe(0);
+});
+
+test("only one unchanged approval is refreshed per turn while sequential integrations move develop", async () => {
+  const s = parallelFixture(4);
+  await s.loops.tick();
+  for (const pr of s.fired)
+    s.replies.set(pr, JSON.stringify({ verdict: "approve", path: "", reason: "Conforme." }));
+  await s.loops.tick();
+  expect(s.fired).toEqual([8, 9, 10, 11]);
+  for (const [index, n] of [8, 9, 10].entries()) {
+    s.board.tasks = s.board.tasks.filter((t) => t.pr !== n);
+    s.db.run("UPDATE metrics SET data=json_set(data,'$.state','MERGED') WHERE num=?", [n]);
+    s.pr.base.sha = ["c", "d", "e"][index].repeat(40);
+    const next = s.boot();
+    await next.tick();
+    expect(s.fired).toHaveLength(5 + index);
+    expect(next.allowsReview(repo, n + 1, head, s.pr.base.sha)).toBeFalse();
+    await next.tick();
+    expect(next.allowsReview(repo, n + 1, head, s.pr.base.sha)).toBeTrue();
+  }
+  expect(s.fired).toEqual([8, 9, 10, 11, 9, 10, 11]);
+});
+
+test("a delayed base refresh across polls and restarts leaves slots for new work", async () => {
+  const s = parallelFixture(3);
+  const approval = JSON.stringify({ verdict: "approve", path: "", reason: "Conforme." });
+  await s.loops.tick();
+  for (const n of s.fired) s.replies.set(n, approval);
+  await s.loops.tick();
+  s.pr.base.sha = "c".repeat(40);
+  s.replies.clear();
+  await s.boot().tick();
+  const pending = s.fired.at(-1)!;
+  expect(s.fired).toHaveLength(4);
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.fired).toHaveLength(4);
+  const changed = s.board.tasks.find((t) => t.pr !== pending)!;
+  changed.title = "A different requirement";
+  await s.boot().tick();
+  expect(s.fired.slice(3)).toEqual([pending, changed.pr!]);
+  s.db.run("UPDATE loop_effects SET created=created-310000 WHERE kind='routine-review'");
+  await s.boot().tick();
+  expect(s.fired).toHaveLength(6);
+});
+
+test("an active batch postpones base-only refreshes but not material findings", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  s.history.push({
+    ...reviewBatch("checking"),
+    items: [{ pr: 9, head_sha: head, paths: ["other.ts"] }],
+  });
+  s.pr.base.sha = "d".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(1);
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','FINDINGS')");
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
 });
 
 test("a correlated empty result never earns approval or a second fire and frees a slot", async () => {

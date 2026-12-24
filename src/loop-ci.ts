@@ -55,7 +55,8 @@ export async function loopCI(
   if (
     fallback &&
     branch.startsWith("stitch/") &&
-    catalog.workflows.some((flow: { path: string }) => flow.path === managedWorkflow)
+    (catalog.workflows.some((flow: { path: string }) => flow.path === managedWorkflow) ||
+      runs.workflow_runs.some((run: any) => run.head_repository?.private === true))
   ) {
     const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
