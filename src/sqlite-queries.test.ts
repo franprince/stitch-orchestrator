@@ -1994,9 +1994,23 @@ test("listForPRs filters by repo and items without adding batch_prs table or tri
   ]);
   expect(worker.listForPRs("nihongo-renshuu", [16]).map((b) => b.id)).toEqual(["malformed-elem"]);
 
-  // Chunked lookup (>500 PRs) preserves descending rowid order and deduplicates batches.
+  // Chunked lookup (>500 PRs) preserves descending rowid order and deduplicates batches across chunks.
+  const crossChunk: Batch = {
+    id: "cross-chunk",
+    repo: "nihongo-renshuu",
+    base_sha: "a".repeat(40),
+    items: [
+      { pr: 11, head_sha: "f".repeat(40), paths: ["src/a.ts"] },
+      { pr: 525, head_sha: "0".repeat(40), paths: ["src/d.ts"] },
+    ],
+    attempt: 1,
+    started: 4000,
+    state: "hold",
+  };
+  q.db.run("INSERT INTO batches VALUES(?,?)", [crossChunk.id, JSON.stringify(crossChunk)]);
   const manyPRs = Array.from({ length: 550 }, (_, i) => i + 1);
   expect(worker.listForPRs("nihongo-renshuu", manyPRs).map((b) => b.id)).toEqual([
+    "cross-chunk",
     "malformed-elem",
     "direct-3",
     "saved-2",

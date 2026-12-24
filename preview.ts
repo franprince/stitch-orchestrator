@@ -248,6 +248,35 @@ function batch(index: number, first: number, age: number, state: string, count =
       reason: "Revisión individual sobre develop actualizado.",
     }));
   queue.db.run("INSERT INTO batches VALUES(?,?)", [b.id, JSON.stringify(b)]);
+  if (state === "checking" && b.pr) {
+    const integration = {
+      repo,
+      num: b.pr,
+      sha: b.head,
+      title: "Integrar mejoras de vocabulario y repaso",
+      state: "OPEN",
+      updated: new Date(started).toISOString(),
+      base: "develop",
+      draft: false,
+      reviewed: true,
+      modified: false,
+      rejected: false,
+      githubReviewed: false,
+      conflict: false,
+      integrated: false,
+      batchId: b.id,
+      integration: true,
+      canMerge: false,
+      processing: {
+        status: "active",
+        reason: "El worker comprueba el CI y la integración del lote.",
+      },
+    };
+    queue.db.run("INSERT INTO open_integrations VALUES(?,?)", [
+      repo,
+      JSON.stringify([integration]),
+    ]);
+  }
 }
 for (const repo of loopRepos) {
   queue.db.run("INSERT INTO fetched VALUES(?,?)", [repo, new Date(now - 2 * minute).toISOString()]);
@@ -508,7 +537,7 @@ for (const [i, repo] of loopRepos.entries()) {
   const [problem, title, summary] = examples[i];
   const goals = ["Accesibilidad", "Rendimiento", "Calidad del código"].map((title, n) => {
     const blocked = (i === 0 && n === 1) || (i === 1 && n === 1);
-    const health = n === 2 ? 3 : i === 2 && n === 1 ? -1 : 1;
+    const health = n === 2 || (n === 1 && i >= 3) ? 3 : i === 2 && n === 1 ? -1 : 1;
     return {
       id: String(n),
       title: i === 0 && n === 1 ? "Práctica de lectura" : title,
@@ -516,14 +545,14 @@ for (const [i, repo] of loopRepos.entries()) {
       ...(blocked && { blocked: true }),
       progress: blocked
         ? "Stitch solicita información."
-        : n === 2
+        : health === 3
           ? "Óptimo"
           : i === 2 && n === 1
             ? "Stitch está analizando el objetivo."
             : "Evaluando sugerencias.",
       progressTone: blocked
         ? ("blocked" as const)
-        : n === 2
+        : health === 3
           ? ("healthy" as const)
           : ("info" as const),
     };
@@ -575,7 +604,8 @@ for (const [i, repo] of loopRepos.entries()) {
       goals: [String(n)],
       insights: [],
       updated: now - (i + n + 1) * day,
-      state: i === 2 && n === 0 ? "FAILED" : "COMPLETED",
+      state:
+        i === 2 && n === 0 ? "FAILED" : (i === 3 || i === 5) && n === 0 ? "ACTIVE" : "COMPLETED",
       // Include a delivered solution and another goal with a conflicting PR.
       pr: i === 1 && n === 0 ? 316 : i === 2 && n === 1 ? 264 : 200 + i + n,
       title: i === 1 && n === 0 ? title : titles[i][n],
