@@ -13,7 +13,8 @@ from urllib.parse import urlencode
 
 import native
 import production
-from enroll import OWNER, SETUP, TEMPLATE, VERIFY, WORKFLOW, reconcile
+import postmerge
+from enroll import OWNER, SETUP, VERIFY, WORKFLOW, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
 LABEL = "stitch-ci-pc"
@@ -252,10 +253,7 @@ def decide(q, get):
         candidate = get(path + q["head"])
         content = base64.b64decode(candidate["content"])
         # Keep the initial template and Bookmark rollout eligible.
-        if content != TEMPLATE and hashlib.sha256(content).hexdigest() not in {
-            "319b9e38ceb72d83d2ddf37ccd26eabe5ce76e17ce9294a09b03d506b7e0b0a0",
-            "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
-        }:
+        if hashlib.sha256(content).hexdigest() not in postmerge.MANAGED:
             return
         if q.get("setup"):
             if original["actor"]["login"] != OWNER:
@@ -364,8 +362,30 @@ def production_step(q):
                               lambda request, head, run: queue(completion=(request["merge"], head, run)))
 
 
+def postmerge_step(schedule):
+    now = time.monotonic()
+    due = [(repo, branch) for repo in sorted(NATIVE - {postmerge.SEPARATE})
+           for branch in postmerge.BRANCHES if schedule.get((repo, branch), 0) <= now]
+    if not due:
+        return False
+    key = min(due, key=lambda pair: schedule.get(pair, 0))
+    repo, branch = key
+    schedule[key] = now + 900
+    try:
+        result = postmerge.reconcile(repo, branch, HOME, api, active, BILLING, run_vm)
+        if result:
+            print("Post-merge CI", repo, branch, result, flush=True)
+            if result in ("hosted", "submitted", "waiting", "vm"):
+                schedule[key] = time.monotonic() + 8
+                return True
+    except Exception as exc:
+        print("Post-merge deferred", repo, branch, type(exc).__name__, flush=True)
+    return bool(due[1:])
+
+
 def main():
     next_check = {}
+    merged = {}
     while True:
         delay = 60
         try:
@@ -413,6 +433,9 @@ def main():
                             print("Managed CI", repo, status, flush=True)
                     except Exception as exc:
                         print("Enrollment deferred", repo, type(exc).__name__, flush=True)
+            # One tip per cycle, even with a sustained stream of PR work.
+            if postmerge_step(merged):
+                delay = min(delay, 12)
         except Exception as exc:
             print("Queue unavailable", type(exc).__name__, flush=True)
         time.sleep(delay)
