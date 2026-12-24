@@ -66,7 +66,7 @@ def eligible_tree(tree, get, base):
     )
 
 
-def proposal(pr, repo, base, head):
+def proposal(pr, repo, base, head, branch=SETUP, count=1):
     return (
         pr["state"] == "open"
         and not pr["draft"]
@@ -74,8 +74,8 @@ def proposal(pr, repo, base, head):
         and not pr["auto_merge"]
         and pr["user"]["login"] == OWNER
         and pr["mergeable"] is True
-        and pr["commits"] == pr["changed_files"] == 1
-        and pr["head"]["ref"] == SETUP
+        and pr["commits"] == 1 and pr["changed_files"] == count
+        and pr["head"]["ref"] == branch
         and pr["head"]["sha"] == head
         and pr["base"]["ref"] == "develop"
         and pr["base"]["sha"] == base
