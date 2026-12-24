@@ -26,6 +26,16 @@ import { initFeedbackTable } from "./stitch";
 import { type Batch, newerBatchLookup, type RetryCIContext, Worker } from "./worker";
 
 const repos = ["nihongo-renshuu", "asaichi-coffee", "spoty-stats", "brave-video-downloader"];
+const workerInternal = {
+  hasNewerBatchForPRs: "hasNewerBatchForPRs",
+  resumeReviewed: "resumeReviewed",
+  schedule: "schedule",
+  reconcileHolds: "reconcileHolds",
+} as const;
+const panelInternal = {
+  loadState: "loadState",
+  reviewRows: "reviewRows",
+} as const;
 
 function explain(db: Queue["db"], sql: string, ...params: any[]) {
   return db
@@ -1419,13 +1429,15 @@ test("newerBatchLookup and canRetryCI(b, ctx) match live SQLite queries across e
     };
 
     for (const b of history) {
-      expect(hasNewerBatch(b)).toBe(worker["hasNewerBatchForPRs"](b));
+      expect(hasNewerBatch(b)).toBe(worker[workerInternal.hasNewerBatchForPRs](b));
       expect(worker.canRetryCI(b, ctx)).toBe(worker.canRetryCI(b));
     }
 
     // Batch not present in history must return false, matching SQLite rowid > NULL.
     const unknownBatch = makeRetryable("not-in-db", "nihongo-renshuu", [10]);
-    expect(hasNewerBatch(unknownBatch)).toBe(worker["hasNewerBatchForPRs"](unknownBatch));
+    expect(hasNewerBatch(unknownBatch)).toBe(
+      worker[workerInternal.hasNewerBatchForPRs](unknownBatch),
+    );
     expect(hasNewerBatch(unknownBatch)).toBe(false);
 
     if (!opts.paused && !opts.stopScope) {
@@ -1550,7 +1562,7 @@ test("Dashboard.loadState() keeps SQLite query count and JSON.parse count consta
     }
 
     // Verify retryHead on every batch in loadState() matches uncached Worker.canRetryCI().
-    const state = panel["loadState"]();
+    const state = panel[panelInternal.loadState]();
     const byId = new Map(worker.all().map((b) => [b.id, b]));
     let retryableCount = 0;
     for (const item of state.batches) {
@@ -1643,9 +1655,9 @@ test("projectCIWait, resumeReviewed, and schedule precompute newer-batch checks 
 
     const history = worker.all();
     const hasNewerBatch = newerBatchLookup(history);
-    const origHasNewer = worker["hasNewerBatchForPRs"].bind(worker);
+    const origHasNewer = worker[workerInternal.hasNewerBatchForPRs].bind(worker);
     let liveCalls = 0;
-    worker["hasNewerBatchForPRs"] = (...args) => {
+    worker[workerInternal.hasNewerBatchForPRs] = (...args) => {
       liveCalls++;
       return origHasNewer(...args);
     };
@@ -1695,19 +1707,19 @@ test("projectCIWait, resumeReviewed, and schedule precompute newer-batch checks 
     );
 
     const origListForRepos = worker.listForRepos.bind(worker);
-    const origHasNewer = worker["hasNewerBatchForPRs"].bind(worker);
+    const origHasNewer = worker[workerInternal.hasNewerBatchForPRs].bind(worker);
     let listCalls = 0;
     let liveHasNewerCalls = 0;
     worker.listForRepos = (...args) => {
       listCalls++;
       return origListForRepos(...args);
     };
-    worker["hasNewerBatchForPRs"] = (...args) => {
+    worker[workerInternal.hasNewerBatchForPRs] = (...args) => {
       liveHasNewerCalls++;
       return origHasNewer(...args);
     };
 
-    await worker["resumeReviewed"](enabledRepos);
+    await worker[workerInternal.resumeReviewed](enabledRepos);
     expect(listCalls).toBe(0);
     expect(liveHasNewerCalls).toBe(0);
 
@@ -1732,7 +1744,7 @@ test("projectCIWait, resumeReviewed, and schedule precompute newer-batch checks 
       );
     }
 
-    await worker["resumeReviewed"](enabledRepos);
+    await worker[workerInternal.resumeReviewed](enabledRepos);
     expect(listCalls).toBe(1);
     expect(liveHasNewerCalls).toBe(0);
     q.db.close();
@@ -1775,19 +1787,19 @@ test("projectCIWait, resumeReviewed, and schedule precompute newer-batch checks 
     );
 
     const origListForRepos = worker.listForRepos.bind(worker);
-    const origHasNewer = worker["hasNewerBatchForPRs"].bind(worker);
+    const origHasNewer = worker[workerInternal.hasNewerBatchForPRs].bind(worker);
     let listCalls = 0;
     let liveHasNewerCalls = 0;
     worker.listForRepos = (...args) => {
       listCalls++;
       return origListForRepos(...args);
     };
-    worker["hasNewerBatchForPRs"] = (...args) => {
+    worker[workerInternal.hasNewerBatchForPRs] = (...args) => {
       liveHasNewerCalls++;
       return origHasNewer(...args);
     };
 
-    await worker["schedule"](enabledRepos, enabledRepos);
+    await worker[workerInternal.schedule](enabledRepos, enabledRepos);
     expect(listCalls).toBe(0);
     expect(liveHasNewerCalls).toBe(0);
 
@@ -1811,7 +1823,7 @@ test("projectCIWait, resumeReviewed, and schedule precompute newer-batch checks 
       );
     }
 
-    await worker["schedule"](enabledRepos, enabledRepos);
+    await worker[workerInternal.schedule](enabledRepos, enabledRepos);
     expect(listCalls).toBe(1);
     expect(liveHasNewerCalls).toBe(0);
     q.db.close();
@@ -2268,7 +2280,7 @@ test("loopTargets matches reviewRows-derived output across open, draft, conflict
             : !r.conflict) &&
           r.scope?.status === "ok",
       );
-    const rows = panel["reviewRows"](worker.listForRepos([targetRepo]), open);
+    const rows = panel[panelInternal.reviewRows](worker.listForRepos([targetRepo]), open);
     return rows
       .filter((r) => !r.integrated)
       .map((r) => ({
@@ -2376,7 +2388,7 @@ test("reconcileHolds invokes loopTargets at most once per repository across mult
     return [];
   };
 
-  await worker["reconcileHolds"]([repoA, repoB]);
+  await worker[workerInternal.reconcileHolds]([repoA, repoB]);
 
   // 3 batches * 2 recovery rows = 6 lookups per repo, hoisted to exactly 1 loopTargets call per repo.
   expect(callsByRepo.get(repoA)).toBe(1);

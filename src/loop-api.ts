@@ -4,6 +4,7 @@ import { fullName } from "./queue";
 import { stitchHeaders } from "./stitch";
 
 export const ownRepo = "stitch-orchestrator";
+export type GoalProgressTone = "healthy" | "info" | "blocked" | "error";
 export type Goal = {
   id: string;
   title: string;
@@ -12,6 +13,7 @@ export type Goal = {
   states?: string[];
   updated?: string;
   progress?: string;
+  progressTone?: GoalProgressTone;
 };
 const runningGoal = (g: Goal) => !!g.states?.length;
 export const accepting = (g: Goal) => g.health !== 3 && !g.blocked && !runningGoal(g);
