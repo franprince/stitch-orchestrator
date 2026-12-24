@@ -29,7 +29,7 @@ export function batchInstructions(project: string) {
 
 export function loopInstructions(project: string) {
   const repository = fullName(project === "stitch-orchestrator" ? project : projectName(project));
-  return ["loop-selection-routine.md", "loop-review-routine.md"]
+  return ["dependency-routine.md", "loop-selection-routine.md", "loop-review-routine.md"]
     .map((file) =>
       readFileSync(new URL(file, import.meta.url), "utf8")
         .trim()
@@ -40,7 +40,7 @@ export function loopInstructions(project: string) {
 export function sharedInstructions(project: string) {
   return [
     loopInstructions(project),
-    'Solo si mode NO es "loop-review" ni "loop-select", seguí únicamente las instrucciones originales que siguen.',
+    'Solo si mode NO es "loop-review", "loop-select", "dependency-ci" ni "dependency-review", seguí únicamente las instrucciones originales que siguen.',
     batchInstructions(project),
   ].join("\n\n");
 }

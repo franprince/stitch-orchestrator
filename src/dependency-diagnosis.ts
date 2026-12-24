@@ -16,7 +16,7 @@ export const failureKey = (x: Dependency, patch: string, jobs: FailedJob[]) =>
 export function diagnostics(log: string, files: DependencyFile[]) {
   const text = Bun.stripANSI(log);
   const transient =
-    /ECONNRESET|ETIMEDOUT|EAI_AGAIN|temporary failure|network (?:error|timeout)|rate limit exceeded|service unavailable|failed to fetch|could not resolve host|job was not started/i.test(
+    /ECONNRESET|ETIMEDOUT|EAI_AGAIN|temporary failure|network (?:error|timeout)|ECONNREFUSED|ENETUNREACH|socket hang up|bad gateway|gateway timeout|(?:HTTP(?:\/\d(?:\.\d)?)?|status(?: code)?)[: ]+(?:429|502|503|504)\b|rate limit exceeded|service unavailable|failed to fetch|could not resolve host|job was not started/i.test(
       text,
     );
   const outdated =
@@ -210,5 +210,28 @@ export async function diagnosis(
     canClose: canClose && !uncertain && !fix && !regenerate && jobs.length === 1,
   };
   if (sensitivePatch(JSON.stringify(context))) throw Error("Sensitive diagnostic");
-  return { context, fix, proof: fingerprint(context, fix) };
+  // Job IDs, timestamps and runner order change on a rerun. Bind the review
+  // decision to what failed, while retaining the exact attempt for every write.
+  const signals = findings
+    .map(({ job: _, ...finding }, i) => {
+      const { workflow, name, steps } = jobs[i];
+      return fingerprint(workflow, name, steps.map((s) => s.name).sort(), finding);
+    })
+    .sort();
+  const transient = findings.every(
+    (f) =>
+      f.transient &&
+      !f.outdated &&
+      !f.dependencyConflict &&
+      !f.incompatible.length &&
+      !f.conflicts.length &&
+      !f.testFailure,
+  );
+  return {
+    context,
+    fix,
+    proof: fingerprint(context, fix),
+    signature: fingerprint(signals, context.fix, context.canClose, fix),
+    transient,
+  };
 }

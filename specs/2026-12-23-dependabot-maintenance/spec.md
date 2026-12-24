@@ -19,3 +19,7 @@ The first live review found a Bun update dropping glibc and musl metadata on unc
 Fran authorized subscription-based diagnosis, repair or closure and checked integration without manual approval. A failed job must actually have run against the reviewed PR, branch, base, head and current attempt. A billing refusal stays on the private runner path. Bind each diagnosis to the screened change and failed checks. Never forward raw job logs, write arbitrary model text, weaken CI, retry an ambiguous write or use an API-key model.
 
 Codex may select a constrained package correction supported by the failing build, request manifest regeneration, or reject a proven incompatible update. The worker must recheck evidence and branch identity before acting, screen and review a changed diff, and require fresh successful CI before merge. A missing or inconclusive signal cannot authorize destructive action.
+
+## Recovering inconclusive CI failures
+
+Retry verified transient CI failures automatically with bounded backoff. When Codex cannot decide, use one independent, repository-scoped Claude routine. Retain subscription and quota boundaries. Equivalent attempts and restarts must never repeat a review. Require current evidence, the existing narrow action policy and fresh CI throughout. Exhausted or unverifiable work must release the queue and must never count as a successful check.
