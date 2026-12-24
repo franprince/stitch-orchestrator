@@ -52,6 +52,7 @@ import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import { ConflictModels } from "./conflict-model";
+import { dependencyCI } from "./dependency-ci";
 import { type EligibilityStatus, numericExample, sensitivePatch } from "./eligibility";
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
@@ -77,7 +78,15 @@ import {
   reviewMode,
   reviewPR,
 } from "./primary-review";
-import { collect, fullName as name, type Pull, type Queue, type Repo, targets } from "./queue";
+import {
+  builtins,
+  collect,
+  fullName as name,
+  type Pull,
+  type Queue,
+  type Repo,
+  targets,
+} from "./queue";
 import { quota, ReviewControls } from "./quota";
 import type { BatchReason } from "./reasons";
 import { type TestProof, verifyTest } from "./recovery";
@@ -3258,6 +3267,29 @@ export class Worker {
       verdict = gate.state;
       ciDetail = gate.detail;
     }
+    // Additional registered batch projects can have several native PR workflows.
+    // Keep the ordinary batch gate and also verify every member of a PC retry.
+    if (
+      p.base.repo?.private === true &&
+      !Object.hasOwn(builtins, b.repo) &&
+      !this.needsFix(b, inputs.failures) &&
+      (b.pc?.custom || verdict === "failed") &&
+      b.pr &&
+      b.head
+    ) {
+      const gate = await dependencyCI(
+        api,
+        { repo: b.repo, pr: b.pr, branch: p.head.ref, head: b.head, base: b.base_sha },
+        b.pc,
+      );
+      if (gate.state === "waiting" && gate.pc?.custom) {
+        if (await this.holdIfChangesRequested(b, api, b.pr)) return;
+        b.pc = gate.pc;
+        return this.save(b, "hold", pcWait);
+      }
+      if (gate.state === "blocked" || gate.state === "waiting") verdict = "blocked";
+      else if (gate.state === "failed") verdict = "failed";
+    }
     if (verdict === "blocked")
       return this.save(
         b,
@@ -3270,6 +3302,7 @@ export class Worker {
       );
     if (
       p.base.repo?.private === true &&
+      Object.hasOwn(builtins, b.repo) &&
       !this.needsFix(b, inputs.failures) &&
       (verdict === "failed" ||
         (!verdict && b.repo === "nihongo-renshuu") ||
