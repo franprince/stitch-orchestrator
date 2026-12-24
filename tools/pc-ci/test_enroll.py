@@ -1,5 +1,6 @@
 import base64
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -155,6 +156,38 @@ class Managed(unittest.TestCase):
         file["content"] = base64.b64encode(b"on: [push]")
         self.assertEqual(self.reconcile(), "pending")
         self.assertEqual(len(self.writes), 3)
+
+    def test_template_installs_only_missing_native_build_tools(self):
+        source = enroll.TEMPLATE.decode().split("      - name: Install native test dependencies\n")[1]
+        script = source.split("        run: |\n")[1].split("      - name: Run project checks")[0]
+        root = pathlib.Path(self.home.name)
+
+        def packages(*files):
+            with tempfile.TemporaryDirectory(dir=root) as project:
+                for name in files:
+                    (pathlib.Path(project) / name).touch()
+                # No system programs on PATH. Capture package requests without
+                # touching the host, contacting a registry or using real sudo.
+                result = subprocess.run(
+                    ["/bin/bash", "--noprofile", "--norc", "-c",
+                     'PATH="$TOOLS"\nsudo() { printf "%s\\n" "$*"; }\n' + script],
+                    env={"PATH": "/usr/bin:/bin", "TOOLS": str(root)},
+                    cwd=project,
+                    timeout=5,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return result.stdout
+
+        self.assertEqual(packages("Cargo.lock"), "")
+        self.assertEqual(packages("package.json"), "")
+        self.assertTrue(packages("go.mod").endswith("golang-go build-essential\n"))
+        self.assertTrue(packages("Cargo.toml", "Cargo.lock").endswith("cargo rustc build-essential\n"))
+        self.assertTrue(packages("Makefile").endswith(" build-essential\n"))
+        for tool in ("cc", "make", "go", "rustc", "cargo"):
+            (root / tool).touch(mode=0o700)
+        self.assertNotIn("apt-get", packages("Makefile", "Cargo.toml", "Cargo.lock", "go.mod"))
 
     def test_reject_stale_or_skipped_setup(self):
         self.reconcile()

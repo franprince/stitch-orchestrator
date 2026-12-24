@@ -8,8 +8,9 @@ export const managedJobs = ["Stitch verify"];
 // Pin the reviewed file distributed with the dispatcher. A matching name
 // alone is insufficient to admit a new project or a self-hosted execution.
 const managedHashes = new Set([
+  "202d396e8e7edef227e66b3fa0aa6b0d3975aef9876d38f234a9872ee4e42f19",
   "319b9e38ceb72d83d2ddf37ccd26eabe5ce76e17ce9294a09b03d506b7e0b0a0",
-  // Bookmark #98 uses single quotes on the three version strings.
+  // Bookmark #98 predates native toolchain setup and uses single quotes.
   "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
 ]);
 export async function trustedCI(api: API, base: string, head: string) {

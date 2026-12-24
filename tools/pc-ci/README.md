@@ -14,6 +14,8 @@ La PC guarda una reserva en `enrollment/PROYECTO.json` antes de crear la rama y 
 
 El respaldo privado funciona con la plantilla verificada de Bookmark Save y las nuevas instalaciones. Admite la instalación, PRs de Dependabot y ramas `stitch/` de Loops aprobadas. El worker y la PC comprueban la plantilla en la base y la punta para los PRs posteriores. Un CI propio conserva sus reglas y necesita su propia integración con el runner. Cambiar la plantilla requiere actualizar las versiones admitidas en `src/managed-ci.ts` y `agent.py` y comprobar las instalaciones existentes.
 
+La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cuando el repositorio los necesita. Instala las herramientas que falten dentro del runner descartable. Si un proyecto requiere otra versión o bibliotecas adicionales, la instalación queda pendiente hasta que pase su CI.
+
 ## Releases de Asaichi Coffee
 
 Para `asaichi-coffee` habilitado en `RELEASE_REPOS`, el worker puede ofrecer a la PC el último candidato verificado de `release/*` a `main`. La PC comprueba la rama, el PR abierto, los tres commits y el workflow de la punta contra el de `develop`. Antes de agregar la etiqueta comprueba la anotación de facturación de cada job fallido. Una respuesta perdida conserva la reserva por ejecución e intento.

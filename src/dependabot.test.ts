@@ -1050,7 +1050,12 @@ async function imported(repo: string) {
     new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url),
   ).text();
   if (repo === "bookmark-save")
-    f.hooks.workflow = f.hooks.workflow.replace(/(version: )"([\d.]+)"/g, "$1'$2'");
+    f.hooks.workflow = f.hooks.workflow
+      .replace(
+        / {6}- name: Install native test dependencies[\s\S]*?(?= {6}- name: Run project checks)/,
+        "",
+      )
+      .replace(/(version: )"([\d.]+)"/g, "$1'$2'");
   const j = f.jobs[0];
   j.name = managedJobs[0];
   j.runner_id = 0;
