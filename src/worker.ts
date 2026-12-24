@@ -52,6 +52,7 @@ import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import { ConflictModels } from "./conflict-model";
+import { dependencyCI } from "./dependency-ci";
 import { type EligibilityStatus, numericExample, sensitivePatch } from "./eligibility";
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
@@ -77,7 +78,15 @@ import {
   reviewMode,
   reviewPR,
 } from "./primary-review";
-import { collect, fullName as name, type Pull, type Queue, type Repo, targets } from "./queue";
+import {
+  builtins,
+  collect,
+  fullName as name,
+  type Pull,
+  type Queue,
+  type Repo,
+  targets,
+} from "./queue";
 import { quota, ReviewControls } from "./quota";
 import type { BatchReason } from "./reasons";
 import { type TestProof, verifyTest } from "./recovery";
@@ -2346,7 +2355,11 @@ export class Worker {
     await this.useOriginal(b, api, c);
   }
 
-  async launch({ astraBatch, resumeRepair, automaticReview, ...plan }: Plan, failedPR?: number) {
+  async launch(
+    { astraBatch, resumeRepair, automaticReview, ...plan }: Plan,
+    failed?: number | Batch,
+  ) {
+    const failedPR = typeof failed === "number" ? failed : failed?.pr;
     if (this.controls.stopped(plan.repo)) return;
     if (
       !plan.manual &&
@@ -2501,6 +2514,19 @@ export class Worker {
       .transaction(() => {
         // All launch paths reserve the slot before any external call.
         if (!this.hasSlot(b.repo)) throw Error("Review already claimed");
+        if (typeof failed === "object") {
+          const previous = this.findById(failed.id);
+          if (
+            previous?.state !== "retryQueued" ||
+            previous.repo !== b.repo ||
+            previous.pr !== failedPR ||
+            previous.head !== failed.head ||
+            previous.base_sha !== b.base_sha ||
+            this.hasNewerBatchForPRs(previous)
+          )
+            throw Error("CI retry already claimed");
+          this.save(previous, "superseded");
+        }
         for (const { item, request } of claims) this.claimSource(b, item, request, automaticReview);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.findById(b.recoveredFrom);
@@ -3258,6 +3284,29 @@ export class Worker {
       verdict = gate.state;
       ciDetail = gate.detail;
     }
+    // Additional registered batch projects can have several native PR workflows.
+    // Keep the ordinary batch gate and also verify every member of a PC retry.
+    if (
+      p.base.repo?.private === true &&
+      !Object.hasOwn(builtins, b.repo) &&
+      !this.needsFix(b, inputs.failures) &&
+      (b.pc?.custom || verdict === "failed") &&
+      b.pr &&
+      b.head
+    ) {
+      const gate = await dependencyCI(
+        api,
+        { repo: b.repo, pr: b.pr, branch: p.head.ref, head: b.head, base: b.base_sha },
+        b.pc,
+      );
+      if (gate.state === "waiting" && gate.pc?.custom) {
+        if (await this.holdIfChangesRequested(b, api, b.pr)) return;
+        b.pc = gate.pc;
+        return this.save(b, "hold", pcWait);
+      }
+      if (gate.state === "blocked" || gate.state === "waiting") verdict = "blocked";
+      else if (gate.state === "failed") verdict = "failed";
+    }
     if (verdict === "blocked")
       return this.save(
         b,
@@ -3270,6 +3319,7 @@ export class Worker {
       );
     if (
       p.base.repo?.private === true &&
+      Object.hasOwn(builtins, b.repo) &&
       !this.needsFix(b, inputs.failures) &&
       (verdict === "failed" ||
         (!verdict && b.repo === "nihongo-renshuu") ||
@@ -3381,17 +3431,17 @@ export class Worker {
           code: "missing_opus_routine",
         });
       }
-      if (
-        !allowRetry ||
-        !this.budget(participants).order.includes(b.repo) ||
-        (b.state === "retryQueued" && !this.hasSlot(b.repo))
-      )
-        return this.save(
+      // Admission and scope can expire while waiting for CI. Leave the
+      // original retryable until launch reserves its replacement atomically.
+      if (b.state !== "retryQueued")
+        this.save(
           b,
           "retryQueued",
           "Falló el CI. La corrección con Opus espera el turno del proyecto.",
           { code: "ci_retry_queued" },
         );
+      if (!allowRetry || !this.budget(participants).order.includes(b.repo) || !this.hasSlot(b.repo))
+        return;
       let items = b.items;
       if (b.direct) {
         const source = await inspectSource(api, b.repo, b.pr!, b.head);
@@ -3409,7 +3459,6 @@ export class Worker {
         if (!failure || failure === "waiting") return;
         inputs.failures.push(failure);
       }
-      this.save(b, "superseded");
       await this.launch(
         {
           repo: b.repo,
@@ -3421,7 +3470,7 @@ export class Worker {
           manual: b.manual,
           sourceFailures: inputs.failures.length ? inputs.failures : undefined,
         },
-        b.pr,
+        b,
       );
       return;
     }

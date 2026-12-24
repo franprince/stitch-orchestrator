@@ -9,3 +9,4 @@
 | 2026-12-23 | [Managed PRs](2026-12-23-managed-prs/spec.md)                       | Done   | Maintain sources, integration PRs and verified release candidates.                          |
 | 2026-12-23 | [Dependabot maintenance](2026-12-23-dependabot-maintenance/spec.md) | Done   | Review dependency changes and merge verified updates on develop.                            |
 | 2026-12-23 | [Managed CI](2026-12-23-managed-ci/spec.md)                         | Done   | Automatically check managed projects and recover verified billing failures.                 |
+| 2026-12-24 | [Custom CI](2026-12-24-custom-ci/spec.md)                           | Done   | Recover private billing refusals with the native workflow jobs across managed projects.     |
