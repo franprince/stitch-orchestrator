@@ -161,7 +161,11 @@ test("an integration on backup CI queues its siblings without consuming a review
   save(1, "waiting", fields);
   const snapshot = panel.snapshot("csrf");
   expect(snapshot.quota.activeRepos).toEqual([]);
-  expect(snapshot.turns[0]).toMatchObject({ status: "pc", eligible: 2 });
+  expect(snapshot.turns[0]).toMatchObject({
+    status: "pc",
+    eligible: 2,
+    pcUntil: worker.projectCIWait(repo)?.until,
+  });
   expect(status(2)).toMatchObject({
     status: "eligible",
     reason: expect.stringMatching(/PC.*#435/),

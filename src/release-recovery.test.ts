@@ -4,7 +4,14 @@ import { type API, GitHubError } from "./github";
 import { requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { defaultPolicy, nightly } from "./release-policy";
-import { releaseBranch } from "./release-recovery";
+import {
+  digest,
+  matchesCandidateDigest,
+  matchesCandidateTitle,
+  type Release,
+  releaseBranch,
+  releaseTitle,
+} from "./release-recovery";
 import { gate, Releases } from "./releases";
 
 const repo = "nihongo-renshuu",
@@ -539,4 +546,54 @@ test("release maintenance respects a pause, manual scheduling, changed heads and
       expect(await s.r.maintain(repo, new Date(time + n * minute))).toBeFalse();
     expect(s.r.list()).toHaveLength(1);
   }
+});
+
+test("releaseTitle, matchesCandidateTitle and matchesCandidateDigest validate title and body digest", () => {
+  const baseRelease: Release = {
+    repo,
+    version: "v2",
+    state: "checking",
+    start,
+    main,
+    dev,
+    sha: before,
+    pr: 353,
+  };
+  const resumedRelease: Release = { ...baseRelease, sourceVersion: "original" };
+  expect(releaseTitle(baseRelease)).toBe("Release v2");
+  expect(releaseTitle(resumedRelease)).toBe("Release original");
+
+  const body = "Release notes body";
+  const bodyDigest = digest(body);
+  const candidate = {
+    number: 353,
+    base: { ref: "main", sha: main, repo: owner },
+    head: { ref: "release/original", sha: before, repo: owner },
+    state: "open",
+    draft: false,
+    merged: false,
+    title: "Release original",
+    body,
+  };
+
+  expect(matchesCandidateTitle(resumedRelease, candidate)).toBeTrue();
+  expect(matchesCandidateTitle(resumedRelease, { ...candidate, title: "Release v2" })).toBeFalse();
+  expect(matchesCandidateTitle(resumedRelease, { ...candidate, draft: true })).toBeFalse();
+  expect(matchesCandidateTitle(resumedRelease, null)).toBeFalse();
+
+  expect(matchesCandidateDigest(resumedRelease, candidate, bodyDigest)).toBeTrue();
+  expect(matchesCandidateDigest(resumedRelease, candidate, digest("other"))).toBeFalse();
+  expect(matchesCandidateDigest(resumedRelease, candidate, undefined)).toBeFalse();
+  expect(
+    matchesCandidateDigest(resumedRelease, { ...candidate, title: "Release other" }, bodyDigest),
+  ).toBeFalse();
+  expect(
+    matchesCandidateDigest(resumedRelease, { ...candidate, body: null }, bodyDigest),
+  ).toBeFalse();
+  expect(
+    matchesCandidateDigest(resumedRelease, { ...candidate, body: undefined }, bodyDigest),
+  ).toBeFalse();
+  expect(
+    matchesCandidateDigest(resumedRelease, { ...candidate, body: 123 }, bodyDigest),
+  ).toBeFalse();
 });
