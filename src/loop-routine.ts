@@ -70,6 +70,7 @@ type Review = {
     repairOnly?: string;
     regression?: RegressionContext;
   };
+  signal?: AbortSignal;
 };
 
 export function routineVote(body: string, paths: string[], allowObsolete: boolean) {
@@ -103,7 +104,7 @@ export async function routineReview(
   api: API,
   env: Env,
   request: typeof fetch,
-  { repo, item, base, purpose, evidence, legacyEvidence, context, proof }: Review,
+  { repo, item, base, purpose, evidence, legacyEvidence, context, proof, signal }: Review,
 ) {
   const config = routineCredentials(repo, env);
   const subject = repo + "/" + item.pr;
@@ -194,7 +195,7 @@ export async function routineReview(
       if (sensitivePatch(payload)) throw Error("Sensitive routine metadata");
       fired = true;
       const started = Date.now();
-      const session = await fireRoutine(config.id, config.token, payload, request);
+      const session = await fireRoutine(config.id, config.token, payload, request, signal);
       if (!session) throw Error("Unconfirmed trigger");
       return JSON.stringify({
         id,
@@ -207,7 +208,9 @@ export async function routineReview(
       });
     },
     offer,
+    signal,
   );
+  if (receipt.state === "aborted") return { note: "Revisión interrumpida. Se volverá a intentar." };
   if (receipt.state === "deferred") return { note: receipt.note, queued: true };
   if (receipt.state === "retry" && receipt.result)
     return { note: "Cupo de Claude agotado. En cola para Codex en la PC.", queued: true };

@@ -21,6 +21,7 @@ type OpenAIResponseParams = {
   reasoning?: { effort: "high" };
   schemaName: string;
   schema: Record<string, unknown>;
+  signal?: AbortSignal;
 };
 
 type OpenAIResponseResult = {
@@ -47,7 +48,11 @@ export async function createOpenAIResponse({
   reasoning,
   schemaName,
   schema,
+  signal,
 }: OpenAIResponseParams): Promise<OpenAIResponseResult> {
+  // Cooperative preemption aborts the client wait; if the request already reached
+  // OpenAI, remote token billing may still occur and remains bounded by LoopBudget.
+  const timeout = AbortSignal.timeout(180_000);
   const res = await request("https://api.openai.com/v1/responses", {
     method: "POST",
     headers: {
@@ -55,7 +60,7 @@ export async function createOpenAIResponse({
       Authorization: "Bearer " + apiKey,
     },
     redirect: "error",
-    signal: AbortSignal.timeout(180_000),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     body: JSON.stringify({
       model,
       store: false,

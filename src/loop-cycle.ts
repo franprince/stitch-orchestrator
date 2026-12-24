@@ -44,6 +44,7 @@ type Context = {
   rows: Row[];
   history: Batch[];
   current: () => boolean;
+  signal?: AbortSignal;
 };
 
 const unknown = "Envío sin confirmar. Esperando a Stitch.";
@@ -128,7 +129,7 @@ export class LoopCycle {
   }
 
   async advance(ctx: Context) {
-    const { board, repo, current, tasks, history } = ctx;
+    const { board, repo, current, tasks, history, signal } = ctx;
     const rows = new Map(classify(ctx.rows, history).map((r) => [r.num, r]));
     const reserved = reservations(history, repo);
     const active = new Set(board.activeInsights?.map((i) => i.id));
@@ -347,8 +348,15 @@ export class LoopCycle {
             ? "El intento anterior quedó bloqueado. Corregí la causa en el PR original con una alternativa segura y pruebas."
             : undefined,
           row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
+          signal,
         );
-        if (!eligible()) return;
+        if (!eligible()) {
+          if (signal?.aborted) {
+            if (lastVisit === undefined) this.recent.delete(visit);
+            else this.recent.set(visit, lastVisit);
+          }
+          return;
+        }
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         pending.delete(t.id);
@@ -415,6 +423,11 @@ export class LoopCycle {
           waiting(t, await this.retire(ctx, t, verified));
         } else waiting(t, result.note);
       } catch {
+        if (signal?.aborted) {
+          if (lastVisit === undefined) this.recent.delete(visit);
+          else this.recent.set(visit, lastVisit);
+          return;
+        }
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
       }
     }
@@ -447,6 +460,7 @@ export class LoopCycle {
           g.progress = issue ? await this.assess(ctx, g, issue.id) : "Evaluando sugerencias.";
         } else g.progress = await this.regenerate(ctx, g);
       } catch {
+        if (signal?.aborted) return;
         g.progress = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
       }
     }

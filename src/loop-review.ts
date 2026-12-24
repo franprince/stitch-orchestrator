@@ -73,35 +73,46 @@ export class LoopReview {
     input: string,
     paths: string[],
     current: () => boolean,
+    signal?: AbortSignal,
   ) {
     const env = this.config.env ?? {};
-    if (input.length > 300_000 || !loopModelAvailable(repo, env)) return;
+    if (signal?.aborted || input.length > 300_000 || !loopModelAvailable(repo, env)) return;
     const key = fingerprint(input);
 
-    const result = await this.effects.once(repo, "review", subject, key, async () => {
-      if (!current()) throw Error("Stale");
-      const reply = await loopOpinion(
-        repo,
-        env,
-        this.budget.meter(this.config.request ?? fetch, repo, "review"),
-        preferFable(repo, env, this.budget),
-        {
-          instructions,
-          input,
-          schemaName: "loop_review",
-          schema,
-          maxOutputTokens: 4096,
-        },
-      );
-      const value = decision(reply.text, verdicts, paths);
-      if (
-        value.reason.length > 500 ||
-        sensitivePatch(value.reason) ||
-        /[<>\x60]|https?:|[\r\n]/i.test(value.reason)
-      )
-        throw Error("Unsafe verdict");
-      return JSON.stringify(value);
-    });
+    const result = await this.effects.once(
+      repo,
+      "review",
+      subject,
+      key,
+      async () => {
+        if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        if (!current()) throw Error("Stale");
+        const reply = await loopOpinion(
+          repo,
+          env,
+          this.budget.meter(this.config.request ?? fetch, repo, "review"),
+          preferFable(repo, env, this.budget),
+          {
+            instructions,
+            input,
+            schemaName: "loop_review",
+            schema,
+            maxOutputTokens: 4096,
+            signal,
+          },
+        );
+        const value = decision(reply.text, verdicts, paths);
+        if (
+          value.reason.length > 500 ||
+          sensitivePatch(value.reason) ||
+          /[<>\x60]|https?:|[\r\n]/i.test(value.reason)
+        )
+          throw Error("Unsafe verdict");
+        return JSON.stringify(value);
+      },
+      undefined,
+      signal,
+    );
     if (result.state === "sent" && result.result) return JSON.parse(result.result) as Verdict;
   }
 
@@ -115,6 +126,7 @@ export class LoopReview {
     verified: () => Promise<boolean>,
     recovery?: string,
     priorRegression?: Regression,
+    signal?: AbortSignal,
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
     const inactive =
@@ -151,6 +163,7 @@ export class LoopReview {
         JSON.stringify({ task, closedPR: row?.num, head: row?.sha }),
         [],
         current,
+        signal,
       );
       if (!vote) return noVote();
       if (vote.verdict === "complete" && t.state === "COMPLETED" && t.outcome && !t.pr)
@@ -315,13 +328,14 @@ export class LoopReview {
           regression,
           ...(repairOnly && { repairOnly }),
         },
+        signal,
       });
       if (!result.vote)
         return { ...hold(result.note), pending: result.pending, queued: result.queued };
       vote = result.vote;
       routineProof = result.proof;
       codex = !!result.codex;
-    } else vote = await this.opinion(repo, subject, input, item.paths, current);
+    } else vote = await this.opinion(repo, subject, input, item.paths, current, signal);
     if (!vote) return noVote();
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");

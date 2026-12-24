@@ -115,6 +115,29 @@ test("fireRoutine returns undefined on missing or invalid session ID and throws 
   );
 });
 
+test("fireRoutine aborts promptly when caller AbortSignal aborts", async () => {
+  const controller = new AbortController();
+  let seenSignal: AbortSignal | undefined;
+  const stalled = ((_url: string, init?: RequestInit) => {
+    seenSignal = init?.signal ?? undefined;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        "abort",
+        () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  }) as unknown as typeof fetch;
+
+  const pending = fireRoutine("trig_my-routine", "tok", "payload", stalled, controller.signal);
+  await Bun.sleep(0);
+  expect(seenSignal).toBeInstanceOf(AbortSignal);
+  expect(seenSignal?.aborted).toBeFalse();
+  controller.abort();
+  expect(seenSignal?.aborted).toBeTrue();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+});
+
 test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentials before claim, and marks missing session unknown", async () => {
   const q = new Queue();
   q.replace(repo, [p]);
