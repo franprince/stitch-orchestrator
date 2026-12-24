@@ -2355,7 +2355,11 @@ export class Worker {
     await this.useOriginal(b, api, c);
   }
 
-  async launch({ astraBatch, resumeRepair, automaticReview, ...plan }: Plan, failedPR?: number) {
+  async launch(
+    { astraBatch, resumeRepair, automaticReview, ...plan }: Plan,
+    failed?: number | Batch,
+  ) {
+    const failedPR = typeof failed === "number" ? failed : failed?.pr;
     if (this.controls.stopped(plan.repo)) return;
     if (
       !plan.manual &&
@@ -2510,6 +2514,19 @@ export class Worker {
       .transaction(() => {
         // All launch paths reserve the slot before any external call.
         if (!this.hasSlot(b.repo)) throw Error("Review already claimed");
+        if (typeof failed === "object") {
+          const previous = this.findById(failed.id);
+          if (
+            previous?.state !== "retryQueued" ||
+            previous.repo !== b.repo ||
+            previous.pr !== failedPR ||
+            previous.head !== failed.head ||
+            previous.base_sha !== b.base_sha ||
+            this.hasNewerBatchForPRs(previous)
+          )
+            throw Error("CI retry already claimed");
+          this.save(previous, "superseded");
+        }
         for (const { item, request } of claims) this.claimSource(b, item, request, automaticReview);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.findById(b.recoveredFrom);
@@ -3414,17 +3431,17 @@ export class Worker {
           code: "missing_opus_routine",
         });
       }
-      if (
-        !allowRetry ||
-        !this.budget(participants).order.includes(b.repo) ||
-        (b.state === "retryQueued" && !this.hasSlot(b.repo))
-      )
-        return this.save(
+      // Admission and scope can expire while waiting for CI. Leave the
+      // original retryable until launch reserves its replacement atomically.
+      if (b.state !== "retryQueued")
+        this.save(
           b,
           "retryQueued",
           "Falló el CI. La corrección con Opus espera el turno del proyecto.",
           { code: "ci_retry_queued" },
         );
+      if (!allowRetry || !this.budget(participants).order.includes(b.repo) || !this.hasSlot(b.repo))
+        return;
       let items = b.items;
       if (b.direct) {
         const source = await inspectSource(api, b.repo, b.pr!, b.head);
@@ -3442,7 +3459,6 @@ export class Worker {
         if (!failure || failure === "waiting") return;
         inputs.failures.push(failure);
       }
-      this.save(b, "superseded");
       await this.launch(
         {
           repo: b.repo,
@@ -3454,7 +3470,7 @@ export class Worker {
           manual: b.manual,
           sourceFailures: inputs.failures.length ? inputs.failures : undefined,
         },
-        b.pr,
+        b,
       );
       return;
     }

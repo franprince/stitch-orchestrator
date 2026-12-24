@@ -41,6 +41,19 @@ export class LoopEffects {
       )
       .get(repo, kind, subject);
   }
+  // Give the first renewed review a chance to finish before spending on
+  // another PR at the same tip. A lost answer cannot hold its siblings
+  // beyond the normal first retry interval. Its own receipt stays reserved.
+  pendingRefresh(repo: string, base: string) {
+    return !!this.db
+      .query(
+        `SELECT 1 FROM loop_effects WHERE kind='routine-review' AND repo=? AND created>?
+       AND state IN ('sent','retry') AND json_extract(result,'$.refreshBase')=?
+       AND json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL
+       AND json_extract(result,'$.failed') IS NULL LIMIT 1`,
+      )
+      .get(repo, Date.now() - delay(1), base);
+  }
   recentReviews(repo: string) {
     return this.db
       .query<

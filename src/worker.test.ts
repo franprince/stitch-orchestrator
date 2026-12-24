@@ -169,35 +169,56 @@ test("stale source blocks a green merge before any mutation", async () => {
   expect(b.state).toBe("hold");
 });
 test("failed check schedules one reconstruction, second failure stops", async () => {
+  const calls: { previous_pr: number }[] = [];
+  let candidate = "abc";
   const w = new ApprovedWorker(
     new Queue(),
     () => async (path) => {
-      if (path === "pulls/3") return pull("head", "claude/stitch-abc");
-      if (path.startsWith("pulls/3/reviews?")) return [];
+      if (path === "pulls/3" || path === "pulls/4")
+        return pull("head", "claude/stitch-" + candidate);
+      if (path.includes("/reviews?")) return [];
       if (path === "branches/develop") return { commit: { sha: "base" } };
       if (path.startsWith("actions/runs?")) return { workflow_runs: [] };
       if (path.startsWith("commits")) return { check_runs: [{ ...check, conclusion: "failure" }] };
       return pull(path === "pulls/1" ? "one" : "two");
     },
-    fetch,
+    (async (_url: string, opts: RequestInit) => {
+      calls.push(JSON.parse(JSON.parse(String(opts.body)).text));
+      return Response.json({ claude_code_session_id: "cse_retry" });
+    }) as typeof fetch,
     {
       NIHONGO_RENSHUU_OPUS_ROUTINE_ID: "trig_test",
       NIHONGO_RENSHUU_OPUS_ROUTINE_TOKEN: "test",
     },
   );
-  let retries = 0;
-  w.launch = async (_plan, prev) => {
-    expect(prev).toBe(3);
-    retries++;
-  };
   const b = batch();
+  w.save(b, "checking");
+  w.loopAdmission = () => false;
   await w.step(b);
-  expect(b.state).toBe("superseded");
-  const second = batch();
-  second.attempt = 2;
+  expect(w.findById(b.id)?.state).toBe("retryQueued");
+  expect(w.supersededPRs(repo).has(3)).toBeFalse();
+  expect(calls).toHaveLength(0);
+  w.loopAdmission = () => true;
+  // A failure to persist the replacement must roll back supersession.
+  w.q.db.run(`CREATE TEMP TRIGGER fail_retry BEFORE INSERT ON batches WHEN NEW.id != 'abc'
+    BEGIN SELECT RAISE(ABORT,'retry write failed'); END`);
+  await expect(w.step(w.findById(b.id)!)).rejects.toThrow("retry write failed");
+  expect(w.findById(b.id)?.state).toBe("retryQueued");
+  expect(calls).toHaveLength(0);
+  w.q.db.run("DROP TRIGGER fail_retry");
+  await w.step(w.findById(b.id)!);
+  expect(w.findById(b.id)?.state).toBe("superseded");
+  expect(w.all()[0]).toMatchObject({ attempt: 2, previous_pr: 3, state: "awaiting" });
+  expect(calls).toMatchObject([{ previous_pr: 3 }]);
+  const second = w.all()[0];
+  candidate = second.id;
+  second.pr = 4;
+  second.head = "head";
+  w.save(second, "checking");
   await w.step(second);
   expect(second.state).toBe("hold");
-  expect(retries).toBe(1);
+  expect(second.reason?.code).toBe("ci_failed_twice");
+  expect(calls).toHaveLength(1);
 });
 test("source extensions do not depend on a repository exception", () => {
   expect(reviewable("helper/bvd/render.py")).toBeTrue();
