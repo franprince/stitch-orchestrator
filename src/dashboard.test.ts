@@ -2614,7 +2614,7 @@ function createPanelHarness(
     activeElement: null,
     getElementById(id: string) {
       idReads++;
-      if (id.startsWith("i-")) return null;
+      if (id.startsWith("i-")) return elements.get(id) ?? null;
       if (!elements.has(id)) {
         const created = makeElement(id);
         elements.set(id, created);
@@ -15892,6 +15892,273 @@ test("Loops read-only suggestion combining duplicate and clean options prioritiz
   expect(text(filteredRows[0])).toContain("Reducir latencia de inicio");
   expect(text(filteredRows[0])).toContain("Opción limpia alternativa");
   expect(nodes(filteredRows[0]).filter((n) => n.tagName === "INPUT")).toHaveLength(0);
+});
+
+test("processingInfo renders retry timestamps, switches timed active waits to clock icon, and omits merge on Astra error Loop PR detail", async () => {
+  const futureUntil = Date.now() + 5 * 60_000;
+  const pastUntil = Date.now() - 60_000;
+  const expectedTime = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(futureUntil));
+  const expectedDate = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(futureUntil));
+
+  const astraErrorRow = {
+    repo: "stitch-orchestrator",
+    num: 601,
+    title: "Astra error Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "a".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopFailed: true,
+    loopBlock:
+      "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+    eligibility: { status: "excluded", source: "worker", reasons: ["astra-error"] },
+    processing: {
+      status: "blocked",
+      reason:
+        "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+    },
+    codexReview: "APPROVED",
+    canMerge: false,
+  };
+  const ciFailedRow = {
+    repo: "stitch-orchestrator",
+    num: 606,
+    title: "CI failed Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "f".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopFailed: true,
+    loopRetryAt: futureUntil,
+    loopBlock:
+      "Falta un resultado válido y exitoso de ambos controles de CI. Se volverá a consultar GitHub.",
+    processing: {
+      status: "blocked",
+      reason:
+        "Falta un resultado válido y exitoso de ambos controles de CI. Se volverá a consultar GitHub.",
+      until: futureUntil,
+    },
+    canMerge: false,
+  };
+  const backoffRow = {
+    repo: "stitch-orchestrator",
+    num: 602,
+    title: "Backoff Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "b".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopRetryAt: futureUntil,
+    loopBlock:
+      "El proveedor limitó las consultas. El worker reintentará la evaluación automáticamente.",
+    processing: {
+      status: "active",
+      reason:
+        "El proveedor limitó las consultas. El worker reintentará la evaluación automáticamente.",
+      until: futureUntil,
+    },
+    canMerge: false,
+  };
+  const runningRow = {
+    repo: "stitch-orchestrator",
+    num: 603,
+    title: "Actively running Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "c".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    processing: {
+      status: "active",
+      reason: "Esperando la revisión de Codex para este commit.",
+    },
+    canMerge: false,
+  };
+  const embeddedArtRow = {
+    repo,
+    num: 604,
+    title: "Embedded ART reason PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "d".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    processing: {
+      status: "eligible",
+      reason: `Espera otro PR compatible hasta las ${expectedTime} ART.`,
+      until: futureUntil,
+    },
+    canMerge: false,
+  };
+  const expiredActiveRow = {
+    repo: "stitch-orchestrator",
+    num: 605,
+    title: "Expired timer Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "e".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    processing: {
+      status: "active",
+      reason: "Se volverán a verificar la base y los dos controles de CI en GitHub.",
+      until: pastUntil,
+    },
+    canMerge: false,
+  };
+
+  const rows = [
+    astraErrorRow,
+    ciFailedRow,
+    backoffRow,
+    runningRow,
+    embeddedArtRow,
+    expiredActiveRow,
+  ];
+  const snap = sampleSnapshot({
+    repos: [repo],
+    prRepos: [repo, "stitch-orchestrator"],
+    batchRepos: [repo],
+    batches: [],
+    rows,
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url: string) => {
+      if (url.startsWith("/dashboard/prs?")) {
+        return Response.json({
+          items: rows,
+          total: rows.length,
+          page: 0,
+          pageSize: 10,
+          counts: { "": rows.length, eligible: 1, active: 3, blocked: 2, manual: 0, closed: 0 },
+          otherCount: 0,
+        });
+      }
+      if (url.startsWith("/dashboard/pr?")) {
+        return Response.json({
+          pr: astraErrorRow,
+          scopeDecision: {
+            verdict: "error",
+            model: "Astra",
+            base: "f".repeat(40),
+            updated: Date.now(),
+            reason: "Provider 500",
+          },
+        });
+      }
+      return Response.json(snap);
+    },
+  });
+  for (const id of ["i-clock", "i-pulse", "i-reject", "i-check"]) {
+    h.elements.set(id, { id });
+  }
+  h.elements.get("repo").onchange?.();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const textOf = (node: any): string =>
+    typeof node === "string"
+      ? node
+      : (node?.textContent || "") + (node?.children ?? []).map(textOf).join(" ");
+  const iconHrefs = (node: any): string[] =>
+    walk(node)
+      .filter((n) => n.tagName === "USE")
+      .map((n) => n.getAttribute("href"));
+
+  const prRows = walk(h.elements.get("list")).filter((n) =>
+    String(n.className || "").includes("pr-row"),
+  );
+  const rowByPr = (num: number) => prRows.find((r) => textOf(r).includes("#" + num));
+
+  // Persisted Astra error row: keeps reject icon and omits retry timestamp.
+  const r601 = rowByPr(601);
+  expect(
+    walk(r601).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+  expect(iconHrefs(r601)).toContain("#i-reject");
+
+  // Timed blocked row (ci_failed): renders HH:MM ART with full date tooltip and keeps reject icon.
+  const r606 = rowByPr(606);
+  const until606 = walk(r606).find((n) => String(n.className || "").includes("processing-until"));
+  expect(until606).toBeDefined();
+  expect(textOf(until606)).toBe(`Reintenta ${expectedTime} ART`);
+  expect(until606.title).toContain(expectedDate);
+  expect(iconHrefs(r606)).toContain("#i-reject");
+
+  // Timed active row (backoff): switches pulse icon to clock and renders retry time.
+  const r602 = rowByPr(602);
+  const until602 = walk(r602).find((n) => String(n.className || "").includes("processing-until"));
+  expect(until602).toBeDefined();
+  expect(textOf(until602)).toBe(`Reintenta ${expectedTime} ART`);
+  expect(until602.title).toContain(expectedDate);
+  expect(iconHrefs(r602)).toContain("#i-clock");
+  expect(iconHrefs(r602)).not.toContain("#i-pulse");
+
+  // Untimed active row: keeps pulse icon and omits retry timestamp.
+  const r603 = rowByPr(603);
+  expect(
+    walk(r603).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+  expect(iconHrefs(r603)).toContain("#i-pulse");
+
+  // Row with ART already in reason: does not duplicate timestamp.
+  const r604 = rowByPr(604);
+  expect(
+    walk(r604).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+
+  // Expired active row: omits retry timestamp and keeps pulse icon.
+  const r605 = rowByPr(605);
+  expect(
+    walk(r605).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+  expect(iconHrefs(r605)).toContain("#i-pulse");
+
+  // PR detail modal for Astra error Loop PR shows manual retry button without retry timer and omits manual merge button.
+  const open601 = walk(r601).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "pr:stitch-orchestrator#601",
+  );
+  expect(open601).toBeDefined();
+  open601.onclick?.();
+  await new Promise((r) => setTimeout(r, 0));
+  const detailNode = h.elements.get("detail-content");
+  const detailText = textOf(detailNode);
+  expect(detailText).toContain("Reintentar evaluación de Astra");
+  expect(detailText).not.toContain(`Reintenta ${expectedTime} ART`);
+  const detailButtons = walk(detailNode)
+    .filter((n) => n.tagName === "BUTTON")
+    .map((n) => textOf(n));
+  expect(detailButtons.some((t) => /merge|integrar/i.test(t))).toBe(false);
 });
 
 test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0 and keeps .dialog-actions inside .resolution-panel", async () => {
