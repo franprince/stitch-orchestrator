@@ -72,10 +72,10 @@ export function requests(
       const newerRows = db
         .query<{ rowid: number; data: string }, (string | number)[]>(
           `SELECT rowid, data FROM batches
-           WHERE json_extract(data, '$.repo') IN (${newerPlaceholders})
-             AND rowid > ?`,
+           WHERE rowid > ?
+             AND +json_extract(data, '$.repo') IN (${newerPlaceholders})`,
         )
-        .all(...candidateRepos, minCandidateRowid);
+        .all(minCandidateRowid, ...candidateRepos);
       for (const row of newerRows) {
         const b: Batch = JSON.parse(row.data);
         for (const item of b.items) {

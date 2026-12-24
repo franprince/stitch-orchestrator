@@ -2794,10 +2794,12 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
     { repo: "franprince/imported-app", pr: 99, run: 77 },
   ]);
 
-  // Verify EXPLAIN QUERY PLAN for batches candidate query, dependency_prs, loop_pc, and deps.busy().
-  const batchesCandidateQuery = executed.find(
-    (e) => /\bFROM\s+batches\b/i.test(e.sql) && e.sql.includes("$.state"),
-  );
+  // Verify EXPLAIN QUERY PLAN for both batches queries (candidates + superseding newer rows),
+  // dependency_prs, loop_pc, and deps.busy().
+  const batchesQueries = executed.filter((e) => /\bFROM\s+batches\b/i.test(e.sql));
+  expect(batchesQueries).toHaveLength(2);
+
+  const batchesCandidateQuery = batchesQueries.find((e) => e.sql.includes("$.state"));
   expect(batchesCandidateQuery).toBeDefined();
   const batchesPlan = explain(
     q.db,
@@ -2806,6 +2808,20 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
   ).join(" | ");
   expect(batchesPlan).toContain("SEARCH batches USING INDEX idx_batches_repo_state");
   expect(batchesPlan).not.toMatch(/\bSCAN batches\b/);
+
+  const batchesNewerQuery = batchesQueries.find((e) => !e.sql.includes("$.state"));
+  expect(batchesNewerQuery).toBeDefined();
+  const oldestCandidateRowid = q.db
+    .query<{ rowid: number }, [string]>("SELECT rowid FROM batches WHERE id = ?")
+    .get(holdSuperseded.id)?.rowid;
+  expect(oldestCandidateRowid).toBeGreaterThan(500);
+  expect(batchesNewerQuery!.params).toContain(oldestCandidateRowid);
+  const batchesNewerPlan = explain(q.db, batchesNewerQuery!.sql, ...batchesNewerQuery!.params).join(
+    " | ",
+  );
+  expect(batchesNewerPlan).toContain("SEARCH batches USING INTEGER PRIMARY KEY (rowid>?)");
+  expect(batchesNewerPlan).not.toMatch(/\bSCAN batches\b/);
+  expect(batchesNewerPlan).not.toContain("idx_batches_repo_");
 
   const depQueueQuery = executed.find(
     (e) => /\bFROM\s+dependency_prs\b/i.test(e.sql) && e.sql.includes("ORDER BY updated DESC"),
