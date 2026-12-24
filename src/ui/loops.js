@@ -1688,6 +1688,7 @@ function createLoopPanel() {
         0,
       );
       data.loopCapacity = {
+        ...data.loopCapacity,
         automation: board.automation,
         credit: board.credit,
         limit: board.limit,
