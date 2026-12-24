@@ -20,6 +20,7 @@ type Turn = {
   status: "active" | "pc" | "blocked" | "full" | "waiting" | "planning" | "pending" | "idle";
   batchId?: string;
   reason?: string;
+  pcUntil?: number;
 };
 
 type Pull = Row & {
@@ -469,6 +470,7 @@ export function processingFor({
           ...base,
           status: "pc",
           batchId: pc.batchId,
+          pcUntil: pc.until,
           reason: pcReason,
         };
       if (worker.isPlanning(repo)) return { ...base, status: "planning" };
