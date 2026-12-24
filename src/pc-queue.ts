@@ -39,6 +39,37 @@ export function requests(db: Database, enabled: string[], publish: string[] = []
   }
   ready.reverse();
   const repo = "asaichi-coffee";
+  if (
+    enabled.includes(repo) &&
+    !paused.has(repo) &&
+    db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dependency_prs'").get()
+  ) {
+    const pending = db
+      .query<
+        { pr: number; branch: string; base: string; head: string; pc: string },
+        [string, number]
+      >(
+        "SELECT pr,branch,base,head,pc FROM dependency_prs WHERE repo=? AND status='waiting' AND pc IS NOT NULL AND updated>? ORDER BY updated DESC LIMIT 1",
+      )
+      .get(repo, Date.now() - 180000);
+    if (pending) {
+      const { pr, branch, head, base, pc } = pending;
+      const { run, attempt, checkIds } = JSON.parse(pc);
+      ready.push({
+        repo: fullName(repo),
+        pr,
+        branch,
+        head,
+        base,
+        dependabot: true,
+        workflow: ".github/workflows/" + workflows[repo],
+        jobs: checks[repo],
+        run,
+        attempt,
+        checkIds,
+      });
+    }
+  }
   if (!publish.includes(repo) || paused.has(repo)) return ready;
   const row = db
     .query<{ data: string }, [string]>(
