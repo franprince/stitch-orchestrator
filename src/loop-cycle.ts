@@ -506,7 +506,7 @@ export class LoopCycle {
     if (!integrated && !remote.remoteArchived && current()) {
       for (const key of t.insights) {
         if (!board.activeInsights?.some((i) => i.id === key)) continue;
-        if (!(await this.activeInsightEtag(ctx, key))) return syncing;
+        if (!(await this.activeInsightEtag(ctx, key)) || !current()) return syncing;
       }
       const result = await this.effects.once(
         repo,
@@ -521,7 +521,7 @@ export class LoopCycle {
     for (const key of t.insights) {
       if (!board.activeInsights?.some((i) => i.id === key)) continue;
       const etag = await this.activeInsightEtag(ctx, key);
-      if (!etag) return syncing;
+      if (!current() || !etag) return syncing;
       const receipt = await this.effects.once(
         repo,
         integrated ? "resolve" : "dismiss",
@@ -549,7 +549,7 @@ export class LoopCycle {
     const fresh = await this.api.readGoal(repo, board, g.id);
     if (!current() || !accepting(fresh) || fresh.updated !== g.updated) return syncing;
     const etag = await this.activeInsightEtag(ctx, key);
-    if (!etag || !this.canSelect(repo)) return syncing;
+    if (!current() || !etag || !this.canSelect(repo)) return syncing;
     const receipt = await this.effects.once(repo, "assess", board.workspace + "/" + key, etag, () =>
       this.api.assess(repo, board, key),
     );
