@@ -8,6 +8,7 @@ import {
 import type { Batch } from "./worker";
 
 export const blockedReview = "Claude bloqueó el lote durante la revisión.";
+export const remoteReviewFailed = "No se pudo verificar la revisión remota. Revisar manualmente.";
 export const remoteReviewTimeout =
   "Sin veredicto remoto verificable después de una hora. Revisar manualmente.";
 export const mismatchedSession = "La sesión de Claude no coincide.";

@@ -12,6 +12,12 @@ Fran requested maintenance across enabled projects and authorized deployment and
 4. Maintain verified stale open releases through the existing refresh-only path during quiet periods. Never use maintenance to publish, override manual release settings or replace a blocked write.
 5. Test failure cases and verify the live Asaichi inventory after the authorized rollout.
 
+## Follow-up for Nihongo
+
+- Inventory all open pages regardless of review capacity. Keep same-repository `stitch/` sources in the existing review flow. Show registered `claude/stitch-<batch id>` integrations with a read-only status and reason. Exclude human branches and forks.
+- Accept legacy origin lists ending at the last SHA and missing historical branch names. Confirm the original result commit when its verdict was never persisted. Require GitHub ancestry for a newer source revision and delivery of that revision to `develop`. Allow a single verified Vercel preview. Human discussion, changed heads, pending review requests and ambiguous writes still prevent retirement.
+- When every outstanding automatic review has a confirmed Astra rate limit, return the sources to planning. Delay only affected revisions while the retry timer, provider cooldown or budget applies. Require current admission and normal GitHub checks on re-entry. Keep manual reviews and uncertain dispatches reserved.
+
 ## Spec refinement
 
 declined
