@@ -41,6 +41,7 @@ export type Release = {
   notesFrom?: string;
 };
 export const releaseBranch = (x: Release) => "release/" + (x.sourceVersion ?? x.version);
+export const releaseTitle = (x: Release) => "Release " + (x.sourceVersion ?? x.version);
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 export const validSha = (sha: unknown): sha is string => typeof sha === "string" && oid.test(sha);
 export function samePull(x: Release, p: any) {
@@ -64,6 +65,17 @@ export function openCandidate(x: Release, p: any) {
     p.draft === false &&
     !p.auto_merge &&
     p.base.sha === x.main
+  );
+}
+export function matchesCandidateTitle(x: Release, p: any) {
+  return openCandidate(x, p) && p.title === releaseTitle(x);
+}
+export function matchesCandidateDigest(x: Release, p: any, expectedDigest: string | undefined) {
+  return (
+    matchesCandidateTitle(x, p) &&
+    typeof p.body === "string" &&
+    expectedDigest !== undefined &&
+    digest(p.body) === expectedDigest
   );
 }
 export async function openReleases(api: API, repo: string) {
@@ -153,13 +165,7 @@ export async function reconcile(x: Release, api: API) {
     const pr = open[0].number;
     if (!Number.isSafeInteger(pr) || pr < 1 || (w.op === "notes" && x.pr !== pr)) return;
     const p = await api("pulls/" + pr);
-    if (
-      !openCandidate({ ...x, pr }, p) ||
-      p.title !== "Release " + (x.sourceVersion ?? x.version) ||
-      typeof p.body !== "string" ||
-      digest(p.body) !== w.body
-    )
-      return;
+    if (!matchesCandidateDigest({ ...x, pr }, p, w.body)) return;
     x.pr = pr;
     delete x.notesFrom;
     delete x.write;
