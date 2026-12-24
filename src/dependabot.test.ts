@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
-import { checks } from "./ci-config";
+import { checks, inferredCI, workflows } from "./ci-config";
 import { completeCodex } from "./codex-queue";
 import { Dependencies } from "./dependabot";
 import { dependencyCI } from "./dependency-ci";
 import { restorePlatforms } from "./dependency-lock";
 import { candidate, claimDependency, projects } from "./dependency-review";
 import type { API } from "./github";
-import { requests } from "./pc-queue";
+import { loopCI } from "./loop-ci";
+import { loopFallback, managedJobs, managedWorkflow } from "./managed-ci";
+import { managedProjects, requests } from "./pc-queue";
 import { fullName, Queue } from "./queue";
 import { Worker } from "./worker";
 
@@ -68,6 +70,7 @@ function fixture(repo = store) {
     head_sha: head,
     head_branch: pr.head.ref,
     head_repository: dest,
+    actor: { login: "franprince" },
     event: "pull_request",
     path: ".github/workflows/checks.yml",
     pull_requests: [structuredClone(pr)],
@@ -153,6 +156,10 @@ function fixture(repo = store) {
       }
       return method === "PATCH" ? { state: "closed", merged: false } : { merged: true, sha: other };
     }
+    if (path.startsWith("contents/" + managedWorkflow + "?ref=")) return content(hooks.workflow);
+    if (path.startsWith("commits/") && path.includes("/statuses")) return [];
+    if (path.startsWith("commits/") && path.includes("/check-runs"))
+      return { total_count: 1, check_runs: jobs };
     if (path === "contents/bun.lock?ref=" + head)
       return {
         type: "file",
@@ -171,7 +178,7 @@ function fixture(repo = store) {
     if (path.startsWith("pulls/12/commits?")) return commits;
     if (path.startsWith("compare/")) return diff;
     if (path.startsWith("actions/workflows?"))
-      return { total_count: 1, workflows: [{ path: run.path }] };
+      return { total_count: 1, workflows: [{ path: run.path, state: "active" }] };
     if (path.startsWith("actions/runs?")) return { total_count: runs.length, workflow_runs: runs };
     if (path.includes("/jobs?")) {
       hooks.afterJobs();
@@ -1032,4 +1039,167 @@ test("project review slots are shared with second opinions, without another Code
   f.db.run("UPDATE loop_effects SET created=0 WHERE kind='routine-review'");
   await f.restart().tick();
   expect(f.prompts).toHaveLength(1);
+});
+
+async function imported(repo: string) {
+  const f = fixture(repo);
+  f.db.run("CREATE TABLE loop_imports(repo TEXT)");
+  f.db.run("INSERT INTO loop_imports VALUES(?)", [repo]);
+  f.run.path = managedWorkflow;
+  f.hooks.workflow = await Bun.file(
+    new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url),
+  ).text();
+  if (repo === "bookmark-save")
+    f.hooks.workflow = f.hooks.workflow
+      .replace(
+        / {6}- name: Install native test dependencies[\s\S]*?(?= {6}- name: Run project checks)/,
+        "",
+      )
+      .replace(/(version: )"([\d.]+)"/g, "$1'$2'");
+  const j = f.jobs[0];
+  j.name = managedJobs[0];
+  j.runner_id = 0;
+  j.steps = [];
+  j.labels = ["ubuntu-24.04"];
+  f.run.conclusion = j.conclusion = "failure";
+  return f;
+}
+function finishPC(f: Case) {
+  const j = f.jobs[0];
+  f.run.id = j.run_id = 43;
+  f.run.status = "completed";
+  f.run.conclusion = j.conclusion = "success";
+  j.id = 65;
+  j.runner_id = 4;
+  j.labels = ["stitch-pc-43"];
+  j.steps = [{ name: "Run project checks", conclusion: "success" }];
+}
+test("Bookmark and future private imports use one review, billing proof and a fresh job before merging", async () => {
+  for (const repo of ["bookmark-save", "next-project"]) {
+    const f = await imported(repo);
+    expect(managedProjects(f.db, [])).toEqual([repo]);
+    await f.vote();
+    await f.worker.tick();
+    const pending = requests(f.db, []);
+    expect(pending).toEqual([
+      {
+        repo: fullName(repo),
+        pr: 12,
+        head,
+        base,
+        branch: f.pr.head.ref,
+        workflow: managedWorkflow,
+        jobs: ["Stitch verify"],
+        dependabot: true,
+        run: 42,
+        attempt: 1,
+        checkIds: [60],
+      },
+    ]);
+    f.run.status = "queued";
+    f.run.id = 43;
+    await f.restart().tick();
+    expect(requests(f.db, [])).toEqual(pending);
+    expect(f.writes).toHaveLength(0);
+    f.db.run("INSERT INTO pauses VALUES(?,1,NULL)", [repo]);
+    expect(requests(f.db, [])).toEqual([]);
+    expect(managedProjects(f.db, [])).toEqual([]);
+    f.db.run("UPDATE pauses SET ended=2");
+    finishPC(f);
+    await f.worker.tick();
+    expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
+    expect(requests(f.db, [])).toEqual([]);
+    expect(await f.claim()).toBeNull();
+  }
+});
+test("a fresh hosted job can replace an inferred default but never an explicit check", async () => {
+  const repo = "hosted-app";
+  const f = await imported(repo);
+  const x = { repo, pr: 12, head, base, branch: f.pr.head.ref };
+  f.run.head_repository.private = false;
+  f.run.conclusion = f.jobs[0].conclusion = "success";
+  f.jobs[0].runner_id = 17;
+  f.jobs[0].steps = [{ name: "Run project checks", conclusion: "success" }];
+  try {
+    workflows[repo] = "ci.yml";
+    checks[repo] = ["Verify"];
+    inferredCI.add(repo);
+    expect(await dependencyCI(f.api, x)).toEqual({ state: "passed" });
+    inferredCI.delete(repo);
+    expect(await dependencyCI(f.api, x)).toEqual({ state: "blocked" });
+    workflows[repo] = "stitch-ci.yml";
+    expect(await dependencyCI(f.api, x)).toEqual({ state: "blocked" });
+  } finally {
+    inferredCI.delete(repo);
+    delete workflows[repo];
+    delete checks[repo];
+  }
+});
+test("imported CI refuses spoofed runners, changed templates, skipped project steps and stale evidence", async () => {
+  for (const mode of [
+    "actor",
+    "label",
+    "step",
+    "workflow",
+    "public",
+    "base",
+    "attempt",
+    "jobs",
+    "removed",
+    "pause",
+  ]) {
+    const f = await imported("sample-import");
+    await f.vote();
+    finishPC(f);
+    if (mode === "actor") f.run.actor.login = "stranger";
+    if (mode === "label") f.jobs[0].labels = ["stitch-pc-42"];
+    if (mode === "step") f.jobs[0].steps = [{ name: "Run project checks", conclusion: "skipped" }];
+    if (mode === "workflow") f.hooks.workflow += "\n# changed";
+    if (mode === "public") f.run.head_repository.private = false;
+    if (mode === "base") f.run.pull_requests[0].base.sha = other;
+    if (mode === "attempt") f.run.run_attempt++;
+    if (mode === "jobs") f.jobs[0].name = "Unrelated";
+    if (mode === "removed") f.db.run("DELETE FROM loop_imports");
+    if (mode === "pause") f.db.run("INSERT INTO pauses VALUES('sample-import',1,NULL)");
+    await f.worker.tick();
+    expect(f.writes).toEqual([]);
+    expect(requests(f.db, [])).toEqual([]);
+  }
+});
+test("a real failure in imported CI takes the repair path instead of requesting a runner", async () => {
+  const f = await imported("new-app");
+  await f.vote();
+  finishPC(f);
+  f.run.conclusion = f.jobs[0].conclusion = "failure";
+  f.jobs[0].steps = [{ ...failedStep, name: "Run project checks" }];
+  f.hooks.logs = "2026-12-23T23:54:00Z ERR_PNPM_OUTDATED_LOCKFILE";
+  await f.worker.tick();
+  expect(requests(f.db, [])).toHaveLength(0);
+  const job = (await f.claim())!;
+  expect(job.context?.fix?.action).toBe("regenerate");
+  expect(completeCodex(f.db, { ...job, review: choice("repair", "package.json") })).toBeTrue();
+  await f.worker.tick();
+  expect(f.writes).toEqual([["issues/12/comments", "POST", { body: "@dependabot recreate" }]]);
+});
+test("approved Loop checks retain a billing request and require a matching green GitHub rollup", async () => {
+  const repo = "bookmark-save",
+    branch = "stitch/task";
+  const f = await imported(repo);
+  f.run.head_branch = branch;
+  const gate = (green: boolean) =>
+    loopCI(
+      Object.assign(f.api, { confirmGreen: async () => green }),
+      repo,
+      12,
+      head,
+      base,
+      branch,
+      loopFallback(f.db, repo, 12, branch, head, base),
+    );
+  expect(await gate(true)).toBe("blocked");
+  expect(requests(f.db, [])[0]).toMatchObject({ loop: true, workflow: managedWorkflow, branch });
+  finishPC(f);
+  expect(await gate(false)).toBe("blocked");
+  expect(requests(f.db, [])).toHaveLength(0);
+  expect(await gate(true)).toBe("passed");
 });

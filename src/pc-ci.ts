@@ -24,6 +24,7 @@ export async function unstarted(
   repo: string,
   sha: string,
   run: any,
+  required: readonly string[] = checks[repo],
 ): Promise<PCRequest | undefined> {
   if (
     run?.status !== "completed" ||
@@ -43,17 +44,17 @@ export async function unstarted(
   if (
     !Array.isArray(jobs) ||
     jobs.length !== total_count ||
-    !checks[repo].every((name) => jobs.filter((j) => j.name === name).length === 1)
+    !required.every((name) => jobs.filter((j) => j.name === name).length === 1)
   )
     return;
   const checkIds: number[] = [];
   for (const job of jobs) {
-    if (job.conclusion === "skipped" && !checks[repo].includes(job.name)) continue;
+    if (job.conclusion === "skipped" && !required.includes(job.name)) continue;
     if (
       job.run_id !== run.id ||
       job.run_attempt !== run.run_attempt ||
       job.head_sha !== sha ||
-      !checks[repo].includes(job.name)
+      !required.includes(job.name)
     )
       return;
     if (job.conclusion === "success") continue;

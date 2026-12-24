@@ -11,6 +11,7 @@ import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
+import { loopFallback } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { inspectionOnly } from "./review-model";
@@ -60,7 +61,7 @@ const hold = (note: string): ReviewResult => ({ action: "hold", note });
 export class LoopReview {
   private budget;
   constructor(
-    db: Database,
+    private db: Database,
     private effects: LoopEffects,
     private config: ReviewConfig,
   ) {
@@ -418,7 +419,16 @@ export class LoopReview {
     }
     if (row.reviewDecision === "REVIEW_REQUIRED" || feedback.verdict === "uncertain")
       return hold("Esperando una revisión obligatoria.");
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!).catch(() => "blocked");
+    if (!(await check())) return stale();
+    const ci = await loopCI(
+      api,
+      repo,
+      num,
+      sha,
+      base,
+      item.branch!,
+      loopFallback(this.db, repo, num, item.branch!, sha, base),
+    ).catch(() => "blocked");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
     if (ci === "failed") {
       const note =
