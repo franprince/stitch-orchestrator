@@ -4,3 +4,6 @@
 2. In Stitch, persist bot provenance and subscription decisions, coordinate repairs, enforce fresh CI and recheck before writes.
 3. Exercise the isolated dispatcher and worker tests. Ship the workflow first, then the verified worker and local agents. Inspect live results for the registered projects.
 4. Replay the dropped Bun platform metadata case, verify a frozen install, then ship the bounded correction and inspect its receipt.
+5. Bind failed job metadata and extract only recognized diagnostics. Check the trusted workflow for the exact image being built.
+6. Dispatch a separate, durable Codex diagnosis. Revalidate it before applying an expected-head correction or closing an incompatible proposal. Continue through the normal review and CI loop.
+7. Replay the historical Asaichi #425 failure against the accepted correction. Verify negative cases, checks, deployment provenance and the live worker.

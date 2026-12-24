@@ -56,14 +56,16 @@ export async function lockRepair(api: API, x: Dependency, file: { patch: string;
 
 // GitHub rejects a concurrent push atomically. No branch, commit text,
 // package versions or replacement bytes are supplied by the reviewer.
-export async function commitLock(x: Dependency, contents: string) {
+export async function commitDependency(x: Dependency, contents: string, path = "bun.lock") {
   const token = process.env.GITHUB_TOKEN;
   if (
     !token ||
     githubRetryAt() ||
     !oid.test(x.head) ||
     !/^[a-z0-9][a-z0-9-]{0,99}$/.test(x.repo) ||
-    !x.branch.startsWith("dependabot/")
+    !x.branch.startsWith("dependabot/") ||
+    (path !== "bun.lock" &&
+      (!/^(?:[\w@+-][\w.@+-]*\/)*Dockerfile(?:\.[\w-]+)?$/.test(path) || path.includes("..")))
   )
     throw Error("Invalid dependency branch");
   const res = await fetch("https://api.github.com/graphql", {
@@ -73,14 +75,19 @@ export async function commitLock(x: Dependency, contents: string) {
     signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
       query:
-        "mutation RestoreBunPlatforms($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}",
+        "mutation RepairDependency($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}",
       variables: {
         input: {
           branch: { repositoryNameWithOwner: fullName(x.repo), branchName: x.branch },
           expectedHeadOid: x.head,
-          message: { headline: "fix(deps): preserve native library constraints in bun.lock" },
+          message: {
+            headline:
+              path === "bun.lock"
+                ? "fix(deps): preserve native library constraints in bun.lock"
+                : "fix(deps): align the Alpine package pin with the updated image",
+          },
           fileChanges: {
-            additions: [{ path: "bun.lock", contents: Buffer.from(contents).toString("base64") }],
+            additions: [{ path, contents: Buffer.from(contents).toString("base64") }],
           },
         },
       },

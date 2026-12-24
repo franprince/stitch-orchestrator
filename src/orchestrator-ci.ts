@@ -4,7 +4,7 @@ import { ownRepo } from "./loop-api";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
-const required = [
+export const orchestratorJobs = [
   ["ci.yml", "Verify"],
   ["container-release.yml", "Build and smoke test container"],
 ] as const;
@@ -22,7 +22,7 @@ export async function orchestratorCI(
   const runs = await api(prRunsPath(head));
   if (!Array.isArray(runs?.workflow_runs) || runs.total_count !== runs.workflow_runs.length)
     return "ci_failed";
-  for (const [workflow, name] of required) {
+  for (const [workflow, name] of orchestratorJobs) {
     const run = runs.workflow_runs
       .filter((r: { path?: string }) => r.path === ".github/workflows/" + workflow)
       .sort((a: { id: number }, b: { id: number }) => b.id - a.id)[0];
