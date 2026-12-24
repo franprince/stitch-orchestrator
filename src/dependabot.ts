@@ -240,15 +240,12 @@ export class Dependencies {
     const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
     if (gate.state === "failed") {
       const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);
-      const freshPR = async () => {
-        const live = await fresh();
-        if (live?.mergeable === true) return live;
-      };
       const currentFailure = async () => {
         const latest = await dependencyCI(api, x);
         if (latest.state !== "failed" || failureKey(x, patch, latest.failures) !== seen.attempt)
           return;
-        return freshPR();
+        const live = await fresh();
+        if (live?.mergeable === true) return live;
       };
       let verified = seen.evidence;
       const verify = async () => {
@@ -271,7 +268,7 @@ export class Dependencies {
             await verify();
             return currentFailure();
           },
-          freshPR,
+          currentFailure,
         );
         return this.save(x, state);
       };

@@ -1233,8 +1233,8 @@ test("failing private runs fetch attempt jobs once in dependencyCI for both real
   }
 });
 
-test("first-sight and cached transient retries deduplicate diagnosis, job fetches and post-label checks", async () => {
-  // First-sight transient failure retry: 1 log fetch (diagnosisFor), 2 dependencyCI runs, 2 jobs fetches
+test("first-sight and cached transient retries deduplicate diagnosis, job fetches and post-label log downloads", async () => {
+  // First-sight transient failure retry: 1 log fetch (diagnosisFor), 3 dependencyCI runs, 3 jobs fetches
   {
     const f = fixture();
     f.enableClaude();
@@ -1283,14 +1283,15 @@ test("first-sight and cached transient retries deduplicate diagnosis, job fetche
     }
     expect(f.writes).toEqual([retryPost]);
     expect(paths.filter((p) => /^actions\/jobs\/\d+\/logs$/.test(p))).toHaveLength(1);
-    expect(paths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(2);
+    expect(paths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(3);
     expect(paths.filter((p) => p.includes("/jobs?"))).toEqual([
+      "actions/runs/42/attempts/1/jobs?per_page=100",
       "actions/runs/42/attempts/1/jobs?per_page=100",
       "actions/runs/42/attempts/1/jobs?per_page=100",
     ]);
   }
 
-  // Later-tick cached receipt retry: 1 pre-reservation log fetch, 2 dependencyCI runs, 2 jobs fetches
+  // Later-tick cached receipt retry: 1 pre-reservation log fetch, 3 dependencyCI runs, 3 jobs fetches
   {
     const f = await networkFailure();
     ageAttempt(f);
@@ -1303,16 +1304,25 @@ test("first-sight and cached transient retries deduplicate diagnosis, job fetche
     await worker.tick();
     expect(f.writes).toEqual([retryPost]);
     expect(paths.filter((p) => /^actions\/jobs\/\d+\/logs$/.test(p))).toHaveLength(1);
-    expect(paths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(2);
+    expect(paths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(3);
     expect(paths.filter((p) => p.includes("/jobs?"))).toEqual([
+      "actions/runs/42/attempts/1/jobs?per_page=100",
       "actions/runs/42/attempts/1/jobs?per_page=100",
       "actions/runs/42/attempts/1/jobs?per_page=100",
     ]);
   }
 });
 
-test("post-prepareLabel head, base, review, mergeable or busy changes abort requestCI without re-running CI", async () => {
-  for (const mode of ["head", "base", "review", "unmergeable", "busy"] as const) {
+test("post-prepareLabel PR or CI state changes abort requestCI without re-downloading logs", async () => {
+  for (const mode of [
+    "head",
+    "base",
+    "review",
+    "unmergeable",
+    "busy",
+    "queued",
+    "attempt",
+  ] as const) {
     const f = await networkFailure();
     ageAttempt(f);
     let repoBusy = false;
@@ -1333,6 +1343,12 @@ test("post-prepareLabel head, base, review, mergeable or busy changes abort requ
           });
         if (mode === "unmergeable") f.pr.mergeable = false;
         if (mode === "busy") repoBusy = true;
+        if (mode === "queued")
+          f.runs.push({ ...structuredClone(f.run), id: 43, status: "queued", conclusion: "" });
+        if (mode === "attempt") {
+          f.run.run_attempt = 2;
+          for (const j of f.jobs) j.run_attempt = 2;
+        }
       }
       return res;
     };
@@ -1345,7 +1361,7 @@ test("post-prepareLabel head, base, review, mergeable or busy changes abort requ
       )
       .get();
     expect(dispatch?.state).toBe("unknown");
-    expect(postLabelPaths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(0);
+    expect(postLabelPaths.filter((p) => p.startsWith("actions/runs?"))).toHaveLength(1);
     expect(postLabelPaths.filter((p) => /^actions\/jobs\/\d+\/logs$/.test(p))).toHaveLength(0);
   }
 });
