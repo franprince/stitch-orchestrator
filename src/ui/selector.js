@@ -14,7 +14,7 @@ function selectorDetail() {
   for (const { repo } of projects) projectSelect.add(new Option(repo, repo));
   if (projects.some((s) => s.repo === $("repo").value)) projectSelect.value = $("repo").value;
   const section = div("selector-panel");
-  const editor = div("");
+  const editor = div("selector-editor");
   let activeRepo = projectSelect.value;
   let isCurrentDirty = () => false;
   let requestDiscardConfirm = () => {};
@@ -35,7 +35,8 @@ function selectorDetail() {
     const item = projects.find((s) => s.repo === projectSelect.value);
     const { repo, mode, settings, models, integrations, revision } = item;
     activeRepo = repo;
-    const form = el("form");
+    const form = el("form", "dialog-form");
+    const formBody = div("dialog-body");
     const useAPI = Object.assign(el("input"), { type: "checkbox", name: "metered", value: "yes" });
     const consent = el(
       "label",
@@ -153,7 +154,7 @@ function selectorDetail() {
     }
     if (mode !== "routine") {
       const options = mode === "github" ? ["haiku", "codex", "sonnet", "opus", "astra"] : models;
-      form.append(
+      formBody.append(
         el("h3", "", "Revisión de cada PR"),
         div(
           "selector-grid primary-grid",
@@ -175,7 +176,7 @@ function selectorDetail() {
         ),
       );
     } else {
-      form.append(
+      formBody.append(
         el(
           "p",
           "",
@@ -183,7 +184,7 @@ function selectorDetail() {
         ),
       );
     }
-    form.append(
+    formBody.append(
       el("h3", "", "Umbrales de complejidad"),
       div(
         "selector-grid",
@@ -229,7 +230,7 @@ function selectorDetail() {
     const actions = div("selector-actions flex");
     const mutation = createModalMutation({ actions, submitButton: save });
     actions.append(mutation.feedback, consent, dirtyConfirm, reset, preview, save);
-    form.append(actions);
+    form.append(formBody, actions);
     function syncButtons() {
       const paid = Object.values(controls).some((input) => input.value === "astra");
       consent.hidden = !paid;
