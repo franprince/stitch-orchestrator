@@ -356,11 +356,13 @@ El worker compara las aserciones y reglas del parche con las que ya tenía el co
 
 Si solo cambia la documentación o falta un control reconocible, el worker pide la prueba o regla una vez más. Después espera otro commit sin autorizar el merge ni la integración por lote. El requisito se conserva en SQLite para la misma tarea, solución y PR aunque cambie la base o se reinicie el worker. Al actualizar las rutinas de Claude, usá las [instrucciones de revisión](tools/loop-review-routine.md) que incluyen `context.regression`.
 
-### Importar apps de Loops
+### Importar y gestionar apps de Loops
 
-En [Loops](https://stitch.franprince.dev/dashboard#loops), abrí **Importar apps**, marcá hasta 50 proyectos y confirmá la selección. El panel consulta los workspaces de Stitch con un único repositorio compatible de `franprince`. Las apps ya vinculadas y las coincidencias ambiguas aparecen deshabilitadas. Antes de guardar, el servidor vuelve a comprobar cada workspace y su rama base. Si cambia la selección disponible, volvé a consultar el catálogo.
+En [Loops](https://stitch.franprince.dev/dashboard#loops), abrí **Gestionar apps** para ver las apps agrupadas en **Importadas**, **Disponibles**, **Configuradas en el servidor** y **No disponibles** (ambiguas o en pausa). Para sumar proyectos, marcá hasta 50 apps disponibles y confirmá la selección. El panel consulta los workspaces de Stitch con un único repositorio compatible de `franprince`. Antes de guardar, el servidor vuelve a comprobar cada workspace y su rama base. Si cambia la selección disponible, volvé a consultar el catálogo.
 
-Se guarda la selección en `loop_imports` en SQLite y se actualizan Loops y Pull requests sin redesplegar. La configuración explícita del servidor tiene prioridad. Las listas `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS` se conservan. El alta de lotes y releases sigue su procedimiento habitual.
+Las apps importadas se guardan en `loop_imports` en SQLite y actualizan Loops y Pull requests sin redesplegar. Podés quitar cualquier app importada desde el mismo diálogo con **Quitar** y confirmación en línea, incluso si ya no figura en el catálogo remoto de Stitch. Quitarla del panel no modifica Stitch, cancela los pedidos locales pendientes en `loop_orders`, la excluye de Loops y Pull requests sin reiniciar y cierra su pausa individual en SQLite salvo si el proyecto sigue habilitado en `ENABLED_REPOS` (la pausa global siempre se conserva).
+
+Las apps con workspace configurado en el servidor y el propio `stitch-orchestrator` figuran en **Configuradas en el servidor** y no se pueden quitar desde el panel. La configuración explícita del servidor tiene prioridad. Las listas `ENABLED_REPOS`, `BATCH_REPOS` y `RELEASE_REPOS` se conservan. El alta de lotes y releases sigue su procedimiento habitual.
 
 Si la rama base del workspace está vacía o es distinta de `develop`, la app importada queda en **Solo lectura** hasta que Stitch confirme `develop`. Para ver los PRs, la credencial de GitHub del worker necesita acceso al repositorio. Si falta ese acceso, el panel sigue mostrando los datos de Loops.
 
