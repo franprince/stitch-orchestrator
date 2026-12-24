@@ -31,6 +31,7 @@ function fixture() {
   const { db } = new Queue();
   const metrics = new Metrics(db);
   const events: string[] = [];
+  const messages: string[] = [];
   const goal = { id: "g", title: "Fix", health: 2 };
   const task: LoopTask = {
     id: "t",
@@ -73,6 +74,17 @@ function fixture() {
       patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
     },
   ];
+  const addCheck = () => {
+    files.push({
+      filename: "src/calc.test.ts",
+      status: "added",
+      additions: 1,
+      deletions: 0,
+      patch: '@@ -0,0 +1 @@\n+test("zero", () => expect(calc(0)).toBe(1));',
+    });
+    pr.changed_files++;
+    pr.additions++;
+  };
   const sync = () => {
     db.run("INSERT OR REPLACE INTO fetched VALUES(?,?)", [repo, new Date().toISOString()]);
     db.run("INSERT OR REPLACE INTO metrics VALUES(?,?,?)", [
@@ -158,6 +170,7 @@ function fixture() {
       task.remoteArchived = true;
     },
     message: async (_r, _b, id, text) => {
+      messages.push(text);
       events.push((text.startsWith("Detené") ? "stop " : "fix ") + id);
       return "message";
     },
@@ -231,6 +244,9 @@ function fixture() {
   return {
     db,
     events,
+    messages,
+    files,
+    addCheck,
     goal,
     task,
     board,
@@ -290,7 +306,7 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "token",
   };
-  let body: { id: string; branch: string } | undefined;
+  let body: { id: string; branch: string; head_sha: string } | undefined;
   s.cycle.request = (async (url: string, init: RequestInit) => {
     s.events.push(url);
     body = JSON.parse(JSON.parse(String(init.body)).text);
@@ -310,7 +326,7 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
         stats: { total: 0 },
         commit: {
           message: [
-            "Stitch-Review: " + body?.id + " 8 " + head,
+            "Stitch-Review: " + body?.id + " 8 " + body?.head_sha,
             JSON.stringify({
               verdict,
               path: verdict === "repair" ? "src/calc.ts" : "",
@@ -326,6 +342,9 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
   return {
     ...s,
     body: () => body,
+    approve: () => {
+      verdict = "approve";
+    },
     sign: (id: string, sha = base) => {
       session = id;
       parent = sha;
@@ -416,6 +435,7 @@ test("model pickup, repair, new review, merge without CI, Stitch resolution and 
   const next = s.boot();
   await next.tick();
   expect(s.events).toHaveLength(4);
+  s.addCheck();
   s.pr.head.sha = "c".repeat(40);
   s.sync();
   await next.tick();
@@ -444,6 +464,145 @@ test("model pickup, repair, new review, merge without CI, Stitch resolution and 
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='generate'");
   await next.tick();
   expect(s.events.filter((e) => e === "generate g")).toHaveLength(2);
+});
+
+test("a repair needs fresh executable coverage even after approval, a restart and base drift", async () => {
+  const s = fixture();
+  s.addCheck();
+  s.control.verdict = "repair";
+  await s.loops.tick();
+  expect(s.messages[0]).toContain("prueba de regresión");
+  expect(s.messages[0]).toContain("lint");
+  expect(s.messages[0]).toContain("validación estática");
+  s.control.verdict = "approve";
+  s.pr.head.sha = "c".repeat(40);
+  s.pr.base.sha = "d".repeat(40);
+  s.files[0].patch = "@@ -1 +1 @@\n-return x;\n+return x+2;";
+  s.sync();
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["loop_review", "fix t", "loop_review", "fix t"]);
+  expect(s.messages[1]).toContain(head);
+  expect(s.messages[1]).toContain("Comprobar el resultado.");
+  expect(s.pr.merged).toBeFalse();
+  s.pr.head.sha = "e".repeat(40);
+  s.sync();
+  const missing = s.boot();
+  await missing.tick();
+  expect(s.messages).toHaveLength(2);
+  expect(missing.view().projects[0].goals[0].progress).toContain("regresión");
+  expect(s.pr.merged).toBeFalse();
+  s.files[1].patch = '@@ -0,0 +1 @@\n+test("zero", () => expect(calc(0)).toBe(2));';
+  s.pr.head.sha = "f".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.events.at(-2)).toBe("loop_review");
+  expect(s.pr.merged).toBeTrue();
+});
+
+test("routine handoff cannot use prose as a regression check or lose the requirement after approval", async () => {
+  const s = reviewFixture("repair");
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.boot().tick();
+  expect(s.messages[0]).toContain("prueba de regresión");
+  s.addCheck();
+  s.files[1].filename = "TESTING.md";
+  s.pr.head.sha = "c".repeat(40);
+  s.sync();
+  s.approve();
+  await s.boot().tick();
+  expect(s.body()).toMatchObject({
+    context: { regression: { reason: "Dictamen confirmado.", checks: [] } },
+  });
+  const missing = s.boot();
+  await missing.tick();
+  expect(missing.allowsReview(repo, 8, s.pr.head.sha, base)).toBeFalse();
+  expect(s.messages).toHaveLength(2);
+  s.files[1].filename = "src/calc.test.ts";
+  s.pr.head.sha = "d".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.body()).toMatchObject({
+    context: { regression: { checks: ["src/calc.test.ts"] } },
+  });
+  const approved = s.boot();
+  await approved.tick();
+  expect(approved.allowsReview(repo, 8, s.pr.head.sha, base)).toBeTrue();
+  s.files[1].filename = "TESTING.md";
+  s.pr.head.sha = "e".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  const removed = s.boot();
+  await removed.tick();
+  expect(removed.allowsReview(repo, 8, s.pr.head.sha, base)).toBeFalse();
+  expect(removed.capacity().credit.used).toBe(0);
+});
+
+test("a new safeguard still needs review and CI on the exact revision", async () => {
+  const s = fixture();
+  s.control.verdict = "repair";
+  await s.loops.tick();
+  s.addCheck();
+  s.control.verdict = "approve";
+  s.control.ci = true;
+  s.pr.head.sha = "c".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.events).toEqual(["loop_review", "fix t", "loop_review"]);
+  s.pr.head.sha = "d".repeat(40);
+  s.sync();
+  s.control.verdict = "wait";
+  s.control.ci = false;
+  await s.boot().tick();
+  expect(s.events.at(-1)).toBe("loop_review");
+  expect(s.pr.merged).toBeFalse();
+});
+
+test("GitHub findings require coverage even if the model approved the rejected patch", async () => {
+  const s = fixture();
+  s.db.run("UPDATE metrics SET data=json_set(data,'$.codexReview','FINDINGS')");
+  await s.loops.tick();
+  expect(s.messages[0]).toContain("prueba de regresión");
+  s.pr.head.sha = "c".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+  s.addCheck();
+  s.files[1].filename = "tools/check-calc.ts";
+  s.files[1].patch = '@@ -0,0 +1 @@\n+if (calc(0) !== 1) throw new Error("wrong value");';
+  s.pr.head.sha = "d".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  expect(s.pr.merged).toBeTrue();
+});
+
+test("regression evidence is local to the task and only recorded for a current diagnosis", async () => {
+  for (const change of ["assessment", "task", "workspace", "stale", "conflict"]) {
+    const s = fixture();
+    s.control.verdict = "repair";
+    if (change === "conflict")
+      s.db.run("UPDATE metrics SET data=json_set(data,'$.conflict',json('true'))");
+    if (change === "stale")
+      s.control.respond = () => {
+        s.control.paused = true;
+      };
+    await s.loops.tick();
+    if (change === "stale") expect(s.messages).toHaveLength(0);
+    else if (change === "conflict") expect(s.messages[0]).not.toContain("prueba de regresión");
+    else expect(s.messages[0]).toContain("prueba de regresión");
+    if (change === "assessment") s.task.assessment = "other";
+    if (change === "task") s.task.id = "other";
+    if (change === "workspace") s.board.workspace = "other";
+    s.control.respond = () => {};
+    s.control.paused = false;
+    s.control.verdict = "approve";
+    s.pr.head.sha = "c".repeat(40);
+    s.sync();
+    await s.boot().tick();
+    expect(s.pr.merged).toBeTrue();
+  }
 });
 
 test("Great prevents starts and generations, but does not abandon verified existing work", async () => {
@@ -809,6 +968,12 @@ test("an ambiguous message on one commit cannot authorize another repair or merg
   s.pr.base.sha = "d".repeat(40);
   await s.boot().tick();
   expect(s.events).toEqual(["loop_review", "lost"]);
+  s.pr.head.sha = "e".repeat(40);
+  s.sync();
+  await s.boot().tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["loop_review", "lost", "loop_review", "lost"]);
+  expect(s.pr.merged).toBeFalse();
 });
 
 test("only a confirmed failed job can initiate CI repair", async () => {
@@ -840,6 +1005,13 @@ test("only a confirmed failed job can initiate CI repair", async () => {
   await s.loops.tick();
   await s.boot().tick();
   expect(s.events).toEqual(["loop_review", "fix t"]);
+  expect(s.messages[0]).toContain("prueba de regresión");
+  s.pr.head.sha = "c".repeat(40);
+  s.sync();
+  s.cycle.client = () => s.api;
+  await s.boot().tick();
+  expect(s.pr.merged).toBeFalse();
+  expect(s.messages[1]).toContain("control de regresión");
 });
 
 test("a provider refusal cools all roles on that credential without spending another slot", async () => {
