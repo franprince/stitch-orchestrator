@@ -17,6 +17,7 @@ import { Queue } from "./queue";
 import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
+import { symbols } from "./ui/icons";
 import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -2829,6 +2830,9 @@ function createPanelHarness(
       metrics,
       display,
       displayList,
+      reviewNode,
+      batchMap,
+      modelLabel,
       paginate,
       batchDetail,
       prDetail,
@@ -10757,6 +10761,30 @@ function collectText(node: any): string {
   if (!node || typeof node !== "object") return "";
   return (node.textContent || "") + (node.children ?? []).map(collectText).join("");
 }
+
+test("compact and expanded maps and PR labels use the displayed reviewer's icon", () => {
+  const { api, elements } = createPanelHarness(sampleSnapshot());
+  for (const [, id] of symbols.matchAll(/<symbol id="(i-[^"]+)"/g)) elements.set(id, { id });
+  const item = (model: string, pr = 1) => ({ pr, title: "Demo", files: 1, primary: { model } });
+  const iconHref = (node: any) =>
+    collectNodes(node, (n) => n.tagName === "USE")[0]?.getAttribute("href");
+  for (const [model, expected] of [
+    ["codex", "#i-codex"],
+    ["opus", "#i-claude"],
+    ["astra", "#i-openai"],
+    ["mixed", "#i-layers"],
+  ]) {
+    const items = model === "mixed" ? [item("codex"), item("opus", 2)] : [item(model)];
+    const batch = { id: "demo", repo, state: "awaiting", cloud: true, items };
+    const [review] = collectNodes(api.batchMap(batch), (n) =>
+      n.className.startsWith("map-node review"),
+    );
+    expect(iconHref(review)).toBe(expected);
+    expect(iconHref(api.reviewNode(batch))).toBe(expected);
+  }
+  expect(iconHref(api.modelLabel(null, { codexReview: "RUNNING" }))).toBe("#i-codex");
+  expect(iconHref(api.modelLabel({ review: { model: "opus", reasons: [] } }))).toBe("#i-claude");
+});
 
 test("batchDetail opens modal for both batch object and batch ID with titled, untitled, missing-sha, and stale items", async () => {
   const now = Date.now();

@@ -118,6 +118,7 @@ function batchMap(b) {
   const sources = div("map-sources");
   const wires = join(b.items.length);
   const verdict = verdictKey(b);
+  const reviewer = modelName(b) || (repair ? "Opus" : "Sin registro");
   let nodes;
   if (repair) {
     const repairPhase = paused
@@ -173,8 +174,8 @@ function batchMap(b) {
       mapNode(
         "review",
         repairPhase === "waiting" || repairPhase === "current" ? "pending" : repairPhase,
-        modelName(b) || "Opus",
-        icon("stitch"),
+        reviewer,
+        icon(modelIcon(reviewer)),
         repairCaption,
       ),
       mapNode(
@@ -191,8 +192,8 @@ function batchMap(b) {
       mapNode(
         "review",
         verdict,
-        modelName(b) || "Sin registro",
-        icon("stitch"),
+        reviewer,
+        icon(modelIcon(reviewer)),
         (verdicts[verdict] || verdicts.unknown)[0],
       ),
       mapNode("checks", ci, pr, nodeStatus(ci), ciStatus[ci]),
