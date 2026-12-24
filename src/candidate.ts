@@ -145,9 +145,10 @@ export function sourceScope(count: number, lines: number, files: ChangedFile[]):
 }
 
 type Inspection =
-  | { item: Item & { lines: number }; eligibility?: never }
+  | { item: Item & { lines: number }; pull: Awaited<ReturnType<API>>; eligibility?: never }
   | {
       item?: never;
+      pull?: never;
       status: "sensitive" | "waiting" | "skipped";
       reason: string;
       eligibility?: EligibilityStatus;
@@ -195,6 +196,7 @@ export async function inspectSource(
       };
     files.push(...page);
   }
+  let pull = p;
   if (p.changed_files > filePageSize) {
     const current = await api("pulls/" + pr);
     if (
@@ -207,6 +209,7 @@ export async function inspectSource(
         status: "waiting",
         reason: "El PR cambió mientras se consultaban los archivos.",
       };
+    pull = current;
   }
 
   const scope = sourceScope(p.changed_files, lines, files);
@@ -251,6 +254,7 @@ export async function inspectSource(
       conflict: p.mergeable === false || p.mergeable_state === "dirty",
       incomplete: files.some((f) => typeof f.patch !== "string" || f.status === "removed"),
     },
+    pull,
   };
 }
 

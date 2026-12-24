@@ -266,11 +266,16 @@ export class LoopCycle {
           continue;
         }
         const verified = async () => {
-          if (!(await this.workspace(ctx))) return false;
-          const live = await this.api.readTask(repo, board, t.id);
-          if (!current()) return false;
-          for (const k of t.insights) {
-            const insight = await this.api.insight(repo, board, k);
+          if (!current() || board.readOnly) return false;
+          const [ok, live, insights] = await Promise.all([
+            this.workspace(ctx),
+            this.api.readTask(repo, board, t.id),
+            Promise.all(t.insights.map((k) => this.api.insight(repo, board, k))),
+          ]);
+          if (!ok || !current()) return false;
+          for (let i = 0; i < t.insights.length; i++) {
+            const k = t.insights[i];
+            const insight = insights[i];
             if (
               active.has(k)
                 ? insight.state !== "ACTIVE" ||
@@ -373,7 +378,7 @@ export class LoopCycle {
         if (result.action === "repair") {
           // inspect already metered this verdict. A repair message to
           // Stitch does not require a second direct model request.
-          if (!(await verified()) || !eligible()) {
+          if ((!result.verified && !(await verified())) || !eligible()) {
             waiting(t, syncing);
             continue;
           }
@@ -505,22 +510,26 @@ export class LoopCycle {
 
   private async finish(ctx: Context, t: LoopTask, integrated: boolean) {
     const { repo, board, current } = ctx;
-    if (!(await this.workspace(ctx))) return syncing;
-    const remote = await this.api.readTask(repo, board, t.id);
-    if (!current() || !sameTaskSnapshot(remote, t) || !terminal.has(remote.state)) return syncing;
-    if (
-      t.insights.some((key) =>
-        board.tasks.some(
-          (other) => other.id !== t.id && other.insights.includes(key) && !other.remoteArchived,
-        ),
-      )
-    )
-      return "Sugerencia compartida por varias tareas.";
+    if (!current() || board.readOnly) return syncing;
+    const shared = t.insights.some((key) =>
+      board.tasks.some(
+        (other) => other.id !== t.id && other.insights.includes(key) && !other.remoteArchived,
+      ),
+    );
+    const activeKeys = shared
+      ? []
+      : t.insights.filter((key) => board.activeInsights?.some((i) => i.id === key));
+    const [ok, remote, initialEtags] = await Promise.all([
+      this.workspace(ctx),
+      this.api.readTask(repo, board, t.id),
+      Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key))),
+    ]);
+    if (!ok || !current() || !sameTaskSnapshot(remote, t) || !terminal.has(remote.state))
+      return syncing;
+    if (shared) return "Sugerencia compartida por varias tareas.";
+    let etags = initialEtags;
     if (!integrated && !remote.remoteArchived && current()) {
-      for (const key of t.insights) {
-        if (!board.activeInsights?.some((i) => i.id === key)) continue;
-        if (!(await this.activeInsightEtag(ctx, key)) || !current()) return syncing;
-      }
+      if (etags.some((etag) => !etag) || !current()) return syncing;
       const result = await this.effects.once(
         repo,
         "archive",
@@ -529,11 +538,12 @@ export class LoopCycle {
         () => this.api.archiveTask(repo, board, t.id),
       );
       if (result.state !== "sent") return unknown;
+      etags = await Promise.all(activeKeys.map((key) => this.activeInsightEtag(ctx, key)));
     }
     // Never resolve a shared issue based on one of several owners.
-    for (const key of t.insights) {
-      if (!board.activeInsights?.some((i) => i.id === key)) continue;
-      const etag = await this.activeInsightEtag(ctx, key);
+    for (let i = 0; i < activeKeys.length; i++) {
+      const key = activeKeys[i];
+      const etag = etags[i];
       if (!current() || !etag) return syncing;
       const receipt = await this.effects.once(
         repo,
