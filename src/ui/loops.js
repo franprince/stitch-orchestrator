@@ -635,38 +635,53 @@ function createLoopPanel() {
         el("h3", "loop-app-section-title", title),
         div("loop-app-group", ...rows),
       );
-
-    let activeConfirm = null;
-    const removeApp = async (app, confirmBtn) => {
+    const readonlyRow = (app, badge) =>
+      div(
+        "loop-app loop-app-readonly",
+        span("loop-app-name", githubRepo(app.repo)),
+        el("small", "loop-app-badge", badge),
+      );
+    const submitCatalog = async (body, busyBtn, busyLabel, errorMessage, onSuccess) => {
       if (saving || !current()) return;
       saving = true;
       lockControls();
-      confirmBtn.textContent = "Quitando…";
+      busyBtn.textContent = busyLabel;
       feedback.textContent = "";
-      const body = new URLSearchParams({
-        action: "remove",
-        repo: app.repo,
-        confirm: "remove:1",
-      });
       try {
         const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
         if (result.reloaded) return;
         if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
         if (current()) $("detail").close();
-        expanded.delete(app.repo);
-        if ($("repo").value === app.repo) $("repo").value = "";
-        if (location.hash === "#loops") {
-          if (!picks.size || loop === app.repo || loop.startsWith(app.repo + "\0")) reset();
-          invalidate();
-          loopNotice("App quitada del panel.");
-        }
+        onSuccess();
       } catch {
-        return failed("No se pudo quitar la app. Consultá el catálogo antes de reintentar.");
+        return failed(errorMessage);
       } finally {
         saving = false;
       }
       await refresh();
     };
+
+    let activeConfirm = null;
+    const removeApp = (app, confirmBtn) =>
+      submitCatalog(
+        new URLSearchParams({
+          action: "remove",
+          repo: app.repo,
+          confirm: "remove:1",
+        }),
+        confirmBtn,
+        "Quitando…",
+        "No se pudo quitar la app. Consultá el catálogo antes de reintentar.",
+        () => {
+          expanded.delete(app.repo);
+          if ($("repo").value === app.repo) $("repo").value = "";
+          if (location.hash === "#loops") {
+            if (!picks.size || loop === app.repo || loop.startsWith(app.repo + "\0")) reset();
+            invalidate();
+            loopNotice("App quitada del panel.");
+          }
+        },
+      );
 
     if (imported.length) {
       const rows = imported.map((app) => {
@@ -741,24 +756,12 @@ function createLoopPanel() {
     }
 
     if (configured.length) {
-      const rows = configured.map((app) =>
-        div(
-          "loop-app loop-app-readonly",
-          span("loop-app-name", githubRepo(app.repo)),
-          el("small", "loop-app-badge", "Configurada en el servidor"),
-        ),
-      );
+      const rows = configured.map((app) => readonlyRow(app, "Configurada en el servidor"));
       list.append(section("Configuradas en el servidor (" + configured.length + ")", rows));
     }
 
     if (other.length) {
-      const rows = other.map((app) =>
-        div(
-          "loop-app loop-app-readonly",
-          span("loop-app-name", githubRepo(app.repo)),
-          el("small", "loop-app-badge", unavailable[app.status] || "No disponible"),
-        ),
-      );
+      const rows = other.map((app) => readonlyRow(app, unavailable[app.status] || "No disponible"));
       list.append(section("No disponibles (" + other.length + ")", rows));
     }
 
@@ -767,36 +770,28 @@ function createLoopPanel() {
     }
 
     submit.onclick = async () => {
-      if (saving || submit.disabled || !current()) return;
-      saving = true;
-      lockControls();
-      submit.textContent = "Importando…";
+      if (submit.disabled) return;
       const body = new URLSearchParams({ confirm: "import:" + selected.size });
       for (const key of selected) body.append("pick", key);
-      try {
-        const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
-        if (result.reloaded) return;
-        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
-        if (current()) $("detail").close();
-        for (const app of apps) if (selected.has(app.key)) expanded.add(app.repo);
-        if (location.hash === "#loops") {
-          $("repo").value = "";
-          if (!picks.size) reset();
-          invalidate();
-          loopNotice(
-            selected.size === 1
-              ? "App importada. Sincronizando…"
-              : "Apps importadas. Sincronizando…",
-          );
-        }
-      } catch {
-        return failed(
-          "No se pudo confirmar la importación. Consultá el catálogo antes de reintentar.",
-        );
-      } finally {
-        saving = false;
-      }
-      await refresh();
+      await submitCatalog(
+        body,
+        submit,
+        "Importando…",
+        "No se pudo confirmar la importación. Consultá el catálogo antes de reintentar.",
+        () => {
+          for (const app of apps) if (selected.has(app.key)) expanded.add(app.repo);
+          if (location.hash === "#loops") {
+            $("repo").value = "";
+            if (!picks.size) reset();
+            invalidate();
+            loopNotice(
+              selected.size === 1
+                ? "App importada. Sincronizando…"
+                : "Apps importadas. Sincronizando…",
+            );
+          }
+        },
+      );
     };
   }
 
