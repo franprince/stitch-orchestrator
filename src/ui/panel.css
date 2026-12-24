@@ -1484,9 +1484,15 @@ dialog .review-action {
   line-height: 1.3;
 }
 .schedule small {
+  display: block;
+  margin-top: 4px;
   color: var(--purple);
   font-weight: 550;
   font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.schedule > span {
+  display: block;
 }
 .schedule > span,
 #history p {
@@ -3607,11 +3613,37 @@ dialog .selector-consent:has(input:disabled) {
   gap: 8px;
   font-size: 12px;
 }
+.policy-footer {
+  border-top: 1px solid var(--line);
+  align-items: stretch;
+}
+.policy-footer .policy-edit {
+  border-top: 0;
+  flex: 1;
+  min-width: 0;
+}
+.policy-retry {
+  color: var(--orange);
+}
+.policy-settings {
+  border: 0;
+  border-left: 1px solid var(--line);
+  padding: 10px 14px;
+  color: var(--purple);
+  background: transparent;
+  justify-content: center;
+  flex: none;
+}
 .policy-edit:hover,
+.policy-settings:hover,
 .policy-days label:hover span {
   background: #a98cff12;
 }
-.policy-edit .icon {
+.policy-retry:hover {
+  background: color-mix(in srgb, var(--orange) 12%, transparent);
+}
+.policy-edit .icon,
+.policy-settings .icon {
   width: 15px;
   height: 15px;
 }
@@ -3649,6 +3681,14 @@ dialog .selector-consent:has(input:disabled) {
   width: 100%;
   min-width: 0;
 }
+.policy-field input[aria-invalid="true"] {
+  border-color: color-mix(in srgb, var(--pink) 70%, var(--border));
+}
+.policy-days-group {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
 .policy-days:not([hidden]) {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
@@ -3658,8 +3698,22 @@ dialog .selector-consent:has(input:disabled) {
   margin: 0;
   gap: 5px;
 }
+.policy-days[aria-invalid="true"] {
+  border: 1px solid color-mix(in srgb, var(--pink) 65%, var(--border));
+  border-radius: 10px;
+  padding: 6px 10px 10px;
+  background: color-mix(in srgb, var(--pink) 6%, transparent);
+}
 .policy-days legend {
   margin-bottom: 10px;
+}
+.policy-days[aria-invalid="true"] legend {
+  color: var(--pink);
+  margin-bottom: 0;
+  padding: 0 4px;
+}
+.policy-days label {
+  position: relative;
 }
 .policy-days input {
   position: absolute;
@@ -3681,8 +3735,19 @@ dialog .selector-consent:has(input:disabled) {
   background: #8568d82e;
   border-color: #8568d8;
 }
+.policy-days-error {
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--pink);
+}
 .policy-days input:focus-visible + span,
 .release-project button:focus-visible {
   outline: 2px solid var(--blue);
   outline-offset: -2px;
+}
+@media (max-width: 680px) {
+  .policy-settings {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
