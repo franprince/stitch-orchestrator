@@ -55,6 +55,12 @@ Si un cambio en `bun.lock` pierde la restricción de libc de un paquete idéntic
 
 El worker puede pedir una sola regeneración o rebase al bot y cerrar propuestas duplicadas o incompatibles con evidencia concreta. Antes de integrar, vuelve a comprobar el PR, las revisiones y la punta de `develop`. Exige una ejecución exitosa para ese PR, base y SHA. En Asaichi, la PC puede repetir los cuatro jobs tras confirmar un bloqueo de facturación y verificar que el workflow coincide con el de `develop`. Sin CI verificable, o si se necesita una migración o corrección externa, no se integra el cambio. Los estados quedan en `dependency_prs` y los cambios de estado aparecen como `Dependabot` en los logs.
 
+### CI para nuevos proyectos
+
+La [PC de respaldo](tools/pc-ci/README.md) detecta los repositorios que habilitás o importás en Loops. Si tienen `develop` y carecen de CI de PR, propone un workflow con un PR de un solo archivo. Lo integra después de comprobar la base, la punta y el resultado de las pruebas. Los workflows de PR existentes conservan sus controles.
+
+La plantilla reconoce proyectos de Node con npm, pnpm o Bun y archivo de bloqueo, Python con uv o requirements, Go, Rust y `make test`. Si no encuentra una verificación compatible, el PR queda sin integrar. En Bookmark Save y las nuevas instalaciones privadas, ante un bloqueo de facturación confirmado, la PC ejecuta la misma verificación en una VM descartable. Los errores de pruebas siguen el diagnóstico habitual. Para usar el respaldo con un workflow propio se necesita una integración específica.
+
 ### Diagnóstico de CI de Dependabot
 
 El worker verifica que el job haya corrido en el PR, la base y la punta actuales. Extrae señales de los pasos fallidos y descarta los logs completos y las URL firmadas. Si todos los fallos son transitorios, pide CI nuevo con la etiqueta `stitch-ci` tras uno y cinco minutos de espera, como máximo dos veces por base y punta. No envía estos fallos al modelo. Un bloqueo de facturación sigue el flujo de respaldo de la PC.
@@ -63,7 +69,7 @@ Para los demás fallos, Codex recibe el parche filtrado y las señales del diagn
 
 Claude recibe las referencias verificadas y las señales del fallo, sin parches ni logs. El worker valida la sesión, el commit vacío y los límites de la decisión. Puede ajustar una versión menor de apk en el Dockerfile de Alpine vinculado al paso fallido, pedir una regeneración de Dependabot o cerrar una actualización si se demostró la incompatibilidad. Ningún diagnóstico puede aprobar un merge. Antes de escribir comprueba de nuevo el intento, la evidencia, el PR y las revisiones. Cada cambio efectivo requiere revisión y CI exitoso para la base y la punta vigentes.
 
-Si el diagnóstico sigue sin resolverse, pide una ejecución de confirmación dentro del mismo límite. Si se agotan los intentos, `unresolved` libera el turno del proyecto. El PR queda abierto y el worker vuelve a comprobar GitHub sin reenviar la evidencia. Las decisiones y los intentos quedan en `loop_effects`. Para nuevos proyectos, configurá [las instrucciones de la rutina](tools/dependency-routine.md) con `bun tools/batch-routine.ts PROYECTO --loop` y habilitá el evento `labeled` en los workflows de PR para admitir reintentos. El worker no reetiqueta cambios de workflows ni integra sin CI verificable.
+Si el diagnóstico sigue sin resolverse, pide una ejecución de confirmación dentro del mismo límite. Si se agotan los intentos, `unresolved` libera el turno del proyecto. El PR queda abierto y el worker vuelve a comprobar GitHub sin reenviar la evidencia. Las decisiones y los intentos quedan en `loop_effects`. Para la segunda opinión de Claude, configurá [las instrucciones de la rutina](tools/dependency-routine.md) con `bun tools/batch-routine.ts PROYECTO --loop`. La plantilla ya incluye el evento `labeled` que permite reintentos. En un workflow propio hay que habilitarlo. El worker no reetiqueta cambios de workflows ni integra sin CI verificable.
 
 ## CI de respaldo en la PC
 
