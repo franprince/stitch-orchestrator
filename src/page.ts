@@ -263,6 +263,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
   <div class="dialog-body">
   <h3>Actividad por proyecto</h3>
+  <p>Cuando el panel se despliega por separado, los lotes siguen en curso durante una actualización de la interfaz. Recargá la página para ver los cambios. La sesión depende del worker.</p>
   <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
   <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones de a una por proyecto. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección.</p>
   <p>En <strong>Revisión y CI</strong> podés abrir el lote en curso. El CI en la PC libera el turno global y espera resultados para el mismo commit. <strong>Última publicación</strong> abre la release o el estado del despliegue directo en Dokploy.</p>
@@ -277,7 +278,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. En un lote de un solo PR con CI habilitado para <code>stitch-ci</code>, el worker usa el PR original y agrega un commit solo si hay ajustes. Los demás lotes usan un PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
+      <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Si GitHub interrumpe la ejecución sin fallos en los jobs, el worker puede volver a pedir CI una vez para el mismo PR aprobado con <code>stitch-ci</code>. Conserva la revisión y exige checks nuevos. Si vuelve a interrumpirse, revisá Actions y usá <strong>Reintentar CI</strong> en el detalle del lote. Un fallo de pruebas admite una corrección con Opus. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Según el horario de cada proyecto en Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
