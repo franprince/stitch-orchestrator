@@ -9,3 +9,5 @@ A completed task can return to review after a confirmed same-head request if the
 Under load a read-only verification request must survive a busy runner. Consume fresh confirmations before ordinary review rotation, without extending their validity or the lifetime of any dispatch request.
 
 When GitHub retains an old PR base and a managed fallback on that exact pair, a current approval and verified ancestry can request GitHub's non-forced branch update. Pin the head. Require a new review and CI on the resulting commit. Conflicts, changed workflows, missing approval and ambiguous results cannot trigger another write.
+
+A repaired Stitch head may have no saved request on the stale base. The worker may inspect the managed run on that exact pair to establish a job that never started. This only permits branch synchronization under the same approval and safety checks. Never dispatch the stale pair or reuse the earlier head’s result.
