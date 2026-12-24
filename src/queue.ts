@@ -71,10 +71,31 @@ export class Queue {
         ON jobs(state)
         WHERE state IN ('starting','running','unknown');
       CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
+      CREATE TABLE IF NOT EXISTS sync_order(
+        repo TEXT PRIMARY KEY,
+        next_seq INTEGER NOT NULL DEFAULT 0,
+        committed_seq INTEGER NOT NULL DEFAULT 0
+      );
     `);
   }
-  replace(repo: Repo, rows: Pull[], startedAt?: number): boolean {
+  beginSync(repo: Repo): number {
+    return this.db
+      .transaction(() => {
+        this.db.run(
+          `INSERT INTO sync_order(repo,next_seq,committed_seq) VALUES(?,1,0)
+           ON CONFLICT(repo) DO UPDATE SET next_seq=next_seq+1`,
+          [repo],
+        );
+        const row = this.db
+          .query<{ next_seq: number }, [string]>("SELECT next_seq FROM sync_order WHERE repo=?")
+          .get(repo);
+        return row!.next_seq;
+      })
+      .immediate();
+  }
+  replace(repo: Repo, rows: Pull[], startedAt?: number, seq?: number): boolean {
     const timestamp = startedAt !== undefined && Number.isFinite(startedAt) ? startedAt : undefined;
+    const order = seq !== undefined && Number.isSafeInteger(seq) && seq > 0 ? seq : undefined;
     return this.db
       .transaction(() => {
         if (timestamp !== undefined) {
@@ -84,6 +105,14 @@ export class Queue {
           const existingTime = existing ? Date.parse(existing.synced) : Number.NaN;
           if (Number.isFinite(existingTime) && existingTime > timestamp) return false;
         }
+        if (order !== undefined) {
+          const current = this.db
+            .query<{ committed_seq: number }, [string]>(
+              "SELECT committed_seq FROM sync_order WHERE repo=?",
+            )
+            .get(repo);
+          if (current && current.committed_seq >= order) return false;
+        }
         this.db.run("UPDATE jobs SET active=0 WHERE repo=?", [repo]);
         const add = this.db.prepare(`INSERT INTO jobs(repo,num,sha,title,created,draft,active)
         VALUES(?,?,?,?,?,?,1) ON CONFLICT(repo,num,sha) DO UPDATE SET
@@ -92,6 +121,15 @@ export class Queue {
           add.run(repo, p.number, p.head.sha, p.title, p.created_at, Number(p.draft));
         const synced = new Date(timestamp ?? Date.now()).toISOString();
         this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [repo, synced]);
+        if (order !== undefined) {
+          this.db.run(
+            `INSERT INTO sync_order(repo,next_seq,committed_seq) VALUES(?,?,?)
+             ON CONFLICT(repo) DO UPDATE SET
+               next_seq=MAX(next_seq,excluded.next_seq),
+               committed_seq=MAX(committed_seq,excluded.committed_seq)`,
+            [repo, order, order],
+          );
+        }
         return true;
       })
       .immediate();

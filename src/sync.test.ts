@@ -401,5 +401,77 @@ describe("bounded concurrent repository sync", () => {
     // Both connections see the newer snapshot and zero SQLITE_BUSY errors occurred.
     expect(bgQueue.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
     expect(cliQueue.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+    bgQueue.db.close();
+    cliQueue.db.close();
+  });
+
+  test("keeps newer snapshot across two connections with identical clock", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "stitch-sync-same-ms-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "queue.sqlite");
+
+    const connA = new Queue(dbPath);
+    const connB = new Queue(dbPath);
+    try {
+      const target = allRepos[0];
+      const fixedNow = 1_800_000_000_000;
+      const olderGate = deferred<Pull[]>();
+      const newerGate = deferred<Pull[]>();
+
+      const syncerA = createSyncer(connA, {
+        now: () => fixedNow,
+        client: () => async () => olderGate.promise,
+      });
+      const syncerB = createSyncer(connB, {
+        now: () => fixedNow,
+        client: () => async () => newerGate.promise,
+      });
+
+      // Start syncerA first, then syncerB in the exact same millisecond on a separate connection.
+      const olderSync = syncerA.sync(target);
+      await Bun.sleep(1);
+      const newerSync = syncerB.sync(target);
+      await Bun.sleep(1);
+
+      // Responses arrive in reverse order: newer finishes first, older finishes second.
+      newerGate.resolve([makePull(target, 10, "b")]);
+      const newerResult = await newerSync;
+      expect(newerResult.committed).toBe(true);
+      expect(connA.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+      expect(connB.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+
+      olderGate.resolve([makePull(target, 10, "a")]);
+      const olderResult = await olderSync;
+      expect(olderResult.committed).toBe(false);
+      expect(connA.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+      expect(connB.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+
+      // Normal order within the same millisecond must still let the newer sync prevail.
+      const seqGate1 = deferred<Pull[]>();
+      const seqGate2 = deferred<Pull[]>();
+      const syncerC = createSyncer(connA, {
+        now: () => fixedNow,
+        client: () => async () => seqGate1.promise,
+      });
+      const syncerD = createSyncer(connB, {
+        now: () => fixedNow,
+        client: () => async () => seqGate2.promise,
+      });
+
+      const first = syncerC.sync(target);
+      await Bun.sleep(1);
+      const second = syncerD.sync(target);
+      await Bun.sleep(1);
+
+      seqGate1.resolve([makePull(target, 11, "c")]);
+      expect((await first).committed).toBe(true);
+      seqGate2.resolve([makePull(target, 11, "d")]);
+      expect((await second).committed).toBe(true);
+      expect(connA.list().find((j) => j.repo === target)?.sha).toBe("d".repeat(40));
+      expect(connB.list().find((j) => j.repo === target)?.sha).toBe("d".repeat(40));
+    } finally {
+      connA.db.close();
+      connB.db.close();
+    }
   });
 });

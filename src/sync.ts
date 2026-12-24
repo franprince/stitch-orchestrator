@@ -37,22 +37,15 @@ export function createSyncer(q: Queue, options: SyncOptions = {}) {
     options.client ?? ((repo: Repo) => (process.env.GITHUB_TOKEN ? github(repo) : githubCli(repo)));
   const now = options.now ?? (() => Date.now());
   const serializeWrite = createLimiter(1);
-  let nextSeq = 0;
-  const latestCommitted = new Map<Repo, number>();
 
   async function sync(repo: Repo): Promise<{ count: number; committed: boolean }> {
-    const seq = ++nextSeq;
+    const seq = q.beginSync(repo);
     const startedAt = now();
     const api = client(repo);
     const rows = await collect(repo, (page) =>
       api("pulls?state=open&base=" + targets[repo] + "&per_page=100&page=" + page),
     );
-    const committed = await serializeWrite(async () => {
-      if ((latestCommitted.get(repo) ?? 0) > seq) return false;
-      const wrote = q.replace(repo, rows, startedAt);
-      if (wrote) latestCommitted.set(repo, seq);
-      return wrote;
-    });
+    const committed = await serializeWrite(async () => q.replace(repo, rows, startedAt, seq));
     options.onSync?.(repo, rows.length, committed);
     return { count: rows.length, committed };
   }
