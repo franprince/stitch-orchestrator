@@ -15652,13 +15652,26 @@ test("editReleasePolicy uses inline validation, hides time in manual mode, and p
   retryMinutesInput.value = "5";
   retryMinutesInput.oninput?.({ type: "input" });
 
-  // 4. Switching to Solo manual hides Hora de Buenos Aires and Días de publicación, updates hint,
+  // 4. Submitting an invalid time shows an inline error, and switching to Solo manual
+  //    clears the time error, hides Hora de Buenos Aires and Días de publicación, updates hint,
   //    preserves last valid time & days even if zero days were checked, and saves with HTTP 200.
+  timeInput.value = "21:30";
+  timeInput.oninput?.({ type: "input" });
+  timeInput.value = "99:99";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(timeInput.getAttribute("aria-invalid")).toBe("true");
+  expect(textOf(modalAlert)).toBe("Elegí un horario válido en formato HH:MM.");
+  expect(h.document.activeElement).toBe(timeInput);
+
   for (const box of checkboxes) box.checked = false;
   daysFieldset.onchange?.({ type: "change" });
   mode.value = "manual";
   mode.onchange?.({ type: "change" });
   expect(timeRow.hidden).toBeTrue();
+  expect(timeInput.value).toBe("21:30");
+  expect(timeInput.getAttribute("aria-invalid")).toBeNull();
+  expect(textOf(modalAlert)).toBe("");
   expect(daysFieldset.hidden).toBeTrue();
   expect(daysError.hidden).toBeTrue();
   expect(hint.textContent).not.toContain("La ventana dura una hora.");
@@ -15671,7 +15684,7 @@ test("editReleasePolicy uses inline validation, hides time in manual mode, and p
   expect(lastSubmittedBody).toMatchObject({
     repo,
     mode: "manual",
-    time: "23:00",
+    time: "21:30",
     days: "1",
     timeoutMinutes: "60",
     retries: "2",

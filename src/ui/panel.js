@@ -3114,7 +3114,6 @@ function editReleasePolicy(repo) {
       ? "Las releases se inician solo de forma manual. La espera entre reintentos se duplica hasta 60 minutos. Los ajustes se aplican a nuevas solicitudes y reintentos manuales."
       : "La ventana dura una hora. La espera entre reintentos se duplica hasta 60 minutos. Los ajustes se aplican a nuevas solicitudes y reintentos manuales.";
   };
-  mode.onchange = update;
   days.onchange = update;
   update();
   const number = (key, min, max) =>
@@ -3144,6 +3143,11 @@ function editReleasePolicy(repo) {
   const clearFieldError = (field) => {
     field.removeAttribute?.("aria-invalid");
     if (!mutation.isLocked()) mutation.setIdle("");
+  };
+  mode.onchange = () => {
+    const hadTimeError = time.getAttribute?.("aria-invalid") === "true";
+    update();
+    if (hadTimeError) clearFieldError(time);
   };
   time.oninput = () => {
     if (timePattern.test(time.value)) lastValidTime = time.value;
