@@ -27,6 +27,7 @@ export async function unstarted(
   sha: string,
   run: any,
   required: readonly string[] = checks[repo],
+  payload?: { jobs?: any[]; total_count?: number },
 ): Promise<PCRequest | undefined> {
   if (
     run?.status !== "completed" ||
@@ -40,14 +41,15 @@ export async function unstarted(
     run.head_repository.full_name !== fullName(repo)
   )
     return;
-  const result = await api(
-    "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-  );
+  const result =
+    payload !== undefined
+      ? (payload ?? {})
+      : await api("actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100");
   return refusedJobs(result, repo, sha, run, required);
 }
 
 export function refusedJobs(
-  { jobs, total_count }: { jobs: any[]; total_count: number },
+  { jobs, total_count }: { jobs?: any[]; total_count?: number },
   repo: string,
   sha: string,
   run: { id: number; run_attempt: number },

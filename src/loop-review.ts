@@ -114,8 +114,17 @@ export class LoopReview {
     priorBlock: boolean,
     current: () => boolean,
     verified: () => Promise<boolean>,
-    recovery?: string,
-    priorRegression?: Regression,
+    {
+      recovery,
+      priorRegression,
+      claimRefresh,
+      retryBase,
+    }: {
+      recovery?: string;
+      priorRegression?: Regression;
+      claimRefresh: () => boolean;
+      retryBase?: string;
+    },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
     const inactive =
@@ -186,6 +195,7 @@ export class LoopReview {
     const source = await inspectSource(api, repo, num, sha);
     if (
       !source.item &&
+      retryBase === undefined &&
       routine &&
       source.status === "sensitive" &&
       row.scope?.status === "sensitive" &&
@@ -261,6 +271,8 @@ export class LoopReview {
     if (proposalResult.status === "rejected") throw proposalResult.reason;
     const proposal = proposalResult.value;
     const { evidence, sha256 } = prepareReview(proposal);
+    if (retryBase !== undefined && base !== retryBase)
+      return hold("Cambió la base del reintento de CI.");
     const { context: regression, defect } = await regressionReview(
       proposal.files,
       sha,
@@ -303,6 +315,7 @@ export class LoopReview {
         item,
         base,
         purpose: "review",
+        claimRefresh,
         evidence: fingerprint(board.workspace, JSON.stringify(stable), t.assessment),
         legacyEvidence:
           task.summary === undefined
@@ -356,6 +369,14 @@ export class LoopReview {
     };
     const key = board.workspace + "/pr/" + num;
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
+    if (
+      retryBase !== undefined &&
+      (vote.verdict !== "approve" ||
+        blocked ||
+        repairOnly ||
+        (priorRegression && !regression?.checks.length))
+    )
+      return hold("El reintento de CI requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
       if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
         return stale();
