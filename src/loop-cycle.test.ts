@@ -2106,3 +2106,184 @@ test("context invalidation between insight validation and resumption suppresses 
     expect(effects).toEqual([]);
   }
 });
+
+test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified reads, and skips duplicate verified on repair", async () => {
+  const s = fixture();
+  s.task.insights = ["i1", "i2", "i3"];
+  s.board.activeInsights = [
+    { id: "i1", title: "Bug 1", goals: ["g"], updated: 1 },
+    { id: "i2", title: "Bug 2", goals: ["g"], updated: 1 },
+    { id: "i3", title: "Bug 3", goals: ["g"], updated: 1 },
+  ];
+  s.board.etags = new Map([
+    ["i1", "e1"],
+    ["i2", "e2"],
+    ["i3", "e3"],
+  ]);
+  s.control.verdict = "repair";
+
+  let opinionCalled = false;
+  let pullsBeforeOpinion = 0;
+  let workspaceCalls = 0;
+  let stitchInFlight = 0;
+  let maxStitchInFlight = 0;
+  let checkInFlight = 0;
+  let maxCheckInFlight = 0;
+
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+  const origApi = s.api;
+  const origWorkspace = s.google.workspaceBranch;
+  const origReadTask = s.google.readTask;
+
+  s.control.respond = () => {
+    opinionCalled = true;
+  };
+  s.google.workspaceBranch = async (r, w) => {
+    workspaceCalls++;
+    stitchInFlight++;
+    maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
+    if (opinionCalled) {
+      checkInFlight++;
+      maxCheckInFlight = Math.max(maxCheckInFlight, checkInFlight);
+    }
+    await delay();
+    try {
+      return await origWorkspace(r, w);
+    } finally {
+      stitchInFlight--;
+      if (opinionCalled) checkInFlight--;
+    }
+  };
+  s.google.readTask = async (r, b, id) => {
+    stitchInFlight++;
+    maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
+    await delay();
+    try {
+      return await origReadTask(r, b, id);
+    } finally {
+      stitchInFlight--;
+    }
+  };
+  s.google.insight = async (_r, _b, id) => {
+    stitchInFlight++;
+    maxStitchInFlight = Math.max(maxStitchInFlight, stitchInFlight);
+    await delay();
+    try {
+      return { state: "ACTIVE", etag: s.board.etags?.get(id) ?? "" };
+    } finally {
+      stitchInFlight--;
+    }
+  };
+  const wrappedApi: API = async (path, method, data) => {
+    if (path === "pulls/8" && !opinionCalled) pullsBeforeOpinion++;
+    const isCheckRead =
+      opinionCalled &&
+      (path === "pulls/8" ||
+        path === "branches/develop" ||
+        path === "issues/8/comments?per_page=100" ||
+        path === "pulls/8/reviews?per_page=100");
+    if (isCheckRead) {
+      checkInFlight++;
+      maxCheckInFlight = Math.max(maxCheckInFlight, checkInFlight);
+      await delay();
+    }
+    try {
+      return await origApi(path, method, data);
+    } finally {
+      if (isCheckRead) checkInFlight--;
+    }
+  };
+  s.cycle.client = () => wrappedApi;
+
+  await s.boot().tick();
+  expect(s.events).toEqual(["loop_review", "fix t"]);
+  // inspectSource fetches pulls/8 once; LoopReview.inspect must not refetch it before opinion.
+  expect(pullsBeforeOpinion).toBe(1);
+  // verified() runs workspaceBranch + readTask + 3 insights in parallel.
+  expect(maxStitchInFlight).toBe(5);
+  // check() runs verified + githubFeedback (2 reads) + branches/develop + pulls/8 in one parallel wave.
+  expect(maxCheckInFlight).toBe(5);
+  // 1 workspaceBranch during initial inspect + 1 during check; no duplicate verified() after check on repair.
+  expect(workspaceCalls).toBe(2);
+});
+
+test("LoopCycle.finish parallelizes workspace, readTask, and per-insight reads per stage", async () => {
+  const s = fixture();
+  s.task.insights = ["i1", "i2", "i3"];
+  s.board.activeInsights = [
+    { id: "i1", title: "Bug 1", goals: ["g"], updated: 1 },
+    { id: "i2", title: "Bug 2", goals: ["g"], updated: 1 },
+    { id: "i3", title: "Bug 3", goals: ["g"], updated: 1 },
+  ];
+  s.board.etags = new Map([
+    ["i1", "e1"],
+    ["i2", "e2"],
+    ["i3", "e3"],
+  ]);
+  s.pr.state = "closed";
+  s.sync();
+  await new LoopEffects(s.db).once(repo, "close", "w/pr/8", head, async () => "closed");
+
+  let archived = false;
+  let stage1InFlight = 0;
+  let stage1Max = 0;
+  let stage2InFlight = 0;
+  let stage2Max = 0;
+  const dismissed: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+  const origWorkspace = s.google.workspaceBranch;
+  const origReadTask = s.google.readTask;
+  const origArchive = s.google.archiveTask;
+  const origDismiss = s.google.dismiss;
+
+  s.google.workspaceBranch = async (r, w) => {
+    stage1InFlight++;
+    stage1Max = Math.max(stage1Max, stage1InFlight);
+    await delay();
+    try {
+      return await origWorkspace(r, w);
+    } finally {
+      stage1InFlight--;
+    }
+  };
+  s.google.readTask = async (r, b, id) => {
+    stage1InFlight++;
+    stage1Max = Math.max(stage1Max, stage1InFlight);
+    await delay();
+    try {
+      return await origReadTask(r, b, id);
+    } finally {
+      stage1InFlight--;
+    }
+  };
+  s.google.insight = async (_r, _b, id) => {
+    if (!archived) {
+      stage1InFlight++;
+      stage1Max = Math.max(stage1Max, stage1InFlight);
+    } else {
+      stage2InFlight++;
+      stage2Max = Math.max(stage2Max, stage2InFlight);
+    }
+    await delay();
+    try {
+      return { state: "ACTIVE", etag: s.board.etags?.get(id) ?? "" };
+    } finally {
+      if (!archived) stage1InFlight--;
+      else stage2InFlight--;
+    }
+  };
+  s.google.archiveTask = async (r, b, id) => {
+    archived = true;
+    return await origArchive(r, b, id);
+  };
+  s.google.dismiss = async (r, b, id, note) => {
+    dismissed.push(id);
+    return await origDismiss(r, b, id, note);
+  };
+
+  await s.boot().tick();
+  expect(stage1Max).toBe(5);
+  expect(stage2Max).toBe(3);
+  expect(dismissed).toEqual(["i1", "i2", "i3"]);
+  expect(s.events).toEqual(["archive", "dismiss", "dismiss", "dismiss"]);
+});

@@ -6,6 +6,7 @@ import {
   unrelatedWorkflow,
   workflows,
 } from "./ci-config";
+import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI } from "./dependency-ci";
 import { GitHubError, type LoopPullAPI } from "./github";
 import { type loopFallback, managedWorkflow } from "./managed-ci";
@@ -13,6 +14,7 @@ import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
 const denied = Symbol("missing permission");
+const ciReadConcurrency = 8;
 const restricted = (permission: string) => (error: unknown) => {
   if (
     error instanceof GitHubError &&
@@ -120,20 +122,31 @@ export async function loopCI(
       return "blocked";
     latest.set(run.path, Math.max(run.id, latest.get(run.path) ?? 0));
   }
+  const missingFlows: string[] = [];
   for (const flow of catalog.workflows) {
-    if (
-      typeof flow?.path !== "string" ||
-      (!latest.has(flow.path) && !(await unrelatedWorkflow(api, flow.path, base)))
-    )
-      return "blocked";
+    if (typeof flow?.path !== "string") return "blocked";
+    if (!latest.has(flow.path)) missingFlows.push(flow.path);
   }
   const expected = workflows[repo] && ".github/workflows/" + workflows[repo];
   if (expected && !latest.has(expected)) return "blocked";
+  const latestRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
   for (const run of runs.workflow_runs) {
     if (latest.get(run.path) !== run.id) continue;
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion))
       return "blocked";
-    const result = await api(runJobsPath(run.id));
+    latestRuns.push(run);
+  }
+  const tasks: Array<() => Promise<unknown>> = [
+    ...missingFlows.map((path) => () => unrelatedWorkflow(api, path, base)),
+    ...latestRuns.map((run) => () => api(runJobsPath(run.id))),
+  ];
+  const results = await mapWithConcurrency(tasks, ciReadConcurrency, (task) => task());
+  for (let i = 0; i < missingFlows.length; i++) {
+    if (!results[i]) return "blocked";
+  }
+  for (let i = 0; i < latestRuns.length; i++) {
+    const run = latestRuns[i];
+    const result = results[missingFlows.length + i] as Awaited<ReturnType<LoopPullAPI>>;
     if (
       !Array.isArray(result?.jobs) ||
       !result.jobs.length ||
