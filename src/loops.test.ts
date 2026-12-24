@@ -3508,7 +3508,7 @@ test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance w
   const board: Board = {
     workspace: "w",
     goals: [{ id: "goal", title: "Loop", health: 2 }],
-    activeInsights: [{ id: "i1", title: "Audit", goals: ["goal"] }],
+    activeInsights: [{ id: "i1", title: "Audit", goals: ["goal"], updated: 10 }],
     etags: new Map([["i1", "etag-1"]]),
     solutions: [],
     tasks: [doneTask],
@@ -3534,7 +3534,7 @@ test("requestSync preempts stalled LoopReview.opinion inside LoopCycle.advance w
     },
     dismiss: async () => {},
     readTask: async () => structuredClone(doneTask),
-    message: async () => {},
+    message: async () => "",
     archiveTask: async () => {},
     workspaceBranch: async () => "develop",
   };
