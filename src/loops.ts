@@ -681,10 +681,16 @@ export class Loops {
     };
   }
 
+  private dbVersion() {
+    return {
+      dataVersion: this.dataVersionStmt.get()?.data_version ?? 0,
+      totalChanges: this.totalChangesStmt.get()?.changes ?? 0,
+    };
+  }
+
   viewVersion(now = Date.now()) {
     const credit = this.budget.usage(now);
-    const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
-    const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+    const { dataVersion, totalChanges } = this.dbVersion();
     const githubStamps = new Map<string, number>();
     for (const row of this.metrics?.stamps() ?? []) {
       if (!this.repos.includes(row.repo)) continue;
@@ -728,6 +734,38 @@ export class Loops {
     return value;
   }
 
+  private runRevisionTx<T>(
+    expectedRevision: string | null,
+    fn: (revision: number) => T,
+  ): T | "stale" {
+    return this.db
+      .transaction((): T | "stale" => {
+        const { revision } = this.settings();
+        if (expectedRevision !== String(revision)) return "stale";
+        return fn(revision);
+      })
+      .immediate();
+  }
+
+  private runOptimisticTx<T>(
+    revision: number,
+    version: { dataVersion: number; totalChanges: number },
+    fn: () => T,
+  ): T | "stale" {
+    return this.db
+      .transaction((): T | "stale" => {
+        if (this.settings().revision !== revision) return "stale";
+        const current = this.dbVersion();
+        if (
+          current.dataVersion !== version.dataVersion ||
+          current.totalChanges !== version.totalChanges
+        )
+          return "stale";
+        return fn();
+      })
+      .immediate();
+  }
+
   private runChange(form: URLSearchParams, withBoard: boolean) {
     const action = form.get("action");
     const expectedRevision = form.get("revision");
@@ -749,33 +787,25 @@ export class Loops {
       | "queued";
 
     if (action === "settings") {
-      result = this.db
-        .transaction(() => {
-          const { revision } = this.settings();
-          if (expectedRevision !== String(revision)) return "stale";
-          const raw = form.get("limit") ?? "";
-          if (!validLoopLimit(raw) || form.get("confirm") !== "settings") return "invalid";
-          this.saveLimit(Number(raw), revision);
-          return "saved";
-        })
-        .immediate();
+      result = this.runRevisionTx(expectedRevision, (revision) => {
+        const raw = form.get("limit") ?? "";
+        if (!validLoopLimit(raw) || form.get("confirm") !== "settings") return "invalid";
+        this.saveLimit(Number(raw), revision);
+        return "saved";
+      });
     } else if (action === "cancel") {
-      result = this.db
-        .transaction(() => {
-          const { revision } = this.settings();
-          if (expectedRevision !== String(revision)) return "stale";
-          const key = form.get("confirm");
-          for (const repo of this.repos) {
-            const board = this.boards.get(repo)?.board;
-            if (!board) continue;
-            const order = this.pendingOrders(repo, board.workspace).find((o) => o.item.key === key);
-            if (!order) continue;
-            this.move(order, "CANCELLED");
-            return "cancelled";
-          }
-          return "stale";
-        })
-        .immediate();
+      result = this.runRevisionTx(expectedRevision, () => {
+        const key = form.get("confirm");
+        for (const repo of this.repos) {
+          const board = this.boards.get(repo)?.board;
+          if (!board) continue;
+          const order = this.pendingOrders(repo, board.workspace).find((o) => o.item.key === key);
+          if (!order) continue;
+          this.move(order, "CANCELLED");
+          return "cancelled";
+        }
+        return "stale";
+      });
     } else if (expectedRevision !== String(this.settings().revision)) {
       result = "stale";
     } else if (action === "archive" || action === "restore") {
@@ -788,8 +818,7 @@ export class Loops {
       ) {
         result = "invalid";
       } else {
-        const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
-        const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+        const version = this.dbVersion();
         const now = Date.now();
         const github = this.githubFreshness(now);
         const snap = this.snapshot(true, now, github.fresh);
@@ -802,22 +831,14 @@ export class Loops {
         if (expectedRevision !== String(snap.revision) || !keys.every((key) => allowed.has(key))) {
           result = "stale";
         } else {
-          result = this.db
-            .transaction(() => {
-              if (
-                this.settings().revision !== snap.revision ||
-                (this.dataVersionStmt.get()?.data_version ?? 0) !== dataVersion ||
-                (this.totalChangesStmt.get()?.changes ?? 0) !== totalChanges
-              )
-                return "stale";
-              for (const key of keys) {
-                if (action === "archive")
-                  this.db.run("INSERT INTO loop_archive VALUES(?,?)", [key, Date.now()]);
-                else this.db.run("DELETE FROM loop_archive WHERE key=?", [key]);
-              }
-              return action === "archive" ? "archived" : "restored";
-            })
-            .immediate();
+          result = this.runOptimisticTx(snap.revision, version, () => {
+            for (const key of keys) {
+              if (action === "archive")
+                this.db.run("INSERT INTO loop_archive VALUES(?,?)", [key, Date.now()]);
+              else this.db.run("DELETE FROM loop_archive WHERE key=?", [key]);
+            }
+            return action === "archive" ? "archived" : "restored";
+          });
           if (withBoard && result !== "stale") {
             const toggled = new Set(keys);
             const nextArchived = action === "archive";
@@ -847,8 +868,7 @@ export class Loops {
       } else if (!this.decisions) {
         result = "stale";
       } else {
-        const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
-        const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+        const version = this.dbVersion();
         const snap = this.snapshot(false);
         const p = snap.projects.find(
           (proj) => proj.ready && proj.solutions.some((s) => s.key === key),
@@ -868,19 +888,9 @@ export class Loops {
           const optionKeys = p.solutions
             .filter((s) => s.insights.join("/") === group)
             .map((s) => s.key);
-          result = this.db
-            .transaction(() => {
-              if (
-                this.settings().revision !== snap.revision ||
-                (this.dataVersionStmt.get()?.data_version ?? 0) !== dataVersion ||
-                (this.totalChangesStmt.get()?.changes ?? 0) !== totalChanges
-              )
-                return "stale";
-              return this.decisions!.retry(p.repo, board.workspace, optionKeys)
-                ? "retried"
-                : "stale";
-            })
-            .immediate();
+          result = this.runOptimisticTx(snap.revision, version, () =>
+            this.decisions!.retry(p.repo, board.workspace, optionKeys) ? "retried" : "stale",
+          );
         }
       }
     } else {
@@ -893,8 +903,7 @@ export class Loops {
       ) {
         result = "invalid";
       } else {
-        const dataVersion = this.dataVersionStmt.get()?.data_version ?? 0;
-        const totalChanges = this.totalChangesStmt.get()?.changes ?? 0;
+        const version = this.dbVersion();
         const snap = this.snapshot(false);
         if (expectedRevision !== String(snap.revision)) {
           result = "stale";
@@ -919,18 +928,10 @@ export class Loops {
           if (validation !== "ok") {
             result = validation;
           } else {
-            result = this.db
-              .transaction(() => {
-                if (
-                  this.settings().revision !== snap.revision ||
-                  (this.dataVersionStmt.get()?.data_version ?? 0) !== dataVersion ||
-                  (this.totalChangesStmt.get()?.changes ?? 0) !== totalChanges
-                )
-                  return "stale";
-                for (const { repo, item } of selected) this.reserve(repo, item);
-                return "queued";
-              })
-              .immediate();
+            result = this.runOptimisticTx(snap.revision, version, () => {
+              for (const { repo, item } of selected) this.reserve(repo, item);
+              return "queued";
+            });
           }
         }
       }
@@ -1044,6 +1045,14 @@ export class Loops {
     }
   }
 
+  private shouldSkipRepo(repo: string) {
+    return (
+      this.stopped(repo) ||
+      Boolean(this.boards.get(repo)?.error) ||
+      this.automation?.ready?.(repo) === false
+    );
+  }
+
   private async run() {
     // Isolate this poll from the worker's CI and release timers.
     const cap = Math.max(1, Math.min(4, Math.floor(this.syncConcurrency) || 1));
@@ -1054,12 +1063,7 @@ export class Loops {
     for (const order of snap.pending) {
       const { repo, item } = order;
       const board = this.boards.get(repo)!.board;
-      if (
-        this.stopped(repo) ||
-        this.boards.get(repo)!.error ||
-        this.automation?.ready?.(repo) === false
-      )
-        continue;
+      if (this.shouldSkipRepo(repo)) continue;
       const limitBefore = first ? snap.limit : this.settings().limit;
       first = false;
       if (active >= limitBefore || this.retryAt()) break;
@@ -1071,12 +1075,7 @@ export class Loops {
         this.boards.get(repo)!.error = "No se pudo verificar la solución.";
         continue;
       }
-      if (
-        this.stopped(repo) ||
-        this.boards.get(repo)!.error ||
-        this.automation?.ready?.(repo) === false
-      )
-        continue;
+      if (this.shouldSkipRepo(repo)) continue;
       if (!valid) {
         this.move(order, "SKIPPED");
         board.solutions = board.solutions.filter((s) => !overlaps(s, item));
