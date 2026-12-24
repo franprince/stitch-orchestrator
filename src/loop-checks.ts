@@ -6,6 +6,25 @@ import { fullName } from "./queue";
 type Target = { repo: string; pr: number; branch: string; head: string; base: string };
 export type LoopCheck = { refresh: number } | { original: PCRequest; run: number; job: number };
 const lifetime = 180_000;
+// Only reading an already completed job may wait behind a long VM run.
+// This window never authorizes a label write or extends a confirmation.
+const pickup = 30 * 60_000;
+function initialized(db: Database) {
+  return db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_checks'").get();
+}
+
+export function freshChecks(db: Database, repo: string) {
+  const ready = new Map<number, string>();
+  if (!initialized(db)) return ready;
+  const now = Date.now();
+  for (const row of db
+    .query<{ pr: number; head: string }, [string, number, number]>(
+      "SELECT pr,json_extract(data,'$.head') head FROM loop_checks WHERE repo=? AND confirmed>=requested AND confirmed>? AND confirmed<=?",
+    )
+    .all(repo, now - lifetime, now))
+    ready.set(row.pr, row.head);
+  return ready;
+}
 
 // The dispatcher can read annotations and independent check runs. It can
 // acknowledge a short-lived request, never create one or authorize a merge.
@@ -18,9 +37,9 @@ export function requestChecks(db: Database, target: Target, check: LoopCheck) {
   const now = Date.now();
   db.run(
     `INSERT INTO loop_checks VALUES(?,?,?,?,?,0) ON CONFLICT(repo,pr) DO UPDATE SET
- confirmed=CASE WHEN id=excluded.id THEN confirmed ELSE 0 END,
+ confirmed=CASE WHEN id=excluded.id AND confirmed>? AND confirmed<=excluded.requested THEN confirmed ELSE 0 END,
  id=excluded.id,data=excluded.data,requested=excluded.requested`,
-    [target.repo, target.pr, id, data, now],
+    [target.repo, target.pr, id, data, now, now - lifetime],
   );
   return !!db
     .query("SELECT 1 FROM loop_checks WHERE id=? AND confirmed>? AND confirmed<=?")
@@ -28,14 +47,13 @@ export function requestChecks(db: Database, target: Target, check: LoopCheck) {
 }
 
 export function pendingChecks(db: Database, projects: string[]) {
-  if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_checks'").get())
-    return [];
-  const since = Date.now() - lifetime;
+  if (!initialized(db)) return [];
+  const now = Date.now();
   return db
     .query<{ repo: string; id: string; data: string }, [number, number]>(
-      "SELECT repo,id,data FROM loop_checks WHERE requested>? AND confirmed<=? ORDER BY requested",
+      "SELECT repo,id,data FROM loop_checks WHERE confirmed=0 AND (requested>? OR (requested>? AND json_extract(data,'$.job') IS NOT NULL)) ORDER BY requested",
     )
-    .all(since, since)
+    .all(now - lifetime, now - pickup)
     .filter((r) => projects.includes(r.repo))
     .map((r) => ({ ...JSON.parse(r.data), id: r.id }));
 }
@@ -45,8 +63,8 @@ export function confirmChecks(db: Database, id: string) {
   const now = Date.now();
   return (
     db.run(
-      "UPDATE loop_checks SET confirmed=? WHERE id=? AND requested>? AND json_extract(data,'$.job') IS NOT NULL",
-      [now, id, now - lifetime],
+      "UPDATE loop_checks SET confirmed=? WHERE id=? AND confirmed=0 AND requested>? AND json_extract(data,'$.job') IS NOT NULL",
+      [now, id, now - pickup],
     ).changes === 1
   );
 }

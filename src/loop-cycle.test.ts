@@ -12,6 +12,7 @@ import {
   StitchLoops,
 } from "./loop-api";
 import { LoopBudget, loopBudget } from "./loop-budget";
+import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import type { CycleConfig } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
@@ -2480,4 +2481,43 @@ test("a completed routine with a sent same-head request can return to managed CI
     reason: expect.stringContaining("Esperando otro commit"),
   });
   expect(s.events).toHaveLength(1);
+});
+
+test("a busy PC can still verify a completed job, and its fresh confirmation gets the next review slot", async () => {
+  const s = parallelFixture(7);
+  s.cycle.batches = [];
+  const target = { repo, pr: 14, head, base, branch: "stitch/test" };
+  const proof = { run: 44, job: 89, original: { run: 43, attempt: 1, checkIds: [88] } };
+  requestChecks(s.db, target, proof);
+  requestChecks(s.db, { ...target, pr: 13 }, { refresh: 41 });
+  s.db.run("UPDATE loop_checks SET requested=requested-600000");
+  const queue = pendingChecks(s.db, [repo]);
+  expect(queue.map((q) => q.pr)).toEqual([14]);
+  expect(confirmChecks(s.db, queue[0].id)).toBeTrue();
+  expect(pendingChecks(s.db, [repo])).toEqual([]);
+  await s.boot().tick();
+  expect(s.fired).toEqual([14, 8, 9, 10]);
+});
+
+test("a consumed, expired or wrong-head confirmation cannot jump the review queue", async () => {
+  const s = parallelFixture(7);
+  for (const pr of [12, 13, 14]) {
+    const target = {
+      repo,
+      pr,
+      head: pr === 12 ? "f".repeat(40) : head,
+      base,
+      branch: "stitch/test",
+    };
+    const proof = { run: 44, job: 89, original: { run: 43, attempt: 1, checkIds: [88] } };
+    requestChecks(s.db, target, proof);
+    const [q] = pendingChecks(s.db, [repo]).filter((row) => row.pr === pr);
+    expect(confirmChecks(s.db, q.id)).toBeTrue();
+  }
+  s.db.run("UPDATE loop_checks SET confirmed=confirmed-600000 WHERE pr=13");
+  s.db.run("UPDATE loop_checks SET requested=confirmed+1 WHERE pr=14");
+  await s.boot().tick();
+  expect(s.fired).toEqual([8, 9, 10, 11]);
+  s.db.run("UPDATE loop_checks SET requested=1");
+  expect(pendingChecks(s.db, [repo])).toEqual([]);
 });
