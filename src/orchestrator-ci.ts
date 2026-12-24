@@ -1,7 +1,6 @@
-import { matchesRunPR, prRunsPath, runJobsPath } from "./ci-config";
+import { isCompleteList, isPendingRunStatus, isPRRun, prRunsPath, runJobsPath } from "./ci-config";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
-import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
 export const orchestratorJobs = [
@@ -20,28 +19,17 @@ export async function orchestratorCI(
 ) {
   if (!oid.test(base) || !oid.test(head)) return "ci_failed";
   const runs = await api(prRunsPath(head));
-  if (!Array.isArray(runs?.workflow_runs) || runs.total_count !== runs.workflow_runs.length)
-    return "ci_failed";
+  if (!isCompleteList(runs?.workflow_runs, runs?.total_count)) return "ci_failed";
   for (const [workflow, name] of orchestratorJobs) {
     const run = runs.workflow_runs
       .filter((r: { path?: string }) => r.path === ".github/workflows/" + workflow)
       .sort((a: { id: number }, b: { id: number }) => b.id - a.id)[0];
-    if (
-      !Number.isSafeInteger(run?.id) ||
-      run.id < 1 ||
-      run.event !== "pull_request" ||
-      run.head_repository?.full_name !== fullName(ownRepo) ||
-      run.head_sha !== head ||
-      run.head_branch !== branch ||
-      !matchesRunPR(run, num, base, head)
-    )
+    if (!isPRRun(run, { repo: ownRepo, head, branch, pr: num, base, matchPR: true }))
       return "ci_failed";
-    if (["queued", "in_progress", "waiting", "pending", "requested"].includes(run.status))
-      return "checking";
+    if (isPendingRunStatus(run.status)) return "checking";
     if (run.status !== "completed" || run.conclusion !== "success") return "ci_failed";
     const response = await api(runJobsPath(run.id));
-    if (!Array.isArray(response?.jobs) || response.jobs.length !== response.total_count)
-      return "ci_failed";
+    if (!isCompleteList(response?.jobs, response?.total_count)) return "ci_failed";
     const jobs = response.jobs.filter((j: { name?: string }) => j.name === name);
     if (
       jobs.length !== 1 ||

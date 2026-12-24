@@ -1,10 +1,13 @@
 import {
   checks,
+  coversWorkflowCatalog,
   inferredCI,
+  isCompleteList,
+  isPendingRunStatus,
+  latestPRRuns,
   matchesRunPR,
   prRunsPath,
   runJobsPath,
-  unrelatedWorkflow,
   workflows,
 } from "./ci-config";
 import type { Dependency } from "./dependency-review";
@@ -13,7 +16,7 @@ import { ownRepo } from "./loop-api";
 import { managedJobs, managedWorkflow, trustedCI } from "./managed-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
 import { type PCRequest, unstarted } from "./pc-ci";
-import { builtins, fullName } from "./queue";
+import { builtins } from "./queue";
 
 export type FailedJob = {
   workflow: string;
@@ -43,26 +46,9 @@ export async function dependencyCI(
   } else if (workflows[repo]) required.set(".github/workflows/" + workflows[repo], checks[repo]);
   const failures: FailedJob[] = [];
   const runs = await api(prRunsPath(head));
-  if (
-    !Array.isArray(runs?.workflow_runs) ||
-    !runs.total_count ||
-    runs.total_count !== runs.workflow_runs.length
-  )
-    return blocked;
-  const latest = new Map<string, number>();
-  for (const r of runs.workflow_runs) {
-    if (
-      !Number.isSafeInteger(r?.id) ||
-      r.id < 1 ||
-      !r.path ||
-      r.head_sha !== head ||
-      r.head_branch !== branch ||
-      r.event !== "pull_request" ||
-      r.head_repository?.full_name !== fullName(repo)
-    )
-      return blocked;
-    latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
-  }
+  if (!isCompleteList(runs?.workflow_runs, runs?.total_count, { nonEmpty: true })) return blocked;
+  const latest = latestPRRuns(runs.workflow_runs, { repo, head, branch });
+  if (!latest) return blocked;
   const managed = !Object.hasOwn(builtins, repo) && repo !== ownRepo && latest.has(managedWorkflow);
   if (managed && !(await trustedCI(api, base, head))) return blocked;
   if (managed && inferredCI.has(repo) && !latest.has(".github/workflows/ci.yml")) required.clear();
@@ -82,22 +68,12 @@ export async function dependencyCI(
     // Imports have no hard-coded job contract. Prove that every missing
     // workflow is unrelated to PRs from the trusted base.
     const catalog = await api("actions/workflows?per_page=100");
+    const opts = { exempt: ["dynamic/dependabot/dependabot-updates"], requireMatch: true };
     if (
-      !Array.isArray(catalog?.workflows) ||
-      !catalog.total_count ||
-      catalog.total_count !== catalog.workflows.length
+      !isCompleteList(catalog?.workflows, catalog?.total_count, { nonEmpty: true }) ||
+      !(await coversWorkflowCatalog(api, catalog.workflows, latest, base, opts))
     )
       return blocked;
-    let matched = false;
-    for (const flow of catalog.workflows) {
-      if (latest.has(flow.path)) matched = true;
-      else if (
-        flow.path !== "dynamic/dependabot/dependabot-updates" &&
-        !(await unrelatedWorkflow(api, flow.path, base))
-      )
-        return blocked;
-    }
-    if (!matched) return blocked;
     if (managed) {
       if (
         !catalog.workflows.some(
@@ -125,7 +101,7 @@ export async function dependencyCI(
       (shared || repo === "asaichi-coffee") &&
       required.has(r.path) &&
       r.head_repository.private === true;
-    if (["queued", "in_progress", "waiting", "pending", "requested"].includes(r.status)) {
+    if (isPendingRunStatus(r.status)) {
       return {
         state: "waiting",
         pc: store && previous && r.id > previous.run ? previous : undefined,
@@ -138,12 +114,7 @@ export async function dependencyCI(
     }
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
     const result = await api(runJobsPath(r.id));
-    if (
-      !Array.isArray(result?.jobs) ||
-      !result.total_count ||
-      result.total_count !== result.jobs.length
-    )
-      return blocked;
+    if (!isCompleteList(result?.jobs, result?.total_count, { nonEmpty: true })) return blocked;
     const names: string[] = [];
     let failed = false;
     for (const j of result.jobs) {

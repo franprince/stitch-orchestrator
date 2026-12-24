@@ -1,15 +1,15 @@
 import {
   checks,
-  matchesRunPR,
+  coversWorkflowCatalog,
+  isCompleteList,
+  latestPRRuns,
   prRunsPath,
   runJobsPath,
-  unrelatedWorkflow,
   workflows,
 } from "./ci-config";
 import { dependencyCI } from "./dependency-ci";
 import { GitHubError, type LoopPullAPI } from "./github";
 import { type loopFallback, managedWorkflow } from "./managed-ci";
-import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
 const denied = Symbol("missing permission");
@@ -42,10 +42,8 @@ export async function loopCI(
     api("commits/" + head + "/statuses?per_page=100").catch(restricted("statuses=read")),
   ]);
   if (
-    !Array.isArray(catalog?.workflows) ||
-    catalog.total_count !== catalog.workflows.length ||
-    !Array.isArray(runs?.workflow_runs) ||
-    runs.total_count !== runs.workflow_runs.length
+    !isCompleteList(catalog?.workflows, catalog?.total_count) ||
+    !isCompleteList(runs?.workflow_runs, runs?.total_count)
   )
     return "blocked";
   // Imported Loop PRs use the same deployment-independent, pinned workflow.
@@ -69,17 +67,15 @@ export async function loopCI(
       catalog.total_count ||
       runs.total_count ||
       (checksForHead !== denied &&
-        (!Array.isArray(checksForHead?.check_runs) ||
-          checksForHead.total_count !== 0 ||
-          checksForHead.check_runs.length)) ||
+        (!isCompleteList(checksForHead?.check_runs, checksForHead?.total_count) ||
+          checksForHead.total_count)) ||
       (statuses !== denied && (!Array.isArray(statuses) || statuses.length))
     )
       return "blocked";
     return (await api.confirmNoChecks?.(base, branch)) ? "absent" : "blocked";
   }
   if (
-    !Array.isArray(checksForHead?.check_runs) ||
-    checksForHead.total_count !== checksForHead.check_runs.length ||
+    !isCompleteList(checksForHead?.check_runs, checksForHead?.total_count) ||
     !Array.isArray(statuses) ||
     statuses.length >= 100
   )
@@ -105,28 +101,10 @@ export async function loopCI(
       ? "absent"
       : "blocked";
   }
-  const latest = new Map<string, number>();
-  for (const run of runs.workflow_runs) {
-    if (
-      !Number.isSafeInteger(run?.id) ||
-      run.id < 1 ||
-      !run.path ||
-      run.head_sha !== head ||
-      run.head_branch !== branch ||
-      run.event !== "pull_request" ||
-      run.head_repository?.full_name !== fullName(repo) ||
-      !matchesRunPR(run, num, base, head)
-    )
-      return "blocked";
-    latest.set(run.path, Math.max(run.id, latest.get(run.path) ?? 0));
-  }
-  for (const flow of catalog.workflows) {
-    if (
-      typeof flow?.path !== "string" ||
-      (!latest.has(flow.path) && !(await unrelatedWorkflow(api, flow.path, base)))
-    )
-      return "blocked";
-  }
+  const match = { repo, head, branch, pr: num, base, matchPR: true };
+  const latest = latestPRRuns(runs.workflow_runs, match);
+  if (!latest || !(await coversWorkflowCatalog(api, catalog.workflows, latest, base)))
+    return "blocked";
   const expected = workflows[repo] && ".github/workflows/" + workflows[repo];
   if (expected && !latest.has(expected)) return "blocked";
   for (const run of runs.workflow_runs) {
@@ -134,12 +112,7 @@ export async function loopCI(
     if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion))
       return "blocked";
     const result = await api(runJobsPath(run.id));
-    if (
-      !Array.isArray(result?.jobs) ||
-      !result.jobs.length ||
-      result.jobs.length !== result.total_count
-    )
-      return "blocked";
+    if (!isCompleteList(result?.jobs, result?.total_count, { nonEmpty: true })) return "blocked";
     const names = new Set<string>();
     for (const job of result.jobs) {
       if (

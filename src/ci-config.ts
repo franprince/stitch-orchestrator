@@ -1,5 +1,5 @@
 import type { API } from "./github";
-import type { Repo } from "./queue";
+import { fullName, type Repo } from "./queue";
 
 export const checks: Record<Repo, string[]> = {
   "nihongo-renshuu": ["Verify"],
@@ -74,4 +74,66 @@ export async function unrelatedWorkflow(api: API, path: string, base: string) {
     "repository_dispatch",
   ]);
   return !!events.length && events.every((event) => unrelated.has(event));
+}
+
+export const isCompleteList = (items: unknown, total: unknown, { nonEmpty = false } = {}) =>
+  Array.isArray(items) && total === items.length && (!nonEmpty || items.length > 0);
+export type PRRun = Parameters<typeof matchesRunPR>[0] & {
+  id?: number;
+  path?: string;
+  head_sha?: string;
+  head_branch?: string;
+  event?: string;
+  head_repository?: { full_name?: string } | null;
+};
+export type PRRunMatch = {
+  repo: Repo;
+  head: string;
+  branch: string;
+  pr?: number;
+  base?: string;
+  matchPR?: boolean;
+};
+export function isPRRun<T extends PRRun>(
+  run: T | null | undefined,
+  { repo, head, branch, pr, base, matchPR }: PRRunMatch,
+): run is T & { id: number; path: string } {
+  return (
+    !!run &&
+    Number.isSafeInteger(run.id) &&
+    run.id! >= 1 &&
+    typeof run.path === "string" &&
+    !!run.path &&
+    run.head_sha === head &&
+    run.head_branch === branch &&
+    run.event === "pull_request" &&
+    run.head_repository?.full_name === fullName(repo) &&
+    (!matchPR || matchesRunPR(run, pr, base, head))
+  );
+}
+export function latestPRRuns(runs: readonly PRRun[], match: PRRunMatch) {
+  const latest = new Map<string, number>();
+  for (const run of runs) {
+    if (!isPRRun(run, match)) return null;
+    latest.set(run.path, Math.max(run.id, latest.get(run.path) ?? 0));
+  }
+  return latest;
+}
+const pending = new Set<unknown>(["queued", "in_progress", "waiting", "pending", "requested"]);
+export const isPendingRunStatus = (status: unknown) => pending.has(status);
+export async function coversWorkflowCatalog(
+  api: API,
+  catalog: readonly ({ path?: unknown } | null | undefined)[],
+  latest: ReadonlyMap<string, number>,
+  base: string,
+  { exempt = [] as readonly string[], requireMatch = false } = {},
+) {
+  let matched = false;
+  for (const flow of catalog) {
+    if (typeof flow?.path !== "string") return false;
+    if (latest.has(flow.path)) matched = true;
+    else if (!exempt.includes(flow.path) && !(await unrelatedWorkflow(api, flow.path, base)))
+      return false;
+  }
+  return !requireMatch || matched;
 }
