@@ -337,6 +337,83 @@ test("active queue list and in-flight claim checks use partial indexes without f
   q.claim(repo, activeA.number, activeA.head.sha);
 });
 
+test("replace only updates active rows for the synced repo when historical inactive rows exist", () => {
+  const q = new Queue();
+  const totalChanges = () =>
+    q.db.query<{ n: number }, []>("SELECT total_changes() AS n").get()?.n ?? 0;
+  const insertDone = q.db.prepare(
+    `INSERT INTO jobs(repo,num,sha,title,created,draft,active,state,session)
+     VALUES(?,?,?,?,?,0,0,'done',?)`,
+  );
+  q.db.transaction(() => {
+    for (let i = 0; i < 5000; i++) {
+      const r = i % 2 === 0 ? repo : "spoty-stats";
+      insertDone.run(
+        r,
+        i + 1,
+        i.toString(16).padStart(40, "0"),
+        "completed " + i,
+        "2026-01-01T00:00:00Z",
+        "session_" + i,
+      );
+    }
+  })();
+
+  const activeA: Pull = {
+    ...p,
+    number: 10001,
+    title: "active-a",
+    created_at: "2026-12-17T10:00:00Z",
+    head: { ...p.head, sha: "b".repeat(40) },
+  };
+  const activeB: Pull = {
+    ...p,
+    number: 10002,
+    title: "active-b",
+    created_at: "2026-12-18T10:00:00Z",
+    head: { ...p.head, sha: "c".repeat(40) },
+  };
+  const activeC: Pull = {
+    ...p,
+    number: 10003,
+    title: "active-c",
+    created_at: "2026-12-19T10:00:00Z",
+    head: { ...p.head, sha: "d".repeat(40) },
+  };
+  const otherRepoPull: Pull = {
+    ...p,
+    number: 20001,
+    title: "other-repo",
+    created_at: "2026-12-16T10:00:00Z",
+    head: {
+      sha: "e".repeat(40),
+      ref: "stitch/other",
+      repo: { full_name: "franprince/spoty-stats" },
+    },
+  };
+
+  q.replace("spoty-stats", [otherRepoPull]);
+  q.replace(repo, [activeA, activeB]);
+
+  const beforeUpdate = totalChanges();
+  q.replace(repo, [activeA, activeC]);
+  const afterUpdate = totalChanges();
+  // 2 previously active rows deactivated + 2 upserted rows + 1 syncs row = 5.
+  expect(afterUpdate - beforeUpdate).toBe(2 + 2 + 1);
+  expect(q.list().map((j) => `${j.repo}#${j.num}`)).toEqual([
+    "spoty-stats#20001",
+    `${repo}#10001`,
+    `${repo}#10003`,
+  ]);
+
+  const beforeClear = totalChanges();
+  q.replace(repo, []);
+  const afterClear = totalChanges();
+  // 2 previously active rows deactivated + 0 upserted rows + 1 syncs row = 3.
+  expect(afterClear - beforeClear).toBe(2 + 0 + 1);
+  expect(q.list().map((j) => `${j.repo}#${j.num}`)).toEqual(["spoty-stats#20001"]);
+});
+
 test("startup upgrades an existing persistent queue store automatically and idempotently", () => {
   const dir = mkdtempSync(join(tmpdir(), "stitch-queue-upgrade-"));
   const dbPath = join(dir, "queue.sqlite");
