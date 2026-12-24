@@ -1,6 +1,8 @@
 import { matchesRunPR, prRunsPath, runJobsPath } from "./ci-config";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
+import type { loopFallback } from "./managed-ci";
+import { nativeRequest, nativeResult } from "./native-ci";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
@@ -17,11 +19,26 @@ export async function orchestratorCI(
   head: string,
   base: string,
   branch: string,
+  fallback?: ReturnType<typeof loopFallback>,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "ci_failed";
   const runs = await api(prRunsPath(head));
   if (!Array.isArray(runs?.workflow_runs) || runs.total_count !== runs.workflow_runs.length)
     return "ci_failed";
+  const x = { repo: ownRepo, pr: num, head, base, branch };
+  if (fallback && runs.workflow_runs.some((r: any) => r.head_repository?.private === true)) {
+    const required = new Map<string, string[]>(
+      orchestratorJobs.map(([file, name]) => [".github/workflows/" + file, [name]]),
+    );
+    const current = new Map<string, any>();
+    for (const r of runs.workflow_runs)
+      if (r.id > (current.get(r.path)?.id ?? 0)) current.set(r.path, r);
+    if (current.size !== required.size || [...required.keys()].some((k) => !current.has(k)))
+      return "ci_failed";
+    const pc = await nativeRequest(api, x, [...current.values()], required, fallback.previous);
+    fallback.save(pc);
+    if (pc) return "checking";
+  }
   for (const [workflow, name] of orchestratorJobs) {
     const run = runs.workflow_runs
       .filter((r: { path?: string }) => r.path === ".github/workflows/" + workflow)
@@ -42,6 +59,7 @@ export async function orchestratorCI(
     const response = await api(runJobsPath(run.id));
     if (!Array.isArray(response?.jobs) || response.jobs.length !== response.total_count)
       return "ci_failed";
+    if (!(await nativeResult(api, x, run, response.jobs, fallback?.previous))) return "ci_failed";
     const jobs = response.jobs.filter((j: { name?: string }) => j.name === name);
     if (
       jobs.length !== 1 ||
