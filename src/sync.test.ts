@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type API, githubCli } from "./github";
@@ -51,6 +51,30 @@ describe("parseSyncConcurrency", () => {
     expect(parseSyncConcurrency("abc")).toBe(DEFAULT_SYNC_CONCURRENCY);
     expect(parseSyncConcurrency("2")).toBe(2);
     expect(parseSyncConcurrency("3.9")).toBe(3);
+  });
+
+  test("README Operación documents SYNC_CONCURRENCY default, fallback, and CLI-only scope", () => {
+    const root = join(import.meta.dir, "..");
+    const readme = readFileSync(join(root, "README.md"), "utf8");
+    const match = readme.match(/## Operación\n([\s\S]*?)\n## /);
+    expect(match).not.toBeNull();
+    const operation = match![1];
+
+    expect(operation).toContain("SYNC_CONCURRENCY");
+    expect(operation).toContain("bun run sync");
+    expect(operation).toContain("bun run inspect");
+    expect(operation).toContain(String(DEFAULT_SYNC_CONCURRENCY));
+    expect(operation).toMatch(/paralelo/i);
+    expect(operation).toMatch(/secuencial/i);
+    expect(operation).toMatch(/inv[aá]lidos/i);
+    expect(operation).toMatch(/solo afecta a la CLI.*no al worker/i);
+
+    const mainSrc = readFileSync(join(root, "src/main.ts"), "utf8");
+    const serviceSrc = readFileSync(join(root, "src/service.ts"), "utf8");
+    const workerSrc = readFileSync(join(root, "src/worker.ts"), "utf8");
+    expect(mainSrc).toContain("SYNC_CONCURRENCY");
+    expect(serviceSrc).not.toContain("SYNC_CONCURRENCY");
+    expect(workerSrc).not.toContain("SYNC_CONCURRENCY");
   });
 });
 
