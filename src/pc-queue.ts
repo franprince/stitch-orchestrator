@@ -189,6 +189,48 @@ export function requests(
   ];
 }
 
+// Production retries have no open PR. Never route them through the label dispatcher.
+export function productionRequest(db: Database, enabled: string[], publish: string[]) {
+  const repo = "asaichi-coffee";
+  if (
+    !enabled.includes(repo) ||
+    !publish.includes(repo) ||
+    !activeProjects(db, enabled).includes(repo)
+  )
+    return;
+  const row = db
+    .query<{ data: string }, [string]>(
+      "SELECT data FROM releases WHERE repo=? ORDER BY rowid DESC LIMIT 1",
+    )
+    .get(repo);
+  if (!row) return;
+  const x: Release = JSON.parse(row.data);
+  if (
+    x.repo !== repo ||
+    x.state !== "failed" ||
+    x.reason?.code !== "production_workflow_failed" ||
+    x.reason.params?.conclusion !== "failure" ||
+    x.write ||
+    x.onlyPR ||
+    !x.pr ||
+    !Number.isSafeInteger(x.pr) ||
+    x.pr < 1 ||
+    !validSha(x.merge) ||
+    !validSha(x.main) ||
+    !validSha(x.sha)
+  )
+    return;
+  return {
+    repo: fullName(repo),
+    version: x.version,
+    pr: x.pr,
+    branch: releaseBranch(x),
+    main: x.main,
+    sha: x.sha,
+    merge: x.merge,
+  };
+}
+
 if (import.meta.main) {
   const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", { readonly: true });
   const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
@@ -199,6 +241,7 @@ if (import.meta.main) {
       process.argv[2] === "managed"
         ? {
             projects: managedProjects(db, enabled).map(fullName),
+            production: productionRequest(db, enabled, releases),
             fallback: activeProjects(db, enabled).map(fullName),
           }
         : requests(
