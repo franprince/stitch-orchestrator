@@ -39,6 +39,60 @@ function createLoopPanel() {
     const [label, color] = scopeInfo(value);
     return span("badge " + color + " loop-scope", label);
   };
+  function stitchGoalUrl(repo, goalId) {
+    if (!goalId) return "";
+    return "https://stitch.google.com/loop/franprince/" + githubRepo(repo) + "/loops/" + goalId;
+  }
+  function stitchGoalLink(repo, goalId, className, label) {
+    const href = stitchGoalUrl(repo, goalId);
+    if (!href) return null;
+    const a = externalLink(href, label, icon("external"));
+    a.className = className;
+    return a;
+  }
+  function goalHealthInfo(health) {
+    if (typeof health !== "number") return null;
+    if (health === 3) return { label: "Óptimo", tone: "healthy" };
+    if (health >= 1) return { label: "Bien", tone: "good" };
+    if (health === 0) return { label: "Estable", tone: "neutral" };
+    if (health >= -2) return { label: "En riesgo", tone: "risk" };
+    return { label: "Crítico", tone: "critical" };
+  }
+  function goalProgressTone(g) {
+    if (g.blocked) return "blocked";
+    if (
+      g.progressTone === "healthy" ||
+      g.progressTone === "info" ||
+      g.progressTone === "blocked" ||
+      g.progressTone === "error"
+    ) {
+      return g.progressTone;
+    }
+    if (g.health === 3) return "healthy";
+    return "info";
+  }
+  function goalProgressText(g, tone) {
+    const raw =
+      g.progress ||
+      (tone === "blocked"
+        ? "Stitch solicita información."
+        : tone === "error"
+          ? "No se pudo confirmar el estado del objetivo."
+          : "");
+    const normalized =
+      raw === "Great"
+        ? "Óptimo"
+        : raw.startsWith("Great · ")
+          ? "Óptimo · " + raw.slice("Great · ".length)
+          : raw;
+    if (
+      (g.blocked || tone === "blocked") &&
+      (normalized === "Óptimo" || normalized.startsWith("Óptimo · "))
+    ) {
+      return "Stitch solicita información.";
+    }
+    return normalized;
+  }
   function stitchInsightUrl(repo, goalId, insightId) {
     if (!goalId || !insightId) return "";
     return (
@@ -523,11 +577,10 @@ function createLoopPanel() {
     feedback.setAttribute("role", "alert");
     const content = div(
       "loop-form",
-      status,
-      list,
+      div("dialog-body", status, list),
       div("loop-modal-footer", feedback, div("dialog-actions flex", cancel, retry, submit)),
     );
-    showDetail("Importar apps de Loops", content);
+    showDetail("Gestionar apps de Loops", content);
     const current = () => content.isConnected && $("detail").open;
     const failed = (message) => {
       feedback.textContent = message;
@@ -536,6 +589,11 @@ function createLoopPanel() {
       cancel.disabled = false;
       cancel.textContent = "Cerrar";
     };
+    const lockControls = () => {
+      submit.disabled = cancel.disabled = true;
+      for (const control of list.querySelectorAll("input")) control.disabled = true;
+      for (const control of list.querySelectorAll("button")) control.disabled = true;
+    };
     let apps;
     try {
       const res = await fetchDashboard(path, { signal: AbortSignal.timeout(20000) });
@@ -543,6 +601,7 @@ function createLoopPanel() {
       if (res.status === 409) {
         status.textContent = "Reanudá el orquestador para consultar Stitch.";
         submit.hidden = true;
+        cancel.textContent = "Cerrar";
         return;
       }
       if (!res.ok) throw Error();
@@ -554,40 +613,163 @@ function createLoopPanel() {
     if (!current()) return;
     const selected = new Set();
     const unavailable = {
-      added: "Ya importada",
-      configured: "Workspace configurado en el servidor",
       ambiguous: "Más de un workspace coincide",
       paused: "Proyecto en pausa",
     };
-    const available = apps.some((a) => a.key);
-    status.textContent = available
-      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian."
-      : "No hay apps nuevas disponibles para importar.";
-    submit.hidden = !available;
-    if (!available) cancel.textContent = "Cerrar";
-    for (const app of apps) {
-      const pick = Object.assign(el("input"), { type: "checkbox", disabled: !app.key });
-      const note =
-        unavailable[app.status] ||
-        (app.branch === "develop"
-          ? "Rama develop"
-          : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura");
-      const name = githubRepo(app.repo);
-      pick.setAttribute("aria-label", name);
-      pick.onchange = () => {
-        if (pick.checked) selected.add(app.key);
-        else selected.delete(app.key);
-        submit.disabled = !selected.size || selected.size > 50;
-        feedback.textContent = selected.size > 50 ? "Seleccioná hasta 50 apps por vez." : "";
-        submit.textContent = selected.size ? "Importar (" + selected.size + ")" : "Importar";
-      };
-      list.append(el("label", "loop-app", pick, span("", name, el("small", "", note))));
+    const imported = apps.filter((a) => a.status === "added");
+    const available = apps.filter((a) => a.status === "available" && a.key);
+    const configured = apps.filter((a) => a.status === "configured");
+    const other = apps.filter(
+      (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
+    );
+    status.textContent = available.length
+      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
+    submit.hidden = !available.length;
+    if (!available.length) cancel.textContent = "Cerrar";
+
+    const section = (title, rows) =>
+      el(
+        "section",
+        "loop-app-section",
+        el("h3", "loop-app-section-title", title),
+        div("loop-app-group", ...rows),
+      );
+
+    let activeConfirm = null;
+    const removeApp = async (app, confirmBtn) => {
+      if (saving || !current()) return;
+      saving = true;
+      lockControls();
+      confirmBtn.textContent = "Quitando…";
+      feedback.textContent = "";
+      const body = new URLSearchParams({
+        action: "remove",
+        repo: app.repo,
+        confirm: "remove:1",
+      });
+      try {
+        const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
+        if (result.reloaded) return;
+        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
+        if (current()) $("detail").close();
+        expanded.delete(app.repo);
+        if ($("repo").value === app.repo) $("repo").value = "";
+        if (location.hash === "#loops") {
+          if (!picks.size || loop === app.repo || loop.startsWith(app.repo + "\0")) reset();
+          invalidate();
+          loopNotice("App quitada del panel.");
+        }
+      } catch {
+        return failed("No se pudo quitar la app. Consultá el catálogo antes de reintentar.");
+      } finally {
+        saving = false;
+      }
+      await refresh();
+    };
+
+    if (imported.length) {
+      const rows = imported.map((app) => {
+        const name = githubRepo(app.repo);
+        const meta = app.branch
+          ? "Importada desde el panel · Rama " + app.branch
+          : "Importada desde el panel";
+        const removeBtn = button("btn loop-app-remove", "", null, "Quitar");
+        const row = div(
+          "loop-app loop-app-imported",
+          div("loop-app-info", span("loop-app-name", name), el("small", "", meta)),
+          removeBtn,
+        );
+        removeBtn.onclick = () => {
+          if (saving) return;
+          activeConfirm?.(false);
+          const note = el(
+            "small",
+            "loop-app-confirm-note",
+            "¿Quitar del panel? No modifica Stitch.",
+          );
+          const closeConfirm = (focusBack) => {
+            if (saving) return;
+            confirmBar.remove();
+            row.classList.remove("is-confirming");
+            removeBtn.hidden = false;
+            if (activeConfirm === closeConfirm) activeConfirm = null;
+            if (focusBack) removeBtn.focus?.();
+          };
+          const cancelRemove = button("btn", "", () => closeConfirm(true), "Cancelar");
+          const confirmRemove = button(
+            "btn primary",
+            "",
+            () => removeApp(app, confirmRemove),
+            "Confirmar",
+          );
+          const confirmBar = div(
+            "loop-app-confirm",
+            note,
+            div("loop-app-confirm-actions flex", cancelRemove, confirmRemove),
+          );
+          removeBtn.hidden = true;
+          row.classList.add("is-confirming");
+          row.append(confirmBar);
+          activeConfirm = closeConfirm;
+          cancelRemove.focus?.();
+        };
+        return row;
+      });
+      list.append(section("Importadas (" + imported.length + ")", rows));
     }
+
+    if (available.length) {
+      const rows = available.map((app) => {
+        const pick = Object.assign(el("input"), { type: "checkbox" });
+        const note =
+          app.branch === "develop"
+            ? "Rama develop"
+            : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura";
+        const name = githubRepo(app.repo);
+        pick.setAttribute("aria-label", name);
+        pick.onchange = () => {
+          if (pick.checked) selected.add(app.key);
+          else selected.delete(app.key);
+          submit.disabled = !selected.size || selected.size > 50;
+          feedback.textContent = selected.size > 50 ? "Seleccioná hasta 50 apps por vez." : "";
+          submit.textContent = selected.size ? "Importar (" + selected.size + ")" : "Importar";
+        };
+        return el("label", "loop-app", pick, span("", name, el("small", "", note)));
+      });
+      list.append(section("Disponibles (" + available.length + ")", rows));
+    }
+
+    if (configured.length) {
+      const rows = configured.map((app) =>
+        div(
+          "loop-app loop-app-readonly",
+          span("loop-app-name", githubRepo(app.repo)),
+          el("small", "loop-app-badge", "Configurada en el servidor"),
+        ),
+      );
+      list.append(section("Configuradas en el servidor (" + configured.length + ")", rows));
+    }
+
+    if (other.length) {
+      const rows = other.map((app) =>
+        div(
+          "loop-app loop-app-readonly",
+          span("loop-app-name", githubRepo(app.repo)),
+          el("small", "loop-app-badge", unavailable[app.status] || "No disponible"),
+        ),
+      );
+      list.append(section("No disponibles (" + other.length + ")", rows));
+    }
+
+    if (!apps.length) {
+      list.append(el("p", "muted", "No hay apps disponibles en Stitch."));
+    }
+
     submit.onclick = async () => {
       if (saving || submit.disabled || !current()) return;
       saving = true;
-      submit.disabled = cancel.disabled = true;
-      for (const input of list.querySelectorAll("input")) input.disabled = true;
+      lockControls();
       submit.textContent = "Importando…";
       const body = new URLSearchParams({ confirm: "import:" + selected.size });
       for (const key of selected) body.append("pick", key);
@@ -660,7 +842,7 @@ function createLoopPanel() {
       baseLabel = next;
       if (modalState === "idle") send.textContent = next;
     };
-    form.append(...fields, footer);
+    form.append(div("dialog-body", ...fields), footer);
 
     function enterRecovery(nextState, message, actionLabel) {
       setState(nextState);
@@ -782,9 +964,9 @@ function createLoopPanel() {
     const entries = [];
     let form;
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
-    function detailTitle(fallback = false) {
+    function detailTitle() {
       const first = $("detail-content").children[0];
-      return first?.id === "detail-title" ? first : fallback ? $("detail-title") : null;
+      return first?.id === "detail-title" ? first : $("detail-title") || null;
     }
 
     function updateModal() {
@@ -1348,17 +1530,19 @@ function createLoopPanel() {
     const nav = $("loop-groups");
     const all = "Todos los loops";
     $("loop-metric").textContent = counts.label;
-    const entry = (key, name, caption) => {
-      const b = button("loop-option flex", "", () => choose(key), span("", name), caption);
+    const entry = (key, nameNode, caption, tooltip) => {
+      const b = button("loop-option flex", "", () => choose(key), nameNode, caption);
       b.setAttribute("aria-pressed", String(key === loop));
+      if (tooltip) b.title = tooltip;
       b.dataset.focusKey = "loop-group:" + (key || "all");
       b.dataset.focusFallback = "loop-group:all";
       return b;
     };
     select.replaceChildren(new Option(all + " (" + counts.total + ")", ""));
-    nav.replaceChildren(div("loop-groups-pin", entry("", all, span("", counts.total))));
+    nav.replaceChildren(div("loop-groups-pin", entry("", span("", all), span("", counts.total))));
     for (const p of projects) {
       const projectCount = counts.byProject?.get(p.repo) || 0;
+      const blockedCount = p.goals.filter((g) => g.blocked).length;
       const group = el("details", "loop-group" + (projectCount === 0 ? " is-empty" : ""));
       const opt = Object.assign(el("optgroup"), {
         label: p.repo + " (" + projectCount + ")",
@@ -1370,6 +1554,14 @@ function createLoopPanel() {
         "flex",
         span("project-icon " + p.repo, icon(p.repo === "stitch-orchestrator" ? "loops" : p.repo)),
         span("", p.repo),
+        ...(blockedCount
+          ? [
+              span(
+                "loop-group-blocked",
+                blockedCount + (blockedCount === 1 ? " bloqueado" : " bloqueados"),
+              ),
+            ]
+          : []),
         span("loop-group-count", projectCount),
         icon("down"),
       );
@@ -1386,11 +1578,28 @@ function createLoopPanel() {
       for (const g of p.goals) {
         const loopKey = p.repo + "/" + g.id;
         const count = counts.byLoop.get(loopKey) || 0;
-        const label =
-          g.title +
-          (g.health === 3 ? " · Great" : typeof g.health === "number" ? " · " + g.health : "");
-        group.append(entry(loopKey, label, span("muted", count)));
-        opt.append(new Option(label + " (" + count + ")", loopKey));
+        const health = goalHealthInfo(g.health);
+        const labelNode = health
+          ? span(
+              "loop-option-label",
+              g.title,
+              span("loop-goal-health is-" + health.tone, " · " + health.label),
+            )
+          : span("loop-option-label", g.title);
+        const captionNode = g.blocked
+          ? span(
+              "loop-option-end flex",
+              span("loop-goal-blocked", "Bloqueado"),
+              span("muted", count),
+            )
+          : span("muted", count);
+        const tooltipParts = [];
+        if (health) tooltipParts.push("Salud: " + health.label + " (" + g.health + "/3)");
+        if (g.blocked) tooltipParts.push("Bloqueado: Stitch solicita información.");
+        group.append(entry(loopKey, labelNode, captionNode, tooltipParts.join(" · ")));
+        const selectLabel =
+          g.title + (health ? " · " + health.label : "") + (g.blocked ? " · Bloqueado" : "");
+        opt.append(new Option(selectLabel + " (" + count + ")", loopKey));
       }
       if (!p.goals.length)
         group.append(span("muted", p.error || (p.paused ? "En pausa" : "Sin loops")));
@@ -1502,6 +1711,7 @@ function createLoopPanel() {
               : " · Esperando configuración"
           : " · Inicio automático en " + automated + " proyectos");
       const alerts = [];
+      const goalStatuses = [];
       if (board.credit)
         $("loop-capacity").textContent +=
           " · API de modelos " + board.credit.used + "/" + board.credit.limit + " en 24 h";
@@ -1539,8 +1749,32 @@ function createLoopPanel() {
           continue;
         }
         for (const g of p.goals) {
-          if (g.progress && (loop === p.repo + "/" + g.id || (!loop && projects.length === 1)))
-            alerts.push(el("p", "", g.title + " · " + g.progress));
+          const tone = goalProgressTone(g);
+          const message = goalProgressText(g, tone);
+          const urgent = g.blocked || tone === "blocked" || tone === "error";
+          if (urgent) {
+            const alertTone = g.blocked || tone === "blocked" ? "blocked" : "error";
+            const copy = span(
+              "loop-alert-copy flex",
+              icon("warning"),
+              span("", p.repo + " · " + g.title + " · " + message),
+            );
+            const row = el("p", "loop-alert-goal loop-alert-" + alertTone + " flex", copy);
+            const stitchLink = stitchGoalLink(p.repo, g.id, "loop-stitch-link", "Ver en Stitch");
+            if (stitchLink) row.append(stitchLink);
+            alerts.push(row);
+          } else if (
+            message &&
+            (loop === p.repo + "/" + g.id || (!loop && projects.length === 1))
+          ) {
+            const statusTone = tone === "healthy" ? "healthy" : "info";
+            const copy = span(
+              "loop-alert-copy flex",
+              icon(statusTone === "healthy" ? "check" : "clock"),
+              span("", p.repo + " · " + g.title + " · " + message),
+            );
+            goalStatuses.push(el("p", "loop-alert-goal loop-alert-" + statusTone + " flex", copy));
+          }
         }
         if (p.error) alerts.push(el("p", "", p.repo + " · " + p.error));
         else if (p.at && Date.now() - p.at > 6 * 60_000)
@@ -1589,7 +1823,7 @@ function createLoopPanel() {
         }
       }
       if (error) alerts.unshift(el("p", "", error));
-      $("loop-alerts").replaceChildren(...alerts);
+      $("loop-alerts").replaceChildren(...alerts, ...goalStatuses);
       const groups = new Map();
       const lists = tabs.map(() => []);
       const archived = [];

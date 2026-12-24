@@ -51,7 +51,7 @@ const loops = `<section id="loop-panel" aria-label="Stitch Loop" hidden>
       <h2>Loops por proyecto</h2>
       <p id="loop-capacity"></p>
       <p id="loop-metric"></p>
-      <button type="button" id="loop-import" class="btn" aria-haspopup="dialog" hidden>${icon("plus")}Importar apps</button>
+      <button type="button" id="loop-import" class="btn" aria-haspopup="dialog" hidden>${icon("dashboard")}Gestionar apps</button>
     </div>
     <div id="loop-groups"></div>
     <select id="loop-select" aria-label="Loop"></select>
@@ -242,6 +242,7 @@ const releases = `<section id="publication" class="card">
       <div class="flex">${icon("clock")}Próxima ventana</div>
       <strong id="next-release">—</strong>
       <span id="next-release-day">Buenos Aires</span>
+      <small id="next-release-repo" hidden></small>
     </div>
     <div id="projects"></div>
   </div>
@@ -254,8 +255,11 @@ const releases = `<section id="publication" class="card">
 
 const close = `<button class="quiet dismiss" type="button" aria-label="Cerrar">${icon("close")}</button>`;
 const help = `<dialog id="help" aria-labelledby="guide">
-  ${close}
-  <h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>
+  <div class="dialog-header">
+    <h2 id="guide" tabindex="-1">Cómo funciona Stitch</h2>
+    ${close}
+  </div>
+  <div class="dialog-body">
   <p>El mapa muestra cada PR en su último lote. Abrí la fila para ver el lote completo. Para consultar intentos anteriores, buscá el código del lote o filtrá por <strong>Reemplazado</strong>. Los números de PR en la lista abren GitHub.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
@@ -303,6 +307,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
     <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>
   </dl>
   <p>Las curvas agrupan los PRs actuales por fecha de última actualización en los últimos 14 días. Todas las fechas usan la hora de Buenos Aires.</p>
+  </div>
 </dialog>`;
 
 export function dashboardPage(
@@ -374,21 +379,32 @@ export function dashboardPage(
 </main>
 ${help}
 <dialog id="detail" aria-labelledby="detail-title">
-  ${close}<div id="detail-content"></div>
+  <div class="dialog-header">
+    <h2 id="detail-title" tabindex="-1"></h2>
+    ${close}
+  </div>
+  <div id="detail-content"></div>
 </dialog>
 <dialog id="modal" aria-labelledby="create-title">
-  <form method="post" action="/dashboard/release">${csrf}${close}
-    <h2 id="create-title">Crear release manual</h2>
-    <p>Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.</p>
-    <label>Proyecto<select id="target" name="repo" required></select></label>
-    <input type="hidden" name="confirm" id="confirmRepo">
-    <div class="route flex">${icon("branch")}develop ${icon("arrow")} ${icon("branch")}main</div>
-    <p id="warning" role="status"></p>
-    ${preview ? '<p class="demo">Simulación local. No se publicará nada.</p>' : ""}
-    <div id="release-feedback" class="modal-feedback"><div class="modal-status flex" role="status" aria-live="polite"></div><div class="modal-alert orange" role="alert"></div></div>
-    <div class="dialog-actions flex">
-      <button class="btn" id="cancel" type="button">Cancelar</button>
-      <button class="btn primary" id="submit">${icon("rocket")}Encolar release</button>
+  <div class="dialog-header">
+    <h2 id="create-title" tabindex="-1">Crear release manual</h2>
+    ${close}
+  </div>
+  <form class="dialog-form" method="post" action="/dashboard/release">${csrf}
+    <div class="dialog-body">
+      <p>Si hay cambios, Stitch creará una rama desde develop. Si el CI pasa y se cumplen los controles, hará merge en main y verificará producción.</p>
+      <label>Proyecto<select id="target" name="repo" required></select></label>
+      <input type="hidden" name="confirm" id="confirmRepo">
+      <div class="route flex">${icon("branch")}develop ${icon("arrow")} ${icon("branch")}main</div>
+      <p id="warning" role="status"></p>
+      ${preview ? '<p class="demo">Simulación local. No se publicará nada.</p>' : ""}
+    </div>
+    <div class="modal-footer">
+      <div id="release-feedback" class="modal-feedback"><div class="modal-status flex" role="status" aria-live="polite"></div><div class="modal-alert orange" role="alert"></div></div>
+      <div class="dialog-actions flex">
+        <button class="btn" id="cancel" type="button">Cancelar</button>
+        <button class="btn primary" id="submit">${icon("rocket")}Encolar release</button>
+      </div>
     </div>
   </form>
 </dialog>

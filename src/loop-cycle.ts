@@ -437,15 +437,23 @@ export class LoopCycle {
         const status = statuses.get(g.id);
         if (status || g.health === 3 || !noWork(board, g.id))
           this.streak.clear.run(board.workspace + "/" + g.id);
-        if (g.health === 3) g.progress = status ? "Great · " + status : "Great";
-        else if (g.blocked) g.progress = "Stitch solicita información.";
-        else if (!accepting(g)) g.progress = "Stitch está analizando el objetivo.";
-        else if (status) g.progress = status;
-        else if (!this.canSelect(repo))
-          g.progress = usesReviewRoutine(repo, this.config.env ?? {})
-            ? "Configuración de la rutina de Claude incompleta."
-            : credits;
-        else if (!noWork(board, g.id)) {
+        if (g.blocked) {
+          g.progress = "Stitch solicita información.";
+          g.progressTone = "blocked";
+        } else if (g.health === 3) {
+          g.progress = status ? "Óptimo · " + status : "Óptimo";
+          g.progressTone = "healthy";
+        } else if (!accepting(g)) {
+          g.progress = "Stitch está analizando el objetivo.";
+          g.progressTone = "info";
+        } else if (status) {
+          g.progress = status;
+          g.progressTone = "info";
+        } else if (!this.canSelect(repo)) {
+          const routine = usesReviewRoutine(repo, this.config.env ?? {});
+          g.progress = routine ? "Configuración de la rutina de Claude incompleta." : credits;
+          g.progressTone = routine ? "error" : "info";
+        } else if (!noWork(board, g.id)) {
           const issues = board.waiting?.filter((i) => i.goals.includes(g.id)) ?? [];
           const issue =
             issues.find(
@@ -458,10 +466,15 @@ export class LoopCycle {
                 ),
             ) ?? issues[0];
           g.progress = issue ? await this.assess(ctx, g, issue.id) : "Evaluando sugerencias.";
-        } else g.progress = await this.regenerate(ctx, g);
+          g.progressTone = "info";
+        } else {
+          g.progress = await this.regenerate(ctx, g);
+          g.progressTone = "info";
+        }
       } catch {
         if (signal?.aborted) return;
         g.progress = "No se pudo confirmar el estado del objetivo. Se volverá a consultar.";
+        g.progressTone = "error";
       }
     }
   }
