@@ -12,6 +12,7 @@ import time
 from urllib.parse import urlencode
 
 import native
+import production
 from enroll import OWNER, SETUP, TEMPLATE, VERIFY, WORKFLOW, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
@@ -106,16 +107,25 @@ def trusted_dependency(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue(managed=False):
-    host = os.environ["STITCH_SSH"]
+def queue(managed=False, completion=None):
+    host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
-              'sudo -n docker exec "$id" bun src/pc-queue.ts')
-    if managed:
-        remote += " managed"
-    return json.loads(subprocess.check_output(
+              'sudo -n docker exec "$id" bun src/')
+    if completion:
+        merge, head, run = completion
+        if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (merge, head)) or type(run) is not int or run <= 0:
+            raise ValueError("Invalid production result")
+        remote += "production-pc.ts %s %s %d" % completion
+    else:
+        remote += "pc-queue.ts managed" if managed else "pc-queue.ts"
+    if not host:
+        raise ValueError("Missing SSH target")
+    output = subprocess.check_output(
         ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-         "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=25))
+         "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion else 25)
+    if not completion:
+        return json.loads(output)
 
 
 def projects(result=None, key="projects"):
@@ -348,6 +358,12 @@ def process(q, eligible=None):
     return True
 
 
+def production_step(q):
+    return production.process(q, HOME, api, BILLING,
+                              lambda: queue(managed=True).get("production"), run_vm,
+                              lambda request, head, run: queue(completion=(request["merge"], head, run)))
+
+
 def main():
     next_check = {}
     while True:
@@ -359,6 +375,17 @@ def main():
             MANAGED.update(names)
             NATIVE.clear()
             NATIVE.update(projects(directory, "fallback"))
+            release = directory.get("production")
+            if release and next_check.get("production", 0) <= time.monotonic():
+                # Bound repeated checks for a real failure. Keep other queues moving.
+                next_check["production"] = time.monotonic() + 900
+                try:
+                    result = production_step(release)
+                    print("Asaichi production", release["pr"], result, flush=True)
+                    next_check["production"] = time.monotonic() + 5
+                    delay = 8
+                except Exception as exc:
+                    print("Production verification deferred", type(exc).__name__, flush=True)
             for q in queue():
                 try:
                     if process(q):
