@@ -1750,6 +1750,8 @@ function openHelp() {
   const help = $("help");
   if (!help.open) help.showModal();
   help.scrollTop = 0;
+  const body = help.querySelector?.(".dialog-body");
+  if (body) body.scrollTop = 0;
   const guide = $("guide");
   guide.tabIndex = -1;
   guide.focus({ preventScroll: true });
@@ -1757,21 +1759,65 @@ function openHelp() {
 function setDetailBeforeClose(fn) {
   detailBeforeClose = typeof fn === "function" ? fn : null;
 }
+function isDialogFooter(node) {
+  if (!node || typeof node !== "object") return false;
+  const cls = typeof node.className === "string" ? node.className.split(/\s+/) : [];
+  return (
+    cls.includes("modal-footer") ||
+    cls.includes("dialog-actions") ||
+    cls.includes("selector-actions") ||
+    cls.includes("loop-modal-footer")
+  );
+}
+function isDialogShell(node) {
+  if (!node || typeof node !== "object") return false;
+  const cls = typeof node.className === "string" ? node.className.split(/\s+/) : [];
+  return (
+    cls.includes("dialog-form") ||
+    cls.includes("selector-panel") ||
+    cls.includes("loop-form") ||
+    cls.includes("service-status")
+  );
+}
 function showDetail(title, ...content) {
   detailDialog++;
   setDetailBeforeClose(null);
   abortReleaseNotes();
-  if (!$("detail").open) {
+  const detail = $("detail");
+  const detailContent = $("detail-content");
+  if (!detail.open) {
     detailReturnFocus = pendingDetailReturnFocus || captureFocusTarget(document.activeElement);
     pendingDetailReturnFocus = null;
   }
-  $("detail-content").removeAttribute("aria-busy");
-  const heading = el("h2", "", title);
+  detailContent.removeAttribute("aria-busy");
+  const existingTitle = $("detail-title");
+  const hasHeaderTitle =
+    existingTitle?.parentNode &&
+    existingTitle.parentNode !== detailContent &&
+    !detailContent.contains?.(existingTitle);
+  const heading = hasHeaderTitle ? existingTitle : el("h2", "", title);
   heading.id = "detail-title";
   heading.tabIndex = -1;
-  $("detail-content").replaceChildren(heading, ...content);
-  if (!$("detail").open) $("detail").showModal();
-  $("detail").scrollTop = 0;
+  if (hasHeaderTitle) heading.textContent = title;
+  if (content.length === 1 && isDialogShell(content[0])) {
+    detailContent.classList?.toggle("dialog-shell", true);
+    detailContent.replaceChildren(...(hasHeaderTitle ? [] : [heading]), content[0]);
+  } else {
+    const bodyItems = [];
+    const footerItems = [];
+    for (const item of content) {
+      if (isDialogFooter(item)) footerItems.push(item);
+      else bodyItems.push(item);
+    }
+    const body = el("div", "dialog-body", ...(hasHeaderTitle ? [] : [heading]), ...bodyItems);
+    detailContent.classList?.toggle("dialog-shell", false);
+    detailContent.replaceChildren(body, ...footerItems);
+  }
+  if (!detail.open) detail.showModal();
+  detail.scrollTop = 0;
+  const scroller = detailContent.querySelector?.(".dialog-body");
+  if (scroller) scroller.scrollTop = 0;
+  else detailContent.scrollTop = 0;
   heading.focus({ preventScroll: true });
 }
 function fields(...entries) {
@@ -2524,8 +2570,7 @@ function confirmMerge(r) {
       "",
       "Al confirmar, GitHub integrará este PR en develop con un commit de merge. Si cambió el commit revisado o hay controles pendientes, la operación se detendrá.",
     ),
-    mutation.feedback,
-    actions,
+    div("modal-footer", mutation.feedback, actions),
   );
 }
 function reviewAction(r) {
@@ -2669,8 +2714,7 @@ function confirmReview(r) {
     ...(!codex && data.quota?.order && !data.quota.order.includes(r.repo)
       ? [el("p", "orange", "La revisión esperará el próximo turno con cupo disponible.")]
       : []),
-    mutation.feedback,
-    actions,
+    div("modal-footer", mutation.feedback, actions),
   );
 }
 function retryScopeAction(r) {
@@ -3033,7 +3077,7 @@ function releaseState(state, reason) {
 }
 function editReleasePolicy(repo) {
   const current = data.releaseSettings[repo];
-  const form = el("form", "release-policy");
+  const form = el("form", "dialog-form");
   form.method = "post";
   form.action = "/dashboard/release-settings";
   form.noValidate = true;
@@ -3157,18 +3201,23 @@ function editReleasePolicy(repo) {
     field.oninput = () => clearFieldError(field);
   }
   form.append(
-    div("policy-grid", row("Publicación", mode), timeRow),
     selected,
-    daysGroup,
     div(
-      "policy-grid",
-      row("Tiempo máximo (min)", timeoutInput),
-      row("Reintentos", retriesInput),
-      row("Espera inicial (min)", retryMinutesInput),
+      "dialog-body",
+      div(
+        "release-policy",
+        div("policy-grid", row("Publicación", mode), timeRow),
+        daysGroup,
+        div(
+          "policy-grid",
+          row("Tiempo máximo (min)", timeoutInput),
+          row("Reintentos", retriesInput),
+          row("Espera inicial (min)", retryMinutesInput),
+        ),
+        hint,
+      ),
     ),
-    hint,
-    mutation.feedback,
-    actions,
+    div("modal-footer", mutation.feedback, actions),
   );
   form.onsubmit = (event) => {
     event.preventDefault();
@@ -3701,11 +3750,12 @@ function expandInvalidSettingsGroups(control) {
     cur = cur._parent || null;
   }
 }
-function reviewControls() {
+function reviewControls(...intro) {
   const { limit, caps, counts, used, ranges, activeRepos } = data.quota;
   const loops = data.loopCapacity;
   const form = workerForm("review-controls", "/dashboard/worker" + location.hash);
   form.noValidate = true;
+  const formBody = div("dialog-body", ...intro);
   const setting = (name, title, unit, detail) => {
     const [min, max] = name === "loopCredit" ? [0, 9999] : ranges[name] || [1, 20];
     const value =
@@ -3758,7 +3808,7 @@ function reviewControls() {
   );
   const capacityNote = el("p", "settings-note");
   capacityNote.setAttribute("aria-live", "polite");
-  form.append(
+  formBody.append(
     el("h3", "settings-heading flex", icon("layers"), "Capacidad"),
     capacity,
     capacityNote,
@@ -3822,9 +3872,9 @@ function reviewControls() {
         div("loop-mode", name, span("muted", (credit?.counts?.[repo] ?? 0) + " consultas")),
       );
     }
-    form.append(modes);
+    formBody.append(modes);
   }
-  form.append(
+  formBody.append(
     el("h3", "settings-heading flex", icon("clock"), "Tiempos de espera"),
     div(
       "settings-grid",
@@ -3889,6 +3939,8 @@ function reviewControls() {
           ? "Cupo global disponible al guardar · " + left
           : "Cupo agotado. Para revisar ahora, subí el límite a " + (used + 1) + " o más.";
   };
+  formBody.append(quota);
+  form.append(formBody);
   form.oninput = calculate;
   calculate();
   quota.append(
@@ -3910,7 +3962,7 @@ function reviewControls() {
     submitButton: submit,
   });
   form._modalMutation = mutation;
-  form.append(quota, div("modal-footer", mutation.feedback, actions));
+  form.append(div("modal-footer", mutation.feedback, actions));
   form.onsubmit = (event) => {
     event.preventDefault();
     if (mutation.isLocked()) return;
@@ -4040,59 +4092,60 @@ function healthDetail(options = {}) {
   const quotas = data.apiQuotas ?? [];
   const limitsPanel = data.quota
     ? [
-        ...(data.quota.nextAt
-          ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))]
-          : []),
-        ...(quotas.length
-          ? [
-              settingsGroup(
-                "Cuotas de las API",
-                quotas.filter((q) => q.limits.length).length + " con datos",
-                el(
-                  "p",
-                  "muted",
-                  "Última respuesta con datos por proveedor. Los límites pueden variar por modelo o clave. No indican saldo de dinero ni créditos de la cuenta.",
-                ),
-                ...quotas.map((q) =>
-                  div(
-                    "api-reading",
-                    el("strong", "", q.provider),
-                    ...(q.status
-                      ? [span(q.status >= 400 ? "orange" : "muted", "HTTP " + q.status)]
-                      : []),
-                    ...(q.limited ? [span("orange", "Último pedido limitado")] : []),
-                    ...q.limits.map((x) =>
-                      el(
-                        "p",
-                        x.remaining ? "" : "orange",
-                        x.remaining +
-                          " de " +
-                          x.limit +
-                          " " +
-                          x.unit +
-                          " disponibles al consultar" +
-                          (x.reset ? " · Reinicio " + date(x.reset) : ""),
+        reviewControls(
+          ...(data.quota.nextAt
+            ? [el("p", "orange", "Próximo cupo · " + date(data.quota.nextAt))]
+            : []),
+          ...(quotas.length
+            ? [
+                settingsGroup(
+                  "Cuotas de las API",
+                  quotas.filter((q) => q.limits.length).length + " con datos",
+                  el(
+                    "p",
+                    "muted",
+                    "Última respuesta con datos por proveedor. Los límites pueden variar por modelo o clave. No indican saldo de dinero ni créditos de la cuenta.",
+                  ),
+                  ...quotas.map((q) =>
+                    div(
+                      "api-reading",
+                      el("strong", "", q.provider),
+                      ...(q.status
+                        ? [span(q.status >= 400 ? "orange" : "muted", "HTTP " + q.status)]
+                        : []),
+                      ...(q.limited ? [span("orange", "Último pedido limitado")] : []),
+                      ...q.limits.map((x) =>
+                        el(
+                          "p",
+                          x.remaining ? "" : "orange",
+                          x.remaining +
+                            " de " +
+                            x.limit +
+                            " " +
+                            x.unit +
+                            " disponibles al consultar" +
+                            (x.reset ? " · Reinicio " + date(x.reset) : ""),
+                        ),
                       ),
+                      ...(!q.limits.length ? [span("muted", "Cupo no disponible")] : []),
+                      ...(q.at ? [span("muted", "Lectura " + date(q.at))] : []),
                     ),
-                    ...(!q.limits.length ? [span("muted", "Cupo no disponible")] : []),
-                    ...(q.at ? [span("muted", "Lectura " + date(q.at))] : []),
                   ),
                 ),
-              ),
-              el(
-                "p",
-                "",
-                data.quota.limit === 0
-                  ? "Lotes sin límite diario local"
-                  : "Cupo local de lotes · " +
-                      data.quota.remaining +
-                      " de " +
-                      data.quota.limit +
-                      " disponibles en 24 h",
-              ),
-            ]
-          : []),
-        reviewControls(),
+                el(
+                  "p",
+                  "",
+                  data.quota.limit === 0
+                    ? "Lotes sin límite diario local"
+                    : "Cupo local de lotes · " +
+                        data.quota.remaining +
+                        " de " +
+                        data.quota.limit +
+                        " disponibles en 24 h",
+                ),
+              ]
+            : []),
+        ),
       ]
     : [el("p", "", "No hay datos de cupo disponibles.")];
   const pausePanel = data.stopped
@@ -4190,7 +4243,7 @@ function healthDetail(options = {}) {
     }
   };
   selectTab(initial);
-  showDetail("Estado del servicio", ...status, div("service-status", tablist, ...panels.values()));
+  showDetail("Estado del servicio", div("service-status", ...status, tablist, ...panels.values()));
 }
 const visibleRepos = () => ($("repo").value ? [$("repo").value] : data.prRepos || data.repos);
 function showStatus(repos = visibleRepos()) {
@@ -4820,7 +4873,11 @@ $("new").onclick = () => {
   if ($("target")) $("target").disabled = false;
   releaseMutation?.setIdle();
   confirmRepo();
-  $("modal").showModal();
+  const modal = $("modal");
+  modal.showModal();
+  modal.scrollTop = 0;
+  const modalBody = modal.querySelector?.(".dialog-body");
+  if (modalBody) modalBody.scrollTop = 0;
   $("target").focus({ preventScroll: true });
 };
 $("cancel").onclick = () => $("modal").close();
