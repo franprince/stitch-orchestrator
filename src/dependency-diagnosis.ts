@@ -13,7 +13,7 @@ export const failureKey = (x: Dependency, patch: string, jobs: FailedJob[]) =>
 
 // Keep CI logs local. Report a closed vocabulary of diagnostics and
 // package identities, never arbitrary command output or environment values.
-export function diagnostics(log: string, files: DependencyFile[]) {
+function diagnostics(log: string, files: DependencyFile[]) {
   const text = Bun.stripANSI(log);
   const transient =
     /ECONNRESET|ETIMEDOUT|EAI_AGAIN|temporary failure|network (?:error|timeout)|ECONNREFUSED|ENETUNREACH|socket hang up|bad gateway|gateway timeout|(?:HTTP(?:\/\d(?:\.\d)?)?|status(?: code)?)[: ]+(?:429|502|503|504)\b|rate limit exceeded|service unavailable|failed to fetch|could not resolve host|job was not started/i.test(
@@ -128,7 +128,7 @@ async function buildInput(api: API, x: Dependency, job: FailedJob, files: Depend
   return file;
 }
 
-export function apkFix(text: string, conflict: Conflict) {
+function apkFix(text: string, conflict: Conflict) {
   const { name, wanted, available } = conflict;
   const [major, minor] = wanted.split(".").map(Number);
   if (
