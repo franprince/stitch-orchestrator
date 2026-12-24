@@ -15,13 +15,19 @@ export type FailedJob = {
   name: string;
   steps: { name: string; start: number; end: number }[];
 };
+export type RetryCursor = Pick<FailedJob, "workflow" | "run" | "attempt"> & { created: number };
 type Gate =
   | { state: "passed" | "waiting" | "blocked"; pc?: PCRequest }
   | { state: "failed"; failures: FailedJob[] };
 const blocked: Gate = { state: "blocked" };
 // Only the latest run per workflow counts. A successful rollup can be
 // entirely skipped. Require an actual execution pinned to this PR and base.
-export async function dependencyCI(api: API, x: Dependency, previous?: PCRequest): Promise<Gate> {
+export async function dependencyCI(
+  api: API,
+  x: Dependency,
+  previous?: PCRequest,
+  floor: RetryCursor[] = [],
+): Promise<Gate> {
   const { repo, pr, head, base, branch } = x;
   const required = new Map<string, readonly string[]>();
   if (repo === ownRepo) {
@@ -50,6 +56,17 @@ export async function dependencyCI(api: API, x: Dependency, previous?: PCRequest
     latest.set(r.path, Math.max(r.id, latest.get(r.path) ?? 0));
   }
   for (const path of required.keys()) if (!latest.has(path)) return blocked;
+  for (const cursor of floor) {
+    const id = latest.get(cursor.workflow) ?? 0;
+    const sameRun =
+      id === cursor.run &&
+      runs.workflow_runs.some(
+        (run: { id: number; run_attempt: number }) =>
+          run.id === id && run.run_attempt > cursor.attempt,
+      );
+    if (id <= cursor.run && !sameRun)
+      return Date.now() - cursor.created < 5 * 60_000 ? { state: "waiting" } : blocked;
+  }
   if (!required.size) {
     // Imports have no hard-coded job contract. Prove that every missing
     // workflow is unrelated to PRs from the trusted base.

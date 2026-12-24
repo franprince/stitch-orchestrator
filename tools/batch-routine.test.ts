@@ -102,7 +102,13 @@ test("shared Opus instructions bind both modes to one repo without changing the 
   expect(loopInstructions("bookmark-save")).not.toContain("Stitch-Result:");
   expect(prompt).toContain('mode es exactamente "loop-select"');
   expect(prompt).toContain("Stitch-Selection: <id>");
-  expect(prompt).toContain('NO es "loop-review" ni "loop-select"');
+  expect(prompt).toContain(
+    'NO es "loop-review", "loop-select", "dependency-ci" ni "dependency-review"',
+  );
+  expect(prompt).toContain("context.canClose");
+  expect(prompt).toContain("context.fix");
+  expect(prompt).toContain("dependabot[bot]");
+  expect(prompt.length).toBeLessThanOrEqual(10000);
   expect(prompt).not.toContain("REPOSITORY");
   expect(prompt).toContain("sin pedir intervención humana");
   expect(prompt).toContain("approve, repair u obsolete");

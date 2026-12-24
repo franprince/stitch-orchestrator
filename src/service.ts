@@ -112,7 +112,7 @@ if (cmd === "refresh-release") {
     worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
     panel.loops.poll();
   }
-  const dependencies = new Dependencies(worker.q.db, enabled);
+  const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
   async function maintainDependencies() {
     try {
       await dependencies.tick(
