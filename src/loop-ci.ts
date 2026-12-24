@@ -16,7 +16,7 @@ const restricted = (permission: string) => (error: unknown) => {
 
 // A release or scheduled job need not run on a PR. Exempt a missing
 // workflow only when its definition at the reviewed base proves that.
-async function unrelatedWorkflow(api: API, path: string, base: string) {
+export async function unrelatedWorkflow(api: API, path: string, base: string) {
   if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) return false;
   const file = await api("contents/" + path + "?ref=" + base);
   if (file?.encoding !== "base64" || !file.content || file.content.length > 256000) return false;

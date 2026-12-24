@@ -45,6 +45,26 @@ if: >-
 
 El worker crea la etiqueta `stitch-ci` si falta y la agrega al PR aprobado para disparar el [evento de GitHub Actions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request). La etiqueta por sí sola nunca autoriza un merge. Hace falta una ejecución nueva del workflow previsto para ese PR, base, rama y SHA, con todos los jobs obligatorios exitosos. El reintento de Opus usa el SHA que falló y vuelve a aplicar la etiqueta tras publicar la corrección. Para probar el flujo sin servicios externos ejecutá `bun --no-env-file test src/original-pr.test.ts`.
 
+## Actualizaciones de Dependabot
+
+El worker busca PRs de Dependabot a `develop` en los proyectos habilitados, el propio orquestador y las apps importadas en Loops. Lee el registro en cada ciclo. Procesa un PR por proyecto a la vez y respeta las pausas. Un import necesita permisos de GitHub y CI de PR para poder integrarse.
+
+El worker verifica la identidad de Dependabot, las firmas y el parche completo. Solo admite archivos de dependencias compatibles, imágenes y cambios de SHA de acciones existentes. Sincroniza ramas desactualizadas con el SHA esperado y reconoce los commits de sincronización por sus dos padres. La PC con `stitch-codex.service` usa la sesión de ChatGPT para revisar la evidencia filtrada. El veredicto queda asociado al contenido en `loop_effects`. Una respuesta perdida no dispara otra consulta.
+
+Si un cambio en `bun.lock` pierde la restricción de libc de un paquete idéntico en todo lo demás, el worker puede restaurarla desde `develop` tras un veredicto de corrección. El commit requiere el SHA esperado. El nuevo parche vuelve a revisión y necesita CI propio.
+
+El worker puede pedir una sola regeneración o rebase al bot y cerrar propuestas duplicadas o incompatibles con evidencia concreta. Antes de integrar, vuelve a comprobar el PR, las revisiones y la punta de `develop`. Exige una ejecución exitosa para ese PR, base y SHA. En Asaichi, la PC puede repetir los cuatro jobs tras confirmar un bloqueo de facturación y verificar que el workflow coincide con el de `develop`. Sin CI verificable, o si se necesita una migración o corrección externa, no se integra el cambio. Los estados quedan en `dependency_prs` y los cambios de estado aparecen como `Dependabot` en los logs.
+
+### Diagnóstico de CI de Dependabot
+
+El worker verifica que el job haya corrido en el PR, la base y la punta actuales. Extrae señales de los pasos fallidos y descarta los logs completos y las URL firmadas. Si todos los fallos son transitorios, pide CI nuevo con la etiqueta `stitch-ci` tras uno y cinco minutos de espera, como máximo dos veces por base y punta. No envía estos fallos al modelo. Un bloqueo de facturación sigue el flujo de respaldo de la PC.
+
+Para los demás fallos, Codex recibe el parche filtrado y las señales del diagnóstico por la suscripción de ChatGPT. Si devuelve `wait`, una respuesta inválida o no responde en 15 minutos, el worker pide una segunda opinión a la rutina de Claude del mismo proyecto. También usa esta alternativa para la evaluación inicial del parche. No usa claves de inferencia ni repite sesiones sin confirmar. Los IDs de job, los horarios y el número de intento no generan otra revisión del mismo fallo. Un diagnóstico distinto sí puede requerir otra decisión.
+
+Claude recibe las referencias verificadas y las señales del fallo, sin parches ni logs. El worker valida la sesión, el commit vacío y los límites de la decisión. Puede ajustar una versión menor de apk en el Dockerfile de Alpine vinculado al paso fallido, pedir una regeneración de Dependabot o cerrar una actualización si se demostró la incompatibilidad. Ningún diagnóstico puede aprobar un merge. Antes de escribir comprueba de nuevo el intento, la evidencia, el PR y las revisiones. Cada cambio efectivo requiere revisión y CI exitoso para la base y la punta vigentes.
+
+Si el diagnóstico sigue sin resolverse, pide una ejecución de confirmación dentro del mismo límite. Si se agotan los intentos, `unresolved` libera el turno del proyecto. El PR queda abierto y el worker vuelve a comprobar GitHub sin reenviar la evidencia. Las decisiones y los intentos quedan en `loop_effects`. Para nuevos proyectos, configurá [las instrucciones de la rutina](tools/dependency-routine.md) con `bun tools/batch-routine.ts PROYECTO --loop` y habilitá el evento `labeled` en los workflows de PR para admitir reintentos. El worker no reetiqueta cambios de workflows ni integra sin CI verificable.
+
 ## CI de respaldo en la PC
 
 Los lotes revisados empiezan en GitHub. Si los checks de un proyecto privado no arrancan, el worker espera la [verificación de facturación desde la PC](tools/pc-ci/). El servicio local solo pide un reintento para el mismo PR, base y commit cuando GitHub confirma el bloqueo. Requiere el workflow con la etiqueta `stitch-ci-pc` en `develop`. Los proyectos públicos y los PRs sin revisión quedan fuera del respaldo de lotes. Las releases verificadas de Asaichi Coffee tienen un control separado.
@@ -322,6 +342,14 @@ El worker identifica los PRs por el enlace inequívoco de una tarea completada d
 
 - **Apps sin lotes.** El permiso se limita a la tarea y al PR verificados. Si GitHub muestra una base anterior, el worker confirma que sea un ancestro de la punta actual de `develop` y evalúa el diff y los cambios concurrentes contra esa punta. Una base divergente o sin verificar detiene el proceso. La integración requiere dictamen favorable, el commit revisado, la base vigente y un estado limpio en GitHub. Se comprueban las ejecuciones de PR y sus trabajos, los controles por commit y los estados externos. Se permite la ausencia de CI solo con inventarios completos y vacíos, sin flujo configurado y sin revisión obligatoria pendiente. Si al token le falta lectura REST de checks o estados, el worker solo puede confirmar la ausencia de CI con el catálogo y las ejecuciones vacíos y el resumen de GitHub sin controles ni estados en el commit exacto del PR. Valida de nuevo el repositorio, las ramas, los commits y el estado de integración. Un fallo, una omisión o datos incompletos mantienen la espera. El worker no concede permisos de release a las apps importadas.
 
+#### Prevención de regresiones en las reparaciones
+
+Cuando la revisión de un PR de Loop detecta un defecto o el CI individual confirma un job fallido, Stitch recibe el pedido de corregirlo en la misma rama y dejar un control automático que falle con el defecto y pase con la solución. Los pedidos que solo reducen el alcance o resuelven un conflicto quedan fuera de este paso.
+
+El worker compara las aserciones y reglas del parche con las que ya tenía el commit rechazado. Reconoce aserciones en pruebas de JavaScript, TypeScript y Python, reglas de Biome o ESLint con nivel de error en archivos JSON permitidos y validadores de JavaScript o TypeScript que fallan según una condición. La revisión comprueba que el control cubra el diagnóstico y forme parte de las verificaciones habituales. El worker analiza el diff sin ejecutar código del PR y mantiene los controles de CI del proyecto.
+
+Si solo cambia la documentación o falta un control reconocible, el worker pide la prueba o regla una vez más. Después espera otro commit sin autorizar el merge ni la integración por lote. El requisito se conserva en SQLite para la misma tarea, solución y PR aunque cambie la base o se reinicie el worker. Al actualizar las rutinas de Claude, usá las [instrucciones de revisión](tools/loop-review-routine.md) que incluyen `context.regression`.
+
 ### Importar apps de Loops
 
 En [Loops](https://stitch.franprince.dev/dashboard#loops), abrí **Importar apps**, marcá hasta 50 proyectos y confirmá la selección. El panel consulta los workspaces de Stitch con un único repositorio compatible de `franprince`. Las apps ya vinculadas y las coincidencias ambiguas aparecen deshabilitadas. Antes de guardar, el servidor vuelve a comprobar cada workspace y su rama base. Si cambia la selección disponible, volvé a consultar el catálogo.
@@ -470,3 +498,11 @@ Para verificar esta regla ejecutar `bun --no-env-file test src/equivalence.test.
 ### Recuperación manual excepcional
 
 Si un lote sin PR de integración se pausó solo por un test omitido, comparar manualmente el archivo completo del PR con el de develop. Tras confirmar equivalencia se puede configurar RECHECK_BATCH con cuatro campos separados por dos puntos en orden de ID completo del lote, ruta del test, SHA del blob de origen y SHA del blob equivalente en la base. El worker confirma sesión, resultado, rutas, PRs y ambos blobs. Solo admite un test .test.ts o .test.tsx y el PR debe incluir otros cambios. La autorización se guarda en SQLite al pasar a En cola. Retirar la variable tras esa transición. El worker prepara una revisión nueva al quedar cupo, valida la base actual y mantiene el CI habitual.
+
+### Mantenimiento de PRs abiertos
+
+Cada cinco minutos, incluso mientras otro lote ocupa el turno, el worker actualiza la cola de ramas `stitch/` de cada proyecto con lotes habilitados. La sincronización conserva las sesiones y no consume una revisión. Si el validador vuelve a reconocer el workflow, se comprueban la sesión, la rama de resultado, la base y el commit antes de retomar un PR aprobado. Si avanzó `develop`, se exige una revisión sobre la nueva base. Una ejecución ya en cola en la PC conserva la reserva del intento original.
+
+El worker retira un PR de integración reemplazado solo si coinciden el lote registrado, el autor, el número, la rama, el commit y las referencias a los PRs de origen. Cada origen debe haberse integrado en `develop` directamente o mediante un reemplazo registrado y confirmado en GitHub. No se tocan borradores, PRs sin registro, integraciones con comentarios o revisiones pendientes ni ramas modificadas. Una respuesta incierta al cierre queda reservada en `pr_retirements`. Comprobá el estado en GitHub antes de intervenir.
+
+Para releases programadas, si el último candidato verificado o con un fallo de CI sigue abierto y `develop` permanece estable durante quince minutos, se puede actualizar el mismo PR y pedir CI nuevo. Se reserva tiempo para la próxima publicación y se respetan las pausas y el modo manual. Esta comprobación no publica en `main`.

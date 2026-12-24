@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { Dashboard } from "./dashboard";
+import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 
 import { LoopApps } from "./loop-apps";
@@ -7,6 +8,7 @@ import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy } from "./policy";
+import { maintainPulls } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
@@ -110,6 +112,22 @@ if (cmd === "refresh-release") {
     worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
     panel.loops.poll();
   }
+  const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
+  async function maintainDependencies() {
+    try {
+      await dependencies.tick(
+        (r) =>
+          releases.listActive().some((x) => x.repo === r && publishing(x)) ||
+          worker.findActive().some((b) => b.repo === r) ||
+          !!worker.projectCIWait(r),
+      );
+    } catch {
+      console.warn("Dependabot scan deferred");
+    } finally {
+      setTimeout(maintainDependencies, 45000);
+    }
+  }
+  if (configured) void maintainDependencies();
   // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
@@ -143,7 +161,7 @@ if (cmd === "refresh-release") {
     }
     setTimeout(onboard, 600000);
   }
-  async function reconcileBases() {
+  async function reconcilePulls() {
     for (const r of [...batches]) {
       try {
         if (stopped(r)) continue;
@@ -152,8 +170,23 @@ if (cmd === "refresh-release") {
       } catch (e) {
         console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
       }
+      try {
+        const closed = await maintainPulls(worker, r);
+        if (closed.length) console.log("Retired superseded integrations", r, closed);
+      } catch {
+        console.warn("PR maintenance deferred", r);
+      }
     }
-    setTimeout(reconcileBases, 300000);
+    for (const r of releaseRepos) {
+      try {
+        if (stopped(r) || worker.projectCIWait(r) || worker.findActive().some((b) => b.repo === r))
+          continue;
+        if (await releases.maintain(r)) panel.wake();
+      } catch {
+        console.warn("Release maintenance deferred", r);
+      }
+    }
+    setTimeout(reconcilePulls, 300000);
   }
   initFeedbackTable(worker.q.db);
   async function sendFeedback() {
@@ -167,7 +200,7 @@ if (cmd === "refresh-release") {
     }
   }
   if (process.env.GITHUB_TOKEN && additions.length) void onboard();
-  if (process.env.GITHUB_TOKEN && requested.length) void reconcileBases();
+  if (process.env.GITHUB_TOKEN && (requested.length || releaseRepos.length)) void reconcilePulls();
   if (process.env.GITHUB_TOKEN && token && enabled.length) void sendFeedback();
   if (process.env.GITHUB_TOKEN && panel.login.ready) {
     // Loop PRs for the orchestrator use the dedicated review client, never batches.
@@ -225,7 +258,11 @@ if (cmd === "refresh-release") {
         );
         const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
         await worker.tick(
-          batches.filter((r) => !publishingRepos.has(r)),
+          batches.filter(
+            (r) =>
+              !publishingRepos.has(r) &&
+              (!dependencies.busy(r) || worker.findActive().some((b) => b.repo === r)),
+          ),
           batches,
         );
         if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
