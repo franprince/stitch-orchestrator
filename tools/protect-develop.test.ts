@@ -139,6 +139,84 @@ describe("workflow inspection", () => {
       true,
     );
   });
+
+  test("maps valid unrelated-label dynamic job names to their active check names", () => {
+    const valid = inspectWorkflowTexts([
+      {
+        file: ".github/workflows/ci.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    types: [opened, synchronize, reopened, labeled]",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || 'Verify' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+      {
+        file: ".github/workflows/container-release.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    types: [opened, synchronize, reopened, labeled]",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && 'Ignore unrelated label' || 'Build and smoke test container' }}"`,
+          "    runs-on: ubuntu-latest",
+          "  publish:",
+          "    name: Publish attested GHCR image",
+          "    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'",
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(valid.errors).toEqual([]);
+    expect(valid.prChecks).toEqual([...EXPECTED_PR_CHECKS]);
+    expect(valid.pushOnlyChecks).toEqual([...PUSH_ONLY_CHECKS]);
+  });
+
+  test("rejects unrecognized dynamic job name expressions and renamed dynamic fallbacks", () => {
+    const invalidExpr = inspectWorkflowTexts([
+      {
+        file: ".github/workflows/ci.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event.action == 'labeled' && 'Ignore unrelated label' || 'Verify' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+      {
+        file: ".github/workflows/container-release.yml",
+        content: [
+          "on:",
+          "  pull_request:",
+          "    branches: [develop]",
+          "jobs:",
+          "  verify:",
+          `    name: "\${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && 'Ignore unrelated label' || 'Renamed container check' }}"`,
+          "    runs-on: ubuntu-latest",
+        ].join("\n"),
+      },
+    ]);
+
+    expect(invalidExpr.errors.some((e) => e.includes("Expected required PR check 'Verify'"))).toBe(
+      true,
+    );
+    expect(
+      invalidExpr.errors.some((e) =>
+        e.includes("Expected required PR check 'Build and smoke test container'"),
+      ),
+    ).toBe(true);
+    expect(invalidExpr.errors.some((e) => e.includes("Unexpected PR check(s)"))).toBe(true);
+  });
 });
 
 describe("ruleset payload generation and diffing", () => {

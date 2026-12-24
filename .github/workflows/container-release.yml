@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: container-release-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: container-release-${{ github.ref }}${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && '-ignored-label' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc') }}
 
 env:
   REGISTRY: ghcr.io
@@ -23,7 +23,8 @@ env:
 
 jobs:
   verify:
-    name: Build and smoke test container
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'stitch-ci' || github.event.label.name == 'stitch-ci-pc' }}
+    name: "${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'stitch-ci' && github.event.label.name != 'stitch-ci-pc' && 'Ignore unrelated label' || 'Build and smoke test container' }}"
     outputs:
       image_archive: ${{ steps.package.outputs.archive }}
       image_id: ${{ steps.package.outputs.image_id }}
