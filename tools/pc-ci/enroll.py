@@ -1,0 +1,269 @@
+"""Provision the fixed workflow for registered projects without PR CI.
+
+Never check out or run repository code on this host. Only the locally shipped
+template can be proposed. A setup receipt cannot authorize a different diff.
+"""
+
+import base64
+import json
+import pathlib
+import re
+
+WORKFLOW = ".github/workflows/stitch-ci.yml"
+VERIFY = ["Stitch verify"]
+SETUP = "codex/managed-dependency-ci"
+TEMPLATE = pathlib.Path(__file__).with_name("stitch-ci.yml").read_bytes()
+OWNER = "franprince"
+
+
+def unrelated(entry, get, base):
+    # Existing deployment and scheduled workflows stay untouched. If a
+    # workflow cannot be classified, preserve the native setup.
+    if (
+        entry["path"] == WORKFLOW
+        or not entry["path"].endswith((".yml", ".yaml"))
+        or entry.get("mode") != "100644"
+        or not 0 < entry.get("size", 0) <= 128000
+    ):
+        return False
+    import yaml
+    from urllib.parse import quote
+
+    content = get("/contents/" + quote(entry["path"]) + "?ref=" + base)
+    if content.get("sha") != entry["sha"] or content.get("type") != "file":
+        return False
+    config = yaml.load(base64.b64decode(content["content"]), Loader=yaml.BaseLoader)
+    events = config.get("on")
+    if isinstance(events, str):
+        events = [events]
+    return (
+        isinstance(events, (dict, list))
+        and bool(events)
+        and set(events)
+        <= {"push", "workflow_dispatch", "workflow_call", "schedule", "release", "repository_dispatch"}
+    )
+
+
+def eligible_tree(tree, get, base):
+    if tree.get("truncated") is not False:
+        return False
+    paths = {f["path"] for f in tree["tree"] if f.get("type") == "blob"}
+    if any(
+        entry["path"].startswith(".github/workflows/") and not unrelated(entry, get, base)
+        for entry in tree["tree"]
+    ):
+        return False
+    return bool(
+        paths & {"uv.lock", "go.mod", "Cargo.lock", "Makefile"}
+        or ("requirements.txt" in paths and any(p.startswith("tests/") for p in paths))
+        or any(
+            prefix + "package.json" in paths
+            and any(
+                prefix + lock in paths for lock in ("bun.lock", "pnpm-lock.yaml", "package-lock.json")
+            )
+            for prefix in ("", "frontend/")
+        )
+    )
+
+
+def proposal(pr, repo, base, head):
+    return (
+        pr["state"] == "open"
+        and not pr["draft"]
+        and not pr["merged"]
+        and not pr["auto_merge"]
+        and pr["user"]["login"] == OWNER
+        and pr["mergeable"] is True
+        and pr["commits"] == pr["changed_files"] == 1
+        and pr["head"]["ref"] == SETUP
+        and pr["head"]["sha"] == head
+        and pr["base"]["ref"] == "develop"
+        and pr["base"]["sha"] == base
+        and all(pr[k]["repo"]["full_name"] == repo for k in ("head", "base"))
+        and not pr["requested_reviewers"]
+        and not pr["requested_teams"]
+        and all(l["name"] == "stitch-ci-pc" for l in pr["labels"])
+    )
+
+
+def latest_run(runs, pr, repo, base, head):
+    if runs["total_count"] != len(runs["workflow_runs"]) or not runs["total_count"]:
+        return
+    for r in runs["workflow_runs"]:
+        if (
+            r["event"] != "pull_request"
+            or r["head_sha"] != head
+            or r["head_branch"] != SETUP
+            or r["path"] != WORKFLOW
+            or r["head_repository"]["full_name"] != repo
+            or r["actor"]["login"] != OWNER
+            or not any(
+                p["number"] == pr
+                and p["head"]["sha"] == head
+                and p["base"]["ref"] == "develop"
+                and p["base"]["sha"] == base
+                for p in r["pull_requests"]
+            )
+        ):
+            return
+    return max(runs["workflow_runs"], key=lambda r: r["id"])
+
+
+def green(run, job):
+    return (
+        run["status"] == "completed"
+        and run["conclusion"] == "success"
+        and job["status"] == "completed"
+        and job["conclusion"] == "success"
+        and job["run_id"] == run["id"]
+        and job["run_attempt"] == run["run_attempt"]
+        and job["head_sha"] == run["head_sha"]
+        and job["name"] == VERIFY[0]
+        and job["runner_id"] > 0
+        and job["labels"] in (["ubuntu-24.04"], ["stitch-pc-%d" % run["id"]])
+        and any(s["name"] == "Run project checks" and s["conclusion"] == "success" for s in job["steps"])
+    )
+
+
+def reconcile(repo, home, api, member, dispatch):
+    if not re.fullmatch(r"franprince/[a-z0-9][a-z0-9-]{0,99}", repo) or not member(repo):
+        return
+
+    def get(path):
+        return api(repo, path)
+
+    info = get("")
+    if (
+        info["full_name"] != repo
+        or info["fork"]
+        or info["archived"]
+        or info["disabled"]
+        or info["default_branch"] not in ("develop", "main")
+    ):
+        return
+    base = get("/branches/develop")["commit"]["sha"]
+    if not re.fullmatch("[0-9a-f]{40}", base):
+        return
+    root = home / "enrollment"
+    root.mkdir(mode=0o700, exist_ok=True)
+    receipt = root / (repo.split("/")[1] + ".json")
+    if not receipt.exists():
+        if not eligible_tree(get("/git/trees/" + base + "?recursive=1"), get, base):
+            return
+        if (
+            get("/git/matching-refs/heads/" + SETUP)
+            or get("/pulls?state=all&head=" + OWNER + ":" + SETUP)
+            or not member(repo)
+            or get("/branches/develop")["commit"]["sha"] != base
+        ):
+            return
+        # Reserve before the first write. Never take over a pre-existing
+        # branch or submit a second PR after an ambiguous response.
+        receipt.touch(mode=0o600, exist_ok=False)
+        api(repo, "/git/refs", {"ref": "refs/heads/" + SETUP, "sha": base}, "POST")
+        if not member(repo):
+            return
+        result = api(
+            repo,
+            "/contents/" + WORKFLOW,
+            {
+                "message": "ci: verify managed pull requests with isolated fallback",
+                "branch": SETUP,
+                "content": base64.b64encode(TEMPLATE).decode(),
+            },
+            "PUT",
+        )
+        head = result["commit"]["sha"]
+        if (
+            not member(repo)
+            or get("/branches/develop")["commit"]["sha"] != base
+            or get("/branches/" + SETUP)["commit"]["sha"] != head
+        ):
+            return
+        pr = api(
+            repo,
+            "/pulls",
+            {
+                "base": "develop",
+                "head": SETUP,
+                "title": "ci: enable managed project checks",
+                "body": "Add the reviewed Stitch workflow. Require fresh checks before merging. "
+                "Only verified private billing failures qualify for the PC runner.",
+            },
+            "POST",
+        )
+        receipt.write_text(json.dumps({"base": base, "head": head, "pr": pr["number"]}))
+        return "pending"
+
+    if not receipt.stat().st_size or receipt.with_suffix(".merge").exists():
+        return
+    saved = json.loads(receipt.read_text())
+    if saved["base"] != base:
+        return
+    head, number = saved["head"], saved["pr"]
+    path = "/pulls/%d" % number
+
+    def current():
+        p = get(path)
+        return (
+            member(repo)
+            and proposal(p, repo, base, head)
+            and get("/branches/develop")["commit"]["sha"] == base
+            and not get(path + "/reviews")
+            and not get(path + "/comments")
+        )
+
+    if not current():
+        return
+    files = get(path + "/files")
+    if (
+        len(files) != 1
+        or files[0]["filename"] != WORKFLOW
+        or files[0]["status"] != "added"
+        or base64.b64decode(get("/contents/" + WORKFLOW + "?ref=" + head)["content"]) != TEMPLATE
+    ):
+        return
+
+    def runs():
+        return get("/actions/runs?event=pull_request&per_page=100&head_sha=" + head)
+
+    result = runs()
+    latest = latest_run(result, number, repo, base, head)
+    if not latest:
+        return "pending"
+    if latest["conclusion"] == "success":
+        jobs = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
+        if (
+            jobs["total_count"] == len(jobs["jobs"]) == 1
+            and green(latest, jobs["jobs"][0])
+            and get(path)["mergeable_state"] == "clean"
+            and latest_run(runs(), number, repo, base, head) == latest
+            and current()
+        ):
+            receipt.with_suffix(".merge").touch(mode=0o600, exist_ok=False)
+            merged = api(repo, path + "/merge", {"sha": head, "merge_method": "merge"}, "PUT")
+            if not merged.get("merged"):
+                raise RuntimeError("CI setup merge not confirmed")
+            return "merged"
+        return "pending"
+    if info["private"] is True:
+        original = min(result["workflow_runs"], key=lambda r: r["id"])
+        if original["status"] == "completed" and original["conclusion"] == "failure":
+            jobs = get("/actions/runs/%d/jobs?per_page=100" % original["id"])
+            if jobs["total_count"] == len(jobs["jobs"]) == 1:
+                q = dict(
+                    repo=repo,
+                    pr=number,
+                    head=head,
+                    base=base,
+                    workflow=WORKFLOW,
+                    jobs=VERIFY,
+                    branch=SETUP,
+                    run=original["id"],
+                    attempt=original["run_attempt"],
+                    checkIds=[jobs["jobs"][0]["id"]],
+                    setup=True,
+                )
+                if dispatch(q, current):
+                    return "pending"
+    return "pending" if latest["status"] != "completed" else None
