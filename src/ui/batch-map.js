@@ -8,6 +8,18 @@ function isProjectPaused(b) {
   );
 }
 
+function isDeclinedFirstScopeRepair(b) {
+  return Boolean(
+    b?.scopeRepair &&
+      !b.scopeRepair.alternative &&
+      !b.scopeRepair.publishing &&
+      b.state === "waiting" &&
+      !b.pr &&
+      (b.reason?.code === "review_blocked" ||
+        b.message === "Claude bloqueó el lote durante la revisión."),
+  );
+}
+
 function mapReason(b) {
   if (b.scopeRepair) {
     if (isProjectPaused(b))
@@ -19,7 +31,11 @@ function mapReason(b) {
     if (b.state === "hold")
       return "Corrección de alcance en pausa. Revisá el motivo antes de continuar.";
     if (b.state === "waiting")
-      return "Corrección de alcance detenida. No se ejecutará un reintento automático.";
+      return isDeclinedFirstScopeRepair(b)
+        ? "Opus rechazó el primer intento de corrección. El worker puede evaluar una única alternativa independiente."
+        : "Corrección de alcance detenida. No se ejecutará un reintento automático.";
+    if (b.state === "recovering")
+      return "Llegó un nuevo commit en el PR. La recuperación está en cola para reevaluar la nueva revisión.";
     if (b.state === "awaiting" && b.scopeRepair.publishing)
       return "Opus preparó la corrección. Confirmando publicación en la rama del PR.";
     if (b.state === "awaiting" && b.scopeRepair.alternative)
@@ -118,15 +134,17 @@ function batchMap(b) {
     const repairDestination =
       paused || b.state === "hold"
         ? "En pausa"
-        : repairPhase === "complete"
-          ? "Publicada"
-          : repairPhase === "replaced"
-            ? "Reemplazada"
-            : repairPhase === "current"
-              ? "Publicando"
-              : repairPhase === "stopped"
-                ? "Detenida"
-                : "Pendiente";
+        : b.state === "recovering"
+          ? "En cola"
+          : repairPhase === "complete"
+            ? "Publicada"
+            : repairPhase === "replaced"
+              ? "Reemplazada"
+              : repairPhase === "current"
+                ? "Publicando"
+                : repairPhase === "stopped"
+                  ? "Detenida"
+                  : "Pendiente";
     const repairCaption =
       paused || b.state === "hold"
         ? "En pausa"
@@ -136,13 +154,15 @@ function batchMap(b) {
             ? "Reemplazado"
             : b.state === "waiting"
               ? "Detenido"
-              : b.state === "awaiting" && b.scopeRepair.publishing
-                ? "Publicando"
-                : b.state === "awaiting" && b.scopeRepair.alternative
-                  ? "Alternativa"
-                  : b.state === "awaiting"
-                    ? "Corrección"
-                    : "Sin actividad";
+              : b.state === "recovering"
+                ? "En recuperación"
+                : b.state === "awaiting" && b.scopeRepair.publishing
+                  ? "Publicando"
+                  : b.state === "awaiting" && b.scopeRepair.alternative
+                    ? "Alternativa"
+                    : b.state === "awaiting"
+                      ? "Corrección"
+                      : "Sin actividad";
     const repairBranch = b.scopeRepair.branch || b.originalBranch || "Rama del PR";
     const repairBranchLabel =
       (b.scopeRepair.branch || b.originalBranch) && typeof branchLink === "function"

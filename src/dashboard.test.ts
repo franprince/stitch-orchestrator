@@ -16010,6 +16010,48 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
       branch: "feat/filtros-actividad",
     },
   });
+  const declinedFirstRepair = makeRepairBatch({
+    id: "7913d180000000000000000000000001",
+    state: "waiting",
+    message: "Claude bloqueó el lote durante la revisión.",
+    recovery: [
+      {
+        pr: 272,
+        sha: baseItem.sha,
+        status: "waiting",
+        reason: "Claude bloqueó el lote durante la revisión.",
+      },
+    ],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const recoveringRepair = makeRepairBatch({
+    id: "8a24e290000000000000000000000001",
+    state: "recovering",
+    message: "Llegó una nueva revisión del PR.",
+    recovery: [
+      {
+        pr: 272,
+        sha: "3333333".padEnd(40, "0"),
+        status: "queued",
+        reason: "Nuevo commit en el PR de origen.",
+      },
+    ],
+    items: [
+      {
+        ...baseItem,
+        currentSha: "3333333".padEnd(40, "0"),
+      },
+    ],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
   const standardBatch = {
     id: "5ab64110000000000000000000000001",
     repo,
@@ -16249,7 +16291,90 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   expect(callouts.length).toBe(1);
   expect(textOf(callouts[0])).toContain("Sin alternativa segura");
 
-  // 5b. renderBatchDetail, batchMap, and batchRow for scope repair without a recorded source branch
+  // 5b. renderBatchDetail, batchMap, and batchRow for declined first-attempt scope repair
+  const declinedFirstStage = api.batchStage(declinedFirstRepair);
+  expect(declinedFirstStage[0]).toBe("Corrección detenida");
+  expect(declinedFirstStage[1]).toBe("orange");
+  expect(declinedFirstStage[2]).toMatch(/única alternativa/i);
+  expect(declinedFirstStage[2]).not.toMatch(/no se reintentará|no habrá reintento/i);
+
+  const declinedFirstRow = api.batchRow(declinedFirstRepair);
+  const declinedFirstRowText = textOf(declinedFirstRow);
+  expect(declinedFirstRowText).toContain("Corrección detenida");
+  expect(declinedFirstRowText).toContain("feat/filtro-nivel");
+  const declinedFirstVerdict = findAll(declinedFirstRow, (n) => n.className.includes("verdict"));
+  expect(declinedFirstVerdict.length).toBe(1);
+  expect(declinedFirstVerdict[0].title).toMatch(/única alternativa/i);
+  expect(declinedFirstVerdict[0].title).not.toMatch(/no se reintentará|no habrá reintento/i);
+
+  const declinedFirstMap = api.batchMap(declinedFirstRepair);
+  const declinedFirstMapText = textOf(declinedFirstMap);
+  expect(declinedFirstMap.className).toContain("paused");
+  expect(declinedFirstMapText).toContain("Corrección detenida");
+  expect(declinedFirstMapText).toContain("Detenida");
+  expect(declinedFirstMapText).toMatch(/única alternativa/i);
+  expect(declinedFirstMapText).not.toMatch(
+    /no se ejecutará un reintento|no se reintentará|no habrá reintento/i,
+  );
+  expect(declinedFirstMapText).not.toContain("Sin actividad");
+  expect(declinedFirstMapText).not.toContain("PR + CI");
+  expect(declinedFirstMapText).not.toContain("Sin integrar");
+
+  api.renderBatchDetail({ batch: declinedFirstRepair, recoveryNext: {} });
+  const declinedFirstDetail = elements.get("detail-content")!;
+  const declinedFirstDetailText = textOf(declinedFirstDetail);
+  expect(declinedFirstDetailText).toContain("No (primer intento)");
+  expect(declinedFirstDetailText).toMatch(/única alternativa/i);
+  expect(declinedFirstDetailText).not.toMatch(
+    /no se ejecutará un reintento|no se reintentará|no habrá reintento/i,
+  );
+  const declinedFirstCallouts = findAll(declinedFirstDetail, (n) =>
+    n.className.includes("callout orange"),
+  );
+  expect(declinedFirstCallouts.length).toBe(1);
+
+  // 5c. batchStage, batchRow, batchMap, and renderBatchDetail for recovering scope repair
+  const recoveringStage = api.batchStage(recoveringRepair);
+  expect(recoveringStage[0]).toBe("Recuperación en cola");
+  expect(recoveringStage[1]).toBe("blue");
+  expect(recoveringStage[2]).toMatch(/nuevo commit|nueva revisión/i);
+  expect(recoveringStage[2]).not.toMatch(/sin actividad|agrupar revisiones/i);
+
+  const recoveringRow = api.batchRow(recoveringRepair);
+  const recoveringRowText = textOf(recoveringRow);
+  expect(recoveringRowText).toContain("Corrección de alcance");
+  expect(recoveringRowText).toContain("Recuperación en cola");
+  expect(recoveringRowText).toContain("En recuperación");
+  expect(recoveringRowText).toContain("feat/filtro-nivel");
+  expect(recoveringRowText).not.toContain("Sin actividad");
+  expect(recoveringRowText).not.toContain("PR + CI");
+  expect(recoveringRowText).not.toContain("develop");
+  const recoveringDest = findAll(recoveringRow, (n) => n.className.includes("node branch"));
+  expect(recoveringDest.length).toBe(1);
+  expect(recoveringDest[0].title).toBe("feat/filtro-nivel · En cola");
+
+  const recoveringMap = api.batchMap(recoveringRepair);
+  const recoveringMapText = textOf(recoveringMap);
+  expect(recoveringMap.className).toContain("past");
+  expect(recoveringMapText).toContain("Recuperación en cola");
+  expect(recoveringMapText).toContain("En recuperación");
+  expect(recoveringMapText).toContain("En cola");
+  expect(recoveringMapText).toContain("feat/filtro-nivel");
+  expect(recoveringMapText).not.toMatch(/sin actividad/i);
+  expect(recoveringMapText).not.toContain("PR + CI");
+  expect(recoveringMapText).not.toContain("develop");
+  expect(recoveringMapText).not.toContain("Sin integrar");
+
+  api.renderBatchDetail({ batch: recoveringRepair, recoveryNext: {} });
+  const recoveringDetail = elements.get("detail-content")!;
+  const recoveringDetailText = textOf(recoveringDetail);
+  expect(recoveringDetailText).toContain("Recuperación en cola");
+  expect(recoveringDetailText).toContain("En recuperación");
+  expect(recoveringDetailText).toContain("Nuevo commit en el PR de origen.");
+  expect(recoveringDetailText).not.toMatch(/sin actividad/i);
+  expect(recoveringDetailText).not.toContain("Commit publicado");
+
+  // 5d. renderBatchDetail, batchMap, and batchRow for scope repair without a recorded source branch
   const branchlessRepair = {
     ...stoppedRepair,
     id: "88ee1122aabb",

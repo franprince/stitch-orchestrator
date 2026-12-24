@@ -198,6 +198,17 @@ const reviewModels = {
   terra: "Terra",
   fable: "Fable",
 };
+function declinedFirstScopeRepair(batch) {
+  return Boolean(
+    batch?.scopeRepair &&
+      !batch.scopeRepair.alternative &&
+      !batch.scopeRepair.publishing &&
+      batch.state === "waiting" &&
+      !batch.pr &&
+      (batch.reason?.code === "review_blocked" ||
+        batch.message === "Claude bloqueó el lote durante la revisión."),
+  );
+}
 function batchStage(batch) {
   if ((active.includes(batch.state) || batch.waitingOnPC) && stopped(batch.repo))
     return ["En pausa", "orange", "El lote conserva su progreso hasta que se reanude el proyecto."];
@@ -240,11 +251,24 @@ function batchStage(batch) {
         "orange",
         "La corrección de alcance está en pausa. Revisá el motivo antes de continuar.",
       ];
-    if (batch.state === "waiting")
+    if (batch.state === "waiting") {
+      if (declinedFirstScopeRepair(batch))
+        return [
+          "Corrección detenida",
+          "orange",
+          "Opus rechazó el primer intento. El worker puede intentar una única alternativa independiente si las condiciones siguen vigentes.",
+        ];
       return [
         "Corrección detenida",
         "orange",
         "La corrección automática de alcance se detuvo y no se reintentará automáticamente.",
+      ];
+    }
+    if (batch.state === "recovering")
+      return [
+        "Recuperación en cola",
+        "blue",
+        "Llegó un nuevo commit en el PR de origen. La recuperación está en cola para reevaluar la nueva revisión.",
       ];
   }
   if (batch.waitingOnPC) {
@@ -431,29 +455,43 @@ function verdictLabel(batch, item) {
           : batch.state === "hold"
             ? ["En pausa", "orange", "pause", "Corrección de alcance en pausa."]
             : batch.state === "waiting"
-              ? ["Detenido", "orange", "pause", "Corrección de alcance detenida."]
-              : batch.state === "awaiting" && batch.scopeRepair.publishing
+              ? [
+                  "Detenido",
+                  "orange",
+                  "pause",
+                  declinedFirstScopeRepair(batch)
+                    ? "Opus rechazó el primer intento. Puede evaluarse una única alternativa."
+                    : "Corrección de alcance detenida.",
+                ]
+              : batch.state === "recovering"
                 ? [
-                    "Publicando",
+                    "En recuperación",
                     "blue",
-                    "clock",
-                    "Confirmando publicación en la rama del PR de origen.",
+                    "refresh",
+                    "Llegó un nuevo commit en el PR. La recuperación está en cola para reevaluarlo.",
                   ]
-                : batch.state === "awaiting" && batch.scopeRepair.alternative
+                : batch.state === "awaiting" && batch.scopeRepair.publishing
                   ? [
-                      "Alternativa",
-                      "purple",
-                      "refresh",
-                      "Opus busca una alternativa independiente.",
+                      "Publicando",
+                      "blue",
+                      "clock",
+                      "Confirmando publicación en la rama del PR de origen.",
                     ]
-                  : batch.state === "awaiting"
-                    ? ["Corrección", "purple", "refresh", "Opus prepara una corrección aislada."]
-                    : [
-                        "Sin actividad",
-                        "muted",
-                        "clock",
-                        "Intento de corrección de alcance inactivo.",
-                      ];
+                  : batch.state === "awaiting" && batch.scopeRepair.alternative
+                    ? [
+                        "Alternativa",
+                        "purple",
+                        "refresh",
+                        "Opus busca una alternativa independiente.",
+                      ]
+                    : batch.state === "awaiting"
+                      ? ["Corrección", "purple", "refresh", "Opus prepara una corrección aislada."]
+                      : [
+                          "Sin actividad",
+                          "muted",
+                          "clock",
+                          "Intento de corrección de alcance inactivo.",
+                        ];
     const result = span("flex verdict " + color, icon(symbol), label);
     result.title = title;
     return result;
@@ -748,15 +786,17 @@ function scopeRepairTrack(batch) {
   const caption =
     paused || batch.state === "hold"
       ? "En pausa"
-      : phase === "complete"
-        ? "Publicada"
-        : phase === "replaced"
-          ? "Reemplazada"
-          : phase === "current"
-            ? "Publicando"
-            : phase === "stopped"
-              ? "Detenida"
-              : "Pendiente";
+      : batch.state === "recovering"
+        ? "En cola"
+        : phase === "complete"
+          ? "Publicada"
+          : phase === "replaced"
+            ? "Reemplazada"
+            : phase === "current"
+              ? "Publicando"
+              : phase === "stopped"
+                ? "Detenida"
+                : "Pendiente";
   const branch = batch.scopeRepair.branch || batch.originalBranch || "Rama del PR";
   return { phase, caption, branch };
 }
