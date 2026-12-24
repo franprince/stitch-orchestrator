@@ -1,6 +1,6 @@
 # Desplegar el panel sin reiniciar el worker
 
-Usá dos destinos de despliegue manual en **Stitch Orchestrator → production**. La instalación existente puede seguir sirviendo el sitio completo hasta que se active la ruta de la UI.
+Usá dos destinos independientes en **Stitch Orchestrator → production**. La instalación existente puede seguir sirviendo el sitio completo hasta que se active la ruta de la UI.
 
 | Destino                              | Imagen en `ghcr.io/franprince/stitch-orchestrator` | Puerto interno | Estado                                                                                       |
 | ------------------------------------ | -------------------------------------------------- | -------------- | -------------------------------------------------------------------------------------------- |
@@ -49,4 +49,49 @@ docker build -f Dockerfile.ui -t stitch-ui:smoke .
 bash tools/smoke-dashboard.sh
 ```
 
-La prueba usa una red Docker interna sin publicar puertos. En un contenedor temporal ejecuta un ciclo real de `Worker` con SQLite, una sesión de prueba y respuestas simuladas de GitHub. Reemplaza el contenedor del panel mientras el lote pasa de `merging` a `closing` y después a `done`. Comprueba la misma sesión, el mismo arranque del worker, una única reserva y un solo cierre. La prueba en producción requiere activar el enrutamiento y comprobar las rutas públicas.
+La prueba usa una red Docker interna sin publicar puertos. En un contenedor temporal ejecuta un ciclo real de `Worker` con SQLite, una sesión de prueba y respuestas simuladas de GitHub. Inyecta una UI que responde 503 y usa el controlador real con un sustituto local de Dokploy para restaurar la UI sana mientras el lote pasa de `merging` a `closing` y después a `done`. Comprueba la misma sesión, el mismo arranque del worker, una única reserva y un solo cierre. La prueba en producción requiere activar el enrutamiento y comprobar las rutas públicas.
+
+## Despliegue automático de stitch-ui
+
+El temporizador de usuario de la PC revisa la punta de `develop` cada minuto. Funciona separado de CI y del worker. GitHub Actions sigue publicando las dos imágenes sin credenciales del VPS. Si la PC está apagada, al volver revisa solo la punta vigente. Una pestaña abierta necesita recargarse para incorporar el código nuevo.
+
+- Se exige un PR integrado con commit de merge de dos padres. Se compara el árbol completo con el primer padre, incluidas eliminaciones y ambos lados de un cambio de nombre. [La lista permitida](../tools/pc-ci/ui_release.py) incluye `src/page.ts`, los scripts propios del panel, estilos del panel, ilustraciones, íconos y recursos. Pueden acompañarlos documentación, las pruebas del dashboard y declaraciones de globals de `batch-map.js` en Biome.
+- Documentación o pruebas solas, pushes directos, backend, API, lógica compartida, configuración, CI y cambios mixtos quedan fuera. Si hay un cambio mixto pendiente que afecta a la imagen del panel, hace falta desplegarlo manualmente antes de retomar la automatización. Los cambios intermedios ajenos a la imagen de UI se ignoran.
+- Se comprueban los jobs reales de CI y Container release para el push, el artefacto del intento, el digest de UI y la procedencia para ese SHA y workflow. Un job omitido, otra punta o una firma inválida impiden el despliegue.
+- El controlador exige que la UI actual esté sana y corresponda a su digest, que el Compose directo coincida con la copia revisada y que ambos destinos tengan auto deploy apagado. Solo cambia `STITCH_UI_DIGEST`. Comprueba el historial por identificador del pedido, el digest y revisión del contenedor, la salud de Docker y las tres rutas públicas de la primera activación. Compara el ID, arranque y contador de reinicios del worker.
+- Ante un fallo confirmado del deploy o de las comprobaciones posteriores, restaura y verifica el digest anterior. Si no puede confirmar el resultado, detecta otra operación o falla la reversión, deja el intento pendiente para conciliación. Nunca reinicia el worker. La verificación pública usa la pantalla de acceso y deja los datos privados protegidos.
+
+### Activación después del merge
+
+1. Verificá y desplegá manualmente la imagen de UI del merge inicial, que incluye cambios mixtos de herramientas y ayuda. Confirmá la base sana según la primera activación. Dejá el worker intacto.
+2. En la PC con Python 3, systemd de usuario, Git, sesión de `gh` con verificación de atestaciones, acceso de lectura a GHCR, SSH con host conocido y el CLI local de Dokploy configurado, instalá una copia revisada desde la raíz. El controlador usa el cliente del plugin Dokploy 1.0.0. Volvé a revisar y copiar los archivos si cambia el controlador, el plugin o el Compose.
+
+```sh
+dir="$HOME/.local/share/stitch-ui"
+install -d -m 700 "$dir" "$HOME/.config/systemd/user"
+install -m 600 tools/pc-ci/ui_release.py tools/pc-ci/ui_rollout.py deploy/dokploy-ui.yml "$dir/"
+install -m 644 tools/pc-ci/stitch-ui.service tools/pc-ci/stitch-ui.timer "$HOME/.config/systemd/user/"
+```
+
+3. Creá `$dir/host.env` con permisos 0600 y estos valores locales. Usá el SSH de la PC con permiso para `sudo -n docker ps` y `sudo -n docker inspect`. Usá una sola instalación activa. No incluyas tokens ni claves en este archivo.
+
+```ini
+STITCH_SSH=<destino SSH del VPS>
+DOKPLOY_CLI=<ruta absoluta al cli.py de Dokploy>
+ENV_ID=<environmentId de production>
+UI_ID=<composeId de stitch-ui>
+UI_PROJECT=<appName de ese Compose>
+WORKER_ID=<applicationId de stitch-worker>
+WORKER_SERVICE=<appName del worker en Swarm>
+```
+
+4. Probá la copia sin escrituras en Dokploy. Activá el timer después de comprobar el resultado.
+
+```sh
+(cd "$dir" && set -a && . ./host.env && python3 -IBu ui_rollout.py)
+systemctl --user daemon-reload
+systemctl --user enable --now stitch-ui.timer
+journalctl --user -u stitch-ui.service -n 30
+```
+
+Para pausar, ejecutá `systemctl --user disable --now stitch-ui.timer` y esperá a que termine el servicio antes de intervenir. El archivo `state/attempt.json` registra el último intento sin credenciales. Una interrupción se concilia por el título `Stitch UI <token>` o `Stitch UI <token> rollback`. El servicio espera hasta diez minutos por consulta de historial y hace hasta veinte comprobaciones de salud. Una reversión verificada deja un error en el diario y evita reintentar ese SHA. Si queda una operación sin confirmar, revisá el historial en Dokploy, los dos digest y la salud de ambos servicios. Solo después de resolverla manualmente, archivá el archivo de intento con el temporizador detenido y verificá que la punta sea segura antes de reactivarlo.
