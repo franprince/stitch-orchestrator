@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { API } from "./github";
+import { type LoopCheck, requestChecks } from "./loop-checks";
 import type { PCRequest } from "./pc-ci";
 
 export const managedWorkflow = ".github/workflows/stitch-ci.yml";
@@ -47,6 +48,7 @@ export function loopFallback(
     )
     .get(repo, pr, branch, head, base);
   return {
+    confirm: (check: LoopCheck) => requestChecks(db, { repo, pr, branch, head, base }, check),
     previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
     save: (pc?: PCRequest) => {
       // Release the runner immediately but retain the original job set for
