@@ -11,9 +11,10 @@ import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { loopFallback } from "./managed-ci";
+import { loopFallback, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
+import { builtins, fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
 
@@ -494,6 +495,41 @@ export class LoopReview {
       return hold("Esperando una revisión obligatoria.");
     if (!(await check())) return stale();
     const fallback = loopFallback(this.db, repo, num, item.branch!, sha, base);
+    // A labeled retry on a stale PR can still target the old merge ref.
+    // Synchronize only a previously refused, managed same-repo head after
+    // approval on the live base. The new head starts review and CI afresh.
+    if (target !== base && routine && !Object.hasOwn(builtins, repo)) {
+      const previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
+      if (previous && !previous.custom) {
+        if (!(await trustedCI(api, base, sha))) return hold("Falta verificar el workflow de CI.");
+        const latest = await check();
+        if (
+          latest?.mergeable !== true ||
+          latest.requested_reviewers?.length !== 0 ||
+          latest.requested_teams?.length !== 0 ||
+          latest.base.repo?.full_name !== fullName(repo) ||
+          latest.base.repo.private !== true ||
+          latest.head.repo?.private !== true ||
+          !current()
+        )
+          return stale();
+        const refresh = await this.effects.once(
+          repo,
+          "loop-update-branch",
+          key,
+          revision,
+          async () => {
+            await api(path + "/update-branch", "PUT", { expected_head_sha: sha });
+            return sha;
+          },
+        );
+        return hold(
+          refresh.state === "sent"
+            ? "Actualizando la rama con develop. Se requiere nueva revisión y CI."
+            : "Actualización de la rama sin confirmar.",
+        );
+      }
+    }
     const ci = await loopCI(api, repo, num, sha, base, item.branch!, fallback).catch(
       () => "blocked",
     );

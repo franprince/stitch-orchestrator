@@ -18,6 +18,7 @@ import type { CycleConfig } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
 import { routineReview } from "./loop-routine";
 import { Loops } from "./loops";
+import { loopFallback } from "./managed-ci";
 import { Metrics } from "./metrics";
 import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
@@ -2520,4 +2521,82 @@ test("a consumed, expired or wrong-head confirmation cannot jump the review queu
   expect(s.fired).toEqual([8, 9, 10, 11]);
   s.db.run("UPDATE loop_checks SET requested=1");
   expect(pendingChecks(s.db, [repo])).toEqual([]);
+});
+
+test("a stale managed fallback updates only an approved, conflict-free PR once and waits for a new head", async () => {
+  const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+  const old = "c".repeat(40);
+  for (const mode of [
+    "ok",
+    "unknown",
+    "conflict",
+    "different",
+    "unapproved",
+    "head",
+    "workflow",
+    "pending",
+  ]) {
+    const s = reviewFixture(mode === "unapproved" ? "wait" : "approve");
+    s.control.ci = true;
+    const mock = s.cycle.client!(repo, 8, head);
+    loopFallback(s.db, repo, 8, "stitch/test", mode === "different" ? old : head, old).save({
+      run: 21,
+      attempt: 1,
+      checkIds: [7],
+    });
+    const writes: unknown[] = [];
+    let moved = false;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "pulls/8" && !method)
+        return {
+          ...s.pr,
+          mergeable: mode !== "conflict",
+          requested_reviewers: mode === "pending" ? [{}] : [],
+          requested_teams: [],
+          base: {
+            ref: "develop",
+            sha: old,
+            repo: { private: true, full_name: "franprince/" + repo },
+          },
+          head: {
+            ...s.pr.head,
+            sha: moved ? old : head,
+            repo: { ...s.pr.head.repo, private: true },
+          },
+        };
+      if (path.startsWith("compare/" + old + "..."))
+        return {
+          base_commit: { sha: old },
+          merge_base_commit: { sha: old },
+          status: "ahead",
+          ahead_by: 1,
+          behind_by: 0,
+        };
+      if (path.startsWith("contents/.github/workflows/")) {
+        if (mode === "head") moved = true;
+        return {
+          type: "file",
+          encoding: "base64",
+          sha: mode === "workflow" && path.endsWith(head) ? old : head,
+          content: Buffer.from(yaml).toString("base64"),
+        };
+      }
+      if (method === "PUT") {
+        writes.push([path, data]);
+        if (mode === "unknown") throw Error("lost");
+        return { message: "Updating pull request branch." };
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    s.sign("verified");
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(writes).toEqual(
+      ["ok", "unknown"].includes(mode)
+        ? [["pulls/8/update-branch", { expected_head_sha: head }]]
+        : [],
+    );
+    expect(s.pr.merged).toBeFalse();
+  }
 });
