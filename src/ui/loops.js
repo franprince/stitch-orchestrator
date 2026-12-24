@@ -578,8 +578,7 @@ function createLoopPanel() {
     feedback.setAttribute("role", "alert");
     const content = div(
       "loop-form",
-      status,
-      list,
+      div("dialog-body", status, list),
       div("loop-modal-footer", feedback, div("dialog-actions flex", cancel, retry, submit)),
     );
     showDetail("Importar apps de Loops", content);
@@ -715,7 +714,7 @@ function createLoopPanel() {
       baseLabel = next;
       if (modalState === "idle") send.textContent = next;
     };
-    form.append(...fields, footer);
+    form.append(div("dialog-body", ...fields), footer);
 
     function enterRecovery(nextState, message, actionLabel) {
       setState(nextState);
@@ -825,9 +824,9 @@ function createLoopPanel() {
     const readOnlyMode = rows.length > 0 && rows.every(({ p }) => p.readOnly);
     const activeRows = readOnlyMode ? rows : rows.filter(({ p }) => !p.readOnly);
     if (!activeRows.length) return;
-    function detailTitle(fallback = false) {
+    function detailTitle() {
       const first = $("detail-content").children[0];
-      return first?.id === "detail-title" ? first : fallback ? $("detail-title") : null;
+      return first?.id === "detail-title" ? first : $("detail-title") || null;
     }
     function choiceCard(rowData, { readOnly, onChange, onRemove } = {}) {
       const { p, options, selected } = rowData;
@@ -916,9 +915,9 @@ function createLoopPanel() {
       const footer = div("loop-modal-footer", div("dialog-actions flex", closeBtn));
       showDetail(
         "Detalle de solución",
-        div("loop-form loop-readonly-modal", noticeCopy, ...cards, footer),
+        div("loop-form loop-readonly-modal", div("dialog-body", noticeCopy, ...cards), footer),
       );
-      const heading = detailTitle(true);
+      const heading = detailTitle();
       if (heading) {
         heading.className = "loop-readonly-heading flex";
         heading.append(span("badge muted loop-readonly-badge", "Solo lectura"));
@@ -951,7 +950,7 @@ function createLoopPanel() {
       }
       const nextTitle = modalTitle(count);
       confirmInput.value = String(count);
-      const heading = detailTitle(true);
+      const heading = detailTitle();
       if (heading) heading.textContent = nextTitle;
       form?.setSubmitLabel?.(nextTitle);
       let rejectCount = 0;
@@ -1038,7 +1037,7 @@ function createLoopPanel() {
       updateModal();
       if (entries.length) {
         display();
-        const nextFocus = entries[0].removeBtn || detailTitle(false);
+        const nextFocus = entries[0].removeBtn || detailTitle();
         nextFocus?.focus?.({ preventScroll: true });
       }
     }
