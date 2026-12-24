@@ -28,6 +28,7 @@ import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
 import { loopCandidate, OrchestratorReviews } from "./orchestrator-reviews";
 import { dashboardPage, errorPage, loginPage } from "./page";
+import { PostMergeChecks } from "./post-merge";
 import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
@@ -110,6 +111,7 @@ export class Dashboard {
   configured = true;
   wake = () => {};
   deploymentSource?: () => string;
+  postMerge = new PostMergeChecks();
   onboarding: Record<string, OnboardingStatus> = {};
   loops?: Loops;
   loopApps?: LoopApps;
@@ -967,10 +969,11 @@ export class Dashboard {
     };
   }
   private snapshotState() {
-    // Deployment updates are independent of the SQLite snapshot and its query cache.
+    // Deployments and post-merge checks are independent of the SQLite snapshot and its query cache.
     return {
       ...this.stateVersionInfo(),
       deployments: directDeployments(this.scopes, this.deploymentSource),
+      postMerge: this.postMerge.snapshot(this.scopes),
     };
   }
   snapshot(csrf: string, state = this.snapshotState()) {
@@ -985,6 +988,7 @@ export class Dashboard {
     return {
       ...base,
       deployments: state.deployments,
+      postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
       apiQuotas: apiQuotas.snapshot(),
       githubRetryAt: githubRetryAt(),
       csrf,
@@ -1101,6 +1105,7 @@ export class Dashboard {
           path,
           state.version,
           JSON.stringify(state.deployments ?? null),
+          JSON.stringify(state.postMerge),
           String(apiQuotas.revision),
           String(githubRetryAt()),
           session.csrf,

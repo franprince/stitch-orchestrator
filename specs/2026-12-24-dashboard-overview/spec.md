@@ -23,3 +23,8 @@ Use the authenticated dashboard data, including project selection, processing co
 Status: completed
 
 Round 1 — Fran chose project activity first, separate counts and full workflow coverage. The overview uses the latest synchronized data. Live orchestration changes, new permissions and production rollout are outside this redesign. Fran confirmed this revision for implementation.
+
+## Post-merge visibility
+
+6. Show the current post-merge Actions checks for each project in Resumen, tied to the published branch and commit. Identify GitHub and PC from executed jobs. Keep verification runs separate from PR checks and deployment state. Show the original attempt when a PC retry succeeds, with links and job outcomes in the detail dialog.
+7. Missing runs, incomplete evidence, skipped jobs, pending work, failures and stale reads must be distinguishable. Keep reads scoped to the private dashboard, independent of browser refresh, without changing CI or release decisions.

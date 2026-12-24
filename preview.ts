@@ -53,6 +53,48 @@ panel.deploymentSource = () =>
   });
 panel.worker.controls.change(new URLSearchParams("action=save&revision=0&limit=10"), repos);
 const sha = (id: string) => new Bun.CryptoHasher("sha1").update(id).digest("hex");
+panel.postMerge.snapshot = () =>
+  Object.fromEntries(
+    loopRepos.map((repo, i) => {
+      const pc = repo === "asaichi-coffee" || repo === "bookmark-save";
+      const state = (["success", "success", "running", "skipped", "success", "failure"] as const)[
+        i
+      ];
+      const run = {
+        id: 10000 + i,
+        attempt: 1,
+        name: pc ? "Verificación en PC" : "CI",
+        state,
+        jobs: [
+          {
+            name: "Verify",
+            state,
+            runner: state === "skipped" ? null : pc ? ("PC" as const) : ("GitHub" as const),
+          },
+        ],
+      };
+      return [
+        repo,
+        {
+          branch: repos.includes(repo) ? ("main" as const) : ("develop" as const),
+          sha: sha(repo),
+          at: now,
+          runs: [run],
+          original: pc
+            ? [
+                {
+                  id: 9000 + i,
+                  attempt: 1,
+                  name: "CI",
+                  state: "failure" as const,
+                  jobs: [{ name: "Verify", state: "failure" as const, runner: null }],
+                },
+              ]
+            : [],
+        },
+      ];
+    }),
+  );
 panel.worker.client = (repo) => async (path, method) => {
   if (path.includes("/reviews?")) return [];
   const number = Number(path.split("/")[1]);
