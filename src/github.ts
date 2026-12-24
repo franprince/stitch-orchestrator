@@ -492,7 +492,9 @@ export function dependencyAPI(repo: string, request = fetch): API {
     if (
       method === "GET" &&
       !body &&
-      /^(pulls[/?]|branches\/develop$|actions\/|compare\/|contents\/)/.test(path) &&
+      (routineRead(path) ||
+        path === "labels/stitch-ci" ||
+        /^(pulls[/?]|branches\/develop$|actions\/|compare\/|contents\/)/.test(path)) &&
       !path.includes("/../")
     )
       return api(path);
@@ -512,6 +514,22 @@ export function dependencyAPI(repo: string, request = fetch): API {
       (value?.body === "@dependabot rebase" || value?.body === "@dependabot recreate")
     )
       return api(path, method, { body: value.body });
+    if (method === "DELETE" && /^issues\/[1-9]\d*\/labels\/stitch-ci$/.test(path) && !body)
+      return api(path, method);
+    if (
+      method === "POST" &&
+      /^issues\/[1-9]\d*\/labels$/.test(path) &&
+      Array.isArray(value?.labels) &&
+      value.labels.length === 1 &&
+      value.labels[0] === "stitch-ci"
+    )
+      return api(path, method, { labels: ["stitch-ci"] });
+    if (method === "POST" && path === "labels" && value?.name === "stitch-ci")
+      return api(path, method, {
+        name: "stitch-ci",
+        color: "2451A4",
+        description: "Validar el PR individual revisado por Stitch",
+      });
     throw Error("Invalid dependency operation");
   };
 }
