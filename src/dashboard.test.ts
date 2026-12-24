@@ -426,7 +426,10 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(get("publication").hidden).toBeFalse();
   expect(get("projects").children).toHaveLength(1);
   expect(String(get("projects"))).toContain(ownRepo);
-  expect(String(get("projects"))).toContain("Sin información de Dokploy");
+  expect(String(get("projects"))).toContain("Dokploy");
+  expect(String(get("projects"))).toContain("Sin estado reciente de Dokploy");
+  expect(String(get("projects"))).toContain("GitHub");
+  expect(String(get("projects"))).toContain("Actualizar");
   expect(String(get("projects"))).not.toContain("Releases desactivadas");
   expect(get("new").disabled).toBeTrue();
 });
@@ -434,9 +437,14 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
 test("Releases renders each direct deployment, including failed, running and stale attempts", async () => {
   const { login, send, panel } = setupWithLoops([ownRepo, "bookmark-save"]);
   await login();
-  const createdAt = new Date(Date.now() - 600000).toISOString();
-  let observedAt = Date.now(),
+  let createdAt = new Date(Date.now() - 600000).toISOString(),
+    observedAt = Date.now(),
     status = "running";
+  const formatART = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
   panel.deploymentSource = () =>
     JSON.stringify({
       observedAt,
@@ -445,17 +453,84 @@ test("Releases renders each direct deployment, including failed, running and sta
         { repo: "bookmark-save", automatic: true, branch: "develop", status, createdAt },
       ],
     });
-  const projects = async () =>
-    renderReleases(await (await send("")).text())
-      .get("projects")
-      .children.map(String);
+  const walk = (
+    node: unknown,
+    match: (item: Record<string, unknown>) => boolean,
+  ): Record<string, unknown>[] => {
+    if (!node || typeof node !== "object") return [];
+    const item = node as Record<string, unknown>;
+    const found = match(item) ? [item] : [];
+    const kids = Array.isArray(item.children) ? item.children : [];
+    for (const child of kids) found.push(...walk(child, match));
+    return found;
+  };
+  const projectNodes = async () =>
+    renderReleases(await (await send("")).text()).get("projects").children;
+  const projects = async () => (await projectNodes()).map(String);
   const cards = await projects();
-  expect(cards.at(-2)).toMatch(/stitch-orchestrator.*Despliegue manual.*Desplegado.*develop.*ART/);
-  expect(cards.at(-1)).toMatch(/bookmark-save.*Despliegue automático.*En curso.*develop.*ART/);
+  expect(cards.at(-2)).toMatch(
+    /stitch-orchestrator.*Despliegue manual.*Desplegado.*Dokploy.*develop.*ART/,
+  );
+  expect(cards.at(-1)).toMatch(
+    /bookmark-save.*Despliegue automático.*En curso.*Dokploy.*develop.*ART/,
+  );
+  const freshNodes = await projectNodes();
+  const branchLinks = walk(freshNodes.at(-2), (n) => typeof n.href === "string");
+  expect(branchLinks.map((n) => n.href)).toContain(
+    "https://github.com/franprince/stitch-orchestrator/tree/develop",
+  );
   status = "error";
   expect((await projects()).at(-1)).toContain("Fallido");
-  observedAt -= 200000;
-  expect((await projects()).at(-2)).toMatch(/Sin actualizar.*Último estado conocido.*Desplegado/);
+  observedAt = Date.now() - 36 * 3600000;
+  createdAt = new Date(observedAt - 3 * 3600000).toISOString();
+  const expectedDeploy = formatART.format(new Date(createdAt)) + " ART";
+  const expectedPoll = "Última consulta · " + formatART.format(new Date(observedAt)) + " ART";
+  const staleNodes = await projectNodes();
+  const staleDone = String(staleNodes.at(-2));
+  const staleFailed = String(staleNodes.at(-1));
+  expect(staleDone).toContain("Desplegado");
+  expect(staleDone).toContain("Sin actualizar");
+  expect(staleDone).toContain("Dokploy");
+  expect(staleDone).toContain("develop");
+  expect(staleDone).toContain(expectedDeploy);
+  expect(staleDone).toContain(expectedPoll);
+  expect(staleDone).not.toContain("Último estado conocido");
+  expect(staleFailed).toContain("Fallido");
+  expect(staleFailed).toContain("Sin actualizar");
+  expect(staleFailed).toContain("Dokploy");
+  expect(staleFailed).toContain("develop");
+  expect(staleFailed).toContain(expectedDeploy);
+  expect(staleFailed).toContain(expectedPoll);
+  const failedBadges = walk(
+    staleNodes.at(-1),
+    (n) => typeof n.className === "string" && n.className.split(" ").includes("badge"),
+  );
+  expect(failedBadges.map((n) => n.className)).toEqual(["badge pink", "badge orange stale-tag"]);
+  const deployTimes = walk(
+    staleNodes.at(-1),
+    (n) => n.dateTime === createdAt && n.title === "Inicio del último despliegue en Dokploy",
+  );
+  expect(deployTimes).toHaveLength(1);
+  expect(String(deployTimes[0])).toBe(expectedDeploy);
+  const noteNodes = walk(
+    staleNodes.at(-1),
+    (n) => typeof n.className === "string" && n.className.includes("deployment-note"),
+  );
+  expect(noteNodes).toHaveLength(1);
+  expect(String(noteNodes[0])).toBe(expectedPoll);
+  expect(noteNodes[0].dateTime).toBe(new Date(observedAt).toISOString());
+  panel.deploymentSource = () => "";
+  const nullNodes = await projectNodes();
+  const nullLinks = walk(nullNodes.at(-2), (n) => typeof n.href === "string");
+  expect(nullLinks.map((n) => n.href)).toContain(
+    "https://github.com/franprince/stitch-orchestrator",
+  );
+  const refreshBtns = walk(
+    nullNodes.at(-2),
+    (n) => typeof n.className === "string" && n.className.includes("deployment-refresh"),
+  );
+  expect(refreshBtns).toHaveLength(1);
+  expect(typeof refreshBtns[0].onclick).toBe("function");
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
