@@ -3,9 +3,11 @@ import { reviewAstra } from "./astra-review";
 import { AstraScope, type ScopeFinding, type ScopeResult } from "./astra-scope";
 import {
   approvedOriginalCI,
+  astraReviewWait,
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  deferredReviews,
   groupableRecovery,
   integrationReady,
   type Resolution,
@@ -16,6 +18,7 @@ import {
   resolveBatch,
   sourceCIWaiting,
   staleApproval,
+  throttledReviews,
   unchangedOpusBlock,
 } from "./auto-recovery";
 import {
@@ -49,6 +52,7 @@ import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
 import { ConflictModels } from "./conflict-model";
+import { dependencyCI } from "./dependency-ci";
 import { type EligibilityStatus, numericExample, sensitivePatch } from "./eligibility";
 import { proveTest } from "./equivalence";
 import { type API, github } from "./github";
@@ -74,7 +78,15 @@ import {
   reviewMode,
   reviewPR,
 } from "./primary-review";
-import { collect, fullName as name, type Pull, type Queue, type Repo, targets } from "./queue";
+import {
+  builtins,
+  collect,
+  fullName as name,
+  type Pull,
+  type Queue,
+  type Repo,
+  targets,
+} from "./queue";
 import { quota, ReviewControls } from "./quota";
 import type { BatchReason } from "./reasons";
 import { type TestProof, verifyTest } from "./recovery";
@@ -94,6 +106,7 @@ import {
   classifyPR,
   mismatchedSession,
   rejectionLabel,
+  remoteReviewFailed,
   remoteReviewTimeout,
 } from "./review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
@@ -219,7 +232,7 @@ export type RecoveryEligibility =
 
 const reviewHoldMessages = {
   paused: "Revisión interrumpida por una pausa.",
-  cloud: "No se pudo verificar la revisión remota. Revisar manualmente.",
+  cloud: remoteReviewFailed,
   cli: "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
 } as const;
 
@@ -595,6 +608,7 @@ export class Worker {
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS open_integrations(repo TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pr_retirements(
         repo TEXT,pr INTEGER,head TEXT,requested INTEGER,PRIMARY KEY(repo,pr,head)
       );
@@ -1025,6 +1039,48 @@ export class Worker {
     return heads;
   }
 
+  // A recovery may still need to check an earlier integration's reviews
+  // or CI. Keep that link and the existing in-place retry in that case.
+  private canReplanReview(b: Batch) {
+    if (b.recovery?.some((r) => r.status !== "waiting" || r.next) || !this.currentLoopHold(b))
+      return false;
+    const parents = new Set(b.items.map((i) => i.queuedReview?.parent ?? b.isolatedFrom));
+    for (const id of parents) {
+      if (!id) continue;
+      const prior = this.findById(id);
+      if (!prior || prior.repo !== b.repo || prior.pr || prior.previous_pr || prior.direct)
+        return false;
+    }
+    return true;
+  }
+
+  // Return the sources to ordinary planning so Loop can renew its admission
+  // after a restart/base change. Do not carry approvals into the next batch.
+  private releaseThrottled(b: Batch) {
+    const refused = deferredReviews(b);
+    if (!refused || !this.canReplanReview(b)) return false;
+    this.q.db
+      .transaction(() => {
+        this.recordRecovery(
+          b,
+          b.items.map(({ pr, head_sha: sha }) => ({
+            pr,
+            sha,
+            status: "skipped",
+            reason: refused.has(pr) ? astraReviewWait : "Vuelve a la cola sin esperar a Astra.",
+          })),
+        );
+        for (const { pr, head_sha } of b.items) {
+          this.q.db.run(
+            "UPDATE jobs SET state='queued' WHERE repo=? AND num=? AND sha=? AND state IN ('hold','waiting') AND session IS NULL",
+            [b.repo, pr, head_sha],
+          );
+        }
+      })
+      .immediate();
+    return true;
+  }
+
   private async reconcileHolds(enabled: Repo[]) {
     const now = Date.now();
     const repoTargets = new Map<Repo, Map<number, string>>();
@@ -1095,6 +1151,7 @@ export class Worker {
     await mapWithConcurrency(due, concurrency, async (b) => {
       if (this.controls.stopped(b.repo)) return;
       try {
+        if (this.releaseThrottled(b)) return;
         const history = historyFor(b.repo);
         if (recheckExisting(b)) {
           // A historical check must never write over a later attempt.
@@ -1203,6 +1260,36 @@ export class Worker {
     return this.fillPlan(r, api, rows);
   }
 
+  // Consult only the most recent attempt for the exact revision. A changed
+  // selector or head must not inherit a previous Astra-only delay.
+  private delayedReviews(repo: Repo, candidates: { num: number; sha: string }[]) {
+    const delayed = new Set<number>();
+    if (!candidates.length || reviewMode(repo, this.env) !== "github") return delayed;
+    const { settings } = this.selectors.read(repo);
+    if (![settings.simple, settings.standard, settings.complex].includes("astra")) return delayed;
+    const current = new Map(candidates.map((j) => [j.num, j.sha]));
+    for (const b of this.listForPRs(repo, current.keys())) {
+      const refused = b.state === "superseded" ? deferredReviews(b) : undefined;
+      for (const { pr, head_sha } of b.items) {
+        const sha = current.get(pr);
+        if (!sha) continue;
+        current.delete(pr);
+        const job = refused?.get(pr);
+        if (sha !== head_sha || !job || settings[job.tier] !== "astra") continue;
+        const unavailable = this.selectors.astraUnavailable(repo);
+        if (!unavailable && job.retryAt <= Date.now() && this.astraCapacity(repo)) continue;
+        this.note(
+          repo,
+          { status: "blocked", reason: unavailable || astraReviewWait },
+          { num: pr, sha: head_sha },
+        );
+        delayed.add(pr);
+      }
+      if (!current.size) break;
+    }
+    return delayed;
+  }
+
   private async fillPlan(
     r: Repo,
     api: API,
@@ -1250,7 +1337,9 @@ export class Worker {
           },
           j,
         );
-    const candidates = jobs.slice(start, end);
+    const window = jobs.slice(start, end);
+    const delayed = this.delayedReviews(r, window);
+    const candidates = window.filter((j) => !delayed.has(j.num));
     // GitHub may keep the PR's reported base at an older commit after a merge.
     // Share the live branch lookup across this pass. Launch checks the decision
     // against the final base again if develop moves during planning.
@@ -1438,6 +1527,7 @@ export class Worker {
     const base_sha = base ?? (await api("branches/develop")).commit.sha;
     // The recovery may have been queued before a restart or a base change.
     if (parent && !manual) {
+      if (this.loopAdmission?.(repo, num, sha, base_sha) === false) return;
       const blocked = await unchangedOpusBlock(api, parent, sha, base_sha);
       if (blocked) {
         this.recordRecovery(parent, [blocked]);
@@ -1791,8 +1881,10 @@ export class Worker {
             stopped,
             save: () => checkpoint("awaiting"),
           }))
-        )
+        ) {
+          if (throttledReviews(b) && this.canReplanReview(b)) checkpoint("hold", astraReviewWait);
           return false;
+        }
       } else {
         const pending: number[] = [];
         for (const [index, item] of b.items.entries()) {
@@ -1915,6 +2007,11 @@ export class Worker {
       }
     })();
     this.localReviews.set(b.id, job);
+  }
+
+  private astraCapacity(repo: Repo) {
+    const budget = loopBudget(this.q.db);
+    return budget.canSelect() && !budget.cooling("OpenAI", astraKey(repo, this.env));
   }
 
   // A completed escalation is evidence for the same reviewer and tier only.
@@ -2258,7 +2355,11 @@ export class Worker {
     await this.useOriginal(b, api, c);
   }
 
-  async launch({ astraBatch, resumeRepair, automaticReview, ...plan }: Plan, failedPR?: number) {
+  async launch(
+    { astraBatch, resumeRepair, automaticReview, ...plan }: Plan,
+    failed?: number | Batch,
+  ) {
+    const failedPR = typeof failed === "number" ? failed : failed?.pr;
     if (this.controls.stopped(plan.repo)) return;
     if (
       !plan.manual &&
@@ -2299,7 +2400,8 @@ export class Worker {
       !b.isolatedFrom &&
       !previous_pr &&
       !b.items.some((i) => i.queuedReview?.manual) &&
-      !this.selectors.astraUnavailable(b.repo)
+      !this.selectors.astraUnavailable(b.repo) &&
+      this.astraCapacity(b.repo)
     ) {
       const linked = this.loopTargets?.(b.repo);
       if (
@@ -2412,6 +2514,19 @@ export class Worker {
       .transaction(() => {
         // All launch paths reserve the slot before any external call.
         if (!this.hasSlot(b.repo)) throw Error("Review already claimed");
+        if (typeof failed === "object") {
+          const previous = this.findById(failed.id);
+          if (
+            previous?.state !== "retryQueued" ||
+            previous.repo !== b.repo ||
+            previous.pr !== failedPR ||
+            previous.head !== failed.head ||
+            previous.base_sha !== b.base_sha ||
+            this.hasNewerBatchForPRs(previous)
+          )
+            throw Error("CI retry already claimed");
+          this.save(previous, "superseded");
+        }
         for (const { item, request } of claims) this.claimSource(b, item, request, automaticReview);
         if (b.recoveredFrom && !previous_pr) {
           const prior = this.findById(b.recoveredFrom);
@@ -3169,6 +3284,29 @@ export class Worker {
       verdict = gate.state;
       ciDetail = gate.detail;
     }
+    // Additional registered batch projects can have several native PR workflows.
+    // Keep the ordinary batch gate and also verify every member of a PC retry.
+    if (
+      p.base.repo?.private === true &&
+      !Object.hasOwn(builtins, b.repo) &&
+      !this.needsFix(b, inputs.failures) &&
+      (b.pc?.custom || verdict === "failed") &&
+      b.pr &&
+      b.head
+    ) {
+      const gate = await dependencyCI(
+        api,
+        { repo: b.repo, pr: b.pr, branch: p.head.ref, head: b.head, base: b.base_sha },
+        b.pc,
+      );
+      if (gate.state === "waiting" && gate.pc?.custom) {
+        if (await this.holdIfChangesRequested(b, api, b.pr)) return;
+        b.pc = gate.pc;
+        return this.save(b, "hold", pcWait);
+      }
+      if (gate.state === "blocked" || gate.state === "waiting") verdict = "blocked";
+      else if (gate.state === "failed") verdict = "failed";
+    }
     if (verdict === "blocked")
       return this.save(
         b,
@@ -3181,6 +3319,7 @@ export class Worker {
       );
     if (
       p.base.repo?.private === true &&
+      Object.hasOwn(builtins, b.repo) &&
       !this.needsFix(b, inputs.failures) &&
       (verdict === "failed" ||
         (!verdict && b.repo === "nihongo-renshuu") ||
@@ -3292,17 +3431,17 @@ export class Worker {
           code: "missing_opus_routine",
         });
       }
-      if (
-        !allowRetry ||
-        !this.budget(participants).order.includes(b.repo) ||
-        (b.state === "retryQueued" && !this.hasSlot(b.repo))
-      )
-        return this.save(
+      // Admission and scope can expire while waiting for CI. Leave the
+      // original retryable until launch reserves its replacement atomically.
+      if (b.state !== "retryQueued")
+        this.save(
           b,
           "retryQueued",
           "Falló el CI. La corrección con Opus espera el turno del proyecto.",
           { code: "ci_retry_queued" },
         );
+      if (!allowRetry || !this.budget(participants).order.includes(b.repo) || !this.hasSlot(b.repo))
+        return;
       let items = b.items;
       if (b.direct) {
         const source = await inspectSource(api, b.repo, b.pr!, b.head);
@@ -3320,7 +3459,6 @@ export class Worker {
         if (!failure || failure === "waiting") return;
         inputs.failures.push(failure);
       }
-      this.save(b, "superseded");
       await this.launch(
         {
           repo: b.repo,
@@ -3332,7 +3470,7 @@ export class Worker {
           manual: b.manual,
           sourceFailures: inputs.failures.length ? inputs.failures : undefined,
         },
-        b.pr,
+        b,
       );
       return;
     }

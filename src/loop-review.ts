@@ -55,6 +55,7 @@ type ReviewResult = {
   revision?: string;
   base?: string;
   regression?: Regression;
+  verified?: boolean;
 };
 const hold = (note: string): ReviewResult => ({ action: "hold", note });
 
@@ -113,8 +114,17 @@ export class LoopReview {
     priorBlock: boolean,
     current: () => boolean,
     verified: () => Promise<boolean>,
-    recovery?: string,
-    priorRegression?: Regression,
+    {
+      recovery,
+      priorRegression,
+      claimRefresh,
+      retryBase,
+    }: {
+      recovery?: string;
+      priorRegression?: Regression;
+      claimRefresh: () => boolean;
+      retryBase?: string;
+    },
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
     const inactive =
@@ -185,6 +195,7 @@ export class LoopReview {
     const source = await inspectSource(api, repo, num, sha);
     if (
       !source.item &&
+      retryBase === undefined &&
       routine &&
       source.status === "sensitive" &&
       row.scope?.status === "sensitive" &&
@@ -216,13 +227,19 @@ export class LoopReview {
       : recovery;
     if (routine && item.exampleBlobs)
       return hold("La plantilla de entorno requiere una revisión con datos ocultos.");
-    const base = (await api("branches/develop")).commit.sha;
-    const pull = await api(path);
+    const pull = source.pull;
     const target = pull.base?.sha;
     const valid = (p: Awaited<ReturnType<API>>) =>
       writablePR(p, repo, num, sha) && p.head.ref === item.branch && p.base.sha === target;
-    if (!oid.test(base) || !oid.test(target) || !valid(pull) || !current())
+    if (!oid.test(target) || !valid(pull) || !current())
       return hold("Esperando la base actual de develop.");
+    const [branch, feedback, taskValid] = await Promise.all([
+      api("branches/develop"),
+      githubFeedback(api, item),
+      verified(),
+    ]);
+    const base = branch.commit.sha;
+    if (!oid.test(base) || !current()) return hold("Esperando la base actual de develop.");
     // GitHub can retain an earlier base snapshot even on a clean PR. Prove
     // ancestry before reviewing the live target. Never substitute the old
     // snapshot for the base used by the diff, routine, CI or final check.
@@ -238,17 +255,24 @@ export class LoopReview {
         current()
       );
     };
-    if (target !== base && repo !== ownRepo && !(await verifyBase()))
-      return hold("Falta verificar el historial de develop.");
-    const feedback = await githubFeedback(api, item);
     if (
       feedback.summary?.state === "RUNNING" ||
       feedback.summary?.state === "UNKNOWN" ||
       row.codexReview === "RUNNING"
     )
       return hold("Esperando la revisión de GitHub.");
-    const proposal = await fromGitHub(api, repo, base, item);
+    if (!taskValid) return hold("Cambió la tarea o el PR.");
+    const [baseResult, proposalResult] = await Promise.allSettled([
+      target !== base && repo !== ownRepo ? verifyBase() : Promise.resolve(true),
+      fromGitHub(api, repo, base, item),
+    ]);
+    if (baseResult.status === "rejected") throw baseResult.reason;
+    if (!baseResult.value) return hold("Falta verificar el historial de develop.");
+    if (proposalResult.status === "rejected") throw proposalResult.reason;
+    const proposal = proposalResult.value;
     const { evidence, sha256 } = prepareReview(proposal);
+    if (retryBase !== undefined && base !== retryBase)
+      return hold("Cambió la base del reintento de CI.");
     const { context: regression, defect } = await regressionReview(
       proposal.files,
       sha,
@@ -277,7 +301,7 @@ export class LoopReview {
       review: blocked ? feedback.digest : undefined,
     };
     const input = JSON.stringify(assessment);
-    if (!current() || !(await verified()) || !current()) return hold("Cambió la tarea o el PR.");
+    if (!current()) return hold("Cambió la tarea o el PR.");
     let vote: Verdict | undefined;
     let codex = false;
     let routineProof: { patch: string; opinion?: string } | undefined;
@@ -291,6 +315,7 @@ export class LoopReview {
         item,
         base,
         purpose: "review",
+        claimRefresh,
         evidence: fingerprint(board.workspace, JSON.stringify(stable), t.assessment),
         legacyEvidence:
           task.summary === undefined
@@ -326,19 +351,32 @@ export class LoopReview {
     const revision = fingerprint(num, sha, base);
     const stale = () => hold("Revalidando tarea, revisión y commits.");
     const check = async () => {
-      if (!current() || !(await verified()) || !current()) return;
-      const latest = await githubFeedback(api, item);
+      if (!current()) return;
+      const [ok, latest, devBranch, p] = await Promise.all([
+        verified(),
+        githubFeedback(api, item),
+        api("branches/develop"),
+        api(path),
+      ]);
       if (
+        !ok ||
         latest.digest !== feedback.digest ||
         latest.requested !== feedback.requested ||
-        (await api("branches/develop")).commit.sha !== base
+        devBranch.commit.sha !== base
       )
         return;
-      const p = await api(path);
       if (valid(p) && current() && latest.verdict === feedback.verdict) return p;
     };
     const key = board.workspace + "/pr/" + num;
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
+    if (
+      retryBase !== undefined &&
+      (vote.verdict !== "approve" ||
+        blocked ||
+        repairOnly ||
+        (priorRegression && !regression?.checks.length))
+    )
+      return hold("El reintento de CI requiere una revisión aprobada del cambio actual.");
     if (vote.verdict === "obsolete") {
       if (target !== base && (!routine || (repo === ownRepo && !(await verifyBase()))))
         return stale();
@@ -370,6 +408,7 @@ export class LoopReview {
           priorRegression.reason,
         regression: { ...priorRegression, reminded: true },
         revision,
+        verified: true,
       };
     }
     if (vote.verdict === "repair" || blocked || repairOnly) {
@@ -389,6 +428,7 @@ export class LoopReview {
         note,
         regression: requirement,
         revision,
+        verified: true,
       };
     }
     if (feedback.verdict === "pending") return hold("Revisión de GitHub pendiente.");
@@ -440,6 +480,7 @@ export class LoopReview {
         note,
         regression: requirement,
         revision,
+        verified: true,
       };
     }
     const p = await check();
