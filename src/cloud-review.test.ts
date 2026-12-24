@@ -9,11 +9,12 @@ import { GitHubLogin } from "./oauth";
 import { fullName, Queue } from "./queue";
 import { Releases } from "./releases";
 import { defaults } from "./review-model";
+import { remoteReviewTimeout } from "./review-report";
 import { reviewTarget } from "./review-requests";
 
 const repo = "nihongo-renshuu",
   base_sha = "b".repeat(40);
-const bot = { login: "chatgpt-codex-connector[bot]", type: "Bot" };
+const bot = { id: 42, login: "chatgpt-codex-connector[bot]", type: "Bot" };
 const css = {
   pr: 1,
   paths: ["app/style.css"],
@@ -1310,4 +1311,183 @@ test("a rejected cloud repair is sent again in the next cycle", async () => {
   expect(s.calls).toHaveLength(1);
   expect(repair()).toMatchObject({ state: "awaiting", session: "session_r0" });
   expect(repair().dispatchRejected).toBeUndefined();
+});
+
+test("confirmed Astra throttling frees the project and lets reviewed siblings advance", async () => {
+  const s = sandbox([css, code]);
+  s.env.OPENAI_API_KEY = "private-astra";
+  selectModels(s, { simple: "astra", metered: "yes" });
+  s.astra.verdict = "limited";
+  s.submit("APPROVED", code);
+  await s.start();
+  const prior = s.current();
+  expect(prior.primaryReviews?.map((r) => r.pr)).toEqual([code.pr]);
+  expect(s.worker.findActive()).toHaveLength(0);
+  await s.poll();
+  expect(s.current().items.map((i) => i.pr)).toEqual([code.pr]);
+  expect(s.worker.findById(prior.id)?.state).toBe("superseded");
+  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.posts).toHaveLength(0);
+  expect(s.astra.requests).toHaveLength(1);
+});
+
+test("a timed out mixed batch from an older worker releases only safe siblings after restart", async () => {
+  const s = sandbox([css, code]);
+  s.env.OPENAI_API_KEY = "private-astra";
+  selectModels(s, { simple: "astra", metered: "yes" });
+  s.astra.verdict = "limited";
+  await s.start();
+  expect(s.posts).toHaveLength(1);
+  expect(s.worker.findActive()).toHaveLength(1);
+  s.submit("APPROVED", code);
+  await s.poll();
+  const b = s.current();
+  b.started -= 3700000;
+  delete b.recovery;
+  delete b.recoveryChecked;
+  s.worker.save(b, "waiting", remoteReviewTimeout);
+  await s.poll();
+  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.current().items.map((i) => i.pr)).toEqual([code.pr]);
+  expect(s.posts).toHaveLength(1);
+  expect(s.astra.requests).toHaveLength(1);
+});
+
+test("a refused review returns to planning only with credit, provider capacity and fresh admission", async () => {
+  const s = sandbox();
+  s.env.OPENAI_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  s.astra.verdict = "limited";
+  const plan = await s.worker.plan(repo);
+  expect(plan?.items.map((i) => i.pr)).toEqual([code.pr]);
+  await s.worker.launch(plan!);
+  const batch = s.current();
+  const db = s.worker.q.db;
+  await s.poll();
+  expect(s.worker.q.list()[0].state).toBe("queued");
+  expect(s.current().state).toBe("superseded");
+  db.run("UPDATE batches SET data=json_set(data,'$.cloud.jobs[0].retryAt',1) WHERE id=?", [
+    batch.id,
+  ]);
+  await s.poll();
+  expect(s.current().id).toBe(batch.id);
+  db.run("UPDATE loop_provider_cooldown SET until=0");
+  db.run("UPDATE loop_credit SET maximum=0");
+  await s.poll();
+  expect(s.current().id).toBe(batch.id);
+  db.run("UPDATE loop_credit SET maximum=48");
+  const worker = s.boot();
+  worker.loopAdmission = () => false;
+  await worker.tick([repo]);
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().id).toBe(batch.id);
+  worker.loopAdmission = (_repo, num, sha, base) =>
+    num === code.pr && sha === code.head_sha && base === base_sha;
+  s.astra.verdict = "ok";
+  await worker.tick([repo]);
+  expect(s.astra.requests).toHaveLength(2);
+  expect(s.current().id).not.toBe(batch.id);
+  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+});
+
+test("a rate-limited explicit review keeps its manual reservation", async () => {
+  const s = sandbox();
+  s.env.OPENAI_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  s.astra.verdict = "limited";
+  s.worker.requests.enqueue({ repo, num: code.pr, sha: code.head_sha });
+  await s.worker.launch({ repo, base_sha, items: [code], manual: true });
+  const b = s.current();
+  expect(b.state).toBe("awaiting");
+  await s.poll();
+  expect(s.current().id).toBe(b.id);
+  expect(s.astra.requests).toHaveLength(1);
+});
+
+test("a failed refresh after a 429 can recover only when there was no uncertain send", async () => {
+  for (const phase of ["sending", "review"] as const) {
+    const s = sandbox();
+    s.env.OPENAI_API_KEY = "private-astra";
+    selectModels(s, { standard: "astra", metered: "yes" });
+    s.astra.verdict = "limited";
+    await s.worker.plan(repo);
+    await s.start();
+    const batch = s.current();
+    batch.cloud!.phase = phase;
+    batch.recovery = [{ pr: code.pr, sha: code.head_sha, status: "waiting", reason: "pending" }];
+    s.worker.save(
+      batch,
+      "waiting",
+      "No se pudo verificar la revisión remota. Revisar manualmente.",
+    );
+    await s.poll();
+    expect(s.current().state).toBe(phase === "review" ? "superseded" : "waiting");
+    expect(s.worker.q.list()[0].state).toBe(phase === "review" ? "queued" : "waiting");
+    expect(s.astra.requests).toHaveLength(1);
+    expect(s.calls).toHaveLength(0);
+  }
+});
+
+test("a queued recovery without fresh Loop admission cannot stall another source", async () => {
+  const s = sandbox([css, code]);
+  const id = "9".repeat(32);
+  s.worker.save(
+    {
+      id,
+      repo,
+      base_sha,
+      items: [{ ...css, head_sha: "8".repeat(40) }],
+      attempt: 1,
+      started: Date.now() - 3700000,
+      state: "recovering",
+      recoveryChecked: Date.now(),
+      recovery: [{ pr: css.pr, sha: css.head_sha, status: "queued", reason: "new head" }],
+    },
+    "recovering",
+    remoteReviewTimeout,
+  );
+  s.worker.loopAdmission = (_repo, num) => num === code.pr;
+  s.submit("APPROVED", code);
+  await s.worker.tick([repo]);
+  expect(s.current().items.map((i) => i.pr)).toEqual([code.pr]);
+  expect(s.calls.map((c) => c.mode)).toEqual(["batch"]);
+  expect(s.worker.findById(id)?.recovery?.[0].status).toBe("queued");
+});
+
+test("a recovery tied to an earlier integration keeps its original review slot", async () => {
+  const s = sandbox();
+  s.env.OPENAI_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  s.astra.verdict = "limited";
+  const parent = "7".repeat(32);
+  s.worker.save(
+    {
+      id: parent,
+      repo,
+      base_sha,
+      items: [code],
+      attempt: 1,
+      previous_pr: code.pr,
+      started: Date.now() - 3600000,
+      state: "superseded",
+    },
+    "superseded",
+  );
+  const items = [{ ...code, queuedReview: { manual: false, parent } }];
+  const b = {
+    id: "6".repeat(32),
+    repo,
+    base_sha,
+    items,
+    attempt: 1,
+    started: Date.now(),
+    state: "awaiting",
+    cloud: { phase: "review" as const, jobs: [] },
+    primaryReviews: [],
+    selector: s.worker.selectors.read(repo).settings,
+  };
+  s.worker.save(b, "awaiting");
+  await s.poll();
+  expect(s.current().state).toBe("awaiting");
+  expect(s.astra.requests).toHaveLength(1);
 });
