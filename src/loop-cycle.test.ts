@@ -15,7 +15,8 @@ import { LoopBudget, loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import type { CycleConfig } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
-import { routineReview } from "./loop-routine";
+import { routineReview, triggerRoutine } from "./loop-routine";
+import { selectWithRoutine } from "./loop-selection";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
 import { prepareReview } from "./primary-review";
@@ -2105,4 +2106,48 @@ test("context invalidation between insight validation and resumption suppresses 
       .all(repo, "close");
     expect(effects).toEqual([]);
   }
+});
+
+test("selectWithRoutine and triggerRoutine screen sensitive payloads inline before firing", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  let calls = 0;
+  const request = (async () => {
+    calls++;
+    return new Response(JSON.stringify({ claude_code_session_id: "cse_should_not_fire" }));
+  }) as unknown as typeof fetch;
+  const env = {
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_select",
+    SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok",
+  };
+  await selectWithRoutine(
+    effects,
+    repo,
+    {
+      key: "sel-key",
+      routine: { revision: "rev-sensitive", poll: false },
+      input: JSON.stringify({ note: "ghp_1234567890abcdef1234567890" }),
+      count: 1,
+    },
+    {
+      env,
+      request,
+      client: () => (async () => ({ commit: { sha: base } })) as API,
+    },
+    () => true,
+  );
+  expect(calls).toBe(0);
+  expect(effects.receipt(repo, "routine-selection", "sel-key", "rev-sensitive")?.state).toBe(
+    "unknown",
+  );
+
+  const blocked = await triggerRoutine(effects, {
+    key: { repo, kind: "routine-review", subject: repo + "/99", revision: "rev-blocked" },
+    config: { id: "trig_select", token: "tok" },
+    request,
+    payload: { mode: "loop-review", context: { title: "ghp_1234567890abcdef1234567890" } },
+  });
+  expect(blocked.fired).toBeFalse();
+  expect(blocked.receipt.state).toBe("unknown");
+  expect(calls).toBe(0);
 });

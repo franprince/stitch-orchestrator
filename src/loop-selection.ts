@@ -1,12 +1,9 @@
-import { randomBytes } from "node:crypto";
 import { routineCommit } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
 import { delay, type LoopEffects } from "./loop-effects";
-import { routineCredentials } from "./loop-routine";
-import { fullName } from "./queue";
+import { confirmRoutine, routineCredentials, triggerRoutine } from "./loop-routine";
 import { oid } from "./review-patch";
-import { fireRoutine } from "./routine";
 
 export type Decision = { action: "start" | "discard" | "defer"; choice: number; reason: string };
 export function parseDecision(value: unknown, count: number): Decision {
@@ -97,6 +94,7 @@ export async function selectWithRoutine(
     count,
   } = query;
   const { env, request, client = selectionAPI } = transport;
+  const receiptKey = { repo, kind, subject: key, revision };
   try {
     const api = client(repo);
     if (!poll) {
@@ -105,21 +103,13 @@ export async function selectWithRoutine(
       if (typeof parent !== "string" || !oid.test(parent) || !current()) return;
       // develop anchors only the empty response commit. The choice depends
       // on the Stitch alternatives and related work, never on a code diff.
-      await effects.once(repo, kind, key, revision, async () => {
-        const id = randomBytes(16).toString("hex");
-        const payload = JSON.stringify({
-          mode: "loop-select",
-          repository: fullName(repo),
-          id,
-          base: "develop",
-          base_sha: parent,
-          branch: "claude/select-" + id,
-          context: JSON.parse(input),
-        });
-        const started = Date.now();
-        const session = await fireRoutine(config.id, config.token, payload, request);
-        if (!session) throw Error("Unconfirmed selection trigger");
-        return JSON.stringify({ id, session, started, parent });
+      await triggerRoutine(effects, {
+        key: receiptKey,
+        config,
+        request,
+        branchPrefix: "claude/select-",
+        payload: { mode: "loop-select", base_sha: parent, context: JSON.parse(input) },
+        meta: { parent },
       });
       return;
     }
@@ -143,16 +133,7 @@ export async function selectWithRoutine(
       /[<>\x60\p{Cc}]|https?:/iu.test(value.reason)
     )
       throw Error("Invalid selection reply");
-    if (
-      effects.confirm(
-        repo,
-        kind,
-        key,
-        revision,
-        prior.result,
-        JSON.stringify({ ...task, decision }),
-      )
-    )
+    if (confirmRoutine(effects, receiptKey, prior.result, { decision }))
       console.log("Loop selection", repo, "Claude", decision.action);
   } catch {
     // A failed read is not a refusal. Only poll the already claimed session.
