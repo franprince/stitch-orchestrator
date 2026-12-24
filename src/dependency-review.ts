@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
+import { dependencyCI, type FailedJob } from "./dependency-ci";
+import { type DependencyFile, diagnosis, failureKey } from "./dependency-diagnosis";
 import { sensitivePatch } from "./eligibility";
 import { type API, changesRequested, dependencyAPI } from "./github";
 import { ownRepo } from "./loop-api";
@@ -128,8 +130,11 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
     if (!bot(c.author) || c.parents?.length !== 1) {
       if (!previous || c.author?.login !== "franprince" || c.parents?.[0]?.sha !== previous) return;
       if (c.parents.length === 1) {
-        const lock = effects.receipt(x.repo, "dependency-lock", subject(x), "once");
-        if (lock?.state !== "sent" || lock.result !== c.sha) return;
+        const recorded = ["dependency-lock", "dependency-fix"].some((kind) => {
+          const receipt = effects.receipt(x.repo, kind, subject(x), "once");
+          return receipt?.state === "sent" && receipt.result === c.sha;
+        });
+        if (!recorded) return;
         previous = c.sha;
         continue;
       }
@@ -176,16 +181,43 @@ export async function inspect(api: API, effects: LoopEffects, x: Dependency) {
   return { p, stale: diff.merge_base_commit.sha !== x.base, change, patch: fingerprint(change) };
 }
 
-export function offer(db: Database, x: Dependency, patch: string) {
+export function diagnosisFor(
+  api: API,
+  effects: LoopEffects,
+  x: Dependency,
+  files: DependencyFile[],
+  failures: FailedJob[],
+) {
+  return diagnosis(
+    api,
+    x,
+    files,
+    failures,
+    !!effects.latest(x.repo, "dependency-fix", subject(x)),
+    !!effects.latest(x.repo, "dependency-repair", subject(x)),
+  );
+}
+
+export type Failure = { attempt: string; revision: string; signature: string; proof: string };
+export function offer(db: Database, x: Dependency, patch: string, failure?: Failure) {
   const key = subject(x);
-  const id = fingerprint(x.repo, "dependency-review", key, patch);
-  const task = JSON.stringify({ ...x, patch, provider: "codex", purpose: "dependabot" });
+  const kind = failure ? "dependency-diagnosis" : "dependency-review";
+  const id = fingerprint(x.repo, kind, key, failure?.revision ?? patch);
+  const task = JSON.stringify({
+    ...x,
+    patch,
+    failure: failure?.attempt,
+    signature: failure?.signature,
+    offered: Date.now(),
+    provider: "codex",
+    purpose: failure ? "dependency-ci" : "dependabot",
+  });
   // Only unsent proposals can be refreshed. A rebase that preserves the
   // screened evidence keeps its decision, including an ambiguous claim.
   db.run(
-    `INSERT INTO loop_effects VALUES(?,?, 'dependency-review',?,?,1,'retry',?)
- ON CONFLICT(id) DO UPDATE SET created=excluded.created,result=excluded.result WHERE state='retry'`,
-    [id, x.repo, key, Date.now(), task],
+    `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)
+ ON CONFLICT(id) DO UPDATE SET created=excluded.created,result=json_set(excluded.result,'$.offered',coalesce(json_extract(loop_effects.result,'$.offered'),loop_effects.created)) WHERE state='retry'`,
+    [id, x.repo, kind, key, Date.now(), task],
   );
   return id;
 }
@@ -193,14 +225,16 @@ export function offer(db: Database, x: Dependency, patch: string) {
 export async function claimDependency(db: Database, enabled: string[], client = dependencyAPI) {
   const rows = db
     .query<{ id: string; result: string }, [number]>(
-      "SELECT id,result FROM loop_effects WHERE kind='dependency-review' AND state='retry' AND created>? ORDER BY rowid LIMIT 12",
+      "SELECT id,result FROM loop_effects WHERE kind IN ('dependency-review','dependency-diagnosis') AND state='retry' AND created>? ORDER BY rowid LIMIT 12",
     )
     .all(Date.now() - 300000);
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
   const effects = new LoopEffects(db);
   for (const row of rows) {
-    const x: Dependency & { patch: string } = JSON.parse(row.result);
+    const x: Dependency & { patch: string; failure?: string; signature?: string } = JSON.parse(
+      row.result,
+    );
     const ready = () => projects(db, enabled).has(x.repo) && active(controls, x.repo);
     if (
       !ready() ||
@@ -213,13 +247,35 @@ export async function claimDependency(db: Database, enabled: string[], client = 
     try {
       const api = controls.guard(x.repo, client(x.repo));
       const evidence = await inspect(api, effects, x);
-      if (!evidence || evidence.stale || evidence.patch !== x.patch || !(await current(api, x)))
+      if (
+        !evidence ||
+        evidence.stale ||
+        evidence.p.base.sha !== x.base ||
+        evidence.patch !== x.patch
+      )
         continue;
+      let diagnostic: Awaited<ReturnType<typeof diagnosis>> | undefined;
+      if (x.failure) {
+        const gate = await dependencyCI(api, x);
+        if (gate.state !== "failed" || failureKey(x, x.patch, gate.failures) !== x.failure)
+          continue;
+        diagnostic = await diagnosisFor(api, effects, x, evidence.change.files, gate.failures);
+        if (diagnostic.transient || (x.signature && x.signature !== diagnostic.signature)) continue;
+      }
+      const live = await current(api, x);
+      if (!live || live.base.sha !== x.base) continue;
       const claim = randomBytes(16).toString("hex");
       const result = JSON.stringify({
         ...JSON.parse(row.result),
         claim,
-        paths: evidence.change.files.map((f) => f.filename),
+        started: Date.now(),
+        proof: diagnostic?.proof,
+        canClose: diagnostic?.context.canClose,
+        paths: diagnostic
+          ? diagnostic.context.fix
+            ? [diagnostic.context.fix.path]
+            : []
+          : evidence.change.files.map((f) => f.filename),
       });
       if (
         db
@@ -233,7 +289,13 @@ export async function claimDependency(db: Database, enabled: string[], client = 
           )
           .immediate()
       )
-        return { id: row.id, claim, purpose: "dependabot", change: evidence.change };
+        return {
+          id: row.id,
+          claim,
+          purpose: diagnostic ? "dependency-ci" : "dependabot",
+          context: diagnostic?.context,
+          change: evidence.change,
+        };
     } catch {
       /* Leave unverified work unclaimed. */
     }

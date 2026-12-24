@@ -1,4 +1,5 @@
 import { apiQuotas } from "./api-quotas";
+import { jobLog } from "./dependency-log";
 import { ownRepo } from "./loop-api";
 import { fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
@@ -180,6 +181,7 @@ function repository(repo: Repo, request?: typeof fetch): API {
       validators.clear();
     }
     if (githubRetryAt()) throw new GitHubError(429, method, path);
+    const log = method === "GET" && /^actions\/jobs\/[1-9]\d*\/logs$/.test(path);
     const key = repoPath(repo, path);
     const revalidate =
       method === "GET" && /^(pulls[/?]|branches\/develop$|issues\/\d+\/comments)/.test(path);
@@ -191,12 +193,13 @@ function repository(repo: Repo, request?: typeof fetch): API {
         "Content-Type": "application/json",
         ...(cached && { "If-None-Match": cached.etag }),
       },
-      redirect: "error",
+      redirect: log ? "manual" : "error",
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(30000),
     });
     apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);
+    if (log && res.status === 302) return jobLog(res, request ?? fetch);
     // Reuse evidence only when GitHub has just confirmed that it is current.
     if (cached && res.status === 304) return JSON.parse(cached.json);
     if (!res.ok)
@@ -489,7 +492,9 @@ export function dependencyAPI(repo: string, request = fetch): API {
     if (
       method === "GET" &&
       !body &&
-      /^(pulls[/?]|branches\/develop$|actions\/|compare\/|contents\/)/.test(path) &&
+      (routineRead(path) ||
+        path === "labels/stitch-ci" ||
+        /^(pulls[/?]|branches\/develop$|actions\/|compare\/|contents\/)/.test(path)) &&
       !path.includes("/../")
     )
       return api(path);
@@ -509,6 +514,22 @@ export function dependencyAPI(repo: string, request = fetch): API {
       (value?.body === "@dependabot rebase" || value?.body === "@dependabot recreate")
     )
       return api(path, method, { body: value.body });
+    if (method === "DELETE" && /^issues\/[1-9]\d*\/labels\/stitch-ci$/.test(path) && !body)
+      return api(path, method);
+    if (
+      method === "POST" &&
+      /^issues\/[1-9]\d*\/labels$/.test(path) &&
+      Array.isArray(value?.labels) &&
+      value.labels.length === 1 &&
+      value.labels[0] === "stitch-ci"
+    )
+      return api(path, method, { labels: ["stitch-ci"] });
+    if (method === "POST" && path === "labels" && value?.name === "stitch-ci")
+      return api(path, method, {
+        name: "stitch-ci",
+        color: "2451A4",
+        description: "Validar el PR individual revisado por Stitch",
+      });
     throw Error("Invalid dependency operation");
   };
 }

@@ -1,28 +1,39 @@
 import type { Database } from "bun:sqlite";
 import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI } from "./dependency-ci";
-import { commitLock, lockRepair } from "./dependency-lock";
+import { failureKey } from "./dependency-diagnosis";
+import { commitDependency, lockRepair } from "./dependency-lock";
+import { dependencyDecision } from "./dependency-opinion";
+import { observeFailure, retryDependency, retryFloor } from "./dependency-retry";
 import {
   active,
   candidate,
   current,
   type Dependency,
+  diagnosisFor,
   inspect,
-  offer,
   projects,
   subject,
 } from "./dependency-review";
 import { type API, dependencyAPI, GitHubError } from "./github";
 import { fingerprint, LoopEffects } from "./loop-effects";
-import type { routineVote } from "./loop-routine";
 import type { PCRequest } from "./pc-ci";
 import { ReviewControls } from "./quota";
 import { oid } from "./review-patch";
 
-type Status = "sync" | "review" | "waiting" | "repair" | "blocked" | "closed" | "merged";
+type Status =
+  | "unresolved"
+  | "diagnosing"
+  | "sync"
+  | "review"
+  | "waiting"
+  | "repair"
+  | "blocked"
+  | "closed"
+  | "merged";
 type Row = Dependency & { status: Status; started: number; updated: number; pc: string | null };
 const minute = 60000;
-const running = (s: Status) => ["sync", "review", "waiting"].includes(s);
+const running = (s: Status) => ["sync", "review", "waiting", "diagnosing"].includes(s);
 
 export class Dependencies {
   private effects: LoopEffects;
@@ -31,7 +42,9 @@ export class Dependencies {
     private db: Database,
     private enabled: string[],
     private client: (repo: string) => API = dependencyAPI,
-    private commit = commitLock,
+    private commit = commitDependency,
+    private env: Record<string, string | undefined> = {},
+    private request: typeof fetch = fetch,
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
@@ -67,7 +80,7 @@ export class Dependencies {
   busy(repo: string) {
     return !!this.db
       .query(
-        "SELECT 1 FROM dependency_prs WHERE repo=? AND status IN ('sync','review','waiting') AND updated>?",
+        "SELECT 1 FROM dependency_prs WHERE repo=? AND status IN ('sync','review','waiting','diagnosing') AND updated>?",
       )
       .get(repo, Date.now() - 3 * minute);
   }
@@ -121,7 +134,7 @@ export class Dependencies {
       const x = { repo, pr, base, ...ref };
       try {
         const state = await this.advance(api, x, old, busy);
-        if (state !== "blocked") break;
+        if (state !== "blocked" && state !== "unresolved") break;
       } catch (e) {
         this.save(x, "blocked");
         console.warn(
@@ -141,16 +154,19 @@ export class Dependencies {
     const stop = () => this.save(x, "blocked");
     if (!evidence) return stop();
     const { patch, p, change, stale } = evidence;
-    const fresh = async () => {
+    const fresh = async (sync = false) => {
       const live = await current(api, x);
-      return !busy(repo) && active(this.controls, repo) && projects(this.db, this.enabled).has(repo)
+      return (sync || live?.base.sha === base) &&
+        !busy(repo) &&
+        active(this.controls, repo) &&
+        projects(this.db, this.enabled).has(repo)
         ? live
         : undefined;
     };
     const repair = async (command: "rebase" | "recreate") => {
       // One regeneration per PR, including across restarts, new heads
       // and uncertain GitHub replies. Never post free-form reviewer output.
-      if (!(await fresh())) return stop();
+      if (!(await fresh(command === "rebase"))) return stop();
       const receipt = await this.effects.once(repo, "dependency-repair", key, "once", async () => {
         await api("issues/" + pr + "/comments", "POST", { body: "@dependabot " + command });
         return command;
@@ -161,7 +177,7 @@ export class Dependencies {
     };
     if (stale) {
       if (p.mergeable === false) return repair("rebase");
-      if (p.mergeable !== true || !(await fresh())) return stop();
+      if (p.mergeable !== true || !(await fresh(true))) return stop();
       const record = await this.effects.once(
         repo,
         "dependency-sync",
@@ -180,18 +196,19 @@ export class Dependencies {
         : stop();
     }
     if (p.base.sha !== base) return stop();
-    const receipt = this.effects.receipt(repo, "dependency-review", key, patch);
-    if (!receipt || receipt.state === "retry") {
-      if (!(await fresh())) return stop();
-      offer(this.db, x, patch);
-      return this.save(x, "review");
-    }
-    const result = JSON.parse(receipt.result ?? "{}");
-    const vote: ReturnType<typeof routineVote> | undefined = result.vote;
-    if (!vote)
-      return result.failed || Date.now() - receipt.created > 15 * minute
-        ? stop()
-        : this.save(x, "review");
+    const review = {
+      db: this.db,
+      effects: this.effects,
+      api,
+      x,
+      patch,
+      env: this.env,
+      request: this.request,
+      paths: change.files.map((f) => f.filename),
+    };
+    const vote = await dependencyDecision({ ...review, fresh: async () => !!(await fresh()) });
+    if (vote === "pending") return this.save(x, "review");
+    if (vote === "unresolved" || vote.verdict === "wait") return this.save(x, "unresolved");
     if (vote.verdict === "repair" && vote.path === "bun.lock") {
       const file = change.files.find((f) => f.filename === "bun.lock");
       const lock = file && (await lockRepair(api, x, file));
@@ -206,7 +223,7 @@ export class Dependencies {
       }
     }
     if (vote.verdict === "repair") return repair("recreate");
-    if (vote.verdict === "obsolete") {
+    const close = async () => {
       const live = await fresh();
       if (!live || live.base.sha !== base) return stop();
       const closed = await this.effects.once(repo, "dependency-close", key, head, async () => {
@@ -215,12 +232,62 @@ export class Dependencies {
         return head;
       });
       return closed.state === "sent" ? this.save(x, "closed") : stop();
-    }
+    };
+    if (vote.verdict === "obsolete") return close();
     if (vote.verdict !== "approve" || p.mergeable !== true) return stop();
     const prior =
       old?.head === head && old.base === base && old.pc ? JSON.parse(old.pc) : undefined;
-    const gate = await dependencyCI(api, x, prior);
-    if (gate.state === "failed") return repair("recreate");
+    const gate = await dependencyCI(api, x, prior, retryFloor(this.effects, x));
+    if (gate.state === "failed") {
+      const seen = await observeFailure(api, this.effects, x, patch, change.files, gate.failures);
+      const currentFailure = async () => {
+        const latest = await dependencyCI(api, x);
+        if (latest.state !== "failed" || failureKey(x, patch, latest.failures) !== seen.attempt)
+          return;
+        const live = await fresh();
+        if (live?.mergeable === true) return live;
+      };
+      const verify = async () => {
+        const evidence = await diagnosisFor(api, this.effects, x, change.files, gate.failures);
+        if (evidence.proof !== seen.proof || evidence.signature !== seen.signature)
+          throw Error("Changed CI evidence");
+        return evidence;
+      };
+      const retry = async () => {
+        if (change.files.some((f) => f.filename.startsWith(".github/"))) return stop();
+        const state = await retryDependency(api, this.effects, x, gate.failures, seen, async () => {
+          await verify();
+          return currentFailure();
+        });
+        return this.save(x, state);
+      };
+      if (seen.transient) return retry();
+      const decision = await dependencyDecision({
+        ...review,
+        fresh: async () => !!(await currentFailure()),
+        ci: {
+          attempt: seen.attempt,
+          revision: seen.revision,
+          signature: seen.signature,
+          proof: seen.proof,
+          context: async () => (await verify()).context,
+        },
+      });
+      if (decision === "pending") return this.save(x, "diagnosing");
+      if (decision === "unresolved" || decision.verdict === "wait") return retry();
+      if (decision.verdict !== "repair" && decision.verdict !== "obsolete") return stop();
+      const evidence = await verify();
+      if (!(await currentFailure())) return stop();
+      if (decision.verdict === "obsolete") return evidence.context.canClose ? close() : stop();
+      if (!evidence.context.fix || decision.path !== evidence.context.fix.path) return stop();
+      if (evidence.context.fix.action === "regenerate") return repair("recreate");
+      const fix = evidence.fix;
+      if (!fix || !(await fresh())) return stop();
+      const result = await this.effects.once(repo, "dependency-fix", key, "once", () =>
+        this.commit(x, fix.contents, fix.path),
+      );
+      return result.state === "sent" ? this.save(x, "repair") : stop();
+    }
     if (gate.state === "waiting") {
       if (
         gate.pc &&
