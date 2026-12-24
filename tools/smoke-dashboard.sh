@@ -55,7 +55,8 @@ docker rm -f "$ui" >/dev/null
 ui=""
 docker exec "$worker" touch /tmp/merged
 check_state http://localhost:3180/dashboard/data closing
-start_ui
+# Inject an unhealthy replacement and let the actual rollout controller restore the UI.
+ui=$(python3 -IB tools/pc-ci/smoke_ui.py "$worker" "$network" "${UI_IMAGE:-stitch-ui:smoke}")
 check_state http://ui:3181/dashboard closing
 docker exec "$worker" touch /tmp/close
 check_state http://ui:3181/dashboard done
