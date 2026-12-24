@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { Dashboard } from "./dashboard";
+import { Dependencies } from "./dependabot";
 import { statusResponse } from "./health";
 
 import { LoopApps } from "./loop-apps";
@@ -111,6 +112,22 @@ if (cmd === "refresh-release") {
     worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
     panel.loops.poll();
   }
+  const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
+  async function maintainDependencies() {
+    try {
+      await dependencies.tick(
+        (r) =>
+          releases.listActive().some((x) => x.repo === r && publishing(x)) ||
+          worker.findActive().some((b) => b.repo === r) ||
+          !!worker.projectCIWait(r),
+      );
+    } catch {
+      console.warn("Dependabot scan deferred");
+    } finally {
+      setTimeout(maintainDependencies, 45000);
+    }
+  }
+  if (configured) void maintainDependencies();
   // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {
@@ -241,7 +258,11 @@ if (cmd === "refresh-release") {
         );
         const publishingRepos = new Set(current.filter(publishing).map((x) => x.repo));
         await worker.tick(
-          batches.filter((r) => !publishingRepos.has(r)),
+          batches.filter(
+            (r) =>
+              !publishingRepos.has(r) &&
+              (!dependencies.busy(r) || worker.findActive().some((b) => b.repo === r)),
+          ),
           batches,
         );
         if (!worker.controls.stopped("*")) panel.lastTick = Date.now();
