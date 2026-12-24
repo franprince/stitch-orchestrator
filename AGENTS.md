@@ -126,7 +126,11 @@ rm -rf "$SMOKE_DATA_DIR"
 
 The publish job loads the image archive from the successful smoke test, checks its image ID, and attests the pushed commit digest before tagging it as `develop`.
 
-## Dokploy GHCR deployment procedure (proposed manual workflow)
+## Independent dashboard deployment
+
+Follow [the two-service Dokploy guide](docs/dokploy-dashboard.md). For UI-only changes, verify the attested UI digest (`ui-<SHA>`) and update only the separate `stitch-ui` Compose service. Leave the running worker and its volume untouched. Build the UI with `docker build -f Dockerfile.ui -t stitch-ui:smoke .` and run `bash tools/smoke-dashboard.sh` with both smoke images to check active batch continuity.
+
+## Dokploy GHCR worker deployment procedure (manual)
 
 Production deployments remain **manual** in Dokploy (`auto deploy` disabled). Do not automate production deploys or modify live infrastructure from CI.
 
