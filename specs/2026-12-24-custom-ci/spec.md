@@ -9,3 +9,9 @@ Fran authorized implementation, merge, deployment and verification across the ma
 ## Spec refinement
 
 Declined as requested.
+
+## Post-merge extension, December 24
+
+Fran requested the post-merge PC fallback for the rest of the private Stitch registry. Keep Asaichi's release path separate. Discover current develop and main merges of owner-integrated, same-repository PRs in the active registry. Check privacy and pauses again before every external effect. Do not change a project branch, trigger publication, run code on the host or replace native checks with synthetic success.
+
+Require real hosted evidence first. When a managed project only has PR checks, run the approved template against the merge on an isolated verification ref. For existing push checks, match the real workflow, branch, merge, attempt, jobs and billing annotations. Support compatible read-only checks, excluding privileged or ambiguous workflows. Provide disposable JIT runners only after billing refusal. Record the verified result on the actual merge with a link to Actions. Reject incomplete inventories, skipped tests, stale commits, changed definitions, duplicate writes and ambiguous responses. Verify the rollout on Bookmark Save without pushing to its deploy branch.

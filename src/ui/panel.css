@@ -1538,12 +1538,15 @@ dialog .review-action + .review-action {
 .input-reasons {
   color: var(--soft);
 }
-.burst {
+.model-name .icon {
   width: 16px;
   height: 16px;
-  flex: none;
-  background: repeating-conic-gradient(#ff996e 0 12deg, transparent 13deg 30deg);
-  border-radius: 50%;
+}
+.model-name use[href="#i-claude"] {
+  stroke: #ff996e;
+}
+.model-name use[href="#i-codex"] {
+  stroke: var(--blue);
 }
 .node.stopped {
   color: var(--orange);
@@ -3463,7 +3466,7 @@ dialog .pink {
   }
   .node .icon,
   .node a .icon,
-  .burst {
+  .model-name .icon {
     width: 14px;
     height: 14px;
   }
@@ -3657,7 +3660,7 @@ dialog .pink {
     flex-wrap: wrap;
     gap: 7px 12px;
   }
-  .pr-row .pr-review .burst {
+  .pr-row .pr-review .model-name .icon {
     width: 13px;
     height: 13px;
   }
