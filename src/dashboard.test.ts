@@ -15710,3 +15710,79 @@ test("Loops surfaces blocked/error goals globally, separates calm info/healthy p
   expect(css).toMatch(/#loop-alerts\s+\.loop-alert-info\s*\{[^}]*color:\s*var\(--muted\);/s);
   expect(css).toMatch(/#loop-alerts\s+\.loop-alert-healthy\s*\{[^}]*color:\s*var\(--green\);/s);
 });
+
+test("loops UI prioritizes blocked message over legacy Great progress when health is 3 without explicit tone", async () => {
+  const snapshot = sampleSnapshot({ loopRepos: [repo] });
+  const board = {
+    active: 0,
+    limit: 5,
+    revision: 0,
+    automation: {
+      [repo]: { enabled: true, astra: true },
+    },
+    projects: [
+      {
+        repo,
+        paused: false,
+        ready: true,
+        at: Date.now(),
+        githubAt: Date.now(),
+        githubStale: false,
+        goals: [
+          {
+            id: "g-legacy-blk-great",
+            title: "Calidad",
+            health: 3,
+            blocked: true,
+            progress: "Great",
+          },
+          {
+            id: "g-legacy-blk-great-status",
+            title: "Latencia",
+            health: 3,
+            blocked: true,
+            progress: "Great · Stitch está trabajando.",
+          },
+        ],
+        solutions: [],
+        tasks: [],
+      },
+    ],
+  };
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) =>
+      url === "/dashboard/loops" ? Response.json(board) : Response.json(snapshot),
+  });
+  await h.api.refresh();
+
+  const get = (id: string) => h.elements.get(id);
+  const nodes = (el: any): any[] => [
+    el,
+    ...el.children.filter((c: any) => c?.tagName).flatMap(nodes),
+  ];
+  const text = (el: any) =>
+    nodes(el)
+      .flatMap((n) => n.children)
+      .filter((c) => typeof c === "string" || typeof c === "number")
+      .join(" ");
+
+  const alerts = get("loop-alerts").children;
+  expect(alerts).toHaveLength(2);
+
+  expect(alerts[0].className).toContain("loop-alert-blocked");
+  expect(text(alerts[0])).toContain(`${repo} · Calidad · Stitch solicita información.`);
+  expect(text(alerts[0])).not.toContain("Óptimo");
+  expect(text(alerts[0])).not.toContain("Great");
+  const link0 = nodes(alerts[0]).find((n) => n.tagName === "A");
+  expect(link0?.href).toBe(
+    `https://stitch.google.com/loop/franprince/${repo}/loops/g-legacy-blk-great`,
+  );
+
+  expect(alerts[1].className).toContain("loop-alert-blocked");
+  expect(text(alerts[1])).toContain(`${repo} · Latencia · Stitch solicita información.`);
+  expect(text(alerts[1])).not.toContain("Óptimo");
+  expect(text(alerts[1])).not.toContain("Great");
+});

@@ -59,6 +59,7 @@ function createLoopPanel() {
     return { label: "Crítico", tone: "critical" };
   }
   function goalProgressTone(g) {
+    if (g.blocked) return "blocked";
     if (
       g.progressTone === "healthy" ||
       g.progressTone === "info" ||
@@ -67,7 +68,6 @@ function createLoopPanel() {
     ) {
       return g.progressTone;
     }
-    if (g.blocked) return "blocked";
     if (g.health === 3) return "healthy";
     return "info";
   }
@@ -79,9 +79,19 @@ function createLoopPanel() {
         : tone === "error"
           ? "No se pudo confirmar el estado del objetivo."
           : "");
-    if (raw === "Great") return "Óptimo";
-    if (raw.startsWith("Great · ")) return "Óptimo · " + raw.slice("Great · ".length);
-    return raw;
+    const normalized =
+      raw === "Great"
+        ? "Óptimo"
+        : raw.startsWith("Great · ")
+          ? "Óptimo · " + raw.slice("Great · ".length)
+          : raw;
+    if (
+      (g.blocked || tone === "blocked") &&
+      (normalized === "Óptimo" || normalized.startsWith("Óptimo · "))
+    ) {
+      return "Stitch solicita información.";
+    }
+    return normalized;
   }
   function stitchInsightUrl(repo, goalId, insightId) {
     if (!goalId || !insightId) return "";
