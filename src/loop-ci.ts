@@ -130,23 +130,38 @@ export async function loopCI(
   const expected = workflows[repo] && ".github/workflows/" + workflows[repo];
   if (expected && !latest.has(expected)) return "blocked";
   const latestRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
+  const jobRuns: Array<{ id: number; path: string; status: string; conclusion: string }> = [];
   for (const run of runs.workflow_runs) {
     if (latest.get(run.path) !== run.id) continue;
-    if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion))
-      return "blocked";
     latestRuns.push(run);
+    if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion)) break;
+    jobRuns.push(run);
   }
+  if (!jobRuns.length) return "blocked";
   const tasks: Array<() => Promise<unknown>> = [
     ...missingFlows.map((path) => () => unrelatedWorkflow(api, path, base)),
-    ...latestRuns.map((run) => () => api(runJobsPath(run.id))),
+    ...jobRuns.map((run) => () => api(runJobsPath(run.id))),
   ];
-  const results = await mapWithConcurrency(tasks, ciReadConcurrency, (task) => task());
+  const results = await mapWithConcurrency(tasks, ciReadConcurrency, (task) =>
+    Promise.resolve()
+      .then(task)
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error) => ({ ok: false as const, error }),
+      ),
+  );
   for (let i = 0; i < missingFlows.length; i++) {
-    if (!results[i]) return "blocked";
+    const settled = results[i];
+    if (!settled.ok) throw settled.error;
+    if (!settled.value) return "blocked";
   }
   for (let i = 0; i < latestRuns.length; i++) {
     const run = latestRuns[i];
-    const result = results[missingFlows.length + i] as Awaited<ReturnType<LoopPullAPI>>;
+    if (run.status !== "completed" || !["success", "failure"].includes(run.conclusion))
+      return "blocked";
+    const settled = results[missingFlows.length + i];
+    if (!settled.ok) throw settled.error;
+    const result = settled.value as Awaited<ReturnType<LoopPullAPI>>;
     if (
       !Array.isArray(result?.jobs) ||
       !result.jobs.length ||

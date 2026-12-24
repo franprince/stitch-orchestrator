@@ -327,4 +327,77 @@ test("loopCI fetches unrelated workflows and run jobs in 2 waves with bounded co
       branch,
     ),
   ).toBe("blocked");
+
+  // Precedence with queued later run: an earlier failed run still returns "failed".
+  let queuedJobsFetched = false;
+  const queuedSecondApi =
+    (firstConclusion: string, firstJobConclusion: string) => async (path: string) => {
+      if (path === "actions/workflows?per_page=100")
+        return {
+          total_count: 2,
+          workflows: [
+            { path: ".github/workflows/first.yml" },
+            { path: ".github/workflows/second.yml" },
+          ],
+        };
+      if (path.startsWith("actions/runs?"))
+        return {
+          total_count: 2,
+          workflow_runs: [
+            makeRun(51, ".github/workflows/first.yml", firstConclusion, "completed"),
+            makeRun(52, ".github/workflows/second.yml", "", "queued"),
+          ],
+        };
+      if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+      if (path.includes("/statuses?")) return [];
+      if (path.includes("/51/jobs?"))
+        return { total_count: 1, jobs: [makeJob(51, firstJobConclusion)] };
+      if (path.includes("/52/jobs?")) {
+        queuedJobsFetched = true;
+        return { total_count: 0, jobs: [] };
+      }
+      throw Error("Unexpected path " + path);
+    };
+  expect(
+    await loopCI(queuedSecondApi("failure", "failure"), "imported", 52, sha, base, branch),
+  ).toBe("failed");
+  expect(queuedJobsFetched).toBe(false);
+  expect(
+    await loopCI(queuedSecondApi("success", "success"), "imported", 52, sha, base, branch),
+  ).toBe("blocked");
+
+  // A later job-read error must not hide an earlier failure, but still throws if earlier runs pass.
+  const laterReadErrorApi =
+    (firstConclusion: string, firstJobConclusion: string) => async (path: string) => {
+      if (path === "actions/workflows?per_page=100")
+        return {
+          total_count: 2,
+          workflows: [
+            { path: ".github/workflows/first.yml" },
+            { path: ".github/workflows/second.yml" },
+          ],
+        };
+      if (path.startsWith("actions/runs?"))
+        return {
+          total_count: 2,
+          workflow_runs: [
+            makeRun(61, ".github/workflows/first.yml", firstConclusion, "completed"),
+            makeRun(62, ".github/workflows/second.yml", "success", "completed"),
+          ],
+        };
+      if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+      if (path.includes("/statuses?")) return [];
+      if (path.includes("/61/jobs?")) {
+        await new Promise((r) => setTimeout(r, 10));
+        return { total_count: 1, jobs: [makeJob(61, firstJobConclusion)] };
+      }
+      if (path.includes("/62/jobs?")) throw Error("later jobs read failed");
+      throw Error("Unexpected path " + path);
+    };
+  expect(
+    await loopCI(laterReadErrorApi("failure", "failure"), "imported", 52, sha, base, branch),
+  ).toBe("failed");
+  await expect(
+    loopCI(laterReadErrorApi("success", "success"), "imported", 52, sha, base, branch),
+  ).rejects.toThrow("later jobs read failed");
 });
