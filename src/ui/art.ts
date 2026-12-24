@@ -39,6 +39,8 @@ export const rocket = `<svg class="pixel-rocket" viewBox="0 0 42 42" aria-hidden
 </svg>`;
 
 export const projects = {
+  "stitch-orchestrator": `<path fill="#b49aff" d="M3 2h2v2H3zm12 0h2v2h-2zM5 4h2v2H5zm8 0h2v2h-2zM5 6h10v2h2v2h2v5h-2v-3h-2v3H5v-3H3v3H1v-5h2V8h2zm0 9v2H2v-2zm10 0h3v2h-3z"/><path fill="#241d43" d="M6 9h2v3H6zm6 0h2v3h-2z"/>`,
+  "bookmark-save": `<path fill="#68baff" d="M4 2h12v16h-2v-2h-2v-2H8v2H6v2H4z"/><path fill="#b7eaff" d="M5 3h10v2H5zM7 7h6v2H7z"/><path fill="#3883d1" d="M14 5h2v13h-2z"/>`,
   "nihongo-renshuu": `<path fill="#fe766b" d="M2 3h2v1h12V3h2v3h-2v1h-1v2h2v2h-2v6h-2v-6H7v6H5v-6H3V9h2V7H4V6H2z"/><path fill="#ffad71" d="M4 5h12v1H4zm3 2h2v2H7zm4 0h2v2h-2z"/><path fill="#a13554" d="M4 16h4v2H4zm8 0h4v2h-4z"/>`,
   "asaichi-coffee": `<path fill="#f9b278" d="M2 7h12v1h3v1h1v3h-1v1h-4v2h-2v1H5v-1H3v-2H2zm12 3v2h2v-2z" fill-rule="evenodd"/><path fill="#ffe0ab" d="M3 8h10v2H3zm1 3h2v3H4zm-2 6h14v1H2z"/><path fill="#fff0d8" d="M6 2h1v2H6v2H5V4h1zm4 0h1v2h-1v2H9V4h1z"/>`,
   "spoty-stats": `<path fill="#55eab2" d="M2 8h2v5H2zm4-4h2v12H6zm4 2h2v8h-2zm4-3h2v14h-2zm4 5h1v5h-1z"/>`,

@@ -426,7 +426,10 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
   expect(get("publication").hidden).toBeFalse();
   expect(get("projects").children).toHaveLength(1);
   expect(String(get("projects"))).toContain(ownRepo);
-  expect(String(get("projects"))).toContain("Sin información de Dokploy");
+  expect(String(get("projects"))).toContain("Dokploy");
+  expect(String(get("projects"))).toContain("Sin estado reciente de Dokploy");
+  expect(String(get("projects"))).toContain("GitHub");
+  expect(String(get("projects"))).toContain("Actualizar");
   expect(String(get("projects"))).not.toContain("Releases desactivadas");
   expect(get("new").disabled).toBeTrue();
 });
@@ -434,9 +437,14 @@ test("Releases keeps Loop projects visible and selectable without enabling publi
 test("Releases renders each direct deployment, including failed, running and stale attempts", async () => {
   const { login, send, panel } = setupWithLoops([ownRepo, "bookmark-save"]);
   await login();
-  const createdAt = new Date(Date.now() - 600000).toISOString();
-  let observedAt = Date.now(),
+  let createdAt = new Date(Date.now() - 600000).toISOString(),
+    observedAt = Date.now(),
     status = "running";
+  const formatART = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
   panel.deploymentSource = () =>
     JSON.stringify({
       observedAt,
@@ -445,17 +453,84 @@ test("Releases renders each direct deployment, including failed, running and sta
         { repo: "bookmark-save", automatic: true, branch: "develop", status, createdAt },
       ],
     });
-  const projects = async () =>
-    renderReleases(await (await send("")).text())
-      .get("projects")
-      .children.map(String);
+  const walk = (
+    node: unknown,
+    match: (item: Record<string, unknown>) => boolean,
+  ): Record<string, unknown>[] => {
+    if (!node || typeof node !== "object") return [];
+    const item = node as Record<string, unknown>;
+    const found = match(item) ? [item] : [];
+    const kids = Array.isArray(item.children) ? item.children : [];
+    for (const child of kids) found.push(...walk(child, match));
+    return found;
+  };
+  const projectNodes = async () =>
+    renderReleases(await (await send("")).text()).get("projects").children;
+  const projects = async () => (await projectNodes()).map(String);
   const cards = await projects();
-  expect(cards.at(-2)).toMatch(/stitch-orchestrator.*Despliegue manual.*Desplegado.*develop.*ART/);
-  expect(cards.at(-1)).toMatch(/bookmark-save.*Despliegue automático.*En curso.*develop.*ART/);
+  expect(cards.at(-2)).toMatch(
+    /stitch-orchestrator.*Despliegue manual.*Desplegado.*Dokploy.*develop.*ART/,
+  );
+  expect(cards.at(-1)).toMatch(
+    /bookmark-save.*Despliegue automático.*En curso.*Dokploy.*develop.*ART/,
+  );
+  const freshNodes = await projectNodes();
+  const branchLinks = walk(freshNodes.at(-2), (n) => typeof n.href === "string");
+  expect(branchLinks.map((n) => n.href)).toContain(
+    "https://github.com/franprince/stitch-orchestrator/tree/develop",
+  );
   status = "error";
   expect((await projects()).at(-1)).toContain("Fallido");
-  observedAt -= 200000;
-  expect((await projects()).at(-2)).toMatch(/Sin actualizar.*Último estado conocido.*Desplegado/);
+  observedAt = Date.now() - 36 * 3600000;
+  createdAt = new Date(observedAt - 3 * 3600000).toISOString();
+  const expectedDeploy = formatART.format(new Date(createdAt)) + " ART";
+  const expectedPoll = "Última consulta · " + formatART.format(new Date(observedAt)) + " ART";
+  const staleNodes = await projectNodes();
+  const staleDone = String(staleNodes.at(-2));
+  const staleFailed = String(staleNodes.at(-1));
+  expect(staleDone).toContain("Desplegado");
+  expect(staleDone).toContain("Sin actualizar");
+  expect(staleDone).toContain("Dokploy");
+  expect(staleDone).toContain("develop");
+  expect(staleDone).toContain(expectedDeploy);
+  expect(staleDone).toContain(expectedPoll);
+  expect(staleDone).not.toContain("Último estado conocido");
+  expect(staleFailed).toContain("Fallido");
+  expect(staleFailed).toContain("Sin actualizar");
+  expect(staleFailed).toContain("Dokploy");
+  expect(staleFailed).toContain("develop");
+  expect(staleFailed).toContain(expectedDeploy);
+  expect(staleFailed).toContain(expectedPoll);
+  const failedBadges = walk(
+    staleNodes.at(-1),
+    (n) => typeof n.className === "string" && n.className.split(" ").includes("badge"),
+  );
+  expect(failedBadges.map((n) => n.className)).toEqual(["badge pink", "badge orange stale-tag"]);
+  const deployTimes = walk(
+    staleNodes.at(-1),
+    (n) => n.dateTime === createdAt && n.title === "Inicio del último despliegue en Dokploy",
+  );
+  expect(deployTimes).toHaveLength(1);
+  expect(String(deployTimes[0])).toBe(expectedDeploy);
+  const noteNodes = walk(
+    staleNodes.at(-1),
+    (n) => typeof n.className === "string" && n.className.includes("deployment-note"),
+  );
+  expect(noteNodes).toHaveLength(1);
+  expect(String(noteNodes[0])).toBe(expectedPoll);
+  expect(noteNodes[0].dateTime).toBe(new Date(observedAt).toISOString());
+  panel.deploymentSource = () => "";
+  const nullNodes = await projectNodes();
+  const nullLinks = walk(nullNodes.at(-2), (n) => typeof n.href === "string");
+  expect(nullLinks.map((n) => n.href)).toContain(
+    "https://github.com/franprince/stitch-orchestrator",
+  );
+  const refreshBtns = walk(
+    nullNodes.at(-2),
+    (n) => typeof n.className === "string" && n.className.includes("deployment-refresh"),
+  );
+  expect(refreshBtns).toHaveLength(1);
+  expect(typeof refreshBtns[0].onclick).toBe("function");
 });
 
 test("the live flow is private, groups the exact input revisions, and keeps retries before a PR exists", async () => {
@@ -1890,6 +1965,8 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
   const snap = await (await send("/data")).json();
   expect(snap.summary[""]).toEqual({
     open: 3,
+    actionable: 0,
+    integrations: 0,
     unassigned: 1,
     integrated: 1,
     onHold: 1,
@@ -1897,6 +1974,8 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
   });
   expect(snap.summary[repo]).toEqual({
     open: 3,
+    actionable: 0,
+    integrations: 0,
     unassigned: 1,
     integrated: 0,
     onHold: 1,
@@ -3978,6 +4057,163 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
   expect(resumedBody.result).toBe("resume");
   expect(resumedBody.snapshot.quota.paused).toBeFalse();
   expect(resumedBody.snapshot.quota.limit).toBe(initial.quota.limit);
+});
+
+test("project counts span pages and project shortcuts discard the map search", async () => {
+  const base = sampleSnapshot().rows[0];
+  const rows = Array.from({ length: 14 }, (_, i) => ({
+    ...base,
+    repo: i < 12 ? repo : "spoty-stats",
+    num: i + 1,
+    batchId: undefined,
+    batch: undefined,
+    processing: { status: "blocked", reason: "Reintento automático pendiente." },
+  }));
+  const initial = sampleSnapshot({ rows, batches: [] });
+  expect(initial.rows).toHaveLength(10);
+  const h = createPanelHarness(initial);
+  const get = (id: string) => h.elements.get(id);
+  get("search").value = "missing";
+  await h.api.displayList();
+  expect(get("count").textContent).toBe("0 resultados");
+  const buttons = collectNodes(get("project-board"), (n) => n.dataset?.status === "blocked");
+  expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual([
+    "Bloqueados · 14",
+    repo + " · Bloqueados · 12",
+    "spoty-stats · Bloqueados · 2",
+  ]);
+  expect(get("actionable-pr").disabled).toBeTrue();
+  buttons[1].click();
+  expect(h.location.hash).toBe("prs");
+  h.location.hash = "#prs";
+  await h.window.onhashchange();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("repo").value).toBe(repo);
+  expect(get("search").value).toBe("");
+  expect(collectText(get("filter-chips"))).toContain("Procesamiento: Bloqueados");
+  expect(get("count").textContent).toBe("1–10 de 12 PRs");
+  expect(get("overview").hidden).toBeTrue();
+});
+
+test("bulk actions overlap queues while open worker integrations stay read-only", async () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const conflict = {
+    ...base,
+    conflict: true,
+    conflictFix: { result: "ready" },
+    processing: { status: "eligible", reason: "Admite revisión con conflictos." },
+  };
+  const rows = [
+    conflict,
+    { ...conflict, repo: "spoty-stats" },
+    { ...base, num: 102, processing: { status: "manual", reason: "Requiere inspección." } },
+    { ...base, num: 103, processing: { status: "blocked", reason: "Espera el CI." } },
+    { ...base, num: 201, integration: true, processing: { status: "active", reason: "En CI." } },
+    { ...base, num: 202, integration: true, state: "CLOSED" },
+  ];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+  expect(snapshot.summary[""].actionable).toBe(2);
+  expect(snapshot.summary[repo]).toMatchObject({ open: 4, integrations: 1, actionable: 1 });
+  expect(snapshot.processingCounts[repo]).toMatchObject({ manual: 1, blocked: 1, eligible: 1 });
+  for (const state of ["actionable", "integration"]) {
+    const h = createPanelHarness(snapshot, { search: "?repo=" + repo });
+    const get = (id: string) => h.elements.get(id);
+    const shortcut = get(state + "-pr");
+    expect(shortcut.hidden).toBeFalsy();
+    shortcut.click();
+    expect(h.location.hash).toBe("prs");
+    h.location.hash = "#prs";
+    await h.window.onhashchange();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(get("state").value).toBe(state);
+    expect(get("repo").value).toBe(repo);
+    expect(get("count").textContent).toBe("1–1 de 1 PR");
+    if (state === "integration") {
+      expect(collectText(get("list"))).toContain("Integración · Solo lectura");
+      expect(get("unblock").hidden).toBeTrue();
+    } else {
+      expect(get("unblock").lastElementChild.textContent).toBe(1);
+      expect(collectText(get("list"))).toContain("#101");
+    }
+  }
+});
+
+test("Resumen links off-page PC checks, Loop status, direct deployments and global limits", () => {
+  const sample = sampleSnapshot();
+  const at = Date.now();
+  const other = "spoty-stats";
+  const h = createPanelHarness({
+    ...sample,
+    currentBatches: [],
+    turnBatches: { "batch-1": sample._allBatches[0] },
+    turns: [{ repo, status: "pc", batchId: "batch-1", pcUntil: at + 120000 }],
+    loopRepos: [repo],
+    loopCapacity: {
+      active: 1,
+      limit: 5,
+      projects: { [repo]: { at, goals: 3, optimal: 1, blocked: 1, active: 1 } },
+    },
+    deployments: {
+      [other]: { branch: "develop", automatic: true, status: "done", staleSince: at },
+    },
+    releaseSettings: { [repo]: { nextAt: at + 300000 } },
+  });
+  const get = (id: string) => h.elements.get(id);
+  const board = get("project-board");
+  const text = collectText(board);
+  expect(text).toContain("Óptimos 1/3");
+  expect(text).toContain("1 bloqueado · 1 tarea en curso");
+  expect(text).toContain("CI en PC · no ocupa turno");
+  expect(text).toContain("PR #201 · hasta");
+  expect(text).toContain("Próxima · ");
+  expect(text).toContain("Sin actualizar");
+  expect(text).not.toContain("Desplegado");
+  expect(collectText(get("global-limits"))).toContain("Lotes0/2");
+  get("jump-map").click();
+  expect(h.document.activeElement).toBe(get("heading"));
+  collectNodes(board, (n) => n.className === "board-loops")[0].click();
+  expect(get("repo").value).toBe(repo);
+  expect(h.location.hash).toBe("loops");
+  collectNodes(board, (n) => n.className === "board-release")
+    .at(-1)
+    .click();
+  expect(get("repo").value).toBe(other);
+  expect(h.location.hash).toBe("releases");
+});
+
+test("project activity flags paused, missing, stale and failed snapshots before reporting progress", () => {
+  const at = Date.now();
+  for (const [progress, message] of [
+    [undefined, "Sin sincronizar"],
+    [{ at: at - 370000 }, "Sin actualizar"],
+    [{ at, failed: true }, "Error de Stitch"],
+    [{ at }, "En pausa"],
+  ] as const) {
+    const h = createPanelHarness(
+      sampleSnapshot({
+        loopRepos: [repo],
+        stopped: message === "En pausa" ? [repo] : [],
+        loopCapacity: {
+          active: 0,
+          limit: 5,
+          projects: { [repo]: progress && { ...progress, goals: 1, optimal: 1 } },
+        },
+        sync: [{ repo, state: "error", error: "GitHub no disponible" }],
+      }),
+    );
+    const board = h.elements.get("project-board");
+    const loops = collectNodes(board, (n) => n.className === "board-loops")[0];
+    expect(collectText(loops)).toContain(message);
+    expect(collectText(board)).not.toContain("Óptimos");
+    expect(collectText(board)).toContain(message === "En pausa" ? "Ver pausas" : "Error de GitHub");
+  }
+  const empty = createPanelHarness(
+    sampleSnapshot({ prRepos: [], repos: [], stamps: [], rows: [], batches: [] }),
+  );
+  expect(collectText(empty.elements.get("project-board"))).toContain(
+    "No hay proyectos habilitados",
+  );
+  expect(empty.elements.get("summary").hidden).toBeTrue();
 });
 
 test("global capacity survives map filters and links to the exact project queue", async () => {
@@ -18272,6 +18508,9 @@ test("showReleases attributes next scheduled project(s) and splits active retry 
   h.api.showReleases([repo, secondRepo, thirdRepo]);
   expect(nextRepoEl.hidden).toBeFalse();
   expect(nextRepoEl.textContent).toBe(repo);
+  const latest = findAll(h.elements.get("project-board"), (el) => el.className === "board-release");
+  expect(textOf(latest[0])).toContain("Reintento · ");
+  expect(textOf(latest[0])).not.toContain("Próxima · ");
 
   // 2. Active retryAt splits the footer: Reintento opens releaseDetail, settings icon opens editReleasePolicy.
   const cards = projectsEl.children;
