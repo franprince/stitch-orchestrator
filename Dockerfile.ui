@@ -1,0 +1,9 @@
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18
+WORKDIR /app
+COPY --chown=bun:bun src/dashboard-ui.ts src/dashboard-http.ts src/page.ts ./src/
+COPY --chown=bun:bun src/ui/ ./src/ui/
+USER bun
+EXPOSE 3181
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["bun", "-e", "fetch('http://127.0.0.1:3181/health',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+CMD ["bun","--no-env-file","src/dashboard-ui.ts"]

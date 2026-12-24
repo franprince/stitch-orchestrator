@@ -263,12 +263,14 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
   <div class="dialog-body">
   <h3>Actividad por proyecto</h3>
+  <p>Cuando el panel se despliega por separado, los lotes siguen en curso durante una actualización de la interfaz. Recargá la página para ver los cambios. La sesión depende del worker.</p>
   <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
   <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones de a una por proyecto. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección.</p>
+  <p><strong>Post-merge</strong> muestra el resultado de los checks de la rama publicada y dónde se ejecutaron. Abrí el detalle para ver el commit, los jobs en GitHub o en la PC y el intento original. «Sin ejecutar» indica que el job todavía no tuvo un runner o no llegó a arrancar.</p>
   <p>En <strong>Revisión y CI</strong> podés abrir el lote en curso. El CI en la PC libera el turno global y espera resultados para el mismo commit. <strong>Última publicación</strong> abre la release o el estado del despliegue directo en Dokploy.</p>
   <p>El contador <strong>con acciones de lote</strong> reúne PRs de varias colas. Por ejemplo, un PR elegible puede tener conflictos y uno bloqueado puede esperar un reintento automático. Abrí el contador para revisar cuáles admiten acciones.</p>
   <h3>Mapa de lotes</h3>
-  <p>El mapa muestra cada PR en su último lote. Abrí la fila para ver el lote completo. Para consultar intentos anteriores, buscá el código del lote o filtrá por <strong>Reemplazado</strong>. Los números de PR en la lista abren GitHub.</p>
+  <p>El mapa muestra cada PR en su último lote. El ícono del revisor distingue a Codex, Claude y OpenAI. <strong>Mixto</strong> indica que el lote combina revisores. Abrí la fila para ver el lote completo. Para consultar intentos anteriores, buscá el código del lote o filtrá por <strong>Reemplazado</strong>. Los números de PR en la lista abren GitHub.</p>
   <ol class="steps">
     <li>${icon("layers")}<strong>Selección de PRs</strong>
       <p>Los PRs de ramas <code>stitch/</code> del mismo proyecto deben apuntar a <code>develop</code>. Si alguno llega a <code>main</code>, el orquestador corrige la base cada cinco minutos. <span id="batch-rule"></span> Omite borradores y cambios fuera de los límites permitidos.</p>
@@ -277,7 +279,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
       <p>Si el proyecto usa revisión individual, cada PR necesita aprobación antes de la integración. La rutina de Claude prepara el commit con Sonnet para cambios habituales y Opus para backend, casos complejos y reintentos. En un lote de un solo PR con CI habilitado para <code>stitch-ci</code>, el worker usa el PR original y agrega un commit solo si hay ajustes. Los demás lotes usan un PR de integración.</p>
     </li>
     <li>${icon("check")}<strong>CI y merge en develop</strong>
-      <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Un fallo de CI admite un segundo intento. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
+      <p>Con los checks en verde y sin cambios solicitados, se hace squash del commit verificado en <code>develop</code>. Si se usó otro PR para integrar, el worker cierra los originales que siguen en la versión revisada. Si GitHub interrumpe la ejecución sin fallos en los jobs, el worker puede volver a pedir CI una vez para el mismo PR aprobado con <code>stitch-ci</code>. Conserva la revisión y exige checks nuevos. Si vuelve a interrumpirse, revisá Actions y usá <strong>Reintentar CI</strong> en el detalle del lote. Un fallo de pruebas admite una corrección con Opus. Ante un conflicto, los PRs aptos vuelven a revisarse de a uno con Opus. El panel enlaza cada nuevo intento con el anterior. Si vuelve a fallar, otra revisión automática requiere un nuevo commit. Los cambios sensibles requieren inspección.</p>
     </li>
     <li>${icon("rocket")}<strong>Release a main</strong>
       <p>Según el horario de cada proyecto en Buenos Aires, o por pedido manual, se buscan cambios en <code>develop</code>. La release tiene su propio PR, checks y verificación de producción.</p>
@@ -285,6 +287,8 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </ol>
   <h3>Procesamiento de los PRs</h3>
   <p>En <strong>Lotes → Por proyecto</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. Abrí el lote para ver su progreso o tocá el número de elegibles para ver qué espera cada PR.</p>
+  <p>En proyectos privados con verificaciones compatibles, buscá <strong>Stitch post-merge</strong> en el commit de GitHub para ver el resultado del respaldo después del merge. Asaichi muestra su verificación en Releases.</p>
+  <p>En los PRs de Loops con <strong>Stitch verify</strong>, GitHub puede mostrar un rechazo de facturación junto al reintento aprobado. La PC comprueba ambos jobs y los demás checks. Si cambia <code>develop</code>, se vuelve a pedir CI.</p>
   <p>El CI de respaldo en la PC libera el turno. Para un PR original, el proyecto espera el resultado hasta dos horas desde el pedido de CI, sin contar las pausas. La hora indicada marca el límite de esa espera. Antes de iniciar el siguiente lote, el worker vuelve a comprobar la cola y el cupo.</p>
   <p>En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores de PRs sin integrar filtran la lista en el lugar. Cada PR aparece en un solo grupo según su versión actual.</p>
   <dl class="guide">

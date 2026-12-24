@@ -292,7 +292,7 @@
 .pr-review-inline :is(.level, .verdict) {
   color: var(--accent);
 }
-.pr-review-inline .burst {
+.pr-review-inline .model-name .icon {
   width: 12px;
   height: 12px;
 }
