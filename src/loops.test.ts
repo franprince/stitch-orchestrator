@@ -23,6 +23,12 @@ import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
 
 const ws = "workspaces/w";
+const loopsInternal = {
+  snapshot: "snapshot",
+  allOrders: "allOrders",
+  unseenOrders: "unseenOrders",
+  sync: "sync",
+} as const;
 const repo = "nihongo-renshuu";
 const solution = (id: string, issue = id): Solution => ({
   id,
@@ -2652,7 +2658,7 @@ test("Loops.snapshot() Set/Map lookups match reference linear scan across all or
     ]);
   }
 
-  const snap = loops["snapshot"]();
+  const snap = loops[loopsInternal.snapshot]();
   const proj = snap.projects[0];
 
   // Solutions filtered by reserved assessment ID (sol-by-id) and reserved insight (ins-shared),
@@ -2719,8 +2725,8 @@ test("Loops.runChange() skips snapshot() on settings/cancel, runs snapshot() out
     let snapshotCalls = 0;
     let inTxDuringSnapshot: boolean[] = [];
     let onSnapshot: (() => void) | undefined;
-    const origSnapshot = loops["snapshot"].bind(loops);
-    loops["snapshot"] = (...args) => {
+    const origSnapshot = loops[loopsInternal.snapshot].bind(loops);
+    loops[loopsInternal.snapshot] = (...args) => {
       snapshotCalls++;
       inTxDuringSnapshot.push(db1.inTransaction);
       const res = origSnapshot(...args);
@@ -2910,15 +2916,15 @@ test("Loops.snapshot() and Loops.sync() stay indexed and preserve all 3,000 hist
   })();
 
   let allOrdersCalls = 0;
-  const origAllOrders = loops["allOrders"].bind(loops);
-  loops["allOrders"] = (...args) => {
+  const origAllOrders = loops[loopsInternal.allOrders].bind(loops);
+  loops[loopsInternal.allOrders] = (...args) => {
     allOrdersCalls++;
     return origAllOrders(...args);
   };
 
   const unseenRowCounts: number[] = [];
-  const origUnseenOrders = loops["unseenOrders"].bind(loops);
-  loops["unseenOrders"] = (...args) => {
+  const origUnseenOrders = loops[loopsInternal.unseenOrders].bind(loops);
+  loops[loopsInternal.unseenOrders] = (...args) => {
     const rows = origUnseenOrders(...args);
     unseenRowCounts.push(rows.length);
     return rows;
@@ -2942,7 +2948,7 @@ test("Loops.snapshot() and Loops.sync() stay indexed and preserve all 3,000 hist
 
   // With all 3,000 rows retained, snapshot() reads loop_orders once via idx_loop_orders_created
   // and computes filtered views and automatic labels in a single pass.
-  const snapBefore = loops["snapshot"]();
+  const snapBefore = loops[loopsInternal.snapshot]();
   expect(allOrdersCalls).toBe(1);
   expect(snapBefore.projects[0].solutions).toHaveLength(40);
   expect(snapBefore.projects[0].waiting).toHaveLength(40);
@@ -2958,7 +2964,7 @@ test("Loops.snapshot() and Loops.sync() stay indexed and preserve all 3,000 hist
   const changesBeforeSync = db
     .query<{ changes: number }, []>("SELECT total_changes() AS changes")
     .get()!.changes;
-  await loops["sync"](repo);
+  await loops[loopsInternal.sync](repo);
   const changesAfterSync = db
     .query<{ changes: number }, []>("SELECT total_changes() AS changes")
     .get()!.changes;
@@ -2969,7 +2975,7 @@ test("Loops.snapshot() and Loops.sync() stay indexed and preserve all 3,000 hist
 
   // Steady-state snapshot() after sync() remains single-query and produces identical counts.
   allOrdersCalls = 0;
-  const snapAfter = loops["snapshot"]();
+  const snapAfter = loops[loopsInternal.snapshot]();
   expect(allOrdersCalls).toBe(1);
   expect(snapAfter.projects[0].solutions).toHaveLength(40);
   expect(snapAfter.projects[0].waiting).toHaveLength(40);
