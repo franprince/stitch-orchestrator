@@ -1,3 +1,4 @@
+import type { API } from "./github";
 import type { Repo } from "./queue";
 
 export const checks: Record<Repo, string[]> = {
@@ -42,4 +43,35 @@ export function matchesRunPR(
           p.head?.sha === head,
       ),
   );
+}
+
+// Distinguish the optional convention for new batch targets from explicit job requirements.
+export const inferredCI = new Set<string>();
+
+// A release or scheduled job need not run on a PR. Exempt a missing
+// workflow only when its definition at the reviewed base proves that.
+export async function unrelatedWorkflow(api: API, path: string, base: string) {
+  if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) return false;
+  const file = await api("contents/" + path + "?ref=" + base);
+  if (file?.encoding !== "base64" || !file.content || file.content.length > 256000) return false;
+  const config: unknown = Bun.YAML.parse(Buffer.from(file.content, "base64").toString());
+  if (!config || typeof config !== "object" || !("on" in config)) return false;
+  const trigger = config.on;
+  const events =
+    typeof trigger === "string"
+      ? [trigger]
+      : Array.isArray(trigger)
+        ? trigger
+        : trigger && typeof trigger === "object"
+          ? Object.keys(trigger)
+          : [];
+  const unrelated = new Set([
+    "push",
+    "workflow_dispatch",
+    "workflow_call",
+    "schedule",
+    "release",
+    "repository_dispatch",
+  ]);
+  return !!events.length && events.every((event) => unrelated.has(event));
 }
