@@ -457,7 +457,8 @@ test("model pickup, repair, new review, merge without CI, Stitch resolution and 
   });
   s.goal.health = 3;
   await next.tick();
-  expect(next.view().projects[0].goals[0].progress).toBe("Great");
+  expect(next.view().projects[0].goals[0].progress).toBe("Óptimo");
+  expect(next.view().projects[0].goals[0].progressTone).toBe("healthy");
   s.goal.health = 1;
   s.control.generation.executionId = "2";
   s.db.run("UPDATE loop_effects SET created=0 WHERE kind='generate'");
@@ -1989,6 +1990,80 @@ test("a limited scope review can use Codex but cannot close a PR", async () => {
   ).toBeFalse();
   expect((await check()).vote).toBeUndefined();
   expect(s.events).toHaveLength(1);
+});
+
+test("LoopCycle sets progressTone across healthy, blocked, info, and error states", async () => {
+  const s = fixture();
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.solutions = [];
+  s.board.goals = [
+    { id: "g-healthy", title: "Accesibilidad", health: 3 },
+    { id: "g-blocked", title: "Práctica de lectura", health: 1, blocked: true },
+    { id: "g-running", title: "Rendimiento", health: 0, states: ["RUNNING"] },
+    { id: "g-error", title: "Estabilidad", health: -1 },
+  ];
+  const readGeneration = s.google.generation;
+  s.google.generation = async (r, b, id) => {
+    if (id === "g-error") throw Error("boom");
+    return readGeneration(r, b, id);
+  };
+  await s.loops.tick();
+  const goals = s.loops.view().projects[0].goals;
+  expect(goals.find((g) => g.id === "g-healthy")).toMatchObject({
+    progress: "Óptimo",
+    progressTone: "healthy",
+  });
+  expect(goals.find((g) => g.id === "g-blocked")).toMatchObject({
+    progress: "Stitch solicita información.",
+    progressTone: "blocked",
+  });
+  expect(goals.find((g) => g.id === "g-running")).toMatchObject({
+    progress: "Stitch está analizando el objetivo.",
+    progressTone: "info",
+  });
+  expect(goals.find((g) => g.id === "g-error")).toMatchObject({
+    progress: "No se pudo confirmar el estado del objetivo. Se volverá a consultar.",
+    progressTone: "error",
+  });
+});
+
+test("LoopCycle uses info tone for exhausted credits across multiple goals without resuming work", async () => {
+  const s = fixture();
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.solutions = [];
+  s.board.goals = [
+    { id: "g-a", title: "Accesibilidad", health: 1 },
+    { id: "g-b", title: "Rendimiento", health: 0 },
+    { id: "g-c", title: "Estabilidad", health: -1 },
+  ];
+  s.loops.saveLimit(2, 0, 0);
+  await s.loops.tick();
+  expect(s.events).toEqual([]);
+  const goals = s.loops.view().projects[0].goals;
+  for (const id of ["g-a", "g-b", "g-c"]) {
+    expect(goals.find((g) => g.id === id)).toMatchObject({
+      progress: "Cupo de modelos agotado.",
+      progressTone: "info",
+    });
+  }
+});
+
+test("LoopCycle prioritizes blocked message and tone over health 3 without resuming work", async () => {
+  const s = fixture();
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.solutions = [];
+  s.board.goals = [{ id: "g-blocked-optimo", title: "Calidad", health: 3, blocked: true }];
+  s.add();
+  s.board.solutions[0].goals = ["g-blocked-optimo"];
+  await s.loops.tick();
+  expect(s.events).toEqual([]);
+  expect(s.loops.view().projects[0].goals[0]).toMatchObject({
+    progress: "Stitch solicita información.",
+    progressTone: "blocked",
+  });
 });
 
 test("context invalidation between insight validation and resumption suppresses archive, resolve, dismiss, and assess effects", async () => {
