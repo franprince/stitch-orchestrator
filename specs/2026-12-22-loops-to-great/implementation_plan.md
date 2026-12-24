@@ -44,3 +44,8 @@ For 20–22 use the existing SQLite claims to admit full reviews under shared ca
 - 26. Retain 429 as a distinct cause in the routine client. In LoopEffects offer a review for pickup under the existing claim lock. Test rate limits, ordinary saturation, refused and ambiguous sends.
 - 27. Verify current evidence, pauses and exclusive ownership before local dispatch. Bind the response to an unpredictable claim and the existing receipt. Reuse the normal decision parser, proof, revalidation and CI paths. Exercise restarts, changes, races and invalid answers offline.
 - 28. Reuse the subscription CLI with an isolated environment and a dedicated user service. Test the real CLI on synthetic input, run project gates, publish through the checked PR, verify provenance, deploy manually and check live receipts and the API meter.
+
+## Repeat reviews and timeouts
+
+- 29. Use the persisted review evidence and pending routine reservations in LoopCycle to stagger base-only refreshes. Test restarts, concurrent changes and active batches.
+- 30. Keep timeout handling separate from confirmed findings in LoopReview. Exercise the worker's transaction rollback if it cannot persist a replacement for a failed CI batch.

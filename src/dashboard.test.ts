@@ -1890,6 +1890,8 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
   const snap = await (await send("/data")).json();
   expect(snap.summary[""]).toEqual({
     open: 3,
+    actionable: 0,
+    integrations: 0,
     unassigned: 1,
     integrated: 1,
     onHold: 1,
@@ -1897,6 +1899,8 @@ test("server-side batch and PR filtering, search, sorting, pagination, and detai
   });
   expect(snap.summary[repo]).toEqual({
     open: 3,
+    actionable: 0,
+    integrations: 0,
     unassigned: 1,
     integrated: 0,
     onHold: 1,
@@ -3978,6 +3982,163 @@ test("healthDetail validates feedback, routes #loop-settings to Límites, unifie
   expect(resumedBody.result).toBe("resume");
   expect(resumedBody.snapshot.quota.paused).toBeFalse();
   expect(resumedBody.snapshot.quota.limit).toBe(initial.quota.limit);
+});
+
+test("project counts span pages and project shortcuts discard the map search", async () => {
+  const base = sampleSnapshot().rows[0];
+  const rows = Array.from({ length: 14 }, (_, i) => ({
+    ...base,
+    repo: i < 12 ? repo : "spoty-stats",
+    num: i + 1,
+    batchId: undefined,
+    batch: undefined,
+    processing: { status: "blocked", reason: "Reintento automático pendiente." },
+  }));
+  const initial = sampleSnapshot({ rows, batches: [] });
+  expect(initial.rows).toHaveLength(10);
+  const h = createPanelHarness(initial);
+  const get = (id: string) => h.elements.get(id);
+  get("search").value = "missing";
+  await h.api.displayList();
+  expect(get("count").textContent).toBe("0 resultados");
+  const buttons = collectNodes(get("project-board"), (n) => n.dataset?.status === "blocked");
+  expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual([
+    "Bloqueados · 14",
+    repo + " · Bloqueados · 12",
+    "spoty-stats · Bloqueados · 2",
+  ]);
+  expect(get("actionable-pr").disabled).toBeTrue();
+  buttons[1].click();
+  expect(h.location.hash).toBe("prs");
+  h.location.hash = "#prs";
+  await h.window.onhashchange();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(get("repo").value).toBe(repo);
+  expect(get("search").value).toBe("");
+  expect(collectText(get("filter-chips"))).toContain("Procesamiento: Bloqueados");
+  expect(get("count").textContent).toBe("1–10 de 12 PRs");
+  expect(get("overview").hidden).toBeTrue();
+});
+
+test("bulk actions overlap queues while open worker integrations stay read-only", async () => {
+  const base = { ...sampleSnapshot().rows[0], batch: undefined, batchId: undefined };
+  const conflict = {
+    ...base,
+    conflict: true,
+    conflictFix: { result: "ready" },
+    processing: { status: "eligible", reason: "Admite revisión con conflictos." },
+  };
+  const rows = [
+    conflict,
+    { ...conflict, repo: "spoty-stats" },
+    { ...base, num: 102, processing: { status: "manual", reason: "Requiere inspección." } },
+    { ...base, num: 103, processing: { status: "blocked", reason: "Espera el CI." } },
+    { ...base, num: 201, integration: true, processing: { status: "active", reason: "En CI." } },
+    { ...base, num: 202, integration: true, state: "CLOSED" },
+  ];
+  const snapshot = sampleSnapshot({ rows, batches: [] });
+  expect(snapshot.summary[""].actionable).toBe(2);
+  expect(snapshot.summary[repo]).toMatchObject({ open: 4, integrations: 1, actionable: 1 });
+  expect(snapshot.processingCounts[repo]).toMatchObject({ manual: 1, blocked: 1, eligible: 1 });
+  for (const state of ["actionable", "integration"]) {
+    const h = createPanelHarness(snapshot, { search: "?repo=" + repo });
+    const get = (id: string) => h.elements.get(id);
+    const shortcut = get(state + "-pr");
+    expect(shortcut.hidden).toBeFalsy();
+    shortcut.click();
+    expect(h.location.hash).toBe("prs");
+    h.location.hash = "#prs";
+    await h.window.onhashchange();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(get("state").value).toBe(state);
+    expect(get("repo").value).toBe(repo);
+    expect(get("count").textContent).toBe("1–1 de 1 PR");
+    if (state === "integration") {
+      expect(collectText(get("list"))).toContain("Integración · Solo lectura");
+      expect(get("unblock").hidden).toBeTrue();
+    } else {
+      expect(get("unblock").lastElementChild.textContent).toBe(1);
+      expect(collectText(get("list"))).toContain("#101");
+    }
+  }
+});
+
+test("Resumen links off-page PC checks, Loop status, direct deployments and global limits", () => {
+  const sample = sampleSnapshot();
+  const at = Date.now();
+  const other = "spoty-stats";
+  const h = createPanelHarness({
+    ...sample,
+    currentBatches: [],
+    turnBatches: { "batch-1": sample._allBatches[0] },
+    turns: [{ repo, status: "pc", batchId: "batch-1", pcUntil: at + 120000 }],
+    loopRepos: [repo],
+    loopCapacity: {
+      active: 1,
+      limit: 5,
+      projects: { [repo]: { at, goals: 3, optimal: 1, blocked: 1, active: 1 } },
+    },
+    deployments: {
+      [other]: { branch: "develop", automatic: true, status: "done", staleSince: at },
+    },
+    releaseSettings: { [repo]: { nextAt: at + 300000 } },
+  });
+  const get = (id: string) => h.elements.get(id);
+  const board = get("project-board");
+  const text = collectText(board);
+  expect(text).toContain("Óptimos 1/3");
+  expect(text).toContain("1 bloqueado · 1 tarea en curso");
+  expect(text).toContain("CI en PC · no ocupa turno");
+  expect(text).toContain("PR #201 · hasta");
+  expect(text).toContain("Próxima · ");
+  expect(text).toContain("Sin actualizar");
+  expect(text).not.toContain("Desplegado");
+  expect(collectText(get("global-limits"))).toContain("Lotes0/2");
+  get("jump-map").click();
+  expect(h.document.activeElement).toBe(get("heading"));
+  collectNodes(board, (n) => n.className === "board-loops")[0].click();
+  expect(get("repo").value).toBe(repo);
+  expect(h.location.hash).toBe("loops");
+  collectNodes(board, (n) => n.className === "board-release")
+    .at(-1)
+    .click();
+  expect(get("repo").value).toBe(other);
+  expect(h.location.hash).toBe("releases");
+});
+
+test("project activity flags paused, missing, stale and failed snapshots before reporting progress", () => {
+  const at = Date.now();
+  for (const [progress, message] of [
+    [undefined, "Sin sincronizar"],
+    [{ at: at - 370000 }, "Sin actualizar"],
+    [{ at, failed: true }, "Error de Stitch"],
+    [{ at }, "En pausa"],
+  ] as const) {
+    const h = createPanelHarness(
+      sampleSnapshot({
+        loopRepos: [repo],
+        stopped: message === "En pausa" ? [repo] : [],
+        loopCapacity: {
+          active: 0,
+          limit: 5,
+          projects: { [repo]: progress && { ...progress, goals: 1, optimal: 1 } },
+        },
+        sync: [{ repo, state: "error", error: "GitHub no disponible" }],
+      }),
+    );
+    const board = h.elements.get("project-board");
+    const loops = collectNodes(board, (n) => n.className === "board-loops")[0];
+    expect(collectText(loops)).toContain(message);
+    expect(collectText(board)).not.toContain("Óptimos");
+    expect(collectText(board)).toContain(message === "En pausa" ? "Ver pausas" : "Error de GitHub");
+  }
+  const empty = createPanelHarness(
+    sampleSnapshot({ prRepos: [], repos: [], stamps: [], rows: [], batches: [] }),
+  );
+  expect(collectText(empty.elements.get("project-board"))).toContain(
+    "No hay proyectos habilitados",
+  );
+  expect(empty.elements.get("summary").hidden).toBeTrue();
 });
 
 test("global capacity survives map filters and links to the exact project queue", async () => {
@@ -18272,6 +18433,9 @@ test("showReleases attributes next scheduled project(s) and splits active retry 
   h.api.showReleases([repo, secondRepo, thirdRepo]);
   expect(nextRepoEl.hidden).toBeFalse();
   expect(nextRepoEl.textContent).toBe(repo);
+  const latest = findAll(h.elements.get("project-board"), (el) => el.className === "board-release");
+  expect(textOf(latest[0])).toContain("Reintento · ");
+  expect(textOf(latest[0])).not.toContain("Próxima · ");
 
   // 2. Active retryAt splits the footer: Reintento opens releaseDetail, settings icon opens editReleasePolicy.
   const cards = projectsEl.children;
