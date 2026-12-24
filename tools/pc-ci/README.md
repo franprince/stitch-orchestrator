@@ -26,6 +26,18 @@ Se admiten hasta 12 workflows con jobs de PR en `ubuntu-latest` o `ubuntu-24.04`
 
 Se verifica cada intento rechazado y cada anotación antes de aplicar una sola etiqueta por grupo. Un intento con error real no habilita la PC. El worker conserva el conjunto de jobs durante la espera y comprueba cada resultado en la nueva ejecución. Solo se omiten jobs de publicación que la base limita explícitamente a push. Si un prerrequisito no arrancó por facturación, sus dependientes también deben ejecutarse en el reintento. La baja o pausa de un proyecto lo quita de la cola. El servicio usa la sesión local de GitHub para las propuestas de configuración y nunca entrega esa sesión al invitado.
 
+## Checks después del merge
+
+El agente consulta la lista activa `fallback` de `bun src/pc-queue.ts managed`. Revisa una punta por ciclo, por turnos, aproximadamente cada 15 minutos por rama cuando la PC está libre. Admite `develop` y `main` de proyectos privados del propietario, incluidas las nuevas importaciones. Asaichi mantiene su verificador de releases. Solo entra el merge vigente de un PR del mismo repositorio integrado por el propietario, con dos padres que coincidan con base y punta. Los pushes directos, squash, forks y proyectos pausados quedan fuera.
+
+Si existen checks de push compatibles, la PC busca sus intentos originales en el commit integrado. Cuando el proyecto solo tiene la plantilla de PR de Stitch o verificaciones propias ya adaptadas, primero pide a GitHub una ejecución en una rama de verificación. El agente exige el inventario completo de jobs y comprueba cada rechazo por facturación antes de reservar un único respaldo. Una prueba fallida, una omisión, un runner ya asignado al job fallido o una anotación dudosa impiden el respaldo.
+
+Las ramas `stitch-pc/post-RAMA-SHA` y su variante con sufijo de intento contienen solo cambios de CI sobre el merge. Los jobs hacen checkout del SHA original con permisos de lectura. Se admiten los comandos de la plantilla conocida y workflows de Ubuntu con checkout fijado, pasos de prueba, acciones de configuración compatibles y matrices estáticas. Se excluyen los flujos que requieren secretos, escritura, publicación, entornos, eventos encadenados o condiciones ambiguas. El agente respeta las ramas de despliegue y no envía webhooks.
+
+El resultado aparece en GitHub en el commit integrado como **Stitch post-merge / RAMA** con enlace a Actions. Solo se informa éxito después de comprobar de nuevo la punta, la membresía, los intentos, los runners y los pasos. Si GitHub ya verificó directamente el push no se agrega otro estado. Los rechazos originales se conservan. Para diagnosticar, revisá `journalctl --user -u stitch-ci.service`, Actions y las reservas en `~/.local/share/stitch-ci/postmerge/PROYECTO/RAMA-SHA/`. Una respuesta ambigua bloquea escrituras duplicadas. Verificá las referencias antes de intervenir.
+
+Para actualizar, instalá `postmerge.py` junto a `agent.py` con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
+
 ## Releases de Asaichi Coffee
 
 Para `asaichi-coffee` habilitado en `RELEASE_REPOS`, el worker puede ofrecer a la PC el último candidato verificado de `release/*` a `main`. La PC comprueba la rama, el PR abierto, los tres commits y el workflow de la punta contra el de `develop`. Antes de agregar la etiqueta comprueba la anotación de facturación de cada job fallido. Una respuesta perdida conserva la reserva por ejecución e intento.
@@ -59,7 +71,7 @@ curl -fLO https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-am
 curl -fLo runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-linux-x64-2.339.1.tar.gz
 "$scripts/prepare.sh"
 "$scripts/smoke.sh"
-install -m 600 "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
+install -m 600 "$scripts/postmerge.py" "$scripts/production.py" "$scripts/native.py" "$scripts/enroll.py" "$scripts/stitch-ci.yml" .
 install -m 700 "$scripts/agent.py" "$scripts/vm.sh" .
 install -m 644 "$scripts/stitch-ci.service" ~/.config/systemd/user/
 printf 'STITCH_SSH=%s\n' 'usuario@servidor' >host.env
