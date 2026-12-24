@@ -4009,45 +4009,28 @@ function releaseDetail(x) {
     const isLatest = isLatestRelease(x, latest);
     const closeBtn = Object.assign(el("button", "btn", "Cerrar"), { type: "button" });
     closeBtn.onclick = () => $("detail").close();
-    if (!latest) {
+    if (!latest || !isLatest) {
+      const actions = [closeBtn];
+      if (latest) {
+        const latestBtn = Object.assign(el("button", "btn primary", "Ver última release"), {
+          type: "button",
+        });
+        latestBtn.onclick = () => releaseDetail(latest);
+        actions.push(latestBtn);
+      }
       content.push(
         div(
           "modal-footer",
-          div("dialog-actions flex", closeBtn),
-          el(
-            "p",
-            "footer-hint",
-            "No se puede confirmar si esta release es la última del proyecto. Actualizá el panel para reintentar.",
-          ),
-        ),
-      );
-    } else if (!isLatest) {
-      const latestBtn = Object.assign(el("button", "btn primary", "Ver última release"), {
-        type: "button",
-      });
-      latestBtn.onclick = () => releaseDetail(latest);
-      content.push(
-        div(
-          "modal-footer",
-          div("dialog-actions flex", closeBtn, latestBtn),
-          el(
-            "p",
-            "footer-hint",
-            "Ya existe una release posterior (" +
-              latest.version +
-              " · " +
-              releaseState(latest.state, latest.reason)[0] +
-              ").",
-          ),
+          div("dialog-actions flex", ...actions),
+          el("p", "footer-hint", releaseRetryBlockReason(x, latest)),
         ),
       );
     } else {
       const publishEnabled = data.publish.includes(x.repo);
       const paused = stopped(x.repo);
-      const busy =
-        latest &&
-        ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
-      const disabled = !publishEnabled || paused || !!busy;
+      const busy = isReleaseBusy(latest);
+      const disabled = !publishEnabled || paused || busy;
+      const retryCopy = releaseRetryCopy(x, x.repo);
       const title = !publishEnabled
         ? "Releases no habilitadas"
         : paused
@@ -4060,19 +4043,12 @@ function releaseDetail(x) {
         : paused
           ? "El proyecto está en pausa. Reanudalo para reintentar la release."
           : busy
-            ? "Ya hay una release en curso para " + x.repo + "."
-            : x.merge
-              ? productionRetryHelp(x.repo)
-              : x.onlyPR
-                ? "Actualiza el PR y comprueba el CI sin publicar."
-                : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.";
-      const retryBtn = Object.assign(
-        el("button", "btn primary", x.merge ? "Verificar producción…" : "Reintentar release…"),
-        {
-          type: "button",
-          disabled,
-        },
-      );
+            ? releaseBusyMessage(x.repo, true)
+            : retryCopy.help;
+      const retryBtn = Object.assign(el("button", "btn primary", retryCopy.actionLabel + "…"), {
+        type: "button",
+        disabled,
+      });
       if (title) retryBtn.title = title;
       retryBtn.onclick = () => {
         detailReturnFocus = null;
@@ -4281,16 +4257,26 @@ function restoreReleaseTarget(requested) {
   $("target").value = requested;
   confirmRepo();
 }
+const ACTIVE_RELEASE_STATES = ["queued", "checking", "merging", "creating", "monitoring"];
+function latestReleaseFor(repo) {
+  return data.releases?.find((r) => r.repo === repo) || null;
+}
+function isReleaseBusy(release) {
+  return Boolean(release && ACTIVE_RELEASE_STATES.includes(release.state));
+}
+function releaseBusyMessage(repo, withPeriod = true) {
+  return "Ya hay una release en curso para " + repo + (withPeriod ? "." : "");
+}
 function confirmRepo() {
   const repo = $("target").value;
-  const latest = data.releases?.find((x) => x.repo === repo) || null;
-  const busy =
-    latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state);
+  const latest = latestReleaseFor(repo);
+  const busy = isReleaseBusy(latest);
   $("confirmRepo").value = repo;
-  $("warning").textContent =
-    (busy ? "Ya hay una release en curso para " : "Publicar en producción · ") + repo;
-  $("submit").disabled = !!busy || !repo;
-  if (typeof syncReleaseModal === "function") syncReleaseModal(repo, !!busy, latest);
+  $("warning").textContent = busy
+    ? releaseBusyMessage(repo, false)
+    : "Publicar en producción · " + repo;
+  $("submit").disabled = busy || !repo;
+  if (typeof syncReleaseModal === "function") syncReleaseModal(repo, busy, latest);
 }
 const stopped = (repo) => data.stopped?.includes("*") || data.stopped?.includes(repo);
 function onboardingInfo(entry) {
@@ -5650,9 +5636,6 @@ function syncReleaseRetryInput() {
     releaseRetryInput.remove?.();
   }
 }
-function latestReleaseFor(repo) {
-  return data.releases?.find((r) => r.repo === repo) || null;
-}
 function isLatestRelease(release, latest = latestReleaseFor(release?.repo)) {
   return Boolean(
     release && latest && latest.version === release.version && latest.start === release.start,
@@ -5662,6 +5645,16 @@ function productionRetryHelp(repo) {
   return repo === "asaichi-coffee"
     ? "Solo comprueba el commit publicado. Si GitHub bloquea los jobs por facturación, la PC verifica los cuatro checks y prueba la tienda."
     : "Solo comprueba la publicación del commit integrado.";
+}
+function releaseRetryCopy(release, repo = release?.repo) {
+  return {
+    help: release?.merge
+      ? productionRetryHelp(repo)
+      : release?.onlyPR
+        ? "Actualiza el PR y comprueba el CI sin publicar."
+        : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.",
+    actionLabel: release?.merge ? "Verificar producción" : "Reintentar release",
+  };
 }
 function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) {
   if (!retry) return "";
@@ -5709,6 +5702,7 @@ function syncReleaseModal(repo, busy, latest = latestReleaseFor(repo)) {
   if (releaseRetry && repo && repo !== releaseRetry.repo) setReleaseRetry(null);
   const activeRetry = releaseRetry?.repo === repo ? releaseRetry : null;
   const blockReason = activeRetry ? releaseRetryBlockReason(activeRetry, latest) : "";
+  const retryCopy = activeRetry ? releaseRetryCopy(activeRetry, repo) : null;
   if (releaseTitleEl) {
     releaseTitleEl.textContent = activeRetry
       ? activeRetry.merge
@@ -5719,21 +5713,9 @@ function syncReleaseModal(repo, busy, latest = latestReleaseFor(repo)) {
       : defaultReleaseTitle;
   }
   if (releaseLeadEl) {
-    releaseLeadEl.textContent = activeRetry
-      ? activeRetry.merge
-        ? productionRetryHelp(repo)
-        : activeRetry.onlyPR
-          ? "Actualiza el PR y comprueba el CI sin publicar."
-          : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar."
-      : defaultReleaseLead;
+    releaseLeadEl.textContent = retryCopy ? retryCopy.help : defaultReleaseLead;
   }
-  setReleaseSubmitLabel(
-    activeRetry
-      ? activeRetry.merge
-        ? "Verificar producción"
-        : "Reintentar release"
-      : defaultReleaseSubmit,
-  );
+  setReleaseSubmitLabel(retryCopy ? retryCopy.actionLabel : defaultReleaseSubmit);
   if (activeRetry && blockReason) {
     $("warning").textContent = blockReason;
     $("submit").disabled = true;
@@ -5750,13 +5732,11 @@ function validateReleaseRetryBeforeSubmit() {
   const repo = $("target")?.value || "";
   if (repo !== releaseRetry.repo) return true;
   const latest = latestReleaseFor(repo);
-  const busy = Boolean(
-    latest && ["queued", "checking", "merging", "creating", "monitoring"].includes(latest.state),
-  );
+  const busy = isReleaseBusy(latest);
   const blockReason = releaseRetryBlockReason(releaseRetry, latest);
   if (!busy && !blockReason) return true;
   confirmRepo();
-  const message = blockReason || "Ya hay una release en curso para " + repo + ".";
+  const message = blockReason || releaseBusyMessage(repo, true);
   if (releaseMutation) {
     releaseMutation.setStale(message);
   } else if ($("warning")) {
