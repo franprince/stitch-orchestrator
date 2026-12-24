@@ -3,6 +3,7 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { inspectSource, writablePR } from "./candidate";
+import { claimDependency } from "./dependency-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, loopPullAPI } from "./github";
 import { ownRepo } from "./loop-api";
@@ -112,7 +113,7 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
       const row = db
         .query<{ result: string }, [string]>(`
       SELECT result FROM loop_effects WHERE id=? AND state='sent'
-      AND kind IN ('routine-review','routine-scope') AND result IS NOT NULL`)
+      AND kind IN ('routine-review','routine-scope','dependency-review','dependency-diagnosis') AND result IS NOT NULL`)
         .get(id);
       if (!row) return false;
       const task = JSON.parse(row.result);
@@ -123,8 +124,11 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
           vote = routineVote(
             review,
             task.paths,
-            task.purpose === "review" && !!task.context && !!task.proof,
+            (task.purpose === "dependency-ci" && task.canClose === true) ||
+              task.purpose === "dependabot" ||
+              (task.purpose === "review" && !!task.context && !!task.proof),
           );
+          if (task.purpose === "dependency-ci" && vote.verdict === "approve") vote = undefined;
         } catch {
           // A bad reply cannot release the reservation or replace a valid vote.
         }
@@ -155,7 +159,11 @@ if (import.meta.main) {
           throw Error("Unsupported project");
         return loopPullAPI(repo, pr, sha);
       });
-      console.log(JSON.stringify(job));
+      console.log(
+        JSON.stringify(
+          job ?? (await claimDependency(db, (process.env.ENABLED_REPOS ?? "").split(","))),
+        ),
+      );
     } else if (cmd === "complete")
       console.log(completeCodex(db, JSON.parse(await Bun.stdin.text())));
     else process.exitCode = 1;
