@@ -4,6 +4,7 @@ import { type DependencyFile, failureKey } from "./dependency-diagnosis";
 import { type Dependency, diagnosisFor, subject } from "./dependency-review";
 import type { API } from "./github";
 import { fingerprint, type LoopEffects } from "./loop-effects";
+import { managedWorkflow } from "./managed-ci";
 import { singlePRWorkflow } from "./onboard";
 import { prepareLabel, requestCI } from "./original-pr";
 
@@ -50,7 +51,7 @@ export function retryFloor(effects: LoopEffects, x: Dependency) {
 }
 
 async function supportsLabel(api: API, x: Dependency, jobs: FailedJob[]) {
-  if (Object.hasOwn(workflows, x.repo))
+  if (Object.hasOwn(workflows, x.repo) && !jobs.every((j) => j.workflow === managedWorkflow))
     return (
       jobs.every((j) => j.workflow === ".github/workflows/" + workflows[x.repo]) &&
       (await singlePRWorkflow(api, x.repo, x.base)) === "direct"

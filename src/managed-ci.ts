@@ -1,0 +1,64 @@
+import type { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import type { API } from "./github";
+import type { PCRequest } from "./pc-ci";
+
+export const managedWorkflow = ".github/workflows/stitch-ci.yml";
+export const managedJobs = ["Stitch verify"];
+// Pin the reviewed file distributed with the dispatcher. A matching name
+// alone is insufficient to admit a new project or a self-hosted execution.
+const managedHashes = new Set([
+  "319b9e38ceb72d83d2ddf37ccd26eabe5ce76e17ce9294a09b03d506b7e0b0a0",
+  // Bookmark #98 uses single quotes on the three version strings.
+  "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
+]);
+export async function trustedCI(api: API, base: string, head: string) {
+  const path = "contents/" + managedWorkflow + "?ref=";
+  const source = await api(path + base);
+  if (
+    source?.type !== "file" ||
+    source.encoding !== "base64" ||
+    !source.content ||
+    !source.sha ||
+    !managedHashes.has(
+      createHash("sha256").update(Buffer.from(source.content, "base64")).digest("hex"),
+    )
+  )
+    return false;
+  const candidate = await api(path + head);
+  return candidate?.type === "file" && candidate.sha === source.sha;
+}
+
+export function loopFallback(
+  db: Database,
+  repo: string,
+  pr: number,
+  branch: string,
+  head: string,
+  base: string,
+) {
+  db.run(
+    "CREATE TABLE IF NOT EXISTS loop_pc(repo TEXT,pr INTEGER,branch TEXT,head TEXT,base TEXT,pc TEXT,updated INTEGER,PRIMARY KEY(repo,pr))",
+  );
+  const row = db
+    .query<{ pc: string }, [string, number, string, string, string]>(
+      "SELECT pc FROM loop_pc WHERE repo=? AND pr=? AND branch=? AND head=? AND base=?",
+    )
+    .get(repo, pr, branch, head, base);
+  return {
+    previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
+    save: (pc?: PCRequest) => {
+      if (!pc) db.run("DELETE FROM loop_pc WHERE repo=? AND pr=?", [repo, pr]);
+      else
+        db.run("INSERT OR REPLACE INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
+          repo,
+          pr,
+          branch,
+          head,
+          base,
+          JSON.stringify(pc),
+          Date.now(),
+        ]);
+    },
+  };
+}
