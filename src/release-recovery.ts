@@ -43,7 +43,7 @@ export type Release = {
 export const releaseBranch = (x: Release) => "release/" + (x.sourceVersion ?? x.version);
 export const digest = (text: string) => createHash("sha256").update(text).digest("hex");
 export const validSha = (sha: unknown): sha is string => typeof sha === "string" && oid.test(sha);
-export function samePull(x: Release, p: any) {
+function samePull(x: Release, p: any) {
   const repo = fullName(x.repo);
   return (
     p?.number === x.pr &&
