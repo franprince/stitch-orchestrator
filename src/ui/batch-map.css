@@ -24,6 +24,9 @@
 .batch-map.paused {
   --thread: var(--orange);
 }
+.batch-map.done {
+  --thread: var(--green);
+}
 .batch-map.past {
   --thread: #b2b4c9;
 }
@@ -131,6 +134,9 @@
 .map-nodes {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.map-nodes.repair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .map-node {
   display: grid;
@@ -293,6 +299,9 @@
   }
   .map-track .mobile-join {
     width: 16.667%;
+  }
+  .map-track:has(.map-nodes.repair) .mobile-join {
+    width: 25%;
   }
   .map-node {
     grid-template-rows: 46px 31px minmax(24px, auto);
