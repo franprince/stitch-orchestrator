@@ -123,6 +123,7 @@ export type Batch = {
   head?: string;
   pendingBase?: string;
   resumedReview?: boolean;
+  workflowResumedAt?: number;
   direct?: OriginalPR;
   pc?: PCRequest;
   previousPC?: PreviousPC;
@@ -283,6 +284,7 @@ function parseBatches(rows: BatchRow[]): Batch[] {
   return rows.map((row) => parseBatch(row));
 }
 const branch = (b: Batch) => "claude/stitch-" + b.id;
+const workflowHold = "Revisar la configuración de CI para stitch-ci.";
 function resultCheck(
   b: Batch,
   c: any,
@@ -593,6 +595,9 @@ export class Worker {
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS pr_retirements(
+        repo TEXT,pr INTEGER,head TEXT,requested INTEGER,PRIMARY KEY(repo,pr,head)
+      );
       CREATE TABLE IF NOT EXISTS pr_eligibility(repo TEXT, num INTEGER, sha TEXT, data TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(repo, num, sha));
       CREATE INDEX IF NOT EXISTS idx_pr_eligibility_updated
         ON pr_eligibility(updated);
@@ -2804,7 +2809,7 @@ export class Worker {
   private async useOriginal(b: Batch, api: API, result: any) {
     const prepared = await prepareOriginal(api, b, result);
     if (prepared === "waiting" || (typeof prepared === "object" && "waitingForBase" in prepared)) {
-      if (this.controls.elapsed(b.repo, b.started) > 7200000)
+      if (this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) > 7200000)
         return this.save(b, "hold", "No se pudo verificar el merge de GitHub.");
       if (prepared !== "waiting") b.pendingBase = prepared.waitingForBase;
       this.save(b, "awaiting", "Esperando que GitHub actualice el merge de prueba.");
@@ -3044,8 +3049,7 @@ export class Worker {
             code: "candidate_changed",
           });
         const workflow = await singlePRWorkflow(api, b.repo, b.base_sha);
-        if (workflow === "invalid")
-          return this.save(b, "hold", "Revisar la configuración de CI para stitch-ci.");
+        if (workflow === "invalid") return this.save(b, "hold", workflowHold);
         if (workflow === "direct") return this.useOriginal(b, api, c);
       }
       const pr =
@@ -3110,7 +3114,7 @@ export class Worker {
       p.base.sha !== b.base_sha &&
       originalSource(b, p, b.head!) &&
       (await api("branches/develop")).commit.sha === b.base_sha &&
-      this.controls.elapsed(b.repo, b.started) <= 7200000
+      this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) <= 7200000
     )
       return;
     const inputs = await this.inputs(b, api, true, undefined, b.direct ? p : undefined);
@@ -3122,7 +3126,7 @@ export class Worker {
     if (
       b.state !== "retryQueued" &&
       b.state !== "waiting" &&
-      this.controls.elapsed(b.repo, b.started) > 7200000
+      this.controls.elapsed(b.repo, b.workflowResumedAt ?? b.started) > 7200000
     )
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     let verdict: ReturnType<typeof status> | "blocked" | undefined;
@@ -3178,7 +3182,9 @@ export class Worker {
     if (
       p.base.repo?.private === true &&
       !this.needsFix(b, inputs.failures) &&
-      (verdict === "failed" || (!verdict && b.repo === "nihongo-renshuu"))
+      (verdict === "failed" ||
+        (!verdict && b.repo === "nihongo-renshuu") ||
+        (verdict === "waiting" && b.pc && b.message !== pcWait))
     ) {
       const run = await latestRun(
         {
@@ -3190,6 +3196,25 @@ export class Worker {
         },
         api,
       );
+      // Actions can switch from a failed hosted run to its queued retry
+      // between the two reads. Never send that race to a code repair.
+      if (pcTarget(b, p, run) && run.status !== "completed") {
+        if (
+          b.pc &&
+          run.id > b.pc.run &&
+          run.run_attempt === 1 &&
+          run.actor?.login === name(b.repo).split("/")[0] &&
+          run.head_repository?.full_name === name(b.repo) &&
+          run.head_repository.private === true &&
+          p.labels?.some((l: { name: string }) => l.name === "stitch-ci-pc") &&
+          !p.auto_merge &&
+          !p.labels.some(rejectionLabel)
+        ) {
+          if (await this.holdIfChangesRequested(b, api, b.pr!)) return;
+          if (b.message !== pcWait) return this.save(b, "hold", pcWait);
+        }
+        if (verdict === "failed") return;
+      }
       if (pcTarget(b, p, run) && run.conclusion === "failure") {
         if (b.pc && b.pc.run === run.id && b.pc.attempt === run.run_attempt) {
           if (b.message !== pcWait) return this.save(b, "hold", pcWait);
@@ -3625,7 +3650,7 @@ export class Worker {
       }
       return (
         ["waiting", "hold"].includes(b.state) &&
-        b.message === "Inputs changed" &&
+        (b.message === "Inputs changed" || b.message === workflowHold) &&
         b.reviewVerdict === "ok" &&
         !!b.session &&
         !!b.head &&
@@ -3646,7 +3671,7 @@ export class Worker {
       const { repo, items } = b;
       if (
         this.controls.stopped(repo) ||
-        this.controls.elapsed(repo, b.started) >= 7200000 ||
+        (b.message !== workflowHold && this.controls.elapsed(repo, b.started) >= 7200000) ||
         hasNewerBatch(b) ||
         !this.hasSlot(repo)
       )
@@ -3654,8 +3679,23 @@ export class Worker {
       const api = this.client(repo);
       const item = items[0];
       try {
+        if (b.message === workflowHold && this.projectCIWait(repo)) continue;
         if (!bases.has(repo)) bases.set(repo, (await api("branches/develop")).commit.sha);
-        if (bases.get(repo) !== b.base_sha) continue;
+        const base = bases.get(repo)!;
+        if (base !== b.base_sha) {
+          // A workflow hold may outlive its reviewed base. Let normal
+          // stale-approval recovery claim one review on the new base.
+          if (
+            b.message === workflowHold &&
+            oid.test(base) &&
+            (await singlePRWorkflow(api, repo, base)) === "direct" &&
+            !this.controls.stopped(repo) &&
+            !this.hasNewerBatchForPRs(b) &&
+            JSON.stringify(this.findById(b.id)) === JSON.stringify(b)
+          )
+            this.save(b, "hold", "Inputs changed", { code: "inputs_changed" });
+          continue;
+        }
         const p = await api("pulls/" + item.pr);
         if (b.direct) {
           if (
@@ -3665,7 +3705,7 @@ export class Worker {
             (await mergeTree(api, p, b.base_sha)) !== b.direct.tree
           )
             continue;
-        } else if (!originalSource(b, p, item.head_sha)) continue;
+        } else if (!originalSource(b, p, item.head_sha) || this.projectCIWait(repo)) continue;
         const refs = await api("git/matching-refs/heads/" + branch(b));
         if (
           !refs.some(
@@ -3683,6 +3723,7 @@ export class Worker {
           JSON.stringify(this.findById(b.id)) !== JSON.stringify(b)
         )
           continue;
+        if (b.message === workflowHold) b.workflowResumedAt = Date.now();
         b.resumedReview = true;
         delete b.recovery;
         delete b.recoveryChecked;
@@ -3718,9 +3759,7 @@ export class Worker {
     await this.resumeReviewed(enabled);
     await this.reconcileHolds(enabled);
     const waitingCandidates = this.findWaiting(enabled).filter(
-      (b) =>
-        recheckExisting(b) &&
-        Date.now() - (b.recoveryChecked ?? 0) >= (b.message === pcWait ? 1 : 5) * 60000,
+      (b) => recheckExisting(b) && Date.now() - (b.recoveryChecked ?? 0) >= (b.pc ? 1 : 5) * 60000,
     );
     let waiting: Batch[] = [];
     if (waitingCandidates.length) {

@@ -1,5 +1,14 @@
-import { checks, matchesRunPR, prRunsPath, runJobsPath, workflows } from "./ci-config";
-import { type API, GitHubError, type LoopPullAPI } from "./github";
+import {
+  checks,
+  matchesRunPR,
+  prRunsPath,
+  runJobsPath,
+  unrelatedWorkflow,
+  workflows,
+} from "./ci-config";
+import { dependencyCI } from "./dependency-ci";
+import { GitHubError, type LoopPullAPI } from "./github";
+import { type loopFallback, managedWorkflow } from "./managed-ci";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
@@ -14,34 +23,6 @@ const restricted = (permission: string) => (error: unknown) => {
   return undefined;
 };
 
-// A release or scheduled job need not run on a PR. Exempt a missing
-// workflow only when its definition at the reviewed base proves that.
-async function unrelatedWorkflow(api: API, path: string, base: string) {
-  if (!/^\.github\/workflows\/[\w.-]+\.ya?ml$/.test(path)) return false;
-  const file = await api("contents/" + path + "?ref=" + base);
-  if (file?.encoding !== "base64" || !file.content || file.content.length > 256000) return false;
-  const config: unknown = Bun.YAML.parse(Buffer.from(file.content, "base64").toString());
-  if (!config || typeof config !== "object" || !("on" in config)) return false;
-  const trigger = config.on;
-  const events =
-    typeof trigger === "string"
-      ? [trigger]
-      : Array.isArray(trigger)
-        ? trigger
-        : trigger && typeof trigger === "object"
-          ? Object.keys(trigger)
-          : [];
-  const unrelated = new Set([
-    "push",
-    "workflow_dispatch",
-    "workflow_call",
-    "schedule",
-    "release",
-    "repository_dispatch",
-  ]);
-  return !!events.length && events.every((event) => unrelated.has(event));
-}
-
 // Imports do not necessarily have a declared workflow. A missing run is
 // never proof of absent CI. Require complete lists and a clean GitHub gate.
 export async function loopCI(
@@ -51,6 +32,7 @@ export async function loopCI(
   head: string,
   base: string,
   branch: string,
+  fallback?: ReturnType<typeof loopFallback>,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "blocked";
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
@@ -66,6 +48,19 @@ export async function loopCI(
     runs.total_count !== runs.workflow_runs.length
   )
     return "blocked";
+  // Imported Loop PRs use the same deployment-independent, pinned workflow.
+  // Keep other projects on their own checks and require a clean rollup too.
+  if (
+    fallback &&
+    branch.startsWith("stitch/") &&
+    catalog.workflows.some((flow: { path: string }) => flow.path === managedWorkflow)
+  ) {
+    const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
+    fallback.save(gate.state === "waiting" ? gate.pc : undefined);
+    if (gate.state === "failed") return "failed";
+    if (gate.state !== "passed") return "blocked";
+    return (await api.confirmGreen?.(base, branch)) ? "passed" : "blocked";
+  }
   // A fine-grained token can read the PR rollup but lack one or both
   // REST scopes. Never contradict available evidence or infer a pass.
   if (checksForHead === denied || statuses === denied) {

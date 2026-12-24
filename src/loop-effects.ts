@@ -81,14 +81,14 @@ export class LoopEffects {
         [string, string, number]
       >(
         `WITH recent AS (
-        SELECT repo,kind='routine-review' AND subject!=?2 AND
+        SELECT repo,kind IN ('routine-review','routine-dependency') AND subject!=?2 AND
           e.rowid=(SELECT rowid FROM loop_effects
             WHERE repo=e.repo AND kind=e.kind AND subject=e.subject
             ORDER BY created DESC,rowid DESC LIMIT 1)
           AND (state='unknown' OR
           (json_extract(result,'$.vote') IS NULL AND json_extract(result,'$.empty') IS NULL)) running
         FROM loop_effects e
-        WHERE kind IN ('routine-review','routine-scope','routine-opinion','routine-selection')
+        WHERE kind IN ('routine-review','routine-scope','routine-opinion','routine-selection','routine-dependency')
           AND state IN ('sent','unknown') AND created>?3
           AND json_extract(result,'$.provider') IS NOT 'codex'
       ) SELECT count(*) total,count(*) FILTER (WHERE repo=?1) local,
@@ -155,10 +155,18 @@ export class LoopEffects {
         id,
       ]);
     const claimed =
-      kind === "routine-review" || kind === "routine-selection" || kind === "routine-scope"
+      kind === "routine-review" ||
+      kind === "routine-dependency" ||
+      kind === "routine-selection" ||
+      kind === "routine-scope"
         ? this.db
             .transaction(() => {
-              const wait = this.routineDelay(repo, subject, now, kind !== "routine-review");
+              const wait = this.routineDelay(
+                repo,
+                subject,
+                now,
+                kind !== "routine-review" && kind !== "routine-dependency",
+              );
               if (!wait) return claim();
               if (!wait.limited || !codexOffer) return wait;
               if (claim().changes) offer(true);
