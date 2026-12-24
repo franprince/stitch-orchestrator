@@ -474,4 +474,76 @@ describe("bounded concurrent repository sync", () => {
       connB.db.close();
     }
   });
+
+  test("commits a newer sync even when the system clock steps backward", async () => {
+    const q = new Queue();
+    const target = allRepos[0];
+    let clock = 1_800_000_010_000;
+    let call = 0;
+
+    const syncer = createSyncer(q, {
+      now: () => clock,
+      client: () => async () => {
+        call++;
+        return [makePull(target, call, call === 1 ? "1" : "2")];
+      },
+    });
+
+    const first = await syncer.sync(target);
+    expect(first.committed).toBe(true);
+    expect(q.list().find((j) => j.repo === target)?.sha).toBe("1".repeat(40));
+
+    // Clock steps backward before the second sync starts.
+    clock = 1_800_000_005_000;
+    const second = await syncer.sync(target);
+    expect(second.committed).toBe(true);
+    expect(q.list().find((j) => j.repo === target)?.sha).toBe("2".repeat(40));
+    expect(q.fresh([target], 60_000, clock)).toBe(true);
+  });
+
+  test("rejects a sync started before an unsequenced replace write", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "stitch-sync-unseq-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "queue.sqlite");
+
+    const connA = new Queue(dbPath);
+    const connB = new Queue(dbPath);
+    try {
+      const target = allRepos[0];
+      const staleGate = deferred<Pull[]>();
+      const futureClock = Date.now() + 10_000;
+      let calls = 0;
+
+      const syncerA = createSyncer(connA, {
+        now: () => futureClock,
+        client: () => async () => {
+          calls++;
+          return calls === 1 ? staleGate.promise : [makePull(target, 21, "c")];
+        },
+      });
+
+      // Start a sync read before an unsequenced direct Queue.replace() write commits.
+      const staleSync = syncerA.sync(target);
+      await Bun.sleep(1);
+
+      expect(connB.replace(target, [makePull(target, 20, "b")])).toBe(true);
+      expect(connA.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+
+      // The earlier read finishes afterward and must NOT overwrite the unsequenced write.
+      staleGate.resolve([makePull(target, 20, "a")]);
+      const staleResult = await staleSync;
+      expect(staleResult.committed).toBe(false);
+      expect(connA.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+      expect(connB.list().find((j) => j.repo === target)?.sha).toBe("b".repeat(40));
+
+      // A subsequent sync started after the unsequenced write still commits normally.
+      const nextResult = await syncerA.sync(target);
+      expect(nextResult.committed).toBe(true);
+      expect(connA.list().find((j) => j.repo === target)?.sha).toBe("c".repeat(40));
+      expect(connB.list().find((j) => j.repo === target)?.sha).toBe("c".repeat(40));
+    } finally {
+      connA.db.close();
+      connB.db.close();
+    }
+  });
 });
