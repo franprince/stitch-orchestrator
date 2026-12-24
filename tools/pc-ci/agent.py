@@ -1,5 +1,6 @@
 """Host-side dispatcher. No checkout, shell commands from PRs, or credentials in the guest."""
 import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -10,18 +11,45 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
+from enroll import OWNER, SETUP, TEMPLATE, VERIFY, WORKFLOW, reconcile
+
 HOME = pathlib.Path(__file__).resolve().parent
 LABEL = "stitch-ci-pc"
-OWNER = "franprince"
 REPOS = {OWNER + "/" + repo for repo in (
     "asaichi-coffee", "nihongo-renshuu", "spoty-stats", "video-downloader-plugin"
 )}
+MANAGED = set()
 BILLING = ("The job was not started because recent account payments have failed "
            "or your spending limit needs to be increased.")
 STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
 
 
 def target_base(q):
+    if q["repo"] in MANAGED:
+        if (sum(key in q for key in ("setup", "dependabot", "loop")) != 1
+                or q.get("workflow") != WORKFLOW or q["jobs"] != VERIFY or "releaseDevelop" in q
+                or not all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base"))
+                or ".." in q["branch"]):
+            return None
+        if q.get("setup") is True and q["branch"] == SETUP and "dependabot" not in q:
+            return "develop"
+        if q.get("dependabot") is True and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"]):
+            return "develop"
+        if q.get("loop") is True and re.fullmatch(r"stitch/[a-zA-Z0-9_./+-]+", q["branch"]):
+            return "develop"
+        return None
+    if "setup" in q or "loop" in q:
+        return None
+    if "dependabot" in q:
+        if (q["dependabot"] is True and "releaseDevelop" not in q
+                and q["repo"] == OWNER + "/asaichi-coffee"
+                and q["workflow"] == ".github/workflows/checks.yml"
+                and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
+                and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"])
+                and ".." not in q["branch"]
+                and all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base"))):
+            return "develop"
+        return None
     if "releaseDevelop" not in q:
         return "develop"
     if (q["repo"] == OWNER + "/asaichi-coffee"
@@ -46,24 +74,48 @@ def trusted_release(q, get):
             base64.b64decode(source["content"]))
 
 
-def queue():
+def trusted_dependency(q, get):
+    path = "/contents/" + q["workflow"] + "?ref="
+    source = get(path + q["base"])
+    candidate = get(path + q["head"])
+    return (source["sha"] == candidate["sha"]
+            and b"github.event.pull_request.user.id == 49699333" in
+            base64.b64decode(source["content"]))
+
+
+def queue(managed=False):
     host = os.environ["STITCH_SSH"]
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
               'sudo -n docker exec "$id" bun src/pc-queue.ts')
+    if managed:
+        remote += " managed"
     return json.loads(subprocess.check_output(
         ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
          "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=25))
 
 
+def projects():
+    result = queue(managed=True)
+    if not isinstance(result, dict):
+        return set()
+    return {name for name in result.get("projects", [])
+            if isinstance(name, str) and re.fullmatch("franprince/[a-z0-9][a-z0-9-]{0,99}", name)
+            and name not in REPOS and name != OWNER + "/stitch-orchestrator"}
+
+
+def member(repo):
+    return repo in MANAGED and repo in projects()
+
+
 def api(repo, path="", data=None, method="GET"):
-    if repo not in REPOS:
+    if repo not in REPOS and repo not in MANAGED:
         raise ValueError("Outside configured projects")
     args = ["gh", "api", "--hostname", "github.com", "-X", method, "repos/" + repo + path]
     if data is not None:
         args.extend(["--input", "-"])
     result = subprocess.run(args, input=json.dumps(data).encode() if data else None,
-                            capture_output=True, timeout=35)
+                            capture_output=True, timeout=35, check=False)
     if result.returncode:
         # Never log response bodies or the encoded runner config.
         raise RuntimeError("GitHub request failed: " + method + " " + path.split("?")[0])
@@ -81,6 +133,16 @@ def same_run(q, run):
 
 
 def current(q, pr):
+    if q.get("setup") and pr["user"]["login"] != OWNER:
+        return False
+    if q["repo"] in MANAGED and (pr.get("requested_reviewers") or pr.get("requested_teams")
+            or any(label["name"].lower() in ("hold","blocked","do-not-merge","do not merge","wip","ignore","invalid") for label in pr["labels"])):
+        return False
+    if q.get("dependabot"):
+        user = pr.get("user", {})
+        if (user.get("login") != "dependabot[bot]" or user.get("id") != 49699333
+                or user.get("type") != "Bot" or pr.get("requested_reviewers") or pr.get("requested_teams")):
+            return False
     return (pr["number"] == q["pr"] and pr["state"] == "open" and not pr["draft"]
             and not pr["merged"] and not pr["auto_merge"]
             and pr["base"]["sha"] == q["base"] and pr["base"]["ref"] == target_base(q)
@@ -117,13 +179,13 @@ def rejected(q, run, jobs, get):
 def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
-    if not base or (base == "develop" and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
+    if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
         return
-    if repo not in REPOS or get("")["private"] is not True:
+    if (repo not in REPOS and repo not in MANAGED) or get("")["private"] is not True:
         return
     pr = get("/pulls/%d" % q["pr"])
     if (not current(q, pr) or pr["mergeable"] is not True
-            or (q["branch"].startswith("stitch/") and "stitch-ci" not in {x["name"] for x in pr["labels"]})
+            or (q["branch"].startswith("stitch/") and not q.get("loop") and "stitch-ci" not in {x["name"] for x in pr["labels"]})
             or get("/branches/" + base)["commit"]["sha"] != q["base"]):
         return
     query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
@@ -140,6 +202,23 @@ def decide(q, get):
     original = next((r for r in matches if r["id"] == q["run"]), None)
     if not original:
         return
+    if repo in MANAGED:
+        path = "/contents/" + WORKFLOW + "?ref="
+        candidate = get(path + q["head"])
+        content = base64.b64decode(candidate["content"])
+        # Keep the initial template and Bookmark rollout eligible.
+        if content != TEMPLATE and hashlib.sha256(content).hexdigest() not in {
+            "319b9e38ceb72d83d2ddf37ccd26eabe5ce76e17ce9294a09b03d506b7e0b0a0",
+            "08a404e5877bb4553b7582456c2ac8e29ea9bb5a6702659cac9810b80f8317b7",
+        }:
+            return
+        if q.get("setup"):
+            if original["actor"]["login"] != OWNER:
+                return
+        elif get(path + q["base"])["sha"] != candidate["sha"]:
+            return
+    elif q.get("dependabot") and not trusted_dependency(q, get):
+        return
     if base == "main" and (original["actor"]["login"] != OWNER or not trusted_release(q, get)):
         return
     jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
@@ -153,7 +232,7 @@ def decide(q, get):
         return
     target = "stitch-pc-%d" % latest["id"]
     queued = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
-    if base == "main" and (
+    if (repo in MANAGED or base == "main" or q.get("dependabot")) and (
             queued["total_count"] != len(queued["jobs"])
             or sorted(j["name"] for j in queued["jobs"]) != sorted(q["jobs"])
             or any(j["run_id"] != latest["id"] or j["run_attempt"] != 1
@@ -189,17 +268,21 @@ def run_vm(repo, target):
             api(repo, "/actions/runners/%d" % runner_id, method="DELETE")
 
 
-def process(q):
+def process(q, eligible=None):
     repo = q["repo"]
     action = decide(q, lambda path: api(repo, path))
     if action == "label" and (HOME / "dispatched" / ("%d-%d" % (q["run"], q["attempt"]))).exists():
         return False
-    if not action or q not in queue():
+    if q.get("setup") and not eligible:
+        return False
+    if not action or not (eligible() if eligible else q in queue()):
+        return False
+    if repo in MANAGED and not eligible and not member(repo):
         return False
     if not current(q, api(repo, "/pulls/%d" % q["pr"])):
         return False
     if action == "label":
-        content = api(repo, "/contents/" + q["workflow"] + "?ref=" + q.get("releaseDevelop", q["base"]))
+        content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
         if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
             return False
         # A corrected head may retain the previous attempt's label.
@@ -227,9 +310,13 @@ def process(q):
 
 
 def main():
+    next_check = {}
     while True:
         delay = 60
         try:
+            names = projects()
+            MANAGED.clear()
+            MANAGED.update(names)
             for q in queue():
                 try:
                     if process(q):
@@ -238,6 +325,21 @@ def main():
                         break
                 except Exception as exc:
                     print("Deferred request", type(exc).__name__, flush=True)
+            else:
+                # Never starve real CI requests behind setup work.
+                due = [r for r in names if next_check.get(r, 0) <= time.monotonic()]
+                if due:
+                    repo = min(due, key=lambda r: next_check.get(r, 0))
+                    next_check[repo] = time.monotonic() + 900
+                    try:
+                        status = reconcile(repo, HOME, api, member, process)
+                        if status == "pending":
+                            next_check[repo] = time.monotonic() + 12
+                            delay = 15
+                        if status:
+                            print("Managed CI", repo, status, flush=True)
+                    except Exception as exc:
+                        print("Enrollment deferred", repo, type(exc).__name__, flush=True)
         except Exception as exc:
             print("Queue unavailable", type(exc).__name__, flush=True)
         time.sleep(delay)

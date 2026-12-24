@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+    # Reapplying stitch-ci requests a complete fresh check without Actions write access.
+    types: [opened, synchronize, reopened, labeled]
     branches:
       - develop
   push:
