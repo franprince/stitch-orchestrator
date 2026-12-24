@@ -71,6 +71,8 @@ function conflictPreview(r, { model, branch, base, blocks }) {
 }
 
 function conflictDialog(r) {
+  const POLL_INTERVAL_MS = 1500;
+  const POLL_RETRY_DELAYS = [1500, 3000, 6000];
   const pr = r.repo + " #" + r.num;
   const panel = div("resolution-panel");
   const close = button("btn", "Cerrar", () => $("detail").close(), "Cerrar");
@@ -78,7 +80,30 @@ function conflictDialog(r) {
   const heading = link(r.repo, r.num, pr + " · " + r.title, icon("external"));
   const current = () => panel.isConnected && $("detail").open;
   const mutation = createModalMutation({ closeButton: close });
+  const pollingStatus = span("");
+  let view = "loading";
+  let pollTimer = null;
+  let pollFailures = 0;
+
+  function clearPollTimer() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function schedulePoll(delayMs) {
+    clearPollTimer();
+    if (!current()) return;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      void send("status");
+    }, delayMs);
+  }
+
   function choose(error) {
+    clearPollTimer();
+    view = "choose";
     const models = r.conflictFix.models;
     const select = conflictModelSelect(models);
     const selected = models.find((m) => m.available);
@@ -131,9 +156,11 @@ function conflictDialog(r) {
   }
 
   function preview(proposal) {
+    clearPollTimer();
+    view = "preview";
     const { id } = proposal;
     const discard = button(
-      "btn",
+      "btn discard",
       "Descartar propuesta",
       () => send("discard", { id }),
       "Descartar propuesta",
@@ -150,7 +177,7 @@ function conflictDialog(r) {
       heading,
       conflictPreview(r, proposal),
       mutation.feedback,
-      actions(discard, apply),
+      actions(close, discard, apply),
     );
     const detail = $("detail");
     if (detail) detail.scrollTop = 0;
@@ -160,8 +187,9 @@ function conflictDialog(r) {
 
   async function send(action, params = {}) {
     if (!current()) return;
-    for (const control of panel.querySelectorAll("button,input,select")) control.disabled = true;
+    clearPollTimer();
     if (action !== "status") {
+      for (const control of panel.querySelectorAll("button,input,select")) control.disabled = true;
       const loadingLabels = {
         propose: "Generando propuesta…",
         apply: "Aplicando propuesta al PR…",
@@ -178,6 +206,8 @@ function conflictDialog(r) {
       if (response.reloaded) return;
       if (response.stale) {
         if (!current()) return;
+        clearPollTimer();
+        view = "stale";
         const actionRow = actions(close);
         mutation.setStale(
           "El PR, los conflictos o la propuesta cambiaron. Actualizá el panel para ver el estado actual.",
@@ -186,6 +216,8 @@ function conflictDialog(r) {
         panel.replaceChildren(heading, mutation.feedback, actionRow);
         return;
       }
+      const hadPollFailures = pollFailures > 0;
+      pollFailures = 0;
       const state = response.data;
       if (r.conflictFix.result !== state.result) {
         r.conflictFix.result = state.result;
@@ -196,6 +228,8 @@ function conflictDialog(r) {
       if (state.result === "ready" || state.result === "error") return choose(state.error);
       if (state.result === "proposed") return preview(state);
       if (state.result === "applied") {
+        clearPollTimer();
+        view = "applied";
         mutation.setIdle("");
         const commit = link(
           r.repo,
@@ -218,6 +252,8 @@ function conflictDialog(r) {
         return;
       }
       if (state.result === "unknown") {
+        clearPollTimer();
+        view = "unknown";
         const actionRow = actions(close);
         mutation.setError(
           "GitHub no confirmó la actualización. Revisá la rama antes de volver a intentarlo.",
@@ -226,20 +262,69 @@ function conflictDialog(r) {
         panel.replaceChildren(heading, mutation.feedback, actionRow);
         return;
       }
-      mutation.setIdle("");
       const text =
         state.result === "preparing"
           ? "Preparando la propuesta con " + reviewModels[state.family] + "…"
           : "Actualizando la rama del PR…";
-      panel.replaceChildren(
-        heading,
-        el("p", "flex", span("spinner"), text),
-        el("p", "", "Podés cerrar esta ventana y volver desde el PR."),
-        actions(close),
-      );
-      setTimeout(() => send("status"), 1500);
+      if (pollingStatus.textContent !== text) pollingStatus.textContent = text;
+      if (view !== "polling") {
+        view = "polling";
+        mutation.setIdle("");
+        panel.replaceChildren(
+          heading,
+          el("p", "flex", span("spinner"), pollingStatus),
+          el("p", "", "Podés cerrar esta ventana y volver desde el PR."),
+          mutation.feedback,
+          actions(close),
+        );
+      } else if (hadPollFailures) {
+        mutation.setIdle("");
+      }
+      schedulePoll(POLL_INTERVAL_MS);
     } catch {
       if (!current()) return;
+      if (action === "status") {
+        pollFailures++;
+        if (pollFailures <= POLL_RETRY_DELAYS.length) {
+          mutation.setStatus(
+            "No se pudo consultar el estado. Reintentando automáticamente (" +
+              pollFailures +
+              "/" +
+              POLL_RETRY_DELAYS.length +
+              ")…",
+          );
+          schedulePoll(POLL_RETRY_DELAYS[pollFailures - 1]);
+          return;
+        }
+        clearPollTimer();
+        view = "poll-error";
+        const retry = button(
+          "btn primary",
+          "Reintentar consulta",
+          () => {
+            pollFailures = 0;
+            retry.disabled = true;
+            mutation.setSubmitting("Consultando el estado…");
+            void send("status");
+          },
+          "Reintentar consulta",
+        );
+        const actionRow = actions(close, retry);
+        mutation.setError(
+          "No se pudo consultar el estado tras varios intentos. Podés reintentar la consulta o actualizar el panel.",
+          {
+            recoverable: true,
+            showRefresh: true,
+            actions: actionRow,
+            closeButton: close,
+            submitButton: retry,
+          },
+        );
+        panel.replaceChildren(heading, mutation.feedback, actionRow);
+        return;
+      }
+      clearPollTimer();
+      view = "error";
       const actionRow = actions(close);
       mutation.setError(
         "No se pudo confirmar el estado. Actualizá el panel y revisá el PR antes de repetir la acción.",
@@ -249,12 +334,19 @@ function conflictDialog(r) {
     }
   }
   showDetail("Resolver conflictos", panel);
-  $("detail").addEventListener("close", () => refresh(), { once: true });
+  $("detail").addEventListener(
+    "close",
+    () => {
+      clearPollTimer();
+      refresh();
+    },
+    { once: true },
+  );
   if (r.conflictFix.result === "ready") choose();
   else {
     mutation.setSubmitting("Consultando la propuesta…");
-    panel.append(heading, mutation.feedback);
-    send("status");
+    panel.append(heading, mutation.feedback, actions(close));
+    void send("status");
   }
 }
 
