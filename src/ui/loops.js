@@ -577,8 +577,7 @@ function createLoopPanel() {
     feedback.setAttribute("role", "alert");
     const content = div(
       "loop-form",
-      status,
-      list,
+      div("dialog-body", status, list),
       div("loop-modal-footer", feedback, div("dialog-actions flex", cancel, retry, submit)),
     );
     showDetail("Importar apps de Loops", content);
@@ -714,7 +713,7 @@ function createLoopPanel() {
       baseLabel = next;
       if (modalState === "idle") send.textContent = next;
     };
-    form.append(...fields, footer);
+    form.append(div("dialog-body", ...fields), footer);
 
     function enterRecovery(nextState, message, actionLabel) {
       setState(nextState);
@@ -836,9 +835,9 @@ function createLoopPanel() {
     const entries = [];
     let form;
     const modalTitle = (n) => (n === 1 ? "Iniciar tarea" : "Iniciar " + n + " tareas");
-    function detailTitle(fallback = false) {
+    function detailTitle() {
       const first = $("detail-content").children[0];
-      return first?.id === "detail-title" ? first : fallback ? $("detail-title") : null;
+      return first?.id === "detail-title" ? first : $("detail-title") || null;
     }
 
     function updateModal() {

@@ -11,7 +11,7 @@ import {
 import { githubRetryAt, orchestratorReviewAPI } from "./github";
 import { ownRepo, StitchLoops, type WaitingInsight } from "./loop-api";
 import { LOOP_SYNC_COOLDOWN_MS, Loops } from "./loops";
-import { classify, summarize } from "./metrics";
+import { batchSummaries, classify, summarize } from "./metrics";
 import { dashboardPage } from "./page";
 import { Queue } from "./queue";
 import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } from "./reasons";
@@ -2614,7 +2614,7 @@ function createPanelHarness(
     activeElement: null,
     getElementById(id: string) {
       idReads++;
-      if (id.startsWith("i-")) return null;
+      if (id.startsWith("i-")) return elements.get(id) ?? null;
       if (!elements.has(id)) {
         const created = makeElement(id);
         elements.set(id, created);
@@ -2757,6 +2757,8 @@ function createPanelHarness(
       mode,
       showStatus,
       healthDetail,
+      openHelp,
+      showDetail,
       confirmMerge,
       confirmReview,
       resolutionDialog,
@@ -2767,6 +2769,8 @@ function createPanelHarness(
       modalRetryForm,
       releaseNotes,
       releaseDetail,
+      editReleasePolicy,
+      showReleases,
       submitMutation,
       restoreDetailFocus,
       loopPanel,
@@ -4522,16 +4526,51 @@ test("batchDetail and prDetail open #detail immediately with aria-busy loading s
   expect(h.elements.get("detail-content").getAttribute("aria-busy")).toBeNull();
 });
 
-test("panel.css pins .dialog-actions and .selector-panel .selector-actions as sticky opaque footers", async () => {
+test("panel.css adopts a flex-column dialog shell with pinned header, scroll body, and docked footers", async () => {
   const css = await Bun.file(new URL("./ui/panel.css", import.meta.url)).text();
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s);
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*background:\s*var\(--panel\);/s);
-  expect(css).toMatch(/\.dialog-actions\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s);
+  expect(css).toMatch(/dialog\s*\{[^}]*max-height:\s*88dvh;[^}]*overflow:\s*hidden;/s);
+  expect(css).toMatch(/dialog\[open\]\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s);
+  expect(css).toMatch(/\.dialog-header\s*\{[^}]*flex:\s*0 0 auto;[^}]*display:\s*flex;/s);
   expect(css).toMatch(
-    /\.selector-panel \.selector-actions\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;/s,
+    /\.dialog-body\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/s,
   );
-  expect(css).toMatch(
-    /\.selector-panel \.selector-actions\s*\{[^}]*background:\s*var\(--panel\);/s,
+  const actionsRule = css.match(/(?:^|\n)\.dialog-actions\s*\{([^}]*)\}/s);
+  expect(actionsRule).not.toBeNull();
+  expect(actionsRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(actionsRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(actionsRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
+  expect(actionsRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
+  const resolutionBodyRule = css.match(
+    /\.dialog-body:has\(\.resolution-panel \.dialog-actions\)\s*\{([^}]*)\}/s,
+  );
+  expect(resolutionBodyRule).not.toBeNull();
+  expect(resolutionBodyRule?.[1]).toMatch(/padding-bottom:\s*0;/);
+  expect(resolutionBodyRule?.[1]).toMatch(/scroll-padding-bottom:/);
+  const resolutionActionsRule = css.match(
+    /\.dialog-body \.resolution-panel \.dialog-actions\s*\{([^}]*)\}/s,
+  );
+  expect(resolutionActionsRule).not.toBeNull();
+  expect(resolutionActionsRule?.[1]).toMatch(/position:\s*sticky;/);
+  expect(resolutionActionsRule?.[1]).toMatch(/bottom:\s*0;/);
+  expect(resolutionActionsRule?.[1]).toMatch(
+    /background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/,
+  );
+  expect(resolutionActionsRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
+  const selectorActionsRule = css.match(/\.selector-panel \.selector-actions\s*\{([^}]*)\}/s);
+  expect(selectorActionsRule).not.toBeNull();
+  expect(selectorActionsRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(selectorActionsRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(selectorActionsRule?.[1]).toMatch(
+    /background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/,
+  );
+  const lowHeightBlock = css.match(/@media\s*\(max-height:\s*\d+px\)\s*\{([\s\S]*?)\n\}/);
+  expect(lowHeightBlock).not.toBeNull();
+  expect(lowHeightBlock?.[1]).toMatch(/dialog\s*\{[^}]*overflow-y:\s*auto;/s);
+  expect(lowHeightBlock?.[1]).toMatch(
+    /dialog \.dialog-body[\s\S]*?\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/s,
+  );
+  expect(lowHeightBlock?.[1]).toMatch(
+    /dialog \.dialog-body \.resolution-panel \.dialog-actions\s*\{[^}]*position:\s*static;/s,
   );
   expect(css).toMatch(/#list\[aria-busy="true"\]/);
 });
@@ -11890,16 +11929,26 @@ test("Loops submitForm aborts deferred POST if #detail is dismissed during waiti
   );
 });
 
-test("loops.css pins .loop-modal-footer with .loop-error and .dialog-actions as a sticky opaque footer", async () => {
+test("loops.css docks .loop-modal-footer with .loop-error and .dialog-actions inside a flex-column .loop-form", async () => {
   const css = await Bun.file(new URL("./ui/loops.css", import.meta.url)).text();
   expect(css).toMatch(
-    /\.loop-form \.loop-modal-footer\s*\{[^}]*position:\s*sticky;[^}]*bottom:\s*0;[^}]*z-index:\s*2;/s,
+    /\.loop-form\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-height:\s*0;[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s,
   );
-  expect(css).toMatch(/\.loop-form \.loop-modal-footer\s*\{[^}]*background:\s*var\(--panel\);/s);
-  expect(css).toMatch(
-    /\.loop-form \.loop-modal-footer\s*\{[^}]*border-top:\s*1px solid var\(--line\);/s,
-  );
+  const footerRule = css.match(/\.loop-form \.loop-modal-footer\s*\{([^}]*)\}/s);
+  expect(footerRule).not.toBeNull();
+  expect(footerRule?.[1]).toMatch(/flex:\s*0 0 auto;/);
+  expect(footerRule?.[1]).not.toMatch(/position:\s*sticky/i);
+  expect(footerRule?.[1]).toMatch(/background:\s*var\(--dialog-surface,\s*var\(--panel\)\);/);
+  expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--line\);/);
   expect(css).toMatch(/\.loop-form \.loop-error:empty\s*\{[^}]*display:\s*none;/s);
+  expect(css).toMatch(
+    /\.dialog-body \.loop-form\s*\{[^}]*flex:\s*0 0 auto;[^}]*overflow:\s*visible;/s,
+  );
+  expect(css).toMatch(/\.dialog-body \.loop-form \.dialog-body\s*\{[^}]*padding:\s*0;/s);
+  expect(css).toMatch(/\.dialog-body \.loop-form \.dialog-body:empty\s*\{[^}]*display:\s*none;/s);
+  expect(css).toMatch(
+    /\.dialog-body \.loop-form \.loop-modal-footer\s*\{[^}]*padding:\s*16px 0 0;[^}]*background:\s*transparent;/s,
+  );
 });
 
 test("Loops preserves keyboard focus across tabs, verdict pills, sidebar groups, history toggle, selection actions, checkboxes, and live refreshes", async () => {
@@ -15451,6 +15500,1754 @@ test("Dashboard.reviewRows batch-hydrates expired Astra verdicts, preserves fres
   });
 });
 
+test("batchSummaries exposes sanitized scopeRepair metadata and omits it for standard batches", () => {
+  const baseSha = "a".repeat(40);
+  const headSha = "b".repeat(40);
+  const publishedSha = "a4c91e2".padEnd(40, "0");
+  const secretEvidence = "e".repeat(64);
+  const secretSession = "session-secret-12345";
+  const secretPath = "src/private/auth-guard.ts";
+
+  const makeBatch = (overrides: Record<string, any> = {}) =>
+    ({
+      id: "3fb26a90000000000000000000000001",
+      repo,
+      base_sha: baseSha,
+      items: [
+        {
+          pr: 272,
+          branch: "feat/filtro-nivel",
+          head_sha: headSha,
+          paths: [secretPath],
+          lines: 42,
+        },
+      ],
+      review: { model: "opus", reasons: ["scope-repair"], files: 1, lines: 42 },
+      attempt: 1,
+      started: Date.now() - 60_000,
+      state: "awaiting",
+      session: secretSession,
+      ...overrides,
+    }) as any;
+
+  const standard = makeBatch({ id: "10000000000000000000000000000000" });
+  const activeRepair = makeBatch({
+    id: "20000000000000000000000000000000",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+    },
+  });
+  const alternativeRepair = makeBatch({
+    id: "30000000000000000000000000000000",
+    isolatedFrom: activeRepair.id,
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      alternative: true,
+    },
+  });
+  const publishingRepair = makeBatch({
+    id: "35000000000000000000000000000000",
+    state: "awaiting",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: publishedSha,
+    },
+  });
+  const publishedRepair = makeBatch({
+    id: "3fb26a90000000000000000000000001",
+    state: "superseded",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: publishedSha,
+    },
+  });
+  const intendedSha = "d00d1e0".padEnd(40, "0");
+  const stoppedWithIntendedCommit = makeBatch({
+    id: "4fb26a90000000000000000000000001",
+    state: "waiting",
+    message: "No se pudo confirmar la publicación de la corrección.",
+    recovery: [
+      {
+        pr: 272,
+        sha: headSha,
+        status: "waiting",
+        reason: "No se pudo confirmar la publicación de la corrección.",
+      },
+    ],
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: intendedSha,
+    },
+  });
+  const supersededAfterUnconfirmedPublish = makeBatch({
+    id: "4fb26a90000000000000000000000002",
+    state: "superseded",
+    message: "No se pudo confirmar la publicación de la corrección.",
+    recovery: [
+      {
+        pr: 272,
+        sha: headSha,
+        status: "skipped",
+        reason: "Llegó una nueva revisión en el PR.",
+      },
+    ],
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Modifica verificación de permisos en sesión",
+        evidence: secretEvidence,
+      },
+      publishing: intendedSha,
+    },
+  });
+  const stoppedRepair = makeBatch({
+    id: "5802c070000000000000000000000001",
+    state: "waiting",
+    message: "Sin alternativa segura. Cambió el CI del PR durante la consulta.",
+    scopeRepair: {
+      finding: {
+        head: headSha,
+        reason: "Altera regla de aislamiento de usuarios",
+        evidence: secretEvidence,
+      },
+      alternative: true,
+    },
+  });
+
+  const summaries = batchSummaries([
+    standard,
+    activeRepair,
+    alternativeRepair,
+    publishingRepair,
+    publishedRepair,
+    stoppedWithIntendedCommit,
+    supersededAfterUnconfirmedPublish,
+    stoppedRepair,
+  ]);
+  expect(summaries[0].scopeRepair).toBeUndefined();
+  expect(summaries[1].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[2].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: true,
+    publishing: undefined,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[3].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: publishedSha,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[4].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    published: publishedSha,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[5].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[6].scopeRepair).toEqual({
+    reason: "Modifica verificación de permisos en sesión",
+    alternative: false,
+    publishing: undefined,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+  expect(summaries[7].scopeRepair).toEqual({
+    reason: "Altera regla de aislamiento de usuarios",
+    alternative: true,
+    publishing: undefined,
+    published: undefined,
+    branch: "feat/filtro-nivel",
+  });
+
+  const serialized = JSON.stringify(summaries);
+  expect(serialized).not.toContain(secretEvidence);
+  expect(serialized).not.toContain(secretSession);
+  expect(serialized).not.toContain(secretPath);
+  expect(serialized).not.toContain(intendedSha);
+});
+
+test("scope repair batches render dedicated stage badges, repair tracks, stop reasons, and detail card", () => {
+  type FakeNode = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    title: string;
+    href?: string;
+    children: FakeNode[];
+    attrs: Record<string, string>;
+    dataset: Record<string, string>;
+    parentElement?: { hidden: boolean };
+    lastElementChild?: { textContent: string };
+    open?: boolean;
+    value?: string;
+    options?: any[];
+    selectedOptions?: any[];
+    classList: {
+      add: (...cls: string[]) => void;
+      toggle: (cls: string, force?: boolean) => boolean;
+      contains: (cls: string) => boolean;
+    };
+    append: (...nodes: any[]) => void;
+    replaceChildren: (...nodes: any[]) => void;
+    setAttribute: (k: string, v: any) => void;
+    getAttribute: (k: string) => string | undefined;
+    removeAttribute: (k: string) => void;
+    querySelector: () => FakeNode | null;
+    querySelectorAll: () => any[];
+    closest: () => FakeNode | null;
+    addEventListener: () => void;
+    removeEventListener: () => void;
+    focus: () => void;
+    click: () => void;
+    showModal: () => void;
+    close: () => void;
+  };
+
+  const makeEl = (tag: string): FakeNode => {
+    const node: FakeNode = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      textContent: "",
+      title: "",
+      value: "",
+      options: [],
+      selectedOptions: [{ textContent: "" }],
+      children: [],
+      attrs: {},
+      dataset: {},
+      parentElement: { hidden: false },
+      lastElementChild: { textContent: "" },
+      classList: {
+        add(...cls: string[]) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          for (const c of cls) set.add(c);
+          node.className = [...set].join(" ");
+        },
+        toggle(cls: string, force?: boolean) {
+          const set = new Set(node.className.split(/\s+/).filter(Boolean));
+          const has = set.has(cls);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) set.add(cls);
+          else set.delete(cls);
+          node.className = [...set].join(" ");
+          return next;
+        },
+        contains(cls: string) {
+          return node.className.split(/\s+/).includes(cls);
+        },
+      },
+      append(...items: any[]) {
+        for (const item of items) {
+          if (item == null || item === false) continue;
+          if (typeof item === "string" || typeof item === "number") {
+            node.children.push({
+              ...makeEl("#text"),
+              textContent: String(item),
+            });
+          } else {
+            node.children.push(item);
+          }
+        }
+      },
+      replaceChildren(...items: any[]) {
+        node.children = [];
+        node.textContent = "";
+        node.append(...items);
+      },
+      setAttribute(k: string, v: any) {
+        node.attrs[k] = String(v);
+        if (k === "class") node.className = String(v);
+      },
+      getAttribute(k: string) {
+        return node.attrs[k];
+      },
+      removeAttribute(k: string) {
+        delete node.attrs[k];
+      },
+      querySelector: () => makeEl("div"),
+      querySelectorAll: () => [],
+      closest: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {},
+      click() {},
+      showModal() {
+        node.open = true;
+      },
+      close() {
+        node.open = false;
+      },
+    };
+    return node;
+  };
+
+  const textOf = (n: FakeNode): string =>
+    (n.textContent || "") + n.children.map((c) => textOf(c)).join(" ");
+  const findAll = (n: FakeNode, pred: (x: FakeNode) => boolean): FakeNode[] => {
+    const out: FakeNode[] = [];
+    if (pred(n)) out.push(n);
+    for (const c of n.children) out.push(...findAll(c, pred));
+    return out;
+  };
+
+  const elements = new Map<string, FakeNode>();
+  for (const id of [
+    "detail",
+    "detail-title",
+    "detail-content",
+    "detail-close",
+    "notice",
+    "repo",
+    "metrics",
+    "list",
+  ]) {
+    elements.set(id, makeEl(id === "detail" ? "dialog" : "div"));
+  }
+  const fakeDoc = {
+    getElementById: (id: string) => {
+      if (id.startsWith("i-")) return null;
+      let existing = elements.get(id);
+      if (!existing) {
+        existing = makeEl(id === "detail" ? "dialog" : "div");
+        elements.set(id, existing);
+      }
+      return existing;
+    },
+    createElement: (tag: string) => makeEl(tag),
+    createElementNS: (_ns: string, tag: string) => makeEl(tag),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    activeElement: null,
+  };
+  const snapshot: Record<string, any> = {
+    ...sampleSnapshot(),
+    repos: [repo, "spoty-stats"],
+    batchRepos: [repo, "spoty-stats"],
+    stopped: [],
+    turns: [],
+    csrf: "csrf-scope",
+  };
+
+  const api = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    `${uiText("reasons.js")}
+    ${uiText("classification.js")}
+    ${uiText("batch-map.js")}
+    ${uiText("loops.js")}
+    ${uiText("processing.js")}
+    ${uiText("resolution.js")}
+    ${uiText("unblock.js")}
+    ${uiText("panel.js")}
+    return { batchStage, batchRow, pipeline, batchMap, renderBatchDetail };`,
+  )(
+    snapshot,
+    fakeDoc,
+    { onhashchange: null, scrollTo() {} },
+    { hash: "#resumen", pathname: "/dashboard", search: "" },
+    { replaceState() {} },
+    async () => ({ ok: true, json: async () => ({}) }),
+    class {
+      constructor(
+        public text: string,
+        public value: string,
+      ) {}
+    },
+    { escape: (s: string) => s },
+    () => 1,
+    () => {},
+    () => 1,
+  );
+
+  const started = Date.now() - 12 * 60_000;
+  const publishedSha = "a4c91e2".padEnd(40, "0");
+  const baseItem = {
+    pr: 272,
+    sha: "1111111".padEnd(40, "0"),
+    currentSha: "1111111".padEnd(40, "0"),
+    title: "Añadir filtro por nivel",
+    files: 2,
+    classification: { level: "simple", lines: 24, reasons: ["code"] },
+  };
+  const makeRepairBatch = (overrides: Record<string, any>) => ({
+    id: "3fb26a90000000000000000000000001",
+    repo,
+    started,
+    state: "awaiting",
+    attempt: 1,
+    review: { model: "opus", reasons: ["scope-repair"], files: 2, lines: 24 },
+    items: [baseItem],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+    ...overrides,
+  });
+
+  const activeRepair = makeRepairBatch({});
+  const alternativeRepair = makeRepairBatch({
+    isolatedFrom: "prev-batch-1",
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: true,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const publishingRepair = makeRepairBatch({
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      publishing: publishedSha,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const publishedRepair = makeRepairBatch({
+    state: "superseded",
+    message: "Corrección publicada. El nuevo commit requiere revisión y CI desde cero.",
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      published: publishedSha,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const intendedUnconfirmedSha = "d00d1e0".padEnd(40, "0");
+  const [supersededAfterUnconfirmedSummary] = batchSummaries([
+    {
+      id: "4fb26a90000000000000000000000009",
+      repo,
+      base_sha: "a".repeat(40),
+      items: [
+        {
+          pr: 272,
+          branch: "feat/filtro-nivel",
+          head_sha: baseItem.sha,
+          paths: ["src/filter.ts"],
+          lines: 24,
+        },
+      ],
+      review: { model: "opus", reasons: ["scope-repair"], files: 1, lines: 24 },
+      attempt: 1,
+      started,
+      state: "superseded",
+      message: "No se pudo confirmar la publicación de la corrección.",
+      recovery: [
+        {
+          pr: 272,
+          sha: baseItem.sha,
+          status: "skipped",
+          reason: "Llegó una nueva revisión en el PR.",
+        },
+      ],
+      scopeRepair: {
+        finding: {
+          head: baseItem.sha,
+          reason: "Modifica verificación de permisos en sesión",
+          evidence: "e".repeat(64),
+        },
+        publishing: intendedUnconfirmedSha,
+      },
+    } as any,
+  ]);
+  const supersededAfterUnconfirmed = {
+    ...supersededAfterUnconfirmedSummary,
+    items: [baseItem],
+  };
+  const supersededWithoutPublish = makeRepairBatch({
+    id: "4ac91b20000000000000000000000001",
+    state: "superseded",
+    message: "Opus bloqueó el intento inicial.",
+    recovery: [
+      {
+        pr: 272,
+        sha: "1111111".padEnd(40, "0"),
+        status: "sent",
+        next: "5bd02c30000000000000000000000001",
+        reason: "Se consulta una alternativa independiente.",
+      },
+    ],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const heldRepair = makeRepairBatch({
+    id: "6ce13d40000000000000000000000001",
+    state: "hold",
+    message: "Inputs changed",
+    reason: { code: "inputs_changed" },
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const stoppedRepair = makeRepairBatch({
+    id: "5802c070000000000000000000000001",
+    repo: "spoty-stats",
+    state: "waiting",
+    message: "Sin alternativa segura. Cambió el CI del PR durante la consulta.",
+    recovery: [
+      {
+        pr: 286,
+        sha: "2222222".padEnd(40, "0"),
+        status: "waiting",
+        reason: "Sin alternativa segura. Cambió el CI del PR durante la consulta.",
+      },
+    ],
+    items: [
+      {
+        pr: 286,
+        sha: "2222222".padEnd(40, "0"),
+        currentSha: "2222222".padEnd(40, "0"),
+        title: "Filtros de actividad",
+        files: 4,
+        classification: { level: "complex", lines: 180, reasons: ["code"] },
+      },
+    ],
+    scopeRepair: {
+      reason: "Altera regla de aislamiento de usuarios",
+      alternative: true,
+      branch: "feat/filtros-actividad",
+    },
+  });
+  const declinedFirstRepair = makeRepairBatch({
+    id: "7913d180000000000000000000000001",
+    state: "waiting",
+    message: "Claude bloqueó el lote durante la revisión.",
+    recovery: [
+      {
+        pr: 272,
+        sha: baseItem.sha,
+        status: "waiting",
+        reason: "Claude bloqueó el lote durante la revisión.",
+      },
+    ],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const recoveringRepair = makeRepairBatch({
+    id: "8a24e290000000000000000000000001",
+    state: "recovering",
+    message: "Llegó una nueva revisión del PR.",
+    recovery: [
+      {
+        pr: 272,
+        sha: "3333333".padEnd(40, "0"),
+        status: "queued",
+        reason: "Nuevo commit en el PR de origen.",
+      },
+    ],
+    items: [
+      {
+        ...baseItem,
+        currentSha: "3333333".padEnd(40, "0"),
+      },
+    ],
+    scopeRepair: {
+      reason: "Modifica verificación de permisos en sesión",
+      alternative: false,
+      branch: "feat/filtro-nivel",
+    },
+  });
+  const standardBatch = {
+    id: "5ab64110000000000000000000000001",
+    repo,
+    started,
+    state: "superseded",
+    attempt: 1,
+    review: { model: "sonnet", reasons: [], files: 2, lines: 24 },
+    items: [baseItem],
+  };
+
+  const noPublishOrActive = (text: string) => {
+    expect(text).not.toMatch(/publicad|publicó|publicación|publicando/i);
+    expect(text).not.toMatch(
+      /corrigiendo|buscando alternativa|opus prepara|opus consulta|en curso/i,
+    );
+  };
+
+  // 1. batchStage labels, colors, and distinct tooltips
+  expect(api.batchStage(activeRepair)[0]).toBe("Corrigiendo alcance");
+  expect(api.batchStage(activeRepair)[1]).toBe("purple");
+  expect(api.batchStage(alternativeRepair)[0]).toBe("Buscando alternativa");
+  expect(api.batchStage(alternativeRepair)[1]).toBe("purple");
+  expect(api.batchStage(publishingRepair)[0]).toBe("Publicando corrección");
+  expect(api.batchStage(publishingRepair)[1]).toBe("blue");
+  expect(api.batchStage(publishedRepair)[0]).toBe("Corrección publicada");
+  expect(api.batchStage(publishedRepair)[1]).toBe("green");
+  const supersededStage = api.batchStage(supersededWithoutPublish);
+  expect(supersededStage[0]).toBe("Corrección reemplazada");
+  expect(supersededStage[1]).toBe("muted");
+  expect(supersededStage.join(" ")).not.toMatch(/alternativa/i);
+  noPublishOrActive(supersededStage.join(" "));
+  const unconfirmedStage = api.batchStage(supersededAfterUnconfirmed);
+  expect(unconfirmedStage[0]).toBe("Corrección reemplazada");
+  expect(unconfirmedStage[1]).toBe("muted");
+  expect(unconfirmedStage.join(" ")).not.toMatch(/alternativa/i);
+  noPublishOrActive(unconfirmedStage.join(" "));
+  const heldStage = api.batchStage(heldRepair);
+  expect(heldStage[0]).toBe("Corrección en pausa");
+  expect(heldStage[1]).toBe("orange");
+  expect(heldStage[2]).toContain("en pausa");
+  noPublishOrActive(heldStage.join(" "));
+  expect(api.batchStage(stoppedRepair)[0]).toBe("Corrección detenida");
+  expect(api.batchStage(stoppedRepair)[1]).toBe("orange");
+  expect(api.batchStage(stoppedRepair)[2]).toContain("no se reintentará automáticamente");
+  expect(api.batchStage(standardBatch)[0]).toBe("Reemplazado");
+
+  // 2. batchRow and pipeline
+  const publishedRow = api.batchRow(publishedRepair);
+  const publishedRowText = textOf(publishedRow);
+  expect(publishedRowText).toContain("Corrección de alcance");
+  expect(publishedRowText).toContain("Corrección publicada");
+  expect(publishedRowText).toContain("feat/filtro-nivel");
+  expect(publishedRowText).not.toContain("PR + CI");
+  expect(publishedRowText).not.toContain("develop");
+
+  const supersededRow = api.batchRow(supersededWithoutPublish);
+  const supersededRowText = textOf(supersededRow);
+  expect(supersededRowText).toContain("Corrección de alcance");
+  expect(supersededRowText).toContain("Corrección reemplazada");
+  expect(supersededRowText).toContain("Reemplazado");
+  expect(supersededRowText).toContain("feat/filtro-nivel");
+  expect(supersededRowText).not.toContain("PR + CI");
+  expect(supersededRowText).not.toContain("develop");
+  expect(supersededRowText).not.toMatch(/alternativa/i);
+  noPublishOrActive(supersededRowText);
+  const supersededDest = findAll(supersededRow, (n) => n.className.includes("node branch"));
+  expect(supersededDest.length).toBe(1);
+  expect(supersededDest[0].className).toContain("replaced");
+  expect(supersededDest[0].title).toBe("feat/filtro-nivel · Reemplazada");
+
+  const unconfirmedRow = api.batchRow(supersededAfterUnconfirmed);
+  const unconfirmedRowText = textOf(unconfirmedRow);
+  expect(unconfirmedRowText).toContain("Corrección de alcance");
+  expect(unconfirmedRowText).toContain("Corrección reemplazada");
+  expect(unconfirmedRowText).toContain("feat/filtro-nivel");
+  expect(unconfirmedRowText).not.toContain("PR + CI");
+  expect(unconfirmedRowText).not.toContain("develop");
+  expect(unconfirmedRowText).not.toContain(intendedUnconfirmedSha.slice(0, 7));
+  expect(unconfirmedRowText).not.toMatch(/alternativa/i);
+  noPublishOrActive(unconfirmedRowText);
+  const unconfirmedDest = findAll(unconfirmedRow, (n) => n.className.includes("node branch"));
+  expect(unconfirmedDest.length).toBe(1);
+  expect(unconfirmedDest[0].className).toContain("replaced");
+  expect(unconfirmedDest[0].title).toBe("feat/filtro-nivel · Reemplazada");
+
+  const heldRow = api.batchRow(heldRepair);
+  const heldRowText = textOf(heldRow);
+  expect(heldRowText).toContain("Corrección de alcance");
+  expect(heldRowText).toContain("Corrección en pausa");
+  expect(heldRowText).toContain("En pausa");
+  expect(heldRowText).toContain("feat/filtro-nivel");
+  expect(heldRowText).not.toContain("PR + CI");
+  noPublishOrActive(heldRowText);
+  const heldPipeline = findAll(heldRow, (n) => n.className.includes("pipeline"));
+  expect(heldPipeline.length).toBe(1);
+  expect(textOf(heldPipeline[0])).not.toContain("develop");
+  expect(textOf(heldPipeline[0])).not.toContain("PR + CI");
+  const heldDest = findAll(heldRow, (n) => n.className.includes("node branch"));
+  expect(heldDest.length).toBe(1);
+  expect(heldDest[0].className).toContain("stopped");
+  expect(heldDest[0].title).toBe("feat/filtro-nivel · En pausa");
+  const heldReasons = findAll(heldRow, (n) => n.className.includes("hold-reason"));
+  expect(heldReasons.length).toBe(1);
+  expect(textOf(heldReasons[0])).toContain("Cambiaron develop o los PRs de origen");
+
+  const altRowText = textOf(api.batchRow(alternativeRepair));
+  expect(altRowText).toContain("Corrección de alcance");
+  expect(altRowText).not.toContain("Recuperación");
+
+  const stoppedRow = api.batchRow(stoppedRepair);
+  const stoppedRowText = textOf(stoppedRow);
+  expect(stoppedRowText).toContain("Corrección detenida");
+  expect(stoppedRowText).toContain("feat/filtros-actividad");
+  const inlineReasons = findAll(stoppedRow, (n) => n.className.includes("hold-reason"));
+  expect(inlineReasons.length).toBe(1);
+  expect(textOf(inlineReasons[0])).toContain("Sin alternativa segura");
+
+  const standardRowText = textOf(api.batchRow(standardBatch));
+  expect(standardRowText).toContain("PR + CI");
+  expect(standardRowText).toContain("develop");
+
+  // 3. batchMap
+  for (const [b, expectedCaption, expectedTone] of [
+    [activeRepair, "Pendiente", "live"],
+    [publishingRepair, "Publicando", "live"],
+    [publishedRepair, "Publicada", "done"],
+    [supersededWithoutPublish, "Reemplazada", "past"],
+    [supersededAfterUnconfirmed, "Reemplazada", "past"],
+    [heldRepair, "En pausa", "paused"],
+    [stoppedRepair, "Detenida", "paused"],
+  ] as const) {
+    const map = api.batchMap(b);
+    const mapText = textOf(map);
+    expect(map.className).toContain(expectedTone);
+    expect(mapText).toContain(b.scopeRepair!.branch!);
+    expect(mapText).toContain(expectedCaption);
+    expect(mapText).not.toContain("PR + CI");
+    expect(mapText).not.toContain("develop");
+    expect(mapText).not.toContain("Sin integrar");
+  }
+  const supersededMap = api.batchMap(supersededWithoutPublish);
+  expect(supersededMap.className).not.toContain("done");
+  const supersededMapText = textOf(supersededMap);
+  expect(supersededMapText).toContain("Corrección reemplazada");
+  expect(supersededMapText).toContain("Reemplazada");
+  expect(supersededMapText).not.toMatch(/alternativa/i);
+  noPublishOrActive(supersededMapText);
+
+  const unconfirmedMap = api.batchMap(supersededAfterUnconfirmed);
+  expect(unconfirmedMap.className).not.toContain("done");
+  const unconfirmedMapText = textOf(unconfirmedMap);
+  expect(unconfirmedMapText).toContain("Corrección reemplazada");
+  expect(unconfirmedMapText).toContain("Reemplazada");
+  expect(unconfirmedMapText).not.toMatch(/alternativa/i);
+  noPublishOrActive(unconfirmedMapText);
+
+  const heldMap = api.batchMap(heldRepair);
+  const heldMapText = textOf(heldMap);
+  expect(heldMapText).toContain("Corrección en pausa");
+  expect(heldMapText).toContain("En pausa");
+  noPublishOrActive(heldMapText);
+
+  const standardMapText = textOf(api.batchMap(standardBatch));
+  expect(standardMapText).toContain("PR + CI");
+  expect(standardMapText).toContain("develop");
+  expect(standardMapText).toContain("Sin integrar");
+
+  // 4. renderBatchDetail for published repair
+  api.renderBatchDetail({ batch: publishedRepair, recoveryNext: {} });
+  const publishedDetail = elements.get("detail-content")!;
+  const publishedHeading = findAll(publishedDetail, (n) => n.tagName === "H2")[0];
+  expect(textOf(publishedHeading)).toBe("Lote 3fb26a9 · Corrección de alcance");
+  const publishedDetailText = textOf(publishedDetail);
+  expect(publishedDetailText).toContain("Corrección de alcance");
+  expect(publishedDetailText).toContain("Modifica verificación de permisos en sesión");
+  expect(publishedDetailText).toContain("feat/filtro-nivel");
+  expect(publishedDetailText).toContain("a4c91e2");
+  expect(publishedDetailText).toContain("No (primer intento)");
+  expect(publishedDetailText).not.toContain("PR de integración");
+  expect(publishedDetailText).not.toContain("develop · squash");
+  const commitLinks = findAll(
+    publishedDetail,
+    (n) => n.tagName === "A" && Boolean(n.href?.includes("/commit/" + publishedSha)),
+  );
+  expect(commitLinks.length).toBe(1);
+
+  // 4b. renderBatchDetail for superseded repair without confirmed publication
+  api.renderBatchDetail({ batch: supersededWithoutPublish, recoveryNext: {} });
+  const supersededDetail = elements.get("detail-content")!;
+  const supersededDetailText = textOf(supersededDetail);
+  expect(supersededDetailText).toContain("Corrección reemplazada");
+  expect(supersededDetailText).toContain("ya no está vigente");
+  expect(supersededDetailText).toContain("feat/filtro-nivel");
+  expect(supersededDetailText).not.toContain("Commit publicado");
+  expect(supersededDetailText).not.toContain("alternativa posterior");
+  noPublishOrActive(supersededDetailText);
+
+  // 4b-ii. renderBatchDetail for repair stopped with intended commit and later superseded
+  api.renderBatchDetail({ batch: supersededAfterUnconfirmed, recoveryNext: {} });
+  const unconfirmedDetail = elements.get("detail-content")!;
+  const unconfirmedDetailText = textOf(unconfirmedDetail);
+  expect(unconfirmedDetailText).toContain("Corrección reemplazada");
+  expect(unconfirmedDetailText).toContain("ya no está vigente");
+  expect(unconfirmedDetailText).toContain("Llegó una nueva revisión en el PR.");
+  expect(unconfirmedDetailText).toContain("feat/filtro-nivel");
+  expect(unconfirmedDetailText).not.toContain("Commit publicado");
+  expect(unconfirmedDetailText).not.toContain("Commit por publicar");
+  expect(unconfirmedDetailText).not.toContain(intendedUnconfirmedSha.slice(0, 7));
+  expect(unconfirmedDetailText).not.toContain("alternativa posterior");
+  expect(unconfirmedDetailText).not.toContain("Corrección publicada");
+  const unconfirmedCommitLinks = findAll(
+    unconfirmedDetail,
+    (n) => n.tagName === "A" && Boolean(n.href?.includes("/commit/")),
+  );
+  expect(unconfirmedCommitLinks.length).toBe(0);
+
+  // 4c. renderBatchDetail for held repair (paused, orange callout, no publish/active text)
+  api.renderBatchDetail({ batch: heldRepair, recoveryNext: {} });
+  const heldDetail = elements.get("detail-content")!;
+  const heldDetailText = textOf(heldDetail);
+  expect(heldDetailText).toContain("Corrección en pausa");
+  expect(heldDetailText).toContain("en pausa");
+  expect(heldDetailText).toContain("feat/filtro-nivel");
+  expect(heldDetailText).not.toContain("Commit publicado");
+  noPublishOrActive(heldDetailText);
+  const heldCallouts = findAll(heldDetail, (n) => n.className.includes("callout orange"));
+  expect(heldCallouts.length).toBe(1);
+
+  // 5. renderBatchDetail for stopped repair (alternative attempt, no commit link, orange callout)
+  api.renderBatchDetail({ batch: stoppedRepair, recoveryNext: {} });
+  const stoppedDetail = elements.get("detail-content")!;
+  const stoppedDetailText = textOf(stoppedDetail);
+  expect(stoppedDetailText).toContain("Altera regla de aislamiento de usuarios");
+  expect(stoppedDetailText).toContain("Sí (alternativa independiente)");
+  expect(stoppedDetailText).toContain("no se reintentará automáticamente");
+  expect(stoppedDetailText).not.toContain("Commit publicado");
+  const callouts = findAll(stoppedDetail, (n) => n.className.includes("callout orange"));
+  expect(callouts.length).toBe(1);
+  expect(textOf(callouts[0])).toContain("Sin alternativa segura");
+
+  // 5b. renderBatchDetail, batchMap, and batchRow for declined first-attempt scope repair
+  const declinedFirstStage = api.batchStage(declinedFirstRepair);
+  expect(declinedFirstStage[0]).toBe("Corrección detenida");
+  expect(declinedFirstStage[1]).toBe("orange");
+  expect(declinedFirstStage[2]).toMatch(/única alternativa/i);
+  expect(declinedFirstStage[2]).not.toMatch(/no se reintentará|no habrá reintento/i);
+
+  const declinedFirstRow = api.batchRow(declinedFirstRepair);
+  const declinedFirstRowText = textOf(declinedFirstRow);
+  expect(declinedFirstRowText).toContain("Corrección detenida");
+  expect(declinedFirstRowText).toContain("feat/filtro-nivel");
+  const declinedFirstVerdict = findAll(declinedFirstRow, (n) => n.className.includes("verdict"));
+  expect(declinedFirstVerdict.length).toBe(1);
+  expect(declinedFirstVerdict[0].title).toMatch(/única alternativa/i);
+  expect(declinedFirstVerdict[0].title).not.toMatch(/no se reintentará|no habrá reintento/i);
+
+  const declinedFirstMap = api.batchMap(declinedFirstRepair);
+  const declinedFirstMapText = textOf(declinedFirstMap);
+  expect(declinedFirstMap.className).toContain("paused");
+  expect(declinedFirstMapText).toContain("Corrección detenida");
+  expect(declinedFirstMapText).toContain("Detenida");
+  expect(declinedFirstMapText).toMatch(/única alternativa/i);
+  expect(declinedFirstMapText).not.toMatch(
+    /no se ejecutará un reintento|no se reintentará|no habrá reintento/i,
+  );
+  expect(declinedFirstMapText).not.toContain("Sin actividad");
+  expect(declinedFirstMapText).not.toContain("PR + CI");
+  expect(declinedFirstMapText).not.toContain("Sin integrar");
+
+  api.renderBatchDetail({ batch: declinedFirstRepair, recoveryNext: {} });
+  const declinedFirstDetail = elements.get("detail-content")!;
+  const declinedFirstDetailText = textOf(declinedFirstDetail);
+  expect(declinedFirstDetailText).toContain("No (primer intento)");
+  expect(declinedFirstDetailText).toMatch(/única alternativa/i);
+  expect(declinedFirstDetailText).not.toMatch(
+    /no se ejecutará un reintento|no se reintentará|no habrá reintento/i,
+  );
+  const declinedFirstCallouts = findAll(declinedFirstDetail, (n) =>
+    n.className.includes("callout orange"),
+  );
+  expect(declinedFirstCallouts.length).toBe(1);
+
+  // 5c. batchStage, batchRow, batchMap, and renderBatchDetail for recovering scope repair
+  const recoveringStage = api.batchStage(recoveringRepair);
+  expect(recoveringStage[0]).toBe("Recuperación en cola");
+  expect(recoveringStage[1]).toBe("blue");
+  expect(recoveringStage[2]).toMatch(/nuevo commit|nueva revisión/i);
+  expect(recoveringStage[2]).not.toMatch(/sin actividad|agrupar revisiones/i);
+
+  const recoveringRow = api.batchRow(recoveringRepair);
+  const recoveringRowText = textOf(recoveringRow);
+  expect(recoveringRowText).toContain("Corrección de alcance");
+  expect(recoveringRowText).toContain("Recuperación en cola");
+  expect(recoveringRowText).toContain("En recuperación");
+  expect(recoveringRowText).toContain("feat/filtro-nivel");
+  expect(recoveringRowText).not.toContain("Sin actividad");
+  expect(recoveringRowText).not.toContain("PR + CI");
+  expect(recoveringRowText).not.toContain("develop");
+  const recoveringDest = findAll(recoveringRow, (n) => n.className.includes("node branch"));
+  expect(recoveringDest.length).toBe(1);
+  expect(recoveringDest[0].title).toBe("feat/filtro-nivel · En cola");
+
+  const recoveringMap = api.batchMap(recoveringRepair);
+  const recoveringMapText = textOf(recoveringMap);
+  expect(recoveringMap.className).toContain("past");
+  expect(recoveringMapText).toContain("Recuperación en cola");
+  expect(recoveringMapText).toContain("En recuperación");
+  expect(recoveringMapText).toContain("En cola");
+  expect(recoveringMapText).toContain("feat/filtro-nivel");
+  expect(recoveringMapText).not.toMatch(/sin actividad/i);
+  expect(recoveringMapText).not.toContain("PR + CI");
+  expect(recoveringMapText).not.toContain("develop");
+  expect(recoveringMapText).not.toContain("Sin integrar");
+
+  api.renderBatchDetail({ batch: recoveringRepair, recoveryNext: {} });
+  const recoveringDetail = elements.get("detail-content")!;
+  const recoveringDetailText = textOf(recoveringDetail);
+  expect(recoveringDetailText).toContain("Recuperación en cola");
+  expect(recoveringDetailText).toContain("En recuperación");
+  expect(recoveringDetailText).toContain("Nuevo commit en el PR de origen.");
+  expect(recoveringDetailText).not.toMatch(/sin actividad/i);
+  expect(recoveringDetailText).not.toContain("Commit publicado");
+
+  // 5d. renderBatchDetail, batchMap, and batchRow for scope repair without a recorded source branch
+  const branchlessRepair = {
+    ...stoppedRepair,
+    id: "88ee1122aabb",
+    originalBranch: undefined,
+    scopeRepair: {
+      reason: "Altera regla de aislamiento de usuarios",
+      alternative: false,
+      branch: undefined,
+    },
+  };
+  const branchlessRowText = textOf(api.batchRow(branchlessRepair));
+  expect(branchlessRowText).toContain("Rama del PR");
+  expect(branchlessRowText).not.toContain("claude/stitch-");
+
+  const branchlessMap = api.batchMap(branchlessRepair);
+  const branchlessMapText = textOf(branchlessMap);
+  expect(branchlessMapText).toContain("Rama del PR");
+  expect(branchlessMapText).not.toContain("claude/stitch-");
+  expect(
+    findAll(branchlessMap, (n) => n.tagName === "A" && Boolean(n.href?.includes("/tree/"))),
+  ).toHaveLength(0);
+
+  api.renderBatchDetail({ batch: branchlessRepair, recoveryNext: {} });
+  const branchlessDetail = elements.get("detail-content")!;
+  const branchlessDetailText = textOf(branchlessDetail);
+  expect(branchlessDetailText).toContain("Rama de origen");
+  expect(branchlessDetailText).toContain("Sin registro");
+  expect(branchlessDetailText).not.toContain("claude/stitch-");
+  expect(
+    findAll(branchlessDetail, (n) => n.tagName === "A" && Boolean(n.href?.includes("/tree/"))),
+  ).toHaveLength(0);
+  expect(
+    findAll(
+      branchlessDetail,
+      (n) => n.tagName === "A" && Boolean(n.href?.includes("claude/stitch-")),
+    ),
+  ).toHaveLength(0);
+  expect(findAll(branchlessDetail, (n) => n.className.includes("detail-links"))).toHaveLength(0);
+
+  // 6. renderBatchDetail for standard batch remains unchanged
+  api.renderBatchDetail({ batch: standardBatch, recoveryNext: {} });
+  const standardDetail = elements.get("detail-content")!;
+  const standardDetailText = textOf(standardDetail);
+  expect(standardDetailText).toContain("Integración");
+  expect(standardDetailText).toContain("PR de integración");
+  expect(standardDetailText).toContain("develop · squash");
+  expect(
+    findAll(
+      standardDetail,
+      (n) =>
+        n.tagName === "A" && Boolean(n.href?.includes("/tree/claude/stitch-" + standardBatch.id)),
+    ).length,
+  ).toBeGreaterThanOrEqual(1);
+
+  // 7. Paused project (repo stopped or global "*" pause) keeps stage, map, and row coherent
+  for (const stoppedList of [[repo], ["*"]]) {
+    snapshot.stopped = stoppedList;
+    for (const pausedBatch of [activeRepair, alternativeRepair, publishingRepair]) {
+      expect(api.batchStage(pausedBatch)[0]).toBe("En pausa");
+      expect(api.batchStage(pausedBatch)[1]).toBe("orange");
+
+      const pausedMap = api.batchMap(pausedBatch);
+      const pausedMapText = textOf(pausedMap);
+      expect(pausedMap.className).toContain("paused");
+      expect(pausedMap.className).not.toContain("live");
+      expect(pausedMapText).toContain("En pausa");
+      expect(pausedMapText).toContain("en pausa hasta que se reanude el proyecto");
+      expect(pausedMapText).toContain(pausedBatch.scopeRepair!.branch!);
+      expect(pausedMapText).not.toContain("Pendiente");
+      expect(pausedMapText).not.toContain("PR + CI");
+      expect(pausedMapText).not.toContain("develop");
+      expect(pausedMapText).not.toContain("Sin integrar");
+      noPublishOrActive(pausedMapText);
+
+      const mapReview = findAll(pausedMap, (n) => n.className.includes("map-node review"));
+      expect(mapReview.length).toBe(1);
+      expect(mapReview[0].className).toContain("stopped");
+      expect(textOf(mapReview[0])).toContain("En pausa");
+
+      const mapDest = findAll(pausedMap, (n) => n.className.includes("map-node destination"));
+      expect(mapDest.length).toBe(1);
+      expect(mapDest[0].className).toContain("stopped");
+      expect(mapDest[0].className).not.toContain("current");
+      expect(textOf(mapDest[0])).toContain("En pausa");
+
+      const pausedRow = api.batchRow(pausedBatch);
+      const pausedRowText = textOf(pausedRow);
+      expect(pausedRowText).toContain("En pausa");
+      expect(pausedRowText).toContain(pausedBatch.scopeRepair!.branch!);
+      noPublishOrActive(pausedRowText);
+      const pausedRowDest = findAll(pausedRow, (n) => n.className.includes("node branch"));
+      expect(pausedRowDest.length).toBe(1);
+      expect(pausedRowDest[0].className).toContain("stopped");
+      expect(pausedRowDest[0].title).toBe("feat/filtro-nivel · En pausa");
+    }
+
+    // Terminal published repair stays published even when the project is paused
+    const pausedPublishedMap = api.batchMap(publishedRepair);
+    expect(pausedPublishedMap.className).toContain("done");
+    expect(textOf(pausedPublishedMap)).toContain("Publicada");
+  }
+  snapshot.stopped = [];
+});
+
+test("processingInfo renders retry timestamps, switches timed active waits to clock icon, and omits merge on Astra error Loop PR detail", async () => {
+  const futureUntil = Date.now() + 5 * 60_000;
+  const pastUntil = Date.now() - 60_000;
+  const expectedTime = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(new Date(futureUntil));
+  const expectedDate = new Intl.DateTimeFormat("es-AR", {
+    timeZone: "America/Argentina/Buenos_Aires",
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(futureUntil));
+
+  const astraErrorRow = {
+    repo: "stitch-orchestrator",
+    num: 601,
+    title: "Astra error Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "a".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopFailed: true,
+    loopBlock:
+      "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+    eligibility: { status: "excluded", source: "worker", reasons: ["astra-error"] },
+    processing: {
+      status: "blocked",
+      reason:
+        "No se pudo confirmar la evaluación de Astra para este commit. Podés reintentarla manualmente.",
+    },
+    codexReview: "APPROVED",
+    canMerge: false,
+  };
+  const ciFailedRow = {
+    repo: "stitch-orchestrator",
+    num: 606,
+    title: "CI failed Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "f".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopFailed: true,
+    loopRetryAt: futureUntil,
+    loopBlock:
+      "Falta un resultado válido y exitoso de ambos controles de CI. Se volverá a consultar GitHub.",
+    processing: {
+      status: "blocked",
+      reason:
+        "Falta un resultado válido y exitoso de ambos controles de CI. Se volverá a consultar GitHub.",
+      until: futureUntil,
+    },
+    canMerge: false,
+  };
+  const backoffRow = {
+    repo: "stitch-orchestrator",
+    num: 602,
+    title: "Backoff Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "b".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    loopRetryAt: futureUntil,
+    loopBlock:
+      "El proveedor limitó las consultas. El worker reintentará la evaluación automáticamente.",
+    processing: {
+      status: "active",
+      reason:
+        "El proveedor limitó las consultas. El worker reintentará la evaluación automáticamente.",
+      until: futureUntil,
+    },
+    canMerge: false,
+  };
+  const runningRow = {
+    repo: "stitch-orchestrator",
+    num: 603,
+    title: "Actively running Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "c".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    processing: {
+      status: "active",
+      reason: "Esperando la revisión de Codex para este commit.",
+    },
+    canMerge: false,
+  };
+  const embeddedArtRow = {
+    repo,
+    num: 604,
+    title: "Embedded ART reason PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "d".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    processing: {
+      status: "eligible",
+      reason: `Espera otro PR compatible hasta las ${expectedTime} ART.`,
+      until: futureUntil,
+    },
+    canMerge: false,
+  };
+  const expiredActiveRow = {
+    repo: "stitch-orchestrator",
+    num: 605,
+    title: "Expired timer Loop PR",
+    state: "OPEN",
+    draft: false,
+    base: "develop",
+    sha: "e".repeat(40),
+    updated: "2026-04-01T12:00:00Z",
+    batchId: null,
+    loopPR: true,
+    processing: {
+      status: "active",
+      reason: "Se volverán a verificar la base y los dos controles de CI en GitHub.",
+      until: pastUntil,
+    },
+    canMerge: false,
+  };
+
+  const rows = [
+    astraErrorRow,
+    ciFailedRow,
+    backoffRow,
+    runningRow,
+    embeddedArtRow,
+    expiredActiveRow,
+  ];
+  const snap = sampleSnapshot({
+    repos: [repo],
+    prRepos: [repo, "stitch-orchestrator"],
+    batchRepos: [repo],
+    batches: [],
+    rows,
+  });
+  const h = createPanelHarness(snap, {
+    hash: "#prs",
+    fetchImpl: async (url: string) => {
+      if (url.startsWith("/dashboard/prs?")) {
+        return Response.json({
+          items: rows,
+          total: rows.length,
+          page: 0,
+          pageSize: 10,
+          counts: { "": rows.length, eligible: 1, active: 3, blocked: 2, manual: 0, closed: 0 },
+          otherCount: 0,
+        });
+      }
+      if (url.startsWith("/dashboard/pr?")) {
+        return Response.json({
+          pr: astraErrorRow,
+          scopeDecision: {
+            verdict: "error",
+            model: "Astra",
+            base: "f".repeat(40),
+            updated: Date.now(),
+            reason: "Provider 500",
+          },
+        });
+      }
+      return Response.json(snap);
+    },
+  });
+  for (const id of ["i-clock", "i-pulse", "i-reject", "i-check"]) {
+    h.elements.set(id, { id });
+  }
+  h.elements.get("repo").onchange?.();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const walk = (node: any, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) walk(child, out);
+    return out;
+  };
+  const textOf = (node: any): string =>
+    typeof node === "string"
+      ? node
+      : (node?.textContent || "") + (node?.children ?? []).map(textOf).join(" ");
+  const iconHrefs = (node: any): string[] =>
+    walk(node)
+      .filter((n) => n.tagName === "USE")
+      .map((n) => n.getAttribute("href"));
+
+  const prRows = walk(h.elements.get("list")).filter((n) =>
+    String(n.className || "").includes("pr-row"),
+  );
+  const rowByPr = (num: number) => prRows.find((r) => textOf(r).includes("#" + num));
+
+  // Persisted Astra error row: keeps reject icon and omits retry timestamp.
+  const r601 = rowByPr(601);
+  expect(
+    walk(r601).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+  expect(iconHrefs(r601)).toContain("#i-reject");
+
+  // Timed blocked row (ci_failed): renders HH:MM ART with full date tooltip and keeps reject icon.
+  const r606 = rowByPr(606);
+  const until606 = walk(r606).find((n) => String(n.className || "").includes("processing-until"));
+  expect(until606).toBeDefined();
+  expect(textOf(until606)).toBe(`Reintenta ${expectedTime} ART`);
+  expect(until606.title).toContain(expectedDate);
+  expect(iconHrefs(r606)).toContain("#i-reject");
+
+  // Timed active row (backoff): switches pulse icon to clock and renders retry time.
+  const r602 = rowByPr(602);
+  const until602 = walk(r602).find((n) => String(n.className || "").includes("processing-until"));
+  expect(until602).toBeDefined();
+  expect(textOf(until602)).toBe(`Reintenta ${expectedTime} ART`);
+  expect(until602.title).toContain(expectedDate);
+  expect(iconHrefs(r602)).toContain("#i-clock");
+  expect(iconHrefs(r602)).not.toContain("#i-pulse");
+
+  // Untimed active row: keeps pulse icon and omits retry timestamp.
+  const r603 = rowByPr(603);
+  expect(
+    walk(r603).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+  expect(iconHrefs(r603)).toContain("#i-pulse");
+
+  // Row with ART already in reason: does not duplicate timestamp.
+  const r604 = rowByPr(604);
+  expect(
+    walk(r604).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+
+  // Expired active row: omits retry timestamp and keeps pulse icon.
+  const r605 = rowByPr(605);
+  expect(
+    walk(r605).find((n) => String(n.className || "").includes("processing-until")),
+  ).toBeUndefined();
+  expect(iconHrefs(r605)).toContain("#i-pulse");
+
+  // PR detail modal for Astra error Loop PR shows manual retry button without retry timer and omits manual merge button.
+  const open601 = walk(r601).find(
+    (n) => n.tagName === "BUTTON" && n.dataset?.focusKey === "pr:stitch-orchestrator#601",
+  );
+  expect(open601).toBeDefined();
+  open601.onclick?.();
+  await new Promise((r) => setTimeout(r, 0));
+  const detailNode = h.elements.get("detail-content");
+  const detailText = textOf(detailNode);
+  expect(detailText).toContain("Reintentar evaluación de Astra");
+  expect(detailText).not.toContain(`Reintenta ${expectedTime} ART`);
+  const detailButtons = walk(detailNode)
+    .filter((n) => n.tagName === "BUTTON")
+    .map((n) => textOf(n));
+  expect(detailButtons.some((t) => /merge|integrar/i.test(t))).toBe(false);
+});
+
+test("conflictDialog preview resets both #detail and .dialog-body scrollTop to 0 and keeps .dialog-actions inside .resolution-panel", async () => {
+  type FakeNode = {
+    tagName: string;
+    className: string;
+    textContent: string;
+    type: string;
+    value: string;
+    checked: boolean;
+    disabled: boolean;
+    href: string;
+    open?: boolean;
+    scrollTop: number;
+    isConnected: boolean;
+    parentNode: FakeNode | null;
+    children: (FakeNode | string)[];
+    attrs: Map<string, string>;
+    onclick?: () => void;
+    onchange?: () => void;
+    append: (...items: (FakeNode | string | null | undefined)[]) => void;
+    replaceChildren: (...items: (FakeNode | string | null | undefined)[]) => void;
+    setAttribute: (name: string, value: string) => void;
+    getAttribute: (name: string) => string | null;
+    querySelector: (selector: string) => FakeNode | null;
+    querySelectorAll: (selector: string) => FakeNode[];
+    closest: (selector: string) => FakeNode | null;
+    addEventListener: () => void;
+    close: () => void;
+  };
+  const walk = (root: FakeNode): FakeNode[] => {
+    const out: FakeNode[] = [root];
+    for (const child of root.children) {
+      if (child && typeof child === "object") out.push(...walk(child));
+    }
+    return out;
+  };
+  const textOf = (node: FakeNode): string =>
+    node.textContent +
+    node.children.map((child) => (typeof child === "string" ? child : textOf(child))).join("");
+  const matchesClass = (node: FakeNode, cls: string) => node.className.split(/\s+/).includes(cls);
+  const makeNode = (tag: string, className = ""): FakeNode => {
+    const node: FakeNode = {
+      tagName: tag.toUpperCase(),
+      className,
+      textContent: "",
+      type: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      href: "",
+      scrollTop: 0,
+      isConnected: true,
+      parentNode: null,
+      children: [],
+      attrs: new Map(),
+      append(...items) {
+        for (const item of items) {
+          if (item === null || item === undefined) continue;
+          if (typeof item === "object") item.parentNode = node;
+          node.children.push(item);
+        }
+      },
+      replaceChildren(...items) {
+        for (const child of node.children) {
+          if (child && typeof child === "object") child.parentNode = null;
+        }
+        node.children = [];
+        node.append(...items);
+      },
+      setAttribute(name, value) {
+        node.attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return node.attrs.get(name) ?? null;
+      },
+      querySelector(selector) {
+        if (selector.startsWith(".")) {
+          const cls = selector.slice(1);
+          return walk(node).find((n) => n !== node && matchesClass(n, cls)) ?? null;
+        }
+        return null;
+      },
+      querySelectorAll(selector) {
+        const tags = new Set(selector.split(",").map((s) => s.trim().toUpperCase()));
+        return walk(node).filter((n) => n !== node && tags.has(n.tagName));
+      },
+      closest(selector) {
+        if (!selector.startsWith(".")) return null;
+        const cls = selector.slice(1);
+        let cur: FakeNode | null = node;
+        while (cur) {
+          if (matchesClass(cur, cls)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      addEventListener() {},
+      close() {
+        node.open = false;
+      },
+    };
+    return node;
+  };
+  const el = (tag: string, className = "", ...kids: (FakeNode | string)[]) => {
+    const node = makeNode(tag, className);
+    if (kids.length === 1 && typeof kids[0] === "string") node.textContent = kids[0];
+    else node.append(...kids);
+    return node;
+  };
+  const div = (className = "", ...kids: (FakeNode | string)[]) => el("div", className, ...kids);
+  const span = (className = "", ...kids: (FakeNode | string)[]) => el("span", className, ...kids);
+  const button = (
+    className: string,
+    title: string,
+    onclick: () => void,
+    ...kids: (FakeNode | string)[]
+  ) => {
+    const node = el("button", className, ...kids);
+    node.setAttribute("title", title);
+    node.onclick = onclick;
+    return node;
+  };
+
+  const detail = makeNode("dialog");
+  detail.open = true;
+  const detailContent = makeNode("div");
+  const dialogBody = makeNode("div", "dialog-body");
+  detailContent.append(dialogBody);
+  detail.append(detailContent);
+
+  const { conflictDialog } = new Function(
+    "$",
+    "el",
+    "div",
+    "span",
+    "button",
+    "icon",
+    "link",
+    "fields",
+    "reviewModels",
+    "createModalMutation",
+    "postForm",
+    "displayList",
+    "githubRepo",
+    "showDetail",
+    "refresh",
+    "wirePrDialogTrigger",
+    `${uiText("conflicts.js")}
+    return { conflictDialog };`,
+  )(
+    (id: string) => (id === "detail" ? detail : null),
+    el,
+    div,
+    span,
+    button,
+    (name: string) => el("svg", `icon icon-${name}`),
+    (repo: string, num: number, label: string) => el("a", "", `${repo}#${num} ${label}`),
+    (...entries: [string, string][]) =>
+      el("dl", "fields", ...entries.map(([k, v]) => el("dd", "", `${k}:${v}`))),
+    { opus: "Claude Opus", gpt: "GPT-5.4" },
+    () => ({
+      feedback: div("modal-feedback"),
+      setIdle() {},
+      setSubmitting() {},
+      setStale() {},
+      setError() {},
+    }),
+    async () => ({
+      reloaded: false,
+      stale: false,
+      data: {
+        result: "proposed",
+        id: "prop-1",
+        model: "Claude Opus",
+        branch: "feature/long-conflict",
+        base: "bbbbbbb1234567890",
+        blocks: Array.from({ length: 6 }, (_, i) => ({
+          id: `H${i + 1}`,
+          path: `src/file-${i + 1}.ts`,
+          pr: `const prLine${i + 1} = true;`,
+          develop: `const devLine${i + 1} = false;`,
+          text: `const mergedLine${i + 1} = true;`,
+          before: "// before\n",
+          after: "\n// after",
+        })),
+      },
+    }),
+    () => {},
+    (repo: string) => repo,
+    (_title: string, ...content: FakeNode[]) => {
+      dialogBody.replaceChildren(...content);
+      dialogBody.scrollTop = 0;
+    },
+    () => {},
+    (btn: FakeNode) => btn,
+  );
+
+  const pr = {
+    repo: "stitch-orchestrator",
+    num: 42,
+    title: "Long conflict proposal",
+    sha: "a".repeat(40),
+    base: "develop",
+    conflictFix: {
+      result: "ready",
+      models: [{ family: "opus", provider: "Anthropic", available: true }],
+    },
+  };
+
+  conflictDialog(pr);
+
+  // Simulate user having scrolled down in .dialog-body and #detail (e.g. max-height: 560px whole-dialog scroll) before preview loads.
+  dialogBody.scrollTop = 420;
+  detail.scrollTop = 180;
+
+  const checkbox = walk(dialogBody).find((n) => n.tagName === "INPUT" && n.type === "checkbox");
+  const generateBtn = walk(dialogBody).find(
+    (n) => n.tagName === "BUTTON" && n.textContent === "Generar propuesta",
+  );
+  expect(checkbox).toBeTruthy();
+  expect(generateBtn).toBeTruthy();
+  checkbox!.checked = true;
+  checkbox!.onchange?.();
+  await generateBtn!.onclick?.();
+
+  expect(dialogBody.scrollTop).toBe(0);
+  expect(detail.scrollTop).toBe(0);
+  const actions = walk(dialogBody).find((n) => n.className.includes("dialog-actions"));
+  expect(actions).toBeTruthy();
+  expect(actions?.closest(".resolution-panel")).not.toBeNull();
+  const actionButtons = walk(actions!)
+    .filter((n) => n.tagName === "BUTTON")
+    .map((n) => textOf(n));
+  expect(actionButtons).toContain("Descartar propuesta");
+  expect(actionButtons).toContain("Aplicar al PR");
+});
+
+test("openHelp, showDetail, and manual release #modal reset scrollTop on both <dialog> and .dialog-body", () => {
+  const { api, document } = createPanelHarness(sampleSnapshot());
+
+  const makeDialogBody = (owner: any) => {
+    const body = {
+      tagName: "DIV",
+      className: "dialog-body",
+      scrollTop: 0,
+      children: [] as any[],
+      append(...items: any[]) {
+        this.children.push(...items);
+      },
+      replaceChildren(...items: any[]) {
+        this.children = [...items];
+      },
+    };
+    owner.querySelector = (sel: string) => (sel === ".dialog-body" ? body : null);
+    return body;
+  };
+
+  // 1. openHelp resets both #help and #help .dialog-body
+  const helpDialog = document.getElementById("help");
+  const helpBody = makeDialogBody(helpDialog);
+  helpDialog.scrollTop = 240;
+  helpBody.scrollTop = 360;
+  api.openHelp();
+  expect(helpDialog.open).toBeTrue();
+  expect(helpDialog.scrollTop).toBe(0);
+  expect(helpBody.scrollTop).toBe(0);
+
+  // 2. showDetail resets both #detail and .dialog-body on initial open and when switching views while open
+  const detailDialog = document.getElementById("detail");
+  const detailContent = document.getElementById("detail-content");
+  detailContent.querySelector = (sel: string) => {
+    if (sel !== ".dialog-body") return null;
+    const findBody = (node: any): any => {
+      if (!node || typeof node !== "object") return null;
+      if (typeof node.className === "string" && node.className.split(/\s+/).includes("dialog-body"))
+        return node;
+      for (const child of node.children ?? []) {
+        const hit = findBody(child);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    for (const child of detailContent.children ?? []) {
+      const hit = findBody(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  detailDialog.scrollTop = 190;
+  api.showDetail("Primera vista", { tagName: "P", className: "", textContent: "Contenido 1" });
+  expect(detailDialog.open).toBeTrue();
+  expect(detailDialog.scrollTop).toBe(0);
+  const firstBody = detailContent.querySelector(".dialog-body");
+  expect(firstBody).toBeTruthy();
+  expect(firstBody.scrollTop).toBe(0);
+
+  // Simulate scrolling both #detail (short viewport) and a reused self-shelled .dialog-body before switching views
+  detailDialog.scrollTop = 275;
+  firstBody.scrollTop = 310;
+  const selfShelledBody = {
+    tagName: "DIV",
+    className: "dialog-body",
+    scrollTop: 415,
+    children: [] as any[],
+  };
+  const selfShelledPanel = {
+    tagName: "DIV",
+    className: "selector-panel",
+    children: [selfShelledBody],
+  };
+  api.showDetail("Selector de modelos", selfShelledPanel);
+  expect(detailDialog.scrollTop).toBe(0);
+  expect(selfShelledBody.scrollTop).toBe(0);
+
+  // 3. Opening manual release #modal resets both #modal and #modal .dialog-body
+  const modalDialog = document.getElementById("modal");
+  const modalBody = makeDialogBody(modalDialog);
+  modalDialog.scrollTop = 165;
+  modalBody.scrollTop = 290;
+  document.getElementById("new").onclick();
+  expect(modalDialog.open).toBeTrue();
+  expect(modalDialog.scrollTop).toBe(0);
+  expect(modalBody.scrollTop).toBe(0);
+});
+
+test("showDetail with real .dialog-header keeps title and confirmation actions outside .dialog-body and updates title across views", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-test");
+  expect(html).toMatch(
+    /<dialog id="detail" aria-labelledby="detail-title">\s*<div class="dialog-header">\s*<h2 id="detail-title" tabindex="-1"><\/h2>[\s\S]*?<button class="quiet dismiss"[\s\S]*?<\/div>\s*<div id="detail-content"><\/div>\s*<\/dialog>/,
+  );
+
+  const { api, document } = createPanelHarness(sampleSnapshot());
+  const detailDialog = document.getElementById("detail");
+  const detailHeader = document.createElement("div");
+  detailHeader.className = "dialog-header";
+  const detailTitle = document.getElementById("detail-title");
+  detailTitle.tagName = "H2";
+  detailTitle.tabIndex = -1;
+  const dismissBtn = document.createElement("button");
+  dismissBtn.className = "quiet dismiss";
+  const detailContent = document.getElementById("detail-content");
+
+  detailHeader.append(detailTitle, dismissBtn);
+  detailTitle.parentNode = detailHeader;
+  dismissBtn.parentNode = detailHeader;
+  detailDialog.append(detailHeader, detailContent);
+  detailHeader.parentNode = detailDialog;
+  detailContent.parentNode = detailDialog;
+
+  const hasClass = (node: any, cls: string) =>
+    typeof node?.className === "string" && node.className.split(/\s+/).includes(cls);
+  const findAll = (root: any, pred: (n: any) => boolean): any[] => {
+    const out: any[] = [];
+    const visit = (node: any) => {
+      if (!node || typeof node !== "object") return;
+      if (pred(node)) out.push(node);
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(root);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  const mergeRow = {
+    repo: ownRepo,
+    num: 12,
+    sha: "a".repeat(40),
+    title: "Test PR",
+    base: "develop",
+    codexReview: "CLEAN",
+    canMerge: true,
+  };
+  api.confirmMerge(mergeRow);
+
+  expect(detailDialog.open).toBeTrue();
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Mergear en develop");
+  expect(document.activeElement).toBe(detailTitle);
+  expect(detailContent.contains(detailTitle)).toBeFalse();
+  expect(detailContent.classList.contains("dialog-shell")).toBeFalse();
+  expect(detailContent.children).toHaveLength(2);
+
+  const [mergeBody, mergeFooter] = detailContent.children;
+  expect(hasClass(mergeBody, "dialog-body")).toBeTrue();
+  expect(hasClass(mergeFooter, "modal-footer")).toBeTrue();
+  expect(findAll(mergeBody, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => hasClass(n, "modal-footer"))).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => hasClass(n, "dialog-actions"))).toHaveLength(0);
+  expect(findAll(mergeBody, (n) => n.tagName === "BUTTON")).toHaveLength(0);
+  expect(textOf(mergeBody)).toContain(`${ownRepo} #12`);
+  expect(textOf(mergeBody)).toContain("integrará este PR en develop");
+
+  const mergeActions = findAll(mergeFooter, (n) => hasClass(n, "dialog-actions"));
+  expect(mergeActions).toHaveLength(1);
+  const mergeButtons = findAll(mergeActions[0], (n) => n.tagName === "BUTTON").map((n) =>
+    textOf(n),
+  );
+  expect(mergeButtons).toContain("Cancelar");
+  expect(mergeButtons).toContain("Confirmar merge");
+
+  const codexRow = {
+    repo: ownRepo,
+    num: 13,
+    sha: "b".repeat(40),
+    title: "Codex PR",
+    base: "develop",
+    state: "OPEN",
+    reviewAction: { kind: "codex", status: "ready" },
+  };
+  api.confirmReview(codexRow);
+
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Revisión de Codex sin merge");
+  expect(document.activeElement).toBe(detailTitle);
+  expect(detailContent.children).toHaveLength(2);
+
+  const [reviewBody, reviewFooter] = detailContent.children;
+  expect(hasClass(reviewBody, "dialog-body")).toBeTrue();
+  expect(hasClass(reviewFooter, "modal-footer")).toBeTrue();
+  expect(findAll(reviewBody, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(0);
+  expect(findAll(reviewBody, (n) => hasClass(n, "dialog-actions"))).toHaveLength(0);
+  expect(textOf(reviewBody)).toContain(`${ownRepo} #13`);
+
+  const reviewActions = findAll(reviewFooter, (n) => hasClass(n, "dialog-actions"));
+  expect(reviewActions).toHaveLength(1);
+  const reviewButtons = findAll(reviewActions[0], (n) => n.tagName === "BUTTON").map((n) =>
+    textOf(n),
+  );
+  expect(reviewButtons).toContain("Cancelar");
+  expect(reviewButtons).toContain("Pedir revisión");
+
+  const selectorPanel = document.createElement("div");
+  selectorPanel.className = "selector-panel";
+  api.showDetail("Selector de modelos", selectorPanel);
+  expect(detailTitle.parentNode).toBe(detailHeader);
+  expect(detailTitle.textContent).toBe("Selector de modelos");
+  expect(detailContent.classList.contains("dialog-shell")).toBeTrue();
+  expect(detailContent.children).toEqual([selectorPanel]);
+  expect(findAll(detailContent, (n) => n.id === "detail-title" || n.tagName === "H2")).toHaveLength(
+    0,
+  );
+
+  api.confirmMerge(mergeRow);
+  expect(detailContent.classList.contains("dialog-shell")).toBeFalse();
+  expect(detailTitle.textContent).toBe("Mergear en develop");
+});
+
 test("only an authorized release project can change its own schedule at the current revision", async () => {
   const { send, login, panel } = setup();
   const settings = {
@@ -15501,6 +17298,327 @@ test("only an authorized release project can change its own schedule at the curr
   expect((await send("/release", retry, origin, json)).status).toBe(200);
   expect(panel.releases.list()).toHaveLength(1);
   expect(panel.releases.list()[0]).toMatchObject({ state: "monitoring", merge: x.merge });
+});
+
+test("editReleasePolicy uses inline validation, hides time in manual mode, and preserves valid schedule payload", async () => {
+  const { send, login } = setup();
+  await login();
+  const initialData = await (await send("/data")).json();
+  const nextAt = Date.UTC(2026, 11, 24, 2, 0, 0);
+
+  class PolicyFormData {
+    entries: Array<[string, string]> = [];
+    constructor(form: any) {
+      const walkInputs = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (
+          (node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          node.name &&
+          !node.disabled
+        ) {
+          if (node.type === "checkbox" && !node.checked) return;
+          this.entries.push([node.name, String(node.value ?? "")]);
+        }
+        for (const child of node.children ?? []) walkInputs(child);
+      };
+      walkInputs(form);
+    }
+    append(k: string, v: string) {
+      this.entries.push([k, String(v)]);
+    }
+    [Symbol.iterator]() {
+      return this.entries[Symbol.iterator]();
+    }
+  }
+
+  let fetchCalls = 0;
+  let lastSubmittedBody: Record<string, string> | null = null;
+  const h = createPanelHarness(
+    sampleSnapshot({
+      csrf: initialData.csrf,
+      publish: [repo],
+      releaseSettings: {
+        [repo]: {
+          revision: 0,
+          scheduled: true,
+          days: [1, 2, 3, 4, 5],
+          time: "23:00",
+          timeoutMinutes: 60,
+          retries: 2,
+          retryMinutes: 5,
+          nextAt,
+        },
+      },
+    }),
+    {
+      manualTimers: true,
+      formData: PolicyFormData,
+      fetchImpl: async (url, init) => {
+        fetchCalls++;
+        const params = new URLSearchParams(init?.body ?? "");
+        lastSubmittedBody = Object.fromEntries(params.entries());
+        const path = String(url).replace("/dashboard", "");
+        return send(path, lastSubmittedBody, origin, { accept: "application/json" });
+      },
+    },
+  );
+
+  const detailEl = h.document.getElementById("detail");
+  const detailContent = h.document.getElementById("detail-content");
+  detailEl.append(detailContent);
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+
+  h.api.editReleasePolicy(repo);
+  const form = findAll(detailContent, (el) => el.tagName === "FORM")[0];
+  expect(form).toBeDefined();
+  expect(form.noValidate).toBeTrue();
+
+  const mode = findAll(form, (el) => el.tagName === "SELECT" && el.name === "mode")[0];
+  const timeInput = findAll(form, (el) => el.tagName === "INPUT" && el.name === "time")[0];
+  const timeRow = findAll(
+    form,
+    (el) => el.tagName === "LABEL" && (el.children ?? []).includes(timeInput),
+  )[0];
+  const daysFieldset = findAll(form, (el) => el.tagName === "FIELDSET")[0];
+  const checkboxes = findAll(
+    daysFieldset,
+    (el) => el.tagName === "INPUT" && el.type === "checkbox",
+  );
+  const daysError = findAll(form, (el) => el.id === "policy-days-error")[0];
+  const hint = findAll(form, (el) => el.className === "footer-hint")[0];
+  const timeoutInput = findAll(form, (el) => el.name === "timeoutMinutes")[0];
+  const retriesInput = findAll(form, (el) => el.name === "retries")[0];
+  const retryMinutesInput = findAll(form, (el) => el.name === "retryMinutes")[0];
+  const modalAlert = findAll(form, (el) => el.className.includes("modal-alert"))[0];
+
+  expect(checkboxes).toHaveLength(7);
+  expect(daysError.hidden).toBeTrue();
+  expect(hint.textContent).toContain("La ventana dura una hora.");
+
+  // 1. Uncheck all weekdays and submit in scheduled mode -> inline error, no fetch, no native tooltip.
+  for (const box of checkboxes) box.checked = false;
+  daysFieldset.onchange?.({ type: "change" });
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(daysError.hidden).toBeFalse();
+  expect(daysError.textContent).toBe("Elegí al menos un día.");
+  expect(daysFieldset.getAttribute("aria-invalid")).toBe("true");
+  expect(h.document.activeElement).toBe(checkboxes[0]);
+
+  // 2. Selecting any weekday immediately clears the inline error.
+  checkboxes[0].checked = true;
+  daysFieldset.onchange?.({ type: "change" });
+  expect(daysError.hidden).toBeTrue();
+  expect(daysError.textContent).toBe("");
+  expect(daysFieldset.getAttribute("aria-invalid")).toBeNull();
+
+  // 3. Out-of-bounds numeric values are caught inline before submitMutation.
+  timeoutInput.value = "5";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(timeoutInput.getAttribute("aria-invalid")).toBe("true");
+  expect(textOf(modalAlert)).toContain("15");
+  expect(h.document.activeElement).toBe(timeoutInput);
+  timeoutInput.value = "60";
+  timeoutInput.oninput?.({ type: "input" });
+  expect(timeoutInput.getAttribute("aria-invalid")).toBeNull();
+
+  retriesInput.value = "11";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(retriesInput.getAttribute("aria-invalid")).toBe("true");
+  retriesInput.value = "2";
+  retriesInput.oninput?.({ type: "input" });
+
+  retryMinutesInput.value = "0";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(retryMinutesInput.getAttribute("aria-invalid")).toBe("true");
+  retryMinutesInput.value = "5";
+  retryMinutesInput.oninput?.({ type: "input" });
+
+  // 4. Submitting an invalid time shows an inline error, and switching to Solo manual
+  //    clears the time error, hides Hora de Buenos Aires and Días de publicación, updates hint,
+  //    preserves last valid time & days even if zero days were checked, and saves with HTTP 200.
+  timeInput.value = "21:30";
+  timeInput.oninput?.({ type: "input" });
+  timeInput.value = "99:99";
+  form.onsubmit({ preventDefault() {} });
+  expect(fetchCalls).toBe(0);
+  expect(timeInput.getAttribute("aria-invalid")).toBe("true");
+  expect(textOf(modalAlert)).toBe("Elegí un horario válido en formato HH:MM.");
+  expect(h.document.activeElement).toBe(timeInput);
+
+  for (const box of checkboxes) box.checked = false;
+  daysFieldset.onchange?.({ type: "change" });
+  mode.value = "manual";
+  mode.onchange?.({ type: "change" });
+  expect(timeRow.hidden).toBeTrue();
+  expect(timeInput.value).toBe("21:30");
+  expect(timeInput.getAttribute("aria-invalid")).toBeNull();
+  expect(textOf(modalAlert)).toBe("");
+  expect(daysFieldset.hidden).toBeTrue();
+  expect(daysError.hidden).toBeTrue();
+  expect(hint.textContent).not.toContain("La ventana dura una hora.");
+  expect(hint.textContent).toContain("manual");
+
+  form.setAttribute("action", "/dashboard/release-settings");
+  form.onsubmit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  expect(fetchCalls).toBe(1);
+  expect(lastSubmittedBody).toMatchObject({
+    repo,
+    mode: "manual",
+    time: "21:30",
+    days: "1",
+    timeoutMinutes: "60",
+    retries: "2",
+    retryMinutes: "5",
+  });
+});
+
+test("showReleases attributes next scheduled project(s) and splits active retry footer from policy settings", () => {
+  const nextEarly = Date.UTC(2026, 11, 24, 2, 0, 0);
+  const nextLate = Date.UTC(2026, 11, 25, 2, 0, 0);
+  const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+
+  const makeRelease = (r: string, extra: Record<string, unknown> = {}) => ({
+    repo: r,
+    version: "nightly-2026-12-23",
+    state: "failed",
+    start: Date.UTC(2026, 11, 23, 23, 0, 0),
+    updated: Date.UTC(2026, 11, 23, 23, 5, 0),
+    retryAt: null,
+    ...extra,
+  });
+
+  const snap = sampleSnapshot({
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [],
+    releases: [makeRelease(repo, { retryAt }), makeRelease(secondRepo, { state: "done" })],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextLate,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const h = createPanelHarness(snap, { manualTimers: true });
+  const detailContent = h.document.getElementById("detail-content");
+  const projectsEl = h.document.getElementById("projects");
+  const nextRepoEl = h.document.getElementById("next-release-repo");
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+  const modalTitle = () => textOf(findAll(detailContent, (el) => el.id === "detail-title")[0]);
+
+  // 1. Single earliest unpaused project is shown under Próxima ventana.
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(nextRepoEl.hidden).toBeFalse();
+  expect(nextRepoEl.textContent).toBe(repo);
+
+  // 2. Active retryAt splits the footer: Reintento opens releaseDetail, settings icon opens editReleasePolicy.
+  const cards = projectsEl.children;
+  expect(cards).toHaveLength(3);
+  const retryCard = cards[0];
+  const retryFooter = findAll(retryCard, (el) => el.className.includes("policy-footer"))[0];
+  expect(retryFooter).toBeDefined();
+  const retryBtn = findAll(retryFooter, (el) => el.className.includes("policy-retry"))[0];
+  const settingsBtn = findAll(retryFooter, (el) => el.className.includes("policy-settings"))[0];
+  expect(textOf(retryBtn)).toContain("Reintento ·");
+  expect(settingsBtn.getAttribute("aria-label")).toBe("Configurar releases de " + repo);
+
+  retryBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe(repo);
+  expect(textOf(detailContent)).toContain("nightly-2026-12-23");
+  expect(
+    findAll(
+      detailContent,
+      (el) =>
+        el.tagName === "FORM" && findAll(el, (c) => c.className === "release-policy").length > 0,
+    ),
+  ).toHaveLength(0);
+
+  settingsBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe("Releases · " + repo);
+  expect(
+    findAll(
+      detailContent,
+      (el) =>
+        el.tagName === "FORM" && findAll(el, (c) => c.className === "release-policy").length > 0,
+    ),
+  ).toHaveLength(1);
+
+  // 3. Non-retry card keeps single .policy-edit button.
+  const normalCard = cards[1];
+  expect(findAll(normalCard, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
+  expect(findAll(normalCard, (el) => el.className.includes("policy-edit"))).toHaveLength(1);
+
+  // 4. Multiple projects sharing earliest nextAt render "<repo> y N más".
+  h.api.getData().releaseSettings[secondRepo].nextAt = nextEarly;
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(nextRepoEl.hidden).toBeFalse();
+  expect(nextRepoEl.textContent).toBe(repo + " y 1 más");
+
+  // 5. No scheduled project hides #next-release-repo.
+  h.api.showReleases([thirdRepo]);
+  expect(nextRepoEl.hidden).toBeTrue();
+  expect(nextRepoEl.textContent).toBe("");
+});
+
+test("dashboardPage includes #next-release-repo in the schedule card", () => {
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('id="next-release-repo"');
 });
 
 test("Loops surfaces blocked/error goals globally, separates calm info/healthy progress, localizes health labels, and marks collapsed blocked projects", async () => {
