@@ -20,6 +20,9 @@ test("Bun version is pinned consistently across .bun-version, package.json, and 
     .split(/\r?\n/, 1)[0]
     ?.trim();
 
+  expect(readFileSync(resolve(root, "Dockerfile.ui"), "utf8").split(/\r?\n/, 1)[0].trim()).toBe(
+    dockerfileFirstLine,
+  );
   const [image, ...pins] = dockerfileFirstLine.split("@");
   expect(image).toBe(`FROM oven/bun:${bunVersion}`);
   if (pins.length) {

@@ -1,0 +1,16 @@
+# Deploy dashboard changes independently
+
+Status — Done
+
+Fran approved the two-service plan and requested a separate PR to develop, Dokploy preparation and a continuity test. The current Bun process serves the private page and schedules batches. Replacing that process to ship a visual edit interrupts work.
+
+## Acceptance
+
+1. Keep one worker with its existing SQLite volume, session store, OAuth, actions, API, public status and health. A dashboard rollout must require no worker change or restart.
+2. Serve the private page and assets on the existing origin from an independently replaceable UI with no persistent state, worker credentials or scheduling code. Use the authenticated snapshot. Preserve session expiry, CSRF, CSP and private cache behavior. Fail closed on an unavailable or incompatible API.
+3. Build and smoke-test separate, independently selectable images. Prepare manual Dokploy routing, readiness checks and rollback. Support the existing combined service during migration. No live rollout, database migration or change to automatic scheduling.
+4. Exercise a real in-flight batch with offline providers across UI replacement. Verify continued progress, the same worker, session and reservation, and no duplicate work. Document limitations of the local test.
+
+## Spec refinement
+
+The two-service plan was approved before this implementation request. The PR covers packaging and verification, with production activation separate.

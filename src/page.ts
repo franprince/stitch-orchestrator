@@ -263,6 +263,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
   </div>
   <div class="dialog-body">
   <h3>Actividad por proyecto</h3>
+  <p>Cuando el panel se despliega por separado, los lotes siguen en curso durante una actualización de la interfaz. Recargá la página para ver los cambios. La sesión depende del worker.</p>
   <p>En <strong>Resumen</strong>, elegí un proyecto para ver sus PRs abiertos o un contador para ir a esa cola. La búsqueda, los filtros y la página del mapa solo afectan la lista inferior. <strong>Global</strong> abre los límites compartidos de tareas, lotes y revisiones.</p>
   <p><strong>Loops</strong> muestra cuántos objetivos están en estado óptimo. Abrí el detalle para revisar tareas y avisos. Si solo avanzó <code>develop</code>, el worker renueva las aprobaciones de a una por proyecto. Si el reintento vence sin un veredicto, espera nueva evidencia antes de pedir una corrección.</p>
   <p>En <strong>Revisión y CI</strong> podés abrir el lote en curso. El CI en la PC libera el turno global y espera resultados para el mismo commit. <strong>Última publicación</strong> abre la release o el estado del despliegue directo en Dokploy.</p>

@@ -11,3 +11,4 @@
 | 2026-12-23 | [Managed CI](2026-12-23-managed-ci/spec.md)                         | Done   | Automatically check managed projects and recover verified billing failures.                 |
 | 2026-12-24 | [Custom CI](2026-12-24-custom-ci/spec.md)                           | Done   | Recover private billing refusals with the native workflow jobs across managed projects.     |
 | 2026-12-24 | [Dashboard overview](2026-12-24-dashboard-overview/spec.md)         | Done   | Explain current work, waits and operator actions across the private dashboard.              |
+| 2026-12-24 | [Independent dashboard](2026-12-24-independent-dashboard/spec.md)   | Done   | Deploy the UI without interrupting an active worker batch.                                  |
