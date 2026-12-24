@@ -4248,3 +4248,45 @@ test("verification errors mark only the live snapshot in run() and automate()", 
     expect(loops.view().projects[0].error).toBeUndefined();
   }
 });
+
+test("GitHub sync error during automate() prevents starting work even while timestamp stays fresh", async () => {
+  // 1. Mid-preflight sync_status error with an unchanged fresh fetched timestamp blocks starting work.
+  {
+    const { loops, db, api, started } = automaticExample();
+    api.check = async () => {
+      db.run("INSERT OR REPLACE INTO sync_status(repo,state,stamp,error) VALUES(?,?,?,?)", [
+        repo,
+        "error",
+        new Date().toISOString(),
+        "HTTP 503",
+      ]);
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  }
+
+  // 2. Explicit !errors.has(repo) guard in automate() blocks starting work even if fresh still contains repo.
+  {
+    const { loops, api, started } = automaticExample();
+    type GithubFreshness = {
+      stamps: Map<string, number>;
+      errors: Map<string, string>;
+      fresh: Set<string>;
+    };
+    const internal = loops as unknown as { githubFreshness(now: number): GithubFreshness };
+    const realFreshness = internal.githubFreshness.bind(loops);
+    let injectError = false;
+    internal.githubFreshness = (now: number) => {
+      const result = realFreshness(now);
+      if (injectError) result.errors.set(repo, "HTTP 503");
+      return result;
+    };
+    api.check = async () => {
+      injectError = true;
+      return true;
+    };
+    await loops.tick();
+    expect(started).toEqual([]);
+  }
+});

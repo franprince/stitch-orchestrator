@@ -1121,6 +1121,7 @@ export class Loops {
       this.settings().revision === settingsRevision &&
       recentSync(syncAt, now) &&
       latest.fresh.has(repo) &&
+      !latest.errors.has(repo) &&
       latest.stamps.get(repo) === githubStamp
     );
   }
