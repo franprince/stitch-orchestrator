@@ -2,3 +2,5 @@
 2. Recognize the workflow for managed projects, validate the job contract, and extend private dispatch to registered imports.
 3. Provision the same reviewed file through a bounded setup PR on future imports. Preserve native workflows, reject unsupported suites and recheck membership and GitHub state before writes.
 4. Verify both test suites and roll out the dispatcher, application and worker. Check live deployment and queue health.
+5. Revisit completed requests in Loop review. Bind PC confirmation to the exact imported PR, revisions and job IDs over the existing SSH channel. Keep the merge decision in the worker.
+6. Test refusal, expiry, unrelated failures, changed bases and duplicate protection. Verify the rollout separately against Bookmark Save.

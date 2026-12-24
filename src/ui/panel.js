@@ -1563,7 +1563,9 @@ function boardLoops(repo) {
 
 function boardStep(repo, key, state, symbol, detail, action, dialog = false) {
   const [label, color] = state;
-  const area = key === "work" ? "Revisión y CI" : "Última publicación";
+  const area = { work: "Revisión y CI", "post-merge": "Post-merge", release: "Última publicación" }[
+    key
+  ];
   const control = boardButton(
     repo,
     key,
@@ -1637,6 +1639,111 @@ function boardWork(repo, turn, batch, warning) {
     return span("board-na", counts && !warning ? "Sin actividad" : "Sin datos de revisión");
   const [, label, tone, symbol] = processingStates[queue];
   return boardStep(repo, "work", [label, tone], symbol, "Ver PRs", () => openQueue(repo, queue));
+}
+
+const postMergeStates = {
+  pending: ["En cola", "blue"],
+  running: ["En curso", "blue"],
+  success: ["Pasó", "green"],
+  failure: ["Falló", "pink"],
+  cancelled: ["Cancelado", "orange"],
+  skipped: ["Omitido", "muted"],
+  unknown: ["Sin confirmar", "muted"],
+};
+
+function postMergeState(runs) {
+  if (!runs.length) return ["Sin checks", "muted"];
+  const states = runs.flatMap((run) => [
+    run.state === "success" && !run.jobs.length ? "unknown" : run.state,
+    ...run.jobs.map((job) => job.state),
+  ]);
+  for (const key of ["failure", "running", "pending", "cancelled", "unknown", "skipped"]) {
+    if (states.includes(key)) {
+      if (key === "skipped" && states.includes("success")) return ["Parcial", "orange"];
+      return postMergeStates[key];
+    }
+  }
+  return states.every((s) => s === "success") ? postMergeStates.success : postMergeStates.unknown;
+}
+
+function jobOrigin(runner) {
+  if (!runner) return "Sin ejecutar";
+  return runner === "unknown" ? "Origen sin confirmar" : runner;
+}
+
+function postMergeDetail(repo, entry) {
+  const content = [
+    fields(
+      [
+        "Commit",
+        githubLink(
+          repo,
+          "/commit/" + entry.sha,
+          "flex",
+          entry.branch + " · " + entry.sha.slice(0, 7),
+          icon("external"),
+        ),
+      ],
+      ["Última lectura", date(entry.at)],
+    ),
+  ];
+  if (entry.stale)
+    content.unshift(
+      div(
+        "callout orange",
+        icon("warning"),
+        "Sin actualizar. Se muestra la última lectura disponible.",
+      ),
+    );
+  if (!entry.runs.length)
+    content.push(el("p", "muted", "No se encontraron ejecuciones post-merge para este commit."));
+  function addRun(run) {
+    const link = githubLink(
+      repo,
+      "/actions/runs/" + run.id + "/attempts/" + run.attempt,
+      "flex",
+      run.name + " · intento " + run.attempt,
+      icon("external"),
+    );
+    content.push(div("detail-links flex", link, badge(postMergeState([run]))));
+    if (run.jobs.length)
+      content.push(
+        fields(
+          ...run.jobs.map((job) => [
+            job.name,
+            span("flex", badge(postMergeStates[job.state]), jobOrigin(job.runner)),
+          ]),
+        ),
+      );
+  }
+  for (const run of entry.runs) addRun(run);
+  if (entry.original.length) {
+    content.push(el("h3", "", "Intento original en GitHub"));
+    for (const run of entry.original) addRun(run);
+  }
+  showDetail("Post-merge · " + repo, ...content);
+}
+
+function boardPostMerge(repo) {
+  const entry = data.postMerge?.[repo];
+  if (!entry) return span("board-na", span("board-area", "Post-merge"), "Sin datos");
+  const state = entry.stale ? ["Sin actualizar", "orange"] : postMergeState(entry.runs);
+  const runners = new Set(
+    entry.runs.flatMap((run) => run.jobs.map((job) => job.runner)).filter(Boolean),
+  );
+  const origin = [...runners].map(jobOrigin).join(" + ");
+  const detail = [origin || (entry.runs.length ? "Sin ejecutar" : ""), entry.branch]
+    .filter(Boolean)
+    .join(" · ");
+  return boardStep(
+    repo,
+    "post-merge",
+    state,
+    state[1] === "green" ? "check" : state[1] === "blue" ? "clock" : "pulse",
+    detail,
+    () => postMergeDetail(repo, entry),
+    true,
+  );
 }
 
 function boardRelease(repo, latest) {
@@ -1726,6 +1833,7 @@ function renderProjectBoard(repos) {
     span("flex", icon("loops"), "Loops"),
     queueCounts(scope, true),
     span("flex", icon("workflow"), "Revisión y CI"),
+    span("flex", icon("check"), "Post-merge"),
     span("flex", icon("rocket"), "Última publicación"),
   );
   const turns = new Map(data.turns?.map((t) => [t.repo, t]));
@@ -1746,6 +1854,7 @@ function renderProjectBoard(repos) {
       boardLoops(repo),
       queueCounts(repo),
       boardWork(repo, turn, batch, warning),
+      boardPostMerge(repo),
       boardRelease(repo, releases.get(repo)),
     );
     row.setAttribute("role", "group");

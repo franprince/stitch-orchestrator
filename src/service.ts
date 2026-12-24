@@ -128,6 +128,14 @@ if (cmd === "refresh-release") {
     }
   }
   if (configured) void maintainDependencies();
+  async function refreshPostMerge() {
+    try {
+      await panel.postMerge.refresh(panel.scopes, releaseRepos);
+    } finally {
+      setTimeout(refreshPostMerge, 180000);
+    }
+  }
+  if (configured && panel.login.ready) void refreshPostMerge();
   // Background work is independent from the release/CI cycle.
   const prepared = new Map<string, number>();
   async function onboard() {

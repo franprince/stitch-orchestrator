@@ -81,6 +81,14 @@ systemctl --user enable --now stitch-ci.service
 
 El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
+## Confirmación de Loops
+
+Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
+
+Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee todos los checks y estados del commit, las anotaciones de facturación y los pasos reales. Confirma por SSH con `bun src/loop-checks.ts ID` solo el pedido vigente, ligado al PR, rama, base, punta, ejecución y job. El comprobante dura tres minutos. El worker vuelve a verificar la aprobación, los jobs y el estado de merge. Un check adicional fallido o pendiente impide la confirmación. Buscá **Loop CI** en el registro del servicio.
+
+Si solo hay ejecuciones de otra base, la PC pide una ejecución normal con `stitch-ci` una vez por pedido. Ante una respuesta incierta revisá la reserva `dispatched/refresh-ID` y Actions antes de intervenir. El respaldo sigue requiriendo un rechazo de facturación para la nueva base.
+
 ## Operación
 
 - Verificá el servicio con `systemctl --user status stitch-ci.service` y `journalctl --user -u stitch-ci.service -n 30`. Revisá en Actions el run y cada job. El worker vuelve a comprobar los resultados antes del merge.

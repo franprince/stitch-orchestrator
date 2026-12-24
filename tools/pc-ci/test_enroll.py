@@ -92,6 +92,43 @@ class Managed(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_loop_confirmation_requires_exact_refusal_and_full_clean_replacement(self):
+        branch = "stitch/import"
+        self.pr["head"]["ref"] = self.run["head_branch"] = branch
+        self.run["conclusion"] = "failure"
+        self.job.update(conclusion="failure", runner_id=0, runner_name="", steps=[])
+        self.runs.append(dict(self.run, id=77, conclusion="success"))
+        retry = dict(self.job, id=89, run_id=77, runner_id=1, labels=["stitch-pc-77"],
+                     steps=[dict(name="Run project checks", conclusion="success")], conclusion="success")
+        self.data["/actions/runs/77/jobs?per_page=100"] = dict(total_count=1, jobs=[retry])
+        path = "/commits/" + self.head
+        checks = dict(total_count=2, check_runs=[self.job, retry])
+        self.data[path + "/check-runs?filter=all&per_page=100"] = checks
+        status = dict(total_count=0, statuses=[])
+        self.data[path + "/status?per_page=100"] = status
+        q = dict(repo=self.repo, pr=13, head=self.head, base=self.base, branch=branch, run=77, job=89,
+                 original=dict(run=76, attempt=1, checkIds=[88]), id="c"*64)
+        self.assertEqual(agent.loop_check(q, self.get), "confirm")
+        for obj, key, value in [
+            (self.pr, "mergeable_state", "unstable"), (self.pr, "draft", True),
+            (q, "base", "f"*40), (q, "head", "f"*40), (self.pr, "number", 14),
+            (q["original"], "checkIds", [90]), (self.job, "runner_id", 1),
+            (self.data["/check-runs/88/annotations"][0], "message", "Tests failed"),
+            (retry, "steps", []), (retry, "labels", ["ubuntu-24.04"]),
+            (self.runs[-1], "run_attempt", 2), (checks, "total_count", 3),
+            (status, "total_count", 1), (q, "job", 90)
+        ]:
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.assertIsNone(agent.loop_check(q, self.get))
+        checks["total_count"] += 1
+        checks["check_runs"].append(dict(self.job, id=90))
+        self.assertIsNone(agent.loop_check(q, self.get))
+        refresh = dict(q, refresh=77)
+        self.assertIsNone(agent.loop_check(refresh, self.get))
+        self.runs[-1]["pull_requests"] = [dict(self.pr, base=dict(ref="develop", sha="d"*40))]
+        self.assertEqual(agent.loop_check(refresh, self.get), "refresh")
+        self.assertIsNone(agent.loop_check(q, self.get))
+
     def get(self, path):
         if path.startswith("/actions/runs?"):
             return dict(total_count=len(self.runs), workflow_runs=self.runs)

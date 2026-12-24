@@ -42,7 +42,7 @@ bun run test:pc-ci
 ## CI & Deployment Boundaries
 
 - `.github/workflows/ci.yml` runs the `Verify` job on every `pull_request` targeting `develop` and every `push` to `develop`.
-- Deployment to Dokploy from `develop` is manual; do not add auto-merge or automatic deployment steps to CI.
+- Keep CI free of auto-merge and deployment credentials. Only the separately installed dashboard timer may automatically deploy verified UI-only merges from `develop`. Worker and mixed deployments remain manual.
 
 ## TypeScript and Packaging Constraints
 
@@ -132,7 +132,7 @@ Follow [the two-service Dokploy guide](docs/dokploy-dashboard.md). For UI-only c
 
 ## Dokploy GHCR worker deployment procedure (manual)
 
-Production deployments remain **manual** in Dokploy (`auto deploy` disabled). Do not automate production deploys or modify live infrastructure from CI.
+Worker deployments remain **manual**. Keep native Dokploy auto deploy disabled for both services. Never modify production from CI.
 
 1. After a commit is merged to `develop`, wait for the `Container release` workflow (`verify` and `publish`) to succeed and copy the published `ghcr.io/franprince/stitch-orchestrator@sha256:...` digest (or commit SHA tag) from the workflow summary or checksum artifact.
 2. Verify the image's SLSA build provenance locally before deploying:
