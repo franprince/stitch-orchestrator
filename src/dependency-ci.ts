@@ -132,12 +132,19 @@ export async function dependencyCI(
       };
     }
     if (r.status !== "completed") return blocked;
-    if (store && r.conclusion === "failure") {
-      const pc = await unstarted(api, repo, head, r, required.get(r.path));
-      if (pc) return { state: "waiting", pc };
-    }
     if (!["success", "failure"].includes(r.conclusion)) return blocked;
-    const result = await api(runJobsPath(r.id));
+    let result: any;
+    if (store && r.conclusion === "failure") {
+      result = await api(
+        "actions/runs/" + r.id + "/attempts/" + r.run_attempt + "/jobs?per_page=100",
+      );
+      const pc = result
+        ? await unstarted(api, repo, head, r, required.get(r.path), result)
+        : undefined;
+      if (pc) return { state: "waiting", pc };
+    } else {
+      result = await api(runJobsPath(r.id));
+    }
     if (
       !Array.isArray(result?.jobs) ||
       !result.total_count ||

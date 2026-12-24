@@ -23,8 +23,10 @@ export async function observeFailure(
   const key = subject(x);
   const kind = "dependency-evidence";
   let cached = effects.receipt(x.repo, kind, key, attempt);
+  let evidence: Awaited<ReturnType<typeof diagnosisFor>> | undefined;
   if (!cached) {
-    const { signature, transient, proof } = await diagnosisFor(api, effects, x, files, jobs);
+    evidence = await diagnosisFor(api, effects, x, files, jobs);
+    const { signature, transient, proof } = evidence;
     await effects.once(x.repo, kind, key, attempt, async () =>
       JSON.stringify({ signature, transient, proof }),
     );
@@ -35,7 +37,7 @@ export async function observeFailure(
   const revision = effects.receipt(x.repo, "dependency-diagnosis", key, attempt)
     ? attempt
     : fingerprint(x.base, x.head, x.branch, patch, signature);
-  return { attempt, revision, signature, proof, transient, created: cached.created };
+  return { attempt, revision, signature, proof, transient, created: cached.created, evidence };
 }
 
 const revisionFor = (x: Dependency, n: number) => fingerprint(x.base, x.head, x.branch, n);
@@ -82,7 +84,8 @@ export async function retryDependency(
   x: Dependency,
   jobs: FailedJob[],
   seen: { created: number; transient: boolean },
-  fresh: () => Promise<{ number: number; labels: { name: string }[] } | undefined>,
+  verify: () => Promise<{ number: number; labels: { name: string }[] } | undefined>,
+  fresh: () => Promise<unknown> = verify,
 ) {
   const key = subject(x);
   const first = effects.receipt(x.repo, "dependency-retry", key, revisionFor(x, 1));
@@ -92,7 +95,7 @@ export async function retryDependency(
     return "unresolved";
   if (Date.now() - seen.created < (first ? 5 : 1) * 60_000) return "waiting";
   if (!(await supportsLabel(api, x, jobs))) return "unresolved";
-  const live = await fresh();
+  const live = await verify();
   if (!live) return "unresolved";
   // Reserve the previous run IDs before changing labels. A lost response
   // cannot replay a POST or allow the prior checks to count as fresh.
