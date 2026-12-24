@@ -198,23 +198,25 @@ export function diagnosisFor(
   );
 }
 
-export function offer(db: Database, x: Dependency, patch: string, failures?: FailedJob[]) {
+export type Failure = { attempt: string; revision: string; signature: string; proof: string };
+export function offer(db: Database, x: Dependency, patch: string, failure?: Failure) {
   const key = subject(x);
-  const kind = failures ? "dependency-diagnosis" : "dependency-review";
-  const failure = failures ? failureKey(x, patch, failures) : undefined;
-  const id = fingerprint(x.repo, kind, key, failure ?? patch);
+  const kind = failure ? "dependency-diagnosis" : "dependency-review";
+  const id = fingerprint(x.repo, kind, key, failure?.revision ?? patch);
   const task = JSON.stringify({
     ...x,
     patch,
-    failure,
+    failure: failure?.attempt,
+    signature: failure?.signature,
+    offered: Date.now(),
     provider: "codex",
-    purpose: failures ? "dependency-ci" : "dependabot",
+    purpose: failure ? "dependency-ci" : "dependabot",
   });
   // Only unsent proposals can be refreshed. A rebase that preserves the
   // screened evidence keeps its decision, including an ambiguous claim.
   db.run(
     `INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'retry',?)
- ON CONFLICT(id) DO UPDATE SET created=excluded.created,result=excluded.result WHERE state='retry'`,
+ ON CONFLICT(id) DO UPDATE SET created=excluded.created,result=json_set(excluded.result,'$.offered',coalesce(json_extract(loop_effects.result,'$.offered'),loop_effects.created)) WHERE state='retry'`,
     [id, x.repo, kind, key, Date.now(), task],
   );
   return id;
@@ -230,7 +232,9 @@ export async function claimDependency(db: Database, enabled: string[], client = 
   const controls = new ReviewControls(db);
   const effects = new LoopEffects(db);
   for (const row of rows) {
-    const x: Dependency & { patch: string; failure?: string } = JSON.parse(row.result);
+    const x: Dependency & { patch: string; failure?: string; signature?: string } = JSON.parse(
+      row.result,
+    );
     const ready = () => projects(db, enabled).has(x.repo) && active(controls, x.repo);
     if (
       !ready() ||
@@ -256,6 +260,7 @@ export async function claimDependency(db: Database, enabled: string[], client = 
         if (gate.state !== "failed" || failureKey(x, x.patch, gate.failures) !== x.failure)
           continue;
         diagnostic = await diagnosisFor(api, effects, x, evidence.change.files, gate.failures);
+        if (diagnostic.transient || (x.signature && x.signature !== diagnostic.signature)) continue;
       }
       const live = await current(api, x);
       if (!live || live.base.sha !== x.base) continue;
@@ -263,6 +268,7 @@ export async function claimDependency(db: Database, enabled: string[], client = 
       const result = JSON.stringify({
         ...JSON.parse(row.result),
         claim,
+        started: Date.now(),
         proof: diagnostic?.proof,
         canClose: diagnostic?.context.canClose,
         paths: diagnostic

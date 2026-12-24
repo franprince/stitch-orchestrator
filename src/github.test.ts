@@ -300,3 +300,40 @@ test("job logs use a separate bounded storage request without GitHub credentials
     expect(calls).toBe(mode === "ok" || mode === "oversize" ? 2 : 1);
   }
 });
+
+test("dependency retries can only reapply stitch-ci and read the correlated routine ref", async () => {
+  process.env.GITHUB_TOKEN = "test-only";
+  const calls: string[] = [];
+  const request = (async (url, init) => {
+    calls.push(
+      String(init?.method) +
+        " " +
+        new URL(String(url)).pathname.split("asaichi-coffee/")[1] +
+        " " +
+        (init?.body ?? ""),
+    );
+    return Response.json({});
+  }) as typeof fetch;
+  const api = dependencyAPI("asaichi-coffee", request);
+  const result = "git/matching-refs/heads/claude/review-" + "e".repeat(32);
+  await api(result);
+  await api("commits/" + "a".repeat(40));
+  await api("issues/12/labels/stitch-ci", "DELETE");
+  await api("issues/12/labels", "POST", { labels: ["stitch-ci"], untrusted: true });
+  for (const [path, method, body] of [
+    ["issues/12/labels/stitch-ci-pc", "DELETE", undefined],
+    ["issues/12/labels", "POST", { labels: ["stitch-ci-pc"] }],
+    ["issues/12/labels", "POST", { labels: ["stitch-ci", "other"] }],
+    ["labels", "POST", { name: "hold" }],
+    ["actions/runs/42/rerun", "POST", {}],
+    ["git/matching-refs/heads/main", "GET", undefined],
+    [result, "DELETE", undefined],
+  ] as const)
+    expect(() => api(path, method, body)).toThrow();
+  expect(calls).toEqual([
+    "GET " + result + " ",
+    "GET commits/" + "a".repeat(40) + " ",
+    "DELETE issues/12/labels/stitch-ci ",
+    'POST issues/12/labels {"labels":["stitch-ci"]}',
+  ]);
+});

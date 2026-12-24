@@ -7,6 +7,11 @@ import { fullName, Queue, type Repo } from "./queue";
 import { type Batch, Worker } from "./worker";
 
 const repo: Repo = "spoty-stats";
+const workerInternal = {
+  inputs: "inputs",
+  useOriginal: "useOriginal",
+  verifyCorrections: "verifyCorrections",
+} as const;
 const sha = (ch: string) => ch.repeat(40);
 const baseSha = sha("b");
 
@@ -181,7 +186,7 @@ test("15-PR Worker.inputs(), checking->merge, and closing->done stay within wave
   worker.save(batch, "checking");
 
   // 1. Worker.inputs() standalone at N = 15
-  const inputsRes = await worker["inputs"](batch, worker.client(repo));
+  const inputsRes = await worker[workerInternal.inputs](batch, worker.client(repo));
   expect(typeof inputsRes).toBe("object");
   const inputsMetrics = tracker.metrics();
   expect(inputsMetrics.maxInFlight).toBeGreaterThan(1);
@@ -357,7 +362,7 @@ test("Worker.inputs() returns stale over waiting regardless of completion order 
       attempt: 1,
       items,
     };
-    expect(await worker["inputs"](batch, worker.client(repo))).toBe("stale");
+    expect(await worker[workerInternal.inputs](batch, worker.client(repo))).toBe("stale");
   }
 
   // Case 2: out-of-order completion preserves b.items order in failures and sources
@@ -406,7 +411,7 @@ test("Worker.inputs() returns stale over waiting regardless of completion order 
       attempt: 1,
       items,
     };
-    const res = await worker["inputs"](batch, worker.client(repo));
+    const res = await worker[workerInternal.inputs](batch, worker.client(repo));
     if (typeof res === "string") throw Error(res);
     expect(res.failures.map((f) => f.pr)).toEqual(items.map((i) => i.pr));
     expect([...res.sources.keys()]).toEqual(items.map((i) => i.pr));
@@ -469,7 +474,7 @@ test("Worker.inputs() deduplicates priorReady() by parentId and stops launching 
   };
   worker.save(child, "checking");
 
-  const res = await worker["inputs"](child, worker.client(repo));
+  const res = await worker[workerInternal.inputs](child, worker.client(repo));
   expect(res).toBe("stale");
   // Deduplicated: 12 items sharing the same parentId -> priorReady queries parent PR only once
   expect(parentPullFetches).toBe(1);
@@ -506,7 +511,7 @@ test("Worker.inputs() deduplicates priorReady() by parentId and stops launching 
     attempt: 1,
     items,
   };
-  await expect(worker2["inputs"](pauseBatch, worker2.client(repo))).rejects.toThrow(
+  await expect(worker2[workerInternal.inputs](pauseBatch, worker2.client(repo))).rejects.toThrow(
     "Orquestador en pausa",
   );
   expect(pausedPrs.length).toBeLessThan(items.length);
@@ -571,7 +576,7 @@ test("Worker.useOriginal() rejects stale PR or develop changes during commit cre
     };
     worker.save(batch, "awaiting");
 
-    await worker["useOriginal"](batch, worker.client(repo), {
+    await worker[workerInternal.useOriginal](batch, worker.client(repo), {
       sha: resultSha,
       commit: { tree: { sha: resultTree } },
     });
@@ -681,7 +686,7 @@ test("reviewsUnchanged() and Worker.verifyCorrections() execute with bounded con
       status: "modified",
       patch: `@@ -1,1 +1,1 @@\n-old-${idx}\n+new-fixed-${idx}`,
     }));
-    const corrections = await worker["verifyCorrections"](
+    const corrections = await worker[workerInternal.verifyCorrections](
       batch,
       worker.client(repo),
       candidateFiles,
