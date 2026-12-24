@@ -53,6 +53,13 @@ const noWork = (b: Board, id: string) =>
   !(b.activeInsights ?? []).some((i) => !i.goals.length || i.goals.includes(id)) &&
   !b.solutions.some((s) => s.goals.includes(id)) &&
   !b.waiting?.some((i) => i.goals.includes(id));
+const sameTaskSnapshot = (remote: LoopTask, local: LoopTask) =>
+  remote.id === local.id &&
+  remote.pr === local.pr &&
+  !remote.ambiguousPR &&
+  remote.state === local.state &&
+  remote.updated === local.updated &&
+  remote.assessment === local.assessment;
 
 export class LoopCycle {
   private effects;
@@ -275,22 +282,12 @@ export class LoopCycle {
           }
           return (
             current() &&
-            live.id === t.id &&
-            live.pr === t.pr &&
-            !live.ambiguousPR &&
-            live.state === t.state &&
-            live.updated === t.updated &&
-            live.assessment === t.assessment &&
+            sameTaskSnapshot(live, t) &&
             (!live.insights.length || live.insights.every((k) => t.insights.includes(k)))
           );
         };
         if (closing) {
-          waiting(
-            t,
-            terminal.has(t.state)
-              ? await this.finish(ctx, t, false)
-              : await this.stop(ctx, t, verified),
-          );
+          waiting(t, await this.retire(ctx, t, verified));
           continue;
         }
         if (!terminal.has(t.state) && !isLive(t) && t.insights.length) {
@@ -415,12 +412,7 @@ export class LoopCycle {
           if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
           waiting(t, note);
         } else if (result.action === "obsolete") {
-          waiting(
-            t,
-            terminal.has(t.state)
-              ? await this.finish(ctx, t, false)
-              : await this.stop(ctx, t, verified),
-          );
+          waiting(t, await this.retire(ctx, t, verified));
         } else waiting(t, result.note);
       } catch {
         waiting(t, "No se pudo verificar el resultado. Se volverá a consultar.");
@@ -482,21 +474,27 @@ export class LoopCycle {
     return "Detención solicitada sin confirmar. Se conserva el turno.";
   }
 
+  private retire(ctx: Context, t: LoopTask, verified: () => Promise<boolean>) {
+    return terminal.has(t.state) ? this.finish(ctx, t, false) : this.stop(ctx, t, verified);
+  }
+
+  private async activeInsightEtag({ repo, board, current }: Context, key: string) {
+    const value = await this.api.insight(repo, board, key);
+    if (
+      !current() ||
+      value.state !== "ACTIVE" ||
+      !value.etag ||
+      value.etag !== board.etags?.get(key)
+    )
+      return undefined;
+    return value.etag;
+  }
+
   private async finish(ctx: Context, t: LoopTask, integrated: boolean) {
     const { repo, board, current } = ctx;
     if (!(await this.workspace(ctx))) return syncing;
     const remote = await this.api.readTask(repo, board, t.id);
-    if (
-      !current() ||
-      remote.id !== t.id ||
-      remote.pr !== t.pr ||
-      remote.ambiguousPR ||
-      remote.updated !== t.updated ||
-      remote.state !== t.state ||
-      !terminal.has(remote.state) ||
-      remote.assessment !== t.assessment
-    )
-      return syncing;
+    if (!current() || !sameTaskSnapshot(remote, t) || !terminal.has(remote.state)) return syncing;
     if (
       t.insights.some((key) =>
         board.tasks.some(
@@ -508,14 +506,7 @@ export class LoopCycle {
     if (!integrated && !remote.remoteArchived && current()) {
       for (const key of t.insights) {
         if (!board.activeInsights?.some((i) => i.id === key)) continue;
-        const value = await this.api.insight(repo, board, key);
-        if (
-          !current() ||
-          value.state !== "ACTIVE" ||
-          !value.etag ||
-          value.etag !== board.etags?.get(key)
-        )
-          return syncing;
+        if (!(await this.activeInsightEtag(ctx, key)) || !current()) return syncing;
       }
       const result = await this.effects.once(
         repo,
@@ -529,20 +520,13 @@ export class LoopCycle {
     // Never resolve a shared issue based on one of several owners.
     for (const key of t.insights) {
       if (!board.activeInsights?.some((i) => i.id === key)) continue;
-
-      const value = await this.api.insight(repo, board, key);
-      if (
-        !current() ||
-        value.state !== "ACTIVE" ||
-        !value.etag ||
-        value.etag !== board.etags?.get(key)
-      )
-        return syncing;
+      const etag = await this.activeInsightEtag(ctx, key);
+      if (!current() || !etag) return syncing;
       const receipt = await this.effects.once(
         repo,
         integrated ? "resolve" : "dismiss",
         board.workspace + "/" + key,
-        value.etag,
+        etag,
         () =>
           integrated
             ? this.api.resolve(
@@ -564,21 +548,10 @@ export class LoopCycle {
     if (!(await this.workspace(ctx))) return syncing;
     const fresh = await this.api.readGoal(repo, board, g.id);
     if (!current() || !accepting(fresh) || fresh.updated !== g.updated) return syncing;
-    const live = await this.api.insight(repo, board, key);
-    if (
-      !current() ||
-      !this.canSelect(repo) ||
-      live.state !== "ACTIVE" ||
-      !live.etag ||
-      live.etag !== board.etags?.get(key)
-    )
-      return syncing;
-    const receipt = await this.effects.once(
-      repo,
-      "assess",
-      board.workspace + "/" + key,
-      live.etag,
-      () => this.api.assess(repo, board, key),
+    const etag = await this.activeInsightEtag(ctx, key);
+    if (!current() || !etag || !this.canSelect(repo)) return syncing;
+    const receipt = await this.effects.once(repo, "assess", board.workspace + "/" + key, etag, () =>
+      this.api.assess(repo, board, key),
     );
     return receipt.state === "sent" ? "Esperando soluciones de Stitch." : unknown;
   }
