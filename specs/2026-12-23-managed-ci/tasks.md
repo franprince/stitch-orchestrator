@@ -4,3 +4,5 @@
 - [x] Verify conditional build tool installation for Go, Rust and Make on minimal runners.
 - [x] Verify same-head recovery and preservation of repair holds.
 - [x] Verify the managed PC confirmation and fresh CI after base changes.
+- [x] Check slow runner pickup, stale acknowledgements, queue order and dispatch expiry.
+- [x] Verify stale PR recovery with fresh approval and a pinned, non-forced branch update.
