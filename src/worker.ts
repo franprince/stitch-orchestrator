@@ -3,9 +3,11 @@ import { reviewAstra } from "./astra-review";
 import { AstraScope, type ScopeFinding, type ScopeResult } from "./astra-scope";
 import {
   approvedOriginalCI,
+  astraReviewWait,
   autonomousHold,
   baseChangedDuringCI,
   canRefreshBase,
+  deferredReviews,
   groupableRecovery,
   integrationReady,
   type Resolution,
@@ -16,6 +18,7 @@ import {
   resolveBatch,
   sourceCIWaiting,
   staleApproval,
+  throttledReviews,
   unchangedOpusBlock,
 } from "./auto-recovery";
 import {
@@ -94,6 +97,7 @@ import {
   classifyPR,
   mismatchedSession,
   rejectionLabel,
+  remoteReviewFailed,
   remoteReviewTimeout,
 } from "./review-report";
 import { type ReviewRequest, ReviewRequests, reviewTarget } from "./review-requests";
@@ -219,7 +223,7 @@ export type RecoveryEligibility =
 
 const reviewHoldMessages = {
   paused: "Revisión interrumpida por una pausa.",
-  cloud: "No se pudo verificar la revisión remota. Revisar manualmente.",
+  cloud: remoteReviewFailed,
   cli: "No se pudo verificar el diff o la revisión por CLI. Requiere inspección.",
 } as const;
 
@@ -595,6 +599,7 @@ export class Worker {
     this.client = (r) => this.controls.guard(r, client(r));
     q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS open_integrations(repo TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pr_retirements(
         repo TEXT,pr INTEGER,head TEXT,requested INTEGER,PRIMARY KEY(repo,pr,head)
       );
@@ -1025,6 +1030,48 @@ export class Worker {
     return heads;
   }
 
+  // A recovery may still need to check an earlier integration's reviews
+  // or CI. Keep that link and the existing in-place retry in that case.
+  private canReplanReview(b: Batch) {
+    if (b.recovery?.some((r) => r.status !== "waiting" || r.next) || !this.currentLoopHold(b))
+      return false;
+    const parents = new Set(b.items.map((i) => i.queuedReview?.parent ?? b.isolatedFrom));
+    for (const id of parents) {
+      if (!id) continue;
+      const prior = this.findById(id);
+      if (!prior || prior.repo !== b.repo || prior.pr || prior.previous_pr || prior.direct)
+        return false;
+    }
+    return true;
+  }
+
+  // Return the sources to ordinary planning so Loop can renew its admission
+  // after a restart/base change. Do not carry approvals into the next batch.
+  private releaseThrottled(b: Batch) {
+    const refused = deferredReviews(b);
+    if (!refused || !this.canReplanReview(b)) return false;
+    this.q.db
+      .transaction(() => {
+        this.recordRecovery(
+          b,
+          b.items.map(({ pr, head_sha: sha }) => ({
+            pr,
+            sha,
+            status: "skipped",
+            reason: refused.has(pr) ? astraReviewWait : "Vuelve a la cola sin esperar a Astra.",
+          })),
+        );
+        for (const { pr, head_sha } of b.items) {
+          this.q.db.run(
+            "UPDATE jobs SET state='queued' WHERE repo=? AND num=? AND sha=? AND state IN ('hold','waiting') AND session IS NULL",
+            [b.repo, pr, head_sha],
+          );
+        }
+      })
+      .immediate();
+    return true;
+  }
+
   private async reconcileHolds(enabled: Repo[]) {
     const now = Date.now();
     const repoTargets = new Map<Repo, Map<number, string>>();
@@ -1095,6 +1142,7 @@ export class Worker {
     await mapWithConcurrency(due, concurrency, async (b) => {
       if (this.controls.stopped(b.repo)) return;
       try {
+        if (this.releaseThrottled(b)) return;
         const history = historyFor(b.repo);
         if (recheckExisting(b)) {
           // A historical check must never write over a later attempt.
@@ -1203,6 +1251,36 @@ export class Worker {
     return this.fillPlan(r, api, rows);
   }
 
+  // Consult only the most recent attempt for the exact revision. A changed
+  // selector or head must not inherit a previous Astra-only delay.
+  private delayedReviews(repo: Repo, candidates: { num: number; sha: string }[]) {
+    const delayed = new Set<number>();
+    if (!candidates.length || reviewMode(repo, this.env) !== "github") return delayed;
+    const { settings } = this.selectors.read(repo);
+    if (![settings.simple, settings.standard, settings.complex].includes("astra")) return delayed;
+    const current = new Map(candidates.map((j) => [j.num, j.sha]));
+    for (const b of this.listForPRs(repo, current.keys())) {
+      const refused = b.state === "superseded" ? deferredReviews(b) : undefined;
+      for (const { pr, head_sha } of b.items) {
+        const sha = current.get(pr);
+        if (!sha) continue;
+        current.delete(pr);
+        const job = refused?.get(pr);
+        if (sha !== head_sha || !job || settings[job.tier] !== "astra") continue;
+        const unavailable = this.selectors.astraUnavailable(repo);
+        if (!unavailable && job.retryAt <= Date.now() && this.astraCapacity(repo)) continue;
+        this.note(
+          repo,
+          { status: "blocked", reason: unavailable || astraReviewWait },
+          { num: pr, sha: head_sha },
+        );
+        delayed.add(pr);
+      }
+      if (!current.size) break;
+    }
+    return delayed;
+  }
+
   private async fillPlan(
     r: Repo,
     api: API,
@@ -1250,7 +1328,9 @@ export class Worker {
           },
           j,
         );
-    const candidates = jobs.slice(start, end);
+    const window = jobs.slice(start, end);
+    const delayed = this.delayedReviews(r, window);
+    const candidates = window.filter((j) => !delayed.has(j.num));
     // GitHub may keep the PR's reported base at an older commit after a merge.
     // Share the live branch lookup across this pass. Launch checks the decision
     // against the final base again if develop moves during planning.
@@ -1438,6 +1518,7 @@ export class Worker {
     const base_sha = base ?? (await api("branches/develop")).commit.sha;
     // The recovery may have been queued before a restart or a base change.
     if (parent && !manual) {
+      if (this.loopAdmission?.(repo, num, sha, base_sha) === false) return;
       const blocked = await unchangedOpusBlock(api, parent, sha, base_sha);
       if (blocked) {
         this.recordRecovery(parent, [blocked]);
@@ -1791,8 +1872,10 @@ export class Worker {
             stopped,
             save: () => checkpoint("awaiting"),
           }))
-        )
+        ) {
+          if (throttledReviews(b) && this.canReplanReview(b)) checkpoint("hold", astraReviewWait);
           return false;
+        }
       } else {
         const pending: number[] = [];
         for (const [index, item] of b.items.entries()) {
@@ -1915,6 +1998,11 @@ export class Worker {
       }
     })();
     this.localReviews.set(b.id, job);
+  }
+
+  private astraCapacity(repo: Repo) {
+    const budget = loopBudget(this.q.db);
+    return budget.canSelect() && !budget.cooling("OpenAI", astraKey(repo, this.env));
   }
 
   // A completed escalation is evidence for the same reviewer and tier only.
@@ -2299,7 +2387,8 @@ export class Worker {
       !b.isolatedFrom &&
       !previous_pr &&
       !b.items.some((i) => i.queuedReview?.manual) &&
-      !this.selectors.astraUnavailable(b.repo)
+      !this.selectors.astraUnavailable(b.repo) &&
+      this.astraCapacity(b.repo)
     ) {
       const linked = this.loopTargets?.(b.repo);
       if (
