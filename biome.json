@@ -66,6 +66,7 @@
         "globals": [
           "active",
           "batchStage",
+          "branchLink",
           "button",
           "cliDescription",
           "div",
@@ -83,6 +84,7 @@
           "selection",
           "sourceLabel",
           "span",
+          "stopped",
           "verdictKey",
           "verdicts"
         ]
