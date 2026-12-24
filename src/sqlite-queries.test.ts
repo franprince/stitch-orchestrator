@@ -1,6 +1,6 @@
-import { Database } from "bun:sqlite";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apiQuotas } from "./api-quotas";
@@ -2758,32 +2758,44 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
   );
   worker.save(waitingKeptSecond, "waiting", pcWait);
 
-  // Spy on SQLite queries executed by requests() and deps.busy().
-  const executed: { sql: string; params: any[] }[] = [];
+  // Spy on SQLite queries executed by requests() and deps.busy() via Proxy to preserve
+  // Database["query"] generic typing without loose `any` casts.
+  const executed: { sql: string; params: SQLQueryBindings[] }[] = [];
   const origQuery = q.db.query.bind(q.db);
-  (q.db as any).query = (sql: string) => {
-    const stmt = origQuery(sql);
-    const origAll = stmt.all.bind(stmt);
-    const origGet = stmt.get.bind(stmt);
-    stmt.all = (...args: any[]) => {
-      executed.push({ sql, params: args });
-      return origAll(...args);
-    };
-    stmt.get = (...args: any[]) => {
-      executed.push({ sql, params: args });
-      return origGet(...args);
-    };
-    return stmt;
-  };
+  q.db.query = new Proxy(origQuery, {
+    apply(target, ctx, args: Parameters<typeof origQuery>) {
+      const [sql] = args;
+      const stmt = target.apply(ctx, args);
+      const origAll = stmt.all.bind(stmt);
+      const origGet = stmt.get.bind(stmt);
+      stmt.all = new Proxy(origAll, {
+        apply(allTarget, allCtx, allArgs: SQLQueryBindings[]) {
+          executed.push({ sql, params: allArgs });
+          return Reflect.apply(allTarget, allCtx, allArgs);
+        },
+      });
+      stmt.get = new Proxy(origGet, {
+        apply(getTarget, getCtx, getArgs: SQLQueryBindings[]) {
+          executed.push({ sql, params: getArgs });
+          return Reflect.apply(getTarget, getCtx, getArgs);
+        },
+      });
+      return stmt;
+    },
+  });
 
-  const result = requests(
-    q.db,
-    ["asaichi-coffee", "nihongo-renshuu"],
-    [],
-    ["asaichi-coffee", "nihongo-renshuu", importedRepo],
-  );
-  expect(deps.busy("asaichi-coffee")).toBe(true);
-  (q.db as any).query = origQuery;
+  let result: ReturnType<typeof requests>;
+  try {
+    result = requests(
+      q.db,
+      ["asaichi-coffee", "nihongo-renshuu"],
+      [],
+      ["asaichi-coffee", "nihongo-renshuu", importedRepo],
+    );
+    expect(deps.busy("asaichi-coffee")).toBe(true);
+  } finally {
+    q.db.query = origQuery;
+  }
 
   // Verify exact superseding semantics and ascending rowid ordering for batch items,
   // followed by dependency_prs and loop_pc fallback items.
@@ -2814,8 +2826,9 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
   const oldestCandidateRowid = q.db
     .query<{ rowid: number }, [string]>("SELECT rowid FROM batches WHERE id = ?")
     .get(holdSuperseded.id)?.rowid;
-  expect(oldestCandidateRowid).toBeGreaterThan(500);
-  expect(batchesNewerQuery!.params).toContain(oldestCandidateRowid);
+  expect(oldestCandidateRowid).toBeDefined();
+  expect(oldestCandidateRowid!).toBeGreaterThan(500);
+  expect(batchesNewerQuery!.params).toContain(oldestCandidateRowid!);
   const batchesNewerPlan = explain(q.db, batchesNewerQuery!.sql, ...batchesNewerQuery!.params).join(
     " | ",
   );
@@ -2878,4 +2891,20 @@ test("pc-queue requests() and fallback tables use indexes without temp B-trees a
     rmSync(dir, { recursive: true, force: true });
   }
   q.db.close();
+});
+
+test("pc-queue requests() test preserves Database.query typing without loose any casts", () => {
+  const source = readFileSync(join(import.meta.dir, "sqlite-queries.test.ts"), "utf8");
+  const startMarker =
+    'test("pc-queue requests() and fallback tables use indexes without temp B-trees and preserve superseding semantics"';
+  const endMarker =
+    'test("pc-queue requests() test preserves Database.query typing without loose any casts"';
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker);
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  const block = source.slice(start, end);
+  expect(block).not.toMatch(/\bas\s+any\b/);
+  expect(block).not.toMatch(/:\s*any\b/);
+  expect(block).not.toMatch(/@ts-(?:ignore|nocheck)/);
 });
