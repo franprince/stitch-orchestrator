@@ -208,10 +208,12 @@ test("freshness requires a recent sync of every repo", () => {
 });
 
 function explainPlan(db: Database, sql: string, ...params: (string | number)[]) {
-  return db
-    .query<{ detail: string }, (string | number)[]>("EXPLAIN QUERY PLAN " + sql)
-    .all(...params)
-    .map((r) => r.detail);
+  const stmt = db.prepare<{ detail: string }, (string | number)[]>("EXPLAIN QUERY PLAN " + sql);
+  try {
+    return stmt.all(...params).map((r) => r.detail);
+  } finally {
+    stmt.finalize();
+  }
 }
 
 test("active queue list and in-flight claim checks use partial indexes without full history scans", () => {
@@ -279,6 +281,18 @@ test("active queue list and in-flight claim checks use partial indexes without f
   expect(claimPlan).toContain("USING COVERING INDEX idx_jobs_in_flight");
   expect(claimPlan).not.toMatch(/\bSCAN jobs\b/);
 
+  const replacePlan = explainPlan(
+    q.db,
+    "UPDATE jobs SET active=0 WHERE repo=? AND active=1",
+    repo,
+  ).join(" | ");
+  expect(replacePlan).toContain("USING INDEX idx_jobs_repo_active");
+  expect(replacePlan).not.toMatch(/\bSCAN jobs\b/);
+
+  const deactivated = q.db.run("UPDATE jobs SET active=0 WHERE repo=? AND active=1", [repo]);
+  expect(deactivated.changes).toBe(3);
+  q.replace(repo, [activeA, activeB, draftPull]);
+
   expect(q.list()).toEqual([
     {
       repo,
@@ -323,6 +337,83 @@ test("active queue list and in-flight claim checks use partial indexes without f
   q.claim(repo, activeA.number, activeA.head.sha);
 });
 
+test("replace only updates active rows for the synced repo when historical inactive rows exist", () => {
+  const q = new Queue();
+  const totalChanges = () =>
+    q.db.query<{ n: number }, []>("SELECT total_changes() AS n").get()?.n ?? 0;
+  const insertDone = q.db.prepare(
+    `INSERT INTO jobs(repo,num,sha,title,created,draft,active,state,session)
+     VALUES(?,?,?,?,?,0,0,'done',?)`,
+  );
+  q.db.transaction(() => {
+    for (let i = 0; i < 5000; i++) {
+      const r = i % 2 === 0 ? repo : "spoty-stats";
+      insertDone.run(
+        r,
+        i + 1,
+        i.toString(16).padStart(40, "0"),
+        "completed " + i,
+        "2026-01-01T00:00:00Z",
+        "session_" + i,
+      );
+    }
+  })();
+
+  const activeA: Pull = {
+    ...p,
+    number: 10001,
+    title: "active-a",
+    created_at: "2026-12-17T10:00:00Z",
+    head: { ...p.head, sha: "b".repeat(40) },
+  };
+  const activeB: Pull = {
+    ...p,
+    number: 10002,
+    title: "active-b",
+    created_at: "2026-12-18T10:00:00Z",
+    head: { ...p.head, sha: "c".repeat(40) },
+  };
+  const activeC: Pull = {
+    ...p,
+    number: 10003,
+    title: "active-c",
+    created_at: "2026-12-19T10:00:00Z",
+    head: { ...p.head, sha: "d".repeat(40) },
+  };
+  const otherRepoPull: Pull = {
+    ...p,
+    number: 20001,
+    title: "other-repo",
+    created_at: "2026-12-16T10:00:00Z",
+    head: {
+      sha: "e".repeat(40),
+      ref: "stitch/other",
+      repo: { full_name: "franprince/spoty-stats" },
+    },
+  };
+
+  q.replace("spoty-stats", [otherRepoPull]);
+  q.replace(repo, [activeA, activeB]);
+
+  const beforeUpdate = totalChanges();
+  q.replace(repo, [activeA, activeC]);
+  const afterUpdate = totalChanges();
+  // 2 previously active rows deactivated + 2 upserted rows + 1 syncs row = 5.
+  expect(afterUpdate - beforeUpdate).toBe(2 + 2 + 1);
+  expect(q.list().map((j) => `${j.repo}#${j.num}`)).toEqual([
+    "spoty-stats#20001",
+    `${repo}#10001`,
+    `${repo}#10003`,
+  ]);
+
+  const beforeClear = totalChanges();
+  q.replace(repo, []);
+  const afterClear = totalChanges();
+  // 2 previously active rows deactivated + 0 upserted rows + 1 syncs row = 3.
+  expect(afterClear - beforeClear).toBe(2 + 0 + 1);
+  expect(q.list().map((j) => `${j.repo}#${j.num}`)).toEqual(["spoty-stats#20001"]);
+});
+
 test("startup upgrades an existing persistent queue store automatically and idempotently", () => {
   const dir = mkdtempSync(join(tmpdir(), "stitch-queue-upgrade-"));
   const dbPath = join(dir, "queue.sqlite");
@@ -360,6 +451,7 @@ test("startup upgrades an existing persistent queue store automatically and idem
       .map((r) => r.name);
     expect(indexes).toContain("idx_jobs_active_queue");
     expect(indexes).toContain("idx_jobs_in_flight");
+    expect(indexes).toContain("idx_jobs_repo_active");
 
     expect(q1.list().map((j) => `${j.repo}#${j.num}:${j.state}`)).toEqual([
       "spoty-stats#3:running",
@@ -386,6 +478,14 @@ test("startup upgrades an existing persistent queue store automatically and idem
     ).join(" | ");
     expect(listPlan).toContain("USING INDEX idx_jobs_active_queue");
     expect(listPlan).not.toContain("TEMP B-TREE");
+
+    const replacePlan = explainPlan(
+      q3.db,
+      "UPDATE jobs SET active=0 WHERE repo=? AND active=1",
+      repo,
+    ).join(" | ");
+    expect(replacePlan).toContain("USING INDEX idx_jobs_repo_active");
+    expect(replacePlan).not.toMatch(/\bSCAN jobs\b/);
 
     q2.db.close();
     q3.db.close();
