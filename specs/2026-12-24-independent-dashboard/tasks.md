@@ -21,3 +21,9 @@
 - Classified #210 as UI-only and #214 as mixed. Verified #210's push jobs, checksum and provenance against the live digest. Checked both production services without writes.
 - Built both images and injected a failed UI health check in the Docker smoke test. The controller observed 503 twice and then 200 after rollback. The same worker finished the batch with one reservation and one close.
 - Production activation is separate after merge. Establish a reviewed baseline, then enable the PC timer. No live failure was injected.
+
+### Registry and concurrent merge follow-up
+
+- [x] 6. Verify the VPS digest pull, reject mismatched labels, and leave Compose unchanged on pending checks or failed pulls.
+- [x] 7. Check the latest UI inputs across unrelated merges, block mixed releases and suppress repeat attempts.
+- Passed 979 Bun tests, 53 Python tests, Biome and type checking. A production read-only run selected the verified #221 UI digest after #222 changed only non-UI inputs. The live timer must be updated from the reviewed version after merge.

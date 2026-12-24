@@ -19,3 +19,5 @@ The two-service plan was approved before this implementation request. The PR cov
 
 5. After a dashboard-only PR lands on develop, deploy only its verified, attested UI digest. Keep worker deployments manual. Skip stale, mixed, unverified or already processed merges. Keep CI and PR code outside the deployment credential boundary.
 6. Preserve the previous healthy digest. On deployment or readiness failure, restore and verify it automatically. Check worker identity across the rollout. Avoid duplicate writes and defer to intervening manual changes. Prove this without inducing a production failure.
+7. The production Compose may lack registry access. Pull only the verified UI digest using the VPS Docker login and check the image revision before changing Compose. Pending GitHub jobs must defer selection without recording a failed deployment.
+8. Keep the most recent dashboard-only merge eligible across later unrelated merges only when the UI inputs still match develop. Never select an image from a mixed merge or replay an already handled rollout.
