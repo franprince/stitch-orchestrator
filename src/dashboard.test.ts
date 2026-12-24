@@ -16923,6 +16923,490 @@ test("scope repair batches render dedicated stage badges, repair tracks, stop re
   snapshot.stopped = [];
 });
 
+test("conflictDialog preserves polling DOM/focus, retries transient status errors with backoff, cleans up timers, and adds preview Cerrar", async () => {
+  const conflictsSource = uiText("conflicts.js");
+  const panelSource = uiText("panel.js");
+  const classificationSource = uiText("classification.js");
+  const batchMapSource = uiText("batch-map.js");
+  const loopsSource = uiText("loops.js");
+  const selectorSource = uiText("selector.js");
+  const processingSource = uiText("processing.js");
+  const resolutionSource = uiText("resolution.js");
+  const unblockSource = uiText("unblock.js");
+  const reasonsSource = uiText("reasons.js");
+  const repo = "owner/conflict-polling-test";
+
+  const walk = (node: any): any[] => {
+    const out: any[] = [];
+    if (!node || typeof node !== "object") return out;
+    out.push(node);
+    for (const child of node.children ?? []) {
+      if (child && typeof child === "object") out.push(...walk(child));
+    }
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    let out = node.textContent ?? "";
+    for (const child of node.children ?? []) out += textOf(child);
+    return out;
+  };
+
+  let docActiveElement: any = null;
+  const makeElement = (id = "", tag = "div") => {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, Array<{ fn: () => void; once?: boolean }>>();
+    let ownText = "";
+    const node: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      className: "",
+      get textContent() {
+        return ownText;
+      },
+      set textContent(val: string) {
+        ownText = String(val ?? "");
+        this.children = [];
+      },
+      value: "",
+      href: "",
+      type: "",
+      name: "",
+      checked: false,
+      disabled: false,
+      hidden: false,
+      open: false,
+      scrollTop: 0,
+      tabIndex: 0,
+      dataset: {},
+      style: {},
+      options: [] as any[],
+      selectedOptions: [{ text: "" }] as any[],
+      children: [] as any[],
+      parentNode: null as any,
+      get parentElement() {
+        return this.parentNode ?? { hidden: false };
+      },
+      get lastElementChild() {
+        for (let i = this.children.length - 1; i >= 0; i--) {
+          if (this.children[i] && typeof this.children[i] === "object") return this.children[i];
+        }
+        return { textContent: "" };
+      },
+      get isConnected() {
+        let cur: any = this;
+        while (cur) {
+          if (cur.id === "detail" || cur.id === "detail-content") return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      classList: {
+        toggle(cls: string, force?: boolean) {
+          const set = new Set(String(node.className).split(/\s+/).filter(Boolean));
+          if (force === true) set.add(cls);
+          else if (force === false) set.delete(cls);
+          else if (set.has(cls)) set.delete(cls);
+          else set.add(cls);
+          node.className = [...set].join(" ");
+        },
+        contains(cls: string) {
+          return String(node.className).split(/\s+/).includes(cls);
+        },
+      },
+      append(...nodes: any[]) {
+        for (const n of nodes) {
+          if (n === null || n === undefined || n === false) continue;
+          if (typeof n === "object") n.parentNode = this;
+          this.children.push(n);
+        }
+      },
+      replaceChildren(...nodes: any[]) {
+        for (const c of this.children) {
+          if (c && typeof c === "object") {
+            if (docActiveElement && walk(c).includes(docActiveElement)) {
+              docActiveElement = null;
+            }
+            c.parentNode = null;
+          }
+        }
+        this.children = [];
+        this.textContent = "";
+        this.append(...nodes);
+      },
+      remove() {
+        if (this.parentNode) {
+          this.parentNode.children = this.parentNode.children.filter((c: any) => c !== this);
+          this.parentNode = null;
+        }
+      },
+      contains(target: any) {
+        return walk(this).includes(target);
+      },
+      setAttribute(k: string, v: string) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k: string) {
+        return attrs.get(k) ?? null;
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+      addEventListener(event: string, fn: () => void, opts?: { once?: boolean }) {
+        const list = listeners.get(event) ?? [];
+        list.push({ fn, once: opts?.once });
+        listeners.set(event, list);
+      },
+      dispatchEvent(event: string) {
+        const list = listeners.get(event) ?? [];
+        listeners.set(
+          event,
+          list.filter((entry) => !entry.once),
+        );
+        for (const entry of list) entry.fn();
+      },
+      showModal() {
+        this.open = true;
+      },
+      close() {
+        if (!this.open) return;
+        this.open = false;
+        this.dispatchEvent("close");
+      },
+      focus() {
+        docActiveElement = this;
+      },
+      closest() {
+        return null;
+      },
+      querySelector(sel: string) {
+        return this.querySelectorAll(sel)[0] ?? null;
+      },
+      querySelectorAll(sel: string) {
+        const all = walk(this);
+        if (sel === '[value="closed"]') {
+          return [makeElement("", "option")];
+        }
+        if (sel === "button,input,select") {
+          return all.filter(
+            (n) => n.tagName === "BUTTON" || n.tagName === "INPUT" || n.tagName === "SELECT",
+          );
+        }
+        if (sel === 'input[name="csrf"]') {
+          return all.filter((n) => n.tagName === "INPUT" && n.name === "csrf");
+        }
+        if (sel.startsWith(".")) {
+          const cls = sel.slice(1);
+          return all.filter((n) => String(n.className).split(/\s+/).includes(cls));
+        }
+        return [];
+      },
+    };
+    return node;
+  };
+
+  const elements = new Map<string, any>();
+  const getEl = (id: string) => {
+    if (!elements.has(id)) {
+      const tag = id === "detail" || id === "modal" || id === "help" ? "dialog" : "div";
+      elements.set(id, makeElement(id, tag));
+    }
+    return elements.get(id);
+  };
+  const detailDialog = getEl("detail");
+  const detailContent = getEl("detail-content");
+  detailDialog.append(detailContent);
+  const noticeEl = getEl("notice");
+  const dismissBtn = makeElement("", "button");
+  dismissBtn.className = "dismiss";
+  noticeEl.append(dismissBtn);
+  makeElement("", "label").append(getEl("verdict"));
+  makeElement("", "label").append(getEl("model"));
+
+  const doc: any = {
+    hidden: false,
+    get activeElement() {
+      return docActiveElement;
+    },
+    set activeElement(v: any) {
+      docActiveElement = v;
+    },
+    getElementById: (id: string) => getEl(id),
+    createElement: (tag: string) => makeElement("", tag),
+    createElementNS: (_ns: string, tag: string) => makeElement("", tag),
+    addEventListener() {},
+    querySelector: (sel: string) =>
+      sel === "dialog[open]" && detailDialog.open ? detailDialog : null,
+    querySelectorAll: () => [],
+  };
+
+  let nextTimerId = 1;
+  const activeTimers = new Map<number, { fn: () => void; delay: number }>();
+  const clearedTimers: number[] = [];
+  const fakeSetTimeout = (fn: () => void, delay = 0) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, { fn, delay });
+    return id;
+  };
+  const fakeClearTimeout = (id: number) => {
+    clearedTimers.push(id);
+    activeTimers.delete(id);
+  };
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+  const runNextTimer = async () => {
+    const entry = activeTimers.entries().next();
+    expect(entry.done).toBeFalse();
+    const [id, timer] = entry.value!;
+    activeTimers.delete(id);
+    timer.fn();
+    await flushMicrotasks();
+    return timer.delay;
+  };
+
+  const requests: Array<{ url: string; action: string | null }> = [];
+  let fetchHandler: (url: string, init?: any) => Promise<Response> = async () =>
+    Response.json({ result: "preparing", family: "opus" });
+
+  const baseData = sampleSnapshot({ csrf: "csrf-poll", publish: [repo], batchRepos: [repo] });
+  const env = new Function(
+    "data",
+    "document",
+    "window",
+    "location",
+    "history",
+    "fetch",
+    "Option",
+    "CSS",
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    `${classificationSource}
+    ${batchMapSource}
+    ${loopsSource}
+    ${selectorSource}
+    ${processingSource}
+    ${resolutionSource}
+    ${conflictsSource}
+    ${unblockSource}
+    ${reasonsSource}
+    ${panelSource}
+    refresh = async () => {};
+    displayList = () => {};
+    return { conflictDialog };`,
+  )(
+    structuredClone(baseData),
+    doc,
+    { onhashchange: null, scrollTo() {} },
+    {
+      hash: "#prs",
+      search: "",
+      pathname: "/dashboard",
+      href: "https://stitch.example/dashboard#prs",
+      replace() {},
+      reload() {},
+    },
+    { replaceState() {} },
+    async (url: string, init?: any) => {
+      const body =
+        init?.body instanceof URLSearchParams ? init.body : new URLSearchParams(init?.body ?? "");
+      requests.push({ url, action: body.get("action") });
+      return fetchHandler(url, init);
+    },
+    class {
+      constructor(
+        public text: string,
+        public value: string,
+      ) {}
+    },
+    { escape: (s: string) => s },
+    fakeSetTimeout,
+    fakeClearTimeout,
+    () => 1,
+  );
+
+  // 1. In-place polling preserves Cerrar DOM node, enabled state, and document.activeElement
+  const pollingPR = {
+    repo,
+    num: 41,
+    title: "Polling conflict PR",
+    sha: "a".repeat(40),
+    base: "develop",
+    conflictFix: {
+      result: "preparing",
+      models: [{ family: "opus", provider: "Anthropic", available: true }],
+    },
+  };
+  let resolveInFlight!: (res: Response) => void;
+  fetchHandler = async () => Response.json({ result: "preparing", family: "opus" });
+  env.conflictDialog(pollingPR);
+  await flushMicrotasks();
+
+  const findButton = (label: string) =>
+    walk(detailContent).find((n) => n.tagName === "BUTTON" && textOf(n) === label);
+  const closeBtn = findButton("Cerrar");
+  const headingLink = walk(detailContent).find((n) => n.tagName === "A");
+  expect(closeBtn).toBeTruthy();
+  expect(closeBtn.disabled).toBeFalse();
+  closeBtn.focus();
+  expect(doc.activeElement).toBe(closeBtn);
+  expect(textOf(detailContent)).toContain("Preparando la propuesta con Opus…");
+  expect(activeTimers.size).toBe(1);
+
+  // Next poll while in flight must NOT disable Cerrar, and must keep the same DOM nodes & focus
+  fetchHandler = () =>
+    new Promise<Response>((resolve) => {
+      resolveInFlight = resolve;
+    });
+  const firstDelay = await runNextTimer();
+  expect(firstDelay).toBe(1500);
+  expect(closeBtn.disabled).toBeFalse();
+  expect(doc.activeElement).toBe(closeBtn);
+  resolveInFlight(Response.json({ result: "applying" }));
+  await flushMicrotasks();
+
+  expect(findButton("Cerrar")).toBe(closeBtn);
+  expect(walk(detailContent).find((n) => n.tagName === "A")).toBe(headingLink);
+  expect(doc.activeElement).toBe(closeBtn);
+  expect(closeBtn.disabled).toBeFalse();
+  expect(textOf(detailContent)).toContain("Actualizando la rama del PR…");
+
+  // 2. Transient status poll failure retries with exponential backoff and recovers cleanly
+  const statusEl = walk(detailContent).find((n) => n.getAttribute("role") === "status");
+  fetchHandler = async () => {
+    throw new Error("timeout");
+  };
+  await runNextTimer();
+  expect(findButton("Cerrar")).toBe(closeBtn);
+  expect(doc.activeElement).toBe(closeBtn);
+  expect(closeBtn.disabled).toBeFalse();
+  expect(textOf(statusEl)).toContain("Reintentando automáticamente (1/3)");
+  expect([...activeTimers.values()][0]?.delay).toBe(1500);
+
+  // Second consecutive failure schedules 3000ms backoff
+  await runNextTimer();
+  expect(textOf(statusEl)).toContain("Reintentando automáticamente (2/3)");
+  expect([...activeTimers.values()][0]?.delay).toBe(3000);
+
+  // Recovery clears inline retry notice and resets failure counter
+  fetchHandler = async () => Response.json({ result: "preparing", family: "opus" });
+  await runNextTimer();
+  expect(findButton("Cerrar")).toBe(closeBtn);
+  expect(doc.activeElement).toBe(closeBtn);
+  expect(textOf(statusEl)).toBe("");
+  expect([...activeTimers.values()][0]?.delay).toBe(1500);
+
+  // 3. Exhausting 3 consecutive retries switches to recoverable error with Reintentar consulta
+  fetchHandler = async () => {
+    throw new Error("network down");
+  };
+  const retryDelays: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    await runNextTimer();
+    const scheduled = [...activeTimers.values()][0];
+    expect(scheduled).toBeTruthy();
+    retryDelays.push(scheduled!.delay);
+  }
+  expect(retryDelays).toEqual([1500, 3000, 6000]);
+
+  // 4th failure (3rd retry fails) enters recoverable error state
+  await runNextTimer();
+  expect(activeTimers.size).toBe(0);
+  const pollAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+  expect(textOf(pollAlert)).toContain("No se pudo consultar el estado");
+  const retryBtn = findButton("Reintentar consulta");
+  const refreshBtn = findButton("Actualizar panel");
+  const errorCloseBtn = findButton("Cerrar");
+  expect(retryBtn).toBeTruthy();
+  expect(retryBtn.disabled).toBeFalse();
+  expect(refreshBtn).toBeTruthy();
+  expect(refreshBtn.disabled).toBeFalse();
+  expect(errorCloseBtn).toBeTruthy();
+  expect(errorCloseBtn.disabled).toBeFalse();
+
+  // Clicking Reintentar consulta restarts polling and recovers
+  fetchHandler = async () => Response.json({ result: "preparing", family: "opus" });
+  retryBtn.onclick();
+  await flushMicrotasks();
+  expect(textOf(detailContent)).toContain("Preparando la propuesta con Opus…");
+  expect(activeTimers.size).toBe(1);
+
+  // 4. Closing dialog clears active polling timer and prevents post-close scheduling
+  const pendingTimerId = [...activeTimers.keys()][0]!;
+  detailDialog.close();
+  expect(clearedTimers).toContain(pendingTimerId);
+  expect(activeTimers.size).toBe(0);
+
+  // 5. Proposal preview footer renders Cerrar, Descartar propuesta (.btn.discard), and Aplicar al PR
+  requests.length = 0;
+  const previewPR = {
+    repo,
+    num: 42,
+    title: "Preview conflict PR",
+    sha: "b".repeat(40),
+    base: "develop",
+    conflictFix: {
+      result: "proposed",
+      models: [{ family: "opus", provider: "Anthropic", available: true }],
+    },
+  };
+  fetchHandler = async () =>
+    Response.json({
+      result: "proposed",
+      id: "prop-42",
+      model: "Claude Opus",
+      branch: "fix/conflicts",
+      base: "c".repeat(40),
+      blocks: [
+        {
+          id: "b1",
+          path: "src/app.ts",
+          pr: "const a = 1;",
+          develop: "const a = 2;",
+          text: "const a = 3;",
+          before: "",
+          after: "",
+        },
+      ],
+    });
+  env.conflictDialog(previewPR);
+  await flushMicrotasks();
+
+  const previewButtons = walk(detailContent).filter((n) => n.tagName === "BUTTON");
+  expect(previewButtons.map((b) => textOf(b))).toEqual([
+    "Cerrar",
+    "Descartar propuesta",
+    "Aplicar al PR",
+  ]);
+  const discardBtn = previewButtons[1]!;
+  expect(discardBtn.classList.contains("discard")).toBeTrue();
+  expect(discardBtn.className).toBe("btn discard");
+
+  // Clicking Cerrar closes modal without sending action=discard
+  const previewCloseBtn = previewButtons[0]!;
+  previewCloseBtn.onclick();
+  expect(detailDialog.open).toBeFalse();
+  expect(requests.some((req) => req.action === "discard")).toBeFalse();
+
+  // 6. Write mutation (apply) network failure still locks with recoverable: false and no retry timer
+  env.conflictDialog(previewPR);
+  await flushMicrotasks();
+  const applyBtn = findButton("Aplicar al PR");
+  expect(applyBtn).toBeTruthy();
+  fetchHandler = async () => {
+    throw new Error("connection reset");
+  };
+  await applyBtn.onclick();
+  expect(activeTimers.size).toBe(0);
+  const applyAlert = walk(detailContent).find((n) => n.getAttribute("role") === "alert");
+  expect(textOf(applyAlert)).toContain("No se pudo confirmar el estado");
+  expect(findButton("Reintentar consulta")).toBeUndefined();
+  expect(findButton("Cerrar")).toBeTruthy();
+  expect(findButton("Actualizar panel")).toBeTruthy();
+});
+
 test("processingInfo renders retry timestamps, switches timed active waits to clock icon, and omits merge on Astra error Loop PR detail", async () => {
   const futureUntil = Date.now() + 5 * 60_000;
   const pastUntil = Date.now() - 60_000;
