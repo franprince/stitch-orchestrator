@@ -676,23 +676,25 @@ export class Worker {
   listForPRs(repo: Repo, prs: Iterable<number>): Batch[] {
     const unique = [...new Set(prs)];
     if (!unique.length) return [];
+    const buildQuery = (columns: string, count: number, orderBy = "") => {
+      const qs = Array(count).fill("?").join(",");
+      return `SELECT ${columns}
+         FROM batches b
+         WHERE json_extract(b.data, '$.repo') = ?
+           AND json_type(b.data, '$.items') = 'array'
+           AND EXISTS (
+             SELECT 1
+             FROM json_each(b.data, '$.items') AS j
+             WHERE j.type = 'object'
+               AND json_extract(j.value, '$.pr') IN (${qs})
+           )${orderBy ? `\n         ${orderBy}` : ""}`;
+    };
     const chunkSize = 500;
     if (unique.length <= chunkSize) {
-      const qs = unique.map(() => "?").join(",");
       return parseBatches(
         this.q.db
           .query<BatchRow, (Repo | number)[]>(
-            `SELECT b.data
-             FROM batches b
-             WHERE json_extract(b.data, '$.repo') = ?
-               AND json_type(b.data, '$.items') = 'array'
-               AND EXISTS (
-                 SELECT 1
-                 FROM json_each(b.data, '$.items') AS j
-                 WHERE j.type = 'object'
-                   AND json_extract(j.value, '$.pr') IN (${qs})
-               )
-             ORDER BY b.rowid DESC`,
+            buildQuery("b.data", unique.length, "ORDER BY b.rowid DESC"),
           )
           .all(repo, ...unique),
       );
@@ -700,19 +702,9 @@ export class Worker {
     const byRowId = new Map<number, string>();
     for (let i = 0; i < unique.length; i += chunkSize) {
       const chunk = unique.slice(i, i + chunkSize);
-      const qs = chunk.map(() => "?").join(",");
       const found = this.q.db
         .query<{ rowid: number; data: string }, (Repo | number)[]>(
-          `SELECT b.rowid AS rowid, b.data
-           FROM batches b
-           WHERE json_extract(b.data, '$.repo') = ?
-             AND json_type(b.data, '$.items') = 'array'
-             AND EXISTS (
-               SELECT 1
-               FROM json_each(b.data, '$.items') AS j
-               WHERE j.type = 'object'
-                 AND json_extract(j.value, '$.pr') IN (${qs})
-             )`,
+          buildQuery("b.rowid AS rowid, b.data", chunk.length),
         )
         .all(repo, ...chunk);
       for (const row of found) byRowId.set(row.rowid, row.data);
