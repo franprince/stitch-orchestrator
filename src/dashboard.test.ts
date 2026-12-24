@@ -6711,7 +6711,7 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
           apps: [
             { repo: "new-app", branch: "", key: "pick-" + lists, status: "available" },
             { repo: "other-app", branch: "develop", key: "other", status: "available" },
-            { repo, status: "added" },
+            { repo, status: "configured" },
           ],
         });
       }
@@ -6749,13 +6749,21 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
   await h.api.refresh();
   const get = (id: string) => h.elements.get(id);
   const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
   expect(lists).toBe(0);
   expect(get("loop-import").hidden).toBeFalse();
   await get("loop-import").onclick();
   for (const attempt of [1, 2]) {
-    const [pick, other, existing] = dialog().querySelectorAll("input");
-    expect(existing.disabled).toBeTrue();
+    const [pick, other] = dialog().querySelectorAll("input");
+    expect(dialog().querySelectorAll("input")).toHaveLength(2);
     expect(other.disabled).toBeFalse();
+    expect(allText(dialog())).toContain("Configuradas en el servidor (1)");
+    expect(allText(dialog())).toContain("Configurada en el servidor");
     const [, retry, submit] = dialog().querySelectorAll("button");
     expect(submit.disabled).toBeTrue();
     pick.checked = true;
@@ -6773,6 +6781,221 @@ test("Loops imports only checked apps, reloads stale choices and keeps preview-o
   expect(get("detail").open).toBeFalse();
   expect(get("loop-list").querySelectorAll("input")[0].disabled).toBeTrue();
   expect(get("repo").children.some((o: { value: string }) => o.value === "new-app")).toBeTrue();
+});
+
+test("Gestionar apps groups imported, available, and server-configured apps and supports inline Quitar confirmation", async () => {
+  const { send, login } = setup();
+  await login();
+  const page = await (await send("")).text();
+  expect(page).toContain('id="loop-import"');
+  expect(page).toContain("Gestionar apps");
+
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let removed = false;
+  const submissions: URLSearchParams[] = [];
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          const body = new URLSearchParams(options.body);
+          submissions.push(body);
+          if (body.get("action") === "remove") {
+            removed = true;
+            return Response.json({ result: "removed", csrf: "next-csrf" });
+          }
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 0,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+            ...(removed
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? {
+              ...baseSnapshot,
+              csrf: "next-csrf",
+              loopRepos: [repo],
+              prRepos: [repo],
+            }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  expect(get("repo").children.some((o: { value: string }) => o.value === importedRepo)).toBeTrue();
+  await get("loop-import").onclick();
+
+  const text = allText(dialog());
+  expect(text).toContain("Gestionar apps de Loops");
+  expect(text).toContain(
+    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.",
+  );
+  expect(text).toContain(
+    "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.",
+  );
+  expect(text).toContain("Importadas (1)");
+  expect(text).toContain("Disponibles (1)");
+  expect(text).toContain("Configuradas en el servidor (1)");
+  expect(text).toContain("Configurada en el servidor");
+
+  // Only imported rows have a Quitar button; server-configured rows have none.
+  const removeButtons = dialog()
+    .querySelectorAll("button")
+    .filter((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeButtons).toHaveLength(1);
+
+  // Clicking Quitar shows inline confirmation; clicking Cancelar restores Quitar without posting.
+  removeButtons[0].onclick();
+  expect(allText(dialog())).toContain("¿Quitar del panel? No modifica Stitch.");
+  const cancelConfirm = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Cancelar");
+  expect(cancelConfirm).toBeDefined();
+  cancelConfirm.onclick();
+  expect(submissions).toHaveLength(0);
+  expect(removeButtons[0].hidden).toBeFalse();
+
+  // Clicking Quitar again and confirming sends action=remove and evicts repo from Loops and PR filters.
+  removeButtons[0].onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0].get("action")).toBe("remove");
+  expect(submissions[0].get("repo")).toBe(importedRepo);
+  expect(submissions[0].get("confirm")).toBe("remove:1");
+  expect(submissions[0].get("csrf")).toBe(baseSnapshot.csrf);
+  expect(get("detail").open).toBeFalse();
+  expect(get("repo").children.some((o: { value: string }) => o.value === importedRepo)).toBeFalse();
+  expect(allText(get("loop-groups"))).not.toContain(importedRepo);
+});
+
+test("Gestionar apps shows import impact warning only when available apps exist", async () => {
+  const warning =
+    "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
+  const removalNote = "Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, "bookmark-save"] }),
+    prRepos: [repo, "bookmark-save"],
+    canImportLoops: true,
+  };
+  let appsPayload: Array<Record<string, unknown>> = [
+    { repo: "bookmark-save", branch: "develop", status: "added" },
+    { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+    { repo, branch: "main", status: "configured" },
+  ];
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops/apps") return Response.json({ apps: appsPayload });
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 0,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // With available apps: import warning and removal explanation are both visible before confirming.
+  await get("loop-import").onclick();
+  const withAvailable = allText(dialog());
+  expect(withAvailable).toContain(warning);
+  expect(withAvailable).toContain(removalNote);
+  expect(withAvailable).not.toContain("Elegí qué apps ver");
+  const submitWithAvailable = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Importar");
+  expect(submitWithAvailable?.hidden).toBeFalse();
+
+  // Without available apps: import warning is absent, while removal explanation remains visible.
+  appsPayload = [
+    { repo: "bookmark-save", branch: "develop", status: "added" },
+    { repo, branch: "main", status: "configured" },
+  ];
+  await get("loop-import").onclick();
+  const withoutAvailable = allText(dialog());
+  expect(withoutAvailable).not.toContain(warning);
+  expect(withoutAvailable).not.toContain("consumen créditos");
+  expect(withoutAvailable).toContain("No hay apps nuevas disponibles para importar.");
+  expect(withoutAvailable).toContain(removalNote);
+  const submitWithoutAvailable = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Importar");
+  expect(submitWithoutAvailable?.hidden).toBeTrue();
 });
 
 test("Loops sidebar and tab buttons omit aria-label so counts remain in computed names", async () => {
