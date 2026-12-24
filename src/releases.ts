@@ -21,12 +21,15 @@ import {
   applyRefresh,
   digest,
   forward,
+  matchesCandidateDigest,
+  matchesCandidateTitle,
   mergeOf,
   openCandidate,
   openReleases,
   type Release,
   reconcile,
   releaseBranch,
+  releaseTitle,
   validSha,
 } from "./release-recovery";
 
@@ -240,6 +243,14 @@ export class Releases {
     ]);
     console.log("Release notes", repo, version, notes.stats);
     return notes;
+  }
+  private formatReleaseNotes(x: Release, notes: Notes) {
+    const { repo, dev, main, sha } = x;
+    if (!dev || !main || !sha) throw Error("Missing release references");
+    return renderNotes({ repo, version: x.sourceVersion ?? x.version, dev, main, sha }, notes);
+  }
+  private async renderReleaseNotes(x: Release, api: API) {
+    return this.formatReleaseNotes(x, await this.describe(x, api));
   }
   // Older releases retain all three pinned SHAs. Rebuild only the local
   // dashboard cache, without making edits to historical PRs on GitHub.
@@ -460,11 +471,7 @@ export class Releases {
     if ((await api("actions/workflows/" + workflows[x.repo])).state !== "active")
       return this.stop(x, "ci_disabled");
     if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
-    const notes = await this.describe(x, api);
-    const old = renderNotes(
-      { repo: x.repo, version: x.sourceVersion ?? x.version, dev: x.dev, main: x.main, sha: x.sha },
-      notes,
-    );
+    const old = await this.renderReleaseNotes(x, api);
     const branch = releaseBranch(x);
     // A fast-forward can reuse a SHA previously checked on this PR. Require
     // a run newer than any already present on that prospective head.
@@ -478,12 +485,7 @@ export class Releases {
     )
       return this.stop(x, "release_ci");
     const p = await api("pulls/" + x.pr);
-    if (
-      !openCandidate(x, p) ||
-      p.title !== "Release " + (x.sourceVersion ?? x.version) ||
-      p.body !== old
-    )
-      return this.stop(x, "candidate_changed");
+    if (!matchesCandidateTitle(x, p) || p.body !== old) return this.stop(x, "candidate_changed");
     if (
       await branchesMoved(api, [
         ["main", x.main],
@@ -507,25 +509,9 @@ export class Releases {
     this.save(x, "checking");
   }
   private async updateNotes(x: Release, api: API, now: number) {
-    const notes = await this.describe(x, api);
-    const body = renderNotes(
-      {
-        repo: x.repo,
-        version: x.sourceVersion ?? x.version,
-        dev: x.dev!,
-        main: x.main!,
-        sha: x.sha!,
-      },
-      notes,
-    );
+    const body = await this.renderReleaseNotes(x, api);
     const p = await api("pulls/" + x.pr);
-    if (
-      !openCandidate(x, p) ||
-      p.title !== "Release " + (x.sourceVersion ?? x.version) ||
-      typeof p.body !== "string" ||
-      digest(p.body) !== x.notesFrom
-    )
-      return this.stop(x, "candidate_changed");
+    if (!matchesCandidateDigest(x, p, x.notesFrom)) return this.stop(x, "candidate_changed");
     if (this.controls.stopped(x.repo)) return;
     x.write = { op: "notes", at: now, body: digest(body) };
     this.save(x, "checking");
@@ -672,16 +658,7 @@ export class Releases {
       this.save(x, "creating");
       const notes = await this.describe(x, api, first);
       if (this.controls.stopped(x.repo)) return;
-      const body = renderNotes(
-        {
-          repo: x.repo,
-          version: x.version,
-          main: main!,
-          dev: dev!,
-          sha: x.sha!,
-        },
-        notes,
-      );
+      const body = this.formatReleaseNotes(x, notes);
       // Do not publish a description for a branch that moved during collection.
       if (
         await branchesMoved(api, [
@@ -707,7 +684,7 @@ export class Releases {
       const p = await api("pulls", "POST", {
         base: "main",
         head: branch,
-        title: "Release " + x.version,
+        title: releaseTitle(x),
         body,
       });
       if (!Number.isSafeInteger(p?.number) || p.number < 1) throw Error("Invalid PR");
@@ -784,13 +761,8 @@ export class Releases {
         !validSha(x.sha)
       )
         return this.stop(x, "candidate_changed");
-      const version = x.sourceVersion ?? x.version;
       const notes = await this.describe(x, api);
-      if (
-        p.title !== "Release " + version ||
-        p.body !==
-          renderNotes({ repo: x.repo, version, dev: x.dev, main: x.main, sha: x.sha }, notes)
-      )
+      if (p.title !== releaseTitle(x) || p.body !== this.formatReleaseNotes(x, notes))
         return this.stop(x, "candidate_changed");
       if (verdict.state === "waiting") {
         if (await changesRequested(api, x.pr)) return this.stop(x, "review_requested");
