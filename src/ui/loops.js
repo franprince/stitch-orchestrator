@@ -583,7 +583,7 @@ function createLoopPanel() {
       div("dialog-body", status, list),
       div("loop-modal-footer", feedback, div("dialog-actions flex", cancel, retry, submit)),
     );
-    showDetail("Importar apps de Loops", content);
+    showDetail("Gestionar apps de Loops", content);
     const current = () => content.isConnected && $("detail").open;
     const failed = (message) => {
       feedback.textContent = message;
@@ -594,6 +594,11 @@ function createLoopPanel() {
       cancel.setAttribute("aria-label", "Cerrar");
       if (current()) retry.focus?.({ preventScroll: true });
       else loopNotice(message, true);
+    };
+    const lockControls = () => {
+      submit.disabled = cancel.disabled = true;
+      for (const control of list.querySelectorAll("input")) control.disabled = true;
+      for (const control of list.querySelectorAll("button")) control.disabled = true;
     };
     let apps;
     try {
@@ -617,39 +622,162 @@ function createLoopPanel() {
     if (!current()) return;
     const selected = new Set();
     const unavailable = {
-      added: "Ya importada",
-      configured: "Workspace configurado en el servidor",
       ambiguous: "Más de un workspace coincide",
       paused: "Proyecto en pausa",
     };
-    const available = apps.some((a) => a.key);
-    status.textContent = available
-      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian."
-      : "No hay apps nuevas disponibles para importar.";
-    submit.hidden = !available;
-    if (!available) cancel.textContent = "Cerrar";
-    for (const app of apps) {
-      const pick = Object.assign(el("input"), { type: "checkbox", disabled: !app.key });
-      const note =
-        unavailable[app.status] ||
-        (app.branch === "develop"
-          ? "Rama develop"
-          : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura");
-      const name = githubRepo(app.repo);
-      pick.onchange = () => {
-        if (pick.checked) selected.add(app.key);
-        else selected.delete(app.key);
-        submit.disabled = !selected.size || selected.size > 50;
-        feedback.textContent = selected.size > 50 ? "Seleccioná hasta 50 apps por vez." : "";
-        submit.textContent = selected.size ? "Importar (" + selected.size + ")" : "Importar";
-      };
-      list.append(el("label", "loop-app", pick, span("", name, el("small", "", note))));
+    const imported = apps.filter((a) => a.status === "added");
+    const available = apps.filter((a) => a.status === "available" && a.key);
+    const configured = apps.filter((a) => a.status === "configured");
+    const other = apps.filter(
+      (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
+    );
+    status.textContent = available.length
+      ? "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian. Podés quitar las apps importadas en cualquier momento sin afectar Stitch."
+      : "No hay apps nuevas disponibles para importar. Podés quitar las apps importadas en cualquier momento sin afectar Stitch.";
+    submit.hidden = !available.length;
+    if (!available.length) cancel.textContent = "Cerrar";
+
+    const section = (title, rows) =>
+      el(
+        "section",
+        "loop-app-section",
+        el("h3", "loop-app-section-title", title),
+        div("loop-app-group", ...rows),
+      );
+
+    let activeConfirm = null;
+    const removeApp = async (app, confirmBtn) => {
+      if (saving || !current()) return;
+      saving = true;
+      lockControls();
+      confirmBtn.textContent = "Quitando…";
+      feedback.textContent = "";
+      const body = new URLSearchParams({
+        action: "remove",
+        repo: app.repo,
+        confirm: "remove:1",
+      });
+      try {
+        const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
+        if (result.reloaded) return;
+        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
+        if (current()) $("detail").close();
+        expanded.delete(app.repo);
+        if ($("repo").value === app.repo) $("repo").value = "";
+        if (location.hash === "#loops") {
+          if (!picks.size || loop === app.repo || loop.startsWith(app.repo + "\0")) reset();
+          invalidate();
+          loopNotice("App quitada del panel.");
+        }
+      } catch {
+        return failed("No se pudo quitar la app. Consultá el catálogo antes de reintentar.");
+      } finally {
+        saving = false;
+      }
+      await refresh();
+    };
+
+    if (imported.length) {
+      const rows = imported.map((app) => {
+        const name = githubRepo(app.repo);
+        const meta = app.branch
+          ? "Importada desde el panel · Rama " + app.branch
+          : "Importada desde el panel";
+        const removeBtn = button("btn loop-app-remove", "", null, "Quitar");
+        const row = div(
+          "loop-app loop-app-imported",
+          div("loop-app-info", span("loop-app-name", name), el("small", "", meta)),
+          removeBtn,
+        );
+        removeBtn.onclick = () => {
+          if (saving) return;
+          activeConfirm?.(false);
+          const note = el(
+            "small",
+            "loop-app-confirm-note",
+            "¿Quitar del panel? No modifica Stitch.",
+          );
+          const closeConfirm = (focusBack) => {
+            if (saving) return;
+            confirmBar.remove();
+            row.classList.remove("is-confirming");
+            removeBtn.hidden = false;
+            if (activeConfirm === closeConfirm) activeConfirm = null;
+            if (focusBack) removeBtn.focus?.();
+          };
+          const cancelRemove = button("btn", "", () => closeConfirm(true), "Cancelar");
+          const confirmRemove = button(
+            "btn primary",
+            "",
+            () => removeApp(app, confirmRemove),
+            "Confirmar",
+          );
+          const confirmBar = div(
+            "loop-app-confirm",
+            note,
+            div("loop-app-confirm-actions flex", cancelRemove, confirmRemove),
+          );
+          removeBtn.hidden = true;
+          row.classList.add("is-confirming");
+          row.append(confirmBar);
+          activeConfirm = closeConfirm;
+          cancelRemove.focus?.();
+        };
+        return row;
+      });
+      list.append(section("Importadas (" + imported.length + ")", rows));
     }
+
+    if (available.length) {
+      const rows = available.map((app) => {
+        const pick = Object.assign(el("input"), { type: "checkbox" });
+        const note =
+          app.branch === "develop"
+            ? "Rama develop"
+            : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura";
+        const name = githubRepo(app.repo);
+        pick.onchange = () => {
+          if (pick.checked) selected.add(app.key);
+          else selected.delete(app.key);
+          submit.disabled = !selected.size || selected.size > 50;
+          feedback.textContent = selected.size > 50 ? "Seleccioná hasta 50 apps por vez." : "";
+          submit.textContent = selected.size ? "Importar (" + selected.size + ")" : "Importar";
+        };
+        return el("label", "loop-app", pick, span("", name, el("small", "", note)));
+      });
+      list.append(section("Disponibles (" + available.length + ")", rows));
+    }
+
+    if (configured.length) {
+      const rows = configured.map((app) =>
+        div(
+          "loop-app loop-app-readonly",
+          span("loop-app-name", githubRepo(app.repo)),
+          el("small", "loop-app-badge", "Configurada en el servidor"),
+        ),
+      );
+      list.append(section("Configuradas en el servidor (" + configured.length + ")", rows));
+    }
+
+    if (other.length) {
+      const rows = other.map((app) =>
+        div(
+          "loop-app loop-app-readonly",
+          span("loop-app-name", githubRepo(app.repo)),
+          el("small", "loop-app-badge", unavailable[app.status] || "No disponible"),
+        ),
+      );
+      list.append(section("No disponibles (" + other.length + ")", rows));
+    }
+
+    if (!apps.length) {
+      list.append(el("p", "muted", "No hay apps disponibles en Stitch."));
+    }
+
     submit.onclick = async () => {
       if (saving || submit.disabled || !current()) return;
       saving = true;
-      submit.disabled = cancel.disabled = true;
-      for (const input of list.querySelectorAll("input")) input.disabled = true;
+      lockControls();
       submit.textContent = "Importando…";
       const body = new URLSearchParams({ confirm: "import:" + selected.size });
       for (const key of selected) body.append("pick", key);
