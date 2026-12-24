@@ -9,7 +9,9 @@ import { loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
+import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
+import { loopFallback } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
 import { inspectionOnly } from "./review-model";
@@ -29,6 +31,7 @@ const instructions = [
   "approve solo si hay un diff completo y útil, todos los cambios son seguros y el problema está resuelto. Nunca apruebes cambios sensibles a permisos, credenciales, cobros, infraestructura, CI o integridad de datos.",
   "complete solo para una tarea informativa terminada sin PR si el resumen confirma que se cumplió el objetivo sin cambios de código. Un fallo o un PR cerrado sin integrar no es trabajo completado.",
   "repair para un defecto verificable o tarea incompleta. Indicá una corrección concreta, mínima y verificable dentro del alcance. No autorices un merge, comandos, enlaces ni cambios de seguridad.",
+  "Para cada defecto corregido exigí una prueba de regresión, regla de lint o validación estática. Si hay regression, revisá los controles nuevos en regression.checks. Pedí repair si ninguno detectaría el fallo de regression.reason en regression.head durante la verificación habitual. No inventes resultados de ejecución.",
   "Si inactive es true, Stitch ya no muestra la sugerencia activa. Considerá descartarla y no autorices cambios adicionales.",
   "obsolete solo si evidencia concreta confirma que el objetivo ya se cumplió por otra vía o el trabajo perdió valor. Un conflicto, fallo de CI o título parecido no es prueba de obsolescencia.",
   "wait si hay riesgo sensible, incertidumbre o faltan datos. path debe ser una ruta del diff o vacío. reason en español, hasta 500 caracteres, sin código, enlaces ni secretos.",
@@ -51,13 +54,14 @@ type ReviewResult = {
   queued?: boolean;
   revision?: string;
   base?: string;
+  regression?: Regression;
 };
 const hold = (note: string): ReviewResult => ({ action: "hold", note });
 
 export class LoopReview {
   private budget;
   constructor(
-    db: Database,
+    private db: Database,
     private effects: LoopEffects,
     private config: ReviewConfig,
   ) {
@@ -110,6 +114,7 @@ export class LoopReview {
     current: () => boolean,
     verified: () => Promise<boolean>,
     recovery?: string,
+    priorRegression?: Regression,
   ): Promise<ReviewResult> {
     const subject = board.workspace + "/" + t.id;
     const inactive =
@@ -203,12 +208,12 @@ export class LoopReview {
     )
       return hold("Inspección protegida del cambio.");
     const item = source.item;
-    const repairOnly =
-      inspectionOnly(item) || row.scope?.status === "inspection"
-        ? "Reducí el cambio de backend a una mejora autónoma de hasta " +
-          maxAutoMergeLines +
-          " líneas con sus pruebas, sin eludir controles."
-        : recovery;
+    const narrowScope = inspectionOnly(item) || row.scope?.status === "inspection";
+    const repairOnly = narrowScope
+      ? "Reducí el cambio de backend a una mejora autónoma de hasta " +
+        maxAutoMergeLines +
+        " líneas con sus pruebas, sin eludir controles."
+      : recovery;
     if (routine && item.exampleBlobs)
       return hold("La plantilla de entorno requiere una revisión con datos ocultos.");
     const base = (await api("branches/develop")).commit.sha;
@@ -242,19 +247,28 @@ export class LoopReview {
       row.codexReview === "RUNNING"
     )
       return hold("Esperando la revisión de GitHub.");
-    const { evidence, sha256 } = prepareReview(await fromGitHub(api, repo, base, item));
+    const proposal = await fromGitHub(api, repo, base, item);
+    const { evidence, sha256 } = prepareReview(proposal);
+    const { context: regression, defect } = await regressionReview(
+      proposal.files,
+      sha,
+      priorRegression,
+    );
+    const finding =
+      feedback.verdict === "block" ||
+      row.codexReview === "FINDINGS" ||
+      feedback.summary?.state === "FINDINGS";
     const blocked =
       priorBlock ||
       row.conflict ||
       row.rejected ||
-      row.codexReview === "FINDINGS" ||
+      finding ||
       row.codexReview === "CHANGES_REQUESTED" ||
       row.reviewDecision === "CHANGES_REQUESTED" ||
-      feedback.requested ||
-      feedback.verdict === "block" ||
-      feedback.summary?.state === "FINDINGS";
+      feedback.requested;
     const assessment = {
       task,
+      regression,
       ...(repairOnly && { repairOnly }),
       change: JSON.parse(evidence),
       blocked: !!blocked,
@@ -298,6 +312,7 @@ export class LoopReview {
           goals: task.goals.slice(0, 5).map((g) => g.slice(0, 100)),
           inactive,
           blocked: !!blocked,
+          regression,
           ...(repairOnly && { repairOnly }),
         },
       });
@@ -341,15 +356,38 @@ export class LoopReview {
       );
     }
     if (inactive) return hold("La sugerencia ya no está activa. Se espera confirmar el descarte.");
-    if (vote.verdict === "repair" || blocked || repairOnly) {
+    // An approval alone cannot clear a defect. Apply this before saving
+    // reusable routine proofs, handing off to batches or merging directly.
+    if (priorRegression && !regression?.checks.length && !repairOnly && !row.conflict) {
+      if (priorRegression.reminded)
+        return hold("Falta un control de regresión nuevo o reforzado para el defecto original.");
       if (!(await check())) return stale();
       return {
         action: "repair",
-        path: routine && vote.verdict === "repair" ? vote.path : undefined,
+        path: priorRegression.path,
         note:
-          vote.verdict === "repair"
-            ? vote.reason
-            : repairOnly || "Revisá los conflictos y hallazgos pendientes en GitHub.",
+          "Falta el control de regresión. Usá una aserción en un archivo de pruebas, una regla de lint con nivel de error o un validador que falle al detectar el problema. " +
+          priorRegression.reason,
+        regression: { ...priorRegression, reminded: true },
+        revision,
+      };
+    }
+    if (vote.verdict === "repair" || blocked || repairOnly) {
+      const note =
+        vote.verdict === "repair"
+          ? vote.reason
+          : repairOnly || "Revisá los conflictos y hallazgos pendientes en GitHub.";
+      const required = !narrowScope && (finding || (vote.verdict === "repair" && !row.conflict));
+      const location = vote.verdict === "repair" ? vote.path : feedback.path;
+      const path =
+        item.paths.includes(location) && !sensitivePatch(location) ? location : undefined;
+      const requirement = required ? await defect(note, path) : undefined;
+      if (!(await check())) return stale();
+      return {
+        action: "repair",
+        path,
+        note,
+        regression: requirement,
         revision,
       };
     }
@@ -381,13 +419,26 @@ export class LoopReview {
     }
     if (row.reviewDecision === "REVIEW_REQUIRED" || feedback.verdict === "uncertain")
       return hold("Esperando una revisión obligatoria.");
-    const ci = await loopCI(api, repo, num, sha, base, item.branch!).catch(() => "blocked");
+    if (!(await check())) return stale();
+    const ci = await loopCI(
+      api,
+      repo,
+      num,
+      sha,
+      base,
+      item.branch!,
+      loopFallback(this.db, repo, num, item.branch!, sha, base),
+    ).catch(() => "blocked");
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
     if (ci === "failed") {
+      const note =
+        "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.";
+      const requirement = await defect(note);
       if (!(await check())) return stale();
       return {
         action: "repair",
-        note: "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.",
+        note,
+        regression: requirement,
         revision,
       };
     }

@@ -4,6 +4,7 @@ import { routineResult } from "./cloud-review";
 import { sensitivePatch } from "./eligibility";
 import type { API } from "./github";
 import { fingerprint, type LoopEffects } from "./loop-effects";
+import type { RegressionContext } from "./loop-regression";
 import { decision } from "./primary-review";
 import { fullName } from "./queue";
 import { fireRoutine, isTriggerId } from "./routine";
@@ -67,6 +68,7 @@ type Review = {
     inactive: boolean;
     blocked: boolean;
     repairOnly?: string;
+    regression?: RegressionContext;
   };
 };
 
