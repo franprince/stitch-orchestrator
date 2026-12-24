@@ -9,11 +9,23 @@ const processingStates = {
 let processingFilter = "";
 let requestedProcessing = "";
 function processingInfo(r) {
-  const { status, reason } = r.processing;
+  const { status, reason, until } = r.processing;
   const [label, , color, symbol] = processingStates[status];
+  const hasFutureUntil = typeof until === "number" && Number.isFinite(until) && until > Date.now();
+  const badgeIcon = status === "active" && hasFutureUntil ? "clock" : symbol;
+  const heading = el("strong", "flex", icon(badgeIcon), label);
+  const retry =
+    hasFutureUntil && !/\bART\b/.test(reason || "")
+      ? span("processing-until", "Reintenta " + timeOfDay(until) + " ART")
+      : null;
+  if (retry) retry.title = "Próximo reintento: " + date(until);
   const detail = span("processing-reason", reason);
   detail.title = reason;
-  return div("processing-info " + color, el("strong", "flex", icon(symbol), label), detail);
+  return div(
+    "processing-info " + color,
+    retry ? div("processing-head flex", heading, retry) : heading,
+    detail,
+  );
 }
 
 function setProcessing(status) {
