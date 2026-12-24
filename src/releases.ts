@@ -198,6 +198,7 @@ export class Releases {
   readonly controls: ReviewControls;
   readonly policies: ReleasePolicies;
   private expected = new WeakMap<Release, string>();
+  private observedDevelop = new Map<Repo, { sha: string; since: number }>();
   constructor(
     public db: Database,
     public client: (r: Repo) => API = github,
@@ -846,6 +847,55 @@ export class Releases {
     delete x.write;
     x.merge = result.sha;
     this.save(x, "monitoring");
+  }
+  // Coalesce a burst of merges. A restart just starts a new quiet period.
+  // The durable version identifies the candidate and develop tip even if
+  // another poll or process tries to enqueue the same maintenance request.
+  async maintain(repo: Repo, now = new Date()) {
+    const policy = this.policies.view([repo], now)[repo];
+    if (
+      !policy.scheduled ||
+      this.controls.stopped(repo) ||
+      this.listActive([repo]).length ||
+      (policy.nextAt !== null && policy.nextAt <= +now + policy.timeoutMinutes * 60000)
+    )
+      return false;
+    const [prior] = this.listRecentPerRepo([repo], 1);
+    if (
+      !prior?.pr ||
+      prior.write ||
+      prior.merge ||
+      prior.notesFrom ||
+      !validSha(prior.dev) ||
+      !validSha(prior.main) ||
+      !validSha(prior.sha) ||
+      !(
+        (prior.state === "skipped" && prior.reason?.code === "prepared") ||
+        (prior.state === "failed" && prior.reason?.code === "release_ci")
+      )
+    )
+      return false;
+    const api = this.client(repo);
+    const sha = (await api("branches/develop")).commit.sha;
+    if (!validSha(sha) || sha === prior.dev) {
+      this.observedDevelop.delete(repo);
+      return false;
+    }
+    const seen = this.observedDevelop.get(repo);
+    if (seen?.sha !== sha) {
+      this.observedDevelop.set(repo, { sha, since: +now });
+      return false;
+    }
+    if (+now - seen.since < 15 * 60000) return false;
+    const p = await api("pulls/" + prior.pr);
+    if (!openCandidate(prior, p) || (await changesRequested(api, prior.pr))) return false;
+    const current = this.listRecentPerRepo([repo], 1)[0];
+    if (
+      JSON.stringify(current) !== JSON.stringify(prior) ||
+      this.policies.get(repo).revision !== policy.revision
+    )
+      return false;
+    return this.enqueue(repo, "maintain-" + prior.pr + "-" + sha, now, prior.pr);
   }
   async tick(repos: Repo[], now = new Date(), concurrency = this.concurrency) {
     const uniqueRepos = [...new Set(repos)];

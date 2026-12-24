@@ -2,12 +2,39 @@
 // Never send patches, tokens or routine details to the runner host.
 import { Database } from "bun:sqlite";
 import { checks, workflows } from "./ci";
+import { projects } from "./dependency-review";
+import { ownRepo } from "./loop-api";
+import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName } from "./queue";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
 import type { Batch } from "./worker";
 
-export function requests(db: Database, enabled: string[], publish: string[] = []) {
+// Only explicit registry entries can authorize additional PC targets.
+// Read controls without initializing a writer on this read-only connection.
+export function managedProjects(db: Database, enabled: string[]) {
+  const settings = db
+    .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
+    .get();
+  if (!settings) return [];
+  const controls = JSON.parse(settings.data);
+  if (controls.paused) return [];
+  const paused = db.query("SELECT 1 FROM pauses WHERE scope IN ('*',?) AND ended IS NULL");
+  return [...projects(db, enabled)].filter(
+    (repo) =>
+      repo !== ownRepo &&
+      !Object.hasOwn(builtins, repo) &&
+      controls.caps[repo] !== 0 &&
+      !paused.get(repo),
+  );
+}
+
+export function requests(
+  db: Database,
+  enabled: string[],
+  publish: string[] = [],
+  registered = enabled,
+) {
   const covered = new Set<string>();
   const ready = [];
   const paused = new Set(
@@ -39,6 +66,45 @@ export function requests(db: Database, enabled: string[], publish: string[] = []
   }
   ready.reverse();
   const repo = "asaichi-coffee";
+  const imported = managedProjects(db, registered);
+  for (const project of [repo, ...imported]) {
+    const store = project === repo;
+    if (paused.has(project) || (store && !registered.includes(project))) continue;
+    for (const table of store ? ["dependency_prs"] : ["dependency_prs", "loop_pc"]) {
+      if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table))
+        continue;
+      const dependency = table === "dependency_prs";
+      const condition = dependency ? "status='waiting' AND " : "";
+      const rows = db
+        .query<
+          { pr: number; branch: string; base: string; head: string; pc: string },
+          [string, number]
+        >(
+          "SELECT pr,branch,base,head,pc FROM " +
+            table +
+            " WHERE repo=? AND " +
+            condition +
+            "pc IS NOT NULL AND updated>? ORDER BY updated DESC LIMIT 12",
+        )
+        .all(project, Date.now() - 180000);
+      for (const { pr, branch, base, head, pc } of rows) {
+        const { run, attempt, checkIds } = JSON.parse(pc);
+        ready.push({
+          repo: fullName(project),
+          pr,
+          branch,
+          head,
+          base,
+          ...(dependency ? { dependabot: true } : { loop: true }),
+          workflow: store ? ".github/workflows/" + workflows[repo] : managedWorkflow,
+          jobs: store ? checks[repo] : managedJobs,
+          run,
+          attempt,
+          checkIds,
+        });
+      }
+    }
+  }
   if (!publish.includes(repo) || paused.has(repo)) return ready;
   const row = db
     .query<{ data: string }, [string]>(
@@ -85,11 +151,14 @@ if (import.meta.main) {
   const releases = (process.env.RELEASE_REPOS ?? "").split(",");
   console.log(
     JSON.stringify(
-      requests(
-        db,
-        enabled.filter((r) => active.includes(r)),
-        enabled.filter((r) => releases.includes(r)),
-      ),
+      process.argv[2] === "managed"
+        ? { projects: managedProjects(db, enabled).map(fullName) }
+        : requests(
+            db,
+            enabled.filter((r) => active.includes(r)),
+            enabled.filter((r) => releases.includes(r)),
+            enabled,
+          ),
     ),
   );
 }
