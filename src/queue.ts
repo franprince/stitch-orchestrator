@@ -70,12 +70,15 @@ export class Queue {
       CREATE INDEX IF NOT EXISTS idx_jobs_in_flight
         ON jobs(state)
         WHERE state IN ('starting','running','unknown');
+      CREATE INDEX IF NOT EXISTS idx_jobs_repo_active
+        ON jobs(repo)
+        WHERE active=1;
       CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
     `);
   }
   replace(repo: Repo, rows: Pull[]) {
     this.db.transaction(() => {
-      this.db.run("UPDATE jobs SET active=0 WHERE repo=?", [repo]);
+      this.db.run("UPDATE jobs SET active=0 WHERE repo=? AND active=1", [repo]);
       const add = this.db.prepare(`INSERT INTO jobs(repo,num,sha,title,created,draft,active)
         VALUES(?,?,?,?,?,?,1) ON CONFLICT(repo,num,sha) DO UPDATE SET
         active=1,title=excluded.title,draft=excluded.draft`);
