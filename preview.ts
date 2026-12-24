@@ -506,12 +506,28 @@ const examples = [
 ];
 for (const [i, repo] of loopRepos.entries()) {
   const [problem, title, summary] = examples[i];
-  const goals = ["Accesibilidad", "Rendimiento", "Calidad del código"].map((title, n) => ({
-    id: String(n),
-    title,
-    health: n === 2 ? 3 : 1,
-    progress: n === 2 ? "Great" : "Evaluando sugerencias.",
-  }));
+  const goals = ["Accesibilidad", "Rendimiento", "Calidad del código"].map((title, n) => {
+    const blocked = (i === 0 && n === 1) || (i === 1 && n === 1);
+    const health = n === 2 ? 3 : i === 2 && n === 1 ? -1 : 1;
+    return {
+      id: String(n),
+      title: i === 0 && n === 1 ? "Práctica de lectura" : title,
+      health,
+      ...(blocked && { blocked: true }),
+      progress: blocked
+        ? "Stitch solicita información."
+        : n === 2
+          ? "Óptimo"
+          : i === 2 && n === 1
+            ? "Stitch está analizando el objetivo."
+            : "Evaluando sugerencias.",
+      progressTone: blocked
+        ? ("blocked" as const)
+        : n === 2
+          ? ("healthy" as const)
+          : ("info" as const),
+    };
+  });
   const first = {
     problem,
     title,

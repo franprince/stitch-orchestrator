@@ -3080,6 +3080,7 @@ function editReleasePolicy(repo) {
   const form = el("form", "dialog-form");
   form.method = "post";
   form.action = "/dashboard/release-settings";
+  form.noValidate = true;
   const input = (name, type, value, attrs = {}) =>
     Object.assign(el("input"), { name, type, value, ...attrs });
   form.append(
@@ -3097,8 +3098,13 @@ function editReleasePolicy(repo) {
     mode.append(Object.assign(el("option", "", text), { value }));
   }
   mode.value = current.scheduled ? "scheduled" : "manual";
+  const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+  const intPattern = /^(0|[1-9]\d*)$/;
+  let lastValidTime = current.time;
+  let lastValidDays = [...current.days];
   const time = input("time", "time", current.time, { required: true });
   const row = (title, node) => el("label", "policy-field", title, node);
+  const timeRow = row("Hora de Buenos Aires", time);
   const days = el("fieldset", "policy-days", el("legend", "", "Días de publicación"));
   const picks = [];
   for (const d of [1, 2, 3, 4, 5, 6, 0]) {
@@ -3108,23 +3114,68 @@ function editReleasePolicy(repo) {
       el("label", "", box, span("", ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"][d])),
     );
   }
+  const daysError = el("p", "policy-days-error");
+  daysError.id = "policy-days-error";
+  daysError.setAttribute("role", "alert");
+  daysError.hidden = true;
+  const daysGroup = div("policy-days-group", days, daysError);
   const selected = input("days", "hidden", current.days.join(","));
-  const update = () => {
-    const values = picks.filter((box) => box.checked).map((box) => box.value);
-    selected.value = values.join(",");
-    picks[0].setCustomValidity(values.length ? "" : "Elegí al menos un día.");
-    days.hidden = mode.value === "manual";
-    time.readOnly = days.hidden;
-    if (days.hidden && !values.length) {
-      for (const box of picks) box.checked = current.days.includes(Number(box.value));
-      update();
+  const hint = el("p", "footer-hint");
+  const setDaysError = (message) => {
+    daysError.textContent = message;
+    daysError.hidden = !message;
+    if (message) {
+      days.setAttribute("aria-invalid", "true");
+      days.setAttribute("aria-describedby", daysError.id);
+    } else {
+      days.removeAttribute?.("aria-invalid");
+      days.removeAttribute?.("aria-describedby");
     }
   };
-  mode.onchange = update;
+  const selectedDays = () => picks.filter((box) => box.checked).map((box) => box.value);
+  const update = () => {
+    const manual = mode.value === "manual";
+    let values = selectedDays();
+    if (values.length) {
+      lastValidDays = values.map(Number);
+      setDaysError("");
+    }
+    if (timePattern.test(time.value)) lastValidTime = time.value;
+    days.hidden = manual;
+    daysGroup.hidden = manual;
+    timeRow.hidden = manual;
+    if (manual) {
+      setDaysError("");
+      time.removeAttribute?.("aria-invalid");
+      if (!timePattern.test(time.value)) time.value = lastValidTime;
+      if (!values.length) {
+        for (const box of picks) box.checked = lastValidDays.includes(Number(box.value));
+        values = selectedDays();
+      }
+    }
+    selected.value = values.join(",");
+    hint.textContent = manual
+      ? "Las releases se inician solo de forma manual. La espera entre reintentos se duplica hasta 60 minutos. Los ajustes se aplican a nuevas solicitudes y reintentos manuales."
+      : "La ventana dura una hora. La espera entre reintentos se duplica hasta 60 minutos. Los ajustes se aplican a nuevas solicitudes y reintentos manuales.";
+  };
   days.onchange = update;
   update();
   const number = (key, min, max) =>
-    input(key, "number", current[key], { min, max, required: true });
+    input(key, "number", current[key], {
+      min,
+      max,
+      step: 1,
+      inputMode: "numeric",
+      required: true,
+    });
+  const timeoutInput = number("timeoutMinutes", 15, 1440);
+  const retriesInput = number("retries", 0, 10);
+  const retryMinutesInput = number("retryMinutes", 1, 60);
+  const numericFields = [
+    [timeoutInput, 15, 1440, "Tiempo máximo debe ser un número entero entre 15 y 1440 minutos."],
+    [retriesInput, 0, 10, "Reintentos debe ser un número entero entre 0 y 10."],
+    [retryMinutesInput, 1, 60, "Espera inicial debe ser un número entero entre 1 y 60 minutos."],
+  ];
   const cancel = Object.assign(el("button", "btn", "Cancelar"), {
     type: "button",
     onclick: () => $("detail").close(),
@@ -3133,31 +3184,71 @@ function editReleasePolicy(repo) {
   const actions = div("dialog-actions flex", cancel, save);
   const mutation = createModalMutation({ actions, closeButton: cancel, submitButton: save });
   form._modalMutation = mutation;
+  const clearFieldError = (field) => {
+    field.removeAttribute?.("aria-invalid");
+    if (!mutation.isLocked()) mutation.setIdle("");
+  };
+  mode.onchange = () => {
+    const hadTimeError = time.getAttribute?.("aria-invalid") === "true";
+    update();
+    if (hadTimeError) clearFieldError(time);
+  };
+  time.oninput = () => {
+    if (timePattern.test(time.value)) lastValidTime = time.value;
+    clearFieldError(time);
+  };
+  for (const [field] of numericFields) {
+    field.oninput = () => clearFieldError(field);
+  }
   form.append(
     selected,
     div(
       "dialog-body",
       div(
         "release-policy",
-        div("policy-grid", row("Publicación", mode), row("Hora de Buenos Aires", time)),
-        days,
+        div("policy-grid", row("Publicación", mode), timeRow),
+        daysGroup,
         div(
           "policy-grid",
-          row("Tiempo máximo (min)", number("timeoutMinutes", 15, 1440)),
-          row("Reintentos", number("retries", 0, 10)),
-          row("Espera inicial (min)", number("retryMinutes", 1, 60)),
+          row("Tiempo máximo (min)", timeoutInput),
+          row("Reintentos", retriesInput),
+          row("Espera inicial (min)", retryMinutesInput),
         ),
-        el(
-          "p",
-          "footer-hint",
-          "La ventana dura una hora. La espera entre reintentos se duplica hasta 60 minutos. Los ajustes se aplican a nuevas solicitudes y reintentos manuales.",
-        ),
+        hint,
       ),
     ),
     div("modal-footer", mutation.feedback, actions),
   );
   form.onsubmit = (event) => {
     event.preventDefault();
+    if (mutation.isLocked()) return;
+    time.removeAttribute?.("aria-invalid");
+    for (const [field] of numericFields) field.removeAttribute?.("aria-invalid");
+    if (mode.value !== "manual") {
+      if (!selectedDays().length) {
+        setDaysError("Elegí al menos un día.");
+        mutation.setIdle("");
+        picks[0].focus?.();
+        return;
+      }
+      setDaysError("");
+      if (!timePattern.test(time.value)) {
+        time.setAttribute("aria-invalid", "true");
+        mutation.setIdle("Elegí un horario válido en formato HH:MM.");
+        time.focus?.();
+        return;
+      }
+    }
+    for (const [field, min, max, message] of numericFields) {
+      const raw = String(field.value ?? "").trim();
+      const value = Number(raw);
+      if (!intPattern.test(raw) || value < min || value > max) {
+        field.setAttribute("aria-invalid", "true");
+        mutation.setIdle(message);
+        field.focus?.();
+        return;
+      }
+    }
     void submitMutation(form, save, "release-settings");
   };
   showDetail("Releases · " + repo, form);
@@ -3333,11 +3424,15 @@ function releaseRow(repo, x, showPause = false) {
 function showReleases(repos) {
   const history = location.hash === "#releases";
   const recent = data.releases.filter(selectedRepo);
-  const next = repos
+  const scheduled = repos
     .filter((repo) => !stopped(repo))
-    .map((repo) => data.releaseSettings?.[repo]?.nextAt)
-    .filter(Boolean)
-    .sort((a, b) => a - b)[0];
+    .map((repo) => ({ repo, nextAt: data.releaseSettings?.[repo]?.nextAt }))
+    .filter((item) => item.nextAt)
+    .sort((a, b) => a.nextAt - b.nextAt);
+  const next = scheduled[0]?.nextAt;
+  const nextRepos = next
+    ? scheduled.filter((item) => item.nextAt === next).map((item) => item.repo)
+    : [];
   if ($("next-release")) {
     $("next-release").textContent = next ? timeOfDay(next) + " ART" : "Sin horario";
     $("next-release-day").textContent = next
@@ -3348,6 +3443,14 @@ function showReleases(repos) {
           month: "short",
         }).format(new Date(next))
       : "Buenos Aires";
+    if ($("next-release-repo")) {
+      const summary =
+        nextRepos.length > 1
+          ? nextRepos[0] + " y " + (nextRepos.length - 1) + " más"
+          : (nextRepos[0] ?? "");
+      $("next-release-repo").textContent = summary;
+      $("next-release-repo").hidden = !summary;
+    }
   }
   $("publication").classList.toggle(
     "unscheduled",
@@ -3370,11 +3473,25 @@ function showReleases(repos) {
       const row = releaseRow(repo, latest, true);
       const cfg = data.releaseSettings?.[repo];
       if (!cfg) return row;
-      const when = latest?.retryAt
-        ? "Reintento · " + date(latest.retryAt)
-        : cfg.nextAt
-          ? "Próxima · " + date(cfg.nextAt)
-          : "Solo manual";
+      if (latest?.retryAt) {
+        const retry = button(
+          "policy-edit policy-retry flex",
+          "Ver detalle del reintento de " + repo,
+          () => releaseDetail(latest),
+          icon("clock"),
+          span("", "Reintento · " + date(latest.retryAt)),
+        );
+        retry.setAttribute("aria-haspopup", "dialog");
+        const settings = button(
+          "policy-settings flex",
+          "Configurar releases de " + repo,
+          () => editReleasePolicy(repo),
+          icon("filters"),
+        );
+        settings.setAttribute("aria-haspopup", "dialog");
+        return div("release-project", row, div("policy-footer flex", retry, settings));
+      }
+      const when = cfg.nextAt ? "Próxima · " + date(cfg.nextAt) : "Solo manual";
       const edit = button(
         "policy-edit flex",
         "Configurar releases de " + repo,
