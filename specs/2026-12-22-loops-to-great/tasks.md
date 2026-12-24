@@ -50,3 +50,8 @@
 - [x] Route only confirmed limits to Codex and bind decisions to one claim.
 - [x] Test the queue, eligibility checks, dashboard, signed-in CLI and offline paths.
 - [x] Verify release gates and prepare the service, deployment and live checks.
+
+## Repeat reviews and timeouts
+
+- [x] 29. Verify base-only refresh scheduling, restart behavior and material changes in `src/loop-cycle.test.ts`.
+- [x] 30. Verify that a second timeout waits for evidence and a failed replacement preserves the CI retry in `src/loop-cycle.test.ts` and `src/worker.test.ts`.
