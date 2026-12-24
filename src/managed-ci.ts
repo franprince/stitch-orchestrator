@@ -49,7 +49,9 @@ export function loopFallback(
   return {
     previous: row ? (JSON.parse(row.pc) as PCRequest) : undefined,
     save: (pc?: PCRequest) => {
-      if (!pc) db.run("DELETE FROM loop_pc WHERE repo=? AND pr=?", [repo, pr]);
+      // Release the runner immediately but retain the original job set for
+      // a later rollup check of the same PR, branch and commit pair.
+      if (!pc) db.run("UPDATE loop_pc SET updated=0 WHERE repo=? AND pr=?", [repo, pr]);
       else
         db.run("INSERT OR REPLACE INTO loop_pc VALUES(?,?,?,?,?,?,?)", [
           repo,

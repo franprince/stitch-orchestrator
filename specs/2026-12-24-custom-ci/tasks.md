@@ -1,0 +1,3 @@
+- [x] 1. Add and test native workflow enrollment.
+- [x] 2. Verify grouped dispatch and queue boundaries after enrollment.
+- [x] 3. Exercise mandatory checks, diagnosis and rollout gates.
