@@ -494,3 +494,33 @@ test("retryRun enforces run PR matching and site-specific PR guards", async () =
     expect(s.writes).toEqual([]);
   }
 });
+
+test("a stranded queued PC run returns to the original request only after matching its approved inputs", async () => {
+  for (const issue of ["ok", "actor", "label", "base", "review", "attempt", "auto", "fork"]) {
+    const s = make(true);
+    await s.worker.step(s.b);
+    const pc = s.b.pc;
+    Object.assign(s.run, {
+      id: 16,
+      status: "queued",
+      conclusion: null,
+      actor: { login: issue === "actor" ? "other" : "franprince" },
+    });
+    Object.assign(s.candidate, {
+      labels: issue === "label" ? [] : [{ name: "stitch-ci-pc" }],
+      auto_merge: issue === "auto" ? {} : null,
+    });
+    if (issue === "review") s.options.review = true;
+    if (issue === "base") s.candidate.base.sha = "d".repeat(40);
+    if (issue === "attempt") s.run.run_attempt = 2;
+    if (issue === "fork") s.run.head_repository = { ...dest, full_name: "other/repo" };
+    s.worker.save(s.b, "waiting", "CI changed", { code: "ci_state_changed" });
+    const w = s.boot();
+    await w.step(w.all()[0], false);
+    const queued = requests(s.q.db, [repo]);
+    if (issue === "ok") expect(queued).toMatchObject([{ ...pc, pr: 3, head, base }]);
+    else expect(queued).toEqual([]);
+    expect(s.writes).toEqual([]);
+    expect(s.merges()).toBe(0);
+  }
+});

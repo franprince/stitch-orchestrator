@@ -1,5 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { GitHubError, github, githubCli, isGitHubRefusal, loopPullAPI } from "./github";
+import {
+  dependencyAPI,
+  GitHubError,
+  github,
+  githubCli,
+  isGitHubRefusal,
+  loopPullAPI,
+} from "./github";
 import { ownRepo } from "./loop-api";
 
 const originalToken = process.env.GITHUB_TOKEN;
@@ -258,4 +265,38 @@ test("Loop write capability pins the artifact and forbids ref, release and unrel
       JSON.stringify({ sha, merge_method: "merge" }),
     'PATCH /repos/franprince/imported/pulls/8 {"state":"closed"}',
   ]);
+});
+
+test("job logs use a separate bounded storage request without GitHub credentials", async () => {
+  process.env.GITHUB_TOKEN = "test-only";
+  for (const mode of ["ok", "insecure", "unknown", "oversize"]) {
+    let calls = 0;
+    const request = (async (url, init) => {
+      calls++;
+      if (calls === 1) {
+        expect(String(url)).toBe(
+          "https://api.github.com/repos/franprince/asaichi-coffee/actions/jobs/123/logs",
+        );
+        expect(init?.redirect).toBe("manual");
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-only");
+        const location =
+          mode === "insecure"
+            ? "http://productionresultssa13.blob.core.windows.net/job"
+            : mode === "unknown"
+              ? "https://productionresultssa13.blob.core.windows.net.example.org/job"
+              : "https://productionresultssa13.blob.core.windows.net/job";
+        return new Response(null, { status: 302, headers: { location } });
+      }
+      expect(init?.headers).toBeUndefined();
+      expect(init?.redirect).toBe("error");
+      expect(init?.credentials).toBe("omit");
+      return new Response("job evidence", {
+        headers: { "content-length": mode === "oversize" ? "10000000" : "12" },
+      });
+    }) as typeof fetch;
+    const result = dependencyAPI("asaichi-coffee", request)("actions/jobs/123/logs");
+    if (mode === "ok") expect(await result).toBe("job evidence");
+    else await expect(result).rejects.toThrow();
+    expect(calls).toBe(mode === "ok" || mode === "oversize" ? 2 : 1);
+  }
 });

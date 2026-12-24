@@ -63,6 +63,39 @@ class Fallback(unittest.TestCase):
             self.data["/check-runs/%d/annotations" % (50+i)] = [dict(self.notes[0])]
         self.data["/actions/runs/23/attempts/1/jobs?per_page=100"] = dict(total_count=4, jobs=jobs)
 
+    def test_dependency_requires_bot_and_trusted_workflow(self):
+        self.release()
+        del self.q["releaseDevelop"]
+        self.q.update(dependabot=True, branch="dependabot/bun/group")
+        self.pr.update(user={"login":"dependabot[bot]", "id":49699333, "type":"Bot"})
+        self.pr["head"]["ref"]=self.run["head_branch"]=self.q["branch"]
+        self.pr["base"]["ref"]="develop"
+        self.data["/branches/develop"]["commit"]["sha"]=self.q["base"]
+        path="/contents/"+self.q["workflow"]+"?ref="
+        for key in ("base","head"):
+            self.data[path+self.q[key]]={"sha":"trusted","content":a.base64.b64encode(
+                b"github.event.pull_request.user.id == 49699333")}
+        self.assertEqual(a.decide(self.q,self.get),"label")
+        for obj,key,value in [
+                (self.pr["user"], "id", 1), (self.pr["user"], "login", "franprince"),
+                (self.pr["base"], "ref", "main"),
+                (self.q,"dependabot",False), (self.q,"jobs",["Verify"]),
+                (self.data[path+self.q["head"]],"sha","different"),
+                (self.data["/check-runs/50/annotations"][0],"message","Tests failed")]:
+            with self.subTest(key=key, value=value):
+                saved=obj[key]
+                obj[key]=value
+                self.assertIsNone(a.decide(self.q,self.get))
+                obj[key]=saved
+        self.pr["labels"].append(dict(name=a.LABEL))
+        self.runs.append(dict(self.run,id=24,status="queued"))
+        queued=[dict(self.queued, name=name,run_id=24,run_attempt=1,head_sha=self.q["head"])
+                for name in self.q["jobs"]]
+        self.data["/actions/runs/24/jobs?per_page=100"]=dict(total_count=4,jobs=queued)
+        self.assertEqual(a.decide(self.q,self.get),"stitch-pc-24")
+        queued[1]["labels"]=["self-hosted"]
+        self.assertIsNone(a.decide(self.q,self.get))
+
     def test_release_checks_every_annotation_and_requires_pinned_workflow(self):
         self.release()
         self.assertEqual(a.decide(self.q,self.get),"label")

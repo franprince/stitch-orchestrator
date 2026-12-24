@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { collect, type Pull, Queue } from "./queue";
 import { dispatch, fireRoutine } from "./routine";
 
@@ -201,4 +205,191 @@ test("freshness requires a recent sync of every repo", () => {
   q.replace("spoty-stats", []);
   expect(q.fresh([repo, "spoty-stats"], 1000)).toBe(true);
   expect(q.fresh([repo, "spoty-stats"], 1000, Date.now() + 5000)).toBe(false);
+});
+
+function explainPlan(db: Database, sql: string, ...params: (string | number)[]) {
+  return db
+    .query<{ detail: string }, (string | number)[]>("EXPLAIN QUERY PLAN " + sql)
+    .all(...params)
+    .map((r) => r.detail);
+}
+
+test("active queue list and in-flight claim checks use partial indexes without full history scans", () => {
+  const q = new Queue();
+  const insertDone = q.db.prepare(
+    `INSERT INTO jobs(repo,num,sha,title,created,draft,active,state,session)
+     VALUES(?,?,?,?,?,0,0,'done',?)`,
+  );
+  q.db.transaction(() => {
+    for (let i = 0; i < 5000; i++) {
+      const r = i % 2 === 0 ? repo : "spoty-stats";
+      insertDone.run(
+        r,
+        i + 1,
+        i.toString(16).padStart(40, "0"),
+        "completed " + i,
+        "2026-01-01T00:00:00Z",
+        "session_" + i,
+      );
+    }
+  })();
+
+  const activeA: Pull = {
+    ...p,
+    number: 10001,
+    title: "second",
+    created_at: "2026-12-18T10:00:00Z",
+    head: { ...p.head, sha: "b".repeat(40) },
+  };
+  const activeB: Pull = {
+    ...p,
+    number: 10002,
+    title: "first",
+    created_at: "2026-12-17T10:00:00Z",
+    head: { ...p.head, sha: "c".repeat(40) },
+  };
+  const draftPull: Pull = {
+    ...p,
+    number: 10003,
+    title: "draft",
+    draft: true,
+    created_at: "2026-12-16T10:00:00Z",
+    head: { ...p.head, sha: "d".repeat(40) },
+  };
+  q.replace(repo, [activeA, activeB, draftPull]);
+
+  const listPlan = explainPlan(
+    q.db,
+    `SELECT * FROM jobs WHERE active=1 OR state IN ('starting','running','unknown')
+     ORDER BY created,repo,num`,
+  ).join(" | ");
+  expect(listPlan).toContain("USING INDEX idx_jobs_active_queue");
+  expect(listPlan).not.toMatch(/\bSCAN jobs\b(?!\s+USING\s+INDEX\s+idx_jobs_active_queue)/);
+  expect(listPlan).not.toContain("TEMP B-TREE");
+
+  const claimPlan = explainPlan(
+    q.db,
+    `UPDATE jobs SET state='starting'
+     WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state='queued'
+     AND NOT EXISTS(SELECT 1 FROM jobs WHERE state IN ('starting','running','unknown'))`,
+    repo,
+    activeB.number,
+    activeB.head.sha,
+  ).join(" | ");
+  expect(claimPlan).toContain("USING COVERING INDEX idx_jobs_in_flight");
+  expect(claimPlan).not.toMatch(/\bSCAN jobs\b/);
+
+  expect(q.list()).toEqual([
+    {
+      repo,
+      num: 10003,
+      sha: "d".repeat(40),
+      title: "draft",
+      created: "2026-12-16T10:00:00Z",
+      draft: 1,
+      active: 1,
+      state: "queued",
+      session: null,
+    },
+    {
+      repo,
+      num: 10002,
+      sha: "c".repeat(40),
+      title: "first",
+      created: "2026-12-17T10:00:00Z",
+      draft: 0,
+      active: 1,
+      state: "queued",
+      session: null,
+    },
+    {
+      repo,
+      num: 10001,
+      sha: "b".repeat(40),
+      title: "second",
+      created: "2026-12-18T10:00:00Z",
+      draft: 0,
+      active: 1,
+      state: "queued",
+      session: null,
+    },
+  ]);
+
+  expect(() => q.claim(repo, draftPull.number, draftPull.head.sha)).toThrow();
+  q.claim(repo, activeB.number, activeB.head.sha);
+  expect(() => q.claim(repo, activeA.number, activeA.head.sha)).toThrow();
+  q.finish(repo, activeB.number, activeB.head.sha, "done", "session_live");
+  expect(() => q.claim(repo, activeB.number, activeB.head.sha)).toThrow();
+  q.claim(repo, activeA.number, activeA.head.sha);
+});
+
+test("startup upgrades an existing persistent queue store automatically and idempotently", () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-queue-upgrade-"));
+  const dbPath = join(dir, "queue.sqlite");
+  const doneSha = "e".repeat(40);
+  const queuedSha = "f".repeat(40);
+  const runningSha = "1".repeat(40);
+  try {
+    // Create a legacy persistent queue database without the partial indexes.
+    const legacy = new Database(dbPath);
+    legacy.run(`
+      PRAGMA journal_mode=WAL;
+      CREATE TABLE jobs(
+        repo TEXT, num INTEGER, sha TEXT, title TEXT, created TEXT,
+        draft INTEGER, active INTEGER, state TEXT DEFAULT 'queued', session TEXT,
+        PRIMARY KEY(repo,num,sha)
+      );
+      CREATE TABLE syncs(repo TEXT PRIMARY KEY, synced TEXT);
+    `);
+    legacy.run(
+      `INSERT INTO jobs(repo,num,sha,title,created,draft,active,state,session) VALUES
+        (?, 1, ?, 'historical done', '2026-01-01T00:00:00Z', 0, 0, 'done', 'session_old'),
+        (?, 2, ?, 'queued active', '2026-12-19T00:00:00Z', 0, 1, 'queued', NULL),
+        (?, 3, ?, 'inactive running', '2026-12-18T00:00:00Z', 0, 0, 'running', 'session_run')`,
+      [repo, doneSha, repo, queuedSha, "spoty-stats", runningSha],
+    );
+    legacy.close();
+
+    // First startup applies indexes automatically without losing historical rows.
+    const q1 = new Queue(dbPath);
+    const indexes = q1.db
+      .query<{ name: string }, []>(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='jobs'",
+      )
+      .all()
+      .map((r) => r.name);
+    expect(indexes).toContain("idx_jobs_active_queue");
+    expect(indexes).toContain("idx_jobs_in_flight");
+
+    expect(q1.list().map((j) => `${j.repo}#${j.num}:${j.state}`)).toEqual([
+      "spoty-stats#3:running",
+      `${repo}#2:queued`,
+    ]);
+    // Historical completed row is still present and blocks duplicate dispatch.
+    const total = q1.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM jobs").get();
+    expect(total?.n).toBe(3);
+    expect(() => q1.claim(repo, 1, doneSha)).toThrow();
+    // Existing inactive running job still blocks claiming the queued job.
+    expect(() => q1.claim(repo, 2, queuedSha)).toThrow();
+    q1.db.close();
+
+    // Repeated startups against the same persistent store succeed cleanly.
+    const q2 = new Queue(dbPath);
+    const q3 = new Queue(dbPath);
+    expect(q2.list().map((j) => j.num)).toEqual([3, 2]);
+    expect(q3.list().map((j) => j.num)).toEqual([3, 2]);
+
+    const listPlan = explainPlan(
+      q3.db,
+      `SELECT * FROM jobs WHERE active=1 OR state IN ('starting','running','unknown')
+       ORDER BY created,repo,num`,
+    ).join(" | ");
+    expect(listPlan).toContain("USING INDEX idx_jobs_active_queue");
+    expect(listPlan).not.toContain("TEMP B-TREE");
+
+    q2.db.close();
+    q3.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
