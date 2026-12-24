@@ -1,17 +1,19 @@
 /* Magnified route for one attempt. Keep the overview's compact rows in place. */
 #detail:has(.batch-map) {
   --map-pad: clamp(16px, 3vw, 34px);
+  --dialog-pad-x: var(--map-pad);
+  --dialog-pad-y: 26px;
+  --dialog-surface: #111219;
   --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   width: min(990px, 100% - 32px);
-  padding: 26px var(--map-pad);
-  background: #111219;
+  background: var(--dialog-surface);
 }
 #detail:has(.batch-map) #detail-title {
   font: 12px / 1.5 var(--mono);
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--muted);
-  margin: 0 40px 7px 0;
+  margin: 0;
 }
 .batch-map {
   --thread: #baadff;
@@ -21,6 +23,9 @@
 }
 .batch-map.paused {
   --thread: var(--orange);
+}
+.batch-map.done {
+  --thread: var(--green);
 }
 .batch-map.past {
   --thread: #b2b4c9;
@@ -129,6 +134,9 @@
 .map-nodes {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.map-nodes.repair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .map-node {
   display: grid;
@@ -262,8 +270,8 @@
 }
 @media (max-width: 680px) {
   #detail:has(.batch-map) {
+    --dialog-pad-y: 20px;
     width: calc(100% - 20px);
-    padding-block: 20px;
     max-height: 93dvh;
   }
   #detail:has(.batch-map) #detail-title {
@@ -291,6 +299,9 @@
   }
   .map-track .mobile-join {
     width: 16.667%;
+  }
+  .map-track:has(.map-nodes.repair) .mobile-join {
+    width: 25%;
   }
   .map-node {
     grid-template-rows: 46px 31px minmax(24px, auto);
