@@ -172,6 +172,7 @@
           "button",
           "byBatch",
           "data",
+          "date",
           "displayList",
           "div",
           "el",
@@ -181,7 +182,8 @@
           "page",
           "plural",
           "span",
-          "time"
+          "time",
+          "timeOfDay"
         ]
       },
       "linter": {
