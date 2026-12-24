@@ -25,6 +25,7 @@ export class LoopApps {
   readonly repos: string[];
   readonly api: StitchLoops;
   private saved = new Map<string, string>();
+  private enabled: Set<string>;
 
   constructor(
     private db: Database,
@@ -37,6 +38,7 @@ export class LoopApps {
     db.run(`CREATE TABLE IF NOT EXISTS loop_imports (
       repo TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE
     )`);
+    this.enabled = new Set(enabled);
     this.repos = [...new Set([...enabled.filter(configured), ownRepo])];
     const rows = db
       .query<{ repo: string; workspace: string }, []>(
@@ -66,18 +68,20 @@ export class LoopApps {
     const byId = Map.groupBy(apps, (a) => a.workspace);
     return [...Map.groupBy(apps, (a) => a.repo)].map(([repo, matches]) => {
       const app = matches[0];
-      const status = this.repos.includes(repo)
+      const status = this.saved.has(repo)
         ? "added"
-        : matches.length !== 1 || byId.get(app.workspace)?.length !== 1
-          ? "ambiguous"
-          : this.configured(repo) ||
-              this.repos.some(
-                (r) => this.configured(r) === app.workspace || this.saved.get(r) === app.workspace,
-              )
-            ? "configured"
-            : this.stopped(repo)
-              ? "paused"
-              : "available";
+        : repo === ownRepo || this.configured(repo)
+          ? "configured"
+          : matches.length !== 1 || byId.get(app.workspace)?.length !== 1
+            ? "ambiguous"
+            : this.repos.some(
+                  (r) =>
+                    this.configured(r) === app.workspace || this.saved.get(r) === app.workspace,
+                )
+              ? "configured"
+              : this.stopped(repo)
+                ? "paused"
+                : "available";
       const key = createHash("sha256").update(JSON.stringify(app)).digest("hex");
       return { ...app, key, status };
     });
@@ -85,14 +89,57 @@ export class LoopApps {
 
   async list() {
     const apps = await this.candidates();
-    return apps
-      .map(({ repo, branch, key, status }) => ({
+    const seen = new Set(apps.map((a) => a.repo));
+    const listed: Array<{ repo: string; branch: string; status: string; key?: string }> = apps.map(
+      ({ repo, branch, key, status }) => ({
         repo,
         branch,
         status,
         ...(status === "available" && { key }),
-      }))
-      .sort((a, b) => Number(!a.key) - Number(!b.key) || a.repo.localeCompare(b.repo));
+      }),
+    );
+    for (const repo of this.saved.keys()) {
+      if (!seen.has(repo)) listed.push({ repo, branch: "", status: "added" });
+    }
+    return listed.sort((a, b) => Number(!a.key) - Number(!b.key) || a.repo.localeCompare(b.repo));
+  }
+
+  removeSelected(repos: string[], authorized: () => boolean) {
+    if (!repos.length || repos.length > 50 || new Set(repos).size !== repos.length) {
+      return "invalid";
+    }
+    for (const repo of repos) {
+      if (repo === ownRepo) return "invalid";
+      try {
+        if (projectName(repo) !== repo) return "invalid";
+      } catch {
+        return "invalid";
+      }
+    }
+    if (!authorized()) return "stale";
+    if (repos.some((r) => !this.saved.has(r) || this.configured(r) || r === ownRepo)) {
+      return "stale";
+    }
+    const now = Date.now();
+    this.db
+      .transaction(() => {
+        const hasPauses = !!this.db
+          .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pauses'")
+          .get();
+        for (const repo of repos) {
+          this.db.run("DELETE FROM loop_imports WHERE repo=?", [repo]);
+          if (hasPauses && !this.enabled.has(repo)) {
+            this.db.run("UPDATE pauses SET ended=? WHERE scope=? AND ended IS NULL", [now, repo]);
+          }
+        }
+      })
+      .immediate();
+    for (const repo of repos) {
+      this.saved.delete(repo);
+      const index = this.repos.indexOf(repo);
+      if (index !== -1) this.repos.splice(index, 1);
+    }
+    return "removed";
   }
 
   async importSelected(picks: string[], authorized: () => boolean) {
