@@ -1,4 +1,4 @@
-import { checks, workflows } from "./ci";
+import { checks, inferredCI, workflows } from "./ci-config";
 import type { API } from "./github";
 import { builtins, fullName, type Pull, type Repo, slug, targets } from "./queue";
 import { reviewCredentials } from "./review-model";
@@ -29,6 +29,9 @@ export function register(raw: string, env: Env = process.env) {
   if (!/^[\w-]+\.ya?ml$/.test(workflow) || jobs.some((j) => !j || j.length > 128))
     throw Error("Configuración de CI inválida");
   targets[repo] = "develop";
+  if (env[prefix + "_CI_WORKFLOW"] === undefined && env[prefix + "_CI_JOBS"] === undefined)
+    inferredCI.add(repo);
+  else inferredCI.delete(repo);
   workflows[repo] = workflow;
   checks[repo] = jobs;
   return repo;
