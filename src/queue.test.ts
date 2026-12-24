@@ -208,10 +208,12 @@ test("freshness requires a recent sync of every repo", () => {
 });
 
 function explainPlan(db: Database, sql: string, ...params: (string | number)[]) {
-  return db
-    .query<{ detail: string }, (string | number)[]>("EXPLAIN QUERY PLAN " + sql)
-    .all(...params)
-    .map((r) => r.detail);
+  const stmt = db.prepare<{ detail: string }, (string | number)[]>("EXPLAIN QUERY PLAN " + sql);
+  try {
+    return stmt.all(...params).map((r) => r.detail);
+  } finally {
+    stmt.finalize();
+  }
 }
 
 test("active queue list and in-flight claim checks use partial indexes without full history scans", () => {
@@ -278,6 +280,18 @@ test("active queue list and in-flight claim checks use partial indexes without f
   ).join(" | ");
   expect(claimPlan).toContain("USING COVERING INDEX idx_jobs_in_flight");
   expect(claimPlan).not.toMatch(/\bSCAN jobs\b/);
+
+  const replacePlan = explainPlan(
+    q.db,
+    "UPDATE jobs SET active=0 WHERE repo=? AND active=1",
+    repo,
+  ).join(" | ");
+  expect(replacePlan).toContain("USING INDEX idx_jobs_repo_active");
+  expect(replacePlan).not.toMatch(/\bSCAN jobs\b/);
+
+  const deactivated = q.db.run("UPDATE jobs SET active=0 WHERE repo=? AND active=1", [repo]);
+  expect(deactivated.changes).toBe(3);
+  q.replace(repo, [activeA, activeB, draftPull]);
 
   expect(q.list()).toEqual([
     {
@@ -360,6 +374,7 @@ test("startup upgrades an existing persistent queue store automatically and idem
       .map((r) => r.name);
     expect(indexes).toContain("idx_jobs_active_queue");
     expect(indexes).toContain("idx_jobs_in_flight");
+    expect(indexes).toContain("idx_jobs_repo_active");
 
     expect(q1.list().map((j) => `${j.repo}#${j.num}:${j.state}`)).toEqual([
       "spoty-stats#3:running",
@@ -386,6 +401,14 @@ test("startup upgrades an existing persistent queue store automatically and idem
     ).join(" | ");
     expect(listPlan).toContain("USING INDEX idx_jobs_active_queue");
     expect(listPlan).not.toContain("TEMP B-TREE");
+
+    const replacePlan = explainPlan(
+      q3.db,
+      "UPDATE jobs SET active=0 WHERE repo=? AND active=1",
+      repo,
+    ).join(" | ");
+    expect(replacePlan).toContain("USING INDEX idx_jobs_repo_active");
+    expect(replacePlan).not.toMatch(/\bSCAN jobs\b/);
 
     q2.db.close();
     q3.db.close();
