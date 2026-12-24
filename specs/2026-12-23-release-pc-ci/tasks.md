@@ -4,3 +4,8 @@
 - [x] Expose only verified requests and extend the PC dispatcher.
 - [x] Exercise failure, identity and retry cases and run the full gates.
 - [x] Prepare deployment and refresh-only verification instructions.
+- [x] Verify billing, pin the merge, generate the workflow and dispatch once.
+- [x] Check evidence, pause and concurrent changes on completion. Test offline.
+- [ ] Install the dispatcher and verify all five jobs and the release record.
+
+Local verification passed with Bun 1.4.5, including the worker gate and PC tests. The operational rollout requires the new worker command and matching PC agent. Verify the live release after both updates.
