@@ -1,5 +1,14 @@
 # Agent & Local Verification Guide
 
+## Keep documentation and specifications current
+
+Use `chowa-skill` for feature work and non-trivial behavior changes in this repository. [The spec index](specs/INDEX.md) enables Chōwa for the project.
+
+- Start by reading the relevant spec and the operator guide in [README.md](README.md). Resume the existing feature directory for follow-ups. For new work, keep `spec.md`, `implementation_plan.md` and `tasks.md` together under `specs/YYYY-MM-DD-slug/` and link the spec from the index.
+- Update acceptance criteria and the plan when behavior changes. Check off tasks as you verify them. Keep the feature status and index row in sync. Record outstanding dependencies in [the backlog](specs/BACKLOG.md) for work that spans PRs.
+- In the same change, update the affected operator instructions, setup guides under `docs/` or `tools/`, and dashboard help. Use the labels, defaults and failure behavior the code actually exposes. Small fixes can update existing documentation directly.
+- Before finishing, compare the diff with the affected docs and specs. Check links, verify examples against the code or local preview, and record what was tested and any remaining gaps. Keep local verification distinct from production rollout.
+
 ## Runtime
 
 - **Bun**: `1.4.5` (pinned to match `Dockerfile` and `.github/workflows/ci.yml`).
