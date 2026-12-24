@@ -11,6 +11,7 @@ import tempfile
 import time
 from urllib.parse import urlencode
 
+import native
 from enroll import OWNER, SETUP, TEMPLATE, VERIFY, WORKFLOW, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
@@ -19,12 +20,34 @@ REPOS = {OWNER + "/" + repo for repo in (
     "asaichi-coffee", "nihongo-renshuu", "spoty-stats", "video-downloader-plugin"
 )}
 MANAGED = set()
+NATIVE = set()
 BILLING = ("The job was not started because recent account payments have failed "
            "or your spending limit needs to be increased.")
 STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
 
 
 def target_base(q):
+    if "custom" in q:
+        if (q["repo"] not in NATIVE or "releaseDevelop" in q
+                or not all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base"))
+                or not isinstance(q["custom"], list) or not 0 < len(q["custom"]) <= 12
+                or sum(k in q for k in ("setup", "dependabot", "loop", "batch")) != 1
+                or ".." in q["branch"]):
+            return None
+        for flow in q["custom"]:
+            if (set(flow) != {"workflow", "jobs", "checkIds", "run", "attempt"}
+                    or not native.PATH.fullmatch(flow["workflow"]) or flow["workflow"] == WORKFLOW
+                    or not flow["jobs"] or not flow["checkIds"]
+                    or not all(type(n) is int and n > 0 for n in (flow["run"], flow["attempt"], *flow["checkIds"]))):
+                return None
+        if q.get("setup") is True and q["branch"] == native.BRANCH:
+            return "develop"
+        if q.get("dependabot") is True and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"]):
+            return "develop"
+        if (q.get("loop") is True or q.get("batch") is True) and re.fullmatch(
+                r"(?:stitch/|claude/stitch-)[a-zA-Z0-9_./+-]+", q["branch"]):
+            return "develop"
+        return None
     if q["repo"] in MANAGED:
         if (sum(key in q for key in ("setup", "dependabot", "loop")) != 1
                 or q.get("workflow") != WORKFLOW or q["jobs"] != VERIFY or "releaseDevelop" in q
@@ -95,21 +118,26 @@ def queue(managed=False):
          "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=25))
 
 
-def projects():
-    result = queue(managed=True)
+def projects(result=None, key="projects"):
+    if result is None:
+        result = queue(managed=True)
     if not isinstance(result, dict):
         return set()
-    return {name for name in result.get("projects", [])
+    return {name for name in result.get(key, [])
             if isinstance(name, str) and re.fullmatch("franprince/[a-z0-9][a-z0-9-]{0,99}", name)
-            and name not in REPOS and name != OWNER + "/stitch-orchestrator"}
+            and (key == "fallback" or (name not in REPOS and name != OWNER + "/stitch-orchestrator"))}
 
 
 def member(repo):
     return repo in MANAGED and repo in projects()
 
 
+def active(repo):
+    return repo in NATIVE and repo in projects(key="fallback")
+
+
 def api(repo, path="", data=None, method="GET"):
-    if repo not in REPOS and repo not in MANAGED:
+    if repo not in REPOS and repo not in MANAGED and repo not in NATIVE:
         raise ValueError("Outside configured projects")
     args = ["gh", "api", "--hostname", "github.com", "-X", method, "repos/" + repo + path]
     if data is not None:
@@ -135,7 +163,7 @@ def same_run(q, run):
 def current(q, pr):
     if q.get("setup") and pr["user"]["login"] != OWNER:
         return False
-    if q["repo"] in MANAGED and (pr.get("requested_reviewers") or pr.get("requested_teams")
+    if (q["repo"] in MANAGED or "custom" in q) and (pr.get("requested_reviewers") or pr.get("requested_teams")
             or any(label["name"].lower() in ("hold","blocked","do-not-merge","do not merge","wip","ignore","invalid") for label in pr["labels"])):
         return False
     if q.get("dependabot"):
@@ -181,13 +209,20 @@ def decide(q, get):
     base = target_base(q)
     if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
         return
-    if (repo not in REPOS and repo not in MANAGED) or get("")["private"] is not True:
+    if (repo not in REPOS and repo not in MANAGED and not ("custom" in q and repo in NATIVE)) or get("")["private"] is not True:
         return
     pr = get("/pulls/%d" % q["pr"])
     if (not current(q, pr) or pr["mergeable"] is not True
             or (q["branch"].startswith("stitch/") and not q.get("loop") and "stitch-ci" not in {x["name"] for x in pr["labels"]})
             or get("/branches/" + base)["commit"]["sha"] != q["base"]):
         return
+    if "custom" in q:
+        if any(q[k] != v for k,v in q["custom"][0].items()):
+            return
+        try:
+            return native.decision(q, get, LABEL in {x["name"] for x in pr["labels"]}, rejected)
+        except (KeyError, ValueError, TypeError, IndexError):
+            return
     query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
     runs = get("/actions/runs?" + query)
     if runs["total_count"] != len(runs["workflow_runs"]):
@@ -270,12 +305,14 @@ def run_vm(repo, target):
 
 def process(q, eligible=None):
     repo = q["repo"]
+    if q.get("setup") and not eligible:
+        return False
     action = decide(q, lambda path: api(repo, path))
     if action == "label" and (HOME / "dispatched" / ("%d-%d" % (q["run"], q["attempt"]))).exists():
         return False
-    if q.get("setup") and not eligible:
-        return False
     if not action or not (eligible() if eligible else q in queue()):
+        return False
+    if "custom" in q and not active(repo):
         return False
     if repo in MANAGED and not eligible and not member(repo):
         return False
@@ -300,6 +337,8 @@ def process(q, eligible=None):
         pr = api(repo, "/pulls/%d" % q["pr"])
         if not current(q, pr):
             return False
+        if "custom" in q and not (eligible() if eligible else q in queue()):
+            return False
         if any(label["name"] == LABEL for label in pr["labels"]):
             api(repo, path + "/" + LABEL, method="DELETE")
         receipt.touch(exist_ok=False)
@@ -314,9 +353,12 @@ def main():
     while True:
         delay = 60
         try:
-            names = projects()
+            directory = queue(managed=True)
+            names = projects(directory)
             MANAGED.clear()
             MANAGED.update(names)
+            NATIVE.clear()
+            NATIVE.update(projects(directory, "fallback"))
             for q in queue():
                 try:
                     if process(q):
@@ -327,12 +369,16 @@ def main():
                     print("Deferred request", type(exc).__name__, flush=True)
             else:
                 # Never starve real CI requests behind setup work.
-                due = [r for r in names if next_check.get(r, 0) <= time.monotonic()]
+                # Asaichi already has a dedicated four-job release and dependency route.
+                candidates = names | (NATIVE - {OWNER + "/asaichi-coffee", OWNER + "/stitch-orchestrator"})
+                due = [r for r in candidates if next_check.get(r, 0) <= time.monotonic()]
                 if due:
                     repo = min(due, key=lambda r: next_check.get(r, 0))
                     next_check[repo] = time.monotonic() + 900
                     try:
-                        status = reconcile(repo, HOME, api, member, process)
+                        status = reconcile(repo, HOME, api, member, process) if repo in names else None
+                        if not status and repo in NATIVE:
+                            status = native.reconcile(repo, HOME, api, active, process)
                         if status == "pending":
                             next_check[repo] = time.monotonic() + 12
                             delay = 15

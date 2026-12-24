@@ -1028,6 +1028,7 @@ function eligibilityKind(r) {
   return "";
 }
 function reason(r) {
+  if (r.integration) return span("muted", "Integración del worker");
   if (r.integrated) return span("muted", "En " + r.base);
   if (outsideWorker(r.repo))
     return span("muted", r.loopPR && !r.loopManual ? "Merge automático" : "Merge manual");
@@ -1098,9 +1099,11 @@ function prRow(r) {
       span("flex", icon("layers"), "Lote " + b.id.slice(0, 7)),
       span(
         "",
-        b.originalBranch
-          ? "Individual · PR original"
-          : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : ""),
+        r.integration
+          ? "Integración del worker"
+          : b.originalBranch
+            ? "Individual · PR original"
+            : (others ? "Con " + others : "Individual") + (b.pr ? " → #" + b.pr : ""),
       ),
     );
     association.setAttribute("aria-haspopup", "dialog");
@@ -3159,7 +3162,9 @@ function renderPRDetail(detail) {
       ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
       ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
       ...(!outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
-      ["Revisión de GitHub", githubReview(r)],
+      ...(r.integration
+        ? [["Tipo", "Integración del worker"]]
+        : [["Revisión de GitHub", githubReview(r)]]),
       ...(r.modified ? [["Cambios", "Modificado"]] : []),
       ["Destino", r.base],
       ["SHA actual", r.sha.slice(0, 7)],
@@ -3220,7 +3225,7 @@ function renderPRDetail(detail) {
             : "El merge requiere tu confirmación. Codex debe aprobar el commit actual o marcarlo sin hallazgos. El PR debe apuntar a develop y estar libre de conflictos.",
         ),
       );
-  } else if (!r.batchId) {
+  } else if (!r.batchId && !r.integration) {
     if (r.preliminary)
       content.push(
         el(
