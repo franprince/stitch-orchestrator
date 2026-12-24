@@ -403,6 +403,7 @@ export function selectionAPI(repo: string): API {
 
 export type LoopPullAPI = API & {
   confirmNoChecks?: (base: string, branch: string) => Promise<boolean>;
+  confirmGreen?: (base: string, branch: string) => Promise<boolean>;
 };
 
 // This is a capability for one artifact of a selected Loop workspace. It
@@ -436,7 +437,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
         /^contents\/\.github\/workflows\/[\w.-]+\.ya?ml\?ref=[a-f0-9]{40}$/.test(path) ||
         new RegExp("^" + pull + "/files[?]per_page=100(&page=[23])?$").test(path) ||
         /^compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=1$/.test(path) ||
-        /^actions\/runs\/[1-9]\d*\/jobs\?per_page=100$/.test(path))
+        /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
     )
       return api(path);
     if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
@@ -444,7 +445,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });
     throw Error("Invalid Loop operation");
   };
-  scoped.confirmNoChecks = async (base, branch) => {
+  const confirm = async (base: string, branch: string, green: boolean) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token || githubRetryAt()) return false;
     const res = await request("https://api.github.com/graphql", {
@@ -476,10 +477,14 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
       Array.isArray(nodes) &&
       nodes.length === 1 &&
       commit?.oid === sha &&
-      commit.status === null &&
-      commit.statusCheckRollup === null
+      (green
+        ? (commit.status === null || commit.status?.state === "SUCCESS") &&
+          commit.statusCheckRollup?.state === "SUCCESS"
+        : commit.status === null && commit.statusCheckRollup === null)
     );
   };
+  scoped.confirmNoChecks = (base, branch) => confirm(base, branch, false);
+  scoped.confirmGreen = (base, branch) => confirm(base, branch, true);
   return scoped;
 }
 
@@ -492,7 +497,9 @@ export function dependencyAPI(repo: string, request = fetch): API {
     if (
       method === "GET" &&
       !body &&
-      /^(pulls[/?]|branches\/develop$|actions\/|compare\/|contents\/)/.test(path) &&
+      (routineRead(path) ||
+        path === "labels/stitch-ci" ||
+        /^(pulls[/?]|branches\/develop$|actions\/|compare\/|contents\/)/.test(path)) &&
       !path.includes("/../")
     )
       return api(path);
@@ -512,6 +519,22 @@ export function dependencyAPI(repo: string, request = fetch): API {
       (value?.body === "@dependabot rebase" || value?.body === "@dependabot recreate")
     )
       return api(path, method, { body: value.body });
+    if (method === "DELETE" && /^issues\/[1-9]\d*\/labels\/stitch-ci$/.test(path) && !body)
+      return api(path, method);
+    if (
+      method === "POST" &&
+      /^issues\/[1-9]\d*\/labels$/.test(path) &&
+      Array.isArray(value?.labels) &&
+      value.labels.length === 1 &&
+      value.labels[0] === "stitch-ci"
+    )
+      return api(path, method, { labels: ["stitch-ci"] });
+    if (method === "POST" && path === "labels" && value?.name === "stitch-ci")
+      return api(path, method, {
+        name: "stitch-ci",
+        color: "2451A4",
+        description: "Validar el PR individual revisado por Stitch",
+      });
     throw Error("Invalid dependency operation");
   };
 }
