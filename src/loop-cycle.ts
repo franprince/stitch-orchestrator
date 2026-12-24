@@ -189,6 +189,24 @@ export class LoopCycle {
     let checked = 0;
     let direct = false;
     let reviewed = 0;
+    // Renew stale approvals at the pace of integration. New evidence and
+    // collection of existing sessions still have all the parallel slots.
+    let refreshAvailable = !history.some(
+      (b) =>
+        b.repo === repo &&
+        ["awaiting", "checking", "merging", "closing", "retryQueued", "requeued"].includes(b.state),
+    );
+    const claimRefresh = () => {
+      if (!refreshAvailable) return false;
+      refreshAvailable = false;
+      return true;
+    };
+    const holdReview = (t: LoopTask, row: Row, reason: string) => {
+      this.approved.delete(repo + "/" + row.num + "/" + row.sha);
+      this.holds.set(repo + "/" + t.id, { sha: row.sha, reason });
+      pending.delete(t.id);
+      waiting(t, reason);
+    };
     for (const t of relevant) {
       if (!current()) return;
       if (!board.tasks.some((v) => v.id === t.id)) {
@@ -252,9 +270,21 @@ export class LoopCycle {
             ? reservation
             : undefined;
         const eligible = () => current() && (!idle || this.config.currentHold?.(idle) === true);
+        // A queued CI reconstruction still needs current Loop admission.
+        // The existing attempt retains exclusive control of writes.
+        const retry =
+          batch?.state === "retryQueued" &&
+          row?.state === "OPEN" &&
+          t.state === "COMPLETED" &&
+          this.config.batches.includes(repo) &&
+          !batch.manual &&
+          !reservation
+            ? batch
+            : undefined;
         if (
           !idle &&
           !closing &&
+          !retry &&
           ((reservation?.state === "observing" && row?.state === "OPEN") ||
             (batch &&
               (!["hold", "discarded", "superseded"].includes(batch.state) ||
@@ -306,6 +336,53 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, false));
           continue;
         }
+        // Older workers could supersede an integration before creating
+        // its successor. The planner cannot consume approvals for that job.
+        if (
+          row?.state === "OPEN" &&
+          batch?.state === "superseded" &&
+          batch.pr &&
+          !batch.recovery?.length &&
+          (!t.insights.length || isLive(t))
+        ) {
+          holdReview(
+            t,
+            row,
+            "Falta confirmar el reemplazo de la integración #" + batch.pr + " para este commit.",
+          );
+          continue;
+        }
+        const mustRevise =
+          idle &&
+          row &&
+          idle.items[0].head_sha === row.sha &&
+          (idle.reviewVerdict === "blocked" || idle.scopeRepair);
+        // resumeLoop can release a given head only once. A second timeout
+        // or inconclusive assessment supplies no defect for Stitch to fix.
+        if (
+          idle &&
+          row &&
+          t.state === "COMPLETED" &&
+          !mustRevise &&
+          (!t.insights.length || isLive(t)) &&
+          !row.conflict &&
+          !row.rejected &&
+          row.codexReview !== "FINDINGS" &&
+          row.codexReview !== "CHANGES_REQUESTED" &&
+          row.reviewDecision !== "CHANGES_REQUESTED" &&
+          history.some(
+            (b) =>
+              b.repo === repo &&
+              b.recovery?.some((r) => r.pr === row.num && r.loopHead === row.sha),
+          )
+        ) {
+          holdReview(
+            t,
+            row,
+            "Revisión sin veredicto tras el reintento. Se espera nueva evidencia.",
+          );
+          continue;
+        }
         const remote = subscription && row?.state === "OPEN";
         if ((remote ? reviewed >= reviewSlots.project : direct) || !ctx.claimReview(remote)) {
           // Preserve the last real visit so a skipped PR cannot jump ahead of an unseen one.
@@ -331,14 +408,6 @@ export class LoopCycle {
           if (!eligible()) return;
         }
         if (row) this.approved.delete(repo + "/" + row.num + "/" + row.sha);
-        const mustRevise =
-          idle &&
-          row &&
-          (history.some((b) =>
-            b.recovery?.some((r) => r.pr === row.num && r.loopHead === row.sha),
-          ) ||
-            (idle.items[0].head_sha === row.sha &&
-              (idle.reviewVerdict === "blocked" || idle.scopeRepair)));
         const regressionKey = fingerprint(repo, board.workspace, t.id, t.assessment, t.pr);
         const result = await this.review.inspect(
           repo,
@@ -348,12 +417,19 @@ export class LoopCycle {
           batch?.reviewVerdict === "blocked" || t.state !== "COMPLETED",
           eligible,
           verified,
-          mustRevise
-            ? "El intento anterior quedó bloqueado. Corregí la causa en el PR original con una alternativa segura y pruebas."
-            : undefined,
-          row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
+          {
+            recovery: mustRevise
+              ? "El intento anterior quedó bloqueado. Corregí la causa en el PR original con una alternativa segura y pruebas."
+              : undefined,
+            priorRegression:
+              row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
+            claimRefresh,
+            retryBase: retry?.base_sha,
+          },
         );
         if (!eligible()) return;
+        if (result.action === "merged" || (result.action === "handoff" && pending.has(t.id)))
+          refreshAvailable = false;
         const reviewKey = repo + "/" + t.id;
         this.holds.delete(reviewKey);
         pending.delete(t.id);
