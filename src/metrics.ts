@@ -300,33 +300,6 @@ const repoSyncConcurrency = 4;
 const moreFilesConcurrency = 4;
 const loopPRChunkSize = 500;
 
-function forEachTargetChunk(
-  targets: Iterable<{ repo: string; num: number }>,
-  fn: (repo: string, chunk: number[]) => void,
-): string[] {
-  const byRepo = new Map<string, Set<number>>();
-  const order: string[] = [];
-  for (const { repo, num } of targets) {
-    let nums = byRepo.get(repo);
-    if (!nums) {
-      nums = new Set<number>();
-      byRepo.set(repo, nums);
-    }
-    if (!nums.has(num)) {
-      nums.add(num);
-      order.push(repo + "/" + num);
-    }
-  }
-  if (!byRepo.size) return order;
-  for (const [repo, numSet] of byRepo) {
-    const nums = [...numSet];
-    for (let i = 0; i < nums.length; i += loopPRChunkSize) {
-      fn(repo, nums.slice(i, i + loopPRChunkSize));
-    }
-  }
-  return order;
-}
-
 export class Metrics {
   constructor(public db: Database) {
     db.run(`
@@ -416,94 +389,114 @@ export class Metrics {
     }
     return rows.sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
   }
-  loopPRStates(targets: Iterable<{ repo: string; num: number }>) {
-    const fetched = new Map<string, "closed" | "review">();
-    const order = forEachTargetChunk(targets, (repo, chunk) => {
-      const qs = chunk.map(() => "?").join(",");
-      const found = this.db
-        .query<{ num: number; state: string | null; draft: number | null }, (string | number)[]>(
-          `SELECT
-             num,
-             json_extract(data, '$.state') AS state,
-             json_extract(data, '$.draft') AS draft
-           FROM metrics
-           WHERE repo = ? AND num IN (${qs})`,
-        )
-        .all(repo, ...chunk);
-      for (const pr of found) {
-        const key = repo + "/" + pr.num;
-        if (pr.state === "MERGED" || pr.state === "CLOSED") fetched.set(key, "closed");
-        if (pr.state === "OPEN" && pr.draft === 0) fetched.set(key, "review");
+  private queryLoopPRs<Q extends { num: number }, V>(
+    targets: Iterable<{ repo: string; num: number }>,
+    columns: string,
+    mapRow: (repo: string, pr: Q) => V | null,
+  ): Map<string, V> {
+    const byRepo = new Map<string, Set<number>>();
+    const order: string[] = [];
+    for (const { repo, num } of targets) {
+      let nums = byRepo.get(repo);
+      if (!nums) {
+        nums = new Set<number>();
+        byRepo.set(repo, nums);
       }
-    });
-    const states = new Map<string, "closed" | "review">();
-    for (const key of order) {
-      const state = fetched.get(key);
-      if (state) states.set(key, state);
+      if (!nums.has(num)) {
+        nums.add(num);
+        order.push(repo + "/" + num);
+      }
     }
-    return states;
+    const ordered = new Map<string, V>();
+    if (!byRepo.size) return ordered;
+    const fetched = new Map<string, V>();
+    for (const [repo, numSet] of byRepo) {
+      const nums = [...numSet];
+      for (let i = 0; i < nums.length; i += loopPRChunkSize) {
+        const chunk = nums.slice(i, i + loopPRChunkSize);
+        const qs = chunk.map(() => "?").join(",");
+        const found = this.db
+          .query<Q, (string | number)[]>(
+            `SELECT ${columns} FROM metrics WHERE repo = ? AND num IN (${qs})`,
+          )
+          .all(repo, ...chunk);
+        for (const pr of found) {
+          const value = mapRow(repo, pr);
+          if (value !== null) fetched.set(repo + "/" + pr.num, value);
+        }
+      }
+    }
+    for (const key of order) {
+      const value = fetched.get(key);
+      if (value !== undefined) ordered.set(key, value);
+    }
+    return ordered;
+  }
+  loopPRStates(targets: Iterable<{ repo: string; num: number }>) {
+    return this.queryLoopPRs<
+      { num: number; state: string | null; draft: number | null },
+      "closed" | "review"
+    >(
+      targets,
+      `num,
+       json_extract(data, '$.state') AS state,
+       json_extract(data, '$.draft') AS draft`,
+      (_repo, pr) => {
+        if (pr.state === "MERGED" || pr.state === "CLOSED") return "closed";
+        if (pr.state === "OPEN" && pr.draft === 0) return "review";
+        return null;
+      },
+    );
   }
   loopPRRows(targets: Iterable<{ repo: string; num: number }>): Row[] {
-    const fetched = new Map<string, Row>();
-    const order = forEachTargetChunk(targets, (repo, chunk) => {
-      const qs = chunk.map(() => "?").join(",");
-      const found = this.db
-        .query<
-          {
-            num: number;
-            state: string | null;
-            draft: number | null;
-            sha: string | null;
-            base: string | null;
-            conflict: number | null;
-            rejected: number | null;
-            reviewed: number | null;
-            codexReview: Row["codexReview"] | null;
-            reviewDecision: Row["reviewDecision"] | null;
-          },
-          (string | number)[]
-        >(
-          `SELECT
-             num,
-             json_extract(data, '$.state') AS state,
-             json_extract(data, '$.draft') AS draft,
-             json_extract(data, '$.sha') AS sha,
-             json_extract(data, '$.base') AS base,
-             json_extract(data, '$.conflict') AS conflict,
-             json_extract(data, '$.rejected') AS rejected,
-             json_extract(data, '$.reviewed') AS reviewed,
-             json_extract(data, '$.codexReview') AS codexReview,
-             json_extract(data, '$.reviewDecision') AS reviewDecision
-           FROM metrics
-           WHERE repo = ? AND num IN (${qs})`,
-        )
-        .all(repo, ...chunk);
-      for (const pr of found) {
-        if (!pr.state) continue;
-        fetched.set(repo + "/" + pr.num, {
-          repo: repo as Repo,
-          num: pr.num,
-          title: "",
-          sha: pr.sha ?? "",
-          base: pr.base ?? "",
-          updated: "",
-          state: pr.state,
-          draft: pr.draft === 1,
-          conflict: pr.conflict === 1,
-          reviewed: pr.reviewed === 1,
-          codexReview: pr.codexReview ?? undefined,
-          reviewDecision: pr.reviewDecision ?? null,
-          modified: false,
-          rejected: pr.rejected === 1,
-        });
-      }
-    });
-    const rows: Row[] = [];
-    for (const key of order) {
-      const row = fetched.get(key);
-      if (row) rows.push(row);
-    }
-    return rows;
+    return [
+      ...this.queryLoopPRs<
+        {
+          num: number;
+          state: string | null;
+          draft: number | null;
+          sha: string | null;
+          base: string | null;
+          conflict: number | null;
+          rejected: number | null;
+          reviewed: number | null;
+          codexReview: Row["codexReview"] | null;
+          reviewDecision: Row["reviewDecision"] | null;
+        },
+        Row
+      >(
+        targets,
+        `num,
+         json_extract(data, '$.state') AS state,
+         json_extract(data, '$.draft') AS draft,
+         json_extract(data, '$.sha') AS sha,
+         json_extract(data, '$.base') AS base,
+         json_extract(data, '$.conflict') AS conflict,
+         json_extract(data, '$.rejected') AS rejected,
+         json_extract(data, '$.reviewed') AS reviewed,
+         json_extract(data, '$.codexReview') AS codexReview,
+         json_extract(data, '$.reviewDecision') AS reviewDecision`,
+        (repo, pr) => {
+          if (!pr.state) return null;
+          return {
+            repo: repo as Repo,
+            num: pr.num,
+            title: "",
+            sha: pr.sha ?? "",
+            base: pr.base ?? "",
+            updated: "",
+            state: pr.state,
+            draft: pr.draft === 1,
+            conflict: pr.conflict === 1,
+            reviewed: pr.reviewed === 1,
+            codexReview: pr.codexReview ?? undefined,
+            reviewDecision: pr.reviewDecision ?? null,
+            modified: false,
+            rejected: pr.rejected === 1,
+          };
+        },
+      ).values(),
+    ];
   }
   rowsForRepos(repos: Repo[]) {
     const unique = [...new Set(repos)];
