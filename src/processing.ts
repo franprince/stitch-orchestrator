@@ -41,6 +41,7 @@ type Pull = Row & {
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
+  loopFailed?: boolean;
   loopManual?: boolean;
   loopReassess?: boolean;
 };
@@ -264,6 +265,12 @@ export function processingFor({
     }
     if (row.loopBlock) {
       if (row.loopManual) return manual(row.loopBlock);
+      if (row.loopFailed)
+        return {
+          status: "blocked",
+          reason: row.loopBlock,
+          ...(row.loopRetryAt && { until: row.loopRetryAt }),
+        };
       if (row.loopRetryAt)
         return { status: "active", reason: row.loopBlock, until: row.loopRetryAt };
       return blocked(row.loopBlock);
