@@ -22,6 +22,16 @@ STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"
 
 
 def target_base(q):
+    if "dependabot" in q:
+        if (q["dependabot"] is True and "releaseDevelop" not in q
+                and q["repo"] == OWNER + "/asaichi-coffee"
+                and q["workflow"] == ".github/workflows/checks.yml"
+                and len(q["jobs"]) == 4 and set(q["jobs"]) == STORE_JOBS
+                and re.fullmatch(r"dependabot/[a-zA-Z0-9_./+-]+", q["branch"])
+                and ".." not in q["branch"]
+                and all(re.fullmatch("[0-9a-f]{40}", q[k]) for k in ("head", "base"))):
+            return "develop"
+        return None
     if "releaseDevelop" not in q:
         return "develop"
     if (q["repo"] == OWNER + "/asaichi-coffee"
@@ -43,6 +53,15 @@ def trusted_release(q, get):
     candidate = get(path + q["head"])
     return (source["sha"] == candidate["sha"]
             and b"github.base_ref == 'main' && startsWith(github.head_ref, 'release/')" in
+            base64.b64decode(source["content"]))
+
+
+def trusted_dependency(q, get):
+    path = "/contents/" + q["workflow"] + "?ref="
+    source = get(path + q["base"])
+    candidate = get(path + q["head"])
+    return (source["sha"] == candidate["sha"]
+            and b"github.event.pull_request.user.id == 49699333" in
             base64.b64decode(source["content"]))
 
 
@@ -81,6 +100,11 @@ def same_run(q, run):
 
 
 def current(q, pr):
+    if q.get("dependabot"):
+        user = pr.get("user", {})
+        if (user.get("login") != "dependabot[bot]" or user.get("id") != 49699333
+                or user.get("type") != "Bot" or pr.get("requested_reviewers") or pr.get("requested_teams")):
+            return False
     return (pr["number"] == q["pr"] and pr["state"] == "open" and not pr["draft"]
             and not pr["merged"] and not pr["auto_merge"]
             and pr["base"]["sha"] == q["base"] and pr["base"]["ref"] == target_base(q)
@@ -117,7 +141,7 @@ def rejected(q, run, jobs, get):
 def decide(q, get):
     repo = q["repo"]
     base = target_base(q)
-    if not base or (base == "develop" and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
+    if not base or (base == "develop" and not q.get("dependabot") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
         return
     if repo not in REPOS or get("")["private"] is not True:
         return
@@ -140,6 +164,8 @@ def decide(q, get):
     original = next((r for r in matches if r["id"] == q["run"]), None)
     if not original:
         return
+    if q.get("dependabot") and not trusted_dependency(q, get):
+        return
     if base == "main" and (original["actor"]["login"] != OWNER or not trusted_release(q, get)):
         return
     jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
@@ -153,7 +179,7 @@ def decide(q, get):
         return
     target = "stitch-pc-%d" % latest["id"]
     queued = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
-    if base == "main" and (
+    if (base == "main" or q.get("dependabot")) and (
             queued["total_count"] != len(queued["jobs"])
             or sorted(j["name"] for j in queued["jobs"]) != sorted(q["jobs"])
             or any(j["run_id"] != latest["id"] or j["run_attempt"] != 1
