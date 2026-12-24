@@ -3944,7 +3944,7 @@ function releaseDetail(x) {
           : busy
             ? "Ya hay una release en curso para " + x.repo + "."
             : x.merge
-              ? "Solo comprueba la publicación del commit integrado."
+              ? productionRetryHelp(x.repo)
               : x.onlyPR
                 ? "Actualiza el PR y comprueba el CI sin publicar."
                 : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar.";
@@ -5540,6 +5540,11 @@ function isLatestRelease(release, latest = latestReleaseFor(release?.repo)) {
     release && latest && latest.version === release.version && latest.start === release.start,
   );
 }
+function productionRetryHelp(repo) {
+  return repo === "asaichi-coffee"
+    ? "Solo comprueba el commit publicado. Si GitHub bloquea los jobs por facturación, la PC verifica los cuatro checks y prueba la tienda."
+    : "Solo comprueba la publicación del commit integrado.";
+}
 function releaseRetryBlockReason(retry, latest = latestReleaseFor(retry?.repo)) {
   if (!retry) return "";
   if (!latest) {
@@ -5598,7 +5603,7 @@ function syncReleaseModal(repo, busy, latest = latestReleaseFor(repo)) {
   if (releaseLeadEl) {
     releaseLeadEl.textContent = activeRetry
       ? activeRetry.merge
-        ? "Solo comprueba la publicación del commit integrado."
+        ? productionRetryHelp(repo)
         : activeRetry.onlyPR
           ? "Actualiza el PR y comprueba el CI sin publicar."
           : "Reanuda la solicitud y verifica el PR y sus checks antes de publicar."
