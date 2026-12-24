@@ -214,7 +214,6 @@ export class OrchestratorReviews {
     num: number,
     sha: string,
     action: "review" | "merge",
-    authorized: () => boolean,
     automatic?: AutomaticMerge,
   ): Promise<PreflightResult> {
     const limited = githubRetryAt();
@@ -228,9 +227,6 @@ export class OrchestratorReviews {
     if (error === "rate_limited")
       return { ok: false, response: { result: "rate_limited", retryAt: githubRetryAt() } };
     if (error) return { ok: false, response: { result: error } };
-    if (!authorized() || this.paused()) return { ok: false, response: { result: "stale" } };
-    const retryAt = githubRetryAt();
-    if (retryAt) return { ok: false, response: { result: "rate_limited", retryAt } };
     return { ok: true, api };
   }
 
@@ -239,8 +235,11 @@ export class OrchestratorReviews {
     this.merging.add(num);
     let reserved = false;
     try {
-      const guard = await this.preflight(num, sha, "merge", authorized, automatic);
+      const guard = await this.preflight(num, sha, "merge", automatic);
       if (!guard.ok) return guard.response;
+      if (!authorized() || this.paused()) return { result: "stale" };
+      const retryAt = githubRetryAt();
+      if (retryAt) return { result: "rate_limited", retryAt };
       if (
         !this.db.run("INSERT OR IGNORE INTO orchestrator_merges VALUES(?,?,'unknown')", [num, sha])
           .changes
@@ -449,8 +448,11 @@ export class OrchestratorReviews {
   }
 
   async send(num: number, sha: string, authorized: () => boolean) {
-    const guard = await this.preflight(num, sha, "review", authorized);
+    const guard = await this.preflight(num, sha, "review");
     if (!guard.ok) return guard.response;
+    if (!authorized() || this.paused()) return { result: "stale" };
+    const retryAt = githubRetryAt();
+    if (retryAt) return { result: "rate_limited", retryAt };
     const claim = this.db.run(
       "INSERT OR IGNORE INTO orchestrator_reviews(num,sha,requested) VALUES(?,?,?)",
       [num, sha, Date.now()],
