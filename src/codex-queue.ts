@@ -113,7 +113,7 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
       const row = db
         .query<{ result: string }, [string]>(`
       SELECT result FROM loop_effects WHERE id=? AND state='sent'
-      AND kind IN ('routine-review','routine-scope','dependency-review') AND result IS NOT NULL`)
+      AND kind IN ('routine-review','routine-scope','dependency-review','dependency-diagnosis') AND result IS NOT NULL`)
         .get(id);
       if (!row) return false;
       const task = JSON.parse(row.result);
@@ -124,9 +124,11 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
           vote = routineVote(
             review,
             task.paths,
-            task.purpose === "dependabot" ||
+            (task.purpose === "dependency-ci" && task.canClose === true) ||
+              task.purpose === "dependabot" ||
               (task.purpose === "review" && !!task.context && !!task.proof),
           );
+          if (task.purpose === "dependency-ci" && vote.verdict === "approve") vote = undefined;
         } catch {
           // A bad reply cannot release the reservation or replace a valid vote.
         }
