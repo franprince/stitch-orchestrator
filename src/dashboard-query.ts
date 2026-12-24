@@ -62,6 +62,8 @@ export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
 };
 type SummaryCounts = {
   open: number;
+  actionable: number;
+  integrations: number;
   unassigned: number;
   integrated: number;
   onHold: number;
@@ -232,6 +234,8 @@ export function computeSummary(
 ): Record<string, SummaryCounts> {
   const empty = (): SummaryCounts => ({
     open: 0,
+    actionable: 0,
+    integrations: 0,
     unassigned: 0,
     integrated: 0,
     onHold: 0,
@@ -245,6 +249,8 @@ export function computeSummary(
     for (const bucket of targets) {
       if (openPR(r)) {
         bucket.open++;
+        if (canUnblock(r)) bucket.actionable++;
+        if (r.integration) bucket.integrations++;
         if (!r.batchId) bucket.unassigned++;
       }
       if (r.integrated) bucket.integrated++;
@@ -494,7 +500,11 @@ export function queryPRs(
     const item = batch ? batch.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r;
     if (!matchesReview(batch, item, { model, verdict, level }, enabledRepos)) return false;
     if (!matchesCategory(r, category) || (base && r.base !== base)) return false;
-    if (state === "open" || state === "draft") {
+    if (state === "actionable") {
+      if (!canUnblock(r)) return false;
+    } else if (state === "integration") {
+      if (!openPR(r) || !r.integration) return false;
+    } else if (state === "open" || state === "draft") {
       if (!openPR(r) || Boolean(r.draft) !== (state === "draft")) return false;
     } else if (state && prStateCode(r) !== state) return false;
     if (review === "pending") {
