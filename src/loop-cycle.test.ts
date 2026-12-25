@@ -6,6 +6,7 @@ import { type API, selectionAPI } from "./github";
 import {
   type Board,
   type Generation,
+  type Goal,
   type LoopAPI,
   type LoopTask,
   Refused,
@@ -14,7 +15,7 @@ import {
 import { LoopBudget, loopBudget } from "./loop-budget";
 import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
-import type { CycleConfig } from "./loop-cycle";
+import { type CycleConfig, LoopCycle } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
 import { routineReview } from "./loop-routine";
 import { Loops } from "./loops";
@@ -2657,5 +2658,344 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
         : [],
     );
     expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("LoopCycle.advance reuses one api.read inventory across 10 eligible idle goals, caps concurrency at 4, and isolates errors", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  let readCalls = 0;
+  let workspaceCalls = 0;
+  let generationCalls = 0;
+  let generateCalls = 0;
+  let genInFlight = 0;
+  let maxGenInFlight = 0;
+  let dispatchInFlight = 0;
+  let maxDispatchInFlight = 0;
+  const generated: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.workspaceBranch = async () => {
+    workspaceCalls++;
+    return "develop";
+  };
+  s.google.read = async () => {
+    readCalls++;
+    // StitchLoops.read(repo) verifies the workspace branch once internally.
+    workspaceCalls++;
+    await delay();
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    generationCalls++;
+    genInFlight++;
+    maxGenInFlight = Math.max(maxGenInFlight, genInFlight);
+    await delay();
+    try {
+      if (id === "g4") throw Error("transient generation error");
+      return { executionId: `exec-${id}`, state: "COMPLETED" };
+    } finally {
+      genInFlight--;
+    }
+  };
+  s.google.generate = async (_r, _b, id) => {
+    generateCalls++;
+    dispatchInFlight++;
+    maxDispatchInFlight = Math.max(maxDispatchInFlight, dispatchInFlight);
+    await delay();
+    try {
+      if (id === "g7") throw Error("transient generate error");
+      generated.push(id);
+      return `new-${id}`;
+    } finally {
+      dispatchInFlight--;
+    }
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  // One shared api.read(repo) and one workspaceBranch check (via api.read), not one per goal.
+  expect(readCalls).toBe(1);
+  expect(workspaceCalls).toBe(1);
+  // 10 pre-read generation() checks + 9 post-inventory re-checks for the 9 surviving goals.
+  expect(generationCalls).toBe(19);
+  expect(generateCalls).toBe(9);
+  expect(generated.sort()).toEqual(["g1", "g10", "g2", "g3", "g5", "g6", "g8", "g9"]);
+  // Bounded parallelism with cap 4.
+  expect(maxGenInFlight).toBeGreaterThan(1);
+  expect(maxGenInFlight).toBeLessThanOrEqual(4);
+  expect(maxDispatchInFlight).toBeGreaterThan(1);
+  expect(maxDispatchInFlight).toBeLessThanOrEqual(4);
+  // Error isolation: failed read gets error tone, failed generate records unknown send, siblings succeed.
+  expect(goals.find((g) => g.id === "g4")?.progress).toBe(
+    "No se pudo confirmar el estado del objetivo. Se volverá a consultar.",
+  );
+  expect(goals.find((g) => g.id === "g4")?.progressTone).toBe("error");
+  expect(goals.find((g) => g.id === "g7")?.progress).toBe(
+    "Envío sin confirmar. Esperando a Stitch.",
+  );
+  expect(goals.find((g) => g.id === "g7")?.progressTone).toBe("info");
+  for (const g of goals) {
+    if (g.id !== "g4" && g.id !== "g7") {
+      expect(g.progress).toBe("Nuevo análisis solicitado.");
+      expect(g.progressTone).toBe("info");
+    }
+  }
+});
+
+test("LoopCycle.advance checks PROCESSING goals in bounded parallel batches with zero api.read calls", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  let readCalls = 0;
+  let generationCalls = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.read = async () => {
+    readCalls++;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    generationCalls++;
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await delay();
+    try {
+      return { executionId: `exec-${id}`, state: "PROCESSING" };
+    } finally {
+      inFlight--;
+    }
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(0);
+  expect(generationCalls).toBe(10);
+  expect(maxInFlight).toBeGreaterThan(1);
+  expect(maxInFlight).toBeLessThanOrEqual(4);
+  for (const g of goals) {
+    expect(g.progress).toBe("Análisis en curso.");
+    expect(g.progressTone).toBe("info");
+  }
+});
+
+test("LoopCycle.advance memoizes workspaceBranch and parallelizes assess reads across waiting goals", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  const waiting = goals.map((g, i) => ({
+    id: `i${i + 1}`,
+    title: `Insight ${i + 1}`,
+    goals: [g.id],
+    updated: 1,
+  }));
+  s.board.tasks = [];
+  s.board.goals = goals;
+  s.board.activeInsights = waiting;
+  s.board.waiting = waiting;
+  s.board.etags = new Map(waiting.map((w) => [w.id, `etag-${w.id}`]));
+
+  let workspaceCalls = 0;
+  let assessInFlight = 0;
+  let maxAssessInFlight = 0;
+  let singleGoalReadsInFlight = 0;
+  let maxSingleGoalReadsInFlight = 0;
+  const assessed: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.workspaceBranch = async () => {
+    workspaceCalls++;
+    await delay();
+    return "develop";
+  };
+  s.google.readGoal = async (_r, _b, id) => {
+    if (id === "g1") {
+      singleGoalReadsInFlight++;
+      maxSingleGoalReadsInFlight = Math.max(maxSingleGoalReadsInFlight, singleGoalReadsInFlight);
+    }
+    await delay();
+    try {
+      if (id === "g5") throw Error("readGoal failed");
+      return structuredClone(goals.find((g) => g.id === id)!);
+    } finally {
+      if (id === "g1") singleGoalReadsInFlight--;
+    }
+  };
+  s.google.insight = async (_r, _b, id) => {
+    if (id === "i1") {
+      singleGoalReadsInFlight++;
+      maxSingleGoalReadsInFlight = Math.max(maxSingleGoalReadsInFlight, singleGoalReadsInFlight);
+    }
+    await delay();
+    try {
+      return { state: "ACTIVE", etag: `etag-${id}` };
+    } finally {
+      if (id === "i1") singleGoalReadsInFlight--;
+    }
+  };
+  s.google.assess = async (_r, _b, id) => {
+    assessInFlight++;
+    maxAssessInFlight = Math.max(maxAssessInFlight, assessInFlight);
+    await delay();
+    try {
+      assessed.push(id);
+    } finally {
+      assessInFlight--;
+    }
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  // workspaceBranch is memoized to a single call across all 10 waiting-assessment goals.
+  expect(workspaceCalls).toBe(1);
+  // Regression check: readGoal and insight for a single goal run in parallel via Promise.all.
+  expect(maxSingleGoalReadsInFlight).toBe(2);
+  // Bounded concurrency across waiting-assessment goals capped at 4.
+  expect(maxAssessInFlight).toBeGreaterThan(1);
+  expect(maxAssessInFlight).toBeLessThanOrEqual(4);
+  // Error isolation: g5 failure does not block sibling assessments.
+  expect(assessed.sort()).toEqual(["i1", "i10", "i2", "i3", "i4", "i6", "i7", "i8", "i9"]);
+  expect(goals.find((g) => g.id === "g5")?.progressTone).toBe("error");
+  for (const g of goals) {
+    if (g.id !== "g5") {
+      expect(g.progress).toBe("Esperando soluciones de Stitch.");
+      expect(g.progressTone).toBe("info");
+    }
+  }
+});
+
+test("LoopCycle.advance re-checks generation state after shared inventory and skips goals that became PROCESSING or changed execution", async () => {
+  const s = fixture();
+  const goals: Goal[] = Array.from({ length: 6 }, (_, i) => ({
+    id: `g${i + 1}`,
+    title: `Goal ${i + 1}`,
+    health: 2,
+    updated: "2026-12-24T00:00:00Z",
+  }));
+  s.board.tasks = [];
+  s.board.activeInsights = [];
+  s.board.waiting = [];
+  s.board.goals = goals;
+
+  const states = new Map<string, Generation>(
+    goals.map((g) => [g.id, { executionId: `exec-${g.id}`, state: "COMPLETED" }]),
+  );
+  let readCalls = 0;
+  let inventoryRead = false;
+  let postReadGenCalls = 0;
+  let postReadGenInFlight = 0;
+  let maxPostReadGenInFlight = 0;
+  const generated: string[] = [];
+  const delay = () => new Promise((r) => setTimeout(r, 10));
+
+  s.google.read = async () => {
+    readCalls++;
+    await delay();
+    // Mutate generation state during the shared inventory read:
+    // - g2 starts PROCESSING under the same executionId
+    // - g4 advances to a new executionId
+    states.set("g2", { executionId: "exec-g2", state: "PROCESSING" });
+    states.set("g4", { executionId: "exec-g4-new", state: "COMPLETED" });
+    inventoryRead = true;
+    return structuredClone(s.board);
+  };
+  s.google.generation = async (_r, _b, id) => {
+    const afterRead = inventoryRead;
+    if (afterRead) {
+      postReadGenCalls++;
+      postReadGenInFlight++;
+      maxPostReadGenInFlight = Math.max(maxPostReadGenInFlight, postReadGenInFlight);
+    }
+    await delay();
+    try {
+      return states.get(id);
+    } finally {
+      if (afterRead) postReadGenInFlight--;
+    }
+  };
+  s.google.generate = async (_r, _b, id) => {
+    await delay();
+    generated.push(id);
+    return `new-${id}`;
+  };
+
+  const cycle = new LoopCycle(s.db, s.cycle);
+  await cycle.advance({
+    claimReview: () => true,
+    repo,
+    board: s.board,
+    tasks: [],
+    rows: [],
+    history: [],
+    current: () => true,
+  });
+
+  expect(readCalls).toBe(1);
+  expect(postReadGenCalls).toBe(6);
+  expect(maxPostReadGenInFlight).toBeGreaterThan(1);
+  expect(maxPostReadGenInFlight).toBeLessThanOrEqual(4);
+  expect(generated.filter((id) => id === "g2" || id === "g4")).toEqual([]);
+  expect(generated.sort()).toEqual(["g1", "g3", "g5", "g6"]);
+  for (const id of ["g2", "g4"]) {
+    expect(goals.find((g) => g.id === id)?.progress).toBe(
+      "Esperando la sincronización con Stitch.",
+    );
+    expect(goals.find((g) => g.id === id)?.progressTone).toBe("info");
+  }
+  for (const id of ["g1", "g3", "g5", "g6"]) {
+    expect(goals.find((g) => g.id === id)?.progress).toBe("Nuevo análisis solicitado.");
+    expect(goals.find((g) => g.id === id)?.progressTone).toBe("info");
   }
 });
