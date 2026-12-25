@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { dependencyCI } from "./dependency-ci";
 import { type LoopPullAPI, loopPullAPI } from "./github";
 import { loopCI } from "./loop-ci";
-import { loopFallback } from "./managed-ci";
+import { loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
+import { nativeRequest } from "./native-ci";
 
 const token = process.env.GITHUB_TOKEN;
 afterEach(() => {
@@ -650,4 +652,150 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
   expect(catalogReads).toBe(2);
   expect(catalogJobsReads).toBe(0);
   expect(confirmGreenCalls).toBe(0);
+});
+
+test("CI gate control modules stay free of memoization and speculative concurrent rewrites", async () => {
+  // 1. Static scope guard across merge-enabling CI control modules.
+  const gateSources = {
+    "dependency-ci.ts": await Bun.file(new URL("./dependency-ci.ts", import.meta.url)).text(),
+    "native-ci.ts": await Bun.file(new URL("./native-ci.ts", import.meta.url)).text(),
+    "managed-ci.ts": await Bun.file(new URL("./managed-ci.ts", import.meta.url)).text(),
+  };
+  const forbiddenPatterns = [
+    /from\s+["']\.\/concurrency["']/,
+    /\b(mapWithConcurrency|createLimiter)\b/,
+    /\b(NativeCIMemo|createNativeCIMemo|PrefetchedCI|fetchRunJobs)\b/,
+    /\bPromise\.allSettled\b/,
+  ];
+  for (const [, source] of Object.entries(gateSources)) {
+    for (const pattern of forbiddenPatterns) {
+      expect(source).not.toMatch(pattern);
+    }
+  }
+  const nativeExports = Array.from(
+    gateSources["native-ci.ts"].matchAll(
+      /^export\s+(?:async\s+)?(?:function|const|let|var|type|interface|class)\s+(\w+)/gm,
+    ),
+    (match) => match[1],
+  ).sort();
+  expect(nativeExports).toEqual(["nativeRequest", "nativeResult", "pushOnly"]);
+
+  const loopCISource = await Bun.file(new URL("./loop-ci.ts", import.meta.url)).text();
+  expect(loopCISource).toContain(
+    "dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous)",
+  );
+
+  // 2. trustedCI must not speculatively read head when base fails trust validation.
+  const trustedCalls: string[] = [];
+  const untrustedBaseApi: LoopPullAPI = async (path: string) => {
+    trustedCalls.push(path);
+    if (path === `contents/${managedWorkflow}?ref=${base}`) {
+      return {
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from("name: untrusted\n").toString("base64"),
+        sha: "1".repeat(40),
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(await trustedCI(untrustedBaseApi, base, sha)).toBe(false);
+  expect(trustedCalls).toEqual([`contents/${managedWorkflow}?ref=${base}`]);
+
+  // 3. nativeRequest must stop before fetching later run jobs once an earlier run is not billing-refused.
+  const repo = "private-scope-test";
+  const ownerRepo = `franprince/${repo}`;
+  const pr = 91;
+  const makePrivateRun = (id: number, path: string) => ({
+    id,
+    run_attempt: 1,
+    path,
+    event: "pull_request",
+    head_sha: sha,
+    head_branch: branch,
+    head_repository: { full_name: ownerRepo, private: true },
+    actor: { login: "franprince" },
+    status: "completed",
+    conclusion: "failure",
+    pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
+  });
+  const nativeCalls: string[] = [];
+  const nativeShortCircuitApi: LoopPullAPI = async (path: string) => {
+    nativeCalls.push(path);
+    if (path === "actions/runs/601/attempts/1/jobs?per_page=100") {
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            id: 1601,
+            name: "Verify 1",
+            run_id: 601,
+            run_attempt: 1,
+            head_sha: sha,
+            status: "completed",
+            conclusion: "failure",
+            runner_id: 7,
+            runner_name: "hosted",
+            labels: ["ubuntu-latest"],
+          },
+        ],
+      };
+    }
+    throw Error(`Unexpected speculative read: ${path}`);
+  };
+  expect(
+    await nativeRequest(
+      nativeShortCircuitApi,
+      { repo, pr, head: sha, base, branch },
+      [
+        makePrivateRun(601, ".github/workflows/ci-1.yml"),
+        makePrivateRun(602, ".github/workflows/ci-2.yml"),
+      ],
+      new Map(),
+    ),
+  ).toBeUndefined();
+  expect(nativeCalls).toEqual(["actions/runs/601/attempts/1/jobs?per_page=100"]);
+
+  // 4. dependencyCI must stop reading later missing workflows once an earlier missing workflow blocks.
+  const missingReads: string[] = [];
+  const missingWorkflowShortCircuitApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100") {
+      return {
+        total_count: 3,
+        workflows: [
+          { path: ".github/workflows/ci.yml", state: "active" },
+          { path: ".github/workflows/missing-a.yml", state: "active" },
+          { path: ".github/workflows/missing-b.yml", state: "active" },
+        ],
+      };
+    }
+    if (path.startsWith("actions/runs?")) {
+      return {
+        total_count: 1,
+        workflow_runs: [
+          {
+            ...makePrivateRun(701, ".github/workflows/ci.yml"),
+            conclusion: "success",
+          },
+        ],
+      };
+    }
+    if (path.startsWith("contents/")) {
+      missingReads.push(path);
+      if (path === `contents/.github/workflows/missing-a.yml?ref=${base}`) {
+        return {
+          type: "file",
+          encoding: "base64",
+          content: Buffer.from("name: PR\non:\n  pull_request:\n").toString("base64"),
+          sha: "2".repeat(40),
+        };
+      }
+      throw Error(`Unexpected speculative read: ${path}`);
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  expect(
+    await dependencyCI(missingWorkflowShortCircuitApi, { repo, pr, head: sha, base, branch }),
+  ).toEqual({ state: "blocked" });
+  expect(missingReads).toEqual([`contents/.github/workflows/missing-a.yml?ref=${base}`]);
 });
