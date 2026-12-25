@@ -20,6 +20,7 @@ import { Metrics } from "./metrics";
 import { GitHubLogin } from "./oauth";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
+import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 import { type Batch, Worker } from "./worker";
 
 const ws = "workspaces/w";
@@ -1806,6 +1807,9 @@ test("dismissal failures (429, 4xx, network) keep snapshot ready, preserve board
     });
     expect(project.dismissalErrors[0].error).toContain(tc.expectedMessage);
     if (tc.expectedState === "RETRY") {
+      expect(
+        project.solutions.find((item) => item.insights.includes("a"))?.retryConsultation,
+      ).toBeUndefined();
       expect(project.dismissals).toEqual([]);
     } else {
       expect(project.dismissals).toHaveLength(1);
@@ -4029,4 +4033,44 @@ test("Loops.view and Loops.automaticPRs batch metrics SQLite queries across chun
   } finally {
     db.query = origQuery;
   }
+});
+
+test("manual orders stay pending when validation hits a 429 or another job starts a cooldown", async () => {
+  for (const source of ["validation", "another job"]) {
+    const { loops, db, api, started } = example();
+    await loops.tick();
+    expect(loops.change(requestPicks("key-a"))).toBe("queued");
+    let checks = 0;
+    api.check = async () => {
+      checks++;
+      if (source === "validation") throw new Refused("Stitch 429", 429, 3600000);
+      recordStitchBackoff(db, Date.now(), 3600000);
+      return true;
+    };
+    const before = Date.now();
+    await loops.tick();
+    await loops.tick();
+    expect(checks).toBe(1);
+    expect(started).toEqual([]);
+    expect(stitchBackoffUntil(db)).toBeGreaterThanOrEqual(before + 3600000);
+    expect(loops.capacity().pending).toBe(1);
+    db.run("DELETE FROM loop_backoff");
+    api.check = async () => true;
+    await loops.tick();
+    expect(started).toEqual(["a"]);
+  }
+});
+
+test("automatic validation records Stitch rate limits before the next poll", async () => {
+  const { loops, db, api, started } = automaticExample();
+  let checks = 0;
+  api.check = async () => {
+    checks++;
+    throw new Refused("Stitch 429", 429, 60000);
+  };
+  await loops.tick();
+  await loops.tick();
+  expect(checks).toBe(1);
+  expect(stitchBackoffUntil(db)).toBeGreaterThan(Date.now());
+  expect(started).toEqual([]);
 });

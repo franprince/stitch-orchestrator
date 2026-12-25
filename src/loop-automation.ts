@@ -323,7 +323,7 @@ export class LoopDecisions {
       if (receipt) {
         if (receipt.state === "RETRY") {
           if (receipt.retry_at > now) {
-            return wait("Stitch limitó los pedidos. Se volverá a verificar el descarte.", true);
+            return wait("Stitch limitó los pedidos. Se volverá a verificar el descarte.");
           }
           continue;
         }

@@ -853,3 +853,56 @@ test("sweepFeedback rechecks stopped() and workspace mapping immediately before 
   expect(posts).toBe(0);
   expect(db.query("SELECT id FROM feedback").all()).toEqual([]);
 });
+
+test("feedback leaves the batch untouched when a cooldown starts during pagination", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("paused", 10, [1]));
+  let requests = 0;
+  const request = (async (_url: string) => {
+    requests++;
+    recordStitchBackoff(db);
+    return Response.json(requests === 1 ? { nextPageToken: "next" } : {});
+  }) as typeof fetch;
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request });
+  expect(requests).toBe(1);
+  expect(db.query("SELECT * FROM feedback").all()).toEqual([]);
+});
+
+test("feedback verifies the imported branch again after scanning and before claiming a send", async () => {
+  for (const change of ["main", "limited", "removed", "paused"]) {
+    const db = makeDb();
+    insertBatch(db, makeBatch("import", 10, [1]));
+    let checks = 0,
+      posts = 0,
+      paused = false,
+      workspace = "ws";
+    const request = (async (_url: string, init: RequestInit) => {
+      if (init.method === "POST") posts++;
+      return Response.json({
+        tasks: [
+          {
+            name: "t",
+            artifacts: [
+              { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/1" } },
+            ],
+          },
+        ],
+      });
+    }) as typeof fetch;
+    await sweepFeedback(db, ["nihongo-renshuu"], () => workspace, "tok", {
+      request,
+      stopped: () => paused,
+      verifyWritable: async () => {
+        if (++checks === 1) return true;
+        if (change === "limited") throw Object.assign(Error("Stitch 429"), { status: 429 });
+        if (change === "removed") workspace = "";
+        if (change === "paused") paused = true;
+        return change !== "main";
+      },
+    });
+    expect(checks).toBe(2);
+    expect(posts).toBe(0);
+    expect(db.query("SELECT * FROM feedback").all()).toEqual([]);
+    expect(!!stitchBackoffUntil(db)).toBe(change === "limited");
+  }
+});

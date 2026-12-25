@@ -233,7 +233,7 @@ export class LoopEffects {
           );
           this.db.run("DELETE FROM loop_effect_retries WHERE id=?", [id]);
         } else if (error instanceof Refused && error.status === 429) {
-          const responseNow = Date.now();
+          const responseNow = error.receivedAt ?? Date.now();
           const retryMs = error.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS;
           recordStitchBackoff(this.db, responseNow, retryMs);
           this.db.run(

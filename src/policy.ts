@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { GITHUB_OWNER } from "./config";
-import { Refused, WrongProject } from "./loop-api";
+import { WrongProject } from "./loop-api";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
   postStitchContext,
   recordStitchBackoff,
+  recordStitchLimit,
   stitchBackoffUntil,
   stitchWorkspaceUrl,
 } from "./stitch";
@@ -123,10 +124,7 @@ export async function syncPolicies(options: SyncPoliciesOptions) {
           !stopped(r) && (configured ? configuredWorkspace(r) === ws : importedWorkspace(r) === ws),
       );
     } catch (err) {
-      if (err instanceof Refused && err.status === 429) {
-        recordStitchBackoff(db, now ?? Date.now(), err.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
-        break;
-      }
+      if (recordStitchLimit(db, err, now)) break;
       if (err instanceof WrongProject) continue;
       console.warn("Stitch policy", r, err instanceof Error ? err.message : "unknown");
     }

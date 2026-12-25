@@ -100,3 +100,7 @@ Local verification for 48 passed with Bun 1.4.5, frozen install, Biome, typechec
 - [x] 49. Verify Stitch integration hardening fixes (read-only policy guard, polling halt on shared cooldown, `Retry-After` persistence in `loop_effect_retries` and `loop_dismissals`, response-time cooldown anchors, terminal `refused` messages across `LoopCycle` and `LoopReview`, real `LoopCycle.advance()` approval persistence, specs, and dashboard help). Run repository checks.
 
 Local verification for 49 passed with Bun 1.4.5, Biome (`247` files clean), `tsc --noEmit`, `1,106` Bun tests across `65` files, and `56` PC CI Python tests. Provider responses were simulated; no live trigger or deployment was performed.
+
+- [x] 49 follow-up. Exercise concurrent errors, preflight and pagination cooldowns, changed import branches, malformed responses and dismissal controls. Verify operator guidance and run repository checks.
+
+Local verification for the follow-up passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,113 Bun tests and 56 PC CI tests. The full Bun suite ran in an isolated checkout. Stitch requests used simulated responses. No production rollout.

@@ -702,7 +702,6 @@ test("LoopDecisions persists dismissal 429 retry_at across restart and hides RET
     ),
   ).toMatchObject({
     action: "wait",
-    retryable: true,
     reason: "Stitch limitó los pedidos. Se volverá a verificar el descarte.",
   });
 
@@ -995,4 +994,96 @@ test("notifyPolicy records loop_backoff on 429 and skips requests while cooldown
   const second = await notifyPolicy(db, "nihongo-renshuu", "ws-1", "AQ.key", request, now + 60_000);
   expect(second).toBe("pending");
   expect(calls).toBe(1);
+});
+
+test("a concurrent workspace failure cannot hide a 429 or let other pages start", async () => {
+  const repo = "nihongo-renshuu";
+  const db = makeLoopsDb();
+  const release = Promise.withResolvers<void>();
+  const received = Promise.withResolvers<void>();
+  let requests = 0;
+  const request = (async (url: string) => {
+    requests++;
+    const path = new URL(url).pathname;
+    if (path.endsWith("/goals"))
+      return new Response("", { status: 429, headers: { "Retry-After": "90" } });
+    if (path.endsWith("/ws")) return new Response("", { status: 503 });
+    if (path.endsWith("/tasks") && !url.includes("pageToken=")) {
+      received.resolve();
+      await release.promise;
+      return Response.json({ nextPageToken: "two" });
+    }
+    return Response.json({});
+  }) as typeof fetch;
+  const apps = new LoopApps(
+    db,
+    [repo],
+    () => "ws",
+    () => false,
+    "token",
+    request,
+  );
+  const loops = new Loops(db, [repo], apps.api, () => false);
+  const before = Date.now();
+  const tick = loops.tick();
+  await received.promise;
+  await Bun.sleep(0);
+  const deadline = stitchBackoffUntil(db);
+  release.resolve();
+  await tick;
+  await loops.tick();
+  expect(deadline).toBeGreaterThanOrEqual(before + 90000);
+  expect(stitchBackoffUntil(db)).toBe(deadline);
+  expect(requests).toBe(4);
+});
+
+test("malformed nested task and activity values raise StitchContractError", async () => {
+  const repo = "nihongo-renshuu";
+  const board: Board = { workspace: "ws", goals: [], tasks: [], solutions: [] };
+  for (const artifacts of [{}, [null], [{ pullRequest: { url: 123 } }]]) {
+    const request = (async (_url: string) =>
+      Response.json({ name: "t", artifacts })) as typeof fetch;
+    const api = new StitchLoops(
+      "mock",
+      () => "ws",
+      () => false,
+      request,
+    );
+    await expect(api.readTask(repo, board, "t")).rejects.toBeInstanceOf(StitchContractError);
+  }
+  const request = (async (_url: string) => Response.json({ name: 123 })) as typeof fetch;
+  const api = new StitchLoops(
+    "mock",
+    () => "ws",
+    () => false,
+    request,
+  );
+  await expect(api.message(repo, board, "t", "test")).rejects.toBeInstanceOf(StitchContractError);
+});
+
+test("only suggestion dismissals keep their own cooldown and shared waits block subsequent writes", async () => {
+  const db = makeLoopsDb();
+  let calls = 0;
+  const request = (async (_url: string) => {
+    calls++;
+    return new Response("", { status: 429, headers: { "Retry-After": "300" } });
+  }) as typeof fetch;
+  const api = new StitchLoops(
+    "mock",
+    () => "ws",
+    () => false,
+    request,
+  );
+  api.bindBackoff(db);
+  const board: Board = { workspace: "ws", goals: [], tasks: [], solutions: [] };
+  await expect(api.dismiss("repo", board, "i", "dup", "suggestion")).rejects.toBeInstanceOf(
+    Refused,
+  );
+  expect(stitchBackoffUntil(db)).toBe(0);
+  await expect(api.dismiss("repo", board, "j", "closed")).rejects.toBeInstanceOf(Refused);
+  const deadline = stitchBackoffUntil(db);
+  expect(deadline).toBeGreaterThan(Date.now());
+  await expect(api.message("repo", board, "t", "update")).rejects.toBeInstanceOf(Refused);
+  expect(stitchBackoffUntil(db)).toBe(deadline);
+  expect(calls).toBe(2);
 });
