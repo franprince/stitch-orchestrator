@@ -1025,6 +1025,7 @@ export class Loops {
   }
 
   syncProjects(imported = false) {
+    if (this.stopping) return;
     if (this.refreshGitHub && !this.githubSyncing)
       this.githubSyncing = this.refreshGitHub()
         .catch(() => {
@@ -1512,6 +1513,7 @@ export class Loops {
   }
 
   tick() {
+    if (this.stopping) return this.running ?? Promise.resolve();
     if (!this.running)
       this.running = this.run().finally(() => {
         this.running = undefined;
@@ -1520,13 +1522,17 @@ export class Loops {
     return this.running;
   }
 
-  async stop() {
-    this.stopping = true;
+  private clearPollTimer() {
     if (this.pollTimer !== undefined) {
       clearTimeout(this.pollTimer);
       this.pollTimer = undefined;
     }
-    if (this.running) await this.running;
+  }
+
+  async stop() {
+    this.stopping = true;
+    this.clearPollTimer();
+    await Promise.allSettled([this.running, this.githubSyncing]);
   }
 
   poll() {
@@ -1534,10 +1540,7 @@ export class Loops {
     let again = false;
     const cycle = async () => {
       if (this.stopping) return;
-      if (this.pollTimer !== undefined) {
-        clearTimeout(this.pollTimer);
-        this.pollTimer = undefined;
-      }
+      this.clearPollTimer();
       try {
         await this.tick();
       } catch {
@@ -1566,13 +1569,7 @@ export class Loops {
     this.wake = () => {
       if (this.stopping) return;
       if (this.running) again = true;
-      else {
-        if (this.pollTimer !== undefined) {
-          clearTimeout(this.pollTimer);
-          this.pollTimer = undefined;
-        }
-        void cycle();
-      }
+      else void cycle();
     };
     void cycle();
   }

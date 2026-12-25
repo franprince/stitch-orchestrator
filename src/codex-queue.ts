@@ -27,10 +27,17 @@ const latest = `rowid=(SELECT rowid FROM loop_effects
 const digest = /^[a-f0-9]{64}$/;
 const cutoff = () => Date.now() - 300000;
 
+function enabledRepos(raw = "") {
+  return raw
+    .split(",")
+    .map((repo) => repo.trim())
+    .filter(Boolean);
+}
+
 export async function claimCodex(
   db: Database,
   env: Record<string, string | undefined>,
-  client: (repo: string, pr: number, sha: string) => API,
+  client: (repo: string, pr: number, sha: string) => API = loopPullAPI,
 ) {
   const rows = db
     .query<Offer, [number]>(`
@@ -41,9 +48,11 @@ export async function claimCodex(
     .all(cutoff());
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
+  const enabled = enabledRepos(env.ENABLED_REPOS);
   const ready = (repo: string) => {
     const settings = controls.read();
     return (
+      projects(db, enabled).has(repo) &&
       selectionReady(repo, env) &&
       !settings.paused &&
       settings.caps[repo] !== 0 &&
@@ -145,18 +154,6 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
     .immediate();
 }
 
-export function codexPullClient(
-  db: Database,
-  enabled: string[],
-  client: (repo: string, pr: number, sha: string) => API = loopPullAPI,
-) {
-  const allowed = projects(db, enabled);
-  return (repo: string, pr: number, sha: string) => {
-    if (!allowed.has(repo)) throw Error("Unsupported project");
-    return client(repo, pr, sha);
-  };
-}
-
 if (import.meta.main) {
   let db: Database | undefined;
   try {
@@ -165,12 +162,10 @@ if (import.meta.main) {
     });
     const cmd = process.argv[2];
     if (cmd === "claim") {
-      const enabled = (process.env.ENABLED_REPOS ?? "")
-        .split(",")
-        .map((r) => r.trim())
-        .filter(Boolean);
-      const job = await claimCodex(db, process.env, codexPullClient(db, enabled));
-      console.log(JSON.stringify(job ?? (await claimDependency(db, enabled))));
+      const job = await claimCodex(db, process.env);
+      console.log(
+        JSON.stringify(job ?? (await claimDependency(db, enabledRepos(process.env.ENABLED_REPOS)))),
+      );
     } else if (cmd === "complete")
       console.log(completeCodex(db, JSON.parse(await Bun.stdin.text())));
     else process.exitCode = 1;

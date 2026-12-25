@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { claimCodex, codexPullClient } from "./codex-queue";
+import { claimCodex } from "./codex-queue";
+import { projects } from "./dependency-review";
 import type { API } from "./github";
 import { ownRepo } from "./loop-api";
+import { LoopApps } from "./loop-apps";
 import { LoopEffects } from "./loop-effects";
 import { prepareReview } from "./primary-review";
 import { Queue } from "./queue";
@@ -10,66 +12,35 @@ import { fromGitHub } from "./review-patch";
 const base = "b".repeat(40);
 const head = "a".repeat(40);
 
-function makeStubClient(): {
-  calls: string[];
-  client: (repo: string, pr: number, sha: string) => API;
-} {
-  const calls: string[] = [];
-  const client = (repo: string, pr: number, sha: string): API => {
-    calls.push(`${repo}#${pr}@${sha}`);
-    return async () => ({});
-  };
-  return { calls, client };
-}
-
-test("codexPullClient allows ownRepo, enabled repos (including rename aliases), and imported Loop apps", () => {
+test("Codex projects include the worker, enabled aliases and live imports even on first setup", () => {
   const { db } = new Queue();
-  db.run("CREATE TABLE loop_imports(repo TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE)");
-  db.run("INSERT INTO loop_imports(repo, workspace) VALUES(?, ?)", ["bookmark-save", "ws-bm"]);
-  db.run("INSERT INTO loop_imports(repo, workspace) VALUES(?, ?)", ["fresh-loop-app", "ws-fresh"]);
-
-  const { calls, client } = makeStubClient();
-  const pull = codexPullClient(db, ["nihongo-renshuu", "video-downloader-plugin"], client);
-
-  pull(ownRepo, 1, head);
-  pull("nihongo-renshuu", 2, head);
-  pull("brave-video-downloader", 3, head);
-  pull("bookmark-save", 4, head);
-  pull("fresh-loop-app", 5, head);
-
-  expect(calls).toEqual([
-    `${ownRepo}#1@${head}`,
-    `nihongo-renshuu#2@${head}`,
-    `brave-video-downloader#3@${head}`,
-    `bookmark-save#4@${head}`,
-    `fresh-loop-app#5@${head}`,
-  ]);
-  expect(() => pull("unlisted-repo", 6, head)).toThrow("Unsupported project");
+  const enabled = ["nihongo-renshuu", "video-downloader-plugin"];
+  expect(projects(db, enabled)).toEqual(
+    new Set([ownRepo, "nihongo-renshuu", "brave-video-downloader"]),
+  );
+  new LoopApps(
+    db,
+    enabled,
+    () => "",
+    () => false,
+    "",
+  );
+  db.run("INSERT INTO loop_imports VALUES('bookmark-save','ws-bm')");
+  expect(projects(db, enabled).has("bookmark-save")).toBeTrue();
 });
 
-test("codexPullClient works when loop_imports table does not yet exist", () => {
-  const { db } = new Queue();
-  const { calls, client } = makeStubClient();
-  const pull = codexPullClient(db, ["spoty-stats"], client);
-
-  pull(ownRepo, 10, head);
-  pull("spoty-stats", 11, head);
-
-  expect(calls).toEqual([`${ownRepo}#10@${head}`, `spoty-stats#11@${head}`]);
-  expect(() => pull("fresh-loop-app", 12, head)).toThrow("Unsupported project");
-});
-
-test("claimCodex claims a queued review for a dynamically imported Loop app via codexPullClient", async () => {
+test("Codex rechecks imported apps before handing off a queued review", async () => {
   const repo = "fresh-loop-app";
   const { db } = new Queue();
   new LoopEffects(db);
-  db.run("CREATE TABLE loop_imports(repo TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE)");
-  db.run("INSERT INTO loop_imports(repo, workspace) VALUES(?, ?)", [repo, "ws-fresh"]);
-  db.run("CREATE TABLE review_controls(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)");
-  db.run("INSERT INTO review_controls VALUES(1, ?)", [
-    JSON.stringify({ limit: 6, caps: {}, paused: false, revision: 0 }),
-  ]);
-  db.run("CREATE TABLE pauses(scope TEXT NOT NULL, started INTEGER NOT NULL, ended INTEGER)");
+  new LoopApps(
+    db,
+    [],
+    () => "",
+    () => false,
+    "",
+  );
+  db.run("INSERT INTO loop_imports VALUES(?, ?)", [repo, "ws-fresh"]);
 
   const files = [
     {
@@ -134,11 +105,22 @@ test("claimCodex claims a queued review for a dynamically imported Loop app via 
     FRESH_LOOP_APP_LOOP_REVIEW_ROUTINE_ID: "trig_fresh",
     FRESH_LOOP_APP_LOOP_REVIEW_ROUTINE_TOKEN: "tok_fresh",
   };
-  const job = await claimCodex(
-    db,
-    env,
-    codexPullClient(db, [], () => api),
-  );
+  const removed = await claimCodex(db, env, () => async (path) => {
+    if (path === "branches/develop") db.run("DELETE FROM loop_imports WHERE repo=?", [repo]);
+    return api(path);
+  });
+  expect(removed).toBeNull();
+  expect(db.query("SELECT state FROM loop_effects").get()).toEqual({ state: "retry" });
+  let reads = 0;
+  expect(
+    await claimCodex(db, env, () => {
+      reads++;
+      return api;
+    }),
+  ).toBeNull();
+  expect(reads).toBe(0);
+  db.run("INSERT INTO loop_imports VALUES(?, ?)", [repo, "ws-fresh"]);
+  const job = await claimCodex(db, env, () => api);
   expect(job).not.toBeNull();
   expect(job?.id).toBe("a".repeat(64));
   expect(job?.purpose).toBe("review");

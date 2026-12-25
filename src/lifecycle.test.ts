@@ -104,6 +104,13 @@ test("Loops.stop drains in-flight polling and ignores subsequent wake calls", as
   const loops = new Loops(db, ["nihongo-renshuu"], api, () => false);
   loops.poll();
 
+  const manual = deferred();
+  let refreshes = 0;
+  loops.refreshGitHub = () => {
+    refreshes++;
+    return manual.promise;
+  };
+  loops.syncProjects(true);
   const stopping = loops.stop();
   loops.wake();
 
@@ -113,8 +120,13 @@ test("Loops.stop drains in-flight polling and ignores subsequent wake calls", as
     solutions: [],
     tasks: [],
   });
+  expect(await Promise.race([stopping, Bun.sleep(5).then(() => "waiting")])).toBe("waiting");
+  manual.resolve();
   await stopping;
+  loops.syncProjects(true);
+  await loops.tick();
   loops.wake();
+  expect(refreshes).toBe(1);
 
   expect(reads).toBe(1);
 });
@@ -145,5 +157,38 @@ test("Metrics.stop drains in-flight refresh and prevents further poll scheduling
   await Promise.all([stopping, polling]);
   await metrics.poll(["nihongo-renshuu"], () => false, request, 10);
 
+  await metrics.refresh(["nihongo-renshuu"], () => false, request);
   expect(fetches).toBe(1);
+});
+
+test("shutdown waits for a review registered by an already running task", async () => {
+  const lifecycle = new ServiceLifecycle();
+  const review = deferred();
+  const start = deferred();
+  lifecycle.track(
+    start.promise.then(() => {
+      lifecycle.track(review.promise);
+    }),
+  );
+  const shutdown = lifecycle.shutdown(500);
+  start.resolve();
+  expect(await Promise.race([shutdown, Bun.sleep(5).then(() => "waiting")])).toBe("waiting");
+  review.resolve();
+  expect(await shutdown).toBeTrue();
+});
+
+test("shutdown cancels an already scheduled next pass", async () => {
+  const lifecycle = new ServiceLifecycle();
+  let passes = 0;
+  const task = lifecycle.schedule({
+    name: "timer",
+    intervalMs: 5,
+    run: () => {
+      passes++;
+    },
+  });
+  await task.start();
+  expect(await lifecycle.shutdown()).toBeTrue();
+  await Bun.sleep(15);
+  expect(passes).toBe(1);
 });

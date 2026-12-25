@@ -725,6 +725,7 @@ export class Metrics {
     request: typeof fetch = fetch,
   ) {
     if (this.refreshing) return this.refreshing;
+    if (this.stopping) return Promise.resolve();
     this.refreshing = mapWithConcurrency(repos, repoSyncConcurrency, async (r) => {
       try {
         await this.sync(r, request, stopped);

@@ -61,6 +61,8 @@ if (cmd === "refresh-release") {
     })),
   );
 } else if (cmd === "serve") {
+  const lifecycle = new ServiceLifecycle();
+  worker.onBackground = (job) => lifecycle.track(job);
   const panel = new Dashboard(
     worker,
     releases,
@@ -115,7 +117,6 @@ if (cmd === "refresh-release") {
     worker.loopAdmission = (r, num, sha, base) => panel.loops!.allowsReview(r, num, sha, base);
     panel.loops.poll();
   }
-  const lifecycle = new ServiceLifecycle();
   const dependencies = new Dependencies(worker.q.db, enabled, undefined, undefined, process.env);
   const dependenciesTask = lifecycle.schedule({
     name: "dependencies",
@@ -193,6 +194,7 @@ if (cmd === "refresh-release") {
           console.warn("Cannot route Stitch PRs", r, e instanceof Error ? e.message : "unknown");
         }
         try {
+          if (lifecycle.isStopping) return;
           const closed = await maintainPulls(worker, r);
           if (closed.length) console.log("Retired superseded integrations", r, closed);
         } catch {
@@ -269,6 +271,7 @@ if (cmd === "refresh-release") {
             panel.advanceLoopPRs().catch(() => console.warn("Loop PR review unavailable")),
           );
           await releases.tick(releaseRepos);
+          if (lifecycle.isStopping) return delay;
           const current = releases.listActive();
           const releasePending = current.some(
             (x) =>
@@ -305,8 +308,9 @@ if (cmd === "refresh-release") {
   if (panel.loops) lifecycle.onShutdown(() => panel.loops!.stop());
   lifecycle.onShutdown(() => panel.metrics.stop());
   const handleSignal = (signal: NodeJS.Signals) => {
+    if (lifecycle.isStopping) return;
     console.log("Shutting down", signal);
-    void lifecycle.shutdown(15_000).then((drained) => {
+    void lifecycle.shutdown().then((drained) => {
       if (drained) {
         try {
           worker.q.db.close();
@@ -319,7 +323,7 @@ if (cmd === "refresh-release") {
       process.exit(drained ? 0 : 1);
     });
   };
-  process.once("SIGTERM", handleSignal);
-  process.once("SIGINT", handleSignal);
+  process.on("SIGTERM", handleSignal);
+  process.on("SIGINT", handleSignal);
   await mainTask.start();
 } else throw Error("Unknown command");

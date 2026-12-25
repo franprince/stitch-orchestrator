@@ -48,7 +48,7 @@ export class ServiceLifecycle {
     };
 
     const execute = async (): Promise<void> => {
-      if (this.stopping) return;
+      if (this.stopping || running) return;
       clearTimer();
       running = true;
       wakeRequested = false;
@@ -64,12 +64,11 @@ export class ServiceLifecycle {
             `Periodic task ${options.name} failed`,
             error instanceof Error ? error.message : "unknown",
           );
-        } finally {
-          running = false;
         }
       })();
       this.track(runPromise);
       await runPromise;
+      running = false;
       if (this.stopping) return;
       const delayMs = wakeRequested ? 0 : nextDelay;
       wakeRequested = false;
@@ -107,7 +106,11 @@ export class ServiceLifecycle {
     this.timers.clear();
 
     const hookPromises = this.hooks.map((hook) => Promise.resolve().then(() => hook()));
-    const drain = Promise.allSettled([...hookPromises, ...this.active]).then(() => true);
+    // An in-flight tick or HTTP request can register a review while draining.
+    const drain = Promise.allSettled(hookPromises).then(async () => {
+      while (this.active.size) await Promise.allSettled(this.active);
+      return true;
+    });
 
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<boolean>((resolve) => {
