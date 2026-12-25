@@ -60,8 +60,12 @@
 
 - [x] 32. Verify a blocked original retry does not monopolize unrelated work or lose its reservation.
 - [x] 33. Verify queued recovery admission, protected actions and project checks.
+- [x] 34. Reproduce an already replaced sibling, check supersession of the queued PR and recheck the full parent.
+- [x] 35. Reproduce #105, exercise new and legacy regression records and run repository checks.
+  - Local verification on top of #258 passed strict checks, typecheck, lint, formatting, 1,033 Bun tests and 55 PC CI tests. With the saved baseline from bookmark-save #105, replay identified tests/test_archive.py only on the repaired revision.
+  - Production verification requires a separate worker and dashboard rollout after merge.
 
 ## Read-only inspection and base-branch advice
 
-- [x] 34. Verify `baseBranch` preservation, base-branch PR matching, and neutral `readonly` (`Solo lectura`) advice in `src/loop-apps.test.ts` and `src/loops.test.ts`.
-- [x] 35. Verify read-only `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
+- [x] 36. Verify `baseBranch` preservation, base-branch PR matching, and neutral `readonly` (`Solo lectura`) advice in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 37. Verify read-only `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.

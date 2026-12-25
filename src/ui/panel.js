@@ -168,7 +168,7 @@ const stages = {
   recovering: [
     "Recuperación en cola",
     "blue",
-    "Loop puede renovar la aprobación del commit en cola. El worker revisará los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
+    "Loop puede renovar la aprobación de cada PR en cola por separado. El worker revisará los PRs aptos sobre el develop actual. Si avanzó la base, puede agrupar revisiones compatibles.",
   ],
   observing: ["En observación", "orange", "La recuperación está pausada hasta que retomes el PR."],
   discarded: ["Descartado", "muted", "El PR se cerró en GitHub sin integrarlo."],

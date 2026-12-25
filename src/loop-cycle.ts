@@ -22,7 +22,7 @@ import type { Batch } from "./worker";
 
 export type CycleConfig = ReviewConfig & {
   resume?: (batch: Batch, num: number, sha: string) => boolean;
-  currentHold?: (batch: Batch) => boolean;
+  currentHold?: (batch: Batch, queuedPR?: number) => boolean;
   google: Pick<
     StitchLoops,
     | "read"
@@ -298,11 +298,14 @@ export class LoopCycle {
           reservation.recovery?.some(
             (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
           ) &&
-          this.config.currentHold?.(reservation)
+          this.config.currentHold?.(reservation, row.num)
             ? reservation
             : undefined;
         const held = idle ?? queuedRecovery;
-        const eligible = () => current() && (!held || this.config.currentHold?.(held) === true);
+        const eligible = () =>
+          current() &&
+          (!held ||
+            this.config.currentHold?.(held, queuedRecovery ? row?.num : undefined) === true);
         // A queued CI reconstruction still needs current Loop admission.
         // The existing attempt retains exclusive control of writes.
         const retry =
