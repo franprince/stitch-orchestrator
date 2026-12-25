@@ -7361,15 +7361,51 @@ test("Gestionar apps renders unavailable app badges and recovers from stale cata
     return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
   };
 
+  type NodeLike = { className?: string; textContent?: string; children?: unknown[] };
+  const findNodes = (
+    node: unknown,
+    predicate: (el: NodeLike) => boolean,
+    found: NodeLike[] = [],
+  ): NodeLike[] => {
+    if (!node || typeof node !== "object") return found;
+    const el = node as NodeLike;
+    if (predicate(el)) found.push(el);
+    for (const child of el.children ?? []) findNodes(child, predicate, found);
+    return found;
+  };
+
   await get("loop-import").onclick();
   const initialText = allText(dialog());
   expect(initialText).toContain("No disponibles (3)");
-  expect(initialText).toContain("ambiguous-app");
-  expect(initialText).toContain("Más de un workspace coincide");
-  expect(initialText).toContain("paused-app");
-  expect(initialText).toContain("Proyecto en pausa");
-  expect(initialText).toContain("other-app");
-  expect(initialText).toContain("No disponible");
+  const readonlyRows = findNodes(
+    dialog(),
+    (el) =>
+      typeof el.className === "string" && el.className.split(" ").includes("loop-app-readonly"),
+  );
+  const badgeFor = (name: string) => {
+    const row = readonlyRows.find(
+      (r) =>
+        findNodes(
+          r,
+          (el) =>
+            typeof el.className === "string" &&
+            el.className.split(" ").includes("loop-app-name") &&
+            allText(el).trim() === name,
+        ).length > 0,
+    );
+    expect(row).toBeDefined();
+    const badges = findNodes(
+      row,
+      (el) =>
+        typeof el.className === "string" && el.className.split(" ").includes("loop-app-badge"),
+    );
+    expect(badges).toHaveLength(1);
+    return allText(badges[0]).trim();
+  };
+  expect(badgeFor(repo)).toBe("Configurada en el servidor");
+  expect(badgeFor("ambiguous-app")).toBe("Más de un workspace coincide");
+  expect(badgeFor("paused-app")).toBe("Proyecto en pausa");
+  expect(badgeFor("other-app")).toBe("No disponible");
 
   // First remove attempt returns 409 (stale catalog): dialog stays open with retry action.
   const removeBtn = dialog()
