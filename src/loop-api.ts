@@ -107,25 +107,47 @@ const masks = {
     "name,title,assessment,goals,insights,state,archived,updateTime,artifacts(pullRequest(url),completedMessage(summary),userVisibleFailureInfo(summary))",
   workspaces: "name,repositories(url,config(baseBranch))",
 };
+const isRecord = (v: unknown): v is Record<string, any> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+function parseEnvelope(raw: unknown): Record<string, any> {
+  if (!isRecord(raw)) throw new StitchContractError("invalid_response", "Invalid Stitch response");
+  return raw;
+}
+function parseJsonEnvelope(text: string): Record<string, any> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new StitchContractError("invalid_json", "Invalid Stitch JSON");
+  }
+  return parseEnvelope(parsed);
+}
 const hash = (...parts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 const valid = (s: unknown) => typeof s === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(s);
 // Task associations are short IDs in v2alpha. The other collections use names.
 function id(value: string, prefix: string): string {
   if (valid(value)) return value;
-  const short = value?.startsWith(prefix + "/") ? value.slice(prefix.length + 1) : "";
+  const short =
+    typeof value === "string" && value.startsWith(prefix + "/")
+      ? value.slice(prefix.length + 1)
+      : "";
   if (!valid(short)) throw new StitchContractError("invalid_reference", "Invalid Stitch reference");
   return short;
 }
-const refs = (values: string[] = [], prefix: string) => [
-  ...new Set(values.map((v) => id(v, prefix))),
-];
-function matches(repo: string, ws: any) {
-  const url = ws.repositories?.[0]?.url;
-  return (
-    ws.repositories?.length === 1 &&
-    (url === fullName(repo) || url === "https://github.com/" + fullName(repo))
-  );
+const refs = (values: string[] = [], prefix: string) => {
+  if (!Array.isArray(values)) {
+    throw new StitchContractError("invalid_reference", "Invalid Stitch reference");
+  }
+  return [...new Set(values.map((v) => id(v, prefix)))];
+};
+function matches(repo: string, ws: unknown) {
+  if (!isRecord(ws) || !Array.isArray(ws.repositories) || ws.repositories.length !== 1)
+    return false;
+  const first = ws.repositories[0];
+  if (!isRecord(first)) return false;
+  const url = first.url;
+  return url === fullName(repo) || url === "https://github.com/" + fullName(repo);
 }
 
 function taskOutcome(
@@ -286,26 +308,33 @@ export class StitchLoops implements LoopAPI {
     if (isGet && res.status === 304 && cached) {
       this.validators.delete(path);
       this.validators.set(path, cached);
-      return JSON.parse(cached.body);
+      return parseJsonEnvelope(cached.body);
     }
     if (res.status === 429) {
       throw new Refused("Stitch 429", 429, parseRetryAfterMs(res.headers.get("retry-after")));
     }
-    if (body && [400, 401, 403, 404, 422].includes(res.status)) {
+    if (body && res.status >= 400 && res.status < 500 && res.status !== 408) {
       throw new Refused("Stitch " + res.status, res.status);
     }
     if (!res.ok) throw Error("Stitch " + res.status);
     const etag = isGet ? res.headers.get("etag") : null;
     if (etag) {
       const text = await res.text();
+      const parsed = parseJsonEnvelope(text);
       this.rememberValidator(path, etag, text);
-      return JSON.parse(text);
+      return parsed;
     }
-    return res.json();
+    let parsed: unknown;
+    try {
+      parsed = await res.json();
+    } catch {
+      throw new StitchContractError("invalid_json", "Invalid Stitch JSON");
+    }
+    return parseEnvelope(parsed);
   }
 
   private async list(repo: string, base: string, key: keyof typeof masks, filter = "") {
-    const rows: any[] = [];
+    const rows: Record<string, any>[] = [];
     const query = new URLSearchParams({
       pageSize: "100",
       fields: "nextPageToken," + key + "(" + masks[key] + ")",
@@ -313,7 +342,17 @@ export class StitchLoops implements LoopAPI {
     if (filter) query.set("filter", filter);
     for (let n = 0; n < STITCH_MAX_PAGES; n++) {
       const page = await this.call(repo, base + key + "?" + query);
-      rows.push(...(page[key] ?? []));
+      const items = page[key];
+      if (
+        items !== undefined &&
+        (!Array.isArray(items) || items.some((entry) => !isRecord(entry)))
+      ) {
+        throw new StitchContractError("invalid_collection", "Invalid Stitch collection");
+      }
+      if (page.nextPageToken !== undefined && typeof page.nextPageToken !== "string") {
+        throw new StitchContractError("invalid_page_token", "Invalid Stitch page token");
+      }
+      rows.push(...(items ?? []));
       if (!page.nextPageToken) return rows;
       query.set("pageToken", page.nextPageToken);
     }
@@ -416,9 +455,12 @@ export class StitchLoops implements LoopAPI {
               base + "/assessments/" + aid + "?fields=name,title,insights",
             );
             extraAssessments.set(aid, a);
-            this.rememberAssessmentTitle(base + "/" + aid, a.title || "");
+            this.rememberAssessmentTitle(
+              base + "/" + aid,
+              typeof a.title === "string" ? a.title : "",
+            );
           } catch (err) {
-            if (this.stopped(repo)) throw err;
+            if (this.stopped(repo) || (err instanceof Refused && err.status === 429)) throw err;
           }
         },
         () => this.stopped(repo),
