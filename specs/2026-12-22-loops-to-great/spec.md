@@ -120,3 +120,8 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 38. An open source stranded by a superseded integration can rejoin planning after fresh Loop approval if the old integration is still owned, untouched, conflicting and has no successor for that source. Never close or edit the integration through this path.
 39. For projects with grouped integration, renew up to one compatible group of stale approvals on the same live base per poll. This refines criterion 29 for grouped projects. Keep one refresh for individual work and preserve active batch, pending session and quota limits.
 40. For a single live suggestion owner without a PR, allow a single progress request to the original task after a day without updates or after a failure with no available review. Keep capacity reserved for active tasks. No duplicate task, repeated message, implied completion, automatic cancellation or extra model spend.
+
+## Agent decisions for pending suggestions
+
+41. Give the selection agent the linked open PR and active work ahead of older history, even on goals with more than ten prior tasks. A shared goal alone calls for comparison. Keep duplicate, risk and freshness checks. Show the distinction between related work, queued selection, a live consultation and an approved start waiting for Stitch capacity.
+42. Keep subscription selection moving when Stitch task slots are occupied. Within a project, give untouched groups a turn before revisiting changed evidence. Keep one new selection per poll, project rotation, hourly limits and direct API spending controls. Recheck current evidence and available slots before starting any task.
