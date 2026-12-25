@@ -44,19 +44,33 @@ test("standalone UI uses only the worker session and matches the authenticated p
   const html = await response.text();
   const csp = response.headers.get("content-security-policy") ?? "";
   expect(csp).toContain("style-src 'self'");
-  expect(csp).toContain("script-src 'self'");
+  expect(csp).not.toContain("script-src 'self'");
   expect(csp).not.toContain("'unsafe-inline'");
   expect(html).toContain(
     `<link rel="stylesheet" href="${dashboardAssets.dashboardCss.queryPath}">`,
   );
-  expect(html).toContain(`<script src="${dashboardAssets.dashboardJs.queryPath}" defer></script>`);
+  const nonce = html.match(
+    new RegExp(
+      `<script src="${dashboardAssets.dashboardJs.queryPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" nonce="([a-f0-9]{64})" defer><\\/script>`,
+    ),
+  )?.[1];
+  expect(nonce).toBeDefined();
+  expect(csp).toContain("script-src 'nonce-" + nonce + "'");
   expect(html).toContain('name="csrf" value="' + token + '"');
-  const direct = await (await panel.handle(request())).text();
+  const directRes = await panel.handle(request());
+  const direct = await directRes.text();
+  expect(direct).not.toContain('nonce="' + nonce + '"');
+  const directNonce = direct.match(/nonce="([a-f0-9]{64})"/)?.[1];
+  expect(directNonce).toBeDefined();
+  expect(directRes.headers.get("content-security-policy")).toContain(
+    "script-src 'nonce-" + directNonce + "'",
+  );
   const normalize = (s: string) =>
     s
       .replace(dashboardAssets.dashboardCss.queryPath, dashboardAssets.dashboardCss.path)
-      .replace(dashboardAssets.dashboardJs.queryPath, dashboardAssets.dashboardJs.path);
-  expect(normalize(html) === direct).toBeTrue();
+      .replace(dashboardAssets.dashboardJs.queryPath, dashboardAssets.dashboardJs.path)
+      .replace(/nonce="[a-f0-9]+"/, 'nonce=""');
+  expect(normalize(html) === normalize(direct)).toBeTrue();
   const cssRes = await render(request(dashboardAssets.dashboardCss.queryPath));
   expect(cssRes.status).toBe(200);
   expect(cssRes.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");

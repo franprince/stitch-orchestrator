@@ -31,6 +31,37 @@ function createTestPanel() {
   return { panel, cookie: "__Host-stitch=" + sid, csrf };
 }
 
+function expectNonceCspAndExternalScript(
+  res: Response,
+  html: string,
+  expectedJsPath: string,
+  noncePattern = /^[a-f0-9]{64}$/,
+) {
+  const csp = res.headers.get("content-security-policy") ?? "";
+  expect(csp).toContain("default-src 'none'");
+  expect(csp).toContain("style-src 'self'");
+  expect(csp).not.toContain("script-src 'self'");
+  expect(csp).not.toContain("'unsafe-inline'");
+  expect(csp).not.toContain("'unsafe-eval'");
+
+  const cspNonceMatch = csp.match(/(?:^|;\s*)script-src\s+'nonce-([^']+)'(?:;|$)/);
+  expect(cspNonceMatch).not.toBeNull();
+  const cspNonce = cspNonceMatch![1];
+  expect(cspNonce).toMatch(noncePattern);
+
+  const scriptTags = [...html.matchAll(/<script\b([^>]*)>/gi)].map((m) => m[1]);
+  expect(scriptTags.length).toBe(2);
+  expect(scriptTags[0]).toContain('id="dashboard-data"');
+  expect(scriptTags[0]).toContain('type="application/json"');
+  expect(scriptTags[0]).not.toMatch(/\bnonce=/i);
+
+  const jsTagMatch = html.match(/<script src="([^"]+)" nonce="([^"]+)" defer><\/script>/);
+  expect(jsTagMatch).not.toBeNull();
+  expect(jsTagMatch![1]).toBe(expectedJsPath);
+  expect(jsTagMatch![2]).toBe(cspNonce);
+  return cspNonce;
+}
+
 test("dashboard HTML stays under 60 KB, links versioned assets, and enforces no-store and strict CSP over HTTP", async () => {
   const { panel, cookie } = createTestPanel();
   const server = Bun.serve({
@@ -50,30 +81,29 @@ test("dashboard HTML stays under 60 KB, links versioned assets, and enforces no-
     expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(res.headers.get("cache-control")).toBe("private, no-store");
 
-    const csp = res.headers.get("content-security-policy") ?? "";
-    expect(csp).toContain("default-src 'none'");
-    expect(csp).toContain("style-src 'self'");
-    expect(csp).toContain("script-src 'self'");
-    expect(csp).not.toContain("'unsafe-inline'");
-    expect(csp).not.toContain("'unsafe-eval'");
-
     const html = await res.text();
     expect(Buffer.byteLength(html, "utf8")).toBeLessThan(60 * 1024);
 
     // No inline <style>, no inline style="..." attributes, and no inline executable <script>.
     expect(html).not.toMatch(/<style\b/i);
     expect(html).not.toMatch(/\sstyle="/i);
-    const scriptTags = [...html.matchAll(/<script\b([^>]*)>/gi)].map((m) => m[1]);
-    expect(scriptTags.length).toBe(2);
-    expect(scriptTags[0]).toContain('id="dashboard-data"');
-    expect(scriptTags[0]).toContain('type="application/json"');
-    expect(scriptTags[1]).toContain(`src="${dashboardAssets.dashboardJs.path}"`);
+
+    const nonce1 = expectNonceCspAndExternalScript(res, html, dashboardAssets.dashboardJs.path);
+
+    // A subsequent response must rotate to a fresh per-response nonce matching both CSP and script tag.
+    const res2 = await fetch(new URL("/dashboard", server.url), {
+      headers: { cookie },
+    });
+    expect(res2.status).toBe(200);
+    const html2 = await res2.text();
+    const nonce2 = expectNonceCspAndExternalScript(res2, html2, dashboardAssets.dashboardJs.path);
+    expect(nonce2).not.toBe(nonce1);
 
     const cssMatch = html.match(
       /<link rel="stylesheet" href="(\/assets\/dashboard\.[a-f0-9]+\.css)">/,
     );
     const jsMatch = html.match(
-      /<script src="(\/assets\/dashboard\.[a-f0-9]+\.js)" defer><\/script>/,
+      /<script src="(\/assets\/dashboard\.[a-f0-9]+\.js)" nonce="[a-f0-9]{64}" defer><\/script>/,
     );
     expect(cssMatch?.[1]).toBe(dashboardAssets.dashboardCss.path);
     expect(jsMatch?.[1]).toBe(dashboardAssets.dashboardJs.path);
@@ -136,6 +166,20 @@ test("standalone stitch-ui server serves versioned assets with immutable cache h
     expect(pageRes.headers.get("x-stitch-ui")).toBe("standalone");
     const html = await pageRes.text();
     expect(Buffer.byteLength(html, "utf8")).toBeLessThan(60 * 1024);
+    const uiNonce1 = expectNonceCspAndExternalScript(
+      pageRes,
+      html,
+      dashboardAssets.dashboardJs.queryPath,
+    );
+
+    const pageRes2 = await fetch(new URL("/dashboard", uiServer.url), { headers: { cookie } });
+    expect(pageRes2.status).toBe(200);
+    const uiNonce2 = expectNonceCspAndExternalScript(
+      pageRes2,
+      await pageRes2.text(),
+      dashboardAssets.dashboardJs.queryPath,
+    );
+    expect(uiNonce2).not.toBe(uiNonce1);
 
     for (const [assetUrl, expectedType] of [
       [dashboardAssets.commonCss.queryPath, "text/css; charset=utf-8"],
@@ -160,14 +204,22 @@ test("standalone stitch-ui server serves versioned assets with immutable cache h
       expect(badRes.status).toBe(404);
     }
 
-    // Unauthenticated login gate page also links versioned common CSS via /dashboard?asset= with strict CSP and no inline styles.
+    // Unauthenticated login gate page also links versioned common CSS via /dashboard?asset= with strict nonce CSP and no inline styles.
     const loginRes = await fetch(new URL("/dashboard", uiServer.url));
     expect(loginRes.status).toBe(200);
     expect(loginRes.headers.get("cache-control")).toBe("private, no-store");
     const loginCsp = loginRes.headers.get("content-security-policy") ?? "";
     expect(loginCsp).toContain("style-src 'self'");
-    expect(loginCsp).toContain("script-src 'self'");
+    expect(loginCsp).not.toContain("script-src 'self'");
     expect(loginCsp).not.toContain("'unsafe-inline'");
+    const loginNonce1 = loginCsp.match(/(?:^|;\s*)script-src\s+'nonce-([a-f0-9]{64})'(?:;|$)/)?.[1];
+    expect(loginNonce1).toBeDefined();
+    const loginRes2 = await fetch(new URL("/dashboard", uiServer.url));
+    const loginNonce2 = (loginRes2.headers.get("content-security-policy") ?? "").match(
+      /(?:^|;\s*)script-src\s+'nonce-([a-f0-9]{64})'(?:;|$)/,
+    )?.[1];
+    expect(loginNonce2).toBeDefined();
+    expect(loginNonce2).not.toBe(loginNonce1);
     const loginHtml = await loginRes.text();
     expect(loginHtml).toContain(
       `<link rel="stylesheet" href="${dashboardAssets.commonCss.queryPath}">`,
@@ -262,7 +314,7 @@ test("standalone stitch-ui CSS and JS load with 200 under deploy/dokploy-ui.yml 
     expect(pageRes.headers.get("x-stitch-ui")).toBe("standalone");
     const html = await pageRes.text();
     const cssUrl = html.match(/<link rel="stylesheet" href="([^"]+)">/)?.[1];
-    const jsUrl = html.match(/<script src="([^"]+)" defer><\/script>/)?.[1];
+    const jsUrl = html.match(/<script src="([^"]+)" nonce="[a-f0-9]{64}" defer><\/script>/)?.[1];
     expect(cssUrl).toBeDefined();
     expect(jsUrl).toBeDefined();
 
@@ -336,5 +388,69 @@ test("editing any UI CSS or JS file rotates the versioned asset URL on rebuild/r
     expect(afterJsEdit.dashboardCss.path).toBe(afterCssEdit.dashboardCss.path);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preview server enforces per-response CSP script nonce matching the external script", async () => {
+  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+  const port = probe.port;
+  probe.stop(true);
+
+  const proc = Bun.spawn([process.execPath, "--no-env-file", "preview.ts"], {
+    cwd: join(import.meta.dir, ".."),
+    env: { ...process.env, PREVIEW_PORT: String(port) },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 10_000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      try {
+        const health = await fetch(`${baseUrl}/health`);
+        if (health.status === 200) {
+          ready = true;
+          break;
+        }
+      } catch {
+        // Wait for preview server to finish startup and bind port.
+      }
+      await Bun.sleep(50);
+    }
+    expect(ready).toBeTrue();
+
+    const uuidOrHex =
+      /^(?:[a-f0-9]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+    const res1 = await fetch(`${baseUrl}/dashboard`);
+    expect(res1.status).toBe(200);
+    const html1 = await res1.text();
+    const nonce1 = expectNonceCspAndExternalScript(
+      res1,
+      html1,
+      dashboardAssets.dashboardJs.path,
+      uuidOrHex,
+    );
+
+    const res2 = await fetch(`${baseUrl}/dashboard`);
+    expect(res2.status).toBe(200);
+    const html2 = await res2.text();
+    const nonce2 = expectNonceCspAndExternalScript(
+      res2,
+      html2,
+      dashboardAssets.dashboardJs.path,
+      uuidOrHex,
+    );
+    expect(nonce2).not.toBe(nonce1);
+
+    const signedOut = await fetch(`${baseUrl}/dashboard/signed-out`);
+    expect(signedOut.status).toBe(200);
+    const signedOutCsp = signedOut.headers.get("content-security-policy") ?? "";
+    expect(signedOutCsp).not.toContain("script-src 'self'");
+    expect(signedOutCsp).toMatch(/(?:^|;\s*)script-src\s+'nonce-[^']+'(?:;|$)/);
+  } finally {
+    proc.kill();
+    await proc.exited;
   }
 });

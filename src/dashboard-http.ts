@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { assetPolicy } from "./ui/frame";
 
 export const dashboardCookie = "__Host-stitch";
@@ -15,7 +16,11 @@ export function dashboardHeaders() {
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": `default-src 'none'; ${assetPolicy} connect-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
   });
-  return { headers, nonce: "" };
+  const nonce = randomBytes(32).toString("hex");
+  headers.set(
+    "Content-Security-Policy",
+    `default-src 'none'; ${assetPolicy} connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+  );
+  return { headers, nonce };
 }

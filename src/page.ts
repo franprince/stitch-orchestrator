@@ -325,7 +325,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
 
 export function dashboardPage(
   data: ReturnType<Dashboard["snapshot"]>,
-  _nonce = "",
+  nonce: string,
   preview = false,
   assets: { css: string; js: string } = {
     css: dashboardAssets.dashboardCss.path,
@@ -447,7 +447,7 @@ ${help}
   </form>
 </dialog>
 <script id="dashboard-data" type="application/json">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>
-<script src="${assets.js}" defer></script>`,
+<script src="${assets.js}" nonce="${nonce}" defer></script>`,
     assets.css,
   );
 }
