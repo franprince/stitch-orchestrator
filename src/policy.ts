@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { GITHUB_OWNER } from "./config";
+import { Refused, WrongProject } from "./loop-api";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
   postStitchContext,
@@ -20,6 +21,18 @@ function policy(repo: string) {
   ].join("\n");
 }
 
+export interface SyncPoliciesOptions {
+  db: Database;
+  repos: readonly string[];
+  configuredWorkspace: (repo: string) => string;
+  importedWorkspace: (repo: string) => string;
+  verifyImportedWritable: (repo: string, workspace: string) => Promise<boolean>;
+  token: string;
+  stopped: (repo: string) => boolean;
+  request?: typeof fetch;
+  now?: number;
+}
+
 // Queue the policy for explicit per-repository workspaces. Never resend an
 // ambiguous POST after a crash or timeout.
 export async function notifyPolicy(
@@ -28,15 +41,23 @@ export async function notifyPolicy(
   workspace: string,
   token: string,
   request: typeof fetch = fetch,
-  now = Date.now(),
+  now?: number,
+  verifyWritable?: () => Promise<boolean>,
 ) {
   if (!workspace || !token) return "pending";
-  if (stitchBackoffUntil(db, now) > 0) return "pending";
+  if (stitchBackoffUntil(db, now ?? Date.now()) > 0) return "pending";
   const root = stitchWorkspaceUrl(workspace);
   db.run(
     "CREATE TABLE IF NOT EXISTS policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
   );
   const key = [repo, workspace, 3];
+  const existing = db
+    .query<{ state: string }, [string, string, number]>(
+      "SELECT state FROM policies WHERE repo=? AND workspace=? AND version=?",
+    )
+    .get(...key);
+  if (existing) return existing.state;
+  if (verifyWritable && !(await verifyWritable())) return "pending";
   if (!db.run("INSERT OR IGNORE INTO policies VALUES(?,?,?,'sending')", key).changes)
     return (
       db
@@ -55,7 +76,7 @@ export async function notifyPolicy(
     now,
   );
   if (status === 429) {
-    recordStitchBackoff(db, now, retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+    recordStitchBackoff(db, now ?? Date.now(), retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
   }
   if (state === "retry")
     db.run("DELETE FROM policies WHERE repo=? AND workspace=? AND version=?", key);
@@ -65,4 +86,43 @@ export async function notifyPolicy(
       ...key,
     ]);
   return state;
+}
+
+export async function syncPolicies(options: SyncPoliciesOptions) {
+  const {
+    db,
+    repos,
+    configuredWorkspace,
+    importedWorkspace,
+    verifyImportedWritable,
+    token,
+    stopped,
+    request = fetch,
+    now,
+  } = options;
+  for (const r of repos) {
+    if (stitchBackoffUntil(db, now ?? Date.now()) > 0) break;
+    if (stopped(r)) continue;
+    const configured = configuredWorkspace(r);
+    const ws = configured || importedWorkspace(r);
+    if (!ws) continue;
+    try {
+      await notifyPolicy(
+        db,
+        r,
+        ws,
+        token,
+        request,
+        now,
+        configured ? undefined : () => verifyImportedWritable(r, ws),
+      );
+    } catch (err) {
+      if (err instanceof Refused && err.status === 429) {
+        recordStitchBackoff(db, now ?? Date.now(), err.retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS);
+        break;
+      }
+      if (err instanceof WrongProject) continue;
+      console.warn("Stitch policy", r, err instanceof Error ? err.message : "unknown");
+    }
+  }
 }

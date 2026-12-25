@@ -9,7 +9,7 @@ import { wireLoopCoordination } from "./loop-targets";
 import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
-import { notifyPolicy } from "./policy";
+import { notifyPolicy, syncPolicies } from "./policy";
 import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
@@ -244,17 +244,16 @@ if (cmd === "refresh-release") {
       const policyRepos = [...new Set([...enabled, ...(panel.loopApps?.repos ?? [])])].filter(
         (r) => r !== ownRepo,
       );
-      for (const r of policyRepos) {
-        if (lifecycle.isStopping) return;
-        if (stopped(r)) continue;
-        const ws = resolvedWorkspace(r);
-        if (!ws) continue;
-        try {
-          await notifyPolicy(worker.q.db, r, ws, token);
-        } catch (e) {
-          console.warn("Stitch policy", r, e instanceof Error ? e.message : "unknown");
-        }
-      }
+      await syncPolicies({
+        db: worker.q.db,
+        repos: policyRepos,
+        configuredWorkspace: workspace,
+        importedWorkspace: (r) => panel.loopApps?.workspaceFor(r) || "",
+        verifyImportedWritable: async (r, ws) =>
+          !!panel.loopApps && (await panel.loopApps.api.workspaceBranch(r, ws)) === "develop",
+        token,
+        stopped: (r) => lifecycle.isStopping || stopped(r),
+      });
       if (lifecycle.isStopping) return;
       await sweepFeedback(worker.q.db, enabled, resolvedWorkspace, token, {
         request: fetch,

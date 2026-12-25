@@ -65,7 +65,7 @@ export async function postStitchContext(
     data: string;
   },
   request: typeof fetch = fetch,
-  now = Date.now(),
+  now?: number,
 ): Promise<StitchContextResult> {
   const res = await request(root + "/contexts", {
     method: "POST",
@@ -78,9 +78,10 @@ export async function postStitchContext(
     }),
   });
   apiQuotas.observe("Stitch", res);
+  const responseNow = now ?? Date.now();
   const state = res.ok ? "sent" : [401, 403, 429].includes(res.status) ? "retry" : "unknown";
   const retryAfterMs =
-    res.status === 429 ? parseRetryAfterMs(res.headers.get("retry-after"), now) : undefined;
+    res.status === 429 ? parseRetryAfterMs(res.headers.get("retry-after"), responseNow) : undefined;
   return {
     state,
     status: res.status,
@@ -216,7 +217,7 @@ async function fetchWorkspaceTasks(
   pending: PendingBatch[],
   request: typeof fetch,
   stopped: (repo: string) => boolean,
-  now: number,
+  clock: () => number,
 ): Promise<{ truncated: boolean }> {
   const root = stitchWorkspaceUrl(workspace);
   const headers = stitchHeaders(token, { json: false });
@@ -252,10 +253,12 @@ async function fetchWorkspaceTasks(
     apiQuotas.observe("Stitch", res);
     if (!res.ok) {
       if (res.status === 429) {
+        const responseNow = clock();
         recordStitchBackoff(
           db,
-          now,
-          parseRetryAfterMs(res.headers.get("retry-after"), now) ?? DEFAULT_STITCH_BACKOFF_MS,
+          responseNow,
+          parseRetryAfterMs(res.headers.get("retry-after"), responseNow) ??
+            DEFAULT_STITCH_BACKOFF_MS,
         );
       }
       throw Error("Stitch tasks " + res.status);
@@ -286,7 +289,8 @@ async function deliverContext(
   token: string,
   request: typeof fetch,
   stopped: () => boolean,
-  now: number,
+  clock: () => number,
+  fixedNow: number | undefined,
   baseBackoffMs: number,
 ) {
   const b = pb.batch;
@@ -313,18 +317,19 @@ async function deliverContext(
       }),
     },
     request,
-    now,
+    fixedNow,
   );
   if (state === "retry") {
+    const responseNow = clock();
     const attempts = pb.attempts + 1;
     const retryMs =
       status === 429
         ? (retryAfterMs ?? DEFAULT_STITCH_BACKOFF_MS)
         : baseBackoffMs * 2 ** Math.min(attempts - 1, 6);
-    if (status === 429) recordStitchBackoff(db, now, retryMs);
+    if (status === 429) recordStitchBackoff(db, responseNow, retryMs);
     db.run("UPDATE feedback SET state='retry', attempts=?, next_retry=? WHERE id=?", [
       attempts,
-      now + retryMs,
+      responseNow + retryMs,
       b.id,
     ]);
   } else {
@@ -353,8 +358,9 @@ export async function sweepFeedback(
   if (!token || !enabled.length) return;
   const request = options.request ?? fetch;
   const stopped = options.stopped ?? (() => false);
-  const now = options.now ?? Date.now();
-  if (stitchBackoffUntil(db, now) > 0) return;
+  const fixedNow = options.now;
+  const clock = fixedNow !== undefined ? () => fixedNow : () => Date.now();
+  if (stitchBackoffUntil(db, clock()) > 0) return;
   const maxAttempts = options.maxAttempts ?? FEEDBACK_MAX_ATTEMPTS;
   const baseBackoffMs = options.baseBackoffMs ?? FEEDBACK_BASE_BACKOFF_MS;
 
@@ -371,7 +377,7 @@ export async function sweepFeedback(
          AND (f.id IS NULL OR (f.state = 'retry' AND f.next_retry <= ?))
        ORDER BY b.rowid DESC`,
     )
-    .all(...enabled, now);
+    .all(...enabled, clock());
 
   if (!rows.length) return;
 
@@ -396,11 +402,11 @@ export async function sweepFeedback(
   }
 
   for (const [ws, group] of byWorkspace) {
-    if (stitchBackoffUntil(db, now) > 0) break;
+    if (stitchBackoffUntil(db, clock()) > 0) break;
     let incomplete = false;
     let truncated = false;
     try {
-      ({ truncated } = await fetchWorkspaceTasks(db, ws, token, group, request, stopped, now));
+      ({ truncated } = await fetchWorkspaceTasks(db, ws, token, group, request, stopped, clock));
     } catch (e) {
       console.warn("Stitch feedback", ws, e instanceof Error ? e.message : "unknown");
       incomplete = true;
@@ -411,12 +417,22 @@ export async function sweepFeedback(
       const b = pb.batch;
       if (stopped(b.repo)) continue;
       if (!pb.tasks.size) {
-        recordUnmatched(db, b.id, now, maxAttempts, baseBackoffMs, pb.attempts);
+        recordUnmatched(db, b.id, clock(), maxAttempts, baseBackoffMs, pb.attempts);
         continue;
       }
-      if (stitchBackoffUntil(db, now) > 0) break;
+      if (stitchBackoffUntil(db, clock()) > 0) break;
       try {
-        await deliverContext(db, pb, ws, token, request, () => stopped(b.repo), now, baseBackoffMs);
+        await deliverContext(
+          db,
+          pb,
+          ws,
+          token,
+          request,
+          () => stopped(b.repo),
+          clock,
+          fixedNow,
+          baseBackoffMs,
+        );
       } catch (e) {
         console.warn("Stitch feedback", b.repo, b.pr, e instanceof Error ? e.message : "unknown");
       }
