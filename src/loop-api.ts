@@ -166,7 +166,7 @@ function taskOutcome(
 function goal(
   base: string,
   g: {
-    name: string;
+    name?: unknown;
     title?: string;
     objective?: string;
     health?: number;
@@ -175,6 +175,9 @@ function goal(
     updateTime?: string;
   },
 ): Goal {
+  if (typeof g.name !== "string") {
+    throw new StitchContractError("invalid_reference", "Invalid Stitch reference");
+  }
   if (g.health !== undefined && (!Number.isInteger(g.health) || g.health < -3 || g.health > 3))
     throw new StitchContractError("invalid_goal_health", "Invalid goal health");
   if (g.states !== undefined && !Array.isArray(g.states))
@@ -481,7 +484,9 @@ export class StitchLoops implements LoopAPI {
       if (!t.title && fallbackTitle) row.title = fallbackTitle;
       row.insights = [...new Set([...row.insights, ...refs(a?.insights, base + "/insights")])];
       for (const k of row.insights) taken.add(k);
-      const active = row.insights.map((k) => issues.get(k)).filter((i) => i?.state === "ACTIVE");
+      const active = row.insights
+        .map((k) => issues.get(k))
+        .filter((i): i is Record<string, any> => i?.state === "ACTIVE");
       if (active.length) {
         row.problem = active
           .map((i) => i.title)
