@@ -582,22 +582,27 @@ function createLoopPanel() {
     );
     showDetail("Gestionar apps de Loops", content);
     const current = () => content.isConnected && $("detail").open;
+    const selected = new Set();
+    let available = [];
     const setListDisabled = (disabled) => {
       for (const control of list.querySelectorAll("input")) control.disabled = disabled;
       for (const control of list.querySelectorAll("button")) control.disabled = disabled;
     };
     const failed = (message, { unlockList = false, focusTarget = retry } = {}) => {
       feedback.textContent = message;
-      submit.hidden = true;
+      const showSubmit = unlockList && available.length > 0;
+      submit.hidden = !showSubmit;
+      submit.disabled = !showSubmit || !selected.size || selected.size > 50;
       retry.hidden = false;
       retry.disabled = false;
+      retry.className = showSubmit ? "btn" : "btn primary";
       cancel.disabled = false;
       cancel.textContent = "Cerrar";
       if (unlockList) setListDisabled(false);
       if (current()) focusTarget?.focus?.();
     };
     const lockControls = () => {
-      submit.disabled = cancel.disabled = true;
+      submit.disabled = retry.disabled = cancel.disabled = true;
       setListDisabled(true);
     };
     let apps;
@@ -617,13 +622,12 @@ function createLoopPanel() {
       return failed("No se pudieron consultar las apps de Stitch.");
     }
     if (!current()) return;
-    const selected = new Set();
     const unavailable = {
       ambiguous: "Más de un workspace coincide",
       paused: "Proyecto en pausa",
     };
     const imported = apps.filter((a) => a.status === "added");
-    const available = apps.filter((a) => a.status === "available" && a.key);
+    available = apps.filter((a) => a.status === "available" && a.key);
     const configured = apps.filter((a) => a.status === "configured");
     const other = apps.filter(
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",

@@ -7580,12 +7580,37 @@ test("Gestionar apps collapses confirming row, unlocks controls, focuses Quitar,
   expect(row.classList.contains("is-confirming")).toBeFalse();
   expect(removeBtn.hidden).toBeFalse();
   expect(removeBtn.disabled).toBeFalse();
-  expect(dialog().querySelectorAll("input")[0]?.disabled).toBeFalse();
+  const availableCheckbox = dialog().querySelectorAll("input")[0];
+  expect(availableCheckbox?.disabled).toBeFalse();
+  const importBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim().startsWith("Importar"));
+  const retryBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+  expect(importBtn).toBeDefined();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeTrue();
+  expect(retryBtn?.hidden).toBeFalse();
+  expect(retryBtn?.disabled).toBeFalse();
+  expect(retryBtn?.className).toBe("btn");
   expect(allText(dialog())).not.toContain("Quitando…");
   expect(allText(dialog())).toContain(
     "No se pudo quitar la app. Consultá el catálogo antes de reintentar.",
   );
   expect(h.document.activeElement).toBe(removeBtn);
+
+  // Marking an available app enables the visible Importar button (and unchecking disables it again).
+  availableCheckbox.checked = true;
+  availableCheckbox.onchange();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeFalse();
+  expect(importBtn.textContent).toBe("Importar (1)");
+  availableCheckbox.checked = false;
+  availableCheckbox.onchange();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeTrue();
+  expect(importBtn.textContent).toBe("Importar");
 
   // Retrying removal directly from Quitar succeeds without reloading the page.
   removeBtn.onclick();
@@ -7598,6 +7623,72 @@ test("Gestionar apps collapses confirming row, unlocks controls, focuses Quitar,
   expect(attempts).toBe(2);
   expect(get("detail").open).toBeFalse();
   expect(allText(get("loop-groups"))).not.toContain(importedRepo);
+
+  // Marking an available app after a removal network error also allows submitting Importar directly.
+  let importedBody = "";
+  const hImport = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          const body = String(options.body ?? "");
+          if (body.includes("action=remove")) throw new TypeError("network failure");
+          importedBody = body;
+          return Response.json({ result: "added", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            { repo: importedRepo, branch: "develop", status: "added" },
+            { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await hImport.api.refresh();
+  const getImport = (id: string) => hImport.elements.get(id);
+  const importDialog = () => getImport("detail-content");
+  await getImport("loop-import").onclick();
+  const removeBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  removeBtn2.onclick();
+  const confirmBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  await confirmBtn2.onclick();
+  const checkbox2 = importDialog().querySelectorAll("input")[0];
+  const importBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim().startsWith("Importar"));
+  checkbox2.checked = true;
+  checkbox2.onchange();
+  expect(importBtn2.hidden).toBeFalse();
+  expect(importBtn2.disabled).toBeFalse();
+  await importBtn2.onclick();
+  expect(importedBody).toContain("confirm=import%3A1");
+  expect(importedBody).toContain("pick=k-second");
+  expect(getImport("detail").open).toBeFalse();
 });
 
 test("Gestionar apps shows import impact warning only when available apps exist", async () => {
