@@ -23,7 +23,10 @@ export function projects(db: Database, enabled: string[]) {
         .all()
         .map((x) => x.repo)
     : [];
-  return new Set([ownRepo, ...[...enabled, ...imports].filter(Boolean).map(projectName)]);
+  return new Set([
+    ownRepo,
+    ...[...enabled, ...imports].filter((r) => r && r !== ownRepo).map(projectName),
+  ]);
 }
 export function active(controls: ReviewControls, repo: string) {
   const settings = controls.read();
