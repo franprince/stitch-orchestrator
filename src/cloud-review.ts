@@ -158,11 +158,14 @@ async function prefetchJob(ctx: Context, b: CloudBatch, job: Job): Promise<Prefe
     }
     if (job.reviewer === "astra") {
       astraKey(b.repo, ctx.env);
-      const [source, feedback] = await Promise.all([
-        fromGitHub(ctx.api, b.repo, b.base_sha, item),
-        githubFeedback(ctx.api, item),
-      ]);
-      return { source, feedback };
+      if (b.astra) {
+        const [source, feedback] = await Promise.all([
+          fromGitHub(ctx.api, b.repo, b.base_sha, item),
+          githubFeedback(ctx.api, item),
+        ]);
+        return { source, feedback };
+      }
+      return { source: await fromGitHub(ctx.api, b.repo, b.base_sha, item) };
     }
     if (job.task) {
       const reply = await routineResult(ctx.api, b, job, job.task);
@@ -188,6 +191,7 @@ async function advanceJob(
   sendJob: SendFn,
 ) {
   const item = b.items.find((i) => i.pr === job.pr && i.head_sha === job.head_sha)!;
+  let freshAstra = false;
   if (!job.primary) {
     if (job.reviewer === "codex") {
       job.feedback = pre?.feedback ?? (await githubFeedback(ctx.api, item));
@@ -233,6 +237,7 @@ async function advanceJob(
           }
         });
         if (!job.primary) return;
+        freshAstra = true;
       }
     } else {
       if (!job.task) {
@@ -255,7 +260,8 @@ async function advanceJob(
   // An existing Codex finding still counts for any primary reviewer.
   // Preserve the primary result while a concurrent GitHub review is running.
   if (job.reviewer !== "codex" && !job.validating) {
-    job.feedback = pre?.feedback ?? (await githubFeedback(ctx.api, item));
+    job.feedback =
+      !freshAstra && pre?.feedback ? pre.feedback : await githubFeedback(ctx.api, item);
     if (job.feedback.verdict === "pending") return;
   }
   if (job.feedback.requested || (job.feedback.path && !item.paths.includes(job.feedback.path)))

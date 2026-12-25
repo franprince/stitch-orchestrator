@@ -945,6 +945,70 @@ test("a changes request during the Astra call prevents integration", async () =>
   expect(s.current().state).toBe("hold");
 });
 
+test("a Codex review starting during a fresh Astra call waits instead of holding the batch", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  const request = s.worker.request;
+  s.worker.request = Object.assign(
+    async (...args: Parameters<typeof fetch>) => {
+      const response = await request(...args);
+      if (String(args[0]).includes("api.openai.com")) {
+        s.issues.push(summary(code, { status: "running" }));
+      }
+      return response;
+    },
+    { preconnect: fetch.preconnect },
+  );
+  await s.start();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.current().cloud?.jobs[0].primary?.verdict).toBe("ok");
+  expect(s.current().primaryReviews).toHaveLength(0);
+  expect(s.calls).toHaveLength(0);
+
+  await s.poll();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.current().primaryReviews).toHaveLength(0);
+  expect(s.calls).toHaveLength(0);
+
+  s.issues[0] = summary(code);
+  await s.poll();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.calls.map((call) => call.mode)).toEqual(["batch"]);
+});
+
+test("a Codex finding posted during a fresh Astra call requests Opus validation instead of holding the batch", async () => {
+  const s = sandbox();
+  s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
+  selectModels(s, { standard: "astra", metered: "yes" });
+  const request = s.worker.request;
+  s.worker.request = Object.assign(
+    async (...args: Parameters<typeof fetch>) => {
+      const response = await request(...args);
+      if (String(args[0]).includes("api.openai.com")) {
+        s.submit("COMMENTED", code);
+      }
+      return response;
+    },
+    { preconnect: fetch.preconnect },
+  );
+  await s.start();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.calls).toHaveLength(1);
+  expect(s.calls[0].mode).toBe("opus-validation");
+  expect(s.calls[0].codex_comments).toHaveLength(1);
+
+  s.answer("dismiss");
+  await s.poll();
+  expect(s.astra.requests).toHaveLength(1);
+  expect(s.current().state).toBe("awaiting");
+  expect(s.calls.map((call) => call.mode)).toEqual(["opus-validation", "batch"]);
+});
+
 test("a clean Astra response enters ordinary integration without a second review", async () => {
   const s = sandbox();
   s.env.NIHONGO_RENSHUU_ASTRA_API_KEY = "private-astra";
