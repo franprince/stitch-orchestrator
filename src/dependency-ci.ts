@@ -18,7 +18,6 @@ import {
   fetchRunJobs,
   nativeRequest,
   nativeResult,
-  needsNativeDefinition,
   pushOnly,
 } from "./native-ci";
 import { orchestratorJobs } from "./orchestrator-ci";
@@ -122,14 +121,12 @@ export async function dependencyCI(
       catalog.total_count !== catalog.workflows.length
     )
       return blocked;
-    let matched = false;
     const missingFlows: string[] = [];
     for (const flow of catalog.workflows) {
-      if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") return blocked;
-      if (latest.has(flow.path)) matched = true;
-      else if (flow.path !== "dynamic/dependabot/dependabot-updates") missingFlows.push(flow.path);
+      if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") break;
+      if (!latest.has(flow.path) && flow.path !== "dynamic/dependabot/dependabot-updates")
+        missingFlows.push(flow.path);
     }
-    if (!matched) return blocked;
     const unrelatedResults = await mapWithConcurrency(missingFlows, ciReadConcurrency, (flowPath) =>
       Promise.resolve()
         .then(() => memo.limit(() => unrelatedWorkflow(api, flowPath, base)))
@@ -138,10 +135,18 @@ export async function dependencyCI(
           (error) => ({ ok: false as const, error }),
         ),
     );
-    for (const settled of unrelatedResults) {
-      if (!settled.ok) throw settled.error;
-      if (!settled.value) return blocked;
+    let matched = false;
+    let missingIdx = 0;
+    for (const flow of catalog.workflows) {
+      if (custom && latest.has(flow.path) && flow.state && flow.state !== "active") return blocked;
+      if (latest.has(flow.path)) matched = true;
+      else if (flow.path !== "dynamic/dependabot/dependabot-updates") {
+        const settled = unrelatedResults[missingIdx++];
+        if (!settled.ok) throw settled.error;
+        if (!settled.value) return blocked;
+      }
     }
+    if (!matched) return blocked;
     if (managed) {
       if (
         !catalog.workflows.some(
@@ -202,22 +207,29 @@ export async function dependencyCI(
     for (let i = 0; i < fetchRuns.length; i++) {
       const settled = jobResults[i];
       if (!settled.ok) break;
-      const { run: r, store } = fetchRuns[i];
+      const { run: r } = fetchRuns[i];
       const result = settled.value;
-      if (store && r.conclusion === "failure" && result) {
-        const pc = await unstarted(api, repo, head, r, required.get(r.path), result);
-        if (pc) break;
-      }
       if (
         !Array.isArray(result?.jobs) ||
         !result.total_count ||
         result.total_count !== result.jobs.length
       )
         break;
-      const nativeCheck = needsNativeDefinition(r, result.jobs, previous);
-      if (nativeCheck === "reject") break;
+      const saved = previous?.custom?.find((f) => f.workflow === r.path);
+      const hasPC = result.jobs.some((j: any) =>
+        j?.labels?.some((v: string) => v.startsWith("stitch-pc-")),
+      );
+      if (!hasPC && saved) break;
       if (
-        nativeCheck === "yes" ||
+        hasPC &&
+        (r.run_attempt !== 1 ||
+          r.actor?.login !== "franprince" ||
+          r.head_repository?.private !== true ||
+          (saved && saved.run >= r.id))
+      )
+        break;
+      if (
+        hasPC ||
         (repo !== ownRepo &&
           result.jobs.some(
             (j: any) =>

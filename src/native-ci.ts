@@ -162,6 +162,14 @@ export async function pushOnly(
   return (await definition(api, x, workflow, memo))?.ignored.has(job) === true;
 }
 
+function hasBillingRefusal(result: any) {
+  return (
+    Array.isArray(result?.jobs) &&
+    result.total_count === result.jobs.length &&
+    result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
+  );
+}
+
 // A label triggers all eligible workflows. Keep their original attempts together
 // across polls, including while one runner finishes before the others start.
 export async function nativeRequest(
@@ -241,14 +249,7 @@ export async function nativeRequest(
   );
   let defCount = 0;
   for (const settled of jobResults) {
-    if (!settled.ok) break;
-    const result = settled.value;
-    if (
-      !Array.isArray(result?.jobs) ||
-      result.total_count !== result.jobs.length ||
-      !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
-    )
-      break;
+    if (!settled.ok || !hasBillingRefusal(settled.value)) break;
     defCount++;
   }
   const specResults = await mapWithConcurrency(runs.slice(0, defCount), ciReadConcurrency, (run) =>
@@ -265,12 +266,7 @@ export async function nativeRequest(
     const settledJob = jobResults[i];
     if (!settledJob.ok) throw settledJob.error;
     const result = settledJob.value;
-    if (
-      !Array.isArray(result?.jobs) ||
-      result.total_count !== result.jobs.length ||
-      !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
-    )
-      return;
+    if (!hasBillingRefusal(result)) return;
     const settledSpec = specResults[i];
     if (!settledSpec.ok) throw settledSpec.error;
     const spec = settledSpec.value;
@@ -317,24 +313,6 @@ export async function nativeRequest(
   return { run, attempt, checkIds, custom };
 }
 
-export function needsNativeDefinition(
-  run: any,
-  jobs: any[],
-  prior?: PCRequest,
-): "yes" | "no" | "reject" {
-  const saved = prior?.custom?.find((f) => f.workflow === run.path);
-  if (!jobs.some((j) => j?.labels?.some((v: string) => v.startsWith("stitch-pc-"))))
-    return saved ? "reject" : "no";
-  if (
-    run.run_attempt !== 1 ||
-    run.actor?.login !== "franprince" ||
-    run.head_repository?.private !== true ||
-    (saved && saved.run >= run.id)
-  )
-    return "reject";
-  return "yes";
-}
-
 export async function nativeResult(
   api: API,
   x: Dependency,
@@ -343,11 +321,16 @@ export async function nativeResult(
   prior?: PCRequest,
   memo?: NativeCIMemo,
 ) {
-  const check = needsNativeDefinition(run, jobs, prior);
-  if (check === "no") return true;
-  if (check === "reject") return false;
   const label = "stitch-pc-" + run.id;
   const saved = prior?.custom?.find((f) => f.workflow === run.path);
+  if (!jobs.some((j) => j?.labels?.some((v: string) => v.startsWith("stitch-pc-")))) return !saved;
+  if (
+    run.run_attempt !== 1 ||
+    run.actor?.login !== "franprince" ||
+    run.head_repository?.private !== true ||
+    (saved && saved.run >= run.id)
+  )
+    return false;
   const spec = await definition(api, x, run.path, memo);
   if (!spec?.routed) return false;
   const actual = jobs.filter((j) => !(j.conclusion === "skipped" && spec.ignored.has(j.name)));

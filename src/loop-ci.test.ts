@@ -976,6 +976,65 @@ jobs:
   expect(retriedSpec?.routed).toBe(true);
   expect(defCalls).toBe(4);
 
+  // 3d. Catalog evaluation in dependencyCI must preserve exact original error precedence:
+  //     an earlier missing workflow read failure must throw even if a later catalog workflow
+  //     is inactive or no catalog workflow matches latest, while an earlier inactive workflow
+  //     must short-circuit to "blocked" without propagating a later missing workflow's error.
+  const catalogPrecedenceApi = (workflowsList: Array<{ path: string; state: string }>) => {
+    const calls: string[] = [];
+    const api = async (path: string) => {
+      calls.push(path);
+      if (path === "actions/workflows?per_page=100")
+        return { total_count: workflowsList.length, workflows: workflowsList };
+      if (path.startsWith("actions/runs?"))
+        return {
+          total_count: 1,
+          workflow_runs: [
+            {
+              id: 270,
+              run_attempt: 1,
+              path: ".github/workflows/ci-0.yml",
+              event: "pull_request",
+              head_sha: sha,
+              head_branch: branch,
+              head_repository: { full_name: ownerRepo, private: true },
+              actor: { login: "franprince" },
+              status: "completed",
+              conclusion: "success",
+              pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
+            },
+          ],
+        };
+      if (path.startsWith("contents/.github/workflows/missing.yml?ref="))
+        throw Error("missing catalog workflow read failed");
+      throw Error(`Unexpected path: ${path}`);
+    };
+    return { api, calls };
+  };
+  await expect(
+    dependencyCI(
+      catalogPrecedenceApi([
+        { path: ".github/workflows/missing.yml", state: "active" },
+        { path: ".github/workflows/ci-0.yml", state: "disabled_manually" },
+      ]).api,
+      { repo, pr, head: sha, base, branch },
+    ),
+  ).rejects.toThrow("missing catalog workflow read failed");
+  await expect(
+    dependencyCI(
+      catalogPrecedenceApi([{ path: ".github/workflows/missing.yml", state: "active" }]).api,
+      { repo, pr, head: sha, base, branch },
+    ),
+  ).rejects.toThrow("missing catalog workflow read failed");
+  const inactiveFirst = catalogPrecedenceApi([
+    { path: ".github/workflows/ci-0.yml", state: "disabled_manually" },
+    { path: ".github/workflows/missing.yml", state: "active" },
+  ]);
+  expect(await dependencyCI(inactiveFirst.api, { repo, pr, head: sha, base, branch })).toEqual({
+    state: "blocked",
+  });
+  expect(inactiveFirst.calls.some((p) => p.includes("missing.yml"))).toBe(false);
+
   // 4. trustedCI fetches base and head in parallel (1 wave) while preserving error precedence.
   const managedFile = await Bun.file(
     new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url),
