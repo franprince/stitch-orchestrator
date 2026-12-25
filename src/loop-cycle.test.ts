@@ -1488,6 +1488,32 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
+test("queued recovery renews only exact Loop admission on current develop without taking over writes", async () => {
+  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+    const s = reviewFixture(verdict);
+    s.cycle.batches = [repo];
+    const b = reviewBatch("recovering");
+    b.base_sha = "f".repeat(40);
+    b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
+    s.history.push(b);
+    s.cycle.currentHold = (batch) => batch.id === b.id;
+    await s.loops.tick();
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
+    expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.state).toBe("open");
+    expect(s.events).toHaveLength(1);
+    expect(b.recovery[0].status).toBe("queued");
+    s.pr.head.sha = "c".repeat(40);
+    s.sync();
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+  }
+});
+
 test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
   for (const verdict of ["repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
@@ -1698,6 +1724,32 @@ test("a delayed base refresh across polls and restarts leaves slots for new work
   s.db.run("UPDATE loop_effects SET created=created-310000 WHERE kind='routine-review'");
   await s.boot().tick();
   expect(s.fired).toHaveLength(6);
+});
+
+test("a direct retry without admission leaves a base refresh available for another PR", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "other",
+    state: "FAILED",
+    pr: 9,
+    insights: [],
+  });
+  s.history.push({
+    ...reviewBatch("retryQueued"),
+    pr: 9,
+    head,
+    direct: { branch: "stitch/other", tree: head, result: head },
+    items: [{ pr: 9, head_sha: head, paths: ["other.ts"] }],
+  });
+  s.pr.base.sha = "d".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
 });
 
 test("an active batch postpones base-only refreshes but not material findings", async () => {
