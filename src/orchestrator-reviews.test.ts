@@ -863,3 +863,49 @@ test("no microtask turn separates the final authorization check from the SQLite 
   ).toEqual({ result: "sent", commentId: 45 });
   expect(sendRevokedBeforeReserve).toBe(false);
 });
+
+test("concurrent merge requests under an active rate-limit lockout both return rate_limited with the same retryAt", async () => {
+  const previousToken = process.env.GITHUB_TOKEN;
+  try {
+    process.env.GITHUB_TOKEN = "orch-rate-limit-concurrent-merge-" + Date.now();
+    const resetSec = Math.floor(Date.now() / 1000) + 600;
+    const limitedApi = orchestratorReviewAPI(
+      1,
+      (async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+        })) as unknown as typeof fetch,
+    );
+    await limitedApi("pulls/1").catch(() => {});
+    const expectedRetryAt = githubRetryAt();
+    expect(expectedRetryAt).toBeGreaterThan(Date.now());
+
+    const q = new Queue();
+    let clientCalls = 0;
+    let mergeCalls = 0;
+    const reviews = new OrchestratorReviews(q.db, new ReviewControls(q.db));
+    reviews.client = () => async () => {
+      clientCalls++;
+      return pr;
+    };
+    reviews.mergePull = async () => {
+      mergeCalls++;
+      return { merged: true, sha: other };
+    };
+
+    const [first, second] = await Promise.all([
+      reviews.merge(num, sha, () => true),
+      reviews.merge(num, sha, () => true),
+    ]);
+    expect(first).toEqual({ result: "rate_limited", retryAt: expectedRetryAt });
+    expect(second).toEqual({ result: "rate_limited", retryAt: expectedRetryAt });
+    expect(second).toEqual(first);
+    expect(clientCalls).toBe(0);
+    expect(mergeCalls).toBe(0);
+    expect(q.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
+  }
+});

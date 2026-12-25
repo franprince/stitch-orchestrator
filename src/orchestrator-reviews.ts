@@ -240,6 +240,8 @@ export class OrchestratorReviews {
 
   async merge(num: number, sha: string, authorized: () => boolean, automatic?: AutomaticMerge) {
     if (this.merging.has(num) || this.paused() || !authorized()) return { result: "stale" };
+    const limited = githubRetryAt();
+    if (limited) return { result: "rate_limited", retryAt: limited };
     this.merging.add(num);
     let reserved = false;
     try {
