@@ -1,13 +1,13 @@
 // Read-only command invoked over the owner's existing SSH connection.
 // Never send patches, tokens or routine details to the runner host.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { checks, workflows } from "./ci";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
 import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
-import { builtins, fullName } from "./queue";
+import { builtins, fullName, openDatabase } from "./queue";
 import { type Release, releaseBranch, validSha } from "./release-recovery";
 import type { Batch } from "./worker";
 
@@ -197,25 +197,31 @@ export function productionRequest(db: Database, enabled: string[], publish: stri
 }
 
 if (import.meta.main) {
-  const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", { readonly: true });
-  const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
-  const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
-  const releases = (process.env.RELEASE_REPOS ?? "").split(",");
-  console.log(
-    JSON.stringify(
-      process.argv[2] === "managed"
-        ? {
-            loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-            projects: managedProjects(db, enabled).map(fullName),
-            production: productionRequest(db, enabled, releases),
-            fallback: activeProjects(db, enabled).map(fullName),
-          }
-        : requests(
-            db,
-            enabled.filter((r) => active.includes(r)),
-            enabled.filter((r) => releases.includes(r)),
-            enabled,
-          ),
-    ),
-  );
+  const db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
+    readonly: true,
+  });
+  try {
+    const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
+    const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
+    const releases = (process.env.RELEASE_REPOS ?? "").split(",");
+    console.log(
+      JSON.stringify(
+        process.argv[2] === "managed"
+          ? {
+              loopChecks: pendingChecks(db, managedProjects(db, enabled)),
+              projects: managedProjects(db, enabled).map(fullName),
+              production: productionRequest(db, enabled, releases),
+              fallback: activeProjects(db, enabled).map(fullName),
+            }
+          : requests(
+              db,
+              enabled.filter((r) => active.includes(r)),
+              enabled.filter((r) => releases.includes(r)),
+              enabled,
+            ),
+      ),
+    );
+  } finally {
+    db.close();
+  }
 }
