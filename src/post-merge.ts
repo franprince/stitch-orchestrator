@@ -1,3 +1,4 @@
+import { attemptJobsPath } from "./ci-config";
 import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
 import { fullName } from "./queue";
 import { digest, validSha } from "./release-recovery";
@@ -88,9 +89,7 @@ function summarize(job: ActionsJob): Job {
 
 type Evidence = { run: Run; workflow: Workflow; refused: number[] };
 async function inspect(api: API, run: Run): Promise<Evidence> {
-  const result = await api(
-    "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-  );
+  const result = await api(attemptJobsPath(run.id, run.run_attempt));
   const rows: ActionsJob[] = result.jobs;
   requireEvidence(Array.isArray(rows) && rows.length === result.total_count);
   const refused: number[] = [];

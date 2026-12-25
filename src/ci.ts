@@ -1,5 +1,12 @@
 import type { Item } from "./candidate";
-import { checks, matchesRunPR, workflows } from "./ci-config";
+import {
+  attemptJobsPath,
+  checks,
+  matchesRunPR,
+  prRunsPath,
+  runJobsPath,
+  workflows,
+} from "./ci-config";
 
 export { matchesRunPR } from "./ci-config";
 
@@ -49,16 +56,13 @@ export function batchCIReads(api: API): API {
   };
 }
 
-const attemptJobs = (id: number, attempt: number) =>
-  "actions/runs/" + id + "/attempts/" + attempt + "/jobs?per_page=100";
-
 export async function missingJobs(
   api: API,
   runId: number,
   sha: string | undefined,
   expected: readonly string[],
 ) {
-  const response = await api("actions/runs/" + runId + "/jobs?per_page=100");
+  const response = await api(runJobsPath(runId));
   const jobs = Array.isArray(response?.jobs) ? response.jobs : [];
   const missing: string[] = [];
   for (const name of expected) {
@@ -76,7 +80,7 @@ export async function failingJobs(
 ): Promise<string[]> {
   if (!runId) return [];
   try {
-    const jobs = await api("actions/runs/" + runId + "/jobs?per_page=100");
+    const jobs = await api(runJobsPath(runId));
     return (Array.isArray(jobs?.jobs) ? jobs.jobs : [])
       .filter((j: any) => conclusions.includes(j.conclusion))
       .map((j: any) => j.name)
@@ -115,7 +119,7 @@ export async function interruptedAttempt(api: API, run: any) {
     run.run_attempt < 1
   )
     return false;
-  const result = await api(attemptJobs(run.id, run.run_attempt));
+  const result = await api(attemptJobsPath(run.id, run.run_attempt));
   return (
     Array.isArray(result?.jobs) &&
     result.jobs.length === result.total_count &&
@@ -191,7 +195,7 @@ export async function latestRun(
   x: RunTarget & { start?: number; pr?: number; base?: string },
   api: API,
 ) {
-  const list = await api("actions/runs?event=pull_request&head_sha=" + x.sha + "&per_page=100");
+  const list = await api(prRunsPath(String(x.sha)));
   if (list.total_count > 100 || list.total_count > list.workflow_runs.length) return "blocked";
   const matching = list.workflow_runs.filter(
     (r: any) =>
@@ -310,7 +314,7 @@ async function obsoletePC(api: API, repo: Repo, pr: number, run: any, previous?:
     run.actor?.login !== fullName(repo).split("/")[0]
   )
     return false;
-  const { jobs, total_count } = await api("actions/runs/" + run.id + "/jobs?per_page=100");
+  const { jobs, total_count } = await api(runJobsPath(run.id));
   return (
     Array.isArray(jobs) &&
     jobs.length === total_count &&
@@ -459,7 +463,7 @@ export async function actionsGate(
     const pc = x.fresh?.pc;
     if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1)
       return { state: "blocked", runUrl, detail: "No se pudo verificar el intento de CI." };
-    const { jobs, total_count } = await api(attemptJobs(run.id, run.run_attempt));
+    const { jobs, total_count } = await api(attemptJobsPath(run.id, run.run_attempt));
     if (
       !Array.isArray(jobs) ||
       total_count !== jobs.length ||

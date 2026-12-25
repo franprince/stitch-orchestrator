@@ -2,7 +2,7 @@
 // completed Actions run. Re-read all evidence with the worker's own client.
 import { Database } from "bun:sqlite";
 import { actionsRunUrl } from "./ci";
-import { checks } from "./ci-config";
+import { attemptJobsPath, checks } from "./ci-config";
 import { type API, github } from "./github";
 import { refusedJobs } from "./pc-ci";
 import { productionRequest } from "./pc-queue";
@@ -53,9 +53,7 @@ async function sourceBranch(api: API, q: Request) {
     const run = runs.find((r: { path: string }) => r.path === path);
     validate(run);
     key.push(run.id, run.run_attempt);
-    const jobs = await api(
-      "actions/runs/" + run.id + "/attempts/" + run.run_attempt + "/jobs?per_page=100",
-    );
+    const jobs = await api(attemptJobsPath(run.id, run.run_attempt));
     const required = path === store ? checks[repo] : [smokeName];
     validate(jobs.total_count === required.length && jobs.jobs.length === required.length);
     if (run.conclusion === "success") {
@@ -199,7 +197,7 @@ export async function complete(
   validate(
     approvedWorkflow(Buffer.from(source.content, "base64").toString(), branch, merge, q.main),
   );
-  const jobs = await api("actions/runs/" + id + "/attempts/1/jobs?per_page=100");
+  const jobs = await api(attemptJobsPath(id, 1));
   validate(jobs.total_count === names.length);
   verifyJobs(jobs.jobs, id, head);
   // A hosted retry during verification invalidates the old pair of attempts.

@@ -1,4 +1,5 @@
 import { apiQuotas } from "./api-quotas";
+import { prRunsPath } from "./ci-config";
 import { jobLog } from "./dependency-log";
 import { ownRepo } from "./loop-api";
 import { builtins, fullName, type Repo, slug, targets } from "./queue";
@@ -429,7 +430,7 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
     pull + "/reviews?per_page=100",
     pull + "/comments?per_page=100",
     "actions/workflows?per_page=100",
-    "actions/runs?event=pull_request&head_sha=" + sha + "&per_page=100",
+    prRunsPath(sha),
     "commits/" + sha + "/check-runs?per_page=100",
     "commits/" + sha + "/statuses?per_page=100",
   ]);
