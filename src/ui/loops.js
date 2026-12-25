@@ -570,7 +570,7 @@ function createLoopPanel() {
     status.setAttribute("role", "status");
     const list = div("loop-app-list");
     const cancel = button("btn", "", () => $("detail").close(), "Cancelar");
-    const retry = button("btn", "", importApps, "Volver a consultar");
+    const retry = button("btn primary", "", importApps, "Volver a consultar");
     const submit = button("btn primary", "", null, "Importar");
     retry.hidden = submit.hidden = submit.disabled = true;
     const feedback = el("p", "loop-error");
@@ -582,17 +582,23 @@ function createLoopPanel() {
     );
     showDetail("Gestionar apps de Loops", content);
     const current = () => content.isConnected && $("detail").open;
-    const failed = (message) => {
+    const setListDisabled = (disabled) => {
+      for (const control of list.querySelectorAll("input")) control.disabled = disabled;
+      for (const control of list.querySelectorAll("button")) control.disabled = disabled;
+    };
+    const failed = (message, { unlockList = false, focusTarget = retry } = {}) => {
       feedback.textContent = message;
       submit.hidden = true;
       retry.hidden = false;
+      retry.disabled = false;
       cancel.disabled = false;
       cancel.textContent = "Cerrar";
+      if (unlockList) setListDisabled(false);
+      if (current()) focusTarget?.focus?.();
     };
     const lockControls = () => {
       submit.disabled = cancel.disabled = true;
-      for (const control of list.querySelectorAll("input")) control.disabled = true;
-      for (const control of list.querySelectorAll("button")) control.disabled = true;
+      setListDisabled(true);
     };
     let apps;
     try {
@@ -637,12 +643,16 @@ function createLoopPanel() {
       );
 
     let activeConfirm = null;
-    const removeApp = async (app, confirmBtn) => {
+    const removeApp = async (app, confirmBtn, closeConfirm, removeBtn) => {
       if (saving || !current()) return;
       saving = true;
       lockControls();
       confirmBtn.textContent = "Quitando…";
       feedback.textContent = "";
+      const restoreConfirm = () => {
+        confirmBtn.textContent = "Confirmar";
+        closeConfirm(false, { force: true });
+      };
       const body = new URLSearchParams({
         action: "remove",
         repo: app.repo,
@@ -651,17 +661,32 @@ function createLoopPanel() {
       try {
         const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
         if (result.reloaded) return;
-        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
+        if (result.stale) {
+          restoreConfirm();
+          return failed("Cambió el catálogo. Volvé a consultar las apps.", {
+            unlockList: false,
+            focusTarget: retry,
+          });
+        }
         if (current()) $("detail").close();
         expanded.delete(app.repo);
         if ($("repo").value === app.repo) $("repo").value = "";
         if (location.hash === "#loops") {
-          if (!picks.size || loop === app.repo || loop.startsWith(app.repo + "\0")) reset();
+          if (!picks.size) {
+            reset();
+          } else if (loop === app.repo || loop.startsWith(app.repo + "/")) {
+            loop = "";
+            page = 0;
+          }
           invalidate();
           loopNotice("App quitada del panel.");
         }
       } catch {
-        return failed("No se pudo quitar la app. Consultá el catálogo antes de reintentar.");
+        restoreConfirm();
+        return failed("No se pudo quitar la app. Consultá el catálogo antes de reintentar.", {
+          unlockList: true,
+          focusTarget: removeBtn,
+        });
       } finally {
         saving = false;
       }
@@ -688,8 +713,8 @@ function createLoopPanel() {
             "loop-app-confirm-note",
             "¿Quitar del panel? No modifica Stitch.",
           );
-          const closeConfirm = (focusBack) => {
-            if (saving) return;
+          const closeConfirm = (focusBack, { force = false } = {}) => {
+            if (saving && !force) return;
             confirmBar.remove();
             row.classList.remove("is-confirming");
             removeBtn.hidden = false;
@@ -700,7 +725,7 @@ function createLoopPanel() {
           const confirmRemove = button(
             "btn primary",
             "",
-            () => removeApp(app, confirmRemove),
+            () => removeApp(app, confirmRemove, closeConfirm, removeBtn),
             "Confirmar",
           );
           const confirmBar = div(
@@ -1641,6 +1666,14 @@ function createLoopPanel() {
         return;
       }
       const projects = board.projects.filter(selectedRepo);
+      if (
+        loop &&
+        !projects.some((p) => (p.goals || []).some((g) => p.repo + "/" + g.id === loop))
+      ) {
+        loop = "";
+        page = 0;
+        loopNotice("El filtro de loop anterior ya no existe. Mostrando todos los loops.", "info");
+      }
       const activeProjects = projects.filter((p) => !p.paused);
       const pausedCount = projects.length - activeProjects.length;
       const hasGithubMeta = activeProjects.some(

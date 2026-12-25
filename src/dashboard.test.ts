@@ -7161,6 +7161,445 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   expect(allText(get("loop-groups"))).not.toContain(importedRepo);
 });
 
+test("Gestionar apps clears removed repo loop filter while preserving picks from remaining repos", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          removed = true;
+          return Response.json({ result: "removed", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: removed ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Fix remaining repo issue",
+                  problem: "Remaining problem",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            ...(removed
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [
+                      {
+                        key: `${importedRepo}:s2`,
+                        title: "Fix imported repo issue",
+                        problem: "Imported problem",
+                        goals: ["g2"],
+                        insights: ["i2"],
+                        risk: "LOW",
+                        scope: "SMALL",
+                        advice: { verdict: "suggest", reason: "Listo" },
+                      },
+                    ],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? {
+              ...baseSnapshot,
+              csrf: "next-csrf",
+              loopRepos: [repo],
+              prRepos: [repo],
+            }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // Pick a pending task from the unaffected repo before filtering to the imported repo's loop.
+  const firstCheckbox = get("loop-list").querySelectorAll("input")[0];
+  expect(firstCheckbox).toBeDefined();
+  firstCheckbox.checked = true;
+  firstCheckbox.onchange();
+  expect(allText(get("loop-selection"))).toContain("Iniciar selección (1)");
+
+  // Select the imported repo's loop in the sidebar.
+  const importedLoopBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find(
+      (b: { dataset?: { focusKey?: string } }) =>
+        b.dataset?.focusKey === `loop-group:${importedRepo}/g2`,
+    );
+  expect(importedLoopBtn).toBeDefined();
+  importedLoopBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+
+  // Open Gestionar apps and remove the imported repo while the pick is still active.
+  await get("loop-import").onclick();
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  // Orphaned loop filter clears to Todos los loops, unaffected pick stays intact, and items render.
+  const allLoopsBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === "loop-group:all");
+  expect(allLoopsBtn?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Remaining problem");
+  expect(allText(get("loop-selection"))).toContain("Iniciar selección (1)");
+  expect(get("loop-list").querySelectorAll("input")[0].checked).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("App quitada del panel.");
+});
+
+test("Loops display reconciles stale loop filter when loaded board no longer contains it", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+  };
+  let goalRemoved = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: goalRemoved ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Keep visible item",
+                  problem: "Visible remaining item",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            ...(goalRemoved
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        goalRemoved ? { ...baseSnapshot, loopRepos: [repo], prRepos: [repo] } : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // Filter to importedRepo/g2, then simulate server removing that repo/goal before refresh.
+  const importedLoopBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find(
+      (b: { dataset?: { focusKey?: string } }) =>
+        b.dataset?.focusKey === `loop-group:${importedRepo}/g2`,
+    );
+  expect(importedLoopBtn).toBeDefined();
+  importedLoopBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+
+  goalRemoved = true;
+  await h.api.refresh();
+
+  const allLoopsBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === "loop-group:all");
+  expect(allLoopsBtn?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Visible remaining item");
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+  );
+});
+
+test("Gestionar apps collapses confirming row, keeps list locked, and focuses Volver a consultar on HTTP 400 and 409", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  for (const status of [400, 409]) {
+    const h = createPanelHarness(baseSnapshot, {
+      hash: "#loops",
+      manualTimers: true,
+      fetchImpl: async (url, options) => {
+        if (url === "/dashboard/loops/apps") {
+          if (options?.method === "POST") {
+            return Response.json({ error: "stale" }, { status });
+          }
+          return Response.json({
+            apps: [
+              { repo: importedRepo, branch: "develop", status: "added" },
+              { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+              { repo, branch: "main", status: "configured" },
+            ],
+          });
+        }
+        if (url === "/dashboard/loops") {
+          return Response.json({
+            active: 0,
+            limit: 5,
+            revision: 1,
+            projects: [
+              {
+                repo,
+                at: Date.now(),
+                ready: true,
+                tasks: [],
+                goals: [{ id: "g1", title: "Goal 1" }],
+                solutions: [],
+              },
+            ],
+          });
+        }
+        return Response.json(baseSnapshot);
+      },
+    });
+    await h.api.refresh();
+    const get = (id: string) => h.elements.get(id);
+    const dialog = () => get("detail-content");
+    const allText = (node: unknown): string => {
+      if (typeof node === "string") return node;
+      if (!node || typeof node !== "object") return "";
+      const el = node as { textContent?: string; children?: unknown[] };
+      return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+    };
+
+    await get("loop-import").onclick();
+    const removeBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Quitar");
+    expect(removeBtn).toBeDefined();
+    const row = removeBtn._parent;
+    removeBtn.onclick();
+    expect(row.classList.contains("is-confirming")).toBeTrue();
+
+    const confirmBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Confirmar");
+    expect(confirmBtn).toBeDefined();
+    await confirmBtn.onclick();
+
+    // Confirm bar collapses, label resets, alert displays, stale list controls remain disabled, and focus moves to Volver a consultar.
+    expect(get("detail").open).toBeTrue();
+    expect(confirmBtn.textContent).toBe("Confirmar");
+    expect(row.classList.contains("is-confirming")).toBeFalse();
+    expect(removeBtn.hidden).toBeFalse();
+    expect(removeBtn.disabled).toBeTrue();
+    expect(allText(dialog())).not.toContain("Quitando…");
+    expect(allText(dialog())).not.toContain("¿Quitar del panel? No modifica Stitch.");
+    expect(allText(dialog())).toContain("Cambió el catálogo. Volvé a consultar las apps.");
+
+    const checkbox = dialog().querySelectorAll("input")[0];
+    expect(checkbox?.disabled).toBeTrue();
+
+    const retryBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+    const closeBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: { textContent?: string }) => b.textContent === "Cerrar");
+    expect(retryBtn?.hidden).toBeFalse();
+    expect(retryBtn?.disabled).toBeFalse();
+    expect(closeBtn?.disabled).toBeFalse();
+    expect(h.document.activeElement).toBe(retryBtn);
+  }
+});
+
+test("Gestionar apps collapses confirming row, unlocks controls, focuses Quitar, and allows retry after network error", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let attempts = 0;
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          attempts++;
+          if (attempts === 1) throw new TypeError("network failure");
+          removed = true;
+          return Response.json({ result: "removed", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: removed ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+            ...(removed
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? { ...baseSnapshot, csrf: "next-csrf", loopRepos: [repo], prRepos: [repo] }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  await get("loop-import").onclick();
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  const row = removeBtn._parent;
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  // Confirm bar collapses, label resets, list controls unlock, alert shows, and focus restores to Quitar.
+  expect(attempts).toBe(1);
+  expect(get("detail").open).toBeTrue();
+  expect(confirmBtn.textContent).toBe("Confirmar");
+  expect(row.classList.contains("is-confirming")).toBeFalse();
+  expect(removeBtn.hidden).toBeFalse();
+  expect(removeBtn.disabled).toBeFalse();
+  expect(dialog().querySelectorAll("input")[0]?.disabled).toBeFalse();
+  expect(allText(dialog())).not.toContain("Quitando…");
+  expect(allText(dialog())).toContain(
+    "No se pudo quitar la app. Consultá el catálogo antes de reintentar.",
+  );
+  expect(h.document.activeElement).toBe(removeBtn);
+
+  // Retrying removal directly from Quitar succeeds without reloading the page.
+  removeBtn.onclick();
+  const retryConfirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(retryConfirmBtn).toBeDefined();
+  await retryConfirmBtn.onclick();
+
+  expect(attempts).toBe(2);
+  expect(get("detail").open).toBeFalse();
+  expect(allText(get("loop-groups"))).not.toContain(importedRepo);
+});
+
 test("Gestionar apps shows import impact warning only when available apps exist", async () => {
   const warning =
     "Las apps seleccionadas se procesan hasta Great. Se consumen créditos, se inician tareas y se integran PRs de Loop aprobados en develop. Las releases no cambian.";
