@@ -307,6 +307,7 @@ function reviewFixture(verdict: "approve" | "wait" | "repair" | "obsolete" = "ap
   const s = fixture();
   s.loops.saveLimit(2, 0, 0);
   s.cycle.env = {
+    ENABLED_REPOS: repo,
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "trig_scoped",
     SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "token",
   };

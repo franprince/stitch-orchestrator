@@ -1,12 +1,12 @@
 // Owner PC invokes this command only after checking billing and obtaining a
 // completed Actions run. Re-read all evidence with the worker's own client.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { actionsRunUrl } from "./ci";
 import { checks } from "./ci-config";
 import { type API, github } from "./github";
 import { refusedJobs } from "./pc-ci";
 import { productionRequest } from "./pc-queue";
-import { fullName } from "./queue";
+import { fullName, openDatabase } from "./queue";
 import { digest, mergeOf, samePull, validSha } from "./release-recovery";
 import { Releases } from "./releases";
 
@@ -219,16 +219,20 @@ export async function complete(
 
 if (import.meta.main) {
   const [merge, head, id] = process.argv.slice(2);
-  const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
+  const db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
     create: false,
     readwrite: true,
   });
-  await complete(
-    db,
-    (process.env.ENABLED_REPOS ?? "").split(","),
-    (process.env.RELEASE_REPOS ?? "").split(","),
-    merge,
-    head,
-    Number(id),
-  );
+  try {
+    await complete(
+      db,
+      (process.env.ENABLED_REPOS ?? "").split(","),
+      (process.env.RELEASE_REPOS ?? "").split(","),
+      merge,
+      head,
+      Number(id),
+    );
+  } finally {
+    db.close();
+  }
 }

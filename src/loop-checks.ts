@@ -1,7 +1,7 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { PCRequest } from "./pc-ci";
-import { fullName } from "./queue";
+import { fullName, openDatabase } from "./queue";
 
 type Target = { repo: string; pr: number; branch: string; head: string; base: string };
 export type LoopCheck = { refresh: number } | { original: PCRequest; run: number; job: number };
@@ -70,9 +70,13 @@ export function confirmChecks(db: Database, id: string) {
 }
 
 if (import.meta.main) {
-  const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
+  const db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
     readwrite: true,
     create: false,
   });
-  if (!confirmChecks(db, process.argv[2])) throw Error("Expired check request");
+  try {
+    if (!confirmChecks(db, process.argv[2])) throw Error("Expired check request");
+  } finally {
+    db.close();
+  }
 }

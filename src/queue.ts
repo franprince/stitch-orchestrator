@@ -52,12 +52,25 @@ export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) 
   }
 }
 
+export const SQLITE_BUSY_TIMEOUT_MS = 5000;
+
+export interface OpenDatabaseOptions {
+  readonly?: boolean;
+  readwrite?: boolean;
+  create?: boolean;
+}
+
+export function openDatabase(path: string, options?: OpenDatabaseOptions) {
+  const db = new Database(path, options);
+  db.run(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS}`);
+  return db;
+}
+
 export class Queue {
   db: Database;
   constructor(path = ":memory:") {
-    this.db = new Database(path);
+    this.db = openDatabase(path);
     this.db.run(`
-      PRAGMA busy_timeout=5000;
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS jobs(
         repo TEXT, num INTEGER, sha TEXT, title TEXT, created TEXT,
