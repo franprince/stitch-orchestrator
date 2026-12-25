@@ -1,9 +1,8 @@
 import { Database } from "bun:sqlite";
+import { fullName as formatFullName, slug } from "./config";
 
-// Keep the stable key for SQLite, Dokploy and routine credentials after a GitHub rename.
-export const slug = (repo: string) =>
-  repo === "brave-video-downloader" ? "video-downloader-plugin" : repo;
-export const fullName = (repo: string) => "franprince/" + slug(repo);
+export { slug };
+export const fullName = (repo: string) => formatFullName(repo);
 export const builtins = {
   "nihongo-renshuu": "develop",
   "asaichi-coffee": "develop",

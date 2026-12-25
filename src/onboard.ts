@@ -1,4 +1,5 @@
 import { checks, inferredCI, workflows } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import type { API } from "./github";
 import { builtins, fullName, type Pull, type Repo, slug, targets } from "./queue";
 import { reviewCredentials } from "./review-model";
@@ -6,10 +7,14 @@ import { reviewCredentials } from "./review-model";
 type Env = Record<string, string | undefined>;
 
 export function projectName(raw: string) {
-  const name = raw
-    .trim()
-    .replace(/^(?:https:\/\/github\.com\/)?franprince\//, "")
-    .replace(/\/$/, "");
+  const trimmed = raw.trim();
+  const withoutOrigin = trimmed.startsWith("https://github.com/")
+    ? trimmed.slice("https://github.com/".length)
+    : trimmed;
+  const ownerPrefix = GITHUB_OWNER + "/";
+  const name = (
+    withoutOrigin.startsWith(ownerPrefix) ? withoutOrigin.slice(ownerPrefix.length) : withoutOrigin
+  ).replace(/\/$/, "");
   if (
     !/^[a-z0-9][a-z0-9-]{0,99}$/.test(name) ||
     name.endsWith("-opus") ||

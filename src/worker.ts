@@ -53,6 +53,7 @@ import {
 import { retryable, retryRun, retryWait } from "./ci-retry";
 import { advanceCloud, type CloudBatch, type CloudState, reviewsUnchanged } from "./cloud-review";
 import { createLimiter, mapWithConcurrency } from "./concurrency";
+import { GITHUB_OWNER } from "./config";
 import { ConflictModels } from "./conflict-model";
 import { dependencyCI } from "./dependency-ci";
 import { type EligibilityStatus, numericExample, sensitivePatch } from "./eligibility";
@@ -3143,7 +3144,7 @@ export class Worker {
           "Revisado por Opus. Cambio de datos o de gran tamaño. Requiere inspección antes de integrar.",
           { code: "inspection_required" },
         );
-      const existing = await api("pulls?state=all&head=franprince:" + branch(b));
+      const existing = await api(`pulls?state=all&head=${GITHUB_OWNER}:` + branch(b));
       if (!existing.length && b.items.length === 1) {
         if (c.sha !== ref.object.sha)
           return this.save(b, "hold", "Candidate changed", {

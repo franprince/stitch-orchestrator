@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
+import { DASHBOARD_ORIGIN } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
 import {
@@ -46,7 +47,7 @@ import {
 } from "./review-requests";
 import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "./worker";
 
-const origin = "https://stitch.franprince.dev";
+const origin = DASHBOARD_ORIGIN;
 const random = () => randomBytes(32).toString("hex");
 
 export type DashboardRelease = Pick<
