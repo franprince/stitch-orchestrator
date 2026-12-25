@@ -1068,3 +1068,14 @@ class Fallback(unittest.TestCase):
             a.MANAGED.update(saved_managed)
             a.NATIVE.clear()
             a.NATIVE.update(saved_native)
+
+    def test_pc_ci_python_files_have_clean_whitespace_and_eof(self):
+        import pathlib
+
+        pc_ci_dir = pathlib.Path(__file__).resolve().parent
+        for path in (pc_ci_dir / "agent.py", pc_ci_dir / "test_agent.py"):
+            source = path.read_text(encoding="utf-8")
+            trailing_ws = [i for i, line in enumerate(source.splitlines(), 1) if line != line.rstrip(" \t")]
+            self.assertTrue(source.endswith("\n"), f"{path.name} must end with a single newline")
+            self.assertFalse(source.endswith("\n\n"), f"{path.name} must not have trailing blank lines at EOF")
+            self.assertEqual(trailing_ws, [], f"{path.name} must not have trailing whitespace on lines {trailing_ws}")
