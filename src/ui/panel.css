@@ -530,7 +530,7 @@ h1 {
     font-size: 11px;
     gap: 3px;
   }
-  .board-loops {
+  .board-loops:not(.board-na) {
     gap: 7px;
   }
   .goal-ring {
@@ -638,6 +638,9 @@ h1 {
   }
   .board-loops {
     justify-self: end;
+  }
+  .board-na.board-loops {
+    text-align: right;
   }
   #summary,
   #summary > div {
