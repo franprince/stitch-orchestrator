@@ -6,7 +6,7 @@ El servicio de usuario consulta esa cola por SSH una vez por minuto. Usa la sesi
 
 ## Proyectos importados
 
-La PC consulta `bun src/pc-queue.ts managed` en la réplica activa. Esa lista reúne los proyectos adicionales habilitados y las importaciones de Loops. Excluye al orquestador, los proyectos con integración propia y las pausas. El servicio atiende primero la cola normal y revisa cada proyecto nuevo o sin configurar aproximadamente cada 15 minutos mientras está libre.
+En cada ciclo la PC lee la instantánea `bun src/pc-queue.ts snapshot` en la réplica activa (que reúne `projects`, `fallback`, `production`, `loopChecks` y `requests` en una sola consulta SSH). `projects` incluye los proyectos adicionales habilitados y las importaciones de Loops, y excluye al orquestador, los proyectos con integración propia y las pausas. Si el ciclo ejecuta una verificación de producción o cualquier revisión de `loopChecks` (incluso sin acción o con error), el agente vuelve a leer la instantánea antes de recorrer `requests`. Si la instantánea falla o un worker anterior devuelve una lista, el agente respalda el ciclo consultando `bun src/pc-queue.ts managed` para mantener producción y Loops activos y luego `bun src/pc-queue.ts` por separado para los pedidos (y también recurre a `bun src/pc-queue.ts` si falla la relectura); ante respuestas inválidas falla cerrado sin despachar. Antes de actuar sobre un pedido o una confirmación, el agente sigue revalidando contra `bun src/pc-queue.ts` o `bun src/pc-queue.ts managed`. El servicio atiende primero la cola normal y revisa cada proyecto nuevo o sin configurar aproximadamente cada 15 minutos mientras está libre.
 
 Para repositorios de `franprince` con `develop`, sin CI de PR y con archivos de proyecto reconocidos, `enroll.py` propone únicamente `.github/workflows/stitch-ci.yml` desde `codex/managed-dependency-ci`. No toma ramas existentes, forks ni repositorios archivados. Conserva los workflows de publicación y programación. Si no puede determinar los eventos de un workflow, deja el repositorio intacto. La sesión local de `gh` necesita permiso para escribir workflows y gestionar PRs. Instalá PyYAML para distinguir los workflows ajenos al PR.
 
@@ -18,7 +18,7 @@ La plantilla comprueba si existen Go, Cargo, Rust, Make y el compilador de C cua
 
 ## Workflows propios
 
-El comando de solo lectura `bun src/pc-queue.ts managed` devuelve también `fallback`, el conjunto activo de proyectos habilitados, importados y el propio orquestador. Solo una negativa de facturación comprobada en un repositorio privado admite la PC. Los repositorios públicos siguen en GitHub. Se mantienen el flujo de cuatro jobs de Asaichi, su release a main y las plantillas ya instaladas.
+La instantánea de solo lectura `bun src/pc-queue.ts snapshot` (y el modo de respaldo `bun src/pc-queue.ts managed`) devuelve también `fallback`, el conjunto activo de proyectos habilitados, importados y el propio orquestador. Solo una negativa de facturación comprobada en un repositorio privado admite la PC. Los repositorios públicos siguen en GitHub. Se mantienen el flujo de cuatro jobs de Asaichi, su release a main y las plantillas ya instaladas.
 
 Cuando una importación privada usa workflows propios en `develop`, `native.py` inspecciona los archivos de la base sin ejecutar código local. Si son compatibles, propone en `codex/custom-pc-ci` un único commit con las rutas de runner y, cuando falte, el evento `labeled` limitado a las etiquetas de Stitch. Comprueba que el resto de la definición siga igual. La reserva local `native/PROYECTO.json` evita repetir una escritura ambigua. El servicio solo integra su propuesta original con base y punta vigentes, todos los jobs aprobados y sin revisiones ni comentarios pendientes. Una propuesta modificada o con base desactualizada queda sin integrar.
 
@@ -28,7 +28,7 @@ Se verifica cada intento rechazado y cada anotación antes de aplicar una sola e
 
 ## Checks después del merge
 
-El agente consulta la lista activa `fallback` de `bun src/pc-queue.ts managed`. Revisa una punta por ciclo, por turnos, aproximadamente cada 15 minutos por rama cuando la PC está libre. Admite `develop` y `main` de proyectos privados del propietario, incluidas las nuevas importaciones. Asaichi mantiene su verificador de releases. Solo entra el merge vigente de un PR del mismo repositorio integrado por el propietario, con dos padres que coincidan con base y punta. Los pushes directos, squash, forks y proyectos pausados quedan fuera.
+El agente toma la lista activa `fallback` de `bun src/pc-queue.ts snapshot` (o de `bun src/pc-queue.ts managed` en el respaldo y al revalidar membresía). Revisa una punta por ciclo, por turnos, aproximadamente cada 15 minutos por rama cuando la PC está libre. Admite `develop` y `main` de proyectos privados del propietario, incluidas las nuevas importaciones. Asaichi mantiene su verificador de releases. Solo entra el merge vigente de un PR del mismo repositorio integrado por el propietario, con dos padres que coincidan con base y punta. Los pushes directos, squash, forks y proyectos pausados quedan fuera.
 
 Si existen checks de push compatibles, la PC busca sus intentos originales en el commit integrado. Cuando el proyecto solo tiene la plantilla de PR de Stitch o verificaciones propias ya adaptadas, primero pide a GitHub una ejecución en una rama de verificación. El agente exige el inventario completo de jobs y comprueba cada rechazo por facturación antes de reservar un único respaldo. Una prueba fallida, una omisión, un runner ya asignado al job fallido o una anotación dudosa impiden el respaldo.
 
@@ -48,7 +48,7 @@ Primero integrá el workflow de Asaichi en `develop`. Actualizá `agent.py` con 
 
 ### Verificación de producción
 
-El campo `production` de `bun src/pc-queue.ts managed` ofrece únicamente el último fallo de un workflow de producción de Asaichi, con el proyecto habilitado y sin pausa. La PC compara el PR cerrado y sus dos commits con el merge vigente de `main`. Revisa los intentos más recientes de los dos workflows de push. Cada fallo debe tener cero pasos, ningún runner y una única anotación de facturación. Si hay un error real, un job omitido o un workflow distinto, inspeccioná Actions. La PC vuelve a consultar los casos bloqueados cada 15 minutos.
+El campo `production` de `bun src/pc-queue.ts snapshot` (y de `bun src/pc-queue.ts managed` en el respaldo y al revalidar antes de actuar) ofrece únicamente el último fallo de un workflow de producción de Asaichi, con el proyecto habilitado y sin pausa. La PC compara el PR cerrado y sus dos commits con el merge vigente de `main`. Revisa los intentos más recientes de los dos workflows de push. Cada fallo debe tener cero pasos, ningún runner y una única anotación de facturación. Si hay un error real, un job omitido o un workflow distinto, inspeccioná Actions. La PC vuelve a consultar los casos bloqueados cada 15 minutos.
 
 La sesión local de GitHub requiere permisos para crear una rama con un workflow. La PC genera `checks.yml` a partir de las dos definiciones aprobadas en el merge. Crea una sola rama `stitch-pc/production-RUN-INTENTO-RUN-INTENTO` con ese cambio, sin PR ni despliegue. Los cinco checkouts apuntan al merge publicado y la comparación de migraciones usa el padre de main. Cada job usa la etiqueta exclusiva de la ejecución. La prueba de producción espera a los cuatro jobs. El flujo no admite `BACKUP_GATED_DEPLOY=true`.
 
@@ -79,11 +79,11 @@ systemctl --user daemon-reload
 systemctl --user enable --now stitch-ci.service
 ```
 
-El comando remoto `bun src/pc-queue.ts` solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
+El comando remoto `bun src/pc-queue.ts` (en sus modos `snapshot`, `managed` y por defecto) solo lee la cola de la réplica que monta `stitch-orchestrator-state`. La VM usa 4 vCPU, 6 GiB y una copia temporal sobre un disco virtual de 30 GiB. Al terminar se descarta el disco de cambios. No comparte el socket de Docker ni carpetas del host.
 
 ## Confirmación de Loops
 
-Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en la consulta `bun src/pc-queue.ts managed`.
+Actualizá `agent.py` junto con el worker. Entre jobs, ejecutá desde la raíz del repositorio `install -m 700 tools/pc-ci/agent.py ~/.local/share/stitch-ci/agent.py` y `systemctl --user restart stitch-ci.service`. El agente anterior no procesa `loopChecks` en `bun src/pc-queue.ts snapshot` ni en `bun src/pc-queue.ts managed`.
 
 Si el resumen de GitHub no confirma un respaldo de **Stitch verify**, la PC lee todos los checks y estados del commit, las anotaciones de facturación y los pasos reales. Confirma por SSH con `bun src/loop-checks.ts ID` solo el pedido vigente, ligado al PR, rama, base, punta, ejecución y job. La lectura de un job ya terminado puede esperar hasta 30 minutos si la VM está ocupada. El comprobante dura tres minutos y tiene prioridad en el próximo ciclo. Los pedidos de ejecución y de etiquetas siguen venciendo a los tres minutos. El worker vuelve a verificar la aprobación, los jobs y el estado de merge. Un check adicional fallido o pendiente impide la confirmación. Buscá **Loop CI** en el registro del servicio.
 

@@ -1327,6 +1327,51 @@ class Fallback(unittest.TestCase):
             a.NATIVE.clear()
             a.NATIVE.update(saved_native)
 
+    def test_readme_documents_main_snapshot_query_and_fallbacks(self):
+        import os
+        import pathlib
+        from unittest.mock import patch
+
+        readme = (pathlib.Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8")
+        commands = []
+
+        def fake_check_output(cmd, timeout=None):
+            remote = cmd[-1]
+            marker = 'docker exec "$id" '
+            self.assertIn(marker, remote)
+            commands.append(remote.split(marker, 1)[1])
+            if remote.endswith("pc-queue.ts"):
+                return b"[]"
+            return b'{"projects":[],"fallback":[],"requests":[],"loopChecks":[]}'
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            with patch.dict(os.environ, {"STITCH_SSH": "ops@example.test"}, clear=False), patch.object(
+                a.subprocess, "check_output", fake_check_output
+            ), patch.object(
+                a, "postmerge_step", return_value=False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+                main_query = commands[0]
+                a.queue(managed=True)
+                a.queue()
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
+        self.assertEqual(main_query, "bun src/pc-queue.ts snapshot")
+        self.assertIn(f"`{main_query}`", readme, f"tools/pc-ci/README.md must document `{main_query}`")
+        self.assertIn("`bun src/pc-queue.ts managed`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts managed`")
+        self.assertIn("`bun src/pc-queue.ts`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts`")
+
+
 
 
 
