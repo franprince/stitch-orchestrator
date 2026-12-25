@@ -1504,40 +1504,51 @@ function goalRing(optimal, goals) {
   return ring;
 }
 
+function boardEmpty(area, text, extra = "") {
+  return span(
+    "board-copy board-na" + (extra ? " " + extra : ""),
+    span("board-area", area),
+    span("", text),
+  );
+}
+
 function boardLoops(repo) {
   const progress = data.loopCapacity?.projects?.[repo];
   const go = () => {
     $("repo").value = repo;
     location.hash = "loops";
   };
-  if (!data.loopRepos?.includes(repo)) return span("board-na", "Sin Loops");
-  const warning = stopped(repo)
-    ? "En pausa"
+  if (!data.loopRepos?.includes(repo)) return boardEmpty("Loops", "Sin Loops", "board-loops");
+  const stale = Boolean(progress?.at && Date.now() - progress.at > 6 * 60_000);
+  const [warning, symbol] = stopped(repo)
+    ? ["En pausa", "pause"]
     : progress?.failed
-      ? "Error de Stitch"
+      ? ["Error de Stitch", "warning"]
       : !progress?.at
-        ? "Sin sincronizar"
-        : Date.now() - progress.at > 6 * 60_000
-          ? "Sin actualizar"
-          : "";
-  if (warning)
+        ? ["Sin sincronizar", "clock"]
+        : stale
+          ? ["Sin actualizar", "clock"]
+          : ["", ""];
+  if (!progress?.at)
     return boardButton(
       repo,
       "loops",
       "Loops · " + warning,
       go,
-      icon("clock"),
+      icon(symbol),
       span(
         "board-copy",
         span("board-area", "Loops"),
         el("strong", "board-warning", warning),
-        span("", progress?.at ? ago(progress.at) : "Ver Loops"),
+        span("", "Ver Loops"),
       ),
     );
   const { optimal, goals, blocked, errors, active, pending, readOnly } = progress;
   const label = goals ? "Óptimos " + optimal + "/" + goals : "Sin objetivos";
+  const prefix = warning ? [warning, warning === "Sin actualizar" && ago(progress.at)] : [];
   const detail =
     [
+      ...prefix,
       blocked && blocked + plural(blocked, " bloqueado", " bloqueados"),
       errors && errors + " con error",
       active && active + plural(active, " tarea en curso", " tareas en curso"),
@@ -1556,7 +1567,7 @@ function boardLoops(repo) {
       "board-copy",
       span("board-area", "Loops"),
       el("strong", "", label),
-      span(blocked || errors ? "board-warning" : "", detail),
+      span(warning || blocked || errors ? "board-warning" : "", detail),
     ),
   );
 }
@@ -1585,17 +1596,8 @@ function boardStep(repo, key, state, symbol, detail, action, dialog = false) {
 function boardWork(repo, turn, batch, warning) {
   const counts = data.processingCounts?.[repo];
   const status = turn?.status;
-  if (stopped(repo))
-    return boardStep(
-      repo,
-      "work",
-      ["En pausa", "orange"],
-      "pause",
-      "Ver pausas",
-      () => healthDetail({ tab: "pause" }),
-      true,
-    );
   if (batch) {
+    const paused = stopped(repo);
     const state = batchStage(batch);
     const n = batch.totalItems ?? batch.items.length;
     const sources = n + plural(n, " PR", " PRs");
@@ -1606,12 +1608,12 @@ function boardWork(repo, turn, batch, warning) {
           (batch.pr
             ? (batch.originalBranch ? "PR original " : sources + " → ") + "#" + batch.pr
             : [modelName(batch), sources].filter(Boolean).join(" · "));
-    const step = status === "pc" ? ["CI en PC · no ocupa turno", "blue"] : state;
+    const step = !paused && status === "pc" ? ["CI en PC · no ocupa turno", "blue"] : state;
     const control = boardStep(
       repo,
       "work",
       step,
-      status === "pc" ? "clock" : "pulse",
+      paused ? "pause" : status === "pc" ? "clock" : "pulse",
       detail,
       () => batchDetail(batch),
       true,
@@ -1619,6 +1621,16 @@ function boardWork(repo, turn, batch, warning) {
     control.title = state[2] || detail;
     return control;
   }
+  if (stopped(repo))
+    return boardStep(
+      repo,
+      "work",
+      ["En pausa", "orange"],
+      "pause",
+      "Ver pausas",
+      () => healthDetail({ tab: "pause" }),
+      true,
+    );
   const waits = {
     blocked: ["En espera", "orange"],
     waiting: ["En espera", "blue"],
@@ -1636,7 +1648,10 @@ function boardWork(repo, turn, batch, warning) {
   }
   const queue = ["active", "eligible", "manual", "blocked"].find((key) => counts?.[key]);
   if (!queue)
-    return span("board-na", counts && !warning ? "Sin actividad" : "Sin datos de revisión");
+    return boardEmpty(
+      "Revisión y CI",
+      counts && !warning ? "Sin actividad" : "Sin datos de revisión",
+    );
   const [, label, tone, symbol] = processingStates[queue];
   return boardStep(repo, "work", [label, tone], symbol, "Ver PRs", () => openQueue(repo, queue));
 }
@@ -1726,7 +1741,7 @@ function postMergeDetail(repo, entry) {
 
 function boardPostMerge(repo) {
   const entry = data.postMerge?.[repo];
-  if (!entry) return span("board-na", span("board-area", "Post-merge"), "Sin datos");
+  if (!entry) return boardEmpty("Post-merge", "Sin datos");
   const state = entry.stale ? ["Sin actualizar", "orange"] : postMergeState(entry.runs);
   const runners = new Set(
     entry.runs.flatMap((run) => run.jobs.map((job) => job.runner)).filter(Boolean),
@@ -1782,7 +1797,7 @@ function boardRelease(repo, latest) {
     control.title = formatReleaseReason(latest) || latest.version;
     return control;
   }
-  if (!enabled) return span("board-na", "Sin releases");
+  if (!enabled) return boardEmpty("Última publicación", "Sin releases");
   const next = !stopped(repo) && settings?.nextAt;
   return boardStep(
     repo,
