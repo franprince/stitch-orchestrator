@@ -155,7 +155,7 @@ export async function routineReview(
         prior.proof?.hold === proof.hold &&
         prior.proof.patch !== proof.patch
       ) {
-        if (claimRefresh?.() === false || effects.pendingRefresh(repo, base))
+        if (claimRefresh ? !claimRefresh() : effects.pendingRefresh(repo, base))
           return { queued: true, note: "Esperando turno para revisar la nueva base de develop." };
         refreshBase = base;
       }

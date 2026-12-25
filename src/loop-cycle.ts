@@ -18,11 +18,20 @@ import { LoopRegressions, regressionRequest } from "./loop-regression";
 import { LoopReview, type ReviewConfig } from "./loop-review";
 import { selectionReady, usesReviewRoutine } from "./loop-routine";
 import { classify, type Row } from "./metrics";
+import { batchExclusion, inspectionOnly, largeChange, type ReviewInput } from "./review-model";
 import type { Batch } from "./worker";
 
 export type CycleConfig = ReviewConfig & {
+  batchSize?: () => number;
   resume?: (batch: Batch, num: number, sha: string) => boolean;
-  currentHold?: (batch: Batch) => boolean;
+  resumeStranded?: (
+    batch: Batch,
+    num: number,
+    sha: string,
+    base: string,
+    current: () => boolean,
+  ) => Promise<boolean>;
+  currentHold?: (batch: Batch, queuedPR?: number) => boolean;
   google: Pick<
     StitchLoops,
     | "read"
@@ -216,9 +225,25 @@ export class LoopCycle {
         return this.admitted(board, repo, b.pr, b.head, b.base_sha);
       return true;
     });
-    const claimRefresh = () => {
+    const refreshGroup: ReviewInput[] = [];
+    let refreshBase: string | undefined;
+    const claimRefresh = (base: string, item: ReviewInput, isolated: boolean) => {
       if (!refreshAvailable) return false;
-      refreshAvailable = false;
+      if (refreshBase === undefined) {
+        if (this.effects.pendingRefresh(repo, base)) return false;
+        refreshBase = base;
+      }
+      const size = this.config.batches.includes(repo) ? (this.config.batchSize?.() ?? 1) : 1;
+      const single =
+        isolated || item.conflict || item.incomplete || inspectionOnly(item) || largeChange(item);
+      if (
+        base !== refreshBase ||
+        refreshGroup.length >= size ||
+        (refreshGroup.length && (single || batchExclusion(refreshGroup, item)))
+      )
+        return false;
+      refreshGroup.push(item);
+      if (single || refreshGroup.length >= size) refreshAvailable = false;
       return true;
     };
     const holdReview = (t: LoopTask, row: Row, reason: string) => {
@@ -253,7 +278,25 @@ export class LoopCycle {
         waiting(t, "Detención solicitada sin confirmar. Se conserva el turno.");
         continue;
       }
+      const subject = board.workspace + "/" + t.id;
+      const stalled =
+        subscription &&
+        !t.pr &&
+        t.assessment &&
+        !t.remoteArchived &&
+        t.insights.length &&
+        t.insights.every((k) => active.has(k)) &&
+        t.goals.length &&
+        !stopped(t) &&
+        !this.effects.latest(repo, "fix", subject) &&
+        ((t.state === "ACTIVE" && t.updated > 0 && Date.now() - t.updated >= 86400000) ||
+          (t.state === "FAILED" &&
+            (!this.budget.usage().remaining || this.effects.latest(repo, "progress", subject)) &&
+            !["sent", "unknown"].includes(
+              this.effects.latest(repo, "review", subject)?.state ?? "",
+            )));
       if (
+        !stalled &&
         !terminal.has(t.state) &&
         !["BLOCKED", "AWAITING_USER_INPUT"].includes(t.state) &&
         (!t.insights.length || isLive(t))
@@ -284,7 +327,12 @@ export class LoopCycle {
           this.config.resume &&
           usesReviewRoutine(repo, this.config.env ?? {}) &&
           autonomousHold(reservation, row.num) &&
-          this.config.currentHold?.(reservation) &&
+          (reservation.items.length === 1 ||
+            reservation.items.some((i) => i.pr === row.num && i.head_sha === row.sha)) &&
+          this.config.currentHold?.(
+            reservation,
+            reservation.items.length > 1 ? row.num : undefined,
+          ) &&
           history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id ===
             reservation.id
             ? reservation
@@ -299,11 +347,17 @@ export class LoopCycle {
           reservation.recovery?.some(
             (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
           ) &&
-          this.config.currentHold?.(reservation)
+          this.config.currentHold?.(reservation, row.num)
             ? reservation
             : undefined;
         const held = idle ?? queuedRecovery;
-        const eligible = () => current() && (!held || this.config.currentHold?.(held) === true);
+        const eligible = () =>
+          current() &&
+          (!held ||
+            this.config.currentHold?.(
+              held,
+              queuedRecovery || held.items.length > 1 ? row?.num : undefined,
+            ) === true);
         // A queued CI reconstruction still needs current Loop admission.
         // The existing attempt retains exclusive control of writes.
         const retry =
@@ -354,9 +408,14 @@ export class LoopCycle {
           return (
             current() &&
             sameTaskSnapshot(live, t) &&
+            (!stalled || !live.remoteArchived) &&
             (!live.insights.length || live.insights.every((k) => t.insights.includes(k)))
           );
         };
+        if (stalled) {
+          waiting(t, await this.followUp(ctx, t, verified));
+          continue;
+        }
         if (closing) {
           waiting(t, await this.retire(ctx, t, verified));
           continue;
@@ -373,18 +432,33 @@ export class LoopCycle {
           continue;
         }
         // Older workers could supersede an integration before creating
-        // its successor. The planner cannot consume approvals for that job.
-        if (
+        // its successor. Only allow a verified return to ordinary planning.
+        const stranded =
           row?.state === "OPEN" &&
           batch?.state === "superseded" &&
           batch.pr &&
           !batch.recovery?.length &&
           (!t.insights.length || isLive(t))
+            ? batch
+            : undefined;
+        if (
+          stranded &&
+          row &&
+          (!this.config.resumeStranded ||
+            !subscription ||
+            !this.config.batches.includes(repo) ||
+            t.state !== "COMPLETED" ||
+            reservation ||
+            stranded.manual ||
+            stranded.direct ||
+            stranded.reviewVerdict !== "ok" ||
+            history.find((b) => b.repo === repo && b.items.some((i) => i.pr === row.num))?.id !==
+              stranded.id)
         ) {
           holdReview(
             t,
             row,
-            "Falta confirmar el reemplazo de la integración #" + batch.pr + " para este commit.",
+            "Falta confirmar el reemplazo de la integración #" + stranded.pr + " para este commit.",
           );
           continue;
         }
@@ -460,7 +534,11 @@ export class LoopCycle {
             priorRegression:
               row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
             claimRefresh,
-            admissionOnly: retry ? { base: retry.base_sha } : queuedRecovery ? {} : undefined,
+            admissionOnly: retry
+              ? { base: retry.base_sha }
+              : queuedRecovery || stranded
+                ? {}
+                : undefined,
             signal,
           },
         );
@@ -480,6 +558,14 @@ export class LoopCycle {
         else if (!result.queued && row && result.action === "hold" && subscription)
           this.holds.set(reviewKey, { sha: row.sha, reason: result.note });
         if (result.action === "handoff" && row && result.base) {
+          if (
+            stranded &&
+            !(await this.config.resumeStranded?.(stranded, row.num, row.sha, result.base, eligible))
+          ) {
+            waiting(t, "Falta confirmar el reemplazo de la integración.");
+            continue;
+          }
+          if (!eligible()) return;
           if (idle && !this.config.resume?.(idle, row.num, row.sha)) {
             waiting(t, syncing);
             continue;
@@ -646,6 +732,42 @@ export class LoopCycle {
       (await this.api.workspaceBranch(repo, board.workspace)) === "develop" &&
       current()
     );
+  }
+
+  private async followUp(
+    { repo, board, current }: Context,
+    t: LoopTask,
+    verified: () => Promise<boolean>,
+  ) {
+    const key = board.workspace + "/" + t.id;
+    const sent = "Se pidió una actualización en la tarea original.";
+    const prior = this.effects.latest(repo, "progress", key);
+    if (prior && prior.state !== "retry") return prior.state === "sent" ? sent : unknown;
+    if (
+      board.tasks.some(
+        (other) =>
+          other.id !== t.id &&
+          !other.remoteArchived &&
+          other.insights.some((id) => t.insights.includes(id)),
+      )
+    )
+      return syncing;
+    for (const id of t.goals) {
+      const g = board.goals.find((goal) => goal.id === id);
+      if (!current() || !g || !accepting(g)) return syncing;
+      const fresh = await this.api.readGoal(repo, board, id);
+      if (!accepting(fresh) || fresh.updated !== g.updated) return syncing;
+    }
+    if (!current() || !(await verified()) || !current()) return syncing;
+    const receipt = await this.effects.once(repo, "progress", key, "once", () =>
+      this.api.message(
+        repo,
+        board,
+        t.id,
+        "Actualizá el estado de esta tarea. Si sigue pendiente y es seguro, retomá únicamente el trabajo original en la misma rama. Si ya existe un PR, vinculalo. Indicá cualquier bloqueo. No dupliques tareas ni PRs, no omitas controles ni integres cambios.",
+      ),
+    );
+    return receipt.state === "sent" ? sent : unknown;
   }
 
   private async stop({ repo, board }: Context, t: LoopTask, verified: () => Promise<boolean>) {

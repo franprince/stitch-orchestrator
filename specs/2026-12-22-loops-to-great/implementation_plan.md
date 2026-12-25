@@ -58,3 +58,14 @@ For the manual switch to the attested worker image, retain deployment reporting 
 
 - 32. After confirming the direct CI failure in Worker.step, signal an unavailable Loop review to dispatch. Exclude the reserved PR during planning and keep all quota, CI and final admission checks. Exercise the retry across restarts and allow one base refresh when the original retry lacks approval.
 - 33. Let LoopCycle verify a queued recovery with matching task, PR, head and current reservation. Apply the same restrictions as for CI retries in LoopReview, but check the current develop tip for recovery. Verify approvals, rejected decisions and changed heads offline.
+- 34. Pass the queued PR number through LoopCycle to the worker for reservation checks before review and handoff. Keep whole-batch checks for idle holds and all writes.
+
+35. Extend Python hunk inspection in loop-regression.ts. Keep original assertion fingerprints stable, record the added evidence on new defects and reconstruct missing evidence from the pinned rejection for older records. Verify the routine context, the Bookmark Save #105 comparison and negative cases without executing PR code.
+
+## Stalled PRs
+
+- 36. Recognize only idle review timeouts before publication. Check the exact parent and latest source attempt, release the verified job atomically and preserve every sibling and the per-head retry marker across restarts.
+- 37. Check the original source separately from develop. Use a generic narrowing message and the existing per-head delivery receipt after validating fresh task, workspace, PR, head and base. Preserve the patch validator intact.
+- 38. Reuse integration ownership and conversation checks. Recheck the current task, superseded record, live conflict and source reservation before returning the exact job to ordinary planning.
+- 39. Share planner overlap and size checks with LoopCycle. Use the live configured batch size within the existing per-project and global caps. Keep sequential and isolated recovery paths at one refresh and wait for pending work from earlier polls.
+- 40. Recheck the original task, goals, etags and workspace. Use a durable one-time request for a status update in the same task. Keep explicit or uncertain decisions, stops and archived work protected.

@@ -60,3 +60,13 @@
 
 - [x] 32. Verify a blocked original retry does not monopolize unrelated work or lose its reservation.
 - [x] 33. Verify queued recovery admission, protected actions and project checks.
+- [x] 34. Reproduce an already replaced sibling, check supersession of the queued PR and recheck the full parent.
+- [x] 35. Reproduce #105, exercise new and legacy regression records and run repository checks.
+  - Local verification on top of #258 passed strict checks, typecheck, lint, formatting, 1,033 Bun tests and 55 PC CI tests. With the saved baseline from bookmark-save #105, replay identified tests/test_archive.py only on the repaired revision.
+  - Production verification requires a separate worker and dashboard rollout after merge.
+- [x] 36. Test independent recovery after a shared timeout, restart and stale reservations.
+- [x] 37. Verify screened source recovery, no disclosure, concurrent changes and changed PRs.
+- [x] 38. Test orphaned source admission, supersession, human review and drift.
+- [x] 39. Verify fresh group reviews, overlap and size limits, active batches and restarts.
+- [x] 40. Verify no-PR follow-up once, restart safety, task changes, shared suggestions and Great.
+  - Local checks on d10eec1 passed the frozen install, strict Biome checks, typecheck, 1,039 Bun tests and 55 dispatcher tests. Production verification follows the checked worker rollout. The separate UI rollout is independent.

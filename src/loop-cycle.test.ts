@@ -1496,7 +1496,7 @@ test("queued recovery renews only exact Loop admission on current develop withou
     b.base_sha = "f".repeat(40);
     b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
     s.history.push(b);
-    s.cycle.currentHold = (batch) => batch.id === b.id;
+    s.cycle.currentHold = (batch, num) => batch.id === b.id && num === 8;
     await s.loops.tick();
     s.sign("verified");
     const restarted = s.boot();
@@ -3266,3 +3266,178 @@ for (const priorRepair of [false, true]) {
     expect(s.pr.merged).toBeTrue();
   });
 }
+
+test("a reminder uses the original rejected snapshot to identify Python evidence for a fresh routine review", async () => {
+  for (const mode of ["same", "added", "truncated", "unavailable"]) {
+    const s = reviewFixture();
+    const first = "e".repeat(40),
+      reminder = "f".repeat(40);
+    const code = [
+      "def test_schema(db):",
+      "    with pytest.raises(AssertionError):",
+      "        _check(db)",
+    ];
+    s.addCheck();
+    const file = s.files[1];
+    file.filename = "tests/test_archive.py";
+    file.additions = code.length;
+    file.patch = "@@ -0,0 +1,3 @@\n+" + code.join("\n+");
+    s.pr.additions = 4;
+    s.db.run("INSERT INTO loop_regressions VALUES(?,?,?)", [
+      fingerprint(repo, "w", "t", "a", 8),
+      reminder,
+      JSON.stringify({ head: first, reason: "schema", baseline: [], reminded: true }),
+    ]);
+    const mock = s.cycle.client!(repo, 8, head);
+    let read = false;
+    s.cycle.client = () => async (path, method, data) => {
+      if (path === "compare/" + base + "..." + first + "?per_page=1") {
+        read = true;
+        if (mode === "unavailable") throw Error("unavailable");
+        return {
+          base_commit: { sha: base },
+          merge_base_commit: { sha: base },
+          files: [
+            s.files[0],
+            ...(mode === "added"
+              ? []
+              : [{ ...file, patch: mode === "truncated" ? "@@ -0,0 +1,3 @@\n+pass" : file.patch }]),
+          ],
+        };
+      }
+      return mock(path, method, data);
+    };
+    await s.loops.tick();
+    expect(read).toBeTrue();
+    if (mode === "unavailable" || mode === "truncated") expect(s.body()).toBeUndefined();
+    else
+      expect(s.body()).toMatchObject({
+        context: { regression: { head: first, checks: mode === "same" ? [] : [file.filename] } },
+      });
+    expect(s.messages).toEqual([]);
+    expect(s.pr.merged).toBeFalse();
+  }
+});
+
+test("screened source requests one safe reduction without sending the patch or authorizing a merge", async () => {
+  for (const mode of ["source", "changed", "concurrent", "reserved", "lost"]) {
+    const s = reviewFixture();
+    const previous = s.cycle.client!(repo, 8, head);
+    const secret = 'password = "example-only-canary"';
+    const screened = { ...s.files[0], patch: "@@ -1 +1 @@\n-return x;\n+" + secret };
+    const fork = "d".repeat(40);
+    s.cycle.client = () => async (path, method, data) => {
+      if (path.startsWith("compare/")) {
+        if (mode === "changed") s.pr.head.sha = fork;
+        if (mode === "concurrent" && !path.startsWith("compare/" + fork))
+          return { base_commit: s.pr.base, merge_base_commit: { sha: fork }, files: s.files };
+        return {
+          base_commit: { sha: mode === "concurrent" ? fork : base },
+          merge_base_commit: s.pr.base,
+          files: [screened],
+        };
+      }
+      return previous(path, method, data);
+    };
+    if (mode === "reserved") {
+      s.cycle.batches = [repo];
+      s.history.push({ ...reviewBatch("retryQueued"), pr: 9 });
+    }
+    if (mode === "lost") {
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("unknown");
+      };
+    }
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toEqual(mode === "source" ? ["fix t"] : mode === "lost" ? ["lost"] : []);
+    expect(s.messages.join("")).not.toContain("canary");
+    expect(s.messages.join("")).not.toContain("calc.ts");
+    expect(s.pr.merged).toBeFalse();
+    expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+  }
+});
+
+test("base refresh groups only compatible sources up to the configured batch size", async () => {
+  const s = parallelFixture(4);
+  s.cycle.batchSize = () => 2;
+  const client = s.cycle.client!;
+  s.cycle.client = (r, num, sha) => {
+    const api = client(r, num, sha);
+    return async (path, method, data) => {
+      const result = await api(path, method, data);
+      const patch = { ...s.files[0], filename: "src/calc" + (num === 9 ? 8 : num) + ".ts" };
+      if (path.includes("/files?")) return [patch];
+      if (path.startsWith("compare/")) return { ...result, files: [patch] };
+      return result;
+    };
+  };
+  await s.loops.tick();
+  for (const n of s.fired)
+    s.replies.set(n, JSON.stringify({ verdict: "approve", path: "", reason: "Bien." }));
+  await s.loops.tick();
+  s.pr.base.sha = "d".repeat(40);
+  s.replies.clear();
+  const next = s.boot();
+  await next.tick();
+  expect(s.fired.slice(4)).toEqual([8, 10]);
+  expect(next.allowsReview(repo, 8, head, s.pr.base.sha)).toBeFalse();
+  await s.boot().tick();
+  expect(s.fired.slice(4)).toEqual([8, 10]);
+});
+
+test("a stalled task without a PR gets one status request in the same task and retains its reservation", async () => {
+  for (const mode of [
+    "idle",
+    "failed",
+    "fresh",
+    "great",
+    "changed",
+    "shared",
+    "archived",
+    "lost",
+  ]) {
+    const s = reviewFixture();
+    delete s.task.pr;
+    s.task.state = mode === "failed" ? "FAILED" : "ACTIVE";
+    s.task.updated = Date.now() - (mode === "fresh" ? 60000 : 90_000_000);
+    if (mode === "great") s.goal.health = 3;
+    if (mode === "archived") s.task.remoteArchived = true;
+    if (mode === "changed") s.google.readTask = async () => ({ ...s.task, pr: 99 });
+    if (mode === "shared") s.board.tasks.push({ ...s.task, id: "sibling" });
+    if (mode === "lost")
+      s.google.message = async () => {
+        s.events.push("lost");
+        throw Error("lost");
+      };
+    await s.loops.tick();
+    await s.boot().tick();
+    expect(s.events).toEqual(
+      mode === "lost" ? ["lost"] : ["idle", "failed"].includes(mode) ? ["fix t"] : [],
+    );
+    expect(s.task.state).toBe(mode === "failed" ? "FAILED" : "ACTIVE");
+  }
+});
+
+test("a stranded original needs both a fresh approval and a verified integration before handoff", async () => {
+  for (const mode of ["ready", "blocked", "repair", "obsolete"] as const) {
+    const s = reviewFixture(mode === "repair" || mode === "obsolete" ? mode : "approve");
+    s.cycle.batches = [repo];
+    const b = { ...reviewBatch("superseded"), pr: 9, reviewVerdict: "ok" as const };
+    s.history.push(b);
+    s.cycle.resumeStranded = async (batch, num, sha, tip, current) => {
+      expect([batch.id, num, sha, tip, current()]).toEqual([b.id, 8, head, base, true]);
+      s.events.push("verified");
+      return mode === "ready";
+    };
+    await s.loops.tick();
+    s.sign("verified");
+    const next = s.boot();
+    await next.tick();
+    expect(next.allowsReview(repo, 8, head, base)).toBe(mode === "ready");
+    expect(s.events.slice(1)).toEqual(mode === "ready" || mode === "blocked" ? ["verified"] : []);
+    expect(s.pr.state).toBe("open");
+    expect(s.messages).toHaveLength(0);
+  }
+});

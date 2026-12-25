@@ -24,7 +24,6 @@ import {
 import {
   inspectConcurrency,
   localReviewConcurrency,
-  maxBatchFiles,
   maxBatchLines,
   maxBatchSize,
 } from "./batch-limits";
@@ -96,6 +95,7 @@ import { type TestProof, verifyTest } from "./recovery";
 import { runCLI } from "./review-cli";
 import {
   backendPath,
+  batchExclusion,
   inspectionOnly,
   integrationReview,
   largeChange,
@@ -251,33 +251,6 @@ type PlanNote = {
 };
 type OpenPRs = { rows: Pull[]; integrating: (ignore?: number) => boolean };
 
-function batchExclusion(
-  items: Item[],
-  item: Item,
-): { reason: string; waitReason: "file-overlap" | "batch-capacity" } | undefined {
-  if (!items.length) return;
-  const paths = new Set(items.flatMap((i) => i.paths));
-  if (items.reduce((n, i) => n + i.lines!, item.lines!) > maxBatchLines)
-    return {
-      reason: `Con este PR el lote superaría las ${maxBatchLines} líneas.`,
-      waitReason: "batch-capacity",
-    };
-  if (paths.size + item.paths.length > maxBatchFiles)
-    return {
-      reason: `Con este PR el lote superaría los ${maxBatchFiles} archivos.`,
-      waitReason: "batch-capacity",
-    };
-  if (item.paths.some((path) => paths.has(path)))
-    return {
-      reason: "Comparte archivos con otro PR del lote. Espera un lote separado.",
-      waitReason: "file-overlap",
-    };
-  if (inspectionOnly(item) || largeChange(item))
-    return {
-      reason: "Este cambio necesita una revisión individual.",
-      waitReason: "batch-capacity",
-    };
-}
 const activeSql = "'awaiting','checking','merging','closing'";
 const pendingSql = "'retryQueued','requeued'";
 const activePendingSql = `${activeSql},${pendingSql}`;
@@ -934,11 +907,24 @@ export class Worker {
     this.recordRecovery(b, rows, 0);
   }
 
-  currentLoopHold(b: Batch) {
+  currentLoopHold(b: Batch, queuedPR?: number) {
+    if (JSON.stringify(this.findById(b.id)) !== JSON.stringify(b)) return false;
+    // Split recoveries can have a newer batch for an already sent sibling.
+    // Check the full snapshot above even for a single source transition.
+    let target = b;
+    if (queuedPR !== undefined) {
+      if (
+        !(b.items.length > 1 && autonomousHold(b, queuedPR)) &&
+        (b.state !== "recovering" ||
+          !b.recovery?.some((r) => r.pr === queuedPR && r.status === "queued" && !r.next))
+      )
+        return false;
+      target = { ...b, items: b.items.filter((i) => i.pr === queuedPR) };
+    }
     return (
-      JSON.stringify(this.findById(b.id)) === JSON.stringify(b) &&
-      !this.hasNewerBatchForPRs(b) &&
-      !this.requests.pending(b.repo).some((x) => b.items.some((i) => i.pr === x.num))
+      target.items.length > 0 &&
+      !this.hasNewerBatchForPRs(target) &&
+      !this.requests.pending(b.repo).some((x) => target.items.some((i) => i.pr === x.num))
     );
   }
 
@@ -951,7 +937,8 @@ export class Worker {
         if (
           this.controls.stopped(repo) ||
           !autonomousHold(b, num) ||
-          !this.currentLoopHold(b) ||
+          (b.items.length > 1 && !b.items.some((i) => i.pr === num && i.head_sha === sha)) ||
+          !this.currentLoopHold(b, b.items.length > 1 ? num : undefined) ||
           this.listForRepos([repo]).some((x) =>
             x.recovery?.some((r) => r.pr === num && r.loopHead === sha),
           )
