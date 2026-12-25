@@ -490,9 +490,67 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
     "actions/runs/500/attempts/1/jobs?per_page=100",
     "actions/runs/500/jobs?per_page=100",
   ]);
+  expect(loopFallback(db1, repo, pr, branch, sha, base).previous).toBeUndefined();
+
+  // 1b. Rerun completes on attempt 2 between attempt-1 jobs read and latest jobs read.
+  const completedRerunJobCalls: string[] = [];
+  let completedRerunConfirmGreenCalls = 0;
+  const completedRerunBetweenJobsApi: LoopPullAPI = async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 1,
+        workflows: [{ path: ".github/workflows/ci-0.yml", state: "active" }],
+      };
+    if (path.startsWith("actions/runs?")) return { total_count: 1, workflow_runs: [run] };
+    if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
+    if (path.includes("/statuses?")) return [];
+    if (path === "actions/runs/500/attempts/1/jobs?per_page=100") {
+      completedRerunJobCalls.push(path);
+      return { total_count: 1, jobs: [failedAttempt1Job] };
+    }
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      completedRerunJobCalls.push(path);
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            ...failedAttempt1Job,
+            id: 1502,
+            run_attempt: 2,
+            status: "completed",
+            conclusion: "success",
+            steps: [{ name: "Run tests", conclusion: "success" }],
+          },
+        ],
+      };
+    }
+    throw Error(`Unexpected path: ${path}`);
+  };
+  completedRerunBetweenJobsApi.confirmGreen = async () => {
+    completedRerunConfirmGreenCalls++;
+    return true;
+  };
+  const db1b = new Database(":memory:");
+  expect(
+    await loopCI(
+      completedRerunBetweenJobsApi,
+      repo,
+      pr,
+      sha,
+      base,
+      branch,
+      loopFallback(db1b, repo, pr, branch, sha, base),
+    ),
+  ).toBe("blocked");
+  expect(completedRerunJobCalls).toEqual([
+    "actions/runs/500/attempts/1/jobs?per_page=100",
+    "actions/runs/500/jobs?per_page=100",
+  ]);
+  expect(completedRerunConfirmGreenCalls).toBe(0);
 
   // 2. Rerun happens between loopCI's initial runs read and dependencyCI's fresh runs read.
   let runsReads = 0;
+  let rerunJobsReads = 0;
   const rerunBetweenRunsApi: LoopPullAPI = async (path: string) => {
     if (path === "actions/workflows?per_page=100")
       return {
@@ -512,10 +570,14 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
     }
     if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
     if (path.includes("/statuses?")) return [];
-    if (path === "actions/runs/500/attempts/1/jobs?per_page=100")
+    if (path === "actions/runs/500/attempts/1/jobs?per_page=100") {
+      rerunJobsReads++;
       return { total_count: 1, jobs: [failedAttempt1Job] };
-    if (path === "actions/runs/500/jobs?per_page=100")
+    }
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      rerunJobsReads++;
       return { total_count: 1, jobs: [failedAttempt1Job] };
+    }
     throw Error(`Unexpected path: ${path}`);
   };
   const db2 = new Database(":memory:");
@@ -531,9 +593,12 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
     ),
   ).toBe("blocked");
   expect(runsReads).toBe(2);
+  expect(rerunJobsReads).toBe(0);
 
   // 3. Workflow catalog changes between loopCI's initial catalog read and dependencyCI's fresh catalog read.
   let catalogReads = 0;
+  let catalogJobsReads = 0;
+  let confirmGreenCalls = 0;
   const catalogChangeApi: LoopPullAPI = async (path: string) => {
     if (path === "actions/workflows?per_page=100") {
       catalogReads++;
@@ -551,7 +616,8 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
       return { total_count: 1, workflow_runs: [{ ...run, conclusion: "success" }] };
     if (path.includes("/check-runs?")) return { total_count: 0, check_runs: [] };
     if (path.includes("/statuses?")) return [];
-    if (path === "actions/runs/500/jobs?per_page=100")
+    if (path === "actions/runs/500/jobs?per_page=100") {
+      catalogJobsReads++;
       return {
         total_count: 1,
         jobs: [
@@ -562,9 +628,13 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
           },
         ],
       };
+    }
     throw Error(`Unexpected path: ${path}`);
   };
-  catalogChangeApi.confirmGreen = async () => true;
+  catalogChangeApi.confirmGreen = async () => {
+    confirmGreenCalls++;
+    return true;
+  };
   const db3 = new Database(":memory:");
   expect(
     await loopCI(
@@ -578,4 +648,6 @@ test("loopCI returns blocked when a failed workflow is rerun between reads", asy
     ),
   ).toBe("blocked");
   expect(catalogReads).toBe(2);
+  expect(catalogJobsReads).toBe(0);
+  expect(confirmGreenCalls).toBe(0);
 });
