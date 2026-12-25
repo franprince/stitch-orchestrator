@@ -54,7 +54,12 @@ For 20–22 use the existing SQLite claims to admit full reviews under shared ca
 
 For the manual switch to the attested worker image, retain deployment reporting by accepting its pinned GHCR digest in the host collector. Keep the existing identity checks and the GitHub requirement for Bookmark Save.
 
+## Batch progress
+
+- 32. After confirming the direct CI failure in Worker.step, signal an unavailable Loop review to dispatch. Exclude the reserved PR during planning and keep all quota, CI and final admission checks. Exercise the retry across restarts and allow one base refresh when the original retry lacks approval.
+- 33. Let LoopCycle verify a queued recovery with matching task, PR, head and current reservation. Apply the same restrictions as for CI retries in LoopReview, but check the current develop tip for recovery. Verify approvals, rejected decisions and changed heads offline.
+
 ## Read-only inspection and base-branch advice
 
-- 32. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, and emit the neutral `readonly` (`Solo lectura`) verdict for clean read-only alternatives.
-- 33. Replace disabled row checkboxes and `Iniciar` buttons with `Ver detalle` on read-only pending rows, open the read-only `Detalle de solución` modal in `src/ui/loops.js`, surface `Solo lectura` sidebar badges, multi-project capacity counts and a consolidated read-only alert, and keep `README.md` and `advisorHelp()` aligned with the advisor and panel.
+- 34. Preserve `baseBranch` from `StitchLoops.workspaceBranch()` on `Board` and `Loops.snapshot()`, match advisor PRs against `project.baseBranch || "develop"` in `src/loop-advisor.ts`, and emit the neutral `readonly` (`Solo lectura`) verdict for clean read-only alternatives.
+- 35. Replace disabled row checkboxes and `Iniciar` buttons with `Ver detalle` on read-only pending rows, open the read-only `Detalle de solución` modal in `src/ui/loops.js`, surface `Solo lectura` sidebar badges, multi-project capacity counts and a consolidated read-only alert, and keep `README.md` and `advisorHelp()` aligned with the advisor and panel.

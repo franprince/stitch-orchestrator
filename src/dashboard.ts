@@ -34,6 +34,7 @@ import { integrationRows } from "./pr-maintenance";
 import { processingFor } from "./processing";
 import type { Repo } from "./queue";
 import type { OnboardingStatus } from "./reasons";
+import type { Release } from "./release-recovery";
 import { publishing, type Releases } from "./releases";
 import { oid } from "./review-patch";
 import { preliminaryWith } from "./review-report";
@@ -47,6 +48,51 @@ import { type Batch, newerBatchLookup, type RetryCIContext, type Worker } from "
 
 const origin = "https://stitch.franprince.dev";
 const random = () => randomBytes(32).toString("hex");
+
+export type DashboardRelease = Pick<
+  Release,
+  | "repo"
+  | "version"
+  | "state"
+  | "start"
+  | "main"
+  | "sha"
+  | "pr"
+  | "merge"
+  | "message"
+  | "ciUrl"
+  | "reason"
+  | "sourceVersion"
+  | "refreshed"
+  | "blocker"
+  | "onlyPR"
+  | "failures"
+  | "retryAt"
+  | "lastError"
+>;
+
+export function dashboardRelease(x: Release): DashboardRelease {
+  return {
+    repo: x.repo,
+    version: x.version,
+    state: x.state,
+    start: x.start,
+    ...(x.main !== undefined ? { main: x.main } : {}),
+    ...(x.sha !== undefined ? { sha: x.sha } : {}),
+    ...(x.pr !== undefined ? { pr: x.pr } : {}),
+    ...(x.merge !== undefined ? { merge: x.merge } : {}),
+    ...(x.message !== undefined ? { message: x.message } : {}),
+    ...(x.ciUrl !== undefined ? { ciUrl: x.ciUrl } : {}),
+    ...(x.reason !== undefined ? { reason: x.reason } : {}),
+    ...(x.sourceVersion !== undefined ? { sourceVersion: x.sourceVersion } : {}),
+    ...(x.refreshed !== undefined ? { refreshed: x.refreshed } : {}),
+    ...(x.blocker !== undefined ? { blocker: x.blocker } : {}),
+    ...(x.onlyPR !== undefined ? { onlyPR: x.onlyPR } : {}),
+    ...(x.failures !== undefined ? { failures: x.failures } : {}),
+    ...(x.retryAt !== undefined ? { retryAt: x.retryAt } : {}),
+    ...(x.lastError !== undefined ? { lastError: x.lastError } : {}),
+  };
+}
 
 function weakEtag(...parts: string[]) {
   const hash = createHash("sha256");
@@ -909,7 +955,8 @@ export class Dashboard {
     // A busy project should not hide another project's most recent release.
     const releases = this.releases
       .listRecentPerRepo(this.repos, 12)
-      .sort((a, b) => b.start - a.start);
+      .sort((a, b) => b.start - a.start)
+      .map(dashboardRelease);
     const currentBatches = queryBatches(
       batches,
       rows,

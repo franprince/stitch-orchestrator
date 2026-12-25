@@ -58,7 +58,10 @@
 
 - [x] 31. Reproduce a busy goal starving independent suggestions, verify the guarded assessment path, and run the repository checks.
 
+- [x] 32. Verify a blocked original retry does not monopolize unrelated work or lose its reservation.
+- [x] 33. Verify queued recovery admission, protected actions and project checks.
+
 ## Read-only inspection and base-branch advice
 
-- [x] 32. Verify `baseBranch` preservation, base-branch PR matching, and neutral `readonly` (`Solo lectura`) advice in `src/loop-apps.test.ts` and `src/loops.test.ts`.
-- [x] 33. Verify read-only `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
+- [x] 34. Verify `baseBranch` preservation, base-branch PR matching, and neutral `readonly` (`Solo lectura`) advice in `src/loop-apps.test.ts` and `src/loops.test.ts`.
+- [x] 35. Verify read-only `Ver detalle` / `Detalle de solución` modal, sidebar/capacity/consolidated alert UI, `advisorHelp()` copy, and `README.md` / spec alignment in `src/dashboard.test.ts`.
