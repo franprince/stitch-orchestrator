@@ -333,6 +333,10 @@ export function dashboardPage(
   nonce: string,
   preview = false,
 ) {
+  // Older workers omit the tenant fields until their first coordinated rollout.
+  const owner = data.githubOwner ?? "franprince";
+  if (typeof owner !== "string" || !/^[a-zA-Z0-9-]{1,39}$/.test(owner))
+    throw Error("Invalid dashboard owner");
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
   return frame(
     "Panel",
@@ -348,7 +352,7 @@ export function dashboardPage(
       <details class="menu" id="account">
         <summary class="flex" aria-label="Cuenta">${avatar}${icon("down")}</summary>
         <div class="popover">
-          <strong>franprince</strong>
+          <strong>${owner}</strong>
           <button type="button" id="account-service" aria-haspopup="dialog">${icon("pulse")}Estado del servicio</button>
           <a href="/">${icon("pulse")}<span>Salud pública</span>${icon("external")}</a>
           <form action="/dashboard/logout" method="post">${csrf}<button>${icon("logout")}Salir</button></form>

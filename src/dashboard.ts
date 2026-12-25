@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
-import { DASHBOARD_ORIGIN } from "./config";
+import { DASHBOARD_ORIGIN, GITHUB_OWNER, REPO_SLUGS } from "./config";
 import { ConflictFixes } from "./conflict-fixes";
 import { dashboardCookie as cookie, dashboardHeaders, dashboardSession } from "./dashboard-http";
 import {
@@ -1037,6 +1037,8 @@ export class Dashboard {
     }
     return {
       ...base,
+      githubOwner: GITHUB_OWNER,
+      repoSlugs: REPO_SLUGS,
       deployments: state.deployments,
       postMerge: Object.keys(state.postMerge).length ? state.postMerge : undefined,
       dependabot: state.dependabot,

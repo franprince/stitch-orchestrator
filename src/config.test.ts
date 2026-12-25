@@ -15,9 +15,11 @@ import {
 } from "./config";
 
 test("config exports expected default tenant values", () => {
-  expect(GITHUB_OWNER).toBe(DEFAULT_GITHUB_OWNER);
-  expect(DASHBOARD_ORIGIN).toBe(DEFAULT_DASHBOARD_ORIGIN);
-  expect(OAUTH_CALLBACK_URL).toBe("https://stitch.franprince.dev/dashboard/callback");
+  expect(GITHUB_OWNER).toBe(githubOwner());
+  expect(DEFAULT_GITHUB_OWNER).toBe("franprince");
+  expect(DASHBOARD_ORIGIN).toBe(dashboardOrigin());
+  expect(DEFAULT_DASHBOARD_ORIGIN).toBe("https://stitch.franprince.dev");
+  expect(OAUTH_CALLBACK_URL).toBe(oauthCallbackUrl());
   expect(githubOwner({})).toBe("franprince");
   expect(dashboardOrigin({})).toBe("https://stitch.franprince.dev");
   expect(oauthCallbackUrl({})).toBe("https://stitch.franprince.dev/dashboard/callback");
@@ -56,18 +58,22 @@ test("config accepts valid overrides and rejects malformed owner or origin", () 
 test("slug, fullName, githubPrUrl, and repoAliases handle renames and legacy aliases", () => {
   expect(slug("brave-video-downloader")).toBe("video-downloader-plugin");
   expect(slug("nihongo-renshuu")).toBe("nihongo-renshuu");
-  expect(fullName("brave-video-downloader")).toBe("franprince/video-downloader-plugin");
+  expect(fullName("brave-video-downloader", DEFAULT_GITHUB_OWNER)).toBe(
+    "franprince/video-downloader-plugin",
+  );
   expect(fullName("brave-video-downloader", "acme")).toBe("acme/video-downloader-plugin");
-  expect(githubPrUrl("spoty-stats", 42)).toBe("https://github.com/franprince/spoty-stats/pull/42");
+  expect(githubPrUrl("spoty-stats", 42, DEFAULT_GITHUB_OWNER)).toBe(
+    "https://github.com/franprince/spoty-stats/pull/42",
+  );
   expect(githubPrUrl("spoty-stats", 42, "acme")).toBe(
     "https://github.com/acme/spoty-stats/pull/42",
   );
 
-  expect(repoAliases("brave-video-downloader")).toEqual([
+  expect(repoAliases("brave-video-downloader", DEFAULT_GITHUB_OWNER)).toEqual([
     "franprince/video-downloader-plugin",
     "franprince/brave-video-downloader",
   ]);
-  expect(repoAliases("nihongo-renshuu")).toEqual([
+  expect(repoAliases("nihongo-renshuu", DEFAULT_GITHUB_OWNER)).toEqual([
     "franprince/nihongo-renshuu",
     "franprince/japanese-practice",
   ]);

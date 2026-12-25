@@ -2,6 +2,7 @@
 // Never send patches, tokens or routine details to the runner host.
 import type { Database } from "bun:sqlite";
 import { checks, workflows } from "./ci";
+import { DEFAULT_GITHUB_OWNER, GITHUB_OWNER } from "./config";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
 import { pendingChecks } from "./loop-checks";
@@ -156,6 +157,7 @@ export function requests(
 
 // Production retries have no open PR. Never route them through the label dispatcher.
 export function productionRequest(db: Database, enabled: string[], publish: string[]) {
+  if (GITHUB_OWNER !== DEFAULT_GITHUB_OWNER) return;
   const repo = "asaichi-coffee";
   if (
     !enabled.includes(repo) ||
