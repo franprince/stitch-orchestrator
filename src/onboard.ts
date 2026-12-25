@@ -1,4 +1,5 @@
 import { checks, inferredCI, workflows } from "./ci-config";
+import { GITHUB_OWNER } from "./config";
 import type { API } from "./github";
 import { builtins, fullName, type Pull, type Repo, slug, targets } from "./queue";
 import { reviewCredentials } from "./review-model";
@@ -6,10 +7,13 @@ import { reviewCredentials } from "./review-model";
 type Env = Record<string, string | undefined>;
 
 export function projectName(raw: string) {
-  const name = raw
-    .trim()
-    .replace(/^(?:https:\/\/github\.com\/)?franprince\//, "")
-    .replace(/\/$/, "");
+  const trimmed = raw.trim();
+  const prefix = GITHUB_OWNER + "/";
+  const github = "https://github.com/";
+  const path = trimmed.startsWith(github) ? trimmed.slice(github.length) : trimmed;
+  if (trimmed.startsWith(github) && !path.startsWith(prefix))
+    throw Error("Nombre de proyecto no válido");
+  const name = (path.startsWith(prefix) ? path.slice(prefix.length) : path).replace(/\/$/, "");
   if (
     !/^[a-z0-9][a-z0-9-]{0,99}$/.test(name) ||
     name.endsWith("-opus") ||

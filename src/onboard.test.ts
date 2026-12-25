@@ -27,6 +27,11 @@ const pull = (number: number, ref = "stitch/update", owner = "franprince/") => (
 test("reject ambiguous targets and workflow paths, preserve the stable Brave key", () => {
   for (const raw of [
     "bad/name",
+    "https://github.com/other-user",
+    "https://github.com/other-user/",
+    "https://github.com/franprince",
+    "https://github.com/franprince/",
+    "https://github.com/other-user/demo",
     "franprince/../other",
     "constructor",
     "stitch-orchestrator",

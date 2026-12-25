@@ -1,3 +1,4 @@
+import { GITHUB_OWNER } from "./config";
 import { type API, GitHubError, githubRetryAt, postMergeAPI } from "./github";
 import { fullName } from "./queue";
 import { digest, validSha } from "./release-recovery";
@@ -176,8 +177,8 @@ async function workflows(api: API, repo: string, sha: string, ref: string, verif
           (r) =>
             r.head_sha === head &&
             r.head_repository.private &&
-            r.actor?.login === "franprince" &&
-            r.triggering_actor?.login === "franprince",
+            r.actor?.login === GITHUB_OWNER &&
+            r.triggering_actor?.login === GITHUB_OWNER,
         ),
     );
     const commit = await api("git/commits/" + head);

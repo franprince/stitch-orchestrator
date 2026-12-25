@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { apiQuotas } from "./api-quotas";
 import { mapWithConcurrency } from "./concurrency";
+import { repoAliases } from "./config";
 import { fullName } from "./queue";
 import { parseRetryAfterMs, stitchHeaders } from "./stitch";
 
@@ -167,8 +168,7 @@ function goal(
 }
 
 function task(repo: string, base: string, t: any, fallback?: string): LoopTask {
-  const names = [fullName(repo), "franprince/" + repo];
-  if (repo === "nihongo-renshuu") names.push("franprince/japanese-practice");
+  const names = repoAliases(repo);
   let pr: number | undefined;
   let ambiguousPR = false;
   for (const artifact of t.artifacts ?? []) {

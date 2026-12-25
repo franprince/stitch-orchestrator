@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { apiQuotas } from "./api-quotas";
+import { githubPrUrl, repoAliases } from "./config";
 import { slug } from "./queue";
 import type { Batch } from "./worker";
 
@@ -140,8 +141,7 @@ export function initFeedbackTable(db: Database) {
   initializedDbs.add(db);
 }
 
-const prLink = (repo: string, pr: number) =>
-  "https://github.com/franprince/" + repo + "/pull/" + pr;
+const prLink = (repo: string, pr: number) => githubPrUrl(repo, pr);
 
 type PendingBatch = {
   batch: Batch;
@@ -155,10 +155,11 @@ type PendingBatch = {
 function buildPendingBatch(b: Batch, attempts = 0): PendingBatch {
   const sources = b.items.map((i) => prLink(slug(b.repo), i.pr));
   const aliases = new Map<string, number>();
+  const repoNames = repoAliases(b.repo);
   for (const { pr } of b.items) {
-    aliases.set(prLink(slug(b.repo), pr), pr);
-    aliases.set(prLink(b.repo, pr), pr);
-    if (b.repo === "nihongo-renshuu") aliases.set(prLink("japanese-practice", pr), pr);
+    for (const name of repoNames) {
+      aliases.set(`https://github.com/${name}/pull/${pr}`, pr);
+    }
   }
   return {
     batch: b,

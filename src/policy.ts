@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { GITHUB_OWNER } from "./config";
 import {
   DEFAULT_STITCH_BACKOFF_MS,
   postStitchContext,
@@ -9,7 +10,7 @@ import {
 
 function policy(repo: string) {
   return [
-    "# Integración de Stitch Loop · franprince/" + repo,
+    `# Integración de Stitch Loop · ${GITHUB_OWNER}/${repo}`,
     "",
     "Usá develop como rama de partida y destino de todos los fixes y features. Creá las propuestas en ramas stitch/ del mismo repositorio y abrí los PRs contra develop. Reservá main para releases creadas desde develop por el orquestador. No hagas merges directos ni despliegues.",
     "",
@@ -46,8 +47,8 @@ export async function notifyPolicy(
     root,
     token,
     {
-      description: "Política de integración para franprince/" + repo,
-      annotations: { repository: "franprince/" + repo },
+      description: `Política de integración para ${GITHUB_OWNER}/${repo}`,
+      annotations: { repository: `${GITHUB_OWNER}/${repo}` },
       data: policy(repo),
     },
     request,
