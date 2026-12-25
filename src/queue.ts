@@ -20,7 +20,7 @@ export type Pull = {
   base: { ref: string };
   head: { ref: string; sha: string; repo: { full_name: string } | null };
 };
-type Job = {
+export type Job = {
   repo: Repo;
   num: number;
   sha: string;
@@ -30,6 +30,10 @@ type Job = {
   session: string | null;
   draft: number;
   active: number;
+};
+export type Sync = {
+  repo: string;
+  synced: string;
 };
 
 export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) {

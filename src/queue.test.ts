@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { collect, type Pull, Queue } from "./queue";
+import { createQueueServerHandler, matchesIfNoneMatch, QueueSnapshotCache } from "./queue-cache";
 import { dispatch, fireRoutine } from "./routine";
 
 const repo = "nihongo-renshuu";
@@ -490,6 +491,238 @@ test("startup upgrades an existing persistent queue store automatically and idem
     q2.db.close();
     q3.db.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("queue feed returns 200 with ETag and private no-cache, and serves 304 without re-reading jobs", async () => {
+  const q = new Queue();
+  q.replace(repo, [p]);
+  const listSpy = spyOn(q, "list");
+  const handle = createQueueServerHandler({
+    q,
+    repos: [repo],
+    pollMs: 900_000,
+    isHealthy: () => true,
+  });
+
+  // First unconditional request populates the cache and returns HTTP 200.
+  const first = handle(new Request("http://127.0.0.1/queue"));
+  expect(first.status).toBe(200);
+  expect(first.headers.get("cache-control")).toBe("private, no-cache");
+  expect(first.headers.get("content-type")).toBe("application/json; charset=utf-8");
+  const etag = first.headers.get("etag");
+  expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]{24}"$/);
+  expect(listSpy).toHaveBeenCalledTimes(1);
+
+  const firstBody = (await first.json()) as {
+    syncs: { repo: string; synced: string }[];
+    jobs: unknown[];
+  };
+  expect(firstBody.syncs).toHaveLength(1);
+  expect(firstBody.jobs).toHaveLength(1);
+
+  // Repeat unconditional request reuses cached snapshot without re-reading jobs.
+  const second = handle(new Request("http://127.0.0.1/queue"));
+  expect(second.status).toBe(200);
+  expect(second.headers.get("etag")).toBe(etag);
+  expect(second.headers.get("cache-control")).toBe("private, no-cache");
+  expect(await second.json()).toEqual(firstBody);
+  expect(listSpy).toHaveBeenCalledTimes(1);
+
+  // Conditional request with matching ETag returns 304 with empty body and zero DB reads.
+  const third = handle(
+    new Request("http://127.0.0.1/queue", { headers: { "If-None-Match": etag! } }),
+  );
+  expect(third.status).toBe(304);
+  expect(third.headers.get("etag")).toBe(etag);
+  expect(third.headers.get("cache-control")).toBe("private, no-cache");
+  expect(await third.text()).toBe("");
+  expect(listSpy).toHaveBeenCalledTimes(1);
+
+  // Strong form, comma-separated list, and wildcard all match per RFC 9110 weak comparison.
+  const strongEtag = etag!.replace(/^W\//, "");
+  for (const header of [strongEtag, `"other", ${etag}, "another"`, "*"]) {
+    const res = handle(
+      new Request("http://127.0.0.1/queue", { headers: { "If-None-Match": header } }),
+    );
+    expect(res.status).toBe(304);
+    expect(await res.text()).toBe("");
+  }
+  expect(listSpy).toHaveBeenCalledTimes(1);
+
+  // Non-matching If-None-Match returns 200 with cached body and still avoids re-reading jobs.
+  const mismatch = handle(
+    new Request("http://127.0.0.1/queue", { headers: { "If-None-Match": 'W/"stale-tag"' } }),
+  );
+  expect(mismatch.status).toBe(200);
+  expect(await mismatch.json()).toEqual(firstBody);
+  expect(listSpy).toHaveBeenCalledTimes(1);
+
+  // HEAD requests support conditional 304 and unconditional 200 with empty body.
+  const headHit = handle(
+    new Request("http://127.0.0.1/queue", { method: "HEAD", headers: { "If-None-Match": etag! } }),
+  );
+  expect(headHit.status).toBe(304);
+  expect(await headHit.text()).toBe("");
+  const headMiss = handle(new Request("http://127.0.0.1/queue", { method: "HEAD" }));
+  expect(headMiss.status).toBe(200);
+  expect(headMiss.headers.get("etag")).toBe(etag);
+  expect(await headMiss.text()).toBe("");
+  expect(listSpy).toHaveBeenCalledTimes(1);
+
+  expect(matchesIfNoneMatch(null, etag!)).toBe(false);
+  listSpy.mockRestore();
+});
+
+test("idle sync refreshes sync timestamps while preserving ETag and returning 304", async () => {
+  const q = new Queue();
+  q.replace(repo, [p]);
+  const handle = createQueueServerHandler({
+    q,
+    repos: [repo],
+    pollMs: 900_000,
+    isHealthy: () => true,
+  });
+
+  const initial = handle(new Request("http://127.0.0.1/queue"));
+  const initialEtag = initial.headers.get("etag")!;
+  const initialPayload = (await initial.json()) as {
+    syncs: { repo: string; synced: string }[];
+    jobs: unknown[];
+  };
+
+  // Simulate a later 15-minute scheduled sync with identical PR jobs and a newer timestamp.
+  q.replace(repo, [p]);
+  q.db.run("UPDATE syncs SET synced = ? WHERE repo = ?", ["2099-01-01T00:00:00.000Z", repo]);
+
+  // Conditional poll still gets 304 with the exact same ETag.
+  const conditional = handle(
+    new Request("http://127.0.0.1/queue", { headers: { "If-None-Match": initialEtag } }),
+  );
+  expect(conditional.status).toBe(304);
+  expect(conditional.headers.get("etag")).toBe(initialEtag);
+  expect(conditional.headers.get("cache-control")).toBe("private, no-cache");
+  expect(await conditional.text()).toBe("");
+
+  // Unconditional poll reflects the updated sync timestamp while keeping the same ETag.
+  const fresh = handle(new Request("http://127.0.0.1/queue"));
+  expect(fresh.status).toBe(200);
+  expect(fresh.headers.get("etag")).toBe(initialEtag);
+  const freshPayload = (await fresh.json()) as {
+    syncs: { repo: string; synced: string }[];
+    jobs: unknown[];
+  };
+  expect(freshPayload.syncs[0].synced).toBe("2099-01-01T00:00:00.000Z");
+  expect(freshPayload.syncs[0].synced).not.toBe(initialPayload.syncs[0].synced);
+  expect(freshPayload.jobs).toEqual(initialPayload.jobs);
+});
+
+test("snapshot rebuild reads jobs and syncs inside a single SQLite transaction", () => {
+  const q = new Queue();
+  q.replace(repo, [p]);
+  let inTransactionDuringList = false;
+  const origList = q.list.bind(q);
+  const listSpy = spyOn(q, "list").mockImplementation(() => {
+    inTransactionDuringList = q.db.inTransaction;
+    return origList();
+  });
+
+  const cache = new QueueSnapshotCache(q);
+  cache.get();
+  expect(inTransactionDuringList).toBe(true);
+  expect(q.db.inTransaction).toBe(false);
+  listSpy.mockRestore();
+});
+
+test("cross-process file-backed mutations invalidate the queue cache and emit fresh ETags over HTTP", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-queue-cache-"));
+  const dbPath = join(dir, "queue.sqlite");
+  const serverQueue = new Queue(dbPath);
+  const externalQueue = new Queue(dbPath);
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: createQueueServerHandler({
+      q: serverQueue,
+      repos: [repo],
+      pollMs: 900_000,
+      isHealthy: () => true,
+    }),
+  });
+  const baseUrl = `http://127.0.0.1:${server.port}`;
+
+  try {
+    serverQueue.replace(repo, [p]);
+
+    // 1. Initial fetch returns 200 with ETag and private revalidation Cache-Control.
+    const r1 = await fetch(`${baseUrl}/queue`);
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("cache-control")).toBe("private, no-cache");
+    const etag1 = r1.headers.get("etag")!;
+    expect(etag1).toMatch(/^W\/"[A-Za-z0-9_-]{24}"$/);
+    const body1 = (await r1.json()) as { jobs: { state: string; session: string | null }[] };
+    expect(body1.jobs).toHaveLength(1);
+    expect(body1.jobs[0].state).toBe("queued");
+
+    // 2. Repeat conditional poll gets 304 Not Modified.
+    const r2 = await fetch(`${baseUrl}/queue`, { headers: { "If-None-Match": etag1 } });
+    expect(r2.status).toBe(304);
+    expect(r2.headers.get("etag")).toBe(etag1);
+    expect(await r2.text()).toBe("");
+
+    // 3. External connection idle sync updates sync timestamp only -> ETag stays identical (304).
+    externalQueue.replace(repo, [p]);
+    externalQueue.db.run("UPDATE syncs SET synced = ? WHERE repo = ?", [
+      "2099-06-01T00:00:00.000Z",
+      repo,
+    ]);
+    const r3 = await fetch(`${baseUrl}/queue`, { headers: { "If-None-Match": etag1 } });
+    expect(r3.status).toBe(304);
+    expect(r3.headers.get("etag")).toBe(etag1);
+
+    // 4. External connection claims the job -> cache invalidates via PRAGMA data_version -> 200 + new ETag.
+    externalQueue.claim(repo, 1, sha);
+    const r4 = await fetch(`${baseUrl}/queue`, { headers: { "If-None-Match": etag1 } });
+    expect(r4.status).toBe(200);
+    const etag2 = r4.headers.get("etag")!;
+    expect(etag2).not.toBe(etag1);
+    const body4 = (await r4.json()) as { jobs: { state: string; session: string | null }[] };
+    expect(body4.jobs[0].state).toBe("starting");
+
+    // 5. External CLI subprocess finishes the job (`review --done`) -> cache invalidates -> 200 + new ETag.
+    const proc = Bun.spawn([process.execPath, "src/main.ts", "review", repo, "1", sha, "--done"], {
+      cwd: process.cwd(),
+      env: { ...process.env, DATA_DIR: dir },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await proc.exited).toBe(0);
+
+    const r5 = await fetch(`${baseUrl}/queue`, { headers: { "If-None-Match": etag2 } });
+    expect(r5.status).toBe(200);
+    const etag3 = r5.headers.get("etag")!;
+    expect(etag3).not.toBe(etag2);
+    const body5 = (await r5.json()) as { jobs: { state: string }[] };
+    expect(body5.jobs[0].state).toBe("done");
+
+    // 6. External connection removes the PR (empty active set) -> cache invalidates -> 200 + new ETag.
+    externalQueue.replace(repo, []);
+    const r6 = await fetch(`${baseUrl}/queue`, { headers: { "If-None-Match": etag3 } });
+    expect(r6.status).toBe(200);
+    const etag4 = r6.headers.get("etag")!;
+    expect(etag4).not.toBe(etag3);
+    const body6 = (await r6.json()) as { jobs: unknown[] };
+    expect(body6.jobs).toHaveLength(0);
+
+    // 7. Subsequent conditional poll with new ETag returns 304 again.
+    const r7 = await fetch(`${baseUrl}/queue`, { headers: { "If-None-Match": etag4 } });
+    expect(r7.status).toBe(304);
+    expect(r7.headers.get("etag")).toBe(etag4);
+  } finally {
+    server.stop(true);
+    externalQueue.db.close();
+    serverQueue.db.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

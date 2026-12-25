@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { github, githubCli } from "./github";
 import { collect, Queue, type Repo, targets } from "./queue";
+import { createQueueServerHandler } from "./queue-cache";
 import { reviewCredentials } from "./review-model";
 import { dispatch } from "./routine";
 
@@ -45,26 +46,12 @@ if (action === "sync") {
   Bun.serve({
     hostname: "127.0.0.1",
     port: Number(process.env.PORT || 3180),
-    fetch(req) {
-      const { hostname, pathname: path } = new URL(req.url);
-      // Stops a website from reading the private queue through DNS rebinding.
-      if (!["127.0.0.1", "localhost"].includes(hostname))
-        return new Response("Forbidden", { status: 403 });
-      if (path === "/health") {
-        // Also catches a poll that stopped running after a successful one.
-        const ok = healthy && q.fresh(repos, 2 * pollMs);
-        return Response.json({ healthy: ok }, { status: ok ? 200 : 503 });
-      }
-      if (path === "/queue")
-        return Response.json(
-          {
-            syncs: q.db.query("SELECT * FROM syncs").all(),
-            jobs: q.list(),
-          },
-          { headers: { "Cache-Control": "no-store" } },
-        );
-      return new Response("Not found", { status: 404 });
-    },
+    fetch: createQueueServerHandler({
+      q,
+      repos,
+      pollMs,
+      isHealthy: () => healthy,
+    }),
   });
 } else if (action === "list") {
   for (const j of q.list())
