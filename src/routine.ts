@@ -67,9 +67,10 @@ export async function dispatch(
   id: string,
   token: string,
   request: typeof fetch = fetch,
+  maxConcurrent = 1,
 ) {
   if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
-  q.claim(repo, num, sha);
+  q.claim(repo, num, sha, maxConcurrent);
   try {
     const session = await fireRoutine(
       id,

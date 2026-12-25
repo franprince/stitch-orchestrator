@@ -1,10 +1,15 @@
 import { mkdirSync } from "node:fs";
+import { inspectConcurrency } from "./batch-limits";
+import { parsePositiveInt, runBatchReviewCycle } from "./batch-review";
+import { mapWithConcurrency } from "./concurrency";
 import { github, githubCli } from "./github";
 import { collect, Queue, type Repo, targets } from "./queue";
 import { reviewCredentials } from "./review-model";
 import { dispatch } from "./routine";
 
 const pollMs = 900000;
+const maxConcurrent = parsePositiveInt(process.env.REVIEW_CONCURRENCY, inspectConcurrency);
+const timeoutMs = parsePositiveInt(process.env.GITHUB_TIMEOUT_MS, 30000);
 const dir = process.env.DATA_DIR || "./data";
 mkdirSync(dir, { recursive: true });
 const q = new Queue(dir + "/queue.sqlite");
@@ -14,7 +19,7 @@ const repo = name as Repo;
 const num = Number(number);
 
 async function sync(r: Repo) {
-  const api = process.env.GITHUB_TOKEN ? github(r) : githubCli(r);
+  const api = process.env.GITHUB_TOKEN ? github(r, { timeoutMs }) : githubCli(r, timeoutMs);
   const rows = await collect(r, (page) =>
     api("pulls?state=open&base=" + targets[r] + "&per_page=100&page=" + page),
   );
@@ -23,22 +28,28 @@ async function sync(r: Repo) {
 }
 async function refresh() {
   let ok = true;
-  for (const r of repos) {
+  await mapWithConcurrency(repos, Math.max(1, repos.length), async (r) => {
     try {
       await sync(r);
     } catch (e) {
       ok = false;
       console.error(r, String(e));
     }
-  }
+  });
   return ok;
 }
 if (action === "sync") {
   if (!(await refresh())) process.exitCode = 1;
+} else if (action === "cycle") {
+  const result = await runBatchReviewCycle({ q, repos, maxConcurrent, timeoutMs });
+  for (const err of result.errors) console.error(err.repo, err.num ?? "", err.message);
+  if (!result.ok) process.exitCode = 1;
 } else if (action === "serve") {
   let healthy = false;
   async function poll() {
-    healthy = await refresh();
+    const result = await runBatchReviewCycle({ q, repos, maxConcurrent, timeoutMs });
+    for (const err of result.errors) console.error(err.repo, err.num ?? "", err.message);
+    healthy = result.ok;
     setTimeout(poll, pollMs);
   }
   void poll();
@@ -86,7 +97,7 @@ if (action === "sync") {
   } else if (flag === "--fire") {
     await sync(repo);
     const { id, token } = reviewCredentials(repo, "sonnet", process.env);
-    const session = await dispatch(q, repo, num, sha, id, token);
+    const session = await dispatch(q, repo, num, sha, id, token, fetch, maxConcurrent);
     console.log("https://claude.ai/code/" + session);
   } else throw Error("Expected --fire or --done");
-} else throw Error("Expected sync, serve, list or review REPO NUMBER SHA --fire|--done");
+} else throw Error("Expected sync, cycle, serve, list or review REPO NUMBER SHA --fire|--done");

@@ -1094,15 +1094,16 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
     },
   );
 
-  // Launch tick: recheck each target before the serialized POST, keeping the call count linear.
+  // Launch tick: reuse the single cycle snapshot and dispatch concurrently without chunk barriers.
   stage = "launch";
   reset();
   await worker.launch({ repo, base_sha, items });
-  expect(inputsReads).toBe(N + 1);
-  expect(calls).toBe(11 * N + 1);
+  expect(inputsReads).toBe(1);
+  expect(calls).toBe(6 * N + 1);
   expect(posts).toHaveLength(N);
-  expect(maxPostInFlight).toBe(1);
-  expect(waves).toBeLessThanOrEqual(6 * N + 30);
+  expect(maxPostInFlight).toBeGreaterThan(1);
+  expect(maxPostInFlight).toBeLessThanOrEqual(5);
+  expect(waves).toBeLessThanOrEqual(20);
   expect(worker.all()[0].state).toBe("awaiting");
 
   // Poll tick: 61 calls in bounded parallel waves (>= 75% wave reduction vs 61).
@@ -1125,13 +1126,17 @@ test("multi-PR cloud-review launch scales linearly O(N) and reduces sequential n
   expect(routineCalls.map((c) => c.mode)).toEqual(["batch"]);
 });
 
-test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, mode or base change", async () => {
-  const batchItems = [
-    { pr: 11, paths: ["src/a.ts"], head_sha: "1".repeat(40), lines: 2 },
-    { pr: 12, paths: ["src/b.ts"], head_sha: "2".repeat(40), lines: 2 },
-    { pr: 13, paths: ["src/c.ts"], head_sha: "3".repeat(40), lines: 2 },
-  ];
-  for (const trigger of ["pause", "mode", "stale"] as const) {
+test("beforeSend aborts remaining outbound sends immediately on mid-tick pause or mode change without per-PR inputs re-fetches", async () => {
+  const batchItems = Array.from({ length: 7 }, (_, idx) => {
+    const pr = 11 + idx;
+    return {
+      pr,
+      paths: [`src/f${pr}.ts`],
+      head_sha: (idx + 1).toString(16).padStart(2, "0").repeat(20),
+      lines: 2,
+    };
+  });
+  for (const trigger of ["pause", "mode"] as const) {
     const s = sandbox(batchItems);
     let inputsReads = 0;
     const baseApi = s.api;
@@ -1143,8 +1148,6 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, 
         if (m === "POST" && p === "issues/11/comments") {
           if (trigger === "pause") {
             s.worker.controls.change(new URLSearchParams("revision=0&action=pause"), [repo]);
-          } else if (trigger === "stale") {
-            s.signals.stale = true;
           } else {
             s.env.NIHONGO_RENSHUU_REVIEW_MODE = "cli";
           }
@@ -1152,8 +1155,8 @@ test("beforeSend aborts remaining outbound sends immediately on mid-tick pause, 
         return res;
       };
     await s.start();
-    expect(inputsReads).toBe(trigger === "stale" ? 3 : 2);
-    expect(s.posts.map((p) => p.p)).toEqual(["issues/11/comments"]);
+    expect(inputsReads).toBe(1);
+    expect(s.posts.length).toBeLessThan(batchItems.length);
     expect(s.current().state).toBe("hold");
     if (trigger === "pause") {
       expect(s.current().message).toBe("Revisión interrumpida por una pausa.");

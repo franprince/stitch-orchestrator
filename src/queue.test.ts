@@ -493,3 +493,44 @@ test("startup upgrades an existing persistent queue store automatically and idem
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("claim enforces configurable global concurrency cap across repos using covering index", () => {
+  const q = new Queue();
+  const sha1 = "1".repeat(40);
+  const sha2 = "2".repeat(40);
+  const sha3 = "3".repeat(40);
+  q.replace(repo, [
+    { ...p, number: 1, head: { ...p.head, sha: sha1 } },
+    { ...p, number: 2, head: { ...p.head, sha: sha2 } },
+  ]);
+  q.replace("spoty-stats", [
+    {
+      ...p,
+      number: 3,
+      head: { sha: sha3, ref: "stitch/c", repo: { full_name: "franprince/spoty-stats" } },
+    },
+  ]);
+
+  const plan = explainPlan(
+    q.db,
+    `UPDATE jobs SET state='starting'
+     WHERE repo=? AND num=? AND sha=? AND active=1 AND draft=0 AND state='queued'
+     AND (SELECT COUNT(*) FROM jobs WHERE state IN ('starting','running','unknown')) < ?`,
+    repo,
+    1,
+    sha1,
+    2,
+  ).join(" | ");
+  expect(plan).toContain("USING COVERING INDEX idx_jobs_in_flight");
+  expect(plan).not.toMatch(/\bSCAN jobs\b/);
+
+  q.claim(repo, 1, sha1, 2);
+  q.claim("spoty-stats", 3, sha3, 2);
+  expect(q.inFlightCount()).toBe(2);
+  expect(() => q.claim(repo, 2, sha2, 2)).toThrow("Busy, draft, stale or already dispatched");
+
+  q.finish(repo, 1, sha1, "done");
+  expect(q.inFlightCount()).toBe(1);
+  q.claim(repo, 2, sha2, 2);
+  expect(q.inFlightCount()).toBe(2);
+});

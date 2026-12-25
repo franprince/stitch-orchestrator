@@ -5,9 +5,14 @@ import { builtins, fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
-export function github(repo: Repo): API {
+export type GitHubOptions = {
+  timeoutMs?: number;
+  request?: typeof fetch;
+};
+
+export function github(repo: Repo, options?: GitHubOptions): API {
   if (repo === ownRepo || !Object.hasOwn(targets, repo)) throw Error("Unknown repo");
-  return repository(repo);
+  return repository(repo, options?.request, false, options?.timeoutMs);
 }
 
 export const codexCommand = "@codex review";
@@ -174,7 +179,12 @@ function observeQuota(res: Response) {
   }
 }
 
-function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API {
+function repository(
+  repo: Repo,
+  request?: typeof fetch,
+  cacheReads = false,
+  timeoutMs = 30000,
+): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
@@ -199,7 +209,7 @@ function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API
       },
       redirect: log ? "manual" : "error",
       body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     apiQuotas.observe("GitHub REST", res);
     if (restToken === token) observeQuota(res);
