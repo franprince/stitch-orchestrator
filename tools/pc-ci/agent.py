@@ -142,6 +142,19 @@ def ssh_control_path():
     return str(ctl_dir / "%C")
 
 
+def _discard_ssh_master(host, ctl_path):
+    try:
+        subprocess.run(
+            ["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+             "-oForwardAgent=no", "-oControlPath=" + ctl_path,
+             "-O", "exit", "--", host],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def queue(managed=False, completion=None, ack=None, snapshot=False):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
@@ -162,12 +175,18 @@ def queue(managed=False, completion=None, ack=None, snapshot=False):
         remote += "pc-queue.ts managed" if managed else "pc-queue.ts"
     if not host:
         raise ValueError("Missing SSH target")
-    output = subprocess.check_output(
-        ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-         "-oConnectTimeout=8", "-oForwardAgent=no",
-         "-oControlMaster=auto", "-oControlPersist=90s",
-         "-oControlPath=" + ssh_control_path(),
-         "--", host, remote], timeout=90 if completion else 25)
+    ctl_path = ssh_control_path()
+    try:
+        output = subprocess.check_output(
+            ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+             "-oConnectTimeout=8", "-oForwardAgent=no",
+             "-oServerAliveInterval=5", "-oServerAliveCountMax=3",
+             "-oControlMaster=auto", "-oControlPersist=90s",
+             "-oControlPath=" + ctl_path,
+             "--", host, remote], timeout=90 if completion else 25)
+    except subprocess.TimeoutExpired:
+        _discard_ssh_master(host, ctl_path)
+        raise
     if not completion and ack is None:
         return json.loads(output)
 

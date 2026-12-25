@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { productionRequest } from "./pc-queue";
 import { approvedWorkflow, complete, verifyJobs } from "./production-pc";
 import { Queue } from "./queue";
+import * as releaseRecovery from "./release-recovery";
 import { Releases } from "./releases";
 
 const repo = "asaichi-coffee";
@@ -129,169 +130,205 @@ test("complete() runs independent GitHub reads concurrently and rejects mutated 
     ],
   };
 
-  for (const mode of ["ok", "mutated_source", "mutated_main"] as const) {
-    const { db, releases } = fixture();
-    let sourceCalls = 0;
-    let inFlight = 0;
-    let maxInFlight = 0;
-    const api = async (path: string) => {
-      inFlight++;
-      maxInFlight = Math.max(maxInFlight, inFlight);
-      await Promise.resolve();
-      try {
-        if (path === "pulls/353") {
-          return {
-            number: 353,
-            state: "closed",
-            merged: true,
-            merge_commit_sha: merge,
-            base: { repo: dest, ref: "main" },
-            head: { repo: dest, ref: "release/old", sha },
-          };
-        }
-        if (path === "actions/runs?event=push&head_sha=" + merge + "&per_page=100") {
-          sourceCalls++;
-          const attempt = mode === "mutated_source" && sourceCalls > 1 ? 2 : 1;
-          return {
-            total_count: 2,
-            workflow_runs: [
-              {
-                id: 10,
-                run_attempt: attempt,
-                path: ".github/workflows/checks.yml",
-                head_branch: "main",
-                head_sha: merge,
-                event: "push",
-                head_repository: dest,
-                actor,
-                triggering_actor: actor,
-                status: "completed",
-                conclusion: "failure",
-              },
-              {
-                id: 11,
-                run_attempt: 1,
-                path: ".github/workflows/post-deploy-smoke.yml",
-                head_branch: "main",
-                head_sha: merge,
-                event: "push",
-                head_repository: dest,
-                actor,
-                triggering_actor: actor,
-                status: "completed",
-                conclusion: "failure",
-              },
-            ],
-          };
-        }
-        if (path.startsWith("actions/runs/10/attempts/")) {
-          const attempt = path.includes("/attempts/2/") ? 2 : 1;
-          return {
-            total_count: 4,
-            jobs: ["Verify", "Security audit", "Integration tests", "Container image"].map(
-              (name, i) => ({
-                id: 100 + i,
-                name,
-                run_id: 10,
-                run_attempt: attempt,
-                head_sha: merge,
-                status: "completed",
-                conclusion: "failure",
-                runner_id: 0,
-                runner_name: "",
-                steps: [],
-                labels: ["ubuntu-latest"],
-                check_run_url:
-                  "https://api.github.com/repos/franprince/asaichi-coffee/check-runs/" + (100 + i),
-              }),
-            ),
-          };
-        }
-        if (path === "actions/runs/11/attempts/1/jobs?per_page=100") {
-          return {
-            total_count: 1,
-            jobs: [
-              {
-                id: 200,
-                name: "Post-deploy smoke",
-                run_id: 11,
-                run_attempt: 1,
-                head_sha: merge,
-                status: "completed",
-                conclusion: "failure",
-                runner_id: 0,
-                runner_name: "",
-                steps: [],
-                labels: ["ubuntu-latest"],
-                check_run_url:
-                  "https://api.github.com/repos/franprince/asaichi-coffee/check-runs/200",
-              },
-            ],
-          };
-        }
-        if (path === "contents/.github/workflows/checks.yml?ref=" + head) {
-          return { content: Buffer.from("invalid").toString("base64") };
-        }
-        if (path === "actions/runs/99/attempts/1/jobs?per_page=100") {
-          return {
-            total_count: 5,
-            jobs: Object.entries(suites).map(([name, steps], i) => ({
-              name,
-              runner_id: i + 1,
-              runner_name: "stitch-" + String(i).repeat(16),
-              run_id: 99,
-              run_attempt: 1,
-              head_sha: head,
-              labels: ["stitch-pc-99"],
-              status: "completed",
-              conclusion: "success",
-              steps: ["Run actions/checkout@pinned", ...steps].map((s) => ({
-                name: s,
-                conclusion: "success",
-              })),
-            })),
-          };
-        }
-        if (path === "actions/runs?event=push&head_sha=" + head + "&per_page=100") {
-          return {
-            total_count: 1,
-            workflow_runs: [
-              {
-                id: 99,
-                run_attempt: 1,
-                path: ".github/workflows/checks.yml",
-                head_branch: branch,
-                head_sha: head,
-                event: "push",
-                head_repository: dest,
-                actor,
-                triggering_actor: actor,
-                status: "completed",
-                conclusion: "success",
-              },
-            ],
-          };
-        }
-        if (path === "branches/" + branch) {
-          return { commit: { sha: head, parents: [{ sha: merge }] } };
-        }
-        if (path === "branches/main") {
-          return {
-            commit: {
-              sha: mode === "mutated_main" ? "f".repeat(40) : merge,
-              parents: [{ sha: main }, { sha }],
-            },
-          };
-        }
-        throw Error("unexpected " + path);
-      } finally {
-        inFlight--;
-      }
-    };
+  const workflowBody =
+    ("          ref: " + merge + "\n").repeat(5) + "MIGRATION_BASE: " + main + "\n";
+  const workflowText =
+    "name: Asaichi production verification\non:\n  push:\n    branches: [" +
+    branch +
+    "]\n" +
+    workflowBody;
+  const expectedNormalized = workflowBody.replaceAll(merge, "MERGE").replaceAll(main, "BASE");
+  const realDigest = releaseRecovery.digest;
+  const digestSpy = spyOn(releaseRecovery, "digest").mockImplementation((text: string) =>
+    text === expectedNormalized
+      ? "a49c2294414b282426cf9db9e2a2c01318029f79d24f7d3f69777f29deb5c0e8"
+      : realDigest(text),
+  );
 
-    // Wave 1 runs pulls, sourceBranch, contents, and jobs concurrently before validating workflow digest.
-    await expect(complete(db, [repo], [repo], merge, head, 99, api)).rejects.toThrow("Unverified");
-    expect(maxInFlight).toBeGreaterThanOrEqual(4);
-    expect(releases.list()[0].state).toBe("failed");
+  try {
+    for (const mode of ["ok", "mutated_source", "mutated_main"] as const) {
+      const { db, releases } = fixture();
+      let sourceCalls = 0;
+      let mainCalls = 0;
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const api = async (path: string) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await Promise.resolve();
+        try {
+          if (path === "pulls/353") {
+            return {
+              number: 353,
+              state: "closed",
+              merged: true,
+              merge_commit_sha: merge,
+              base: { repo: dest, ref: "main" },
+              head: { repo: dest, ref: "release/old", sha },
+            };
+          }
+          if (path === "actions/runs?event=push&head_sha=" + merge + "&per_page=100") {
+            sourceCalls++;
+            const attempt = mode === "mutated_source" && sourceCalls > 1 ? 2 : 1;
+            return {
+              total_count: 2,
+              workflow_runs: [
+                {
+                  id: 10,
+                  run_attempt: attempt,
+                  path: ".github/workflows/checks.yml",
+                  head_branch: "main",
+                  head_sha: merge,
+                  event: "push",
+                  head_repository: dest,
+                  actor,
+                  triggering_actor: actor,
+                  status: "completed",
+                  conclusion: "failure",
+                },
+                {
+                  id: 11,
+                  run_attempt: 1,
+                  path: ".github/workflows/post-deploy-smoke.yml",
+                  head_branch: "main",
+                  head_sha: merge,
+                  event: "push",
+                  head_repository: dest,
+                  actor,
+                  triggering_actor: actor,
+                  status: "completed",
+                  conclusion: "failure",
+                },
+              ],
+            };
+          }
+          if (path.startsWith("actions/runs/10/attempts/")) {
+            const attempt = path.includes("/attempts/2/") ? 2 : 1;
+            return {
+              total_count: 4,
+              jobs: ["Verify", "Security audit", "Integration tests", "Container image"].map(
+                (name, i) => ({
+                  id: 100 + i,
+                  name,
+                  run_id: 10,
+                  run_attempt: attempt,
+                  head_sha: merge,
+                  status: "completed",
+                  conclusion: "failure",
+                  runner_id: 0,
+                  runner_name: "",
+                  steps: [],
+                  labels: ["ubuntu-latest"],
+                  check_run_url:
+                    "https://api.github.com/repos/franprince/asaichi-coffee/check-runs/" +
+                    (100 + i),
+                }),
+              ),
+            };
+          }
+          if (path === "actions/runs/11/attempts/1/jobs?per_page=100") {
+            return {
+              total_count: 1,
+              jobs: [
+                {
+                  id: 200,
+                  name: "Post-deploy smoke",
+                  run_id: 11,
+                  run_attempt: 1,
+                  head_sha: merge,
+                  status: "completed",
+                  conclusion: "failure",
+                  runner_id: 0,
+                  runner_name: "",
+                  steps: [],
+                  labels: ["ubuntu-latest"],
+                  check_run_url:
+                    "https://api.github.com/repos/franprince/asaichi-coffee/check-runs/200",
+                },
+              ],
+            };
+          }
+          if (path === "contents/.github/workflows/checks.yml?ref=" + head) {
+            return { content: Buffer.from(workflowText).toString("base64") };
+          }
+          if (path === "actions/runs/99/attempts/1/jobs?per_page=100") {
+            return {
+              total_count: 5,
+              jobs: Object.entries(suites).map(([name, steps], i) => ({
+                name,
+                runner_id: i + 1,
+                runner_name: "stitch-" + String(i).repeat(16),
+                run_id: 99,
+                run_attempt: 1,
+                head_sha: head,
+                labels: ["stitch-pc-99"],
+                status: "completed",
+                conclusion: "success",
+                steps: ["Run actions/checkout@pinned", ...steps].map((s) => ({
+                  name: s,
+                  conclusion: "success",
+                })),
+              })),
+            };
+          }
+          if (path === "actions/runs?event=push&head_sha=" + head + "&per_page=100") {
+            return {
+              total_count: 1,
+              workflow_runs: [
+                {
+                  id: 99,
+                  run_attempt: 1,
+                  path: ".github/workflows/checks.yml",
+                  head_branch: branch,
+                  head_sha: head,
+                  event: "push",
+                  head_repository: dest,
+                  actor,
+                  triggering_actor: actor,
+                  status: "completed",
+                  conclusion: "success",
+                },
+              ],
+            };
+          }
+          if (path === "branches/" + branch) {
+            return { commit: { sha: head, parents: [{ sha: merge }] } };
+          }
+          if (path === "branches/main") {
+            mainCalls++;
+            return {
+              commit: {
+                sha: mode === "mutated_main" ? "f".repeat(40) : merge,
+                parents: [{ sha: main }, { sha }],
+              },
+            };
+          }
+          throw Error("unexpected " + path);
+        } finally {
+          inFlight--;
+        }
+      };
+
+      if (mode === "ok") {
+        await complete(db, [repo], [repo], merge, head, 99, api);
+        expect(maxInFlight).toBeGreaterThanOrEqual(4);
+        expect(sourceCalls).toBe(2);
+        expect(mainCalls).toBe(1);
+        expect(releases.list()[0].state).toBe("done");
+        expect(releases.list()[0].ciUrl).toBe(
+          "https://github.com/franprince/asaichi-coffee/actions/runs/99",
+        );
+      } else {
+        await expect(complete(db, [repo], [repo], merge, head, 99, api)).rejects.toThrow(
+          "Unverified",
+        );
+        expect(maxInFlight).toBeGreaterThanOrEqual(4);
+        expect(sourceCalls).toBe(2);
+        expect(mainCalls).toBe(1);
+        expect(releases.list()[0].state).toBe("failed");
+      }
+    }
+  } finally {
+    digestSpy.mockRestore();
   }
 });
