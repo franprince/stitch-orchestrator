@@ -22913,3 +22913,279 @@ test("confirmRepo busy guard and paused releaseDetail preserve En pausa and cons
   expect(resumedBtn.disabled).toBeFalse();
   expect(textOf(detailContent)).toContain("Solo comprueba");
 });
+
+test("dashboard snapshots strip internal release fields across page loads, polls, and actions while shrinking 4-repo and 8-repo payloads", async () => {
+  const internalFields = [
+    "dev",
+    "resumeCreation",
+    "ciStart",
+    "ciAfter",
+    "pc",
+    "policy",
+    "write",
+    "notesFrom",
+  ] as const;
+  const fullRelease = (r: string, i: number, now: number) => ({
+    repo: r,
+    version: `v1.0.${i}`,
+    state: i === 13 ? "blocked" : "done",
+    start: now - (20 - i) * 60_000,
+    main: "a".repeat(40),
+    sha: "b".repeat(40),
+    pr: 100 + i,
+    merge: "c".repeat(40),
+    message: "Production deployment blocked",
+    ciUrl: `https://github.com/franprince/${r}/actions/runs/${1000 + i}`,
+    reason: {
+      code: "production_deployment",
+      params: { state: "blocked", detail: "Checks pendientes", technicalDetail: "run 42" },
+    },
+    sourceVersion: `v1.0.${i}-rc1`,
+    refreshed: 2,
+    blocker: 77,
+    onlyPR: 1,
+    failures: 3,
+    retryAt: now + 300_000,
+    lastError: "502 Bad Gateway",
+    // Unused internal worker/recovery fields that must never appear in dashboard snapshots:
+    dev: "d".repeat(40),
+    resumeCreation: "pull" as const,
+    ciStart: now - 120_000,
+    ciAfter: now - 60_000,
+    pc: { run: 99, attempt: 2, checkIds: [11, 22, 33], requestedAt: now - 30_000 },
+    policy: { timeoutMinutes: 60, retries: 3, retryMinutes: 10 },
+    write: {
+      op: "notes" as const,
+      at: now - 10_000,
+      target: "main",
+      body: "Internal pending write body payload ".repeat(8),
+      sync: true,
+    },
+    notesFrom: "e".repeat(40),
+  });
+
+  const { panel, send, login } = setup();
+  const now = Date.UTC(2026, 11, 25, 12, 0, 0);
+  for (const r of [repo, "spoty-stats"]) {
+    for (let i = 0; i < 14; i++) {
+      const rel = fullRelease(r, i, now);
+      panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+        r,
+        rel.version,
+        JSON.stringify(rel),
+      ]);
+    }
+  }
+
+  // Worker storage still retains all internal fields for recovery.
+  const stored = panel.releases.listRecentPerRepo([repo], 1)[0];
+  expect(stored.dev).toBe("d".repeat(40));
+  expect(stored.resumeCreation).toBe("pull");
+  expect(stored.policy).toEqual({ timeoutMinutes: 60, retries: 3, retryMinutes: 10 });
+  expect(stored.write?.op).toBe("notes");
+  expect(stored.notesFrom).toBe("e".repeat(40));
+
+  const assertLeanReleases = (releases: any[], expectedPerRepo = 12) => {
+    const byRepo = new Map<string, any[]>();
+    for (const rel of releases) {
+      for (const key of internalFields) {
+        expect(Object.hasOwn(rel, key)).toBeFalse();
+      }
+      const list = byRepo.get(rel.repo) ?? [];
+      list.push(rel);
+      byRepo.set(rel.repo, list);
+    }
+    expect(byRepo.get(repo)?.length).toBe(expectedPerRepo);
+    expect(byRepo.get("spoty-stats")?.length).toBe(expectedPerRepo);
+    const sample = byRepo.get(repo)?.find((r) => r.version === "v1.0.13");
+    expect(sample).toEqual({
+      repo,
+      version: "v1.0.13",
+      state: "blocked",
+      start: now - 7 * 60_000,
+      main: "a".repeat(40),
+      sha: "b".repeat(40),
+      pr: 113,
+      merge: "c".repeat(40),
+      message: "Production deployment blocked",
+      ciUrl: `https://github.com/franprince/${repo}/actions/runs/1013`,
+      reason: {
+        code: "production_deployment",
+        params: { state: "blocked", detail: "Checks pendientes", technicalDetail: "run 42" },
+      },
+      sourceVersion: "v1.0.13-rc1",
+      refreshed: 2,
+      blocker: 77,
+      onlyPR: 1,
+      failures: 3,
+      retryAt: now + 300_000,
+      lastError: "502 Bad Gateway",
+    });
+  };
+
+  await login();
+
+  // 1. Page load: GET /dashboard embeds lean releases in inline snapshot.
+  const pageHtml = await (await send("")).text();
+  const match = pageHtml.match(/let data = (\{.*?\});\n/s);
+  expect(match).not.toBeNull();
+  const pageSnapshot = JSON.parse(match![1]);
+  assertLeanReleases(pageSnapshot.releases);
+
+  // 2. Poll: GET /dashboard/data returns lean releases.
+  const pollSnapshot = await (await send("/data")).json();
+  assertLeanReleases(pollSnapshot.releases);
+
+  // 3. Action: POST /dashboard/worker (JSON) returns lean releases.
+  const workerRes = await send(
+    "/worker",
+    {
+      csrf: pollSnapshot.csrf,
+      action: "pause",
+      revision: String(pollSnapshot.quota.revision),
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(workerRes.status).toBe(200);
+  const workerJson = await workerRes.json();
+  assertLeanReleases(workerJson.snapshot.releases);
+
+  // 4. Action: POST /dashboard/release (JSON) returns lean releases (including newly queued release without policy).
+  const releaseRes = await send(
+    "/release",
+    { csrf: workerJson.snapshot.csrf, repo, confirm: repo },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(releaseRes.status).toBe(200);
+  const releaseJson = await releaseRes.json();
+  expect(releaseJson.snapshot.releases.some((r: any) => r.state === "queued")).toBeTrue();
+  for (const rel of releaseJson.snapshot.releases) {
+    for (const key of internalFields) {
+      expect(Object.hasOwn(rel, key)).toBeFalse();
+    }
+  }
+
+  // 5. Measure payload size reduction at 4-repo and 8-repo configurations.
+  for (const repoCount of [4, 8]) {
+    const repoList = Array.from({ length: repoCount }, (_, idx) => `repo-${idx + 1}`);
+    const q = new Queue();
+    const dash = new Dashboard(
+      new Worker(q),
+      new Releases(q.db),
+      repoList,
+      repoList,
+      new GitHubLogin({ client: "test", key: "test", owner: "42" }),
+    );
+    for (const r of repoList) {
+      for (let i = 0; i < 12; i++) {
+        const rel = fullRelease(r, i, now);
+        q.db.run("INSERT INTO releases VALUES(?,?,?)", [r, rel.version, JSON.stringify(rel)]);
+      }
+    }
+    const leanSnapshot = dash.snapshot("csrf");
+    expect(leanSnapshot.releases).toHaveLength(repoCount * 12);
+    const fullRecords = dash.releases
+      .listRecentPerRepo(repoList, 12)
+      .sort((a, b) => b.start - a.start);
+    const leanBytes = Buffer.byteLength(JSON.stringify(leanSnapshot));
+    const fullBytes = Buffer.byteLength(JSON.stringify({ ...leanSnapshot, releases: fullRecords }));
+    expect(leanBytes).toBeLessThan(fullBytes);
+    expect(fullBytes - leanBytes).toBeGreaterThan(repoCount * 12 * 200);
+  }
+});
+
+test("overview renders skip hidden #deploys rebuilds and opening #releases renders all 12 releases immediately with zero fetches", async () => {
+  const now = Date.UTC(2026, 11, 25, 12, 0, 0);
+  const makeReleases = (r: string, tagPrefix = "v1") =>
+    Array.from({ length: 12 }, (_, idx) => ({
+      repo: r,
+      version: `${tagPrefix}.0.${12 - idx}`,
+      state: "done",
+      start: now - idx * 3600_000,
+      pr: 200 + idx,
+      main: "a".repeat(40),
+      sha: "b".repeat(40),
+      message: idx === 0 ? "Production deployment done" : "",
+    }));
+
+  const initialReleases = [...makeReleases(repo, "v1"), ...makeReleases("spoty-stats", "v2")].sort(
+    (a, b) => b.start - a.start,
+  );
+
+  let currentSnapshot = sampleSnapshot({
+    prRepos: [repo, "spoty-stats"],
+    repos: [repo, "spoty-stats"],
+    publish: [repo, "spoty-stats"],
+    releases: initialReleases,
+  });
+
+  const fetchedUrls: string[] = [];
+  const h = createPanelHarness(currentSnapshot, {
+    hash: "#resumen",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      fetchedUrls.push(String(url));
+      if (String(url).startsWith("/dashboard/data")) return Response.json(currentSnapshot);
+      return Response.json({ items: [], total: 0, batches: {} });
+    },
+  });
+
+  const publication = h.document.getElementById("publication");
+  expect(publication.hidden).toBeTrue();
+  // Initial overview render must not even touch or populate #deploys.
+  expect(h.elements.has("deploys")).toBeFalse();
+  const deploys = h.document.getElementById("deploys");
+  const history = h.document.getElementById("history");
+  expect(deploys.children).toHaveLength(0);
+
+  let deploysRebuildCount = 0;
+  const originalReplace = deploys.replaceChildren.bind(deploys);
+  deploys.replaceChildren = (...nodes: any[]) => {
+    deploysRebuildCount++;
+    return originalReplace(...nodes);
+  };
+
+  // Subsequent overview refreshes must perform zero #deploys rebuilds.
+  await h.api.refresh();
+  await h.api.refresh();
+  expect(deploysRebuildCount).toBe(0);
+  expect(deploys.children).toHaveLength(0);
+
+  // Even a direct showReleases() call while not on #releases must skip rebuilding #deploys.
+  h.api.showReleases([repo, "spoty-stats"]);
+  expect(history.hidden).toBeTrue();
+  expect(deploysRebuildCount).toBe(0);
+
+  // Opening #releases renders all embedded releases immediately with zero additional server fetches.
+  const fetchesBeforeOpen = fetchedUrls.length;
+  h.location.hash = "#releases";
+  h.window.onhashchange();
+  expect(fetchedUrls.length).toBe(fetchesBeforeOpen);
+  expect(publication.hidden).toBeFalse();
+  expect(history.hidden).toBeFalse();
+  expect(deploysRebuildCount).toBe(1);
+  expect(deploys.children).toHaveLength(24);
+
+  // Filtering to a single repo renders all 12 releases for that repo immediately without fetching.
+  h.elements.get("repo").value = repo;
+  h.elements.get("repo").onchange();
+  expect(fetchedUrls.length).toBe(fetchesBeforeOpen);
+  expect(deploysRebuildCount).toBe(2);
+  expect(deploys.children).toHaveLength(12);
+  expect(deploys.children[0].getAttribute("aria-label")).toContain(`${repo} v1.0.12`);
+  expect(deploys.children[11].getAttribute("aria-label")).toContain(`${repo} v1.0.1`);
+
+  // While #releases stays open, subsequent refreshes update visible history rows with current display fields.
+  currentSnapshot = {
+    ...currentSnapshot,
+    releases: currentSnapshot.releases.map((r: any) =>
+      r.repo === repo && r.version === "v1.0.12" ? { ...r, state: "failed" } : r,
+    ),
+  };
+  await h.api.refresh();
+  expect(deploysRebuildCount).toBe(3);
+  expect(deploys.children).toHaveLength(12);
+  expect(deploys.children[0].getAttribute("aria-label")).toContain("Falló");
+});
