@@ -493,4 +493,148 @@ class Native(unittest.TestCase):
                         (pathlib.Path(d) / "dispatched" / ("%d-%d" % (self.q["run"], self.q["attempt"]))).exists()
                     )
 
+    def test_six_workflows_six_jobs_bounds_peak_concurrency_to_six(self):
+        # Regression test: 6 workflows x 6 failed jobs must not nest ThreadPoolExecutors
+        # into 36 simultaneous get()/gh api calls; peak concurrency must stay <= 6
+        # while preserving internal concurrency (> 1).
+        import threading
+        import time
+
+        job_names = ["Job %d" % j for j in range(6)]
+        extra_jobs = "".join(
+            "  job%d:\n    name: %s\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo %d\n"
+            % (j, name, j)
+            for j, name in enumerate(job_names)
+        )
+        six_job_source = native.adapt(
+            (
+                "name: Six\n"
+                "on:\n"
+                "  pull_request:\n"
+                "    branches: [develop]\n"
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n" + extra_jobs
+            ).encode()
+        )[0]
+        paths = [".github/workflows/wf%d.yml" % i for i in range(6)]
+        tree_files = [
+            dict(path=p, type="blob", mode="100644", size=len(six_job_source), sha="sha6-%d" % i)
+            for i, p in enumerate(paths)
+        ]
+        head_dir = [dict(path=p, type="file", sha="sha6-%d" % i) for i, p in enumerate(paths)]
+        branch = "stitch/six-by-six"
+        pr = dict(
+            self.pr,
+            labels=[dict(name="stitch-ci")],
+            head=dict(ref=branch, repo=self.info, sha=self.head),
+        )
+        rows = []
+        flows = []
+        data = {
+            "": self.info,
+            "/branches/develop": dict(commit=dict(sha=self.base)),
+            "/git/trees/" + self.base + "?recursive=1": dict(tree=tree_files, truncated=False),
+            "/pulls/16": pr,
+            "/contents/.github/workflows?ref=" + self.head: head_dir,
+        }
+        job_id = 500
+        for i, p in enumerate(paths):
+            file_obj = dict(
+                type="file",
+                sha="sha6-%d" % i,
+                encoding="base64",
+                content=base64.b64encode(six_job_source).decode(),
+            )
+            data["/contents/" + p + "?ref=" + self.base] = file_obj
+            data["/contents/" + p + "?ref=" + self.head] = file_obj
+            run = dict(
+                path=p,
+                event="pull_request",
+                head_sha=self.head,
+                head_branch=branch,
+                head_repository=self.info,
+                id=300 + i,
+                run_attempt=1,
+                status="completed",
+                conclusion="failure",
+                pull_requests=[pr],
+                actor=dict(login=native.OWNER),
+            )
+            rows.append(run)
+            wf_jobs = []
+            check_ids = []
+            for name in job_names:
+                job_id += 1
+                check_ids.append(job_id)
+                wf_jobs.append(
+                    dict(
+                        name=name,
+                        id=job_id,
+                        run_id=run["id"],
+                        run_attempt=1,
+                        head_sha=self.head,
+                        runner_id=0,
+                        runner_name="",
+                        labels=["ubuntu-latest"],
+                        steps=[],
+                        status="completed",
+                        conclusion="failure",
+                    )
+                )
+                data["/check-runs/%d/annotations" % job_id] = [
+                    dict(annotation_level="failure", message=agent.BILLING)
+                ]
+            data["/actions/runs/%d/attempts/1/jobs?per_page=100" % run["id"]] = dict(
+                total_count=len(wf_jobs), jobs=wf_jobs
+            )
+            flows.append(
+                dict(
+                    workflow=p,
+                    run=run["id"],
+                    attempt=1,
+                    checkIds=check_ids,
+                    jobs=list(job_names),
+                )
+            )
+        q = dict(
+            repo=self.repo,
+            branch=branch,
+            head=self.head,
+            base=self.base,
+            pr=16,
+            loop=True,
+            custom=flows,
+            **flows[0],
+        )
+
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        annotation_calls = 0
+
+        def tracked_get(path):
+            nonlocal active, max_active, annotation_calls
+            with lock:
+                active += 1
+                if active > max_active:
+                    max_active = active
+                if path.startswith("/check-runs/"):
+                    annotation_calls += 1
+            try:
+                if path.startswith("/check-runs/"):
+                    time.sleep(0.03)
+                if path.startswith("/actions/runs?"):
+                    return dict(total_count=len(rows), workflow_runs=rows)
+                return data[path]
+            finally:
+                with lock:
+                    active -= 1
+
+        self.assertEqual(agent.decide(q, tracked_get), "label")
+        self.assertEqual(annotation_calls, 36)
+        self.assertGreater(max_active, 1)
+        self.assertLessEqual(max_active, 6)
+
+
 

@@ -420,8 +420,9 @@ def decision(q, get, labeled, rejected, verified=None):
         attempted = [j for j in jobs if not (j["conclusion"] == "skipped" and j["name"] in contract[2])]
         reject_checks.append(({**q, **flows[path], "jobs": [j["name"] for j in attempted]}, original, attempted))
 
-    for ok in _map_concurrent(lambda args: rejected(args[0], args[1], args[2], get), reject_checks):
-        check(ok)
+    # Iterate workflows serially so rejected()'s internal annotation pool never nests beyond MAX_WORKERS.
+    for args in reject_checks:
+        check(rejected(args[0], args[1], args[2], get))
 
     retried = False
     target = None
