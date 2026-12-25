@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
 import { inspectSource } from "./candidate";
 import { claimCodex, completeCodex } from "./codex-queue";
-import { type API, selectionAPI } from "./github";
+import { type API, GitHubError, selectionAPI } from "./github";
 import {
   type Board,
   type Generation,
@@ -692,6 +692,63 @@ test("a verified configured batch needs an approval for its precise head and bas
   expect(s.loops.allowsReview(repo, 8, "c".repeat(40), base)).toBeFalse();
   s.control.paused = true;
   expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
+});
+
+test("an unresolved PR allows independent proposals on its goal without regenerating it", async () => {
+  const s = fixture();
+  s.control.verdict = "wait";
+  const waiting = ["second", "third"].map((id) => ({ ...issue, id }));
+  s.board.activeInsights?.push(...waiting);
+  s.board.waiting = waiting;
+  for (const item of waiting) s.board.etags?.set(item.id, "e");
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_review", "assess second"]);
+  expect(s.loops.view().projects[0].tasks[0].progress).toBeTruthy();
+  await s.boot().tick();
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_review", "assess second", "assess third"]);
+  s.board.waiting = [];
+  s.board.activeInsights = [];
+  s.task.state = "ACTIVE";
+  s.task.insights = [];
+  await s.loops.tick();
+  expect(s.events).not.toContain("generate g");
+});
+
+test("busy goals skip reserved suggestions and revalidate Great before requesting proposals", async () => {
+  const s = fixture();
+  s.task.state = "ACTIVE";
+  const other = { ...issue, id: "other" };
+  s.board.waiting = [issue, other];
+  s.board.activeInsights?.push(other);
+  s.board.etags?.set(other.id, "e");
+  s.google.readGoal = async () => ({ ...s.goal, health: 3 });
+  await s.loops.tick();
+  expect(s.events).toEqual([]);
+  s.google.readGoal = async () => s.goal;
+  await s.loops.tick();
+  expect(s.events).toEqual(["assess other"]);
+});
+
+test("a lost assessment cannot hide a later retry or cause another send after restart", async () => {
+  const s = fixture();
+  s.task.state = "ACTIVE";
+  const waiting = ["lost", "refused"].map((id) => ({ ...issue, id }));
+  s.board.activeInsights?.push(...waiting);
+  s.board.waiting = waiting;
+  for (const item of waiting) s.board.etags?.set(item.id, "e");
+  s.google.assess = async (_r, _b, id) => {
+    s.events.push(id);
+    if (id === "lost") throw Error("lost");
+    throw new Refused("Stitch 429", 429);
+  };
+  await s.loops.tick();
+  await s.loops.tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["lost", "refused"]);
+  s.db.run("UPDATE loop_effects SET created=0 WHERE kind='assess'");
+  await s.boot().tick();
+  expect(s.events).toEqual(["lost", "refused", "refused"]);
 });
 
 test("assessment requests, running generation, uncertain generation and cooldown are durable", async () => {
@@ -1431,6 +1488,32 @@ test("a queued CI retry can regain exact admission on restart without repeating 
   expect(s.events).toHaveLength(1);
 });
 
+test("queued recovery renews only exact Loop admission on current develop without taking over writes", async () => {
+  for (const verdict of ["approve", "repair", "obsolete"] as const) {
+    const s = reviewFixture(verdict);
+    s.cycle.batches = [repo];
+    const b = reviewBatch("recovering");
+    b.base_sha = "f".repeat(40);
+    b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
+    s.history.push(b);
+    s.cycle.currentHold = (batch) => batch.id === b.id;
+    await s.loops.tick();
+    s.sign("verified");
+    const restarted = s.boot();
+    await restarted.tick();
+    expect(restarted.allowsReview(repo, 8, head, base)).toBe(verdict === "approve");
+    expect(restarted.allowsReview(repo, 8, head, b.base_sha)).toBeFalse();
+    expect(s.messages).toEqual([]);
+    expect(s.pr.state).toBe("open");
+    expect(s.events).toHaveLength(1);
+    expect(b.recovery[0].status).toBe("queued");
+    s.pr.head.sha = "c".repeat(40);
+    s.sync();
+    await s.boot().tick();
+    expect(s.events).toHaveLength(1);
+  }
+});
+
 test("a retry reservation never authorizes independent Loop repairs or closure", async () => {
   for (const verdict of ["repair", "obsolete"] as const) {
     const s = reviewFixture(verdict);
@@ -1641,6 +1724,32 @@ test("a delayed base refresh across polls and restarts leaves slots for new work
   s.db.run("UPDATE loop_effects SET created=created-310000 WHERE kind='routine-review'");
   await s.boot().tick();
   expect(s.fired).toHaveLength(6);
+});
+
+test("a direct retry without admission leaves a base refresh available for another PR", async () => {
+  const s = reviewFixture();
+  s.cycle.batches = [repo];
+  await s.loops.tick();
+  s.sign("verified");
+  await s.loops.tick();
+  s.board.tasks.push({
+    ...s.task,
+    id: "other",
+    assessment: "other",
+    state: "FAILED",
+    pr: 9,
+    insights: [],
+  });
+  s.history.push({
+    ...reviewBatch("retryQueued"),
+    pr: 9,
+    head,
+    direct: { branch: "stitch/other", tree: head, result: head },
+    items: [{ pr: 9, head_sha: head, paths: ["other.ts"] }],
+  });
+  s.pr.base.sha = "d".repeat(40);
+  await s.boot().tick();
+  expect(s.events).toHaveLength(2);
 });
 
 test("an active batch postpones base-only refreshes but not material findings", async () => {
@@ -2527,7 +2636,20 @@ test("a consumed, expired or wrong-head confirmation cannot jump the review queu
 test("a stale managed fallback updates only an approved, conflict-free PR once and waits for a new head", async () => {
   const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
   const old = "c".repeat(40);
+  const beforeCI = [
+    "no-runs",
+    "refused",
+    "executed",
+    "bad-source",
+    "modified",
+    "incomplete",
+    "denied",
+    "other-pr",
+    "extra-workflow",
+    "old-head-changed",
+  ];
   for (const mode of [
+    ...beforeCI,
     "ok",
     "unknown",
     "conflict",
@@ -2541,21 +2663,23 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
     "workflow",
     "pending",
   ]) {
+    const legacy = beforeCI.includes(mode);
     const s = reviewFixture(mode === "unapproved" ? "wait" : "approve");
     s.control.ci = true;
     const mock = s.cycle.client!(repo, 8, head);
-    loopFallback(
-      s.db,
-      repo,
-      8,
-      "stitch/test",
-      ["different", "repaired", "ran", "wrong-base", "wrong-pr"].includes(mode) ? old : head,
-      old,
-    ).save({
-      run: 21,
-      attempt: 1,
-      checkIds: [7],
-    });
+    if (!legacy)
+      loopFallback(
+        s.db,
+        repo,
+        8,
+        "stitch/test",
+        ["different", "repaired", "ran", "wrong-base", "wrong-pr"].includes(mode) ? old : head,
+        old,
+      ).save({
+        run: 21,
+        attempt: 1,
+        checkIds: [7],
+      });
     const writes: unknown[] = [];
     let moved = false;
     s.cycle.client = () => async (path, method, data) => {
@@ -2580,21 +2704,45 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
         return {
           base_commit: { sha: old },
           merge_base_commit: { sha: old },
+          files: legacy
+            ? [
+                {
+                  filename: ".github/workflows/stitch-ci.yml",
+                  status: mode === "modified" ? "modified" : "added",
+                  sha: head,
+                },
+              ]
+            : [],
           status: "ahead",
           ahead_by: 1,
           behind_by: 0,
         };
       if (path.startsWith("contents/.github/workflows/")) {
+        if (legacy && path.endsWith(head) && mode !== "old-head-changed")
+          throw new GitHubError(mode === "denied" ? 403 : 404, "GET", path);
         if (mode === "head") moved = true;
         return {
           type: "file",
           encoding: "base64",
-          sha: mode === "workflow" && path.endsWith(head) ? old : head,
-          content: Buffer.from(yaml).toString("base64"),
+          sha:
+            (mode === "workflow" || mode === "old-head-changed") && path.endsWith(head)
+              ? old
+              : head,
+          content: Buffer.from(mode === "bad-source" ? "unknown" : yaml).toString("base64"),
         };
       }
-      if (["repaired", "ran", "wrong-base", "wrong-pr"].includes(mode)) {
+      if (legacy || ["repaired", "ran", "wrong-base", "wrong-pr"].includes(mode)) {
         const workflow = ".github/workflows/stitch-ci.yml";
+        if (path.startsWith("actions/workflows?") && mode === "extra-workflow")
+          return {
+            total_count: 2,
+            workflows: [
+              { path: workflow, state: "active" },
+              { path: "other", state: "active" },
+            ],
+          };
+        if (path.startsWith("actions/runs?") && ["no-runs", "incomplete"].includes(mode))
+          return { total_count: mode === "incomplete" ? 1 : 0, workflow_runs: [] };
         if (path.startsWith("actions/workflows?"))
           return { total_count: 1, workflows: [{ path: workflow, state: "active" }] };
         if (path.startsWith("actions/runs?"))
@@ -2613,7 +2761,7 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
                 head_repository: { private: true, full_name: "franprince/" + repo },
                 pull_requests: [
                   {
-                    number: mode === "wrong-pr" ? 9 : 8,
+                    number: mode === "wrong-pr" || mode === "other-pr" ? 9 : 8,
                     head: { sha: head },
                     base: { ref: "develop", sha: mode === "wrong-base" ? base : old },
                   },
@@ -2634,7 +2782,9 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
                 conclusion: "failure",
                 runner_id: 0,
                 steps:
-                  mode === "ran" ? [{ name: "Run project checks", conclusion: "failure" }] : [],
+                  mode === "ran" || mode === "executed"
+                    ? [{ name: "Run project checks", conclusion: "failure" }]
+                    : [],
                 labels: ["ubuntu-latest"],
                 check_run_url: "https://api.github.com/repos/franprince/" + repo + "/check-runs/23",
               },
@@ -2652,8 +2802,9 @@ test("a stale managed fallback updates only an approved, conflict-free PR once a
     s.sign("verified");
     await s.boot().tick();
     await s.boot().tick();
-    expect(writes).toEqual(
-      ["ok", "unknown", "repaired"].includes(mode)
+    if (legacy) expect(pendingChecks(s.db, [repo])).toEqual([]);
+    expect(writes, mode).toEqual(
+      ["no-runs", "refused", "ok", "unknown", "repaired"].includes(mode)
         ? [["pulls/8/update-branch", { expected_head_sha: head }]]
         : [],
     );
@@ -2999,3 +3150,119 @@ test("LoopCycle.advance re-checks generation state after shared inventory and sk
     expect(goals.find((g) => g.id === id)?.progressTone).toBe("info");
   }
 });
+
+for (const priorRepair of [false, true]) {
+  test(`billing failure waits for verified PC checks, asks for completion once and never merges while failed (prior repair: ${priorRepair})`, async () => {
+    const s = reviewFixture();
+    s.task.state = "FAILED";
+    s.task.outcome = "CI job blocked by GitHub Actions billing/spending limit";
+    const yaml = await Bun.file(new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url)).text();
+    const mock = s.cycle.client!(repo, 8, head);
+    const project = { private: true, full_name: "franprince/" + repo };
+    const path = ".github/workflows/stitch-ci.yml";
+    let replacement = false;
+    const run = {
+      id: 22,
+      path,
+      run_attempt: 1,
+      status: "completed",
+      conclusion: "failure",
+      head_sha: head,
+      head_branch: "stitch/test",
+      head_repository: project,
+      event: "pull_request",
+      pull_requests: [{ number: 8, head: { sha: head }, base: { ref: "develop", sha: base } }],
+    };
+    const job = {
+      id: 23,
+      run_id: 22,
+      run_attempt: 1,
+      name: "Stitch verify",
+      head_sha: head,
+      status: "completed",
+      conclusion: "failure",
+      runner_id: 0,
+      steps: [],
+      labels: ["ubuntu-latest"],
+      check_run_url: "https://api.github.com/repos/franprince/" + repo + "/check-runs/23",
+    };
+    s.cycle.client = () => async (url, method, data) => {
+      if (url === "pulls/8" && !method)
+        return {
+          ...s.pr,
+          head: { ...s.pr.head, repo: project },
+          base: { ...s.pr.base, repo: project },
+          requested_reviewers: [],
+          requested_teams: [],
+        };
+      if (url.startsWith("contents/" + path))
+        return {
+          type: "file",
+          encoding: "base64",
+          sha: head,
+          content: Buffer.from(yaml).toString("base64"),
+        };
+      if (url.startsWith("actions/workflows?"))
+        return { total_count: 1, workflows: [{ path, state: "active" }] };
+      if (url.startsWith("actions/runs?"))
+        return replacement
+          ? {
+              total_count: 2,
+              workflow_runs: [
+                { ...run, id: 24, conclusion: "success", actor: { login: "franprince" } },
+                run,
+              ],
+            }
+          : { total_count: 1, workflow_runs: [run] };
+      if (url.startsWith("actions/runs/22/")) return { total_count: 1, jobs: [job] };
+      if (url.startsWith("actions/runs/24/"))
+        return {
+          total_count: 1,
+          jobs: [
+            {
+              ...job,
+              id: 25,
+              run_id: 24,
+              runner_id: 17,
+              labels: ["stitch-pc-24"],
+              conclusion: "success",
+              steps: [{ name: "Run project checks", conclusion: "success" }],
+            },
+          ],
+        };
+      return mock(url, method, data);
+    };
+    await s.loops.tick();
+    s.sign("verified");
+    await s.boot().tick();
+    expect(s.messages).toEqual([]);
+    expect(loopFallback(s.db, repo, 8, "stitch/test", head, base).previous?.run).toBe(22);
+    if (priorRepair) {
+      await new LoopEffects(s.db).once(
+        repo,
+        "fix",
+        "w/t",
+        fingerprint(8, head),
+        async () => "old repair",
+      );
+      s.task.updated = Date.now() + 1;
+    }
+    replacement = true;
+    await s.boot().tick();
+    expect(s.messages).toEqual([]);
+    const [check] = pendingChecks(s.db, [repo]);
+    expect(check).toMatchObject({ pr: 8, run: 24, job: 25, head, base });
+    expect(confirmChecks(s.db, check.id)).toBeTrue();
+    await s.boot().tick();
+    await s.boot().tick();
+    expect(s.messages).toHaveLength(1);
+    expect(s.messages[0]).toContain("sin modificar");
+    expect(s.pr.merged).toBeFalse();
+    s.task.state = "COMPLETED";
+    s.task.updated = Date.now() + 100;
+    await s.boot().tick();
+    expect(s.pr.merged).toBeFalse();
+    await s.boot().tick();
+    expect(s.pr.merged).toBeTrue();
+  });
+}

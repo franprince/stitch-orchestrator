@@ -206,11 +206,16 @@ export class LoopCycle {
     let reviewed = 0;
     // Renew stale approvals at the pace of integration. New evidence and
     // collection of existing sessions still have all the parallel slots.
-    let refreshAvailable = !history.some(
-      (b) =>
-        b.repo === repo &&
-        ["awaiting", "checking", "merging", "closing", "retryQueued", "requeued"].includes(b.state),
-    );
+    let refreshAvailable = !history.some((b) => {
+      if (b.repo !== repo) return false;
+      if (b.state !== "retryQueued")
+        return ["awaiting", "checking", "merging", "closing", "requeued"].includes(b.state);
+      // An original retry awaiting Loop admission leaves the project free
+      // for independent approved PRs, which may need a fresh base review.
+      if (b.direct && !b.manual && b.pr && b.head && board.tasks.some((t) => t.pr === b.pr))
+        return this.admitted(board, repo, b.pr, b.head, b.base_sha);
+      return true;
+    });
     const claimRefresh = () => {
       if (!refreshAvailable) return false;
       refreshAvailable = false;
@@ -284,7 +289,21 @@ export class LoopCycle {
             reservation.id
             ? reservation
             : undefined;
-        const eligible = () => current() && (!idle || this.config.currentHold?.(idle) === true);
+        const queuedRecovery =
+          row?.state === "OPEN" &&
+          t.state === "COMPLETED" &&
+          this.config.batches.includes(repo) &&
+          reservation?.state === "recovering" &&
+          !reservation.manual &&
+          (!batch || batch.id === reservation.id) &&
+          reservation.recovery?.some(
+            (r) => r.pr === row.num && r.sha === row.sha && r.status === "queued" && !r.next,
+          ) &&
+          this.config.currentHold?.(reservation)
+            ? reservation
+            : undefined;
+        const held = idle ?? queuedRecovery;
+        const eligible = () => current() && (!held || this.config.currentHold?.(held) === true);
         // A queued CI reconstruction still needs current Loop admission.
         // The existing attempt retains exclusive control of writes.
         const retry =
@@ -300,7 +319,9 @@ export class LoopCycle {
           !idle &&
           !closing &&
           !retry &&
-          ((reservation?.state === "observing" && row?.state === "OPEN") ||
+          !queuedRecovery &&
+          (((reservation?.state === "observing" || reservation?.state === "recovering") &&
+            row?.state === "OPEN") ||
             (batch &&
               (!["hold", "discarded", "superseded"].includes(batch.state) ||
                 batch.recovery?.some(
@@ -429,7 +450,7 @@ export class LoopCycle {
           board,
           t,
           row,
-          batch?.reviewVerdict === "blocked" || t.state !== "COMPLETED",
+          batch?.reviewVerdict === "blocked",
           eligible,
           verified,
           {
@@ -439,7 +460,7 @@ export class LoopCycle {
             priorRegression:
               row?.state === "OPEN" ? this.regressions.prior(regressionKey, row.sha) : undefined,
             claimRefresh,
-            retryBase: retry?.base_sha,
+            admissionOnly: retry ? { base: retry.base_sha } : queuedRecovery ? {} : undefined,
             signal,
           },
         );
@@ -473,7 +494,7 @@ export class LoopCycle {
           waiting(t, await this.finish(ctx, t, true));
           continue;
         }
-        if (result.action === "repair") {
+        if (result.action === "repair" || result.action === "resume") {
           // inspect already metered this verdict. A repair message to
           // Stitch does not require a second direct model request.
           if ((!result.verified && !(await verified())) || !eligible()) {
@@ -483,10 +504,12 @@ export class LoopCycle {
           const subject = board.workspace + "/" + t.id;
           const receipt = await this.effects.once(
             repo,
-            "fix",
+            result.action === "resume" ? "ci-completion" : "fix",
             subject,
             row ? fingerprint(row.num, row.sha) : result.revision!,
             () => {
+              if (result.action === "resume")
+                return this.api.message(repo, board, t.id, result.note);
               // Record the requirement before the send. A lost response
               // must neither replay the repair nor waive the next check.
               if (row && result.regression)
@@ -509,9 +532,11 @@ export class LoopCycle {
           const note =
             receipt.state !== "sent"
               ? unknown
-              : result.regression
-                ? "Se solicitó una corrección con control de regresión."
-                : "Corrección solicitada. Esperando otro commit.";
+              : result.action === "resume"
+                ? "Se pidió a Stitch que confirme la finalización tras verificar el CI."
+                : result.regression
+                  ? "Se solicitó una corrección con control de regresión."
+                  : "Corrección solicitada. Esperando otro commit.";
           if (row) this.holds.set(reviewKey, { sha: row.sha, reason: note });
           waiting(t, note);
         } else if (result.action === "obsolete") {
@@ -528,10 +553,16 @@ export class LoopCycle {
     }
     const toAssess: Array<{ goal: Goal; issue: string }> = [];
     const toRegenerate: Goal[] = [];
+    // The remote waiting list can lag behind a locally reserved task.
+    const reservedInsights = new Set(tasks.flatMap((t) => t.insights));
+    const waitingInsights = board.waiting?.filter(
+      (i) => !reservedInsights.has(i.id) && board.etags?.get(i.id),
+    );
     for (const g of board.goals) {
       if (!current()) return;
       try {
         const status = statuses.get(g.id);
+        const issues = waitingInsights?.filter((i) => i.goals.includes(g.id)) ?? [];
         if (status || g.health === 3 || !noWork(board, g.id))
           this.streak.clear.run(board.workspace + "/" + g.id);
         if (g.blocked) {
@@ -543,7 +574,7 @@ export class LoopCycle {
         } else if (!accepting(g)) {
           g.progress = "Stitch está analizando el objetivo.";
           g.progressTone = "info";
-        } else if (status) {
+        } else if (status && !issues.length) {
           g.progress = status;
           g.progressTone = "info";
         } else if (!this.canSelect(repo)) {
@@ -551,21 +582,23 @@ export class LoopCycle {
           g.progress = routine ? "Configuración de la rutina de Claude incompleta." : credits;
           g.progressTone = routine ? "error" : "info";
         } else if (!noWork(board, g.id)) {
-          const issues = board.waiting?.filter((i) => i.goals.includes(g.id)) ?? [];
-          const issue =
-            issues.find(
-              (i) =>
-                !this.effects.receipt(
-                  repo,
-                  "assess",
-                  board.workspace + "/" + i.id,
-                  board.etags?.get(i.id) ?? "",
-                ),
-            ) ?? issues[0];
+          let progress = "Evaluando sugerencias.";
+          const issue = issues.find((i) => {
+            const prior = this.effects.receipt(
+              repo,
+              "assess",
+              board.workspace + "/" + i.id,
+              board.etags?.get(i.id) ?? "",
+            );
+            if (!prior) return true;
+            if (prior.state === "unknown") progress = unknown;
+            else if (progress !== unknown) progress = "Esperando soluciones de Stitch.";
+            return prior.state === "retry" && Date.now() >= prior.created + delay(prior.attempts);
+          });
           if (issue) {
             toAssess.push({ goal: g, issue: issue.id });
           } else {
-            g.progress = "Evaluando sugerencias.";
+            g.progress = progress;
             g.progressTone = "info";
           }
         } else {

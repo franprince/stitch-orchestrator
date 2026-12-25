@@ -287,10 +287,13 @@ function createLoopPanel() {
     return result;
   }
 
-  function loopNotice(message, tone = false, action = null) {
+  function loopNotice(message, tone = false, action = null, { sync = false } = {}) {
     notice(message, tone, action);
     const box = $("notice");
-    if (box?.dataset) box.dataset.scope = "loops";
+    if (box?.dataset) {
+      box.dataset.scope = "loops";
+      if (sync) box.dataset.sync = "loops";
+    }
   }
   function clearLoopNotice() {
     if ($("notice")?.dataset?.scope === "loops") clearNotice();
@@ -596,7 +599,7 @@ function createLoopPanel() {
     status.setAttribute("role", "status");
     const list = div("loop-app-list");
     const cancel = button("btn", "", () => $("detail").close(), "Cancelar");
-    const retry = button("btn", "", importApps, "Volver a consultar");
+    const retry = button("btn primary", "", importApps, "Volver a consultar");
     const submit = button("btn primary", "", null, "Importar");
     retry.hidden = submit.hidden = submit.disabled = true;
     const feedback = el("p", "loop-error");
@@ -608,17 +611,33 @@ function createLoopPanel() {
     );
     showDetail("Gestionar apps de Loops", content);
     const current = () => content.isConnected && $("detail").open;
-    const failed = (message) => {
+    const selected = new Set();
+    let available = [];
+    const setListDisabled = (disabled) => {
+      for (const control of list.querySelectorAll("input")) control.disabled = disabled;
+      for (const control of list.querySelectorAll("button")) control.disabled = disabled;
+    };
+    const failed = (
+      message,
+      { unlockList = false, focusTarget = retry, notifyOnClose = false } = {},
+    ) => {
       feedback.textContent = message;
-      submit.hidden = true;
+      const showSubmit = unlockList && available.length > 0;
+      submit.hidden = !showSubmit;
+      submit.disabled = !showSubmit || !selected.size || selected.size > 50;
       retry.hidden = false;
+      retry.disabled = false;
+      retry.className = showSubmit ? "btn" : "btn primary";
       cancel.disabled = false;
       cancel.textContent = "Cerrar";
+      cancel.setAttribute("aria-label", "Cerrar");
+      if (unlockList) setListDisabled(false);
+      if (current()) focusTarget?.focus?.({ preventScroll: true });
+      else if (notifyOnClose) loopNotice(message, true);
     };
     const lockControls = () => {
-      submit.disabled = cancel.disabled = true;
-      for (const control of list.querySelectorAll("input")) control.disabled = true;
-      for (const control of list.querySelectorAll("button")) control.disabled = true;
+      submit.disabled = retry.disabled = cancel.disabled = true;
+      setListDisabled(true);
     };
     let apps;
     try {
@@ -627,23 +646,26 @@ function createLoopPanel() {
       if (res.status === 409) {
         status.textContent = "Reanudá el orquestador para consultar Stitch.";
         submit.hidden = true;
+        retry.hidden = false;
         cancel.textContent = "Cerrar";
+        cancel.setAttribute("aria-label", "Cerrar");
+        if (current()) retry.focus?.({ preventScroll: true });
         return;
       }
       if (!res.ok) throw Error();
       ({ apps } = await res.json());
     } catch {
+      if (!current()) return;
       status.textContent = "";
       return failed("No se pudieron consultar las apps de Stitch.");
     }
     if (!current()) return;
-    const selected = new Set();
     const unavailable = {
       ambiguous: "Más de un workspace coincide",
       paused: "Proyecto en pausa",
     };
     const imported = apps.filter((a) => a.status === "added");
-    const available = apps.filter((a) => a.status === "available" && a.key);
+    available = apps.filter((a) => a.status === "available" && a.key);
     const configured = apps.filter((a) => a.status === "configured");
     const other = apps.filter(
       (a) => a.status !== "added" && a.status !== "available" && a.status !== "configured",
@@ -667,7 +689,14 @@ function createLoopPanel() {
         span("loop-app-name", githubRepo(app.repo)),
         el("small", "loop-app-badge", badge),
       );
-    const submitCatalog = async (body, busyBtn, busyLabel, errorMessage, onSuccess) => {
+    const submitCatalog = async (
+      body,
+      busyBtn,
+      busyLabel,
+      errorMessage,
+      onSuccess,
+      { onFailure, errorOptions } = {},
+    ) => {
       if (saving || !current()) return;
       saving = true;
       lockControls();
@@ -676,11 +705,19 @@ function createLoopPanel() {
       try {
         const result = await postForm(path, body, { timeoutMs: 30000, staleStatuses: [400, 409] });
         if (result.reloaded) return;
-        if (result.stale) return failed("Cambió el catálogo. Volvé a consultar las apps.");
+        if (result.stale) {
+          onFailure?.();
+          return failed("Cambió el catálogo. Volvé a consultar las apps.", {
+            unlockList: false,
+            focusTarget: retry,
+            notifyOnClose: true,
+          });
+        }
         if (current()) $("detail").close();
         onSuccess();
       } catch {
-        return failed(errorMessage);
+        onFailure?.();
+        return failed(errorMessage, { ...errorOptions, notifyOnClose: true });
       } finally {
         saving = false;
       }
@@ -688,8 +725,12 @@ function createLoopPanel() {
     };
 
     let activeConfirm = null;
-    const removeApp = (app, confirmBtn) =>
-      submitCatalog(
+    const removeApp = (app, confirmBtn, closeConfirm, removeBtn) => {
+      const restoreConfirm = () => {
+        confirmBtn.textContent = "Confirmar";
+        closeConfirm(false, { force: true });
+      };
+      return submitCatalog(
         new URLSearchParams({
           action: "remove",
           repo: app.repo,
@@ -702,12 +743,22 @@ function createLoopPanel() {
           expanded.delete(app.repo);
           if ($("repo").value === app.repo) $("repo").value = "";
           if (location.hash === "#loops") {
-            if (!picks.size || loop === app.repo || loop.startsWith(app.repo + "\0")) reset();
+            if (!picks.size) {
+              reset();
+            } else if (loop === app.repo || loop.startsWith(app.repo + "/")) {
+              loop = "";
+              page = 0;
+            }
             invalidate();
             loopNotice("App quitada del panel.");
           }
         },
+        {
+          onFailure: restoreConfirm,
+          errorOptions: { unlockList: true, focusTarget: removeBtn },
+        },
       );
+    };
 
     if (imported.length) {
       const rows = imported.map((app) => {
@@ -729,8 +780,8 @@ function createLoopPanel() {
             "loop-app-confirm-note",
             "¿Quitar del panel? No modifica Stitch.",
           );
-          const closeConfirm = (focusBack) => {
-            if (saving) return;
+          const closeConfirm = (focusBack, { force = false } = {}) => {
+            if (saving && !force) return;
             confirmBar.remove();
             row.classList.remove("is-confirming");
             removeBtn.hidden = false;
@@ -741,7 +792,7 @@ function createLoopPanel() {
           const confirmRemove = button(
             "btn primary",
             "",
-            () => removeApp(app, confirmRemove),
+            () => removeApp(app, confirmRemove, closeConfirm, removeBtn),
             "Confirmar",
           );
           const confirmBar = div(
@@ -768,7 +819,6 @@ function createLoopPanel() {
             ? "Rama develop"
             : (app.branch ? "Rama " + app.branch : "Sin rama base") + " · Solo lectura";
         const name = githubRepo(app.repo);
-        pick.setAttribute("aria-label", name);
         pick.onchange = () => {
           if (pick.checked) selected.add(app.key);
           else selected.delete(app.key);
@@ -814,6 +864,9 @@ function createLoopPanel() {
               selected.size === 1
                 ? "App importada. Sincronizando…"
                 : "Apps importadas. Sincronizando…",
+              false,
+              null,
+              { sync: true },
             );
           }
         },
@@ -1662,6 +1715,24 @@ function createLoopPanel() {
         return;
       }
       const projects = board.projects.filter(selectedRepo);
+      if (loop) {
+        const hasLoop = projects.some((p) =>
+          (p.goals || []).some((g) => p.repo + "/" + g.id === loop),
+        );
+        if (!hasLoop) {
+          const loopProject = projects.find(
+            (p) => loop === p.repo || loop.startsWith(p.repo + "/"),
+          );
+          if (!loopProject || loopProject.at > 0) {
+            loop = "";
+            page = 0;
+            loopNotice(
+              "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+              "info",
+            );
+          }
+        }
+      }
       const activeProjects = projects.filter((p) => !p.paused);
       const pausedCount = projects.length - activeProjects.length;
       const hasGithubMeta = activeProjects.some(

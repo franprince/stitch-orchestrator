@@ -98,3 +98,12 @@ Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoidin
 30. After an inconclusive retry, wait for new evidence. A timeout alone cannot justify a repair request. Preserve operator pauses, uncertain closes and active integrations. Keep a failed CI attempt queued until its replacement is reserved atomically.
 
 See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.
+
+## Independent suggestions on busy goals
+
+31. An open PR or an active task must not prevent Stitch from preparing proposals for a separate suggestion on the same eligible goal. Request at most one per goal per poll. Respect existing task reservations, pauses, model availability, freshness and delivery receipts. Keep task progress visible and require the entire goal to drain before another generation.
+
+## Batch progress with a waiting Loop review
+
+32. A confirmed CI failure on a single original PR that lacks current Loop admission keeps its retry reserved. Other PRs in that project may refresh stale approvals at the existing rate and proceed once approved. Preserve the one-active-batch limit, explicit requests, review and CI gates and integration PR locks.
+33. An automatic recovery queued for an exact PR head may obtain Loop admission on current develop. Only the worker may replace that attempt. No independent Loop repair, close or merge is allowed. Operator holds stay reserved.

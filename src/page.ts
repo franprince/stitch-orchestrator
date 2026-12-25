@@ -141,6 +141,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </select>
           </label>
           <div id="pr-filter">
+            <h3 class="filter-group-title">Pull request</h3>
             <label>Estado del PR
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
@@ -167,6 +168,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </label>
           </div>
           <div id="review-filters">
+            <h3 class="filter-group-title">Revisión</h3>
             <label>Clasificación del PR
               <select id="level">
                 <option value="">Todas</option><option value="simple">Simple</option><option value="standard">Estándar</option>
@@ -200,6 +202,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
       </details>
     </div>
   </div>
+  <div id="wait-summary" hidden></div>
   <section id="processing" aria-labelledby="processing-title" hidden>
     <div class="processing-overview">
       <strong id="processing-title">PRs sin integrar</strong>
@@ -288,9 +291,9 @@ const help = `<dialog id="help" aria-labelledby="guide">
     </li>
   </ol>
   <h3>Procesamiento de los PRs</h3>
-  <p>En <strong>Lotes → Por proyecto</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. Abrí el lote para ver su progreso o tocá el número de elegibles para ver qué espera cada PR.</p>
+  <p>En <strong>Resumen</strong>, los turnos son globales aunque filtres el mapa. Si todos los PRs elegibles pertenecen a proyectos con un lote activo, los demás turnos quedan libres. El resumen de esperas sobre el mapa explica qué esperan los PRs elegibles; abrí un lote o tocá el número de elegibles en el tablero para ver el detalle.</p>
   <p>En proyectos privados con verificaciones compatibles, buscá <strong>Stitch post-merge</strong> en el commit de GitHub para ver el resultado del respaldo después del merge. Asaichi muestra su verificación en Releases.</p>
-  <p>En los PRs de Loops con <strong>Stitch verify</strong>, GitHub puede mostrar un rechazo de facturación junto al reintento aprobado. La PC comprueba ambos jobs y los demás checks. Si cambia <code>develop</code>, se vuelve a pedir CI.</p>
+  <p>En los PRs de Loops con <strong>Stitch verify</strong>, GitHub puede mostrar un rechazo de facturación junto al reintento aprobado. La PC comprueba ambos jobs y los demás checks. Si cambia <code>develop</code>, se vuelve a pedir CI. Si el PR aprobado es anterior a la instalación de ese workflow, el worker puede actualizar la rama y pedir otra revisión. Ante un fallo de facturación, Stitch debe confirmar que la tarea terminó antes del merge.</p>
   <p>El CI de respaldo en la PC libera el turno. Para un PR original, el proyecto espera el resultado hasta dos horas desde el pedido de CI, sin contar las pausas. La hora indicada marca el límite de esa espera. Antes de iniciar el siguiente lote, el worker vuelve a comprobar la cola y el cupo.</p>
   <p>En <strong>Sin lote</strong> y <strong>Pull requests</strong>, los contadores de PRs sin integrar filtran la lista en el lugar. Cada PR aparece en un solo grupo según su versión actual.</p>
   <dl class="guide">
@@ -393,6 +396,14 @@ export function dashboardPage(
         <button id="integrated-batches" title="Ver lotes integrados"></button>
       </div>
       <button id="actionable-pr" class="flex" title="Ver PRs con acciones disponibles en Desbloquear en lote"></button>
+    </div>
+    <div id="overview-schedule" class="flex" hidden>
+      <div class="schedule-summary flex">
+        ${icon("clock")}
+        <span class="schedule-label">Próxima ventana</span>
+        <strong id="overview-next-release"></strong>
+      </div>
+      <a class="text-link" id="overview-releases-link" href="#releases">Ver releases ${icon("arrow")}</a>
     </div>
   </section>
   <section id="metrics" aria-label="Filtrar pull requests"></section>

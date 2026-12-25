@@ -11,3 +11,7 @@ Under load a read-only verification request must survive a busy runner. Consume 
 When GitHub retains an old PR base and a managed fallback on that exact pair, a current approval and verified ancestry can request GitHub's non-forced branch update. Pin the head. Require a new review and CI on the resulting commit. Conflicts, changed workflows, missing approval and ambiguous results cannot trigger another write.
 
 A repaired Stitch head may have no saved request on the stale base. The worker may inspect the managed run on that exact pair to establish a job that never started. This only permits branch synchronization under the same approval and safety checks. Never dispatch the stale pair or reuse the earlier head’s result.
+
+An approved private Loop PR can predate managed CI. Require the verified ancestor comparison to show the pinned workflow added on develop, its absence on the reviewed head, an active single workflow, and a complete inventory with no runs or one matching unstarted refusal. Permit only a pinned branch update. A changed workflow, executed job, ambiguous read or stale review cannot authorize it. Require new review and CI after the update.
+
+If Stitch reports a failed task due to Actions billing, allow an approved private managed PR to reach CI without reporting a code defect. A task summary never proves billing. Require the PC to verify the refusal and replacement on the current pair before asking Stitch to finish the task. Keep failed tasks out of merge and batch admission. Never repeat a confirmed or uncertain repair.

@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
@@ -6511,6 +6514,441 @@ test("mobile filter bottom sheet markup, styles, and Loop search parity controls
   expect(css).toContain("#filters[open] .popover");
 });
 
+function stripMaxWidthMediaBlocks(css: string): string {
+  let out = "";
+  let i = 0;
+  while (i < css.length) {
+    const match = /@media\s*\([^)]*max-width\s*:/g;
+    match.lastIndex = i;
+    const found = match.exec(css);
+    if (!found) {
+      out += css.slice(i);
+      break;
+    }
+    out += css.slice(i, found.index);
+    const openBrace = css.indexOf("{", found.index);
+    if (openBrace === -1) break;
+    let depth = 1;
+    let j = openBrace + 1;
+    while (j < css.length && depth > 0) {
+      if (css[j] === "{") depth++;
+      else if (css[j] === "}") depth--;
+      j++;
+    }
+    i = j;
+  }
+  return out;
+}
+
+const HEADLESS_BROWSER_TIMEOUT_MS = 20_000;
+const HEADLESS_BROWSER_TEST_TIMEOUT_MS = 35_000;
+
+function isCIEnvironment(env: Record<string, string | undefined> = process.env): boolean {
+  const raw = env.CI?.trim().toLowerCase();
+  return Boolean(raw && raw !== "false" && raw !== "0");
+}
+
+function findHeadlessBrowser(env: Record<string, string | undefined> = process.env): string | null {
+  const candidates = [
+    env.CHROME_BIN,
+    env.CHROMIUM_BIN,
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+  ];
+  for (const bin of candidates) {
+    if (!bin) continue;
+    const resolved = bin.startsWith("/") ? (existsSync(bin) ? bin : null) : Bun.which(bin);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
+function shouldRequireHeadlessBrowser(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const explicit = env.REQUIRE_HEADLESS_BROWSER?.trim().toLowerCase();
+  if (explicit === "true" || explicit === "1") return true;
+  if (explicit === "false" || explicit === "0") return false;
+  return isCIEnvironment(env) && env.RUNNER_ENVIRONMENT?.trim().toLowerCase() === "github-hosted";
+}
+
+function resolveHeadlessBrowser(
+  env: Record<string, string | undefined> = process.env,
+  find: (e: Record<string, string | undefined>) => string | null = findHeadlessBrowser,
+): string | null {
+  const browser = find(env);
+  if (!browser && shouldRequireHeadlessBrowser(env)) {
+    throw new Error(
+      "Headless Chromium/Chrome is required on GitHub-hosted CI (or when REQUIRE_HEADLESS_BROWSER=1) to verify desktop filter popover layout",
+    );
+  }
+  return browser;
+}
+
+function buildHeadlessBrowserArgs(url: string, userDataDir: string): string[] {
+  return [
+    "--headless",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--no-proxy-server",
+    `--user-data-dir=${userDataDir}`,
+    "--window-size=1280,620",
+    "--dump-dom",
+    url,
+  ];
+}
+
+async function runHeadlessBrowser(options: {
+  browser: string;
+  url?: string;
+  timeoutMs?: number;
+  buildArgs?: (userDataDir: string) => string[];
+  onSpawn?: (pid: number) => void;
+}): Promise<{
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  userDataDir: string;
+  pid: number;
+}> {
+  const timeoutMs = options.timeoutMs ?? HEADLESS_BROWSER_TIMEOUT_MS;
+  const userDataDir = mkdtempSync(join(tmpdir(), "stitch-chrome-"));
+  const args = options.buildArgs
+    ? options.buildArgs(userDataDir)
+    : buildHeadlessBrowserArgs(options.url!, userDataDir);
+
+  let proc: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
+  try {
+    proc = Bun.spawn([options.browser, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    options.onSpawn?.(proc.pid);
+    const stdoutPromise = new Response(proc.stdout).text();
+    const stderrPromise = new Response(proc.stderr).text();
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc?.kill("SIGKILL");
+      } catch {}
+    }, timeoutMs);
+
+    const [stdout, stderr, exitCode] = await Promise.all([
+      stdoutPromise,
+      stderrPromise,
+      proc.exited,
+    ]);
+
+    if (timedOut) {
+      throw new Error(
+        `Headless browser timed out after ${timeoutMs}ms${stderr ? `: ${stderr.slice(0, 500)}` : ""}`,
+      );
+    }
+    return { stdout, stderr, exitCode, userDataDir, pid: proc.pid };
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (proc) {
+      if (proc.exitCode === null) {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }
+      await proc.exited.catch(() => {});
+    }
+    rmSync(userDataDir, { recursive: true, force: true });
+  }
+}
+
+test("headless browser test runner enforces availability on GitHub-hosted CI, allows browser-free self-hosted runners, keeps Chrome sandboxing enabled, drains stderr, cleans temp profiles, and kills timed-out processes", async () => {
+  expect(() =>
+    resolveHeadlessBrowser({ CI: "true", RUNNER_ENVIRONMENT: "github-hosted" }, () => null),
+  ).toThrow(/required on GitHub-hosted CI/i);
+  expect(() =>
+    resolveHeadlessBrowser({ CI: "1", RUNNER_ENVIRONMENT: "github-hosted" }, () => null),
+  ).toThrow(/required on GitHub-hosted CI/i);
+  expect(() => resolveHeadlessBrowser({ REQUIRE_HEADLESS_BROWSER: "1" }, () => null)).toThrow(
+    /required on GitHub-hosted CI/i,
+  );
+  expect(() => resolveHeadlessBrowser({ REQUIRE_HEADLESS_BROWSER: "true" }, () => null)).toThrow(
+    /required on GitHub-hosted CI/i,
+  );
+  expect(
+    resolveHeadlessBrowser({ CI: "true", RUNNER_ENVIRONMENT: "self-hosted" }, () => null),
+  ).toBeNull();
+  expect(resolveHeadlessBrowser({ CI: "true" }, () => null)).toBeNull();
+  expect(
+    resolveHeadlessBrowser(
+      { CI: "true", RUNNER_ENVIRONMENT: "github-hosted", REQUIRE_HEADLESS_BROWSER: "0" },
+      () => null,
+    ),
+  ).toBeNull();
+  expect(resolveHeadlessBrowser({ CI: "" }, () => null)).toBeNull();
+  expect(resolveHeadlessBrowser({ CI: "false" }, () => null)).toBeNull();
+  expect(
+    resolveHeadlessBrowser(
+      { CI: "true", RUNNER_ENVIRONMENT: "github-hosted" },
+      () => "/usr/bin/google-chrome",
+    ),
+  ).toBe("/usr/bin/google-chrome");
+  expect(
+    resolveHeadlessBrowser(
+      { CI: "true", RUNNER_ENVIRONMENT: "self-hosted" },
+      () => "/usr/bin/chromium",
+    ),
+  ).toBe("/usr/bin/chromium");
+  expect(HEADLESS_BROWSER_TEST_TIMEOUT_MS).toBeGreaterThan(HEADLESS_BROWSER_TIMEOUT_MS);
+
+  const browserArgs = buildHeadlessBrowserArgs("http://127.0.0.1:8080/", "/tmp/profile");
+  expect(browserArgs).toContain("--headless");
+  expect(browserArgs).toContain("--user-data-dir=/tmp/profile");
+  expect(browserArgs).toContain("--dump-dom");
+  expect(browserArgs).toContain("http://127.0.0.1:8080/");
+  expect(browserArgs.some((arg) => /no-sandbox|disable-[a-z-]*sandbox/i.test(arg))).toBeFalse();
+
+  // Draining >128KB of stderr must not deadlock, and the isolated temp profile must be deleted.
+  const heavyStderr = await runHeadlessBrowser({
+    browser: process.execPath,
+    timeoutMs: 5_000,
+    buildArgs: (dir) => [
+      "-e",
+      `process.stderr.write("x".repeat(200_000)); process.stdout.write(${JSON.stringify(dir)});`,
+    ],
+  });
+  expect(heavyStderr.exitCode).toBe(0);
+  expect(heavyStderr.stderr.length).toBe(200_000);
+  expect(heavyStderr.stdout).toBe(heavyStderr.userDataDir);
+  expect(existsSync(heavyStderr.userDataDir)).toBeFalse();
+
+  // A hanging process must be killed on timeout (no orphan process) and its temp profile deleted.
+  let observedDir = "";
+  let spawnedPid = 0;
+  await expect(
+    runHeadlessBrowser({
+      browser: process.execPath,
+      timeoutMs: 250,
+      onSpawn: (pid) => {
+        spawnedPid = pid;
+      },
+      buildArgs: (dir) => {
+        observedDir = dir;
+        return ["-e", "setTimeout(() => {}, 30_000);"];
+      },
+    }),
+  ).rejects.toThrow(/timed out after 250ms/i);
+  expect(observedDir).not.toBe("");
+  expect(existsSync(observedDir)).toBeFalse();
+  expect(spawnedPid).toBeGreaterThan(0);
+  expect(() => process.kill(spawnedPid, 0)).toThrow();
+}, 15_000);
+
+test(
+  "desktop filter popover renders group headings, two-column PR grid, and pinned footer under constrained height",
+  async () => {
+    const { send, login } = setup();
+    await login();
+    const html = await (await send("")).text();
+    expect(html).toContain(
+      '<div id="pr-filter">\n            <h3 class="filter-group-title">Pull request</h3>',
+    );
+    expect(html).toContain(
+      '<div id="review-filters">\n            <h3 class="filter-group-title">Revisión</h3>',
+    );
+
+    const filtersMatch = html.match(/<details\b[^>]*\bid="filters"[^>]*>[\s\S]*?<\/details>/);
+    expect(filtersMatch).not.toBeNull();
+    const filtersHtml = filtersMatch![0];
+    const bodyStart = filtersHtml.indexOf('<div class="filter-sheet-body">');
+    const footerStart = filtersHtml.indexOf('<div class="filter-sheet-footer">');
+    expect(bodyStart).toBeGreaterThan(-1);
+    expect(footerStart).toBeGreaterThan(bodyStart);
+    const bodyHtml = filtersHtml.slice(bodyStart, footerStart);
+    const footerHtml = filtersHtml.slice(footerStart);
+
+    for (const id of [
+      "stage",
+      "state",
+      "eligibility",
+      "review",
+      "base",
+      "level",
+      "model",
+      "verdict",
+    ]) {
+      expect(bodyHtml).toContain(`id="${id}"`);
+    }
+    expect(bodyHtml).not.toContain('id="reset"');
+    expect(footerHtml).toContain('id="reset"');
+    expect(footerHtml).toContain('id="filters-apply"');
+
+    const css = uiText("panel.css");
+    // Strip @media (max-width: ...) blocks so mobile bottom-sheet rules cannot satisfy desktop checks.
+    const desktopCss = stripMaxWidthMediaBlocks(css);
+
+    const popoverRule = desktopCss.match(/(?:^|\n)#filters \.popover\s*\{([^}]*)\}/);
+    expect(popoverRule).not.toBeNull();
+    expect(popoverRule?.[1]).toMatch(/display:\s*flex;/);
+    expect(popoverRule?.[1]).toMatch(/flex-direction:\s*column;/);
+    expect(popoverRule?.[1]).toMatch(/max-height:\s*[^;]+;/);
+    expect(popoverRule?.[1]).toMatch(/overflow:\s*hidden;/);
+    expect(popoverRule?.[1]).not.toMatch(/overflow-y:\s*(?:auto|scroll);/);
+
+    const bodyRule = desktopCss.match(/(?:^|\n)\.filter-sheet-body\s*\{([^}]*)\}/);
+    expect(bodyRule).not.toBeNull();
+    expect(bodyRule?.[1]).toMatch(/flex:\s*1\s+1\s+auto;/);
+    expect(bodyRule?.[1]).toMatch(/min-height:\s*0;/);
+    expect(bodyRule?.[1]).toMatch(/overflow-y:\s*auto;/);
+    expect(bodyRule?.[1]).toMatch(/scrollbar-width:\s*thin;/);
+
+    const footerRule = desktopCss.match(/(?:^|\n)\.filter-sheet-footer\s*\{([^}]*)\}/);
+    expect(footerRule).not.toBeNull();
+    expect(footerRule?.[1]).toMatch(/flex:\s*(?:none|0\s+0\s+auto);/);
+    expect(footerRule?.[1]).toMatch(/border-top:\s*1px solid var\(--border\);/);
+    expect(footerRule?.[1]).toMatch(/background:\s*var\(--panel\);/);
+
+    expect(desktopCss).toContain("#filters .popover:has(#pr-filter:not([hidden]))");
+    expect(desktopCss).toContain("grid-template-columns: repeat(2, minmax(0, 1fr))");
+    expect(desktopCss).toContain(".filter-group-title");
+
+    // Real browser layout check: under constrained desktop height, .filter-sheet-body scrolls
+    // while .filter-sheet-footer and #reset stay pinned and visible inside #filters-sheet.
+    // On GitHub-hosted CI (where Chrome is preinstalled) or when REQUIRE_HEADLESS_BROWSER=1,
+    // a missing browser fails the test; browser-free self-hosted PC runners skip gracefully
+    // while still running the deterministic HTML and desktop CSS assertions above.
+    const browser = resolveHeadlessBrowser();
+    if (browser) {
+      const fixtureHtml = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>${css}</style>
+</head>
+<body>
+  <div class="tools" style="position: relative; padding: 24px;">
+    ${filtersHtml}
+  </div>
+  <pre id="layout-report"></pre>
+  <script>
+    const details = document.getElementById("filters");
+    details.open = true;
+    const batch = document.getElementById("batch-filter");
+    if (batch) batch.hidden = true;
+    const pr = document.getElementById("pr-filter");
+    if (pr) pr.hidden = false;
+    const sheet = document.getElementById("filters-sheet");
+    sheet.style.maxHeight = "200px";
+    const body = sheet.querySelector(".filter-sheet-body");
+    const footer = sheet.querySelector(".filter-sheet-footer");
+    const reset = document.getElementById("reset");
+    const rect = (el) => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    const sheetBefore = rect(sheet);
+    const bodyBefore = rect(body);
+    const footerBefore = rect(footer);
+    const resetBefore = rect(reset);
+    const sheetStyle = getComputedStyle(sheet);
+    const bodyStyle = getComputedStyle(body);
+    const sheetMetrics = {
+      overflowY: sheetStyle.overflowY,
+      scrollHeight: sheet.scrollHeight,
+      clientHeight: sheet.clientHeight,
+    };
+    const bodyMetricsBefore = {
+      overflowY: bodyStyle.overflowY,
+      scrollHeight: body.scrollHeight,
+      clientHeight: body.clientHeight,
+      scrollTop: body.scrollTop,
+    };
+    body.scrollTop = body.scrollHeight;
+    const bodyScrollTopAfter = body.scrollTop;
+    const footerAfter = rect(footer);
+    const resetAfter = rect(reset);
+    document.getElementById("layout-report").textContent = JSON.stringify({
+      sheetBefore,
+      bodyBefore,
+      footerBefore,
+      resetBefore,
+      sheetMetrics,
+      bodyMetricsBefore,
+      bodyScrollTopAfter,
+      footerAfter,
+      resetAfter,
+    });
+  </script>
+</body>
+</html>`;
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch() {
+          return new Response(fixtureHtml, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      try {
+        const { stdout, stderr, exitCode, userDataDir } = await runHeadlessBrowser({
+          browser,
+          url: `http://127.0.0.1:${server.port}/`,
+          timeoutMs: HEADLESS_BROWSER_TIMEOUT_MS,
+        });
+        expect(existsSync(userDataDir)).toBeFalse();
+        if (exitCode !== 0) {
+          throw new Error(`Headless browser exited with code ${exitCode}: ${stderr.slice(0, 500)}`);
+        }
+        const reportMatch = stdout.match(/<pre id="layout-report">([\s\S]*?)<\/pre>/);
+        expect(reportMatch).not.toBeNull();
+        const report = JSON.parse(reportMatch![1].replaceAll("&quot;", '"'));
+
+        // Outer popover stays non-scrolling; body absorbs vertical overflow and scrolls.
+        expect(report.sheetMetrics.overflowY).toBe("hidden");
+        expect(report.sheetMetrics.scrollHeight).toBeLessThanOrEqual(
+          report.sheetMetrics.clientHeight + 1,
+        );
+        expect(report.bodyMetricsBefore.overflowY).toBe("auto");
+        expect(report.bodyMetricsBefore.scrollHeight).toBeGreaterThan(
+          report.bodyMetricsBefore.clientHeight,
+        );
+        expect(report.bodyScrollTopAfter).toBeGreaterThan(0);
+
+        // Footer and #reset remain visible inside #filters-sheet and stay pinned while body scrolls.
+        expect(report.footerBefore.height).toBeGreaterThan(0);
+        expect(report.resetBefore.height).toBeGreaterThan(0);
+        expect(report.bodyBefore.bottom).toBeLessThanOrEqual(report.footerBefore.top + 1);
+        expect(report.footerBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
+        expect(report.footerBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
+        expect(report.resetBefore.top).toBeGreaterThanOrEqual(report.sheetBefore.top - 1);
+        expect(report.resetBefore.bottom).toBeLessThanOrEqual(report.sheetBefore.bottom + 1);
+        expect(Math.abs(report.footerAfter.top - report.footerBefore.top)).toBeLessThanOrEqual(1);
+        expect(
+          Math.abs(report.footerAfter.bottom - report.footerBefore.bottom),
+        ).toBeLessThanOrEqual(1);
+        expect(Math.abs(report.resetAfter.top - report.resetBefore.top)).toBeLessThanOrEqual(1);
+        expect(Math.abs(report.resetAfter.bottom - report.resetBefore.bottom)).toBeLessThanOrEqual(
+          1,
+        );
+      } finally {
+        server.stop(true);
+      }
+    }
+  },
+  HEADLESS_BROWSER_TEST_TIMEOUT_MS,
+);
+
 test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
   const initial = sampleSnapshot();
   const h = createPanelHarness(initial, { hash: "#prs" });
@@ -7401,6 +7839,675 @@ test("Gestionar apps groups imported, available, and server-configured apps and 
   expect(get("detail").open).toBeFalse();
   expect(get("repo").children.some((o: { value: string }) => o.value === importedRepo)).toBeFalse();
   expect(allText(get("loop-groups"))).not.toContain(importedRepo);
+});
+
+test("Gestionar apps clears removed repo loop filter while preserving picks from remaining repos", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          removed = true;
+          return Response.json({ result: "removed", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: removed ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Fix remaining repo issue",
+                  problem: "Remaining problem",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            ...(removed
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [
+                      {
+                        key: `${importedRepo}:s2`,
+                        title: "Fix imported repo issue",
+                        problem: "Imported problem",
+                        goals: ["g2"],
+                        insights: ["i2"],
+                        risk: "LOW",
+                        scope: "SMALL",
+                        advice: { verdict: "suggest", reason: "Listo" },
+                      },
+                    ],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? {
+              ...baseSnapshot,
+              csrf: "next-csrf",
+              loopRepos: [repo],
+              prRepos: [repo],
+            }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // Pick a pending task from the unaffected repo before filtering to the imported repo's loop.
+  const firstCheckbox = get("loop-list").querySelectorAll("input")[0];
+  expect(firstCheckbox).toBeDefined();
+  firstCheckbox.checked = true;
+  firstCheckbox.onchange();
+  expect(allText(get("loop-selection"))).toContain("Iniciar selección (1)");
+
+  // Select the imported repo's loop in the sidebar.
+  const importedLoopBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find(
+      (b: { dataset?: { focusKey?: string } }) =>
+        b.dataset?.focusKey === `loop-group:${importedRepo}/g2`,
+    );
+  expect(importedLoopBtn).toBeDefined();
+  importedLoopBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+
+  // Open Gestionar apps and remove the imported repo while the pick is still active.
+  await get("loop-import").onclick();
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  // Orphaned loop filter clears to Todos los loops, unaffected pick stays intact, and items render.
+  const allLoopsBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === "loop-group:all");
+  expect(allLoopsBtn?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Remaining problem");
+  expect(allText(get("loop-selection"))).toContain("Iniciar selección (1)");
+  expect(get("loop-list").querySelectorAll("input")[0].checked).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("App quitada del panel.");
+});
+
+test("Loops display reconciles stale loop filter when loaded board no longer contains it", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+  };
+  let goalRemoved = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: goalRemoved ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Keep visible item",
+                  problem: "Visible remaining item",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            ...(goalRemoved
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        goalRemoved ? { ...baseSnapshot, loopRepos: [repo], prRepos: [repo] } : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  // Filter to importedRepo/g2, then simulate server removing that repo/goal before refresh.
+  const importedLoopBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find(
+      (b: { dataset?: { focusKey?: string } }) =>
+        b.dataset?.focusKey === `loop-group:${importedRepo}/g2`,
+    );
+  expect(importedLoopBtn).toBeDefined();
+  importedLoopBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+
+  goalRemoved = true;
+  await h.api.refresh();
+
+  const allLoopsBtn = get("loop-groups")
+    .querySelectorAll("button")
+    .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === "loop-group:all");
+  expect(allLoopsBtn?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Visible remaining item");
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+  );
+});
+
+test("Loops display preserves active loop filter while project is unsynced (at: 0) and reconciles once synced without it", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+  };
+  let phase: "synced" | "restarting" | "recovered" | "goal-missing" = "synced";
+  let revision = 1;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") {
+        const importedProject =
+          phase === "restarting"
+            ? {
+                repo: importedRepo,
+                at: 0,
+                ready: false,
+                tasks: [],
+                goals: [],
+                solutions: [],
+              }
+            : phase === "goal-missing"
+              ? {
+                  repo: importedRepo,
+                  at: Date.now(),
+                  ready: true,
+                  tasks: [],
+                  goals: [{ id: "g3", title: "Goal 3" }],
+                  solutions: [],
+                }
+              : {
+                  repo: importedRepo,
+                  at: Date.now(),
+                  ready: true,
+                  tasks: [],
+                  goals: [{ id: "g2", title: "Goal 2" }],
+                  solutions: [
+                    {
+                      key: `${importedRepo}:s2`,
+                      title: "Fix imported repo issue",
+                      problem: "Imported problem",
+                      goals: ["g2"],
+                      insights: ["i2"],
+                      risk: "LOW",
+                      scope: "SMALL",
+                      advice: { verdict: "suggest", reason: "Listo" },
+                    },
+                  ],
+                };
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Fix remaining repo issue",
+                  problem: "Remaining problem",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            importedProject,
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+  const loopBtn = (focusKey: string) =>
+    get("loop-groups")
+      .querySelectorAll("button")
+      .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === focusKey);
+
+  // 1. Filter to importedRepo/g2 while synced.
+  get("notice").hidden = true;
+  const initialBtn = loopBtn(`loop-group:${importedRepo}/g2`);
+  expect(initialBtn).toBeDefined();
+  initialBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+  expect(allText(get("loop-list"))).toContain("Imported problem");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 2. Worker restarts: importedRepo arrives with at: 0 and no goals.
+  // The active filter must be preserved without showing a stale-filter notice.
+  phase = "restarting";
+  revision = 2;
+  await h.api.refresh();
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("");
+  expect(loopBtn("loop-group:all")?.getAttribute("aria-pressed")).toBe("false");
+  expect(allText(get("loop-list"))).toContain("Sincronizando los proyectos…");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 3. Project finishes syncing with the loop again: filter recovers automatically with no notice.
+  phase = "recovered";
+  revision = 3;
+  await h.api.refresh();
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("");
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+  expect(loopBtn(`loop-group:${importedRepo}/g2`)?.getAttribute("aria-pressed")).toBe("true");
+  expect(allText(get("loop-list"))).toContain("Imported problem");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 4. Project has a valid sync (at > 0) that no longer includes g2: filter clears with notice.
+  phase = "goal-missing";
+  revision = 4;
+  await h.api.refresh();
+  expect(loopBtn("loop-group:all")?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Remaining problem");
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+  );
+});
+
+test("Gestionar apps collapses confirming row, keeps list locked, and focuses Volver a consultar on HTTP 400 and 409", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  for (const status of [400, 409]) {
+    const h = createPanelHarness(baseSnapshot, {
+      hash: "#loops",
+      manualTimers: true,
+      fetchImpl: async (url, options) => {
+        if (url === "/dashboard/loops/apps") {
+          if (options?.method === "POST") {
+            return Response.json({ error: "stale" }, { status });
+          }
+          return Response.json({
+            apps: [
+              { repo: importedRepo, branch: "develop", status: "added" },
+              { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+              { repo, branch: "main", status: "configured" },
+            ],
+          });
+        }
+        if (url === "/dashboard/loops") {
+          return Response.json({
+            active: 0,
+            limit: 5,
+            revision: 1,
+            projects: [
+              {
+                repo,
+                at: Date.now(),
+                ready: true,
+                tasks: [],
+                goals: [{ id: "g1", title: "Goal 1" }],
+                solutions: [],
+              },
+            ],
+          });
+        }
+        return Response.json(baseSnapshot);
+      },
+    });
+    await h.api.refresh();
+    const get = (id: string) => h.elements.get(id);
+    const dialog = () => get("detail-content");
+    const allText = (node: unknown): string => {
+      if (typeof node === "string") return node;
+      if (!node || typeof node !== "object") return "";
+      const el = node as { textContent?: string; children?: unknown[] };
+      return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+    };
+
+    await get("loop-import").onclick();
+    const removeBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Quitar");
+    expect(removeBtn).toBeDefined();
+    const row = removeBtn._parent;
+    removeBtn.onclick();
+    expect(row.classList.contains("is-confirming")).toBeTrue();
+
+    const confirmBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Confirmar");
+    expect(confirmBtn).toBeDefined();
+    await confirmBtn.onclick();
+
+    // Confirm bar collapses, label resets, alert displays, stale list controls remain disabled, and focus moves to Volver a consultar.
+    expect(get("detail").open).toBeTrue();
+    expect(confirmBtn.textContent).toBe("Confirmar");
+    expect(row.classList.contains("is-confirming")).toBeFalse();
+    expect(removeBtn.hidden).toBeFalse();
+    expect(removeBtn.disabled).toBeTrue();
+    expect(allText(dialog())).not.toContain("Quitando…");
+    expect(allText(dialog())).not.toContain("¿Quitar del panel? No modifica Stitch.");
+    expect(allText(dialog())).toContain("Cambió el catálogo. Volvé a consultar las apps.");
+
+    const checkbox = dialog().querySelectorAll("input")[0];
+    expect(checkbox?.disabled).toBeTrue();
+
+    const retryBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+    const closeBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: { textContent?: string }) => b.textContent === "Cerrar");
+    expect(retryBtn?.hidden).toBeFalse();
+    expect(retryBtn?.disabled).toBeFalse();
+    expect(closeBtn?.disabled).toBeFalse();
+    expect(h.document.activeElement).toBe(retryBtn);
+  }
+});
+
+test("Gestionar apps collapses confirming row, unlocks controls, focuses Quitar, and allows retry after network error", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+    canImportLoops: true,
+  };
+  let attempts = 0;
+  let removed = false;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          attempts++;
+          if (attempts === 1) throw new TypeError("network failure");
+          removed = true;
+          return Response.json({ result: "removed", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            ...(removed ? [] : [{ repo: importedRepo, branch: "develop", status: "added" }]),
+            { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: removed ? 2 : 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+            ...(removed
+              ? []
+              : [
+                  {
+                    repo: importedRepo,
+                    at: Date.now(),
+                    ready: true,
+                    tasks: [],
+                    goals: [{ id: "g2", title: "Goal 2" }],
+                    solutions: [],
+                  },
+                ]),
+          ],
+        });
+      }
+      return Response.json(
+        removed
+          ? { ...baseSnapshot, csrf: "next-csrf", loopRepos: [repo], prRepos: [repo] }
+          : baseSnapshot,
+      );
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+
+  await get("loop-import").onclick();
+  const removeBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  expect(removeBtn).toBeDefined();
+  const row = removeBtn._parent;
+  removeBtn.onclick();
+  const confirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(confirmBtn).toBeDefined();
+  await confirmBtn.onclick();
+
+  // Confirm bar collapses, label resets, list controls unlock, alert shows, and focus restores to Quitar.
+  expect(attempts).toBe(1);
+  expect(get("detail").open).toBeTrue();
+  expect(confirmBtn.textContent).toBe("Confirmar");
+  expect(row.classList.contains("is-confirming")).toBeFalse();
+  expect(removeBtn.hidden).toBeFalse();
+  expect(removeBtn.disabled).toBeFalse();
+  const availableCheckbox = dialog().querySelectorAll("input")[0];
+  expect(availableCheckbox?.disabled).toBeFalse();
+  const importBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim().startsWith("Importar"));
+  const retryBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Volver a consultar");
+  expect(importBtn).toBeDefined();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeTrue();
+  expect(retryBtn?.hidden).toBeFalse();
+  expect(retryBtn?.disabled).toBeFalse();
+  expect(retryBtn?.className).toBe("btn");
+  expect(allText(dialog())).not.toContain("Quitando…");
+  expect(allText(dialog())).toContain(
+    "No se pudo quitar la app. Consultá el catálogo antes de reintentar.",
+  );
+  expect(h.document.activeElement).toBe(removeBtn);
+
+  // Marking an available app enables the visible Importar button (and unchecking disables it again).
+  availableCheckbox.checked = true;
+  availableCheckbox.onchange();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeFalse();
+  expect(importBtn.textContent).toBe("Importar (1)");
+  availableCheckbox.checked = false;
+  availableCheckbox.onchange();
+  expect(importBtn.hidden).toBeFalse();
+  expect(importBtn.disabled).toBeTrue();
+  expect(importBtn.textContent).toBe("Importar");
+
+  // Retrying removal directly from Quitar succeeds without reloading the page.
+  removeBtn.onclick();
+  const retryConfirmBtn = dialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  expect(retryConfirmBtn).toBeDefined();
+  await retryConfirmBtn.onclick();
+
+  expect(attempts).toBe(2);
+  expect(get("detail").open).toBeFalse();
+  expect(allText(get("loop-groups"))).not.toContain(importedRepo);
+
+  // Marking an available app after a removal network error also allows submitting Importar directly.
+  let importedBody = "";
+  const hImport = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          const body = String(options.body ?? "");
+          if (body.includes("action=remove")) throw new TypeError("network failure");
+          importedBody = body;
+          return Response.json({ result: "added", csrf: "next-csrf" });
+        }
+        return Response.json({
+          apps: [
+            { repo: importedRepo, branch: "develop", status: "added" },
+            { repo: "second-app", branch: "develop", key: "k-second", status: "available" },
+            { repo, branch: "main", status: "configured" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision: 1,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [],
+            },
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await hImport.api.refresh();
+  const getImport = (id: string) => hImport.elements.get(id);
+  const importDialog = () => getImport("detail-content");
+  await getImport("loop-import").onclick();
+  const removeBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Quitar");
+  removeBtn2.onclick();
+  const confirmBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim() === "Confirmar");
+  await confirmBtn2.onclick();
+  const checkbox2 = importDialog().querySelectorAll("input")[0];
+  const importBtn2 = importDialog()
+    .querySelectorAll("button")
+    .find((b: unknown) => allText(b).trim().startsWith("Importar"));
+  checkbox2.checked = true;
+  checkbox2.onchange();
+  expect(importBtn2.hidden).toBeFalse();
+  expect(importBtn2.disabled).toBeFalse();
+  await importBtn2.onclick();
+  expect(importedBody).toContain("confirm=import%3A1");
+  expect(importedBody).toContain("pick=k-second");
+  expect(getImport("detail").open).toBeFalse();
 });
 
 test("Gestionar apps shows import impact warning only when available apps exist", async () => {
@@ -11441,7 +12548,10 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
 
   const h = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
   expect(h.elements.get("processing").hidden).toBeTrue();
-  expect(h.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("turns").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeFalse();
+  expect(h.elements.get("wait-summary").textContent).toContain("1 en espera");
   expect(h.elements.get("unblock").hidden).toBeFalse();
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
 
@@ -11450,6 +12560,7 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   await new Promise((r) => setTimeout(r, 0));
   expect(h.elements.get("processing").hidden).toBeFalse();
   expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeTrue();
   const loosePills = h.elements.get("processing-options").children;
   const eligiblePill = loosePills.find((b: any) => b.dataset.status === "eligible");
   expect(eligiblePill.getAttribute("aria-pressed")).toBe("false");
@@ -19106,6 +20217,333 @@ test("only an authorized release project can change its own schedule at the curr
   expect(panel.releases.list()[0]).toMatchObject({ state: "monitoring", merge: x.merge });
 });
 
+test("importApps recovers from HTTP 409 and fetch/save failures with retry focus and post-close loopNotice", async () => {
+  const snapshot = { ...sampleSnapshot({ loopRepos: [repo] }), canImportLoops: true };
+  let getMode: "409" | "500" | "ok" = "409";
+  const deferred: {
+    post: { resolve: (r: Response) => void; reject: (e: unknown) => void } | null;
+  } = { post: null };
+  let getCalls = 0;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          return await new Promise<Response>((resolve, reject) => {
+            deferred.post = { resolve, reject };
+          });
+        }
+        getCalls++;
+        if (getMode === "409") return new Response(null, { status: 409 });
+        if (getMode === "500") return new Response(null, { status: 500 });
+        return Response.json({
+          apps: [
+            { repo: "new-app", branch: "develop", key: "pick-1", status: "available" },
+            { repo: "readonly-app", branch: "main", key: "pick-2", status: "available" },
+            { repo, status: "added" },
+            { repo: "paused-app", status: "paused" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({ active: 0, limit: 5, revision: 0, projects: [] });
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+
+  // 1. HTTP 409 paused state shows retry, relabels cancel to Cerrar, and focuses retry.
+  await get("loop-import").onclick();
+  expect(getCalls).toBe(1);
+  expect(get("detail").open).toBeTrue();
+  {
+    const [status] = dialog().querySelectorAll("p");
+    const [cancel, retry, submit] = dialog().querySelectorAll("button");
+    expect(status.textContent).toBe("Reanudá el orquestador para consultar Stitch.");
+    expect(submit.hidden).toBeTrue();
+    expect(retry.hidden).toBeFalse();
+    expect(cancel.textContent).toBe("Cerrar");
+    expect(cancel.getAttribute("aria-label")).toBe("Cerrar");
+    expect(h.document.activeElement).toBe(retry);
+
+    // 2. Retrying from 409 when GET fails triggers failed() with Cerrar aria-label and retry focus.
+    getMode = "500";
+    await retry.onclick();
+  }
+  expect(getCalls).toBe(2);
+  {
+    const [cancel, retry, submit] = dialog().querySelectorAll("button");
+    const [, feedback] = dialog().querySelectorAll("p");
+    expect(feedback.textContent).toBe("No se pudieron consultar las apps de Stitch.");
+    expect(submit.hidden).toBeTrue();
+    expect(retry.hidden).toBeFalse();
+    expect(cancel.textContent).toBe("Cerrar");
+    expect(cancel.getAttribute("aria-label")).toBe("Cerrar");
+    expect(h.document.activeElement).toBe(retry);
+
+    // 3. Retrying after resume loads apps and uses wrapping <label> text without aria-label override.
+    getMode = "ok";
+    await retry.onclick();
+  }
+  expect(getCalls).toBe(3);
+  const labels = dialog().querySelectorAll("label");
+  const inputs = dialog().querySelectorAll("input");
+  expect(labels).toHaveLength(2);
+  expect(inputs).toHaveLength(2);
+  for (const input of inputs) {
+    expect(input.getAttribute("aria-label")).toBeNull();
+  }
+  const labelText = (node: any): string =>
+    (node.children || [])
+      .map((child: any) => (typeof child === "string" ? child : labelText(child)))
+      .join(" ") ||
+    node.textContent ||
+    "";
+  expect(labelText(labels[0])).toContain("new-app");
+  expect(labelText(labels[0])).toContain("Rama develop");
+  expect(labelText(labels[1])).toContain("readonly-app");
+  expect(labelText(labels[1])).toContain("Rama main · Solo lectura");
+
+  // 4. Closing the dialog during an in-flight POST emits loopNotice(..., true) on stale 409,
+  //    and does not set dataset.sync so refresh() preserves the error banner.
+  {
+    const [, , submit] = dialog().querySelectorAll("button").slice(-3);
+    inputs[0].checked = true;
+    inputs[0].onchange();
+    const pending = submit.onclick();
+    get("detail").close();
+    expect(get("detail").open).toBeFalse();
+    deferred.post?.resolve(new Response(null, { status: 409 }));
+    await pending;
+    const noticeBox = get("notice");
+    expect(noticeBox.hidden).toBeFalse();
+    expect(noticeBox.firstElementChild.textContent).toBe(
+      "Cambió el catálogo. Volvé a consultar las apps.",
+    );
+    expect(noticeBox.dataset.scope).toBe("loops");
+    expect(noticeBox.dataset.sync).toBeUndefined();
+    await h.api.refresh();
+    expect(noticeBox.hidden).toBeFalse();
+  }
+
+  // 5. Closing the dialog during an in-flight POST emits loopNotice(..., true) on network error.
+  await get("loop-import").onclick();
+  {
+    const [pick] = dialog().querySelectorAll("input");
+    const [, , submit] = dialog().querySelectorAll("button").slice(-3);
+    pick.checked = true;
+    pick.onchange();
+    const pending = submit.onclick();
+    get("detail").close();
+    deferred.post?.reject(new Error("network down"));
+    await pending;
+    const noticeBox = get("notice");
+    expect(noticeBox.hidden).toBeFalse();
+    expect(noticeBox.firstElementChild.textContent).toBe(
+      "No se pudo confirmar la importación. Consultá el catálogo antes de reintentar.",
+    );
+    expect(noticeBox.dataset.scope).toBe("loops");
+    expect(noticeBox.dataset.sync).toBeUndefined();
+    await h.api.refresh();
+    expect(noticeBox.hidden).toBeFalse();
+  }
+
+  // 6. Keeping the dialog open during a stale POST focuses retry and labels cancel Cerrar.
+  await get("loop-import").onclick();
+  {
+    const [pick] = dialog().querySelectorAll("input");
+    const [cancel, retry, submit] = dialog().querySelectorAll("button").slice(-3);
+    pick.checked = true;
+    pick.onchange();
+    const pending = submit.onclick();
+    deferred.post?.resolve(new Response(null, { status: 409 }));
+    await pending;
+    expect(get("detail").open).toBeTrue();
+    expect(retry.hidden).toBeFalse();
+    expect(cancel.textContent).toBe("Cerrar");
+    expect(cancel.getAttribute("aria-label")).toBe("Cerrar");
+    expect(h.document.activeElement).toBe(retry);
+  }
+
+  // 7. Shared submitCatalog remove flow also surfaces post-close errors and preserves them across refresh().
+  await get("loop-import").onclick();
+  {
+    const removeBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: any) => labelText(b) === "Quitar");
+    expect(removeBtn).toBeDefined();
+    removeBtn.onclick();
+    const confirmBtn = dialog()
+      .querySelectorAll("button")
+      .find((b: any) => labelText(b) === "Confirmar");
+    expect(confirmBtn).toBeDefined();
+    const pending = confirmBtn.onclick();
+    get("detail").close();
+    deferred.post?.reject(new Error("remove network down"));
+    await pending;
+    const noticeBox = get("notice");
+    expect(noticeBox.hidden).toBeFalse();
+    expect(noticeBox.firstElementChild.textContent).toBe(
+      "No se pudo quitar la app. Consultá el catálogo antes de reintentar.",
+    );
+    expect(noticeBox.dataset.scope).toBe("loops");
+    expect(noticeBox.dataset.sync).toBeUndefined();
+    await h.api.refresh();
+    expect(noticeBox.hidden).toBeFalse();
+  }
+});
+
+test("importApps sets dataset.sync on the Sincronizando notice and refresh() clears it automatically", async () => {
+  const snapshot = { ...sampleSnapshot({ loopRepos: [repo] }), canImportLoops: true };
+  let imported = false;
+  const refreshGate: { resolve: ((r: Response) => void) | null } = { resolve: null };
+  let holdNextDataRefresh = false;
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url, options) => {
+      if (url === "/dashboard/loops/apps") {
+        if (options?.method === "POST") {
+          imported = true;
+          holdNextDataRefresh = true;
+          return Response.json({ result: "imported", csrf: "next" });
+        }
+        return Response.json({
+          apps: [
+            { repo: "new-app", branch: "develop", key: "pick-1", status: "available" },
+            { repo: "second-app", branch: "develop", key: "pick-2", status: "available" },
+          ],
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({ active: 0, limit: 5, revision: 0, projects: [] });
+      }
+      if (url === "/dashboard/data" && holdNextDataRefresh) {
+        holdNextDataRefresh = false;
+        return await new Promise<Response>((resolve) => {
+          refreshGate.resolve = resolve;
+        });
+      }
+      return Response.json(
+        imported
+          ? {
+              ...snapshot,
+              csrf: "next",
+              loopRepos: [repo, "new-app", "second-app"],
+              prRepos: [...snapshot.prRepos, "new-app", "second-app"],
+            }
+          : snapshot,
+      );
+    },
+  });
+
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+
+  await get("loop-import").onclick();
+  const [first, second] = dialog().querySelectorAll("input");
+  const [, , submit] = dialog().querySelectorAll("button");
+  first.checked = true;
+  first.onchange();
+  second.checked = true;
+  second.onchange();
+
+  const submitPromise = submit.onclick();
+  // Wait for POST /dashboard/loops/apps to finish and trigger refresh().
+  for (let i = 0; i < 10 && !refreshGate.resolve; i++) await Promise.resolve();
+  expect(refreshGate.resolve).not.toBeNull();
+
+  // While post-import refresh() is in flight, #notice displays Sincronizando… with dataset.sync.
+  const noticeBox = get("notice");
+  expect(noticeBox.hidden).toBeFalse();
+  expect(noticeBox.firstElementChild.textContent).toBe("Apps importadas. Sincronizando…");
+  expect(noticeBox.dataset.scope).toBe("loops");
+  expect(noticeBox.dataset.sync).toBe("loops");
+
+  // Once refresh() resolves, #notice is automatically cleared.
+  refreshGate.resolve?.(
+    Response.json({
+      ...snapshot,
+      csrf: "next",
+      loopRepos: [repo, "new-app", "second-app"],
+      prRepos: [...snapshot.prRepos, "new-app", "second-app"],
+    }),
+  );
+  await submitPromise;
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.dataset.sync).toBeUndefined();
+  expect(noticeBox.dataset.scope).toBeUndefined();
+});
+
+test("importApps ignores failed initial GET after modal is closed or reopened", async () => {
+  const snapshot = { ...sampleSnapshot({ loopRepos: [repo] }), canImportLoops: true };
+  const pendingGets: Array<{ resolve: (r: Response) => void; reject: (e: unknown) => void }> = [];
+
+  const h = createPanelHarness(snapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops/apps") {
+        return await new Promise<Response>((resolve, reject) => {
+          pendingGets.push({ resolve, reject });
+        });
+      }
+      if (url === "/dashboard/loops") {
+        return Response.json({ active: 0, limit: 5, revision: 0, projects: [] });
+      }
+      return Response.json(snapshot);
+    },
+  });
+
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const dialog = () => get("detail-content");
+  const noticeBox = get("notice");
+  noticeBox.hidden = true;
+
+  // 1. Closing the modal while initial GET is in flight and having it fail must not show #notice.
+  const firstOpen = get("loop-import").onclick();
+  expect(get("detail").open).toBeTrue();
+  expect(pendingGets).toHaveLength(1);
+  get("detail").close();
+  expect(get("detail").open).toBeFalse();
+  pendingGets[0]?.reject(new Error("get timeout"));
+  await firstOpen;
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.firstElementChild.textContent).toBe("");
+
+  // 2. Reopening the modal so a newer GET succeeds, then having an older GET fail (HTTP 500),
+  //    must not show #notice or clobber the reopened modal.
+  const staleOpen = get("loop-import").onclick();
+  expect(pendingGets).toHaveLength(2);
+  get("detail").close();
+  const freshOpen = get("loop-import").onclick();
+  expect(pendingGets).toHaveLength(3);
+  pendingGets[2]?.resolve(
+    Response.json({
+      apps: [{ repo: "new-app", branch: "develop", key: "pick-1", status: "available" }],
+    }),
+  );
+  await freshOpen;
+  expect(get("detail").open).toBeTrue();
+  expect(dialog().querySelectorAll("input")).toHaveLength(1);
+
+  pendingGets[1]?.resolve(new Response(null, { status: 500 }));
+  await staleOpen;
+  expect(noticeBox.hidden).toBeTrue();
+  expect(noticeBox.firstElementChild.textContent).toBe("");
+  expect(get("detail").open).toBeTrue();
+  expect(dialog().querySelectorAll("input")).toHaveLength(1);
+});
+
 test("editReleasePolicy uses inline validation, hides time in manual mode, and preserves valid schedule payload", async () => {
   const { send, login } = setup();
   await login();
@@ -19873,6 +21311,113 @@ test("loops UI prioritizes blocked message over legacy Great progress when healt
   expect(text(alerts[1])).not.toContain("Great");
 });
 
+test("Resumen #wait-summary and #batch-capacity surface PC backup CI count and explanation with zero or more eligible PRs", () => {
+  const base = sampleSnapshot();
+  const other = "spoty-stats";
+  const third = "asaichi-coffee";
+
+  // Solo PC backup CI wait with zero other eligible PRs.
+  const solo = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 2, activeRepos: [], paused: false },
+      turns: [
+        { repo, status: "pc", batchId: "batch-1", eligible: 0 },
+        { repo: other, status: "idle", eligible: 0 },
+      ],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(solo.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(solo.elements.get("wait-summary").hidden).toBeFalse();
+  expect(solo.elements.get("wait-summary").textContent).toBe(
+    "1 proyecto en CI de respaldo · Sin otros PRs elegibles · 2 turnos libres",
+  );
+  expect(solo.elements.get("turn-free").textContent).toBe(
+    "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
+  );
+  expect(solo.elements.get("turn-explanation").textContent).toBe(
+    "1 proyecto en CI de respaldo · Sin otros PRs elegibles",
+  );
+  expect(solo.elements.get("turn-explanation").textContent).not.toBe("Sin PRs elegibles");
+
+  // Multiple PC backup CI waits while paused.
+  const pluralPaused = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 2, activeRepos: [], paused: true },
+      turns: [
+        { repo, status: "pc", batchId: "batch-1", eligible: 0 },
+        { repo: other, status: "pc", batchId: "batch-2", eligible: 0 },
+      ],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(pluralPaused.elements.get("wait-summary").hidden).toBeFalse();
+  expect(pluralPaused.elements.get("wait-summary").textContent).toBe(
+    "2 proyectos en CI de respaldo · Revisiones nuevas en pausa · 2 turnos libres",
+  );
+  expect(pluralPaused.elements.get("turn-free").textContent).toContain("2 en CI de respaldo");
+  expect(pluralPaused.elements.get("turn-explanation").textContent).toBe(
+    "2 proyectos en CI de respaldo · Revisiones nuevas en pausa",
+  );
+
+  // PC backup CI wait with eligible sibling PRs queued behind it.
+  const withSiblings = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 2, activeRepos: [], paused: false },
+      turns: [
+        { repo, status: "pc", batchId: "batch-1", eligible: 2 },
+        { repo: other, status: "idle", eligible: 0 },
+      ],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(withSiblings.elements.get("turn-free").textContent).toBe(
+    "2 turnos libres · 1 por proyecto · 1 en CI de respaldo",
+  );
+  expect(withSiblings.elements.get("turn-explanation").textContent).toBe(
+    "PRs elegibles · 2 esperan el CI en la PC",
+  );
+  expect(withSiblings.elements.get("wait-summary").hidden).toBeFalse();
+  expect(withSiblings.elements.get("wait-summary").textContent).toBe(
+    "PRs elegibles · 2 esperan el CI en la PC · 2 turnos libres · 1 en CI de respaldo",
+  );
+
+  // Over-capacity (free < 0) still surfaces the PC backup CI wait in #wait-summary and #turn-free.
+  const overCapacity = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 1, activeRepos: [other, third], paused: false },
+      turns: [{ repo, status: "pc", batchId: "batch-1", eligible: 0 }],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(overCapacity.elements.get("wait-summary").hidden).toBeFalse();
+  expect(overCapacity.elements.get("wait-summary").textContent).toBe(
+    "1 proyecto en CI de respaldo · Sin otros PRs elegibles · Se espera que terminen los lotes en curso",
+  );
+  expect(overCapacity.elements.get("turn-free").textContent).toBe(
+    "Se espera que terminen los lotes en curso · 1 en CI de respaldo",
+  );
+
+  // All projects idle hides #wait-summary cleanly.
+  const allIdle = createPanelHarness(
+    {
+      ...base,
+      quota: { ...base.quota, parallelBatches: 2, activeRepos: [], paused: false },
+      turns: [
+        { repo, status: "idle", eligible: 0 },
+        { repo: other, status: "idle", eligible: 0 },
+      ],
+    },
+    { hash: "#resumen", manualTimers: true },
+  );
+  expect(allIdle.elements.get("wait-summary").hidden).toBeTrue();
+  expect(allIdle.elements.get("wait-summary").textContent).toBe("");
+});
+
 test("release retry handoff updates #modal .dialog-body intro and restores on close", () => {
   const { panel } = setup();
   const html = dashboardPage(panel.snapshot("csrf-token"), "nonce-test");
@@ -20370,6 +21915,251 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).toContain(label);
     expect(collectText(button)).not.toContain("Pasó");
   }
+});
+
+test("Resumen hides #publication and #batch-capacity while rendering slim schedule and wait strips", () => {
+  const nextEarly = Date.UTC(2026, 11, 25, 2, 0, 0); // 23:00 ART on jue, 24 dic
+  const nextLate = Date.UTC(2026, 11, 26, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [thirdRepo],
+    quota: {
+      used: 2,
+      limit: 10,
+      remaining: 8,
+      paused: false,
+      parallelBatches: 4,
+      activeRepos: [repo, secondRepo],
+    },
+    turns: [
+      { repo, status: "active", eligible: 5, reason: "Lote en curso." },
+      { repo: secondRepo, status: "pc", eligible: 3, reason: "CI en la PC." },
+    ],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "22:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextLate,
+      },
+    },
+  });
+
+  for (const hash of ["", "#resumen"]) {
+    const h = createPanelHarness(snapshot, { hash, manualTimers: true });
+    expect(h.elements.get("overview").hidden).toBeFalse();
+    expect(h.elements.get("workspace").hidden).toBeFalse();
+    expect(h.elements.get("publication").hidden).toBeTrue();
+    expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+    expect(h.elements.get("turns").hidden).toBeTrue();
+
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toContain("23:00 ART");
+    expect(h.elements.get("overview-next-release").textContent).toContain(repo + " y 1 más");
+
+    expect(h.elements.get("wait-summary").hidden).toBeFalse();
+    expect(h.elements.get("wait-summary").textContent).toContain(
+      "PRs elegibles · 5 esperan que termine otro lote · 3 esperan el CI en la PC · 2 turnos libres",
+    );
+  }
+
+  // Opening #releases shows #publication with full #next-release, #projects, and #history.
+  const rel = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(rel.elements.get("publication").hidden).toBeFalse();
+  expect(rel.elements.get("overview").hidden).toBeTrue();
+  expect(rel.elements.get("workspace").hidden).toBeTrue();
+  expect(rel.elements.get("next-release").textContent).toBe("23:00 ART");
+  expect(rel.elements.get("projects").children).toHaveLength(3);
+  expect(rel.elements.get("history").hidden).toBeFalse();
+});
+
+test("Próxima ventana strip renders En pausa, Sin horario, and hides outside Resumen or with no projects", () => {
+  const nextAt = Date.UTC(2026, 11, 25, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const scheduledSetting = {
+    revision: 0,
+    scheduled: true,
+    days: [1, 2, 3, 4, 5],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+    nextAt,
+  };
+  const manualSetting = {
+    revision: 0,
+    scheduled: false,
+    days: [],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+  };
+
+  // 1. All publishable projects paused -> "En pausa" (even when a non-publishable repo is active and paused repos have nextAt).
+  const allPaused = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo],
+    stopped: [repo, secondRepo],
+    releaseSettings: {
+      [repo]: scheduledSetting,
+      [secondRepo]: scheduledSetting,
+    },
+  });
+  const pausedHarness = createPanelHarness(allPaused, { hash: "#resumen", manualTimers: true });
+  expect(pausedHarness.elements.get("overview-schedule").hidden).toBeFalse();
+  expect(pausedHarness.elements.get("overview-next-release").textContent).toBe("En pausa");
+
+  // 2. No project has a scheduled window -> "Sin horario" (including partial pause and no-publishable-repos cases).
+  for (const unscheduledSnapshot of [
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [],
+      releaseSettings: {
+        [repo]: manualSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [repo],
+      releaseSettings: {
+        [repo]: scheduledSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo],
+      publish: [],
+      stopped: [repo],
+      releaseSettings: {},
+    }),
+  ]) {
+    const h = createPanelHarness(unscheduledSnapshot, { hash: "#resumen", manualTimers: true });
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toBe("Sin horario");
+  }
+
+  // 3. Hidden outside Resumen (#releases, #prs, #loops), both on direct load and after navigating away from #resumen.
+  const scheduledSnapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo],
+    publish: [repo],
+    releaseSettings: { [repo]: scheduledSetting },
+  });
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    const direct = createPanelHarness(scheduledSnapshot, { hash, manualTimers: true });
+    expect(direct.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+  const nav = createPanelHarness(scheduledSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(nav.elements.get("overview-schedule").hidden).toBeFalse();
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    nav.location.hash = hash;
+    nav.window.onhashchange();
+    expect(nav.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+
+  // 4. Hidden on Resumen when no projects are visible.
+  const emptyProjects = sampleSnapshot({
+    prRepos: [],
+    publish: [],
+    loopRepos: [],
+    releaseSettings: {},
+  });
+  const emptyHarness = createPanelHarness(emptyProjects, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("overview-schedule").hidden).toBeTrue();
+});
+
+test("Slim wait summary hides cleanly when data.turns has no waiting entries and dashboardPage includes new strips", () => {
+  const idleSnapshot = sampleSnapshot({
+    turns: [{ repo, status: "idle", eligible: 0 }],
+  });
+  const idleHarness = createPanelHarness(idleSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(idleHarness.elements.get("wait-summary").hidden).toBeTrue();
+  expect(idleHarness.elements.get("wait-summary").textContent).toBe("");
+
+  const emptySnapshot = sampleSnapshot({ turns: [] });
+  const emptyHarness = createPanelHarness(emptySnapshot, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("wait-summary").hidden).toBeTrue();
+
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('id="overview-schedule"');
+  expect(html).toContain('id="overview-releases-link" href="#releases"');
+  expect(html).toContain('id="wait-summary"');
+});
+
+test("Dokploy deployment cards appear only in Releases, Resumen shows status/mode/branch in Última publicación, and README stays in sync", async () => {
+  const directRepo = "stitch-orchestrator";
+  const deployedAt = Date.UTC(2026, 11, 24, 18, 30, 0); // 15:30 ART
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, directRepo],
+    publish: [repo],
+    deployments: {
+      [directRepo]: {
+        status: "done",
+        automatic: false,
+        branch: "develop",
+        at: deployedAt,
+      },
+    },
+  });
+
+  const resumen = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
+  expect(resumen.elements.get("publication").hidden).toBeTrue();
+  const boardText = collectText(resumen.elements.get("project-board"));
+  expect(boardText).toContain("Última publicación");
+  expect(boardText).toContain("Desplegado");
+  expect(boardText).toContain("Manual · develop");
+  expect(boardText).not.toContain("ART");
+
+  const releases = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(releases.elements.get("publication").hidden).toBeFalse();
+  const projectsText = collectText(releases.elements.get("projects"));
+  expect(projectsText).toContain(directRepo);
+  expect(projectsText).toContain("Despliegue manual");
+  expect(projectsText).toContain("develop");
+  expect(projectsText).toContain("ART");
+
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  expect(readme).not.toMatch(/En\s+\*\*Resumen\*\*\s+y\s+\*\*Releases\*\*[^\n]*tarjetas/i);
+  const deploymentLine = readme
+    .split("\n")
+    .find((line) => line.includes("tools/deployments/README.md"));
+  expect(deploymentLine).toBeDefined();
+  expect(deploymentLine).not.toMatch(/\*\*Resumen\*\*[^.;\n]*tarjetas/i);
+  expect(deploymentLine).toContain("**Última publicación**");
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*tarjetas/i);
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*hora de inicio/i);
 });
 
 test("open integration PRs render dedicated read-only detail metadata and link to originating batch", async () => {
@@ -21029,4 +22819,375 @@ test("Loops groups multi-project stale sync notices below urgent alerts, preserv
   expect(css).toMatch(
     /#loop-alerts\s+\.loop-alert-stale\s*\{[^}]*background:\s*var\(--inset\);[^}]*color:\s*var\(--muted\);/s,
   );
+});
+
+test("confirmRepo busy guard and paused releaseDetail preserve En pausa and consolidated retry copy", () => {
+  const panel = uiText("panel.js");
+  const nodes = {
+    target: { value: repo },
+    confirmRepo: { value: "" },
+    warning: { textContent: "" },
+    submit: { disabled: false },
+  };
+  const sliceData: { releases: Array<{ repo: string; state: string }> } = { releases: [] };
+  const confirm = new Function(
+    "$",
+    "data",
+    panel.slice(
+      panel.indexOf("function restoreReleaseTarget("),
+      panel.indexOf("const stopped = (repo)"),
+    ) + "\nreturn confirmRepo;",
+  )((key: keyof typeof nodes) => nodes[key], sliceData);
+
+  for (const state of ["queued", "checking", "merging", "creating", "monitoring"]) {
+    sliceData.releases = [{ repo, state }];
+    confirm();
+    expect(nodes.warning.textContent).toBe("Ya hay una release en curso para " + repo);
+    expect(nodes.submit.disabled).toBeTrue();
+  }
+  for (const state of ["done", "failed", "blocked"]) {
+    sliceData.releases = [{ repo, state }];
+    confirm();
+    expect(nodes.warning.textContent).toBe("Publicar en producción · " + repo);
+    expect(nodes.submit.disabled).toBeFalse();
+  }
+
+  const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
+  const mergedFailed = {
+    repo,
+    version: "v2.5.0",
+    state: "failed",
+    merge: "abc1234",
+    start: Date.UTC(2026, 11, 23, 23, 0, 0),
+    updated: Date.UTC(2026, 11, 23, 23, 5, 0),
+    retryAt,
+  };
+  const h = createPanelHarness(
+    sampleSnapshot({
+      publish: [repo],
+      stopped: [repo],
+      releases: [mergedFailed],
+    }),
+    { manualTimers: true },
+  );
+  const detailContent = h.document.getElementById("detail-content");
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+  const fieldValue = (label: string): string => {
+    const terms = findAll(detailContent, (el) => el.tagName === "DT");
+    const defs = findAll(detailContent, (el) => el.tagName === "DD");
+    const idx = terms.findIndex((dt) => textOf(dt) === label);
+    return idx >= 0 ? textOf(defs[idx]) : "";
+  };
+
+  h.api.releaseDetail(mergedFailed);
+  expect(fieldValue("Próximo intento")).toBe("En pausa");
+  const pausedBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Verificar producción…",
+  )[0];
+  expect(pausedBtn).toBeDefined();
+  expect(pausedBtn.disabled).toBeTrue();
+  expect(pausedBtn.title).toBe("Proyecto en pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para reintentar la release.",
+  );
+
+  h.api.getData().stopped = [];
+  h.api.releaseDetail(mergedFailed);
+  expect(fieldValue("Próximo intento")).toContain(" ART");
+  const resumedBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el) === "Verificar producción…",
+  )[0];
+  expect(resumedBtn).toBeDefined();
+  expect(resumedBtn.disabled).toBeFalse();
+  expect(textOf(detailContent)).toContain("Solo comprueba");
+});
+
+test("dashboard snapshots strip internal release fields across page loads, polls, and actions while shrinking 4-repo and 8-repo payloads", async () => {
+  const internalFields = [
+    "dev",
+    "resumeCreation",
+    "ciStart",
+    "ciAfter",
+    "pc",
+    "policy",
+    "write",
+    "notesFrom",
+  ] as const;
+  const fullRelease = (r: string, i: number, now: number) => ({
+    repo: r,
+    version: `v1.0.${i}`,
+    state: i === 13 ? "blocked" : "done",
+    start: now - (20 - i) * 60_000,
+    main: "a".repeat(40),
+    sha: "b".repeat(40),
+    pr: 100 + i,
+    merge: "c".repeat(40),
+    message: "Production deployment blocked",
+    ciUrl: `https://github.com/franprince/${r}/actions/runs/${1000 + i}`,
+    reason: {
+      code: "production_deployment",
+      params: { state: "blocked", detail: "Checks pendientes", technicalDetail: "run 42" },
+    },
+    sourceVersion: `v1.0.${i}-rc1`,
+    refreshed: 2,
+    blocker: 77,
+    onlyPR: 1,
+    failures: 3,
+    retryAt: now + 300_000,
+    lastError: "502 Bad Gateway",
+    // Unused internal worker/recovery fields that must never appear in dashboard snapshots:
+    dev: "d".repeat(40),
+    resumeCreation: "pull" as const,
+    ciStart: now - 120_000,
+    ciAfter: now - 60_000,
+    pc: { run: 99, attempt: 2, checkIds: [11, 22, 33], requestedAt: now - 30_000 },
+    policy: { timeoutMinutes: 60, retries: 3, retryMinutes: 10 },
+    write: {
+      op: "notes" as const,
+      at: now - 10_000,
+      target: "main",
+      body: "Internal pending write body payload ".repeat(8),
+      sync: true,
+    },
+    notesFrom: "e".repeat(40),
+  });
+
+  const { panel, send, login } = setup();
+  const now = Date.UTC(2026, 11, 25, 12, 0, 0);
+  for (const r of [repo, "spoty-stats"]) {
+    for (let i = 0; i < 14; i++) {
+      const rel = fullRelease(r, i, now);
+      panel.worker.q.db.run("INSERT INTO releases VALUES(?,?,?)", [
+        r,
+        rel.version,
+        JSON.stringify(rel),
+      ]);
+    }
+  }
+
+  // Worker storage still retains all internal fields for recovery.
+  const stored = panel.releases.listRecentPerRepo([repo], 1)[0];
+  expect(stored.dev).toBe("d".repeat(40));
+  expect(stored.resumeCreation).toBe("pull");
+  expect(stored.policy).toEqual({ timeoutMinutes: 60, retries: 3, retryMinutes: 10 });
+  expect(stored.write?.op).toBe("notes");
+  expect(stored.notesFrom).toBe("e".repeat(40));
+
+  const assertLeanReleases = (releases: any[], expectedPerRepo = 12) => {
+    const byRepo = new Map<string, any[]>();
+    for (const rel of releases) {
+      for (const key of internalFields) {
+        expect(Object.hasOwn(rel, key)).toBeFalse();
+      }
+      const list = byRepo.get(rel.repo) ?? [];
+      list.push(rel);
+      byRepo.set(rel.repo, list);
+    }
+    expect(byRepo.get(repo)?.length).toBe(expectedPerRepo);
+    expect(byRepo.get("spoty-stats")?.length).toBe(expectedPerRepo);
+    const sample = byRepo.get(repo)?.find((r) => r.version === "v1.0.13");
+    expect(sample).toEqual({
+      repo,
+      version: "v1.0.13",
+      state: "blocked",
+      start: now - 7 * 60_000,
+      main: "a".repeat(40),
+      sha: "b".repeat(40),
+      pr: 113,
+      merge: "c".repeat(40),
+      message: "Production deployment blocked",
+      ciUrl: `https://github.com/franprince/${repo}/actions/runs/1013`,
+      reason: {
+        code: "production_deployment",
+        params: { state: "blocked", detail: "Checks pendientes", technicalDetail: "run 42" },
+      },
+      sourceVersion: "v1.0.13-rc1",
+      refreshed: 2,
+      blocker: 77,
+      onlyPR: 1,
+      failures: 3,
+      retryAt: now + 300_000,
+      lastError: "502 Bad Gateway",
+    });
+  };
+
+  await login();
+
+  // 1. Page load: GET /dashboard embeds lean releases in inline snapshot.
+  const pageHtml = await (await send("")).text();
+  const match = pageHtml.match(/let data = (\{.*?\});\n/s);
+  expect(match).not.toBeNull();
+  const pageSnapshot = JSON.parse(match![1]);
+  assertLeanReleases(pageSnapshot.releases);
+
+  // 2. Poll: GET /dashboard/data returns lean releases.
+  const pollSnapshot = await (await send("/data")).json();
+  assertLeanReleases(pollSnapshot.releases);
+
+  // 3. Action: POST /dashboard/worker (JSON) returns lean releases.
+  const workerRes = await send(
+    "/worker",
+    {
+      csrf: pollSnapshot.csrf,
+      action: "pause",
+      revision: String(pollSnapshot.quota.revision),
+    },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(workerRes.status).toBe(200);
+  const workerJson = await workerRes.json();
+  assertLeanReleases(workerJson.snapshot.releases);
+
+  // 4. Action: POST /dashboard/release (JSON) returns lean releases (including newly queued release without policy).
+  const releaseRes = await send(
+    "/release",
+    { csrf: workerJson.snapshot.csrf, repo, confirm: repo },
+    origin,
+    { accept: "application/json" },
+  );
+  expect(releaseRes.status).toBe(200);
+  const releaseJson = await releaseRes.json();
+  expect(releaseJson.snapshot.releases.some((r: any) => r.state === "queued")).toBeTrue();
+  for (const rel of releaseJson.snapshot.releases) {
+    for (const key of internalFields) {
+      expect(Object.hasOwn(rel, key)).toBeFalse();
+    }
+  }
+
+  // 5. Measure payload size reduction at 4-repo and 8-repo configurations.
+  for (const repoCount of [4, 8]) {
+    const repoList = Array.from({ length: repoCount }, (_, idx) => `repo-${idx + 1}`);
+    const q = new Queue();
+    const dash = new Dashboard(
+      new Worker(q),
+      new Releases(q.db),
+      repoList,
+      repoList,
+      new GitHubLogin({ client: "test", key: "test", owner: "42" }),
+    );
+    for (const r of repoList) {
+      for (let i = 0; i < 12; i++) {
+        const rel = fullRelease(r, i, now);
+        q.db.run("INSERT INTO releases VALUES(?,?,?)", [r, rel.version, JSON.stringify(rel)]);
+      }
+    }
+    const leanSnapshot = dash.snapshot("csrf");
+    expect(leanSnapshot.releases).toHaveLength(repoCount * 12);
+    const fullRecords = dash.releases
+      .listRecentPerRepo(repoList, 12)
+      .sort((a, b) => b.start - a.start);
+    const leanBytes = Buffer.byteLength(JSON.stringify(leanSnapshot));
+    const fullBytes = Buffer.byteLength(JSON.stringify({ ...leanSnapshot, releases: fullRecords }));
+    expect(leanBytes).toBeLessThan(fullBytes);
+    expect(fullBytes - leanBytes).toBeGreaterThan(repoCount * 12 * 200);
+  }
+});
+
+test("overview renders skip hidden #deploys rebuilds and opening #releases renders all 12 releases immediately with zero fetches", async () => {
+  const now = Date.UTC(2026, 11, 25, 12, 0, 0);
+  const makeReleases = (r: string, tagPrefix = "v1") =>
+    Array.from({ length: 12 }, (_, idx) => ({
+      repo: r,
+      version: `${tagPrefix}.0.${12 - idx}`,
+      state: "done",
+      start: now - idx * 3600_000,
+      pr: 200 + idx,
+      main: "a".repeat(40),
+      sha: "b".repeat(40),
+      message: idx === 0 ? "Production deployment done" : "",
+    }));
+
+  const initialReleases = [...makeReleases(repo, "v1"), ...makeReleases("spoty-stats", "v2")].sort(
+    (a, b) => b.start - a.start,
+  );
+
+  let currentSnapshot = sampleSnapshot({
+    prRepos: [repo, "spoty-stats"],
+    repos: [repo, "spoty-stats"],
+    publish: [repo, "spoty-stats"],
+    releases: initialReleases,
+  });
+
+  const fetchedUrls: string[] = [];
+  const h = createPanelHarness(currentSnapshot, {
+    hash: "#resumen",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      fetchedUrls.push(String(url));
+      if (String(url).startsWith("/dashboard/data")) return Response.json(currentSnapshot);
+      return Response.json({ items: [], total: 0, batches: {} });
+    },
+  });
+
+  const publication = h.document.getElementById("publication");
+  expect(publication.hidden).toBeTrue();
+  // Initial overview render must not even touch or populate #deploys.
+  expect(h.elements.has("deploys")).toBeFalse();
+  const deploys = h.document.getElementById("deploys");
+  const history = h.document.getElementById("history");
+  expect(deploys.children).toHaveLength(0);
+
+  let deploysRebuildCount = 0;
+  const originalReplace = deploys.replaceChildren.bind(deploys);
+  deploys.replaceChildren = (...nodes: any[]) => {
+    deploysRebuildCount++;
+    return originalReplace(...nodes);
+  };
+
+  // Subsequent overview refreshes must perform zero #deploys rebuilds.
+  await h.api.refresh();
+  await h.api.refresh();
+  expect(deploysRebuildCount).toBe(0);
+  expect(deploys.children).toHaveLength(0);
+
+  // Even a direct showReleases() call while not on #releases must skip rebuilding #deploys.
+  h.api.showReleases([repo, "spoty-stats"]);
+  expect(history.hidden).toBeTrue();
+  expect(deploysRebuildCount).toBe(0);
+
+  // Opening #releases renders all embedded releases immediately with zero additional server fetches.
+  const fetchesBeforeOpen = fetchedUrls.length;
+  h.location.hash = "#releases";
+  h.window.onhashchange();
+  expect(fetchedUrls.length).toBe(fetchesBeforeOpen);
+  expect(publication.hidden).toBeFalse();
+  expect(history.hidden).toBeFalse();
+  expect(deploysRebuildCount).toBe(1);
+  expect(deploys.children).toHaveLength(24);
+
+  // Filtering to a single repo renders all 12 releases for that repo immediately without fetching.
+  h.elements.get("repo").value = repo;
+  h.elements.get("repo").onchange();
+  expect(fetchedUrls.length).toBe(fetchesBeforeOpen);
+  expect(deploysRebuildCount).toBe(2);
+  expect(deploys.children).toHaveLength(12);
+  expect(deploys.children[0].getAttribute("aria-label")).toContain(`${repo} v1.0.12`);
+  expect(deploys.children[11].getAttribute("aria-label")).toContain(`${repo} v1.0.1`);
+
+  // While #releases stays open, subsequent refreshes update visible history rows with current display fields.
+  currentSnapshot = sampleSnapshot({
+    prRepos: [repo, "spoty-stats"],
+    repos: [repo, "spoty-stats"],
+    publish: [repo, "spoty-stats"],
+    releases: initialReleases.map((r) =>
+      r.repo === repo && r.version === "v1.0.12" ? { ...r, state: "failed" } : r,
+    ),
+  });
+  await h.api.refresh();
+  expect(deploysRebuildCount).toBe(3);
+  expect(deploys.children).toHaveLength(12);
+  expect(deploys.children[0].getAttribute("aria-label")).toContain("Falló");
 });
