@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { AstraScope } from "./astra-scope";
 import { inspectSource } from "./candidate";
 import { claimCodex, completeCodex } from "./codex-queue";
+import { sensitivePatch } from "./eligibility";
 import { type API, selectionAPI } from "./github";
 import {
   type Board,
@@ -15,7 +16,7 @@ import { LoopBudget, loopBudget } from "./loop-budget";
 import { loopCI } from "./loop-ci";
 import type { CycleConfig } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
-import { routineReview, triggerRoutine } from "./loop-routine";
+import { confirmRoutine, routineReview, triggerRoutine } from "./loop-routine";
 import { selectWithRoutine } from "./loop-selection";
 import { Loops } from "./loops";
 import { Metrics } from "./metrics";
@@ -2275,6 +2276,8 @@ test("context invalidation between insight validation and resumption suppresses 
 test("selectWithRoutine and triggerRoutine screen sensitive payloads inline before firing", async () => {
   const { db } = new Queue();
   const effects = new LoopEffects(db);
+  const syntheticSensitive = ["Bearer", "x".repeat(24)].join(" ");
+  expect(sensitivePatch(syntheticSensitive)).toBeTrue();
   let calls = 0;
   const request = (async () => {
     calls++;
@@ -2290,7 +2293,7 @@ test("selectWithRoutine and triggerRoutine screen sensitive payloads inline befo
     {
       key: "sel-key",
       routine: { revision: "rev-sensitive", poll: false },
-      input: JSON.stringify({ note: "ghp_1234567890abcdef1234567890" }),
+      input: JSON.stringify({ note: syntheticSensitive }),
       count: 1,
     },
     {
@@ -2309,11 +2312,45 @@ test("selectWithRoutine and triggerRoutine screen sensitive payloads inline befo
     key: { repo, kind: "routine-review", subject: repo + "/99", revision: "rev-blocked" },
     config: { id: "trig_select", token: "tok" },
     request,
-    payload: { mode: "loop-review", context: { title: "ghp_1234567890abcdef1234567890" } },
+    payload: { mode: "loop-review", context: { title: syntheticSensitive } },
   });
   expect(blocked.fired).toBeFalse();
   expect(blocked.receipt.state).toBe("unknown");
   expect(calls).toBe(0);
+});
+
+test("triggerRoutine and confirmRoutine persist trigger metadata and merge receipt updates", async () => {
+  const { db } = new Queue();
+  const effects = new LoopEffects(db);
+  const key = { repo, kind: "routine-selection", subject: "sel-ok", revision: "rev-ok" };
+  let sentBody = "";
+  const request = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentBody = String(init?.body ?? "");
+    return new Response(JSON.stringify({ claude_code_session_id: "cse_ok" }));
+  }) as unknown as typeof fetch;
+
+  const { receipt, fired } = await triggerRoutine(effects, {
+    key,
+    config: { id: "trig_ok", token: "tok" },
+    request,
+    branchPrefix: "claude/select-",
+    payload: { mode: "loop-select", base_sha: base },
+    meta: { parent: base },
+  });
+  expect(fired).toBeTrue();
+  expect(receipt.state).toBe("sent");
+  const parsedBody = JSON.parse(JSON.parse(sentBody).text);
+  expect(parsedBody.branch.startsWith("claude/select-")).toBeTrue();
+  expect(parsedBody.base).toBe("develop");
+  expect(parsedBody.base_sha).toBe(base);
+
+  const prior = receipt.result ?? "";
+  expect(confirmRoutine(effects, key, prior, { decision: { action: "defer" } })).toBeTrue();
+  expect(confirmRoutine(effects, key, prior, { decision: { action: "start" } })).toBeFalse();
+  const updated = JSON.parse(effects.receipt(repo, key.kind, key.subject, key.revision)!.result!);
+  expect(updated.session).toBe("cse_ok");
+  expect(updated.parent).toBe(base);
+  expect(updated.decision).toEqual({ action: "defer" });
 });
 
 test("LoopReview.inspect reuses pull snapshot, parallelizes check and verified reads, and skips duplicate verified on repair", async () => {
