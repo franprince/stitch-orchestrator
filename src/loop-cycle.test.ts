@@ -17,6 +17,7 @@ import { confirmChecks, pendingChecks, requestChecks } from "./loop-checks";
 import { loopCI } from "./loop-ci";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
+import { LoopReview } from "./loop-review";
 import { routineReview } from "./loop-routine";
 import { Loops } from "./loops";
 import { loopFallback } from "./managed-ci";
@@ -3604,5 +3605,214 @@ test("a confirmed terminal repair response without a commit gets one clarificati
     expect(s.messages.join("")).not.toContain("canary");
     expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
     expect(s.pr.state).toBe("open");
+  }
+});
+
+test("LoopReview.inspect holds revisit when any disapproval condition holds, before wait/complete", async () => {
+  for (const mode of ["repair", "wait", "blocked", "repairOnly", "missingRegression"] as const) {
+    const s = reviewFixture(mode === "repair" || mode === "wait" ? mode : "approve");
+    const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+    const created = 100;
+    const requestKey = fingerprint(8, head);
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',?)", [
+      fingerprint(repo, "routine-review", repo + "/8", "prior-approval"),
+      repo,
+      "routine-review",
+      repo + "/8",
+      created,
+      JSON.stringify({ pr: 8, sha: head, vote: { verdict: "approve", path: "", reason: "OK" } }),
+    ]);
+    s.db.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent',NULL)", [
+      fingerprint(repo, "fix", "w/t", requestKey),
+      repo,
+      "fix",
+      "w/t",
+      created,
+    ]);
+    s.task.updated = created + 1;
+    const row = JSON.parse(
+      s.db
+        .query<{ data: string }, [string, number]>(
+          "SELECT data FROM metrics WHERE repo=? AND num=?",
+        )
+        .get(repo, 8)!.data,
+    );
+    const options = {
+      claimRefresh: () => true,
+      recovery: mode === "repairOnly" ? "Corregí el intento anterior." : undefined,
+      priorRegression:
+        mode === "missingRegression"
+          ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba." }
+          : undefined,
+    };
+    const first = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      mode === "blocked",
+      () => true,
+      async () => true,
+      options,
+    );
+    expect(first.action).toBe("hold");
+    s.sign("verified");
+    const result = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      mode === "blocked",
+      () => true,
+      async () => true,
+      options,
+    );
+    expect(result).toEqual({
+      action: "hold",
+      note: "Corrección solicitada. Esperando otro commit.",
+    });
+  }
+});
+
+test("LoopReview.inspect preserves wait/complete ordering before admissionOnly disapproval guard", async () => {
+  for (const mode of [
+    "wait",
+    "complete",
+    "repair",
+    "blocked",
+    "repairOnly",
+    "missingRegression",
+  ] as const) {
+    const s = fixture();
+    s.control.verdict =
+      mode === "wait" || mode === "complete" || mode === "repair" ? mode : "approve";
+    const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+    const row = JSON.parse(
+      s.db
+        .query<{ data: string }, [string, number]>(
+          "SELECT data FROM metrics WHERE repo=? AND num=?",
+        )
+        .get(repo, 8)!.data,
+    );
+    const result = await review.inspect(
+      repo,
+      s.board,
+      s.task,
+      row,
+      mode === "blocked",
+      () => true,
+      async () => true,
+      {
+        claimRefresh: () => true,
+        admissionOnly: {},
+        recovery: mode === "repairOnly" ? "Corregí el intento anterior." : undefined,
+        priorRegression:
+          mode === "missingRegression"
+            ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba." }
+            : undefined,
+      },
+    );
+    expect(result).toEqual({
+      action: "hold",
+      note:
+        mode === "wait" || mode === "complete"
+          ? "Comprobar el resultado."
+          : "El lote en cola requiere una revisión aprobada del cambio actual.",
+    });
+  }
+});
+
+test("LoopReview.inspect returns verified repair results and falls back to stale across all three repair paths", async () => {
+  for (const branch of ["missingRegression", "reviewRepair", "failedCI"] as const) {
+    for (const staleCheck of [false, true]) {
+      const s = fixture();
+      s.control.verdict = branch === "reviewRepair" ? "repair" : "approve";
+      if (branch === "failedCI") {
+        s.control.ci = true;
+        const origApi = s.api;
+        s.cycle.client = () => async (path, method, data) => {
+          if (path.startsWith("actions/runs/10/jobs"))
+            return {
+              total_count: 1,
+              jobs: [
+                {
+                  run_id: 10,
+                  head_sha: head,
+                  status: "completed",
+                  conclusion: "failure",
+                  name: "Verify",
+                },
+              ],
+            };
+          if (path.startsWith("actions/runs?"))
+            return {
+              total_count: 1,
+              workflow_runs: [
+                {
+                  id: 10,
+                  path: ".github/workflows/verify.yml",
+                  status: "completed",
+                  conclusion: "failure",
+                  head_sha: head,
+                  head_branch: "stitch/test",
+                  event: "pull_request",
+                  head_repository: { full_name: "franprince/" + repo },
+                  pull_requests: [
+                    { number: 8, base: { ref: "develop", sha: base }, head: { sha: head } },
+                  ],
+                },
+              ],
+            };
+          return origApi(path, method, data);
+        };
+      }
+      const review = new LoopReview(s.db, new LoopEffects(s.db), s.cycle);
+      const row = JSON.parse(
+        s.db
+          .query<{ data: string }, [string, number]>(
+            "SELECT data FROM metrics WHERE repo=? AND num=?",
+          )
+          .get(repo, 8)!.data,
+      );
+      let verifyCalls = 0;
+      const result = await review.inspect(
+        repo,
+        s.board,
+        s.task,
+        row,
+        false,
+        () => true,
+        async () => {
+          verifyCalls++;
+          return !staleCheck || verifyCalls === 1;
+        },
+        {
+          claimRefresh: () => true,
+          priorRegression:
+            branch === "missingRegression"
+              ? { head: "c".repeat(40), baseline: [], reason: "Falta prueba.", path: "src/calc.ts" }
+              : undefined,
+        },
+      );
+      if (staleCheck) {
+        expect(result).toEqual({
+          action: "hold",
+          note: "Revalidando tarea, revisión y commits.",
+        });
+      } else {
+        expect(result).toMatchObject({
+          action: "repair",
+          revision: fingerprint(8, head, base),
+          verified: true,
+        });
+        if (branch === "missingRegression") {
+          expect(result.path).toBe("src/calc.ts");
+          expect(result.regression?.reminded).toBeTrue();
+        } else {
+          expect("path" in result).toBeFalse();
+          expect(result.regression).toBeDefined();
+        }
+      }
+    }
   }
 });
