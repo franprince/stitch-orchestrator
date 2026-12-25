@@ -8,7 +8,7 @@ import { Loops } from "./loops";
 import { GitHubLogin } from "./oauth";
 import { prepareRepository, projectName, register, retarget, routinesReady } from "./onboard";
 import { notifyPolicy } from "./policy";
-import { maintainPulls } from "./pr-maintenance";
+import { maintainPulls, resumeStranded } from "./pr-maintenance";
 import { builtins, Queue, type Repo, targets } from "./queue";
 import { classifyOnboardingError, type PolicyDeliveryState } from "./reasons";
 import { publishing, Releases } from "./releases";
@@ -98,8 +98,11 @@ if (cmd === "refresh-release") {
         cycle: {
           google: apps.api,
           batches: requested,
+          batchSize: () => worker.controls.read().batchSize,
           env: process.env,
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
+          resumeStranded: (batch, num, sha, base, current) =>
+            resumeStranded(worker, batch, num, sha, base, current),
           currentHold: (batch, queuedPR) => worker.currentLoopHold(batch, queuedPR),
         },
         env: process.env,

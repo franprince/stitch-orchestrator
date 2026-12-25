@@ -165,7 +165,8 @@ function createLoopPanel() {
   }
   function recommendation(p, s, allowRetry = false) {
     const { verdict, reason, pr } = s.advice;
-    const [label, color, symbol] = verdicts[verdict];
+    const [label, color, symbol] =
+      s.sharedGoalPR && s.automatic ? ["Mismo objetivo", "muted", "info"] : verdicts[verdict];
     const note = div("loop-advice " + color, el("strong", "", icon(symbol), label), " ", reason);
     if (pr) note.append(" ", link(p.repo, pr, "#" + pr, icon("external")));
     if (s.automatic) {
@@ -1538,7 +1539,7 @@ function createLoopPanel() {
       el(
         "p",
         "",
-        "Revisar · Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
+        "Revisar · Un PR del mismo objetivo aporta contexto. El agente decide si iniciar, descartar o esperar. Si Astra tiene dudas, el worker pide una segunda opinión a Fable o a Astra con razonamiento alto. Si la segunda opinión resuelve la duda, el worker la prioriza en casos similares durante 30 días.",
       ),
       el(
         "p",

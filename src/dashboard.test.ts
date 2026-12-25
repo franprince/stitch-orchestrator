@@ -16663,7 +16663,19 @@ test("pending Loop rows prioritize automation-selected alternative and pre-selec
           makeSolution("k1", 1, ["i1"], "review", "Opción 1 (rank 1)", "Problema auto"),
           makeSolution("k2", 2, ["i1"], "review", "Opción 2 (elegida)", "Problema auto", autoNote),
           makeSolution("n2", 2, ["i2"], "review", "No-start rank 2", "Problema eval", evalNote),
-          makeSolution("n1", 1, ["i2"], "review", "No-start rank 1", "Problema eval", evalNote),
+          {
+            ...makeSolution(
+              "n1",
+              1,
+              ["i2"],
+              "review",
+              "No-start rank 1",
+              "Problema eval",
+              evalNote,
+            ),
+            advice: { verdict: "review", reason: "Este objetivo tiene un PR abierto.", pr: 55 },
+            sharedGoalPR: true,
+          },
           makeSolution("a1", 1, ["i3"], "review", "Advice review", "Problema advice", waitNote),
           makeSolution("a2", 2, ["i3"], "suggest", "Advice suggest", "Problema advice", waitNote),
         ],
@@ -16713,6 +16725,9 @@ test("pending Loop rows prioritize automation-selected alternative and pre-selec
   expect(evalRow).toBeDefined();
   expect(text(evalRow)).toContain("No-start rank 1");
   expect(text(evalRow)).toContain(evalNote);
+  expect(text(evalRow)).toContain("Mismo objetivo");
+  expect(text(evalRow)).toContain("#55");
+  expect(text(evalRow)).not.toContain("Revisar");
 
   const evalStartBtn = nodes(evalRow).find(
     (n) => n.tagName === "BUTTON" && n.getAttribute("aria-label") === "Iniciar Problema eval",
