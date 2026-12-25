@@ -639,3 +639,114 @@ test("projects without remaining daily quota (per-repo cap, global limit, or in-
     res.skipped.some((s) => s.repo === otherRepo && s.num === 21 && s.reason === "quota"),
   ).toBeTrue();
 });
+
+test("daily quota persists in SQLite across cycles after closing completed or ambiguous dispatches until 24h elapse", async () => {
+  const repo: Repo = "nihongo-renshuu";
+  const sha1 = "1".repeat(40);
+  const sha2 = "2".repeat(40);
+  const t0 = 1_800_000_000_000;
+
+  const q = new Queue();
+  const controls = new ReviewControls(q.db);
+  expect(controls.change(new URLSearchParams("revision=0&action=save&limit=1"), [repo])).toBe(
+    "save",
+  );
+
+  const pulls = [makePull(repo, 1, sha1), makePull(repo, 2, sha2)];
+  const api: API = async (path) => (path.startsWith("pulls?state=open") ? pulls : []);
+
+  const dispatched: number[] = [];
+  const request = (async (_url: string, init?: RequestInit) => {
+    const payload = JSON.parse(JSON.parse(String(init?.body)).text);
+    dispatched.push(payload.pr);
+    return Response.json({ claude_code_session_id: `session_${payload.pr}` });
+  }) as unknown as typeof fetch;
+
+  // Cycle 1: limit=1 dispatches PR #1 only.
+  const c1 = await runBatchReviewCycle({
+    q,
+    repos: [repo],
+    maxConcurrent: 2,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+    now: () => t0,
+  });
+  expect(c1.dispatched.map((d) => d.num)).toEqual([1]);
+  expect(dispatched).toEqual([1]);
+
+  // Close PR #1 as done so no jobs remain in flight.
+  q.finish(repo, 1, sha1, "done");
+  expect(q.inFlightCount()).toBe(0);
+
+  // Cycle 2 within 24h: PR #2 is queued, but the closed dispatch from Cycle 1 still consumes the daily limit of 1.
+  const c2 = await runBatchReviewCycle({
+    q,
+    repos: [repo],
+    maxConcurrent: 2,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+    now: () => t0 + 60_000,
+  });
+  expect(c2.dispatched).toHaveLength(0);
+  expect(dispatched).toEqual([1]);
+  expect(c2.skipped.some((s) => s.repo === repo && s.num === 2 && s.reason === "quota")).toBeTrue();
+
+  // After 24h elapse, the rolling window expires and PR #2 can be dispatched.
+  const c3 = await runBatchReviewCycle({
+    q,
+    repos: [repo],
+    maxConcurrent: 2,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+    now: () => t0 + 86_400_000,
+  });
+  expect(c3.dispatched.map((d) => d.num)).toEqual([2]);
+  expect(dispatched).toEqual([1, 2]);
+
+  // Ambiguous dispatch timeout also persists its timestamp across cycles even after manual --done recovery.
+  const qAmb = new Queue();
+  const controlsAmb = new ReviewControls(qAmb.db);
+  expect(controlsAmb.change(new URLSearchParams("revision=0&action=save&limit=1"), [repo])).toBe(
+    "save",
+  );
+  let ambCalls = 0;
+  const cAmb1 = await runBatchReviewCycle({
+    q: qAmb,
+    repos: [repo],
+    maxConcurrent: 1,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request: (async () => {
+      ambCalls++;
+      throw new DOMException("timed out", "TimeoutError");
+    }) as unknown as typeof fetch,
+    now: () => t0,
+  });
+  expect(ambCalls).toBe(1);
+  expect(cAmb1.dispatched).toHaveLength(0);
+  expect(qAmb.list().find((j) => j.num === 1)?.state).toBe("unknown");
+
+  qAmb.finish(repo, 1, sha1, "done");
+  expect(qAmb.inFlightCount()).toBe(0);
+
+  const cAmb2 = await runBatchReviewCycle({
+    q: qAmb,
+    repos: [repo],
+    maxConcurrent: 2,
+    client: () => api,
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request: (async () => {
+      ambCalls++;
+      return Response.json({ claude_code_session_id: "session_should_not_run" });
+    }) as unknown as typeof fetch,
+    now: () => t0 + 60_000,
+  });
+  expect(ambCalls).toBe(1);
+  expect(cAmb2.dispatched).toHaveLength(0);
+  expect(
+    cAmb2.skipped.some((s) => s.repo === repo && s.num === 2 && s.reason === "quota"),
+  ).toBeTrue();
+});

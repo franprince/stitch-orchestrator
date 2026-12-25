@@ -31,11 +31,40 @@ function readControls(db: Queue["db"]): Controls | undefined {
   return JSON.parse(row.data) as Controls;
 }
 
-function readQuotaHistory(
-  db: Queue["db"],
-  now: number,
-  inCycle: Map<string, { repo: Repo; started: number }>,
-): Array<{ repo: Repo; started: number }> {
+function ensureDispatchHistoryTable(db: Queue["db"]) {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS batch_review_dispatches(
+      repo TEXT NOT NULL,
+      num INTEGER NOT NULL,
+      sha TEXT NOT NULL,
+      started INTEGER NOT NULL,
+      PRIMARY KEY(repo, num, sha)
+    );
+    CREATE INDEX IF NOT EXISTS idx_batch_review_dispatches_started
+      ON batch_review_dispatches(started);
+  `);
+}
+
+function recordDispatch(db: Queue["db"], repo: Repo, num: number, sha: string, started: number) {
+  db.run(
+    `INSERT INTO batch_review_dispatches(repo, num, sha, started)
+     VALUES(?, ?, ?, ?)
+     ON CONFLICT(repo, num, sha) DO UPDATE SET started=excluded.started`,
+    [repo, num, sha, started],
+  );
+}
+
+function removeDispatch(db: Queue["db"], repo: Repo, num: number, sha: string, started: number) {
+  db.run("DELETE FROM batch_review_dispatches WHERE repo=? AND num=? AND sha=? AND started=?", [
+    repo,
+    num,
+    sha,
+    started,
+  ]);
+}
+
+function readQuotaHistory(db: Queue["db"], now: number): Array<{ repo: Repo; started: number }> {
+  const cutoff = now - quotaWindowMs;
   const history: Array<{ repo: Repo; started: number }> = [];
   if (tableExists(db, "batches")) {
     const recent = db
@@ -44,21 +73,39 @@ function readQuotaHistory(
          FROM batches
          WHERE json_extract(data, '$.started') > ?`,
       )
-      .all(now - quotaWindowMs);
+      .all(cutoff);
     history.push(...recent);
   }
-  const inFlight = db
-    .query<{ repo: Repo; num: number; sha: string }, []>(
-      "SELECT repo, num, sha FROM jobs WHERE state IN ('starting','running','unknown')",
-    )
-    .all();
-  for (const job of inFlight) {
-    if (!inCycle.has(jobKey(job.repo, job.num, job.sha))) {
-      history.push({ repo: job.repo, started: now });
-    }
+  const hasDispatchHistory = tableExists(db, "batch_review_dispatches");
+  if (hasDispatchHistory) {
+    const recentDispatches = db
+      .query<{ repo: Repo; started: number }, [number]>(
+        `SELECT repo, started
+         FROM batch_review_dispatches
+         WHERE started > ?`,
+      )
+      .all(cutoff);
+    history.push(...recentDispatches);
   }
-  for (const entry of inCycle.values()) {
-    history.push(entry);
+  const inFlight = hasDispatchHistory
+    ? db
+        .query<{ repo: Repo }, []>(
+          `SELECT j.repo
+           FROM jobs j
+           WHERE j.state IN ('starting','running','unknown')
+             AND NOT EXISTS (
+               SELECT 1 FROM batch_review_dispatches d
+               WHERE d.repo = j.repo AND d.num = j.num AND d.sha = j.sha
+             )`,
+        )
+        .all()
+    : db
+        .query<{ repo: Repo }, []>(
+          "SELECT repo FROM jobs WHERE state IN ('starting','running','unknown')",
+        )
+        .all();
+  for (const job of inFlight) {
+    history.push({ repo: job.repo, started: now });
   }
   return history;
 }
@@ -124,7 +171,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
   const getCredentials = options.credentials ?? ((r: Repo) => reviewCredentials(r, "sonnet", env));
   const request = options.request ?? fetch;
   const getNow = options.now ?? Date.now;
-  const inCycleDispatches = new Map<string, { repo: Repo; started: number }>();
+  ensureDispatchHistoryTable(q.db);
 
   const isRepoPaused = (repo: Repo): boolean => {
     const stopped = readStops(q.db);
@@ -139,7 +186,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       return "paused";
     }
     if (controls) {
-      const history = readQuotaHistory(q.db, now, inCycleDispatches);
+      const history = readQuotaHistory(q.db, now);
       const budget = quota(history, [...repos], now, controls, stopped);
       if (!budget.order.includes(repo)) return "quota";
     }
@@ -269,8 +316,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       });
       return;
     }
-    const key = jobKey(job.repo, job.num, job.sha);
-    inCycleDispatches.set(key, { repo: job.repo, started: now });
+    recordDispatch(q.db, job.repo, job.num, job.sha, now);
     try {
       const session = await dispatch(
         q,
@@ -290,7 +336,7 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
         message === "Missing routine credentials" ||
         isRejected(err)
       ) {
-        inCycleDispatches.delete(key);
+        removeDispatch(q.db, job.repo, job.num, job.sha, now);
       }
       if (message !== "Busy, draft, stale or already dispatched") {
         errors.push({ repo: job.repo, num: job.num, message });
