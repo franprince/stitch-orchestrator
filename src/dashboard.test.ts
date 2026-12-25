@@ -19892,10 +19892,12 @@ test("showReleases attributes next scheduled project(s) and splits active retry 
     ),
   ).toHaveLength(1);
 
-  // 3. Non-retry card keeps single .policy-edit button.
+  // 3. Non-retry card keeps single .policy-edit button with aria-haspopup="dialog".
   const normalCard = cards[1];
   expect(findAll(normalCard, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
-  expect(findAll(normalCard, (el) => el.className.includes("policy-edit"))).toHaveLength(1);
+  const normalEditButtons = findAll(normalCard, (el) => el.className.includes("policy-edit"));
+  expect(normalEditButtons).toHaveLength(1);
+  expect(normalEditButtons[0].getAttribute("aria-haspopup")).toBe("dialog");
 
   // 4. Multiple projects sharing earliest nextAt render "<repo> y N más".
   h.api.getData().releaseSettings[secondRepo].nextAt = nextEarly;
@@ -19907,6 +19909,162 @@ test("showReleases attributes next scheduled project(s) and splits active retry 
   h.api.showReleases([thirdRepo]);
   expect(nextRepoEl.hidden).toBeTrue();
   expect(nextRepoEl.textContent).toBe("");
+});
+
+test("showReleases and releaseDetail suppress retry and schedule countdowns when paused per project or globally", () => {
+  const nextAt = Date.UTC(2026, 11, 24, 2, 0, 0);
+  const retryAt = Date.UTC(2026, 11, 23, 23, 30, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+
+  const makeRelease = (r: string, extra: Record<string, unknown> = {}) => ({
+    repo: r,
+    version: "nightly-2026-12-23",
+    state: "failed",
+    start: Date.UTC(2026, 11, 23, 23, 0, 0),
+    updated: Date.UTC(2026, 11, 23, 23, 5, 0),
+    retryAt: null,
+    ...extra,
+  });
+
+  const retryRelease = makeRelease(repo, { retryAt });
+  const snap = sampleSnapshot({
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [repo, thirdRepo],
+    releases: [retryRelease, makeRelease(secondRepo, { state: "done" })],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: false,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: null,
+      },
+    },
+  });
+
+  const h = createPanelHarness(snap, { manualTimers: true });
+  const detailContent = h.document.getElementById("detail-content");
+  const projectsEl = h.document.getElementById("projects");
+
+  const findAll = (root: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!root || typeof root !== "object") return out;
+    if (pred(root)) out.push(root);
+    for (const child of root.children ?? []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node: any): string => {
+    if (!node) return "";
+    if (typeof node === "string") return node;
+    return (node.textContent || "") + (node.children ?? []).map(textOf).join("");
+  };
+  const modalTitle = () => textOf(findAll(detailContent, (el) => el.id === "detail-title")[0]);
+  const fieldValue = (label: string): string => {
+    const terms = findAll(detailContent, (el) => el.tagName === "DT");
+    const defs = findAll(detailContent, (el) => el.tagName === "DD");
+    const idx = terms.findIndex((dt) => textOf(dt) === label);
+    return idx >= 0 ? textOf(defs[idx]) : "";
+  };
+
+  // 1. Per-project pause: paused retry card and paused manual card hide countdowns and show "En pausa".
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  const [pausedRetryCard, activeCard, pausedManualCard] = projectsEl.children;
+
+  for (const card of [pausedRetryCard, pausedManualCard]) {
+    expect(findAll(card, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
+    expect(findAll(card, (el) => el.className.includes("policy-retry"))).toHaveLength(0);
+    const editBtn = findAll(card, (el) => el.className.includes("policy-edit"))[0];
+    expect(editBtn).toBeDefined();
+    expect(editBtn.disabled).toBeFalsy();
+    expect(editBtn.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(textOf(editBtn)).toBe("En pausa");
+    expect(textOf(editBtn)).not.toContain("Reintento · ");
+    expect(textOf(editBtn)).not.toContain("Próxima · ");
+  }
+
+  // Clicking .policy-edit on a paused card still opens editReleasePolicy.
+  const pausedEditBtn = findAll(pausedRetryCard, (el) => el.className.includes("policy-edit"))[0];
+  pausedEditBtn.onclick?.({ type: "click" });
+  expect(modalTitle()).toBe("Releases · " + repo);
+  expect(
+    findAll(
+      detailContent,
+      (el) =>
+        el.tagName === "FORM" && findAll(el, (c) => c.className === "release-policy").length > 0,
+    ),
+  ).toHaveLength(1);
+
+  // Unpaused project card still shows its schedule countdown.
+  const activeEditBtn = findAll(activeCard, (el) => el.className.includes("policy-edit"))[0];
+  expect(textOf(activeEditBtn)).toContain("Próxima · ");
+  expect(activeEditBtn.getAttribute("aria-haspopup")).toBe("dialog");
+
+  // 2. releaseDetail shows "En pausa" for "Próximo intento" when paused per project.
+  h.api.releaseDetail(retryRelease);
+  expect(fieldValue("Próximo intento")).toBe("En pausa");
+  expect(textOf(detailContent)).toContain(
+    "El proyecto está en pausa. Reanudalo para reintentar la release.",
+  );
+  const pausedModalRetryBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el).includes("Reintentar release"),
+  )[0];
+  expect(pausedModalRetryBtn.disabled).toBeTrue();
+
+  // 3. Global pause ("*") suppresses countdowns on all project cards and in releaseDetail.
+  h.api.getData().stopped = ["*"];
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  for (const card of projectsEl.children) {
+    expect(findAll(card, (el) => el.className.includes("policy-footer"))).toHaveLength(0);
+    const editBtn = findAll(card, (el) => el.className.includes("policy-edit"))[0];
+    expect(editBtn).toBeDefined();
+    expect(editBtn.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(textOf(editBtn)).toBe("En pausa");
+    expect(textOf(editBtn)).not.toContain("Reintento · ");
+    expect(textOf(editBtn)).not.toContain("Próxima · ");
+  }
+  h.api.releaseDetail(retryRelease);
+  expect(fieldValue("Próximo intento")).toBe("En pausa");
+
+  // 4. After resume, releaseDetail restores the retry timestamp and showReleases restores countdowns.
+  h.api.getData().stopped = [];
+  h.api.releaseDetail(retryRelease);
+  expect(fieldValue("Próximo intento")).toContain(" ART");
+  expect(fieldValue("Próximo intento")).not.toBe("En pausa");
+  const resumedModalRetryBtn = findAll(
+    detailContent,
+    (el) => el.tagName === "BUTTON" && textOf(el).includes("Reintentar release"),
+  )[0];
+  expect(resumedModalRetryBtn.disabled).toBeFalse();
+
+  h.api.showReleases([repo, secondRepo, thirdRepo]);
+  expect(
+    findAll(projectsEl.children[0], (el) => el.className.includes("policy-retry")),
+  ).toHaveLength(1);
+  expect(textOf(projectsEl.children[1])).toContain("Próxima · ");
 });
 
 test("dashboardPage includes #next-release-repo in the schedule card", () => {
