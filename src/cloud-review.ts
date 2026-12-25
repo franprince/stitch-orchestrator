@@ -352,6 +352,7 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
     } catch (error) {
       if (!isRejected(error)) {
         ambiguousFailure = true;
+        aborted = true;
         throw error;
       }
       // No session was created. The job stays pending for the next cycle.
@@ -403,15 +404,16 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
       (!job.retryAt || job.retryAt <= Date.now()) &&
       !b.primaryReviews.some((r) => r.pr === job.pr && r.head_sha === job.head_sha),
   );
+  const shouldStop = () => aborted || Boolean(ctx.stopped?.());
   if (initialized) {
     await mapWithConcurrency(
       pending,
       inspectConcurrency,
       async (job) => {
-        if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+        if (shouldStop()) throw Error("Revisión interrumpida");
         await advanceJob(ctx, b, job, prefetched.get(feedbackKey(job)), sendJob);
       },
-      ctx.stopped,
+      shouldStop,
     );
     if (ctx.stopped?.()) throw Error("Revisión interrumpida");
   } else {
@@ -419,12 +421,12 @@ export async function advanceCloud(b: CloudBatch, ctx: Context) {
       pending,
       inspectConcurrency,
       async (job) => {
-        if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+        if (shouldStop()) throw Error("Revisión interrumpida");
         const pre = await prefetchJob(ctx, b, job);
-        if (ctx.stopped?.()) throw Error("Revisión interrumpida");
+        if (shouldStop()) throw Error("Revisión interrumpida");
         await advanceJob(ctx, b, job, pre, sendJob);
       },
-      ctx.stopped,
+      shouldStop,
     );
     if (ctx.stopped?.()) throw Error("Revisión interrumpida");
   }

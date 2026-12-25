@@ -3,10 +3,65 @@ import { mapWithConcurrency } from "./concurrency";
 import { type API, github, githubCli } from "./github";
 import { githubFeedback } from "./github-review";
 import { collect, type Job, type Pull, type Queue, type Repo, targets } from "./queue";
+import { quota } from "./quota";
 import { reviewCredentials } from "./review-model";
-import { dispatch } from "./routine";
+import { dispatch, isRejected } from "./routine";
 
 export type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
+
+const quotaWindowMs = 86_400_000;
+type Controls = NonNullable<Parameters<typeof quota>[3]>;
+
+function tableExists(db: Queue["db"], name: string) {
+  return !!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1").get(name);
+}
+
+function readStops(db: Queue["db"]): string[] {
+  if (!tableExists(db, "pauses")) return [];
+  return db
+    .query<{ scope: string }, []>("SELECT scope FROM pauses WHERE ended IS NULL")
+    .all()
+    .map((row) => row.scope);
+}
+
+function readControls(db: Queue["db"]): Controls | undefined {
+  if (!tableExists(db, "review_controls")) return undefined;
+  const row = db.query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1").get();
+  if (!row) return undefined;
+  return JSON.parse(row.data) as Controls;
+}
+
+function readQuotaHistory(
+  db: Queue["db"],
+  now: number,
+  inCycle: Map<string, { repo: Repo; started: number }>,
+): Array<{ repo: Repo; started: number }> {
+  const history: Array<{ repo: Repo; started: number }> = [];
+  if (tableExists(db, "batches")) {
+    const recent = db
+      .query<{ repo: Repo; started: number }, [number]>(
+        `SELECT json_extract(data, '$.repo') AS repo, json_extract(data, '$.started') AS started
+         FROM batches
+         WHERE json_extract(data, '$.started') > ?`,
+      )
+      .all(now - quotaWindowMs);
+    history.push(...recent);
+  }
+  const inFlight = db
+    .query<{ repo: Repo; num: number; sha: string }, []>(
+      "SELECT repo, num, sha FROM jobs WHERE state IN ('starting','running','unknown')",
+    )
+    .all();
+  for (const job of inFlight) {
+    if (!inCycle.has(jobKey(job.repo, job.num, job.sha))) {
+      history.push({ repo: job.repo, started: now });
+    }
+  }
+  for (const entry of inCycle.values()) {
+    history.push(entry);
+  }
+  return history;
+}
 
 export type CycleSnapshot = {
   pulls: Map<string, Pull>;
@@ -23,6 +78,7 @@ export type BatchReviewOptions = {
   client?: (repo: Repo) => API;
   credentials?: (repo: Repo) => { id: string; token: string };
   request?: typeof fetch;
+  now?: () => number;
 };
 
 export type BatchReviewResult = {
@@ -67,6 +123,28 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
     ((r: Repo) => (env.GITHUB_TOKEN ? github(r, { timeoutMs }) : githubCli(r, timeoutMs)));
   const getCredentials = options.credentials ?? ((r: Repo) => reviewCredentials(r, "sonnet", env));
   const request = options.request ?? fetch;
+  const getNow = options.now ?? Date.now;
+  const inCycleDispatches = new Map<string, { repo: Repo; started: number }>();
+
+  const isRepoPaused = (repo: Repo): boolean => {
+    const stopped = readStops(q.db);
+    if (stopped.includes("*") || stopped.includes(repo)) return true;
+    return Boolean(readControls(q.db)?.paused);
+  };
+
+  const checkDispatchGate = (repo: Repo, now: number): "paused" | "quota" | undefined => {
+    const stopped = readStops(q.db);
+    const controls = readControls(q.db);
+    if (stopped.includes("*") || stopped.includes(repo) || controls?.paused) {
+      return "paused";
+    }
+    if (controls) {
+      const history = readQuotaHistory(q.db, now, inCycleDispatches);
+      const budget = quota(history, [...repos], now, controls, stopped);
+      if (!budget.order.includes(repo)) return "quota";
+    }
+    return undefined;
+  };
 
   const snapshot: CycleSnapshot = {
     pulls: new Map(),
@@ -130,6 +208,10 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       skipped.push({ repo: job.repo, num: job.num, sha: job.sha, reason: "force-pushed" });
       continue;
     }
+    if (isRepoPaused(job.repo)) {
+      skipped.push({ repo: job.repo, num: job.num, sha: job.sha, reason: "paused" });
+      continue;
+    }
     addPrefetch(job);
   }
 
@@ -169,6 +251,12 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
 
   // 5. Dispatch eligible PRs through a barrier-free worker pool up to maxConcurrent across all repositories.
   await mapWithConcurrency(candidates, maxConcurrent, async (job) => {
+    const now = getNow();
+    const blockedReason = checkDispatchGate(job.repo, now);
+    if (blockedReason) {
+      skipped.push({ repo: job.repo, num: job.num, sha: job.sha, reason: blockedReason });
+      return;
+    }
     if (q.inFlightCount() >= maxConcurrent) return;
     let creds: { id: string; token: string };
     try {
@@ -181,6 +269,8 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       });
       return;
     }
+    const key = jobKey(job.repo, job.num, job.sha);
+    inCycleDispatches.set(key, { repo: job.repo, started: now });
     try {
       const session = await dispatch(
         q,
@@ -195,6 +285,13 @@ export async function runBatchReviewCycle(options: BatchReviewOptions): Promise<
       dispatched.push({ repo: job.repo, num: job.num, sha: job.sha, session });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (
+        message === "Busy, draft, stale or already dispatched" ||
+        message === "Missing routine credentials" ||
+        isRejected(err)
+      ) {
+        inCycleDispatches.delete(key);
+      }
       if (message !== "Busy, draft, stale or already dispatched") {
         errors.push({ repo: job.repo, num: job.num, message });
       }

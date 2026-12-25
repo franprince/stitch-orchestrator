@@ -1243,6 +1243,57 @@ test("in-flight concurrent send finishing after queuing a CI fix does not overwr
   expect(s.current().message).toBe("Falló el CI de origen. Corrección con Opus en cola.");
 });
 
+test("ambiguous outbound send failure aborts sibling job waiting in beforeSend revalidation", async () => {
+  const item1 = {
+    pr: 11,
+    paths: ["src/f11.ts"],
+    head_sha: "11".repeat(20),
+    lines: 2,
+  };
+  const item2 = {
+    pr: 12,
+    paths: ["src/f12.ts"],
+    head_sha: "12".repeat(20),
+    lines: 2,
+  };
+  const s = sandbox([item1, item2]);
+  const baseApi = s.api;
+  let onFirstSendFailed!: () => void;
+  const firstSendFailed = new Promise<void>((resolve) => {
+    onFirstSendFailed = resolve;
+  });
+  let item2ActionsCalls = 0;
+  let item2BeforeSendResumedAfterFailure = false;
+
+  s.worker.client =
+    () =>
+    async (p, m = "GET", body) => {
+      if (m === "POST" && p === "issues/11/comments") {
+        // Trigger an ambiguous failure (not a documented rejection) on item1's outbound send.
+        queueMicrotask(() => onFirstSendFailed());
+        throw Error("GitHub 500: ambiguous upstream failure");
+      }
+      if (p.startsWith("actions/runs?") && p.includes(item2.head_sha)) {
+        item2ActionsCalls++;
+        // Call 1 is batch-level beforeSend(); call 2 is item2's per-PR beforeSend().
+        if (item2ActionsCalls === 2) {
+          await firstSendFailed;
+          // Yield a turn so item1's catch block has run before item2 finishes beforeSend().
+          await new Promise((r) => setTimeout(r, 10));
+          item2BeforeSendResumedAfterFailure = true;
+        }
+      }
+      return baseApi(p, m, body);
+    };
+
+  await s.start();
+  expect(item2BeforeSendResumedAfterFailure).toBeTrue();
+  // item2 was waiting in beforeSend when item1 failed ambiguously, so item2 must never send.
+  expect(s.posts).toHaveLength(0);
+  expect(s.current().state).toBe("hold");
+  expect(s.current().cloud?.phase).toBe("sending");
+});
+
 test("chunked cloud reads halt remaining chunks on pause and propagate first error in batch order", async () => {
   const batchItems = Array.from({ length: 7 }, (_, idx) => {
     const pr = idx + 1;

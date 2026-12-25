@@ -3,6 +3,7 @@ import { runBatchReviewCycle } from "./batch-review";
 import { type API, github } from "./github";
 import { runMain } from "./main";
 import { fullName, type Pull, Queue, type Repo } from "./queue";
+import { ReviewControls } from "./quota";
 
 const originalToken = process.env.GITHUB_TOKEN;
 const bot = { id: 42, login: "chatgpt-codex-connector[bot]", type: "Bot" };
@@ -500,4 +501,141 @@ test("main serve (inspect) stays read-only and never dispatches reviews, while c
   expect(q.list().map((j) => ({ num: j.num, state: j.state }))).toEqual([
     { num: 42, state: "running" },
   ]);
+});
+
+test("paused project, global pause, and mid-cycle pause never receive Claude dispatches", async () => {
+  const pausedRepo: Repo = "nihongo-renshuu";
+  const activeRepo: Repo = "spoty-stats";
+  const repos: Repo[] = [pausedRepo, activeRepo];
+  const pullsByRepo: Record<string, Pull[]> = {
+    [pausedRepo]: [makePull(pausedRepo, 1, "1".repeat(40))],
+    [activeRepo]: [
+      makePull(activeRepo, 2, "2".repeat(40)),
+      makePull(activeRepo, 3, "3".repeat(40)),
+    ],
+  };
+
+  const q = new Queue();
+  const controls = new ReviewControls(q.db);
+  expect(
+    controls.change(new URLSearchParams(`revision=0&action=stop&scope=${pausedRepo}`), repos),
+  ).toBe("stop");
+
+  const dispatched: Array<{ repo: string; pr: number }> = [];
+  const request = (async (_url: string, init?: RequestInit) => {
+    const payload = JSON.parse(JSON.parse(String(init?.body)).text);
+    dispatched.push({ repo: payload.repository, pr: payload.pr });
+    // Pause activeRepo mid-cycle while PR #2 is dispatching so PR #3 must not be sent.
+    if (payload.pr === 2) {
+      controls.change(
+        new URLSearchParams(`revision=${controls.read().revision}&action=stop&scope=${activeRepo}`),
+        repos,
+      );
+    }
+    return Response.json({ claude_code_session_id: `session_${payload.pr}` });
+  }) as unknown as typeof fetch;
+
+  const res = await runBatchReviewCycle({
+    q,
+    repos,
+    maxConcurrent: 1,
+    client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+  });
+
+  expect(res.ok).toBeTrue();
+  expect(dispatched).toEqual([{ repo: fullName(activeRepo), pr: 2 }]);
+  expect(res.dispatched.map((d) => ({ repo: d.repo, num: d.num }))).toEqual([
+    { repo: activeRepo, num: 2 },
+  ]);
+  expect(
+    res.skipped.some((s) => s.repo === pausedRepo && s.num === 1 && s.reason === "paused"),
+  ).toBeTrue();
+  expect(
+    res.skipped.some((s) => s.repo === activeRepo && s.num === 3 && s.reason === "paused"),
+  ).toBeTrue();
+
+  // Global pause blocks all repos even after per-repo stops are lifted.
+  controls.change(
+    new URLSearchParams(`revision=${controls.read().revision}&action=start&scope=${pausedRepo}`),
+    repos,
+  );
+  controls.change(
+    new URLSearchParams(`revision=${controls.read().revision}&action=start&scope=${activeRepo}`),
+    repos,
+  );
+  controls.change(new URLSearchParams(`revision=${controls.read().revision}&action=pause`), repos);
+
+  dispatched.length = 0;
+  const resGlobal = await runBatchReviewCycle({
+    q,
+    repos,
+    maxConcurrent: 3,
+    client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+  });
+
+  expect(dispatched).toHaveLength(0);
+  expect(resGlobal.dispatched).toHaveLength(0);
+  expect(resGlobal.skipped.every((s) => s.reason === "paused")).toBeTrue();
+  expect(resGlobal.skipped.length).toBeGreaterThanOrEqual(2);
+});
+
+test("projects without remaining daily quota (per-repo cap, global limit, or in-cycle consumption) never receive Claude dispatches", async () => {
+  const cappedRepo: Repo = "nihongo-renshuu";
+  const otherRepo: Repo = "spoty-stats";
+  const repos: Repo[] = [cappedRepo, otherRepo];
+  const now = Date.now();
+
+  const q = new Queue();
+  const controls = new ReviewControls(q.db);
+  q.db.run("CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL)");
+
+  // Configure global limit=2 and per-repo cap=1 for cappedRepo; seed 1 recent worker batch for cappedRepo.
+  expect(
+    controls.change(
+      new URLSearchParams(`revision=0&action=save&limit=2&cap.${cappedRepo}=1`),
+      repos,
+    ),
+  ).toBe("save");
+  q.db.run("INSERT INTO batches VALUES(?, ?)", [
+    "b-recent-1",
+    JSON.stringify({ id: "b-recent-1", repo: cappedRepo, started: now - 60_000 }),
+  ]);
+
+  const pullsByRepo: Record<string, Pull[]> = {
+    [cappedRepo]: [makePull(cappedRepo, 10, "a".repeat(40))],
+    [otherRepo]: [makePull(otherRepo, 20, "b".repeat(40)), makePull(otherRepo, 21, "c".repeat(40))],
+  };
+
+  const dispatched: Array<{ repo: string; pr: number }> = [];
+  const request = (async (_url: string, init?: RequestInit) => {
+    const payload = JSON.parse(JSON.parse(String(init?.body)).text);
+    dispatched.push({ repo: payload.repository, pr: payload.pr });
+    return Response.json({ claude_code_session_id: `session_${payload.pr}` });
+  }) as unknown as typeof fetch;
+
+  const res = await runBatchReviewCycle({
+    q,
+    repos,
+    maxConcurrent: 5,
+    client: (r) => async (path) => (path.startsWith("pulls?state=open") ? pullsByRepo[r] : []),
+    credentials: () => ({ id: "trig_test", token: "tok" }),
+    request,
+  });
+
+  expect(res.ok).toBeTrue();
+  // cappedRepo already used 1/1 cap -> 0 dispatches; otherRepo gets the 1 remaining global slot (2 total), PR #21 skipped by quota.
+  expect(dispatched).toEqual([{ repo: fullName(otherRepo), pr: 20 }]);
+  expect(res.dispatched.map((d) => ({ repo: d.repo, num: d.num }))).toEqual([
+    { repo: otherRepo, num: 20 },
+  ]);
+  expect(
+    res.skipped.some((s) => s.repo === cappedRepo && s.num === 10 && s.reason === "quota"),
+  ).toBeTrue();
+  expect(
+    res.skipped.some((s) => s.repo === otherRepo && s.num === 21 && s.reason === "quota"),
+  ).toBeTrue();
 });
