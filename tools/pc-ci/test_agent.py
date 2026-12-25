@@ -1371,6 +1371,137 @@ class Fallback(unittest.TestCase):
         self.assertIn("`bun src/pc-queue.ts managed`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts managed`")
         self.assertIn("`bun src/pc-queue.ts`", readme, "tools/pc-ci/README.md must document `bun src/pc-queue.ts`")
 
+    def test_main_falls_back_to_separate_requests_when_stale_snapshot_refresh_fails(self):
+        import subprocess
+        from unittest.mock import patch
+
+        managed_repo = "franprince/managed-demo"
+        prod_release = {"repo": "franprince/asaichi-coffee", "pr": 42, "merge": "c" * 40}
+        loop_req = {"repo": managed_repo, "pr": 8, "id": "d" * 64}
+        old_req = dict(self.q, repo=managed_repo, pr=91, run=701)
+        new_req = dict(self.q, repo=managed_repo, pr=99, run=777)
+
+        class StopLoop(BaseException):
+            pass
+
+        saved_managed = set(a.MANAGED)
+        saved_native = set(a.NATIVE)
+        try:
+            # 1. Initial snapshot succeeds, production or Loop runs, post-work snapshot refresh fails:
+            # must query separate queue() and process the new request, not the stale one.
+            for trigger in ("production", "loop"):
+                with self.subTest(trigger=trigger):
+                    events = []
+                    ssh_calls = []
+                    proc_calls = []
+                    snapshot_reads = 0
+
+                    def refresh_fail_queue(managed=False, completion=None, ack=None, snapshot=False):
+                        nonlocal snapshot_reads
+                        ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                        if snapshot:
+                            snapshot_reads += 1
+                            if snapshot_reads == 1:
+                                events.append("snapshot_ok")
+                                return {
+                                    "projects": [managed_repo],
+                                    "fallback": [managed_repo],
+                                    "production": prod_release if trigger == "production" else None,
+                                    "loopChecks": [loop_req] if trigger == "loop" else [],
+                                    "requests": [old_req],
+                                }
+                            events.append("snapshot_refresh_error")
+                            raise subprocess.CalledProcessError(1, ["ssh"])
+                        if managed:
+                            raise AssertionError("unexpected managed fallback after initial snapshot succeeded")
+                        events.append("requests_fallback")
+                        return [new_req]
+
+                    with patch.object(a, "queue", refresh_fail_queue), patch.object(
+                        a, "production_step", side_effect=lambda rel: (events.append("production"), "vm")[1]
+                    ), patch.object(
+                        a, "process_loop", side_effect=lambda chk: (events.append("loop"), True)[1]
+                    ), patch.object(
+                        a, "process", side_effect=lambda req: (events.append(("process", req["pr"])), proc_calls.append(req), True)[2]
+                    ), patch.object(
+                        a, "reconcile", side_effect=lambda *args, **kw: events.append("reconcile") or "pending"
+                    ), patch.object(
+                        a.native, "reconcile", side_effect=lambda *args, **kw: events.append("native_reconcile") or "pending"
+                    ), patch.object(
+                        a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+                    ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                        with self.assertRaises(StopLoop):
+                            a.main()
+
+                    self.assertEqual(proc_calls, [new_req])
+                    self.assertEqual(
+                        events,
+                        ["snapshot_ok", trigger, "snapshot_refresh_error", "requests_fallback", ("process", 99), "postmerge"],
+                    )
+                    self.assertEqual(
+                        ssh_calls,
+                        [
+                            dict(managed=False, snapshot=True),
+                            dict(managed=False, snapshot=True),
+                            dict(managed=False, snapshot=False),
+                        ],
+                    )
+
+            # 2. If both the stale snapshot refresh and separate queue() fail, fail closed
+            # without replaying the stale request from the initial snapshot.
+            events = []
+            ssh_calls = []
+            proc_calls = []
+            snapshot_reads = 0
+
+            def both_fail_queue(managed=False, completion=None, ack=None, snapshot=False):
+                nonlocal snapshot_reads
+                ssh_calls.append(dict(managed=managed, snapshot=snapshot))
+                if snapshot:
+                    snapshot_reads += 1
+                    if snapshot_reads == 1:
+                        events.append("snapshot_ok")
+                        return {
+                            "projects": [managed_repo],
+                            "fallback": [managed_repo],
+                            "production": prod_release,
+                            "loopChecks": [],
+                            "requests": [old_req],
+                        }
+                    events.append("snapshot_refresh_error")
+                    raise subprocess.CalledProcessError(1, ["ssh"])
+                events.append("requests_error")
+                raise subprocess.CalledProcessError(1, ["ssh"])
+
+            with patch.object(a, "queue", both_fail_queue), patch.object(
+                a, "production_step", side_effect=lambda rel: (events.append("production"), "vm")[1]
+            ), patch.object(
+                a, "process", side_effect=lambda req: (events.append(("process", req["pr"])), proc_calls.append(req), True)[2]
+            ), patch.object(
+                a, "postmerge_step", side_effect=lambda sched: events.append("postmerge") or False
+            ), patch.object(a.time, "sleep", side_effect=StopLoop()):
+                with self.assertRaises(StopLoop):
+                    a.main()
+
+            self.assertEqual(proc_calls, [])
+            self.assertEqual(
+                events,
+                ["snapshot_ok", "production", "snapshot_refresh_error", "requests_error"],
+            )
+            self.assertEqual(
+                ssh_calls,
+                [
+                    dict(managed=False, snapshot=True),
+                    dict(managed=False, snapshot=True),
+                    dict(managed=False, snapshot=False),
+                ],
+            )
+        finally:
+            a.MANAGED.clear()
+            a.MANAGED.update(saved_managed)
+            a.NATIVE.clear()
+            a.NATIVE.update(saved_native)
+
 
 
 
