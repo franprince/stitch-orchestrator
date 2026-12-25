@@ -12110,7 +12110,10 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
 
   const h = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
   expect(h.elements.get("processing").hidden).toBeTrue();
-  expect(h.elements.get("batch-capacity").hidden).toBeFalse();
+  expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("turns").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeFalse();
+  expect(h.elements.get("wait-summary").textContent).toContain("1 en espera");
   expect(h.elements.get("unblock").hidden).toBeFalse();
   expect(h.elements.get("unblock").lastElementChild.textContent).toBe(1);
 
@@ -12119,6 +12122,7 @@ test("Mapa de lotes hides #processing while keeping #unblock accessible, and Sin
   await new Promise((r) => setTimeout(r, 0));
   expect(h.elements.get("processing").hidden).toBeFalse();
   expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+  expect(h.elements.get("wait-summary").hidden).toBeTrue();
   const loosePills = h.elements.get("processing-options").children;
   const eligiblePill = loosePills.find((b: any) => b.dataset.status === "eligible");
   expect(eligiblePill.getAttribute("aria-pressed")).toBe("false");
@@ -21039,6 +21043,251 @@ test("post-merge labels do not infer success or a runner from queued, absent or 
     expect(collectText(button)).toContain(label);
     expect(collectText(button)).not.toContain("Pasó");
   }
+});
+
+test("Resumen hides #publication and #batch-capacity while rendering slim schedule and wait strips", () => {
+  const nextEarly = Date.UTC(2026, 11, 25, 2, 0, 0); // 23:00 ART on jue, 24 dic
+  const nextLate = Date.UTC(2026, 11, 26, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo, thirdRepo],
+    stopped: [thirdRepo],
+    quota: {
+      used: 2,
+      limit: 10,
+      remaining: 8,
+      paused: false,
+      parallelBatches: 4,
+      activeRepos: [repo, secondRepo],
+    },
+    turns: [
+      { repo, status: "active", eligible: 5, reason: "Lote en curso." },
+      { repo: secondRepo, status: "pc", eligible: 3, reason: "CI en la PC." },
+    ],
+    releaseSettings: {
+      [repo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [secondRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "23:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextEarly,
+      },
+      [thirdRepo]: {
+        revision: 0,
+        scheduled: true,
+        days: [1, 2, 3, 4, 5],
+        time: "22:00",
+        timeoutMinutes: 60,
+        retries: 2,
+        retryMinutes: 5,
+        nextAt: nextLate,
+      },
+    },
+  });
+
+  for (const hash of ["", "#resumen"]) {
+    const h = createPanelHarness(snapshot, { hash, manualTimers: true });
+    expect(h.elements.get("overview").hidden).toBeFalse();
+    expect(h.elements.get("workspace").hidden).toBeFalse();
+    expect(h.elements.get("publication").hidden).toBeTrue();
+    expect(h.elements.get("batch-capacity").hidden).toBeTrue();
+    expect(h.elements.get("turns").hidden).toBeTrue();
+
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toContain("23:00 ART");
+    expect(h.elements.get("overview-next-release").textContent).toContain(repo + " y 1 más");
+
+    expect(h.elements.get("wait-summary").hidden).toBeFalse();
+    expect(h.elements.get("wait-summary").textContent).toContain(
+      "PRs elegibles · 5 esperan que termine otro lote · 3 esperan el CI en la PC · 2 turnos libres",
+    );
+  }
+
+  // Opening #releases shows #publication with full #next-release, #projects, and #history.
+  const rel = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(rel.elements.get("publication").hidden).toBeFalse();
+  expect(rel.elements.get("overview").hidden).toBeTrue();
+  expect(rel.elements.get("workspace").hidden).toBeTrue();
+  expect(rel.elements.get("next-release").textContent).toBe("23:00 ART");
+  expect(rel.elements.get("projects").children).toHaveLength(3);
+  expect(rel.elements.get("history").hidden).toBeFalse();
+});
+
+test("Próxima ventana strip renders En pausa, Sin horario, and hides outside Resumen or with no projects", () => {
+  const nextAt = Date.UTC(2026, 11, 25, 2, 0, 0);
+  const secondRepo = "spoty-stats";
+  const thirdRepo = "asaichi-coffee";
+  const scheduledSetting = {
+    revision: 0,
+    scheduled: true,
+    days: [1, 2, 3, 4, 5],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+    nextAt,
+  };
+  const manualSetting = {
+    revision: 0,
+    scheduled: false,
+    days: [],
+    time: "23:00",
+    timeoutMinutes: 60,
+    retries: 2,
+    retryMinutes: 5,
+  };
+
+  // 1. All publishable projects paused -> "En pausa" (even when a non-publishable repo is active and paused repos have nextAt).
+  const allPaused = sampleSnapshot({
+    prRepos: [repo, secondRepo, thirdRepo],
+    publish: [repo, secondRepo],
+    stopped: [repo, secondRepo],
+    releaseSettings: {
+      [repo]: scheduledSetting,
+      [secondRepo]: scheduledSetting,
+    },
+  });
+  const pausedHarness = createPanelHarness(allPaused, { hash: "#resumen", manualTimers: true });
+  expect(pausedHarness.elements.get("overview-schedule").hidden).toBeFalse();
+  expect(pausedHarness.elements.get("overview-next-release").textContent).toBe("En pausa");
+
+  // 2. No project has a scheduled window -> "Sin horario" (including partial pause and no-publishable-repos cases).
+  for (const unscheduledSnapshot of [
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [],
+      releaseSettings: {
+        [repo]: manualSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo, secondRepo],
+      publish: [repo, secondRepo],
+      stopped: [repo],
+      releaseSettings: {
+        [repo]: scheduledSetting,
+        [secondRepo]: manualSetting,
+      },
+    }),
+    sampleSnapshot({
+      prRepos: [repo],
+      publish: [],
+      stopped: [repo],
+      releaseSettings: {},
+    }),
+  ]) {
+    const h = createPanelHarness(unscheduledSnapshot, { hash: "#resumen", manualTimers: true });
+    expect(h.elements.get("overview-schedule").hidden).toBeFalse();
+    expect(h.elements.get("overview-next-release").textContent).toBe("Sin horario");
+  }
+
+  // 3. Hidden outside Resumen (#releases, #prs, #loops), both on direct load and after navigating away from #resumen.
+  const scheduledSnapshot = sampleSnapshot({
+    prRepos: [repo, secondRepo],
+    publish: [repo],
+    releaseSettings: { [repo]: scheduledSetting },
+  });
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    const direct = createPanelHarness(scheduledSnapshot, { hash, manualTimers: true });
+    expect(direct.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+  const nav = createPanelHarness(scheduledSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(nav.elements.get("overview-schedule").hidden).toBeFalse();
+  for (const hash of ["#releases", "#prs", "#loops"]) {
+    nav.location.hash = hash;
+    nav.window.onhashchange();
+    expect(nav.elements.get("overview-schedule").hidden).toBeTrue();
+  }
+
+  // 4. Hidden on Resumen when no projects are visible.
+  const emptyProjects = sampleSnapshot({
+    prRepos: [],
+    publish: [],
+    loopRepos: [],
+    releaseSettings: {},
+  });
+  const emptyHarness = createPanelHarness(emptyProjects, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("overview-schedule").hidden).toBeTrue();
+});
+
+test("Slim wait summary hides cleanly when data.turns has no waiting entries and dashboardPage includes new strips", () => {
+  const idleSnapshot = sampleSnapshot({
+    turns: [{ repo, status: "idle", eligible: 0 }],
+  });
+  const idleHarness = createPanelHarness(idleSnapshot, { hash: "#resumen", manualTimers: true });
+  expect(idleHarness.elements.get("wait-summary").hidden).toBeTrue();
+  expect(idleHarness.elements.get("wait-summary").textContent).toBe("");
+
+  const emptySnapshot = sampleSnapshot({ turns: [] });
+  const emptyHarness = createPanelHarness(emptySnapshot, { hash: "#resumen", manualTimers: true });
+  expect(emptyHarness.elements.get("wait-summary").hidden).toBeTrue();
+
+  const { panel } = setup();
+  const html = dashboardPage(panel.snapshot("csrf-token"), "test-nonce");
+  expect(html).toContain('id="overview-schedule"');
+  expect(html).toContain('id="overview-releases-link" href="#releases"');
+  expect(html).toContain('id="wait-summary"');
+});
+
+test("Dokploy deployment cards appear only in Releases, Resumen shows status/mode/branch in Última publicación, and README stays in sync", async () => {
+  const directRepo = "stitch-orchestrator";
+  const deployedAt = Date.UTC(2026, 11, 24, 18, 30, 0); // 15:30 ART
+  const snapshot = sampleSnapshot({
+    prRepos: [repo, directRepo],
+    publish: [repo],
+    deployments: {
+      [directRepo]: {
+        status: "done",
+        automatic: false,
+        branch: "develop",
+        at: deployedAt,
+      },
+    },
+  });
+
+  const resumen = createPanelHarness(snapshot, { hash: "#resumen", manualTimers: true });
+  expect(resumen.elements.get("publication").hidden).toBeTrue();
+  const boardText = collectText(resumen.elements.get("project-board"));
+  expect(boardText).toContain("Última publicación");
+  expect(boardText).toContain("Desplegado");
+  expect(boardText).toContain("Manual · develop");
+  expect(boardText).not.toContain("ART");
+
+  const releases = createPanelHarness(snapshot, { hash: "#releases", manualTimers: true });
+  expect(releases.elements.get("publication").hidden).toBeFalse();
+  const projectsText = collectText(releases.elements.get("projects"));
+  expect(projectsText).toContain(directRepo);
+  expect(projectsText).toContain("Despliegue manual");
+  expect(projectsText).toContain("develop");
+  expect(projectsText).toContain("ART");
+
+  const readme = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  expect(readme).not.toMatch(/En\s+\*\*Resumen\*\*\s+y\s+\*\*Releases\*\*[^\n]*tarjetas/i);
+  const deploymentLine = readme
+    .split("\n")
+    .find((line) => line.includes("tools/deployments/README.md"));
+  expect(deploymentLine).toBeDefined();
+  expect(deploymentLine).not.toMatch(/\*\*Resumen\*\*[^.;\n]*tarjetas/i);
+  expect(deploymentLine).toContain("**Última publicación**");
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*tarjetas/i);
+  expect(deploymentLine).toMatch(/\*\*Releases\*\*[^.\n]*hora de inicio/i);
 });
 
 test("open integration PRs render dedicated read-only detail metadata and link to originating batch", async () => {
