@@ -60,6 +60,8 @@ export function loopCandidate(row: Row) {
 
 type AutomaticMerge = { base: string; digest: string; branch: string };
 type Feedback = Awaited<ReturnType<typeof githubFeedback>>;
+type PreflightResult =
+  { ok: true; api: API } | { ok: false; response: { result: string; retryAt?: number } };
 
 function feedbackBlocked(feedback: Feedback) {
   return (
@@ -209,6 +211,33 @@ export class OrchestratorReviews {
     }
   }
 
+  private async preflight(
+    num: number,
+    sha: string,
+    action: "review" | "merge",
+    automatic?: AutomaticMerge,
+  ): Promise<PreflightResult> {
+    const limited = githubRetryAt();
+    if (limited) return { ok: false, response: { result: "rate_limited", retryAt: limited } };
+    const api = this.controls.guard(ownRepo, this.client(num));
+    if (automatic) {
+      const ci = await orchestratorCI(
+        api,
+        num,
+        sha,
+        automatic.base,
+        automatic.branch,
+        loopFallback(this.db, ownRepo, num, automatic.branch, sha, automatic.base),
+      );
+      if (ci !== "passed") return { ok: false, response: { result: ci } };
+    }
+    const error = await this.check(api, num, sha, action, automatic);
+    if (error === "rate_limited")
+      return { ok: false, response: { result: "rate_limited", retryAt: githubRetryAt() } };
+    if (error) return { ok: false, response: { result: error } };
+    return { ok: true, api };
+  }
+
   async merge(num: number, sha: string, authorized: () => boolean, automatic?: AutomaticMerge) {
     if (this.merging.has(num) || this.paused() || !authorized()) return { result: "stale" };
     const limited = githubRetryAt();
@@ -216,21 +245,8 @@ export class OrchestratorReviews {
     this.merging.add(num);
     let reserved = false;
     try {
-      const api = this.controls.guard(ownRepo, this.client(num));
-      if (automatic) {
-        const ci = await orchestratorCI(
-          api,
-          num,
-          sha,
-          automatic.base,
-          automatic.branch,
-          loopFallback(this.db, ownRepo, num, automatic.branch, sha, automatic.base),
-        );
-        if (ci !== "passed") return { result: ci };
-      }
-      const error = await this.check(api, num, sha, "merge", automatic);
-      if (error === "rate_limited") return { result: "rate_limited", retryAt: githubRetryAt() };
-      if (error) return { result: error };
+      const guard = await this.preflight(num, sha, "merge", automatic);
+      if (!guard.ok) return guard.response;
       if (!authorized() || this.paused()) return { result: "stale" };
       const retryAt = githubRetryAt();
       if (retryAt) return { result: "rate_limited", retryAt };
@@ -442,12 +458,8 @@ export class OrchestratorReviews {
   }
 
   async send(num: number, sha: string, authorized: () => boolean) {
-    const limited = githubRetryAt();
-    if (limited) return { result: "rate_limited", retryAt: limited };
-    const api = this.controls.guard(ownRepo, this.client(num));
-    const error = await this.check(api, num, sha, "review");
-    if (error === "rate_limited") return { result: "rate_limited", retryAt: githubRetryAt() };
-    if (error) return { result: error };
+    const guard = await this.preflight(num, sha, "review");
+    if (!guard.ok) return guard.response;
     if (!authorized() || this.paused()) return { result: "stale" };
     const retryAt = githubRetryAt();
     if (retryAt) return { result: "rate_limited", retryAt };
@@ -457,7 +469,7 @@ export class OrchestratorReviews {
     );
     if (!claim.changes) return { result: "stale" };
     try {
-      const commentId = await postCodexReview(api, num);
+      const commentId = await postCodexReview(guard.api, num);
       this.db.run("UPDATE orchestrator_reviews SET comment_id=? WHERE num=? AND sha=?", [
         commentId,
         num,
