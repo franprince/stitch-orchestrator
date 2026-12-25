@@ -86,6 +86,8 @@ class Native(unittest.TestCase):
             (b"ubuntu-latest", b"ubuntu-latest\n    runs-on: ubuntu-latest"),
             (b"contents: read", b"contents: write"),
             (b"name: Custom lint", b"environment: production"),
+            (b"name: Custom lint", b"name: Custom lint\n    continue-on-error: true"),
+            (b"- run: make lint", b"- run: make lint\n        continue-on-error: true"),
             (b"make lint", b"echo $" + b"{{ secrets.TOKEN }}"),
             (b"branches: [develop]", b"paths: [src]"),
             (b"checks:", b"checks: &x"),

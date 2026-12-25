@@ -42,7 +42,7 @@ Las ramas `stitch-pc/post-RAMA-SHA` y su variante con sufijo de intento contiene
 
 El resultado aparece en GitHub en el commit integrado como **Stitch post-merge / RAMA** con enlace a Actions. Solo se informa éxito después de comprobar de nuevo la punta, la membresía, los intentos, los runners y los pasos. Si GitHub ya verificó directamente el push no se agrega otro estado. Los rechazos originales se conservan. Para diagnosticar, revisá `journalctl --user -u stitch-ci.service`, Actions y las reservas en `~/.local/share/stitch-ci/postmerge/PROYECTO/RAMA-SHA/`. Una respuesta ambigua bloquea escrituras duplicadas. Verificá las referencias antes de intervenir.
 
-Para actualizar, instalá `postmerge.py` junto a `agent.py` con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
+Para actualizar, instalá `postmerge.py`, `native.py`, `enroll.py` y `agent.py` juntos con el servicio entre jobs y reinicialo. La sesión local de GitHub necesita publicar workflows en ramas de verificación y estados de commit, además de administrar runners. El worker conserva sus permisos. Volver a la versión anterior del agente entre jobs desactiva este respaldo y conserva las reservas.
 
 ## Releases de Asaichi Coffee
 

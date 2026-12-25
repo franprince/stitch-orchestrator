@@ -164,6 +164,12 @@ jobs:
             )
             with self.assertRaises((KeyError, ValueError)):
                 p.workflow(source.replace(old, unsafe).encode(), False, self.merge, "ref", True)
+        for old, bad in (
+            ("runs-on: ubuntu-latest", "runs-on: ubuntu-latest\n    continue-on-error: true"),
+            ("- run: make test", "- run: make test\n        continue-on-error: true"),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                p.workflow(source.replace(old, bad).encode(), False, self.merge, "ref", True)
         self.assertTrue(p.applicable({"on": "push"}, "main"))
         for events in ({"push": {"branches": ["**"]}}, {"workflow_run": {}}):
             with self.assertRaises(ValueError):
@@ -399,3 +405,15 @@ jobs:
                 if url.startswith("/git/trees/")
                 else self.fail(url),
             )
+
+    def test_readme_postmerge_update_lists_all_four_modules(self):
+        readme = pathlib.Path(__file__).resolve().with_name("README.md").read_text(encoding="utf-8")
+        section = readme.split("## Checks después del merge", 1)[1].split("\n## ", 1)[0]
+        update_line = next(
+            (line for line in section.splitlines() if line.startswith("Para actualizar,")),
+            "",
+        )
+        self.assertTrue(update_line, "Missing post-merge update guidance in tools/pc-ci/README.md")
+        for module in ("postmerge.py", "native.py", "enroll.py", "agent.py"):
+            with self.subTest(module=module):
+                self.assertIn(f"`{module}`", update_line)
