@@ -2006,7 +2006,7 @@ function renderListPage(groups, result, filtered, unassigned) {
     $("integrated").setAttribute("aria-pressed", String(integrated));
   }
   $("processing").hidden = integrated || groups;
-  $("batch-capacity").hidden = !groups || !data.turns?.length;
+  renderWaitSummary(groups);
   const size = result.pageSize || (groups ? 6 : 10);
   const total = result.total;
   const pages = Math.max(1, result.pages || Math.ceil(total / size));
@@ -4275,9 +4275,7 @@ function releaseRow(repo, x, showPause = false) {
   }
   return row;
 }
-function showReleases(repos) {
-  const history = location.hash === "#releases";
-  const recent = data.releases.filter(selectedRepo);
+function nextScheduledRelease(repos) {
   const scheduled = repos
     .filter((repo) => !stopped(repo))
     .map((repo) => ({ repo, nextAt: data.releaseSettings?.[repo]?.nextAt }))
@@ -4287,6 +4285,40 @@ function showReleases(repos) {
   const nextRepos = next
     ? scheduled.filter((item) => item.nextAt === next).map((item) => item.repo)
     : [];
+  return { next, nextRepos };
+}
+function renderOverviewSchedule(repos) {
+  const strip = $("overview-schedule");
+  if (!strip) return;
+  if (!overview() || !repos.length) {
+    strip.hidden = true;
+    return;
+  }
+  const { next, nextRepos } = nextScheduledRelease(repos);
+  const publishable = repos.filter((repo) => data.publish.includes(repo));
+  let text = "Sin horario";
+  if (next) {
+    const dayLabel = new Intl.DateTimeFormat("es-AR", {
+      timeZone,
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+    }).format(new Date(next));
+    const repoSummary =
+      nextRepos.length > 1
+        ? nextRepos[0] + " y " + (nextRepos.length - 1) + " más"
+        : (nextRepos[0] ?? "");
+    text = [timeOfDay(next) + " ART", dayLabel, repoSummary].filter(Boolean).join(" · ");
+  } else if (publishable.length && publishable.every((repo) => stopped(repo))) {
+    text = "En pausa";
+  }
+  $("overview-next-release").textContent = text;
+  strip.hidden = false;
+}
+function showReleases(repos) {
+  const history = location.hash === "#releases";
+  const recent = data.releases.filter(selectedRepo);
+  const { next, nextRepos } = nextScheduledRelease(repos);
   if ($("next-release")) {
     $("next-release").textContent = next ? timeOfDay(next) + " ART" : "Sin horario";
     $("next-release-day").textContent = next
@@ -5300,7 +5332,7 @@ function display(prefetchedList, keepList = false) {
   $("metrics").hidden = section() !== "#prs";
   const repo = $("repo").value;
   const visible = repo ? [repo] : choices;
-  $("publication").hidden = section() === "#prs" || loops;
+  $("publication").hidden = !releases;
   $("repo-label").textContent = repo || "Todos los proyectos";
   const canPublish = data.publish.filter((r) => !stopped(r));
   const publishEnabled = repo ? data.publish.includes(repo) : data.publish.length > 0;
@@ -5316,12 +5348,17 @@ function display(prefetchedList, keepList = false) {
     : "Crear release manual";
   showStatus(visible);
   if (overview()) renderProjectBoard(visible);
+  renderOverviewSchedule(visible);
   if (loops) {
     syncUrl();
     loopPanel.display();
   } else if (!releases) {
     if (!overview()) metrics();
-    if (overview() && data.turns?.length) renderTurns();
+    if (overview()) {
+      if (data.turns?.length) renderTurns();
+      $("batch-capacity").hidden = true;
+      $("turns").hidden = true;
+    }
     if (!keepList) void displayList(prefetchedList);
   } else {
     syncUrl();
