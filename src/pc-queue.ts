@@ -196,26 +196,50 @@ export function productionRequest(db: Database, enabled: string[], publish: stri
   };
 }
 
+export function snapshot(
+  db: Database,
+  enabled: string[],
+  active: string[] = enabled,
+  releases: string[] = [],
+) {
+  const managed = managedProjects(db, enabled);
+  return {
+    loopChecks: pendingChecks(db, managed),
+    projects: managed.map(fullName),
+    production: productionRequest(db, enabled, releases),
+    fallback: activeProjects(db, enabled).map(fullName),
+    requests: requests(
+      db,
+      enabled.filter((r) => active.includes(r)),
+      enabled.filter((r) => releases.includes(r)),
+      enabled,
+    ),
+  };
+}
+
 if (import.meta.main) {
   const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", { readonly: true });
   const enabled = (process.env.ENABLED_REPOS ?? "").split(",");
   const active = (process.env.BATCH_REPOS ?? enabled.join(",")).split(",");
   const releases = (process.env.RELEASE_REPOS ?? "").split(",");
+  const mode = process.argv[2];
   console.log(
     JSON.stringify(
-      process.argv[2] === "managed"
-        ? {
-            loopChecks: pendingChecks(db, managedProjects(db, enabled)),
-            projects: managedProjects(db, enabled).map(fullName),
-            production: productionRequest(db, enabled, releases),
-            fallback: activeProjects(db, enabled).map(fullName),
-          }
-        : requests(
-            db,
-            enabled.filter((r) => active.includes(r)),
-            enabled.filter((r) => releases.includes(r)),
-            enabled,
-          ),
+      mode === "snapshot"
+        ? snapshot(db, enabled, active, releases)
+        : mode === "managed"
+          ? {
+              loopChecks: pendingChecks(db, managedProjects(db, enabled)),
+              projects: managedProjects(db, enabled).map(fullName),
+              production: productionRequest(db, enabled, releases),
+              fallback: activeProjects(db, enabled).map(fullName),
+            }
+          : requests(
+              db,
+              enabled.filter((r) => active.includes(r)),
+              enabled.filter((r) => releases.includes(r)),
+              enabled,
+            ),
     ),
   );
 }

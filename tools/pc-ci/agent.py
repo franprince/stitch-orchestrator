@@ -1,13 +1,17 @@
 """Host-side dispatcher. No checkout, shell commands from PRs, or credentials in the guest."""
 import base64
+import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 import pathlib
 import re
 import secrets
+import ssl
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import urlencode
 
@@ -26,6 +30,20 @@ NATIVE = set()
 BILLING = ("The job was not started because recent account payments have failed "
            "or your spending limit needs to be increased.")
 STORE_JOBS = {"Verify", "Security audit", "Integration tests", "Container image"}
+MAX_WORKERS = 6
+
+_TOKEN = None
+_TOKEN_LOCK = threading.Lock()
+_HTTP_LOCAL = threading.local()
+_SSL_CONTEXT = ssl.create_default_context()
+
+
+def map_concurrent(fn, items, max_workers=MAX_WORKERS):
+    items = list(items)
+    if len(items) <= 1:
+        return [fn(item) for item in items]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+        return list(pool.map(fn, items))
 
 
 def target_base(q):
@@ -86,7 +104,7 @@ def target_base(q):
     return None
 
 
-def trusted_release(q, get):
+def trusted_release(q, get, verified=None):
     # During rollout main still has the old workflow. Require the exact
     # reviewed workflow on the pinned develop commit and the release head.
     if get("/branches/develop")["commit"]["sha"] != q["releaseDevelop"]:
@@ -94,21 +112,37 @@ def trusted_release(q, get):
     path = "/contents/" + q["workflow"] + "?ref="
     source = get(path + q["releaseDevelop"])
     candidate = get(path + q["head"])
-    return (source["sha"] == candidate["sha"]
-            and b"github.base_ref == 'main' && startsWith(github.head_ref, 'release/')" in
-            base64.b64decode(source["content"]))
+    raw = base64.b64decode(source["content"])
+    ok = (source["sha"] == candidate["sha"]
+          and b"github.base_ref == 'main' && startsWith(github.head_ref, 'release/')" in raw)
+    if ok and verified is not None:
+        verified[q["workflow"]] = raw
+    return ok
 
 
-def trusted_dependency(q, get):
+def trusted_dependency(q, get, verified=None):
     path = "/contents/" + q["workflow"] + "?ref="
     source = get(path + q["base"])
     candidate = get(path + q["head"])
-    return (source["sha"] == candidate["sha"]
-            and b"github.event.pull_request.user.id == 49699333" in
-            base64.b64decode(source["content"]))
+    raw = base64.b64decode(source["content"])
+    ok = (source["sha"] == candidate["sha"]
+          and b"github.event.pull_request.user.id == 49699333" in raw)
+    if ok and verified is not None:
+        verified[q["workflow"]] = raw
+    return ok
 
 
-def queue(managed=False, completion=None, ack=None):
+def ssh_control_path():
+    root = pathlib.Path(os.environ.get("XDG_RUNTIME_DIR") or str(HOME))
+    ctl_dir = root / "stitch-ssh"
+    if len(str(ctl_dir)) + 42 > 100:
+        ctl_dir = pathlib.Path(tempfile.gettempdir()) / ("stitch-ssh-%d" % os.getuid())
+    ctl_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(ctl_dir, 0o700)
+    return str(ctl_dir / "%C")
+
+
+def queue(managed=False, completion=None, ack=None, snapshot=False):
     host = os.environ.get("STITCH_SSH")
     remote = ('set -eu; id=$(sudo -n docker ps -q -f volume=stitch-orchestrator-state); '
               'test "$(echo "$id" | wc -l)" -eq 1 && test -n "$id"; '
@@ -122,15 +156,31 @@ def queue(managed=False, completion=None, ack=None):
         if not all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (merge, head)) or type(run) is not int or run <= 0:
             raise ValueError("Invalid production result")
         remote += "production-pc.ts %s %s %d" % completion
+    elif snapshot:
+        remote += "pc-queue.ts snapshot"
     else:
         remote += "pc-queue.ts managed" if managed else "pc-queue.ts"
     if not host:
         raise ValueError("Missing SSH target")
     output = subprocess.check_output(
         ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-         "-oConnectTimeout=8", "-oForwardAgent=no", "--", host, remote], timeout=90 if completion else 25)
+         "-oConnectTimeout=8", "-oForwardAgent=no",
+         "-oControlMaster=auto", "-oControlPersist=90s",
+         "-oControlPath=" + ssh_control_path(),
+         "--", host, remote], timeout=90 if completion else 25)
     if not completion and ack is None:
         return json.loads(output)
+
+
+def _read_snapshot():
+    try:
+        data = queue(snapshot=True)
+    except TypeError:
+        # Preserve compatibility with call sites or tests stubbing 0-arg queue().
+        data = queue()
+    if isinstance(data, list):
+        return {"requests": data}
+    return data
 
 
 def projects(result=None, key="projects"):
@@ -151,18 +201,104 @@ def active(repo):
     return repo in NATIVE and repo in projects(key="fallback")
 
 
+def _fetch_token():
+    result = subprocess.run(
+        ["gh", "auth", "token", "--hostname", "github.com"],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    token = (result.stdout or "").strip()
+    if result.returncode or not token:
+        raise RuntimeError("GitHub token unavailable")
+    return token
+
+
+def _get_token(failed=None):
+    global _TOKEN
+    with _TOKEN_LOCK:
+        if _TOKEN is None or (failed is not None and _TOKEN == failed):
+            _TOKEN = _fetch_token()
+        return _TOKEN
+
+
+def _make_connection():
+    return http.client.HTTPSConnection("api.github.com", timeout=35, context=_SSL_CONTEXT)
+
+
+def _get_connection():
+    conn = getattr(_HTTP_LOCAL, "conn", None)
+    if conn is not None:
+        return conn, True
+    conn = _make_connection()
+    _HTTP_LOCAL.conn = conn
+    return conn, False
+
+
+def _close_connection():
+    conn = getattr(_HTTP_LOCAL, "conn", None)
+    if conn is not None:
+        _HTTP_LOCAL.conn = None
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def api(repo, path="", data=None, method="GET"):
     if repo not in REPOS and repo not in MANAGED and repo not in NATIVE:
         raise ValueError("Outside configured projects")
-    args = ["gh", "api", "--hostname", "github.com", "-X", method, "repos/" + repo + path]
-    if data is not None:
-        args.extend(["--input", "-"])
-    result = subprocess.run(args, input=json.dumps(data).encode() if data else None,
-                            capture_output=True, timeout=35, check=False)
-    if result.returncode:
+    redacted = "GitHub request failed: " + method + " " + path.split("?")[0]
+    url = "/repos/" + repo + path
+    body = json.dumps(data).encode("utf-8") if data is not None else None
+    refreshed = False
+    reconnected = False
+    try:
+        token = _get_token()
+    except RuntimeError:
+        raise RuntimeError(redacted) from None
+    while True:
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "stitch-pc-ci",
+            "Connection": "keep-alive",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        conn, reused = _get_connection()
+        try:
+            conn.request(method, url, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                BrokenPipeError, ConnectionResetError):
+            _close_connection()
+            if method == "GET" and reused and not reconnected:
+                reconnected = True
+                continue
+            # Never log response bodies, tokens, or the encoded runner config.
+            raise RuntimeError(redacted) from None
+        except (http.client.HTTPException, OSError):
+            _close_connection()
+            raise RuntimeError(redacted) from None
+        if getattr(resp, "will_close", False):
+            _close_connection()
+        if resp.status == 401 and not refreshed:
+            refreshed = True
+            try:
+                token = _get_token(failed=token)
+            except RuntimeError:
+                raise RuntimeError(redacted) from None
+            continue
+        if 200 <= resp.status < 300:
+            try:
+                return json.loads(raw) if raw else None
+            except ValueError:
+                raise RuntimeError(redacted) from None
+        if resp.status >= 500:
+            _close_connection()
         # Never log response bodies or the encoded runner config.
-        raise RuntimeError("GitHub request failed: " + method + " " + path.split("?")[0])
-    return json.loads(result.stdout) if result.stdout else None
+        raise RuntimeError(redacted)
 
 
 def same_run(q, run):
@@ -212,14 +348,16 @@ def rejected(q, run, jobs, get):
         if (job["conclusion"] != "failure" or job["runner_id"] != 0 or job["runner_name"]
                 or job["steps"] != [] or job["labels"] not in (["ubuntu-latest"], ["ubuntu-24.04"])):
             return False
-        notes = get("/check-runs/%d/annotations" % job["id"])
+        ids.append(job["id"])
+    if not ids or sorted(ids) != sorted(q["checkIds"]) or sorted(seen) != sorted(q["jobs"]):
+        return False
+    for notes in map_concurrent(lambda jid: get("/check-runs/%d/annotations" % jid), ids):
         if len(notes) != 1 or notes[0]["annotation_level"] != "failure" or not notes[0]["message"].startswith(BILLING):
             return False
-        ids.append(job["id"])
-    return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])
+    return True
 
 
-def decide(q, get):
+def decide(q, get, verified=None):
     repo = q["repo"]
     base = target_base(q)
     if not base or (base == "develop" and not q.get("dependabot") and not q.get("setup") and not q["branch"].startswith(("stitch/", "claude/stitch-"))):
@@ -235,7 +373,7 @@ def decide(q, get):
         if any(q[k] != v for k,v in q["custom"][0].items()):
             return
         try:
-            return native.decision(q, get, LABEL in {x["name"] for x in pr["labels"]}, rejected)
+            return native.decision(q, get, LABEL in {x["name"] for x in pr["labels"]}, rejected, verified=verified)
         except (KeyError, ValueError, TypeError, IndexError):
             return
     query = urlencode({"event": "pull_request", "head_sha": q["head"], "per_page": 100})
@@ -264,9 +402,11 @@ def decide(q, get):
                 return
         elif get(path + q["base"])["sha"] != candidate["sha"]:
             return
-    elif q.get("dependabot") and not trusted_dependency(q, get):
+        if verified is not None:
+            verified[WORKFLOW] = content
+    elif q.get("dependabot") and not trusted_dependency(q, get, verified):
         return
-    if base == "main" and (original["actor"]["login"] != OWNER or not trusted_release(q, get)):
+    if base == "main" and (original["actor"]["login"] != OWNER or not trusted_release(q, get, verified)):
         return
     jobs = get("/actions/runs/%d/attempts/%d/jobs?per_page=100" % (q["run"], q["attempt"]))
     if len(jobs["jobs"]) != jobs["total_count"] or not rejected(q, original, jobs["jobs"], get):
@@ -315,55 +455,84 @@ def run_vm(repo, target):
             api(repo, "/actions/runners/%d" % runner_id, method="DELETE")
 
 
+def _still_eligible(q, eligible):
+    repo = q["repo"]
+    if eligible is not None:
+        if not eligible():
+            return False
+        if "custom" in q and not active(repo):
+            return False
+        return True
+    snap = _read_snapshot()
+    if q not in snap.get("requests", []):
+        return False
+    if "custom" in q:
+        if "fallback" in snap:
+            if repo not in NATIVE or repo not in projects(snap, "fallback"):
+                return False
+        elif not active(repo):
+            return False
+    if repo in MANAGED:
+        if "projects" in snap:
+            if repo not in projects(snap):
+                return False
+        elif not member(repo):
+            return False
+    return True
+
+
 def process(q, eligible=None):
     repo = q["repo"]
     if q.get("setup") and not eligible:
         return False
-    action = decide(q, lambda path: api(repo, path))
-    if action == "label" and (HOME / "dispatched" / ("%d-%d" % (q["run"], q["attempt"]))).exists():
-        return False
-    if not action or not (eligible() if eligible else q in queue()):
-        return False
-    if "custom" in q and not active(repo):
-        return False
-    if repo in MANAGED and not eligible and not member(repo):
-        return False
-    if not current(q, api(repo, "/pulls/%d" % q["pr"])):
+    verified = {}
+    action = decide(q, lambda path: api(repo, path), verified=verified)
+    if not action:
         return False
     if action == "label":
-        content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
-        if b"format('stitch-pc-{0}', github.run_id)" not in base64.b64decode(content["content"]):
-            return False
-        # A corrected head may retain the previous attempt's label.
-        # Reserve the original run before the write, including on ambiguous replies.
         sent = HOME / "dispatched"
-        sent.mkdir(mode=0o700, exist_ok=True)
         receipt = sent / ("%d-%d" % (q["run"], q["attempt"]))
         if receipt.exists():
             return False
+        raw = verified.get(q["workflow"])
+        if raw is None:
+            content = api(repo, "/contents/" + q["workflow"] + "?ref=" + (q["head"] if q.get("setup") else q.get("releaseDevelop", q["base"])))
+            raw = base64.b64decode(content["content"])
+        if b"format('stitch-pc-{0}', github.run_id)" not in raw:
+            return False
         labels = api(repo, "/labels?per_page=100")
         if not any(label["name"] == LABEL for label in labels):
+            if not _still_eligible(q, eligible) or not current(q, api(repo, "/pulls/%d" % q["pr"])):
+                return False
             api(repo, "/labels", {"name": LABEL, "color": "2451a4",
                 "description": "Reintento privado de CI tras bloqueo de facturación"}, "POST")
-        path = "/issues/%d/labels" % q["pr"]
+        if not _still_eligible(q, eligible):
+            return False
         pr = api(repo, "/pulls/%d" % q["pr"])
         if not current(q, pr):
             return False
-        if "custom" in q and not (eligible() if eligible else q in queue()):
+        # A corrected head may retain the previous attempt's label.
+        # Reserve the original run before the write, including on ambiguous replies.
+        sent.mkdir(mode=0o700, exist_ok=True)
+        if receipt.exists():
             return False
+        path = "/issues/%d/labels" % q["pr"]
         if any(label["name"] == LABEL for label in pr["labels"]):
             api(repo, path + "/" + LABEL, method="DELETE")
         receipt.touch(exist_ok=False)
         api(repo, path, {"labels": [LABEL]}, "POST")
     else:
+        if not _still_eligible(q, eligible) or not current(q, api(repo, "/pulls/%d" % q["pr"])):
+            return False
         run_vm(repo, action)
     return True
 
 
-def production_step(q):
+def production_step(q, cache=None):
     return production.process(q, HOME, api, BILLING,
                               lambda: queue(managed=True).get("production"), run_vm,
-                              lambda request, head, run: queue(completion=(request["merge"], head, run)))
+                              lambda request, head, run: queue(completion=(request["merge"], head, run)),
+                              cache=cache)
 
 
 def postmerge_step(schedule):
@@ -507,10 +676,11 @@ def process_loop(request):
 def main():
     next_check = {}
     merged = {}
+    production_cache = {}
     while True:
         delay = 60
         try:
-            directory = queue(managed=True)
+            directory = _read_snapshot()
             names = projects(directory)
             MANAGED.clear()
             MANAGED.update(names)
@@ -521,7 +691,9 @@ def main():
                 # Bound repeated checks for a real failure. Keep other queues moving.
                 next_check["production"] = time.monotonic() + 900
                 try:
-                    result = production_step(release)
+                    if release.get("merge") not in production_cache:
+                        production_cache.clear()
+                    result = production_step(release, cache=production_cache)
                     print("Asaichi production", release["pr"], result, flush=True)
                     next_check["production"] = time.monotonic() + 5
                     delay = 8
@@ -534,7 +706,7 @@ def main():
                         delay = 8
                 except Exception as exc:
                     print("Loop verification deferred", type(exc).__name__, flush=True)
-            for q in queue():
+            for q in directory.get("requests", []):
                 try:
                     if process(q):
                         print("Processed", q["repo"], q["pr"], q["run"], flush=True)

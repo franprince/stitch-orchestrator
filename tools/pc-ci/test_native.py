@@ -303,3 +303,138 @@ class Native(unittest.TestCase):
         self.assertIsNone(agent.decide(self.q, self.get))
         agent.NATIVE.clear()
         self.assertIsNone(agent.decide(self.q, self.get))
+
+    def test_six_workflow_twelve_job_call_counts_no_duplicate_base_reads(self):
+        # Regression test: W=6 workflows, J=12 failed jobs (2 per workflow).
+        # Assert 0 redundant base workflow reads, 0 /contents/.github/workflows?ref=base reads,
+        # 0 duplicate workflow reads in process(), <= 1 SSH snapshot in process(), and 0 gh api forks.
+        multi_job_source = native.adapt(
+            SOURCE.replace(
+                b"  publish:",
+                b"  unit:\n    name: Custom unit\n    runs-on: ubuntu-latest\n    steps:\n      - run: make unit\n  publish:",
+            )
+        )[0]
+        paths = [".github/workflows/wf%d.yml" % i for i in range(6)]
+        tree_files = [
+            dict(path=p, type="blob", mode="100644", size=len(multi_job_source), sha="sha-%d" % i)
+            for i, p in enumerate(paths)
+        ]
+        head_dir = [
+            dict(path=p, type="file", sha="sha-%d" % i)
+            for i, p in enumerate(paths)
+        ]
+        branch = "stitch/six-workflows"
+        pr = dict(
+            self.pr,
+            labels=[dict(name="stitch-ci")],
+            head=dict(ref=branch, repo=self.info, sha=self.head),
+        )
+        rows = []
+        flows = []
+        data = {
+            "": self.info,
+            "/branches/develop": dict(commit=dict(sha=self.base)),
+            "/git/trees/" + self.base + "?recursive=1": dict(tree=tree_files, truncated=False),
+            "/pulls/16": pr,
+            "/contents/.github/workflows?ref=" + self.head: head_dir,
+            "/labels?per_page=100": [dict(name=agent.LABEL)],
+        }
+        job_id = 100
+        for i, p in enumerate(paths):
+            file_obj = dict(
+                type="file",
+                sha="sha-%d" % i,
+                encoding="base64",
+                content=base64.b64encode(multi_job_source).decode(),
+            )
+            data["/contents/" + p + "?ref=" + self.base] = file_obj
+            data["/contents/" + p + "?ref=" + self.head] = file_obj
+            run = dict(
+                path=p,
+                event="pull_request",
+                head_sha=self.head,
+                head_branch=branch,
+                head_repository=self.info,
+                id=200 + i,
+                run_attempt=1,
+                status="completed",
+                conclusion="failure",
+                pull_requests=[pr],
+                actor=dict(login=native.OWNER),
+            )
+            rows.append(run)
+            wf_jobs = []
+            check_ids = []
+            for name in ("Custom lint", "Custom unit"):
+                job_id += 1
+                check_ids.append(job_id)
+                wf_jobs.append(
+                    dict(
+                        name=name,
+                        id=job_id,
+                        run_id=run["id"],
+                        run_attempt=1,
+                        head_sha=self.head,
+                        runner_id=0,
+                        runner_name="",
+                        labels=["ubuntu-latest"],
+                        steps=[],
+                        status="completed",
+                        conclusion="failure",
+                    )
+                )
+                data["/check-runs/%d/annotations" % job_id] = [
+                    dict(annotation_level="failure", message=agent.BILLING)
+                ]
+            data["/actions/runs/%d/attempts/1/jobs?per_page=100" % run["id"]] = dict(
+                total_count=2, jobs=wf_jobs
+            )
+            flows.append(
+                dict(
+                    workflow=p,
+                    run=run["id"],
+                    attempt=1,
+                    checkIds=check_ids,
+                    jobs=["Custom lint", "Custom unit"],
+                )
+            )
+        q = dict(
+            repo=self.repo,
+            branch=branch,
+            head=self.head,
+            base=self.base,
+            pr=16,
+            loop=True,
+            custom=flows,
+            **flows[0],
+        )
+
+        api_calls = []
+        ssh_calls = []
+
+        def fake_api(repo, path="", data_body=None, method="GET"):
+            api_calls.append((method, path))
+            if method == "POST":
+                return {}
+            if path.startswith("/actions/runs?"):
+                return dict(total_count=len(rows), workflow_runs=rows)
+            return data[path]
+
+        def fake_queue(**kw):
+            ssh_calls.append(kw)
+            return dict(projects=[], fallback=[self.repo], requests=[q], loopChecks=[])
+
+        with patch.object(agent, "HOME", self.root), patch.object(agent, "api", fake_api), patch.object(
+            agent, "queue", fake_queue
+        ), patch.object(agent.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+            self.assertTrue(agent.process(q))
+
+        self.assertEqual(len(ssh_calls), 1)
+        self.assertEqual(ssh_calls[0], {"snapshot": True})
+        get_paths = [p for m, p in api_calls if m == "GET"]
+        self.assertNotIn("/contents/.github/workflows?ref=" + self.base, get_paths)
+        for p in paths:
+            self.assertEqual(get_paths.count("/contents/" + p + "?ref=" + self.base), 1)
+            self.assertEqual(get_paths.count("/contents/" + p + "?ref=" + self.head), 1)
+        self.assertIn(("POST", "/issues/16/labels"), api_calls)
+

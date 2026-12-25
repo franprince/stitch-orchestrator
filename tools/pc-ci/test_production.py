@@ -93,3 +93,57 @@ class Production(unittest.TestCase):
             agent.queue(completion=("a"*40, "x;bad", 1))
         with self.assertRaises(ValueError):
             p.pending(dict(id=1, head_sha="a"*40), Mock(return_value=dict(total_count=2, jobs=[])))
+
+    def test_definition_reuses_cached_blobs_keyed_by_merge(self):
+        import base64
+        import hashlib
+
+        store_raw = (
+            b"name: Checks\non:\n  push:\n    branches: [main]\njobs:\n"
+            + b"".join(
+                (
+                    f"  {job}:\n"
+                    "    if: >-\n      github.event_name == 'push'\n"
+                    "    concurrency:\n      group: test\n"
+                    "    runs-on: ubuntu-latest\n"
+                    "    timeout-minutes: 10\n"
+                    "    steps:\n"
+                    "      - uses: actions/checkout@1111111111111111111111111111111111111111\n"
+                    "        with:\n          ref: main\n"
+                ).encode()
+                for job in ("verify", "audit", "integration", "docker")
+            )
+            + b"    env:\n      MIGRATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}\n"
+        )
+        smoke_raw = (
+            b"name: Smoke\non:\n  push:\n    branches: [main]\njobs:\n"
+            b"  smoke:\n"
+            b"    if: >-\n      github.event_name == 'push'\n"
+            b"    concurrency:\n      group: smoke\n"
+            b"    runs-on: ubuntu-latest\n"
+            b"    timeout-minutes: 10\n"
+            b"    steps:\n"
+            b"      - uses: actions/checkout@1111111111111111111111111111111111111111\n"
+        )
+        sources = {
+            p.STORE: hashlib.sha256(store_raw).hexdigest(),
+            p.SMOKE: hashlib.sha256(smoke_raw).hexdigest(),
+        }
+        reads = []
+
+        def get(path):
+            reads.append(path)
+            raw = store_raw if p.STORE in path else smoke_raw
+            return {"content": base64.b64encode(raw).decode()}
+
+        cache = {}
+        with patch.object(p, "SOURCES", sources):
+            first = p.definition(self.q, "stitch-pc/production-1-2-2-2", get, cache=cache)
+            second = p.definition(self.q, "stitch-pc/production-1-2-2-2", get, cache=cache)
+            self.assertEqual(first, second)
+            self.assertEqual(len(reads), 2)
+            # A different merge SHA fetches fresh blobs.
+            other = dict(self.q, merge="e" * 40)
+            p.definition(other, "stitch-pc/production-1-2-2-2", get, cache=cache)
+            self.assertEqual(len(reads), 4)
+

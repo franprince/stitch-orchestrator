@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { checks } from "./ci";
 import { retryRun, retryWait } from "./ci-retry";
 import { Dashboard } from "./dashboard";
@@ -6,7 +9,7 @@ import { GitHubError } from "./github";
 import { GitHubLogin } from "./oauth";
 import { inspectWorkflow } from "./onboard";
 import { approvedBatch, batchBranch, pcTarget, pcWait, unstarted } from "./pc-ci";
-import { requests } from "./pc-queue";
+import { requests, snapshot } from "./pc-queue";
 import { Queue } from "./queue";
 import { Releases } from "./releases";
 import { type Batch, Worker } from "./worker";
@@ -661,4 +664,65 @@ test("automatic retry cannot post after Actions starts a different attempt", asy
   );
   expect(result).toBe("stale");
   expect(s.writes).toEqual([]);
+});
+
+test("pc-queue snapshot mode matches the combined output of managed and default CLI modes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pc-queue-snap-"));
+  try {
+    const q = new Queue(join(dir, "queue.sqlite"));
+    const s = make();
+    await s.worker.step(s.b);
+    const worker = new Worker(
+      q,
+      () => async () => {
+        throw Error("unexpected");
+      },
+      fetch,
+      {},
+    );
+    worker.save(s.b, "hold", pcWait);
+    const releases = new Releases(q.db);
+    releases.enqueue(repo, "nightly");
+    const rel = releases.list()[0];
+    Object.assign(rel, {
+      merge: "1".repeat(40),
+      main: "2".repeat(40),
+      sha: "3".repeat(40),
+      pr: 353,
+      sourceVersion: "old",
+    });
+    releases.save(rel, "failed", "", {
+      code: "production_workflow_failed",
+      params: { workflow: "checks.yml", conclusion: "failure" },
+    });
+    const env = {
+      ...process.env,
+      DATA_DIR: dir,
+      ENABLED_REPOS: repo,
+      BATCH_REPOS: repo,
+      RELEASE_REPOS: repo,
+    };
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn([process.execPath, "--no-env-file", "src/pc-queue.ts", ...args], {
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = await new Response(proc.stdout).text();
+      expect(await proc.exited).toBe(0);
+      return JSON.parse(out);
+    };
+    const [snapCli, managedCli, defaultCli] = await Promise.all([
+      run(["snapshot"]),
+      run(["managed"]),
+      run([]),
+    ]);
+    expect(snapCli).toEqual({ ...managedCli, requests: defaultCli });
+    expect(JSON.parse(JSON.stringify(snapshot(q.db, [repo], [repo], [repo])))).toEqual(snapCli);
+    expect(snapCli.requests).toHaveLength(1);
+    expect(snapCli.production).toMatchObject({ pr: 353, merge: "1".repeat(40) });
+    q.db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
