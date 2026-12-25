@@ -1,6 +1,6 @@
 // Private SSH entry point. The workstation receives only screened evidence.
 // Neither the CLI nor the transport can merge, close or edit a pull request.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { inspectSource, writablePR } from "./candidate";
 import { claimDependency } from "./dependency-review";
@@ -9,7 +9,7 @@ import { type API, loopPullAPI } from "./github";
 import { ownRepo } from "./loop-api";
 import { type CodexOffer, routineVote, selectionReady } from "./loop-routine";
 import { prepareReview } from "./primary-review";
-import { builtins } from "./queue";
+import { builtins, openDatabase } from "./queue";
 import { ReviewControls } from "./quota";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
@@ -147,11 +147,11 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
 }
 
 if (import.meta.main) {
+  let db: Database | undefined;
   try {
-    const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
+    db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
       create: false,
     });
-    db.run("PRAGMA busy_timeout=5000");
     const cmd = process.argv[2];
     if (cmd === "claim") {
       const job = await claimCodex(db, process.env, (repo, pr, sha) => {
@@ -170,5 +170,7 @@ if (import.meta.main) {
   } catch {
     console.error("Codex queue unavailable");
     process.exitCode = 1;
+  } finally {
+    db?.close();
   }
 }
