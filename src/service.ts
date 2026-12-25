@@ -100,7 +100,7 @@ if (cmd === "refresh-release") {
           batches: requested,
           env: process.env,
           resume: (batch, num, sha) => worker.resumeLoop(batch, num, sha),
-          currentHold: (batch) => worker.currentLoopHold(batch),
+          currentHold: (batch, queuedPR) => worker.currentLoopHold(batch, queuedPR),
         },
         env: process.env,
         ready: (repo) => {

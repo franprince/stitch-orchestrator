@@ -60,3 +60,4 @@
 
 - [x] 32. Verify a blocked original retry does not monopolize unrelated work or lose its reservation.
 - [x] 33. Verify queued recovery admission, protected actions and project checks.
+- [x] 34. Reproduce an already replaced sibling, check supersession of the queued PR and recheck the full parent.

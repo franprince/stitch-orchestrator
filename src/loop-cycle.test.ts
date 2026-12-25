@@ -1496,7 +1496,7 @@ test("queued recovery renews only exact Loop admission on current develop withou
     b.base_sha = "f".repeat(40);
     b.recovery = [{ pr: 8, sha: head, status: "queued", reason: "Nueva revisión" }];
     s.history.push(b);
-    s.cycle.currentHold = (batch) => batch.id === b.id;
+    s.cycle.currentHold = (batch, num) => batch.id === b.id && num === 8;
     await s.loops.tick();
     s.sign("verified");
     const restarted = s.boot();
