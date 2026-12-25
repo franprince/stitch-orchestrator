@@ -23,3 +23,7 @@ Codex may select a constrained package correction supported by the failing build
 ## Recovering inconclusive CI failures
 
 Retry verified transient CI failures automatically with bounded backoff. When Codex cannot decide, use one independent, repository-scoped Claude routine. Retain subscription and quota boundaries. Equivalent attempts and restarts must never repeat a review. Require current evidence, the existing narrow action policy and fresh CI throughout. Exhausted or unverifiable work must release the queue and must never count as a successful check.
+
+## Operator status and batch holds
+
+Surface active Dependabot updates across enabled repositories, `stitch-orchestrator`, and Loops imports alongside the last ten recent outcomes in **Estado del servicio** under **Mantenimiento de Dependabot**. When a batch-enabled repository has an active update deferring new batches (**Difiere lotes**), show the clickable **Dependabot activo** indicator in **Mapa de lotes** so operators can open **Estado del servicio** with **Mantenimiento de Dependabot** expanded. Expire the batch-hold flag and **Dependabot activo** indicator automatically after three minutes without updates on the active record. Removing an imported app from Loops hides it from the dashboard view while preserving its `dependency_prs` history.

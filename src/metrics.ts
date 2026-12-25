@@ -717,12 +717,15 @@ export class Metrics {
   // The manual Loops refresh and the timer use the same repository set.
   // Join an existing pass so that an older response cannot overwrite a newer one.
   private refreshing?: Promise<void>;
+  private stopping = false;
+  private pollTimer?: ReturnType<typeof setTimeout>;
   refresh(
     repos: Repo[],
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
   ) {
     if (this.refreshing) return this.refreshing;
+    if (this.stopping) return Promise.resolve();
     this.refreshing = mapWithConcurrency(repos, repoSyncConcurrency, async (r) => {
       try {
         await this.sync(r, request, stopped);
@@ -737,13 +740,24 @@ export class Metrics {
     return this.refreshing;
   }
 
+  async stop() {
+    this.stopping = true;
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = undefined;
+    }
+    if (this.refreshing) await this.refreshing;
+  }
+
   async poll(
     repos: Repo[] | (() => Repo[]),
     stopped: (r: Repo) => boolean = () => false,
     request: typeof fetch = fetch,
     interval = 300000,
   ) {
+    if (this.stopping) return;
     await this.refresh(typeof repos === "function" ? repos() : repos, stopped, request);
-    setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
+    if (this.stopping) return;
+    this.pollTimer = setTimeout(() => void this.poll(repos, stopped, request, interval), interval);
   }
 }

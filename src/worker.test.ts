@@ -33,6 +33,23 @@ const check = {
   conclusion: "success",
   status: "completed",
 };
+test("a completed sibling leaves another exact queued recovery eligible for Loop", () => {
+  const w = new ApprovedWorker(new Queue());
+  const parent = batch();
+  parent.recovery = [
+    { pr: 1, sha: "one", status: "sent", next: "first", reason: "sent" },
+    { pr: 2, sha: "two", status: "queued", reason: "queued" },
+  ];
+  w.save(parent, "recovering");
+  w.save({ ...batch(), id: "first", items: [parent.items[0]] }, "done");
+  expect(w.currentLoopHold(parent)).toBeFalse();
+  expect(w.currentLoopHold(parent, 1)).toBeFalse();
+  expect(w.currentLoopHold(parent, 2)).toBeTrue();
+  expect(w.currentLoopHold({ ...parent, recovery: parent.recovery.slice(1) }, 2)).toBeFalse();
+  w.save({ ...batch(), id: "second", items: [parent.items[1]] }, "awaiting");
+  expect(w.currentLoopHold(parent, 2)).toBeFalse();
+});
+
 test("only develop and exact source commits", () => {
   expect(new Set(Object.values(targets))).toEqual(new Set(["develop"]));
   expect(eligible({ ...pull("one"), base: { ref: "main" } }, repo, "one")).toBeFalse();

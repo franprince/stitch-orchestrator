@@ -704,3 +704,208 @@ test("merge and send return rate_limited with retryAt on active lockout or 429 w
     else process.env.GITHUB_TOKEN = previousToken;
   }
 });
+
+function scheduleAfterMicrotasks(hops: number, fn: () => void) {
+  let remaining = hops;
+  const tick = () => {
+    if (--remaining <= 0) fn();
+    else queueMicrotask(tick);
+  };
+  queueMicrotask(tick);
+}
+
+test("revoking authorization or pausing during the preflight await prevents DB reservation and execution", async () => {
+  for (const mode of ["revoke", "pause"] as const) {
+    // 1. merge(): revoke/pause in the microtask turn between preflight() returning and merge() resuming
+    const qMerge = new Queue();
+    const controlsMerge = new ReviewControls(qMerge.db);
+    const mergeWrites: unknown[] = [];
+    let mergeAuthorized = true;
+    const reviewsMerge = new OrchestratorReviews(
+      qMerge.db,
+      controlsMerge,
+      () => async (path) => {
+        if (path === "pulls/" + num) {
+          scheduleAfterMicrotasks(5, () => {
+            if (mode === "revoke") mergeAuthorized = false;
+            else controlsMerge.change(new URLSearchParams("action=pause&revision=0"), []);
+          });
+          return { ...pr, merged: false, mergeable: true, mergeable_state: "clean" };
+        }
+        if (path.includes("/reviews?"))
+          return [
+            {
+              id: 1,
+              user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+              state: "APPROVED",
+              commit_id: sha,
+            },
+          ];
+        return [];
+      },
+      async (n, head) => {
+        mergeWrites.push([n, head]);
+        return { merged: true, sha: other };
+      },
+    );
+    expect(await reviewsMerge.merge(num, sha, () => mergeAuthorized)).toEqual({ result: "stale" });
+    expect(mergeWrites).toEqual([]);
+    expect(qMerge.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+
+    // 2. send(): revoke/pause in the microtask turn between preflight() returning and send() resuming
+    const qSend = new Queue();
+    const controlsSend = new ReviewControls(qSend.db);
+    const sendWrites: unknown[] = [];
+    let sendAuthorized = true;
+    const reviewsSend = new OrchestratorReviews(
+      qSend.db,
+      controlsSend,
+      () =>
+        async (path, method = "GET", body) => {
+          if (method !== "GET") {
+            sendWrites.push([method, path, body]);
+            return { id: 45, body: "@codex review" };
+          }
+          if (path === "pulls/" + num) {
+            scheduleAfterMicrotasks(5, () => {
+              if (mode === "revoke") sendAuthorized = false;
+              else controlsSend.change(new URLSearchParams("action=pause&revision=0"), []);
+            });
+            return pr;
+          }
+          return [];
+        },
+    );
+    expect(await reviewsSend.send(num, sha, () => sendAuthorized)).toEqual({ result: "stale" });
+    expect(sendWrites).toEqual([]);
+    expect(qSend.db.query("SELECT * FROM orchestrator_reviews").all()).toEqual([]);
+  }
+});
+
+test("no microtask turn separates the final authorization check from the SQLite reservation", async () => {
+  // 1. merge()
+  const qMerge = new Queue();
+  let mergePullsRead = false;
+  let mergeRevokedBeforeReserve = false;
+  let mergeMicrotaskRan = false;
+  const origMergeRun = qMerge.db.run.bind(qMerge.db);
+  qMerge.db.run = ((...args: Parameters<typeof origMergeRun>) => {
+    if (String(args[0]).includes("INSERT OR IGNORE INTO orchestrator_merges"))
+      mergeRevokedBeforeReserve = mergeMicrotaskRan;
+    return origMergeRun(...args);
+  }) as typeof qMerge.db.run;
+  const reviewsMerge = new OrchestratorReviews(
+    qMerge.db,
+    new ReviewControls(qMerge.db),
+    () => async (path) => {
+      if (path === "pulls/" + num) {
+        mergePullsRead = true;
+        return { ...pr, merged: false, mergeable: true, mergeable_state: "clean" };
+      }
+      if (path.includes("/reviews?"))
+        return [
+          {
+            id: 1,
+            user: { login: "chatgpt-codex-connector[bot]", type: "Bot" },
+            state: "APPROVED",
+            commit_id: sha,
+          },
+        ];
+      return [];
+    },
+    async () => ({ merged: true, sha: other }),
+  );
+  expect(
+    await reviewsMerge.merge(num, sha, () => {
+      if (mergePullsRead) {
+        queueMicrotask(() => {
+          mergeMicrotaskRan = true;
+        });
+      }
+      return true;
+    }),
+  ).toEqual({ result: "merged", commit: other });
+  expect(mergeRevokedBeforeReserve).toBe(false);
+
+  // 2. send()
+  const qSend = new Queue();
+  let sendPullsRead = false;
+  let sendRevokedBeforeReserve = false;
+  let sendMicrotaskRan = false;
+  const origSendRun = qSend.db.run.bind(qSend.db);
+  qSend.db.run = ((...args: Parameters<typeof origSendRun>) => {
+    if (String(args[0]).includes("INSERT OR IGNORE INTO orchestrator_reviews"))
+      sendRevokedBeforeReserve = sendMicrotaskRan;
+    return origSendRun(...args);
+  }) as typeof qSend.db.run;
+  const reviewsSend = new OrchestratorReviews(
+    qSend.db,
+    new ReviewControls(qSend.db),
+    () =>
+      async (path, method = "GET") => {
+        if (method !== "GET") return { id: 45, body: "@codex review" };
+        if (path === "pulls/" + num) {
+          sendPullsRead = true;
+          return pr;
+        }
+        return [];
+      },
+  );
+  expect(
+    await reviewsSend.send(num, sha, () => {
+      if (sendPullsRead) {
+        queueMicrotask(() => {
+          sendMicrotaskRan = true;
+        });
+      }
+      return true;
+    }),
+  ).toEqual({ result: "sent", commentId: 45 });
+  expect(sendRevokedBeforeReserve).toBe(false);
+});
+
+test("concurrent merge requests under an active rate-limit lockout both return rate_limited with the same retryAt", async () => {
+  const previousToken = process.env.GITHUB_TOKEN;
+  try {
+    process.env.GITHUB_TOKEN = "orch-rate-limit-concurrent-merge-" + Date.now();
+    const resetSec = Math.floor(Date.now() / 1000) + 600;
+    const limitedApi = orchestratorReviewAPI(
+      1,
+      (async () =>
+        new Response(null, {
+          status: 429,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSec) },
+        })) as unknown as typeof fetch,
+    );
+    await limitedApi("pulls/1").catch(() => {});
+    const expectedRetryAt = githubRetryAt();
+    expect(expectedRetryAt).toBeGreaterThan(Date.now());
+
+    const q = new Queue();
+    let clientCalls = 0;
+    let mergeCalls = 0;
+    const reviews = new OrchestratorReviews(q.db, new ReviewControls(q.db));
+    reviews.client = () => async () => {
+      clientCalls++;
+      return pr;
+    };
+    reviews.mergePull = async () => {
+      mergeCalls++;
+      return { merged: true, sha: other };
+    };
+
+    const [first, second] = await Promise.all([
+      reviews.merge(num, sha, () => true),
+      reviews.merge(num, sha, () => true),
+    ]);
+    expect(first).toEqual({ result: "rate_limited", retryAt: expectedRetryAt });
+    expect(second).toEqual({ result: "rate_limited", retryAt: expectedRetryAt });
+    expect(second).toEqual(first);
+    expect(clientCalls).toBe(0);
+    expect(mergeCalls).toBe(0);
+    expect(q.db.query("SELECT * FROM orchestrator_merges").all()).toEqual([]);
+  } finally {
+    if (previousToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = previousToken;
+  }
+});

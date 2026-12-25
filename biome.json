@@ -146,13 +146,13 @@
         "globals": [
           "$",
           "button",
+          "createInlineConfirm",
           "createModalMutation",
           "data",
           "div",
           "el",
           "healthDetail",
           "reviewModels",
-          "setDetailBeforeClose",
           "showDetail",
           "postForm"
         ]
@@ -274,6 +274,7 @@
           "canUnblock",
           "conflictModelSelect",
           "conflictPreview",
+          "createInlineConfirm",
           "data",
           "div",
           "el",
@@ -336,6 +337,7 @@
           "processingStates",
           "releaseStates",
           "renderTurns",
+          "renderWaitSummary",
           "requestedProcessing",
           "resolutionAction",
           "reviewNode",

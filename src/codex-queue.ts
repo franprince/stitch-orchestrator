@@ -1,15 +1,14 @@
 // Private SSH entry point. The workstation receives only screened evidence.
 // Neither the CLI nor the transport can merge, close or edit a pull request.
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { inspectSource, writablePR } from "./candidate";
-import { claimDependency } from "./dependency-review";
+import { claimDependency, projects } from "./dependency-review";
 import { sensitivePatch } from "./eligibility";
 import { type API, loopPullAPI } from "./github";
-import { ownRepo } from "./loop-api";
 import { type CodexOffer, routineVote, selectionReady } from "./loop-routine";
 import { prepareReview } from "./primary-review";
-import { builtins } from "./queue";
+import { openDatabase } from "./queue";
 import { ReviewControls } from "./quota";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
@@ -28,10 +27,17 @@ const latest = `rowid=(SELECT rowid FROM loop_effects
 const digest = /^[a-f0-9]{64}$/;
 const cutoff = () => Date.now() - 300000;
 
+function enabledRepos(raw = "") {
+  return raw
+    .split(",")
+    .map((repo) => repo.trim())
+    .filter(Boolean);
+}
+
 export async function claimCodex(
   db: Database,
   env: Record<string, string | undefined>,
-  client: (repo: string, pr: number, sha: string) => API,
+  client: (repo: string, pr: number, sha: string) => API = loopPullAPI,
 ) {
   const rows = db
     .query<Offer, [number]>(`
@@ -42,9 +48,11 @@ export async function claimCodex(
     .all(cutoff());
   if (!rows.length) return null;
   const controls = new ReviewControls(db);
+  const enabled = enabledRepos(env.ENABLED_REPOS);
   const ready = (repo: string) => {
     const settings = controls.read();
     return (
+      projects(db, enabled).has(repo) &&
       selectionReady(repo, env) &&
       !settings.paused &&
       settings.caps[repo] !== 0 &&
@@ -147,22 +155,16 @@ export function completeCodex(db: Database, { id, claim, review }: Answer) {
 }
 
 if (import.meta.main) {
+  let db: Database | undefined;
   try {
-    const db = new Database((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
+    db = openDatabase((process.env.DATA_DIR ?? "./data") + "/queue.sqlite", {
       create: false,
     });
-    db.run("PRAGMA busy_timeout=5000");
     const cmd = process.argv[2];
     if (cmd === "claim") {
-      const job = await claimCodex(db, process.env, (repo, pr, sha) => {
-        if (!Object.hasOwn(builtins, repo) && repo !== ownRepo && repo !== "bookmark-save")
-          throw Error("Unsupported project");
-        return loopPullAPI(repo, pr, sha);
-      });
+      const job = await claimCodex(db, process.env);
       console.log(
-        JSON.stringify(
-          job ?? (await claimDependency(db, (process.env.ENABLED_REPOS ?? "").split(","))),
-        ),
+        JSON.stringify(job ?? (await claimDependency(db, enabledRepos(process.env.ENABLED_REPOS)))),
       );
     } else if (cmd === "complete")
       console.log(completeCodex(db, JSON.parse(await Bun.stdin.text())));
@@ -170,5 +172,7 @@ if (import.meta.main) {
   } catch {
     console.error("Codex queue unavailable");
     process.exitCode = 1;
+  } finally {
+    db?.close();
   }
 }

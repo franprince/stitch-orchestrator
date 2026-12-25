@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { apiQuotas } from "./api-quotas";
 import { BlockResolutions } from "./block-resolution";
-import { Dashboard } from "./dashboard";
+import { Dashboard, dashboardRelease } from "./dashboard";
 import {
   computeCharts,
   computeProcessingCounts,
@@ -377,7 +377,8 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
   const baselineRecent = releases.list().filter((r) => enabled.has(r.repo));
   const baselineReleases = enabledRepos
     .flatMap((r) => baselineRecent.filter((x) => x.repo === r).slice(0, 12))
-    .sort((a, b) => b.start - a.start);
+    .sort((a, b) => b.start - a.start)
+    .map(dashboardRelease);
   const baselineHistory = worker.all().filter((b) => enabled.has(b.repo));
   const baselineSelectors = enabledRepos
     .filter((repo) => worker.selectors.configured(repo))
@@ -547,6 +548,7 @@ test("Dashboard.snapshot() and Worker.budget() match baseline byte-for-byte", ()
     publish: ["nihongo-renshuu"],
     releaseSettings: releases.policies.view(["nihongo-renshuu"]),
     releases: baselineReleases,
+    dependabot: { active: [], recent: [], deferredRepos: [] },
     apiQuotas: apiQuotas.snapshot(),
     githubRetryAt: 0,
     csrf: "csrf-token",
