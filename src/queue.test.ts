@@ -3,6 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createQueueHandler } from "./main";
 import { collect, type Pull, Queue } from "./queue";
 import { dispatch, fireRoutine } from "./routine";
 
@@ -492,4 +493,268 @@ test("startup upgrades an existing persistent queue store automatically and idem
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("unified snapshot exposes syncs, active jobs, and accurate summary counts", () => {
+  const q = new Queue();
+  const doneSha = "1".repeat(40);
+  const readySha = "2".repeat(40);
+  const draftSha = "3".repeat(40);
+  const runningSha = "4".repeat(40);
+  const historicalSha = "5".repeat(40);
+
+  // Seed a historical completed inactive job that must not appear in the active snapshot.
+  q.db.run(
+    `INSERT INTO jobs(repo,num,sha,title,created,draft,active,state,session)
+     VALUES(?, 10, ?, 'historical', '2026-01-01T00:00:00Z', 0, 0, 'done', 'session_hist')`,
+    [repo, historicalSha],
+  );
+
+  const readyPull: Pull = {
+    ...p,
+    number: 11,
+    title: "ready pr",
+    created_at: "2026-12-17T10:00:00Z",
+    head: { ...p.head, sha: readySha },
+  };
+  const draftPull: Pull = {
+    ...p,
+    number: 12,
+    title: "draft pr",
+    draft: true,
+    created_at: "2026-12-17T11:00:00Z",
+    head: { ...p.head, sha: draftSha },
+  };
+  const doneActivePull: Pull = {
+    ...p,
+    number: 13,
+    title: "done still open",
+    created_at: "2026-12-17T12:00:00Z",
+    head: { ...p.head, sha: doneSha },
+  };
+  const spotyPull: Pull = {
+    ...p,
+    number: 20,
+    title: "spoty running",
+    created_at: "2026-12-17T09:00:00Z",
+    head: { sha: runningSha, ref: "stitch/spoty", repo: { full_name: "franprince/spoty-stats" } },
+  };
+
+  q.replace(repo, [readyPull, draftPull, doneActivePull]);
+  q.claim(repo, 13, doneSha);
+  q.finish(repo, 13, doneSha, "done", "session_done");
+
+  q.replace("spoty-stats", [spotyPull]);
+  q.claim("spoty-stats", 20, runningSha);
+  q.finish("spoty-stats", 20, runningSha, "running", "session_live");
+  // Close spoty-stats PR while still running: stays visible as outdated in-flight.
+  q.replace("spoty-stats", []);
+
+  const snap = q.snapshot();
+  expect(snap.syncs.map((s) => s.repo)).toEqual([repo, "spoty-stats"]);
+  expect(snap.jobs.map((j) => `${j.repo}#${j.num}`)).toEqual([
+    "spoty-stats#20",
+    `${repo}#11`,
+    `${repo}#12`,
+    `${repo}#13`,
+  ]);
+  expect(snap.summary).toEqual({
+    total: 4,
+    active: 3,
+    outdated: 1,
+    ready: 1,
+    draft: 1,
+    inFlight: 1,
+    byState: {
+      queued: 2,
+      starting: 0,
+      running: 1,
+      unknown: 0,
+      done: 1,
+    },
+    byRepo: {
+      "spoty-stats": 1,
+      [repo]: 3,
+    },
+  });
+});
+
+test("consecutive queue status requests reuse cached snapshot without re-reading or re-serializing", async () => {
+  const q = new Queue();
+  q.replace(repo, [p]);
+  const handle = createQueueHandler(q, [repo], () => true);
+
+  const listSpy = spyOn(q, "list");
+  const syncsSpy = spyOn(q, "syncs");
+  const stringifySpy = spyOn(JSON, "stringify");
+  try {
+    // First request populates cache and serializes once.
+    const res1 = handle(new Request("http://127.0.0.1:3180/queue"));
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("Cache-Control")).toBe("no-store");
+    expect(res1.headers.get("Content-Type")).toContain("application/json");
+    const body1 = await res1.text();
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(syncsSpy).toHaveBeenCalledTimes(1);
+    expect(stringifySpy).toHaveBeenCalledTimes(1);
+
+    // Consecutive requests with no state change hit cache with zero table reads or serialization.
+    const res2 = handle(new Request("http://127.0.0.1:3180/queue"));
+    const res3 = handle(new Request("http://127.0.0.1:3180/queue"));
+    expect(await res2.text()).toBe(body1);
+    expect(await res3.text()).toBe(body1);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+    expect(syncsSpy).toHaveBeenCalledTimes(1);
+    expect(stringifySpy).toHaveBeenCalledTimes(1);
+    expect(q.snapshot()).toBe(q.snapshot());
+
+    // In-service mutations invalidate cache immediately.
+    q.claim(repo, 1, sha);
+    const res4 = handle(new Request("http://127.0.0.1:3180/queue"));
+    const parsed4 = await res4.json();
+    expect(parsed4.jobs[0].state).toBe("starting");
+    expect(parsed4.summary.inFlight).toBe(1);
+    expect(parsed4.summary.ready).toBe(0);
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(syncsSpy).toHaveBeenCalledTimes(2);
+    expect(stringifySpy).toHaveBeenCalledTimes(2);
+
+    q.finish(repo, 1, sha, "done", "session_1");
+    const res5 = handle(new Request("http://127.0.0.1:3180/queue"));
+    const parsed5 = await res5.json();
+    expect(parsed5.jobs[0].state).toBe("done");
+    expect(parsed5.summary.inFlight).toBe(0);
+    expect(listSpy).toHaveBeenCalledTimes(3);
+  } finally {
+    listSpy.mockRestore();
+    syncsSpy.mockRestore();
+    stringifySpy.mockRestore();
+  }
+});
+
+test("external CLI process mutations invalidate cached queue snapshot on the very next request", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "stitch-queue-xproc-"));
+  const dbPath = join(dir, "queue.sqlite");
+  const serverQueue = new Queue(dbPath);
+  const handle = createQueueHandler(serverQueue, [repo], () => true);
+
+  const runChild = (code: string) => {
+    const proc = Bun.spawnSync([process.execPath, "-e", code], {
+      cwd: process.cwd(),
+      env: { ...process.env, DATA_DIR: dir },
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    if (proc.exitCode !== 0) {
+      throw Error(`Child failed: ${proc.stderr.toString()}`);
+    }
+  };
+
+  try {
+    // Prime cache while empty.
+    const emptyRes = await handle(new Request("http://127.0.0.1:3180/queue")).json();
+    expect(emptyRes.jobs).toHaveLength(0);
+    expect(emptyRes.summary.total).toBe(0);
+
+    // 1. Separate process runs a sync (replace).
+    runChild(`
+      import { Queue } from "./src/queue";
+      const q = new Queue(${JSON.stringify(dbPath)});
+      q.replace(${JSON.stringify(repo)}, [{
+        number: 42,
+        title: "cli synced pr",
+        draft: false,
+        created_at: "2026-12-20T00:00:00Z",
+        base: { ref: "develop" },
+        head: { ref: "stitch/cli", sha: ${JSON.stringify(sha)}, repo: { full_name: "franprince/${repo}" } },
+      }]);
+      q.db.close();
+    `);
+    const afterSync = await handle(new Request("http://127.0.0.1:3180/queue")).json();
+    expect(afterSync.jobs).toHaveLength(1);
+    expect(afterSync.jobs[0]).toMatchObject({ num: 42, state: "queued", active: 1 });
+    expect(afterSync.summary.ready).toBe(1);
+
+    // 2. Separate process starts a review (claim + running).
+    runChild(`
+      import { Queue } from "./src/queue";
+      const q = new Queue(${JSON.stringify(dbPath)});
+      q.claim(${JSON.stringify(repo)}, 42, ${JSON.stringify(sha)});
+      q.finish(${JSON.stringify(repo)}, 42, ${JSON.stringify(sha)}, "running", "session_cli");
+      q.db.close();
+    `);
+    const afterStart = await handle(new Request("http://127.0.0.1:3180/queue")).json();
+    expect(afterStart.jobs[0]).toMatchObject({
+      num: 42,
+      state: "running",
+      session: "session_cli",
+    });
+    expect(afterStart.summary.inFlight).toBe(1);
+    expect(afterStart.summary.ready).toBe(0);
+
+    // 3. Separate CLI process runs `bun src/main.ts review <repo> 42 <sha> --done`.
+    const doneProc = Bun.spawnSync(
+      [process.execPath, "src/main.ts", "review", repo, "42", sha, "--done"],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env, DATA_DIR: dir },
+        stderr: "pipe",
+        stdout: "pipe",
+      },
+    );
+    expect(doneProc.exitCode).toBe(0);
+
+    const afterDone = await handle(new Request("http://127.0.0.1:3180/queue")).json();
+    expect(afterDone.jobs[0]).toMatchObject({ num: 42, state: "done", session: "session_cli" });
+    expect(afterDone.summary.inFlight).toBe(0);
+    expect(afterDone.summary.byState.done).toBe(1);
+  } finally {
+    serverQueue.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("queue snapshot stays fast (<10ms) with 5,000+ completed historical records", async () => {
+  const q = new Queue();
+  const insertDone = q.db.prepare(
+    `INSERT INTO jobs(repo,num,sha,title,created,draft,active,state,session)
+     VALUES(?,?,?,?,?,0,0,'done',?)`,
+  );
+  q.db.transaction(() => {
+    for (let i = 0; i < 5000; i++) {
+      const r = i % 2 === 0 ? repo : "spoty-stats";
+      insertDone.run(
+        r,
+        i + 1,
+        i.toString(16).padStart(40, "0"),
+        "completed " + i,
+        "2026-01-01T00:00:00Z",
+        "session_" + i,
+      );
+    }
+  })();
+
+  q.replace(repo, [
+    { ...p, number: 9001, title: "active 1", head: { ...p.head, sha: "b".repeat(40) } },
+    { ...p, number: 9002, title: "active 2", head: { ...p.head, sha: "c".repeat(40) } },
+  ]);
+  const handle = createQueueHandler(q, [repo], () => true);
+
+  // Measure cold cache miss under 5,000 completed records.
+  q.invalidate();
+  const tCold = performance.now();
+  const coldRes = handle(new Request("http://127.0.0.1:3180/queue"));
+  const coldMs = performance.now() - tCold;
+  const coldPayload = await coldRes.json();
+  expect(coldPayload.jobs).toHaveLength(2);
+  expect(coldPayload.summary.total).toBe(2);
+  expect(coldPayload.summary.ready).toBe(2);
+  expect(coldMs).toBeLessThan(10);
+
+  // Measure warm cache hit.
+  const tWarm = performance.now();
+  const warmRes = handle(new Request("http://127.0.0.1:3180/queue"));
+  const warmMs = performance.now() - tWarm;
+  expect(warmRes.status).toBe(200);
+  expect(warmMs).toBeLessThan(5);
 });

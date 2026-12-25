@@ -20,7 +20,7 @@ export type Pull = {
   base: { ref: string };
   head: { ref: string; sha: string; repo: { full_name: string } | null };
 };
-type Job = {
+export type Job = {
   repo: Repo;
   num: number;
   sha: string;
@@ -31,6 +31,76 @@ type Job = {
   draft: number;
   active: number;
 };
+export type SyncRecord = {
+  repo: Repo;
+  synced: string;
+};
+export type QueueSummary = {
+  total: number;
+  active: number;
+  outdated: number;
+  ready: number;
+  draft: number;
+  inFlight: number;
+  byState: {
+    queued: number;
+    starting: number;
+    running: number;
+    unknown: number;
+    done: number;
+  };
+  byRepo: Record<Repo, number>;
+};
+export type QueueSnapshot = {
+  syncs: SyncRecord[];
+  jobs: Job[];
+  summary: QueueSummary;
+};
+
+type CachedSnapshot = {
+  dataVersion: number;
+  totalChanges: number;
+  localVersion: number;
+  snapshot: QueueSnapshot;
+  json: string | null;
+};
+
+function summarize(jobs: Job[]): QueueSummary {
+  let active = 0;
+  let outdated = 0;
+  let ready = 0;
+  let draft = 0;
+  let inFlight = 0;
+  const byState = { queued: 0, starting: 0, running: 0, unknown: 0, done: 0 };
+  const byRepo: Record<Repo, number> = {};
+  for (const job of jobs) {
+    if (job.active === 1) active++;
+    else outdated++;
+    if (job.draft === 1) draft++;
+    if (job.active === 1 && job.draft === 0 && job.state === "queued") ready++;
+    if (job.state === "starting" || job.state === "running" || job.state === "unknown") inFlight++;
+    switch (job.state) {
+      case "queued":
+      case "starting":
+      case "running":
+      case "unknown":
+      case "done":
+        byState[job.state]++;
+        break;
+    }
+    byRepo[job.repo] = (byRepo[job.repo] ?? 0) + 1;
+  }
+  return {
+    total: jobs.length,
+    active,
+    outdated,
+    ready,
+    draft,
+    inFlight,
+    byState,
+    byRepo,
+  };
+}
 
 export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) {
   const pulls: Pull[] = [];
@@ -54,6 +124,8 @@ export async function collect(repo: Repo, page: (n: number) => Promise<Pull[]>) 
 
 export class Queue {
   db: Database;
+  private localVersion = 0;
+  private cached: CachedSnapshot | null = null;
   constructor(path = ":memory:") {
     this.db = new Database(path);
     this.db.run(`
@@ -76,6 +148,53 @@ export class Queue {
       CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
     `);
   }
+  private version() {
+    const row = this.db
+      .query<{ dv: number; tc: number }, []>(
+        "SELECT (SELECT data_version FROM pragma_data_version) AS dv, total_changes() AS tc",
+      )
+      .get();
+    return { dv: row?.dv ?? 0, tc: row?.tc ?? 0 };
+  }
+  invalidate() {
+    this.localVersion++;
+    this.cached = null;
+  }
+  syncs(): SyncRecord[] {
+    return this.db.query<SyncRecord, []>("SELECT repo, synced FROM syncs ORDER BY repo").all();
+  }
+  private loadSnapshot(): CachedSnapshot {
+    const { dv, tc } = this.version();
+    if (
+      this.cached &&
+      this.cached.dataVersion === dv &&
+      this.cached.totalChanges === tc &&
+      this.cached.localVersion === this.localVersion
+    ) {
+      return this.cached;
+    }
+    const snapshot = this.db.transaction(() => {
+      const syncs = this.syncs();
+      const jobs = this.list();
+      return { syncs, jobs, summary: summarize(jobs) };
+    })();
+    this.cached = {
+      dataVersion: dv,
+      totalChanges: tc,
+      localVersion: this.localVersion,
+      snapshot,
+      json: null,
+    };
+    return this.cached;
+  }
+  snapshot(): QueueSnapshot {
+    return this.loadSnapshot().snapshot;
+  }
+  snapshotJson(): string {
+    const entry = this.loadSnapshot();
+    if (entry.json === null) entry.json = JSON.stringify(entry.snapshot);
+    return entry.json;
+  }
   replace(repo: Repo, rows: Pull[]) {
     this.db.transaction(() => {
       this.db.run("UPDATE jobs SET active=0 WHERE repo=? AND active=1", [repo]);
@@ -86,11 +205,10 @@ export class Queue {
         add.run(repo, p.number, p.head.sha, p.title, p.created_at, Number(p.draft));
       this.db.run("INSERT OR REPLACE INTO syncs VALUES(?,?)", [repo, new Date().toISOString()]);
     })();
+    this.invalidate();
   }
   fresh(repos: Repo[], maxAgeMs: number, now = Date.now()) {
-    const rows = this.db
-      .query<{ repo: string; synced: string }, []>("SELECT repo,synced FROM syncs")
-      .all();
+    const rows = this.syncs();
     const synced = new Map(rows.map((r) => [r.repo, Date.parse(r.synced)]));
     return repos.every((repo) => now - (synced.get(repo) ?? 0) <= maxAgeMs);
   }
@@ -110,6 +228,7 @@ export class Queue {
       [repo, num, sha],
     );
     if (!result.changes) throw Error("Busy, draft, stale or already dispatched");
+    this.invalidate();
   }
   finish(
     repo: Repo,
@@ -125,5 +244,6 @@ export class Queue {
       [state, session, repo, num, sha],
     );
     if (!r.changes) throw Error("Invalid transition");
+    this.invalidate();
   }
 }
