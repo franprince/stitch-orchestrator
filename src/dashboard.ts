@@ -592,6 +592,7 @@ export class Dashboard {
             row,
             current,
             this.worker.loopScope.bind(this.worker),
+            new Set(rows.map((r) => r.num)),
           );
           console.log("Loop PR", ownRepo, "#" + row.num, row.sha.slice(0, 7), result);
           if (result === "merged") {

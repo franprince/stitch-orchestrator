@@ -437,8 +437,8 @@ test("a stale base refreshes only a scoped Loop head once and waits for a fresh 
   }
 });
 
-test("one refreshed PR holds a develop tip until it moves or the hold expires", async () => {
-  for (const variant of ["held", "moved", "expired"] as const) {
+test("one refreshed PR holds a develop tip until it moves, the hold expires or the PR drops out", async () => {
+  for (const variant of ["held", "moved", "expired", "dropped"] as const) {
     const { manual, controls, state, hooks } = automatic();
     state.pull.base = { ref: "develop", sha: other };
     const db = new Queue().db;
@@ -456,7 +456,8 @@ test("one refreshed PR holds a develop tip until it moves or the hold expires", 
       Date.now() - age,
     ]);
     if (variant === "moved") hooks.base = "d".repeat(40);
-    const result = await reviews.advance(linked, authorized, allowScope);
+    const candidates = new Set(variant === "dropped" ? [num] : [num, num + 1]);
+    const result = await reviews.advance(linked, authorized, allowScope, candidates);
     expect({ variant, result, calls }).toEqual(
       variant === "held"
         ? { variant, result: "refreshing", calls: 0 }
