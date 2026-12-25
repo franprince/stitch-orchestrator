@@ -4787,7 +4787,7 @@ function reviewControls(...intro) {
       el(
         "p",
         "settings-note",
-        "Todos los proyectos se procesan automáticamente hasta Great (+3). Usá Pausa para detener un proyecto. Las sesiones de Stitch, Codex y los lotes tienen cupos separados.",
+        "Todos los proyectos se procesan automáticamente hasta Great (+3). Un PR abierto permite pedir propuestas para otras sugerencias del mismo objetivo. Usá Pausa para detener un proyecto. Las sesiones de Stitch, Codex y los lotes tienen cupos separados.",
       ),
     );
     if (credit) {

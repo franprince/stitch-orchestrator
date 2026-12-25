@@ -694,6 +694,63 @@ test("a verified configured batch needs an approval for its precise head and bas
   expect(s.loops.allowsReview(repo, 8, head, base)).toBeFalse();
 });
 
+test("an unresolved PR allows independent proposals on its goal without regenerating it", async () => {
+  const s = fixture();
+  s.control.verdict = "wait";
+  const waiting = ["second", "third"].map((id) => ({ ...issue, id }));
+  s.board.activeInsights?.push(...waiting);
+  s.board.waiting = waiting;
+  for (const item of waiting) s.board.etags?.set(item.id, "e");
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_review", "assess second"]);
+  expect(s.loops.view().projects[0].tasks[0].progress).toBeTruthy();
+  await s.boot().tick();
+  await s.loops.tick();
+  expect(s.events).toEqual(["loop_review", "assess second", "assess third"]);
+  s.board.waiting = [];
+  s.board.activeInsights = [];
+  s.task.state = "ACTIVE";
+  s.task.insights = [];
+  await s.loops.tick();
+  expect(s.events).not.toContain("generate g");
+});
+
+test("busy goals skip reserved suggestions and revalidate Great before requesting proposals", async () => {
+  const s = fixture();
+  s.task.state = "ACTIVE";
+  const other = { ...issue, id: "other" };
+  s.board.waiting = [issue, other];
+  s.board.activeInsights?.push(other);
+  s.board.etags?.set(other.id, "e");
+  s.google.readGoal = async () => ({ ...s.goal, health: 3 });
+  await s.loops.tick();
+  expect(s.events).toEqual([]);
+  s.google.readGoal = async () => s.goal;
+  await s.loops.tick();
+  expect(s.events).toEqual(["assess other"]);
+});
+
+test("a lost assessment cannot hide a later retry or cause another send after restart", async () => {
+  const s = fixture();
+  s.task.state = "ACTIVE";
+  const waiting = ["lost", "refused"].map((id) => ({ ...issue, id }));
+  s.board.activeInsights?.push(...waiting);
+  s.board.waiting = waiting;
+  for (const item of waiting) s.board.etags?.set(item.id, "e");
+  s.google.assess = async (_r, _b, id) => {
+    s.events.push(id);
+    if (id === "lost") throw Error("lost");
+    throw new Refused("Stitch 429", 429);
+  };
+  await s.loops.tick();
+  await s.loops.tick();
+  await s.boot().tick();
+  expect(s.events).toEqual(["lost", "refused"]);
+  s.db.run("UPDATE loop_effects SET created=0 WHERE kind='assess'");
+  await s.boot().tick();
+  expect(s.events).toEqual(["lost", "refused", "refused"]);
+});
+
 test("assessment requests, running generation, uncertain generation and cooldown are durable", async () => {
   const s = fixture();
   s.board.tasks = [];
