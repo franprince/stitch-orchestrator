@@ -87,3 +87,7 @@ For the manual switch to the attested worker image, retain deployment reporting 
 47. Pass live membership and linked PR callbacks to the target selector. Bind the worker once on service startup and keep default dashboard construction compatible.
 
 48. Parse Claude's refusal at the trigger boundary and store the latest deadline in the existing SQLite provider cooldown table. Check admission before reserving Loop and batch work. Preserve review time while waiting on a refusal. Show subscription waits in Loops and test reset parsing, restarts, independent work, PC claims and revalidation.
+
+## Stitch integration hardening
+
+49. Use shared `loop_backoff` helpers in `src/stitch.ts` with response-time `Retry-After` parsing (`clock()` after `await request(...)`), `fields` projection, truncation safety, and `repoAliases`. Gate imported workspace policy writes in `src/policy.ts` (`syncPolicies`) and `src/service.ts` on verified `develop` writability after checking already-sent policy rows. Persist `retry_at` in `loop_effect_retries` (keeping `loop_effects` at 8 columns for compatibility) and `loop_dismissals`, halt `Loops.run()`/`Loops.sync()` while `loop_backoff` is active, and display terminal `refused` receipts consistently in `LoopCycle` and `LoopReview`. Persist Loop approvals in `loop_approvals` via `LoopCycle.advance()` and cover the real handoff path, read-only policy guards, polling halt, `Retry-After`, persistent dismissals, response-time anchoring, and dashboard help.

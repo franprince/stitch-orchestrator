@@ -144,3 +144,7 @@ See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how t
 ## Claude subscription limits
 
 48. When Claude reports the five-hour limit to the worker, defer new routine triggers across projects until reset, including after restart. Respect Retry-After and use a bounded wait when the reset is missing. Keep ordinary trigger limits scoped to the affected routine. Continue checking accepted work, preserve uncertain receipts and allow existing eligible PC handoffs. A desktop notification alone is invisible to the worker.
+
+## Stitch integration hardening
+
+49. Coordinate Stitch HTTP 429 cooldowns across `Loops`, `LoopEffects`, `sweepFeedback`, and policy sync using `loop_backoff`, anchored to response arrival time and honoring `Retry-After` (default 5m, cap 1h). Stop polling and skip queued Stitch reads/writes during an active cooldown. Persist dismissal retry deadlines (`loop_dismissals.retry_at`) across restarts while keeping unrelated healthy suggestions progressing. Mark permanent 4xx write refusals as terminal `refused` receipts without retrying and surface `"Stitch rechazó la solicitud."` across `LoopCycle` and `LoopReview`. Never post policies to read-only imported workspaces. Bound assessment title fetches, cache ETags for conditional GETs, classify contract errors, persist `loop_approvals` for 15 minutes across restarts, and support explicit `STITCH_AUTH_MODE`.

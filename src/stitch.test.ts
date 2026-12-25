@@ -757,3 +757,36 @@ test("stitchHeaders honors explicit authMode, STITCH_AUTH_MODE, and json:false",
     else process.env.STITCH_AUTH_MODE = prev;
   }
 });
+
+test("sweepFeedback anchors 429 cooldowns to response arrival time rather than scan start", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("slow-429", 99, [99]));
+  let responseAt = 0;
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      responseAt = Date.now();
+      return new Response("limited", { status: 429, headers: { "Retry-After": "1" } });
+    }
+    return Response.json({
+      tasks: [
+        {
+          name: "task-99",
+          artifacts: [
+            { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/99" } },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws", "tok", { request });
+  const row = db
+    .query<{ state: string; next_retry: number }, [string]>(
+      "SELECT state, next_retry FROM feedback WHERE id=?",
+    )
+    .get("slow-429")!;
+  expect(row.state).toBe("retry");
+  expect(row.next_retry).toBeGreaterThanOrEqual(responseAt + 990);
+  expect(stitchBackoffUntil(db, responseAt)).toBeGreaterThanOrEqual(responseAt + 990);
+});

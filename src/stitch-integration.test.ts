@@ -1,19 +1,25 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import type { API } from "./github";
 import {
   ASSESSMENT_TITLE_CONCURRENCY,
   type Board,
+  type LoopAPI,
+  type LoopTask,
   MAX_ASSESSMENT_TITLES,
   Refused,
   StitchContractError,
   StitchLoops,
 } from "./loop-api";
 import { LoopApps } from "./loop-apps";
+import { LoopDecisions } from "./loop-automation";
 import { type CycleConfig, LoopCycle } from "./loop-cycle";
 import { fingerprint, LoopEffects } from "./loop-effects";
+import { LoopRegressions } from "./loop-regression";
+import { LoopReview } from "./loop-review";
 import { Loops } from "./loops";
-import { notifyPolicy } from "./policy";
-import { stitchBackoffUntil } from "./stitch";
+import { notifyPolicy, syncPolicies } from "./policy";
+import { recordStitchBackoff, stitchBackoffUntil } from "./stitch";
 
 function makeLoopsDb() {
   return new Database(":memory:");
@@ -424,52 +430,359 @@ test("LoopCycle surfaces refused assess and generate receipts as errors without 
   expect(board.goals[1].progressTone).toBe("error");
 });
 
-test("loop_approvals persists across LoopCycle restart and rejects stale base, task, or expired TTL", () => {
-  const db = makeLoopsDb();
-  const google = makeGoogleMock();
-  const first = makeCycle(db, google);
+function makeApprovalHandoffFixture() {
+  const repo = "sample-app";
+  const base = "b".repeat(40);
+  const head = "a".repeat(40);
+  const pr = {
+    number: 8,
+    state: "open",
+    draft: false,
+    merged: false,
+    labels: [],
+    changed_files: 2,
+    additions: 2,
+    deletions: 1,
+    head: { sha: head, ref: "stitch/test", repo: { full_name: "franprince/" + repo } },
+    base: { sha: base, ref: "develop" },
+    mergeable: true,
+    mergeable_state: "clean",
+  };
+  const files = [
+    {
+      filename: "src/calc.ts",
+      status: "modified",
+      additions: 1,
+      deletions: 1,
+      patch: "@@ -1 +1 @@\n-return x;\n+return x+1;",
+    },
+    {
+      filename: "src/calc.test.ts",
+      status: "added",
+      additions: 1,
+      deletions: 0,
+      patch: '@@ -0,0 +1 @@\n+test("zero", () => expect(calc(0)).toBe(1));',
+    },
+  ];
+  const client: API = async (path) => {
+    if (path === "pulls/8") return pr;
+    if (path === "branches/develop") return { commit: pr.base };
+    if (path === "pulls/8/files?per_page=100") return files;
+    if (path.startsWith("compare/"))
+      return { base_commit: pr.base, merge_base_commit: pr.base, files };
+    if (path.includes("check-runs?")) return { check_runs: [], total_count: 0 };
+    if (path.startsWith("actions/workflows?")) return { workflows: [], total_count: 0 };
+    if (path.startsWith("actions/runs?")) return { workflow_runs: [], total_count: 0 };
+    return [];
+  };
+  const request = (async () =>
+    Response.json({
+      status: "completed",
+      model: "gpt-6.3-astra",
+      output: [
+        {
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ verdict: "approve", path: "", reason: "OK" }),
+            },
+          ],
+        },
+      ],
+    })) as unknown as typeof fetch;
+  const task: LoopTask = {
+    id: "t-1",
+    title: "PR task",
+    assessment: "a-1",
+    state: "COMPLETED",
+    goals: ["g-1"],
+    insights: ["i-1"],
+    updated: 100,
+    pr: 8,
+  };
   const board: Board = {
     workspace: "ws-1",
-    goals: [],
+    goals: [{ id: "g-1", title: "Goal 1", health: 2 }],
     solutions: [],
+    activeInsights: [{ id: "i-1", title: "Bug", goals: ["g-1"], updated: 1 }],
     etags: new Map([["i-1", "e-1"]]),
-    tasks: [
-      {
-        id: "t-1",
-        title: "PR task",
-        assessment: "a-1",
-        state: "COMPLETED",
-        goals: ["g-1"],
-        insights: ["i-1"],
-        updated: 100,
-        pr: 42,
-      },
-    ],
+    tasks: [task],
   };
-  const taskHash = fingerprint(board.workspace, "t-1", "a-1", 100, "COMPLETED", 42, [
-    ["i-1", "e-1"],
-  ]);
-  const now = Date.now();
-  db.run("INSERT OR REPLACE INTO loop_approvals(key,base,task,at) VALUES(?,?,?,?)", [
-    "nihongo-renshuu/42/sha-1",
-    "base-a",
-    taskHash,
-    now,
-  ]);
-  expect(first.admitted(board, "nihongo-renshuu", 42, "sha-1", "base-a")).toBe(true);
+  const row = {
+    repo,
+    num: 8,
+    title: task.title,
+    state: "OPEN",
+    base: "develop",
+    sha: head,
+    scope: { status: "ok" as const },
+    updated: "2026-12-12",
+  };
+  const google = makeGoogleMock({
+    insight: async () => ({ state: "ACTIVE", etag: "e-1" }),
+    readTask: async () => structuredClone(task),
+  });
+  return { repo, base, head, pr, client, request, task, board, row, google };
+}
 
-  const restarted = makeCycle(db, google);
-  expect(restarted.admitted(board, "nihongo-renshuu", 42, "sha-1", "base-a")).toBe(true);
-  expect(restarted.admitted(board, "nihongo-renshuu", 42, "sha-1", "base-b")).toBe(false);
+test("loop_approvals is persisted by LoopCycle.advance handoff, survives restart, and rejects stale base, task, or expired TTL", async () => {
+  const db = makeLoopsDb();
+  const f = makeApprovalHandoffFixture();
+  const config: CycleConfig = {
+    batches: [f.repo],
+    env: { OPENAI_API_KEY: "test" },
+    client: () => f.client,
+    request: f.request,
+    google: f.google,
+  };
+  const first = new LoopCycle(db, config);
+  await first.advance({
+    claimReview: () => true,
+    repo: f.repo,
+    board: f.board,
+    tasks: [f.task],
+    rows: [f.row],
+    history: [],
+    current: () => true,
+  });
+
+  const saved = db
+    .query<{ base: string; task: string; at: number }, [string]>(
+      "SELECT base, task, at FROM loop_approvals WHERE key=?",
+    )
+    .get(`${f.repo}/8/${f.head}`);
+  expect(saved?.base).toBe(f.base);
+
+  const restarted = new LoopCycle(db, config);
+  expect(restarted.admitted(f.board, f.repo, 8, f.head, f.base)).toBe(true);
+  expect(restarted.admitted(f.board, f.repo, 8, f.head, "c".repeat(40))).toBe(false);
 
   const changedBoard: Board = {
-    ...board,
-    tasks: [{ ...board.tasks[0], updated: 200 }],
+    ...f.board,
+    tasks: [{ ...f.task, updated: 200 }],
   };
-  expect(restarted.admitted(changedBoard, "nihongo-renshuu", 42, "sha-1", "base-a")).toBe(false);
+  expect(restarted.admitted(changedBoard, f.repo, 8, f.head, f.base)).toBe(false);
 
-  db.run("UPDATE loop_approvals SET at=? WHERE key=?", [now - 900_001, "nihongo-renshuu/42/sha-1"]);
-  expect(restarted.admitted(board, "nihongo-renshuu", 42, "sha-1", "base-a")).toBe(false);
+  db.run("UPDATE loop_approvals SET at=? WHERE key=?", [
+    Date.now() - 900_001,
+    `${f.repo}/8/${f.head}`,
+  ]);
+  expect(restarted.admitted(f.board, f.repo, 8, f.head, f.base)).toBe(false);
+});
+
+test("syncPolicies skips read-only imported workspaces and already-sent policies without posting", async () => {
+  const db = makeLoopsDb();
+  db.run(
+    "CREATE TABLE policies(repo TEXT,workspace TEXT,version INTEGER,state TEXT,PRIMARY KEY(repo,workspace,version))",
+  );
+  db.run("INSERT INTO policies VALUES('sent-app','ws-sent',3,'sent')");
+  const configuredMap: Record<string, string> = {
+    "configured-app": "ws-configured",
+    "sent-app": "ws-sent",
+  };
+  const importedMap: Record<string, string> = {
+    "writable-import": "ws-writable",
+    "readonly-main": "ws-main",
+    "readonly-empty": "ws-empty",
+  };
+  const branches: Record<string, string> = {
+    "writable-import": "develop",
+    "readonly-main": "main",
+    "readonly-empty": "",
+  };
+  const posted: string[] = [];
+  const verified: string[] = [];
+  const request = (async (url: string) => {
+    posted.push(new URL(url).pathname);
+    return Response.json({});
+  }) as unknown as typeof fetch;
+
+  await syncPolicies({
+    db,
+    repos: ["sent-app", "configured-app", "writable-import", "readonly-main", "readonly-empty"],
+    configuredWorkspace: (repo) => configuredMap[repo] ?? "",
+    importedWorkspace: (repo) => importedMap[repo] ?? "",
+    verifyImportedWritable: async (repo) => {
+      verified.push(repo);
+      return branches[repo] === "develop";
+    },
+    token: "AQ.key",
+    stopped: () => false,
+    request,
+    now: 5_000_000,
+  });
+
+  expect(verified).toEqual(["writable-import", "readonly-main", "readonly-empty"]);
+  expect(posted).toEqual([
+    "/v2alpha/workspaces/ws-configured/contexts",
+    "/v2alpha/workspaces/ws-writable/contexts",
+  ]);
+});
+
+test("Loops.tick skips polling all repositories while shared loop_backoff is active", async () => {
+  const db = makeLoopsDb();
+  recordStitchBackoff(db, Date.now(), 3_600_000);
+  let reads = 0;
+  const api: LoopAPI = {
+    read: async () => {
+      reads++;
+      return { workspace: "ws", goals: [], solutions: [], tasks: [] };
+    },
+    check: async () => true,
+    start: async () => {
+      throw Error("unexpected start");
+    },
+  };
+  const loops = new Loops(db, ["app-1", "app-2", "app-3", "app-4"], api, () => false);
+  await loops.tick();
+  expect(reads).toBe(0);
+});
+
+test("LoopEffects.once honors Retry-After on 429, records loop_backoff, and prevents premature retry", async () => {
+  const db = makeLoopsDb();
+  const effects = new LoopEffects(db);
+  let calls = 0;
+  const before = Date.now();
+  const first = await effects.once("nihongo-renshuu", "assess", "s-ra", "rev", async () => {
+    calls++;
+    throw new Refused("Stitch 429", 429, 1_800_000);
+  });
+  expect(first.state).toBe("retry");
+  expect(first.retry_at).toBeGreaterThanOrEqual(before + 1_800_000);
+  expect(stitchBackoffUntil(db, before)).toBeGreaterThanOrEqual(before + 1_800_000);
+
+  db.run("UPDATE loop_effects SET created=? WHERE kind='assess' AND subject='s-ra'", [
+    before - 10 * 60_000,
+  ]);
+  const second = await effects.once("nihongo-renshuu", "assess", "s-ra", "rev", async () => {
+    calls++;
+  });
+  expect(second.state).toBe("retry");
+  expect(calls).toBe(1);
+});
+
+test("LoopDecisions persists dismissal 429 retry_at across restart and hides RETRY from allDismissals", () => {
+  const db = makeLoopsDb();
+  const now = 10_000_000;
+  const decisions = new LoopDecisions(db, { repos: ["app-1"] });
+  expect(decisions.claimDismissal("app-1", "ws-1", "i-1", "dup", "Title", ["g-1"])).toBe(true);
+  decisions.finishDismissal("ws-1", "i-1", "RETRY", now + 600_000);
+  expect(decisions.allDismissals().size).toBe(0);
+
+  const restarted = new LoopDecisions(db, { repos: ["app-1"] });
+  expect(restarted.dismissalRetryAt("ws-1", "i-1")).toBe(now + 600_000);
+  expect(
+    restarted.plan(
+      "app-1",
+      { workspace: "ws-1", goals: [], solutions: [], tasks: [] },
+      [],
+      [
+        {
+          id: "s-1",
+          key: "k-1",
+          title: "Title",
+          summary: "",
+          problem: "Title",
+          goals: ["g-1"],
+          insights: ["i-1"],
+          updated: 1,
+          advice: { verdict: "reject", reason: "dup" },
+        },
+      ],
+      now + 60_000,
+    ),
+  ).toMatchObject({
+    action: "wait",
+    retryable: true,
+    reason: "Stitch limitó los pedidos. Se volverá a verificar el descarte.",
+  });
+
+  restarted.clearDismissalRetries("app-1");
+  expect(restarted.dismissalRetryAt("ws-1", "i-1")).toBe(0);
+});
+
+test("LoopReview surfaces terminal refused receipts for fix, repair-followup, and ci-completion", async () => {
+  const f = makeApprovalHandoffFixture();
+  const subject = `${f.board.workspace}/${f.task.id}`;
+  const requestKey = fingerprint(8, f.head);
+  const cases: Array<{ kind: string; revision: string; taskState: string; expected: string }> = [
+    {
+      kind: "fix",
+      revision: requestKey,
+      taskState: "COMPLETED",
+      expected: "Stitch rechazó la solicitud.",
+    },
+    {
+      kind: "ci-completion",
+      revision: requestKey,
+      taskState: "FAILED",
+      expected: "Stitch rechazó la solicitud.",
+    },
+  ];
+  for (const tc of cases) {
+    const db = makeLoopsDb();
+    new LoopRegressions(db);
+    const effects = new LoopEffects(db);
+    await effects.once(f.repo, tc.kind, subject, tc.revision, async () => {
+      throw new Refused("Stitch 400", 400);
+    });
+    const review = new LoopReview(db, effects, {
+      batches: [f.repo],
+      env: { OPENAI_API_KEY: "test" },
+      client: () => f.client,
+      request: f.request,
+    });
+    const result = await review.inspect(
+      f.repo,
+      f.board,
+      { ...f.task, state: tc.taskState },
+      f.row,
+      false,
+      () => true,
+      async () => true,
+      {},
+    );
+    expect(result.note).toBe(tc.expected);
+  }
+
+  const clarifyDb = makeLoopsDb();
+  new LoopRegressions(clarifyDb);
+  const clarifyEffects = new LoopEffects(clarifyDb);
+  const fixId = fingerprint(f.repo, "fix", subject, requestKey);
+  clarifyDb.run("INSERT INTO loop_effects VALUES(?,?,?,?,?,1,'sent','message')", [
+    fixId,
+    f.repo,
+    "fix",
+    subject,
+    Date.now() - 20 * 60_000,
+  ]);
+  await clarifyEffects.once(f.repo, "repair-followup", subject, "once", async () => {
+    throw new Refused("Stitch 400", 400);
+  });
+  const clarifyReview = new LoopReview(clarifyDb, clarifyEffects, {
+    batches: [f.repo],
+    env: {
+      OPENAI_API_KEY: "test",
+      SAMPLE_APP_LOOP_REVIEW_ROUTINE_ID: "routine-1",
+      SAMPLE_APP_LOOP_REVIEW_ROUTINE_TOKEN: "token-1",
+    },
+    client: () => f.client,
+    request: f.request,
+  });
+  const clarifyResult = await clarifyReview.inspect(
+    f.repo,
+    f.board,
+    { ...f.task, state: "COMPLETED", updated: Date.now() - 16 * 60_000, outcome: "Done" },
+    { ...f.row, scope: { status: "sensitive" as const } },
+    false,
+    () => true,
+    async () => true,
+    {},
+  );
+  expect(clarifyResult.note).toBe("Stitch rechazó la solicitud.");
 });
 
 test("LoopApps.workspaceFor prefers configured workspace over imported workspace", () => {

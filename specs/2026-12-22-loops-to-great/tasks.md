@@ -96,3 +96,5 @@ Local verification for 45–46 passed on Bun 1.4.5 with a frozen install, Biome,
 - [x] 48. Verify shared subscription waits, per-trigger backoff, safe recovery and dashboard guidance. Run repository checks.
 
 Local verification for 48 passed with Bun 1.4.5, frozen install, Biome, typecheck, 1,070 Bun tests and 55 PC CI tests. A temporary copy including PR #274 at 5b80b7e also passed typecheck and 321 focused tests. The provider responses were simulated. No live trigger or deployment was performed.
+
+- [ ] 49. Verify Stitch integration hardening fixes (read-only policy guard, polling halt on shared cooldown, `Retry-After` persistence in `loop_effect_retries` and `loop_dismissals`, response-time cooldown anchors, terminal `refused` messages across `LoopCycle` and `LoopReview`, real `LoopCycle.advance()` approval persistence, specs, and dashboard help). Run repository checks.
