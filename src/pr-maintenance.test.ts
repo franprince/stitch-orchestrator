@@ -373,3 +373,42 @@ test("newer sources require verified ancestry and delivery of the new revision",
   comparison.status = "ahead";
   expect(await maintainPulls(worker, repo)).toEqual([3]);
 });
+
+test("modified integration PR preserves originating batch link without inflating open or unassigned counts", async () => {
+  const s = setup();
+  s.sources[0].state = "open";
+  s.integration.head.sha = "e".repeat(40);
+  await s.run();
+  const worker = s.boot();
+  const panel = new Dashboard(
+    worker,
+    new Releases(s.q.db),
+    [repo],
+    [],
+    new GitHubLogin({ client: "", key: "", owner: "" }),
+    [repo],
+  );
+  const detail = panel.prDetail(repo, 3);
+  expect(detail?.pr).toMatchObject({
+    integration: true,
+    modified: true,
+    originBatchId: id,
+    processing: { status: "manual" },
+  });
+  expect(detail?.pr.batchId).toBeUndefined();
+  expect(detail?.batch?.id).toBe(id);
+
+  const snap = panel.snapshot("test");
+  expect(snap.summary[repo]).toMatchObject({
+    open: 0,
+    unassigned: 0,
+    integrations: 1,
+  });
+  expect(snap.charts[repo].open.total).toBe(0);
+  expect(panel.listPRs(new URLSearchParams("loose=1")).items).toEqual([]);
+  expect(panel.listPRs(new URLSearchParams("state=open")).items).toEqual([]);
+  expect(panel.listPRs(new URLSearchParams("category=open")).items).toEqual([]);
+  const integrationList = panel.listPRs(new URLSearchParams("state=integration"));
+  expect(integrationList.items.map((r) => r.num)).toEqual([3]);
+  expect(integrationList.batches[id]?.id).toBe(id);
+});

@@ -91,3 +91,10 @@ Fran authorized Codex overflow for PR reviews, preserving subscriptions, avoidin
 26. Offer a full PR review or PR scope check to Codex only on a confirmed Claude trigger rate limit or exhausted hourly allowance. Keep Claude primary. Never infer exhaustion from ordinary concurrency, permissions, a timeout, a missing result or a negative decision. Selection, integration batches and independent GitHub opinions retain their own rules.
 27. Use one durable reservation per exact review across providers. Only one worker may claim it. An unclaimed offer can return to Claude. A claimed review with unknown outcome cannot be sent again. Reuse a confirmed decision and revalidate all current evidence, CI and permissions before any effect.
 28. Run a restricted, subscription-only reviewer over the existing private transport. Validate the current PR and digest before handing over the patch. Reject unsafe or mismatched answers. Expose fallback status and verify the production worker and the local service without duplicating a live review.
+
+## Repeat reviews and timeouts
+
+29. When only `develop` advances, refresh at most one approval per project per poll. Wait for the current batch and give the first pending review up to five minutes before starting another for that base. Changes to code, requirements or findings still allow parallel review. Revalidate both commits before merging.
+30. After an inconclusive retry, wait for new evidence. A timeout alone cannot justify a repair request. Preserve operator pauses, uncertain closes and active integrations. Keep a failed CI attempt queued until its replacement is reserved atomically.
+
+See the [dashboard overview](../2026-12-24-dashboard-overview/spec.md) for how the panel reports this work.

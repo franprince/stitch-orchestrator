@@ -54,6 +54,30 @@ type DisplayTask = LoopTask & {
   prStatus?: LoopPRStatus;
 };
 type Snapshot = { board: Board; at: number; error?: string };
+
+// The overview needs counts, never the workspace, task text or advisor inventory.
+function loopProgress({ board, at, error }: Snapshot, active: number, pending: number) {
+  let optimal = 0;
+  let blocked = 0;
+  let errors = 0;
+  for (const goal of board.goals) {
+    if (goal.blocked || goal.progressTone === "blocked") blocked++;
+    else if (goal.progressTone === "error") errors++;
+    else if (goal.health === 3) optimal++;
+  }
+  return {
+    at,
+    failed: Boolean(error),
+    readOnly: Boolean(board.readOnly),
+    goals: board.goals.length,
+    optimal,
+    blocked,
+    errors,
+    active,
+    pending,
+  };
+}
+
 type Order = {
   repo: string;
   workspace: string;
@@ -194,22 +218,28 @@ export class Loops {
     }
     let active = this.unseen();
     let pending = 0;
+    const projects: Record<string, ReturnType<typeof loopProgress>> = {};
     for (const repo of this.repos) {
-      const board = this.boards.get(repo)?.board;
-      if (!board) continue;
+      const snapshot = this.boards.get(repo);
+      if (!snapshot) continue;
+      const { board } = snapshot;
+      let projectActive = 0;
+      let projectPending = 0;
       const assessments = new Set<string>();
       for (const t of board.tasks) {
         if (t.assessment) assessments.add(t.assessment);
-        if (busy(t)) active++;
-        else if (t.state === "PENDING") pending++;
+        if (busy(t)) projectActive++;
+        else if (t.state === "PENDING") projectPending++;
       }
       const orders = grouped.get(repo + "\0" + board.workspace);
-      if (!orders) continue;
-      for (const o of orders) {
-        if (o.state === "PENDING") pending++;
-        else if (o.state === "UNKNOWN") active++;
-        else if (o.state === "ACCEPTED" && !assessments.has(o.assessment)) active++;
+      for (const o of orders ?? []) {
+        if (o.state === "PENDING") projectPending++;
+        else if (o.state === "UNKNOWN") projectActive++;
+        else if (o.state === "ACCEPTED" && !assessments.has(o.assessment)) projectActive++;
       }
+      active += projectActive;
+      pending += projectPending;
+      projects[repo] = loopProgress(snapshot, projectActive, projectPending);
     }
     return {
       limit: settings.limit,
@@ -219,6 +249,7 @@ export class Loops {
       stitchRetryAt: this.retryAt(now),
       active,
       pending,
+      projects,
     };
   }
 

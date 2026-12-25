@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { maxAutoMergeLines } from "./batch-limits";
 import { inspectSource, writablePR } from "./candidate";
+import { dependencyCI } from "./dependency-ci";
 import { sensitivePatch } from "./eligibility";
 import { type API, githubRetryAt, loopPullAPI } from "./github";
 import { githubFeedback } from "./github-review";
@@ -11,9 +12,10 @@ import { fingerprint, type LoopEffects } from "./loop-effects";
 import { loopModelAvailable, loopOpinion, preferFable } from "./loop-model";
 import { type Regression, regressionReview } from "./loop-regression";
 import { routineReview, usesReviewRoutine } from "./loop-routine";
-import { loopFallback } from "./managed-ci";
+import { loopFallback, trustedCI } from "./managed-ci";
 import type { Row } from "./metrics";
 import { decision, prepareReview } from "./primary-review";
+import { builtins, fullName } from "./queue";
 import { inspectionOnly } from "./review-model";
 import { fromGitHub, oid } from "./review-patch";
 
@@ -117,6 +119,17 @@ export class LoopReview {
     if (result.state === "sent" && result.result) return JSON.parse(result.result) as Verdict;
   }
 
+  private approvedBeforeRequest(repo: string, num: number, sha: string, created: number) {
+    const last = this.db
+      .query<{ result: string }, [string, string, number]>(
+        "SELECT result FROM loop_effects WHERE repo=? AND kind='routine-review' AND subject=? AND created<=? AND state='sent' ORDER BY created DESC,rowid DESC LIMIT 1",
+      )
+      .get(repo, repo + "/" + num, created);
+    if (!last?.result) return false;
+    const review = JSON.parse(last.result);
+    return review.pr === num && review.sha === sha && review.vote?.verdict === "approve";
+  }
+
   async inspect(
     repo: string,
     board: Board,
@@ -198,7 +211,21 @@ export class LoopReview {
     )
       return hold("Esperando un PR verificable a develop.");
     const requested = this.effects.receipt(repo, "fix", subject, fingerprint(num, sha));
-    if (!inactive && requested && requested.state !== "retry")
+    // Stitch can finish a blocked task on the same head after reporting
+    // a billing refusal. Revisit an approval, never a repair or lost send.
+    const revisit =
+      !inactive &&
+      requested?.state === "sent" &&
+      routine &&
+      repo !== ownRepo &&
+      !this.config.batches.includes(repo) &&
+      t.state === "COMPLETED" &&
+      t.updated > requested.created &&
+      !this.db
+        .query("SELECT 1 FROM loop_regressions WHERE subject=? AND sha=?")
+        .get(fingerprint(repo, board.workspace, t.id, t.assessment, t.pr), sha) &&
+      this.approvedBeforeRequest(repo, num, sha, requested.created);
+    if (!inactive && requested && requested.state !== "retry" && !revisit)
       return hold(
         requested.state === "sent"
           ? "Corrección solicitada. Esperando otro commit."
@@ -383,6 +410,14 @@ export class LoopReview {
       if (valid(p) && current() && latest.verdict === feedback.verdict) return p;
     };
     const key = board.workspace + "/pr/" + num;
+    if (
+      revisit &&
+      (vote.verdict !== "approve" ||
+        blocked ||
+        repairOnly ||
+        (priorRegression && !regression?.checks.length))
+    )
+      return hold("Corrección solicitada. Esperando otro commit.");
     if (vote.verdict === "wait" || vote.verdict === "complete") return hold(vote.reason);
     if (
       retryBase !== undefined &&
@@ -475,16 +510,66 @@ export class LoopReview {
     if (row.reviewDecision === "REVIEW_REQUIRED" || feedback.verdict === "uncertain")
       return hold("Esperando una revisión obligatoria.");
     if (!(await check())) return stale();
-    const ci = await loopCI(
-      api,
-      repo,
-      num,
-      sha,
-      base,
-      item.branch!,
-      loopFallback(this.db, repo, num, item.branch!, sha, base),
-    ).catch(() => "blocked");
+    const fallback = loopFallback(this.db, repo, num, item.branch!, sha, base);
+    // A labeled retry on a stale PR can still target the old merge ref.
+    // Synchronize only a previously refused, managed same-repo head after
+    // approval on the live base. The new head starts review and CI afresh.
+    if (
+      target !== base &&
+      routine &&
+      !Object.hasOwn(builtins, repo) &&
+      item.branch!.startsWith("stitch/")
+    ) {
+      let previous = loopFallback(this.db, repo, num, item.branch!, sha, target).previous;
+      // A repair can arrive after develop advances but still run on the stale
+      // PR base. Inspect that exact pair only to qualify a branch update.
+      // Never enqueue the old base or transfer its CI result to the live tip.
+      if (!previous && pull.head.repo?.private === true && pull.base.repo?.private === true) {
+        const prior = await dependencyCI(api, {
+          repo,
+          pr: num,
+          head: sha,
+          branch: item.branch!,
+          base: target,
+        });
+        if (prior.state === "waiting") previous = prior.pc;
+      }
+      if (previous && !previous.custom) {
+        if (!(await trustedCI(api, base, sha))) return hold("Falta verificar el workflow de CI.");
+        const latest = await check();
+        if (
+          latest?.mergeable !== true ||
+          latest.requested_reviewers?.length !== 0 ||
+          latest.requested_teams?.length !== 0 ||
+          latest.base.repo?.full_name !== fullName(repo) ||
+          latest.base.repo.private !== true ||
+          latest.head.repo?.private !== true ||
+          !current()
+        )
+          return stale();
+        const refresh = await this.effects.once(
+          repo,
+          "loop-update-branch",
+          key,
+          revision,
+          async () => {
+            await api(path + "/update-branch", "PUT", { expected_head_sha: sha });
+            return sha;
+          },
+        );
+        return hold(
+          refresh.state === "sent"
+            ? "Actualizando la rama con develop. Se requiere nueva revisión y CI."
+            : "Actualización de la rama sin confirmar.",
+        );
+      }
+    }
+    const ci = await loopCI(api, repo, num, sha, base, item.branch!, fallback).catch(
+      () => "blocked",
+    );
     if (ci === "blocked") return hold("CI pendiente, omitido o sin verificar.");
+    if (revisit && (ci !== "passed" || !fallback.previous || fallback.previous.custom))
+      return hold("Esperando confirmación del respaldo de CI.");
     if (ci === "failed") {
       const note =
         "Corregí el fallo de las pruebas de CI de este commit. Conservá las pruebas y los controles existentes.";

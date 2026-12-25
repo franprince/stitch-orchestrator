@@ -2150,7 +2150,11 @@ test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches sna
   const boards: Record<string, Board> = {
     [repo]: {
       workspace: "w1",
-      goals: [{ id: "g1", title: "Goal 1" }],
+      goals: [
+        { id: "g1", title: "Goal 1", health: 3 },
+        { id: "g2", title: "Goal 2", health: 3, blocked: true },
+        { id: "g3", title: "Goal 3", health: 3, progressTone: "error" },
+      ],
       solutions: [],
       tasks: [
         task("active-board", "ACTIVE"),
@@ -2243,6 +2247,30 @@ test("Loops.capacity() uses idx_loop_orders_state_repo_workspace and matches sna
     stitchRetryAt: 0,
     active: full.active,
     pending: expectedPending,
+    projects: {
+      [repo]: {
+        at: full.projects[0].at,
+        failed: false,
+        readOnly: false,
+        goals: 3,
+        optimal: 1,
+        blocked: 1,
+        errors: 1,
+        active: 3,
+        pending: 3,
+      },
+      "spoty-stats": {
+        at: full.projects[2].at,
+        failed: true,
+        readOnly: false,
+        goals: 1,
+        optimal: 0,
+        blocked: 0,
+        errors: 0,
+        active: 1,
+        pending: 1,
+      },
+    },
   });
   expect(cap.active).toBe(4); // active-board + unmatched-accepted + unknown-order + err-active
   expect(cap.pending).toBe(4); // pending-board + pending-order-1 + pending-order-2 + err-pending

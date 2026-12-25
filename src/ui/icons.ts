@@ -8,6 +8,10 @@ const paths = {
   warning: "M12 3 1.8 21h20.4L12 3Zm0 6v5m0 3h.01",
   dashboard: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
   stitch: "M2 7h4c6 0 6 10 12 10h4M2 17h4c6 0 6-10 12-10h4",
+  codex:
+    "M10.6 2a5.1 5.1 0 0 1 3.7 1.55A5.1 5.1 0 0 1 20.45 9.7a5.1 5.1 0 0 1-2.25 8.5 5.1 5.1 0 0 1-8.5 2.25 5.1 5.1 0 0 1-6.15-6.15 5.1 5.1 0 0 1 2.25-8.5A5.1 5.1 0 0 1 10.6 2ZM8 9l2 3-2 3m5 0h3.4",
+  claude:
+    "M12 12 1.5 9.6M12 12 3.4 4.7M12 12 8.7 1.8M12 12 14.2 1.2M12 12 19.6 4M12 12 22.8 9M12 12 22 14M12 12 20.6 19.4M12 12 15.4 22.4M12 12 10 22.8M12 12 5 20.3M12 12 1.3 15.2",
   workflow: "M3 3h5v5H3zm0 13h5v5H3zm13-7h5v6h-5zM8 5h1c5 0 1 7 7 7M8 19h1c5 0 1-7 7-7",
   info: "M22 12a10 10 0 1 0-20 0 10 10 0 1 0 20 0ZM12 11v5m0-9h.01",
   pause: "M9 6v12m6-12v12",
@@ -42,6 +46,14 @@ export const symbols = `<svg aria-hidden="true" width="0" height="0" style="posi
   ${Object.entries(paths)
     .map(([id, d]) => `<symbol id="i-${id}" viewBox="0 0 24 24"><path d="${d}"/></symbol>`)
     .join("")}
+  <symbol id="i-openai" viewBox="0 0 24 24" stroke-width="1.7">
+    ${[0, 60, 120, 180, 240, 300]
+      .map(
+        (angle) =>
+          `<path transform="rotate(${angle} 12 12)" d="M9.23 13.6V7.2l5.2-3a5.55 5.55 0 0 1 7.8 7.3"/>`,
+      )
+      .join("")}
+  </symbol>
   ${Object.entries(projects)
     .map(
       ([id, art]) =>

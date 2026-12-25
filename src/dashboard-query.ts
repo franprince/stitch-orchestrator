@@ -26,6 +26,7 @@ type ReviewAction = {
 };
 export type ClassifiedRow = ReturnType<typeof classify>[number] & {
   integration?: boolean;
+  originBatchId?: string;
   loopPR?: boolean;
   loopBlock?: string;
   loopRetryAt?: number;
@@ -62,6 +63,8 @@ export type BatchSummary = Omit<BaseBatchSummary, "items"> & {
 };
 type SummaryCounts = {
   open: number;
+  actionable: number;
+  integrations: number;
   unassigned: number;
   integrated: number;
   onHold: number;
@@ -118,7 +121,7 @@ function isExcludedDiscardedClosedPR(
 
 function matchesCategory(r: ClassifiedRow, category: string): boolean {
   if (!category) return true;
-  if (category === "open") return openPR(r);
+  if (category === "open") return openPR(r) && !r.integration;
   if (category === "reviewed") return Boolean(r.reviewed);
   if (category === "modified") return Boolean(r.modified);
   if (category === "rejected") return Boolean(r.rejected);
@@ -232,6 +235,8 @@ export function computeSummary(
 ): Record<string, SummaryCounts> {
   const empty = (): SummaryCounts => ({
     open: 0,
+    actionable: 0,
+    integrations: 0,
     unassigned: 0,
     integrated: 0,
     onHold: 0,
@@ -244,8 +249,13 @@ export function computeSummary(
     const targets = [result[""], result[r.repo]].filter(Boolean);
     for (const bucket of targets) {
       if (openPR(r)) {
-        bucket.open++;
-        if (!r.batchId) bucket.unassigned++;
+        if (r.integration) {
+          bucket.integrations++;
+        } else {
+          bucket.open++;
+          if (canUnblock(r)) bucket.actionable++;
+          if (!r.batchId) bucket.unassigned++;
+        }
       }
       if (r.integrated) bucket.integrated++;
     }
@@ -489,13 +499,17 @@ export function queryPRs(
       if ((r.eligibility.status === "excluded" ? "excluded" : "waiting") !== eligibility)
         return false;
     }
-    if (loose && (!openPR(r) || r.batchId)) return false;
+    if (loose && (!openPR(r) || r.batchId || r.integration)) return false;
     const batch = r.batchId ? byBatch.get(r.batchId) : undefined;
     const item = batch ? batch.items.find((i) => i.pr === r.num && matchesRevision(i, r.sha)) : r;
     if (!matchesReview(batch, item, { model, verdict, level }, enabledRepos)) return false;
     if (!matchesCategory(r, category) || (base && r.base !== base)) return false;
-    if (state === "open" || state === "draft") {
-      if (!openPR(r) || Boolean(r.draft) !== (state === "draft")) return false;
+    if (state === "actionable") {
+      if (!canUnblock(r)) return false;
+    } else if (state === "integration") {
+      if (!openPR(r) || !r.integration) return false;
+    } else if (state === "open" || state === "draft") {
+      if (!openPR(r) || r.integration || Boolean(r.draft) !== (state === "draft")) return false;
     } else if (state && prStateCode(r) !== state) return false;
     if (review === "pending") {
       if (r.reviewed || r.rejected) return false;
@@ -515,7 +529,7 @@ export function queryPRs(
       r.repo,
       r.title || "",
       "#" + r.num,
-      r.batchId || "",
+      r.batchId || r.originBatchId || "",
       r.batch ? "#" + r.batch : "",
       r.processing?.reason || "",
     ]
@@ -571,9 +585,10 @@ export function queryPRs(
   const byPR = indexes?.byPR ?? indexRows(rows);
   const linkedBatches: Record<string, BatchSummary> = {};
   for (const r of items) {
-    if (r.batchId && !linkedBatches[r.batchId]) {
-      const b = byBatch.get(r.batchId);
-      if (b) linkedBatches[r.batchId] = enrichBatch(b, byPR);
+    const batchId = r.batchId || r.originBatchId;
+    if (batchId && !linkedBatches[batchId]) {
+      const b = byBatch.get(batchId);
+      if (b) linkedBatches[batchId] = enrichBatch(b, byPR);
     }
   }
 
@@ -662,10 +677,11 @@ export function prDetailData(
   if (!pr) return null;
 
   const byPR = indexes?.byPR ?? indexRows(rows);
-  const currentBatch = pr.batchId
+  const targetBatchId = pr.batchId || pr.originBatchId;
+  const currentBatch = targetBatchId
     ? indexes?.byBatch
-      ? indexes.byBatch.get(pr.batchId)
-      : batches.find((b) => b.id === pr.batchId)
+      ? indexes.byBatch.get(targetBatchId)
+      : batches.find((b) => b.id === targetBatchId)
     : undefined;
   const history: Array<{
     id: string;

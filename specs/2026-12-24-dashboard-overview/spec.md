@@ -1,0 +1,30 @@
+# Make the private dashboard explain current work
+
+Status — Done
+
+Fran requested the redesign and implementation, with ongoing documentation and spec maintenance through Chōwa.
+
+## Problem and scope
+
+The batch map mixes historical outcomes with work in progress. Review waits, open integration PRs, PC checks, Loop activity and deployments can require visits to several screens to interpret. An operator should be able to tell where work is progressing, where it is waiting and where an action is available.
+
+Use the authenticated dashboard data, including project selection, processing counts, worker limits, current work, Loop and release state. Keep the Spanish interface and existing controls. Do not change automation, permissions, approval requirements, deployment policies or public status.
+
+## Acceptance
+
+1. Show each selected project first on Resumen, including projects without batch processing. Cover Loops, open PRs, review and CI, and the latest release or direct deployment. Keep the detailed batch map and release history accessible below or through their existing links. Changing the map page or search must not change project totals.
+2. Label Bloqueados, Manuales and PRs with available bulk actions separately. A blocked PR can be waiting for automation. A conflict may have an action even when eligible. Never add these counts together. Link to corresponding filtered queues or details and preserve the relevant project. Keep bulk operations scoped to the actual filtered list.
+3. Explain automatic waits and manual decisions using current evidence. Identify integration PRs as read-only, show PC checks separately from occupied worker slots and distinguish retries from scheduled releases. Keep global limits explicitly labeled. Show a reason or a detail link when work stalls.
+4. Handle empty, stale, paused and unavailable data without implying success. Keep existing filters, URLs, dialogs, refresh, keyboard navigation and narrow screens usable.
+5. Exercise representative states with local fixtures and automated checks. Update the operator guide and keep related specs, tasks and index in sync. Make the maintenance convention discoverable to future contributors.
+
+## Spec refinement
+
+Status: completed
+
+Round 1 — Fran chose project activity first, separate counts and full workflow coverage. The overview uses the latest synchronized data. Live orchestration changes, new permissions and production rollout are outside this redesign. Fran confirmed this revision for implementation.
+
+## Post-merge visibility
+
+6. Show the current post-merge Actions checks for each project in Resumen, tied to the published branch and commit. Identify GitHub and PC from executed jobs. Keep verification runs separate from PR checks and deployment state. Show the original attempt when a PC retry succeeds, with links and job outcomes in the detail dialog.
+7. Missing runs, incomplete evidence, skipped jobs, pending work, failures and stale reads must be distinguishable. Keep reads scoped to the private dashboard, independent of browser refresh, without changing CI or release decisions.

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { previewCloud } from "../tools/review-cloud";
 import { Dashboard } from "./dashboard";
 import { ApprovedWorker } from "./fixtures/approved-worker";
-import type { API } from "./github";
+import { type API, GitHubError } from "./github";
 import { githubFeedback } from "./github-review";
 import { batchSummaries, classify, summarize } from "./metrics";
 import { GitHubLogin } from "./oauth";
@@ -35,7 +35,13 @@ function sandbox(items = [code]) {
     env[prefix + "ID"] = "trig_" + role + "test";
     env[prefix + "TOKEN"] = "private";
   }
-  const signals = { stale: false, failure: false, red: false, rejected: 0 };
+  const signals = {
+    ciError: undefined as Error | undefined,
+    stale: false,
+    failure: false,
+    red: false,
+    rejected: 0,
+  };
   const reviews: any[] = [],
     comments: any[] = [],
     issues: any[] = [],
@@ -50,6 +56,7 @@ function sandbox(items = [code]) {
     }
     if (p === "branches/develop")
       return { commit: { sha: signals.stale ? "7".repeat(40) : base_sha } };
+    if (p.startsWith("actions/runs?") && signals.ciError) throw signals.ciError;
     if (p.startsWith("actions/runs?"))
       return {
         workflow_runs: signals.red
@@ -1490,4 +1497,51 @@ test("a recovery tied to an earlier integration keeps its original review slot",
   await s.poll();
   expect(s.current().state).toBe("awaiting");
   expect(s.astra.requests).toHaveLength(1);
+});
+
+test("a temporary Actions outage preserves the confirmed review across restart", async () => {
+  for (const error of [
+    new GitHubError(503, "GET", "actions/runs"),
+    new GitHubError(429, "GET", "actions/runs"),
+    new DOMException("timeout", "TimeoutError"),
+  ]) {
+    const s = sandbox();
+    await s.start();
+    const { id, started, cloud } = s.current();
+    s.submit();
+    s.signals.ciError = error;
+    await s.poll();
+    expect(s.current()).toMatchObject({ id, started, cloud, state: "awaiting" });
+    expect(s.calls).toHaveLength(0);
+    s.signals.ciError = undefined;
+    await s.poll();
+    expect(s.posts).toHaveLength(1);
+    expect(s.calls).toHaveLength(1);
+    expect(s.calls[0].id).toBe(id);
+  }
+});
+
+test("a permanent Actions permission error still stops review", async () => {
+  const s = sandbox();
+  await s.start();
+  s.signals.ciError = new GitHubError(403, "GET", "actions/runs");
+  await s.poll();
+  expect(s.current().state).toBe("waiting");
+  expect(s.calls).toHaveLength(0);
+});
+
+test("a Claude review result survives an Actions outage and is consumed once", async () => {
+  const s = sandbox([css]);
+  await s.start();
+  s.answer("ok");
+  const task = s.current().cloud!.jobs[0].task;
+  s.signals.ciError = new GitHubError(502, "GET", "actions/runs");
+  await s.poll();
+  await s.poll();
+  expect(s.current().cloud!.jobs[0].task).toEqual(task);
+  expect(s.calls.map((call) => call.mode)).toEqual(["haiku-review"]);
+  s.signals.ciError = undefined;
+  await s.poll();
+  expect(s.calls.map((call) => call.mode)).toEqual(["haiku-review", "batch"]);
+  expect(s.current().primaryReviews![0].verdict).toBe("ok");
 });
