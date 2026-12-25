@@ -7,7 +7,7 @@ export const TARGET_BRANCH = "develop";
 export const LEGACY_BRANCH = "codex/stitch-queue";
 export const RULESET_NAME = "Protect develop";
 
-export const WORKFLOW_FILES = [
+const WORKFLOW_FILES = [
   ".github/workflows/ci.yml",
   ".github/workflows/container-release.yml",
 ] as const;
@@ -23,7 +23,7 @@ const IGNORED_LOCAL_REF_FILES = new Set([
   "tools/protect-develop.test.ts",
 ]);
 
-export type CliOptions = {
+type CliOptions = {
   repo: string;
   apply: boolean;
   deleteLegacyBranch: boolean;
@@ -31,26 +31,26 @@ export type CliOptions = {
   help: boolean;
 };
 
-export type WorkflowJobInfo = {
+type WorkflowJobInfo = {
   file: string;
   jobId: string;
   name: string;
   pushOnly: boolean;
 };
 
-export type WorkflowAuditResult = {
+type WorkflowAuditResult = {
   prChecks: string[];
   pushOnlyChecks: string[];
   jobs: WorkflowJobInfo[];
   errors: string[];
 };
 
-export type StatusCheckEntry = {
+type StatusCheckEntry = {
   context: string;
   integration_id?: number | null;
 };
 
-export type RulesetRule =
+type RulesetRule =
   | { type: "deletion" }
   | { type: "non_fast_forward" }
   | {
@@ -76,7 +76,7 @@ export type RulesetRule =
       parameters?: Record<string, unknown>;
     };
 
-export type RulesetPayload = {
+type RulesetPayload = {
   name: string;
   target: "branch";
   enforcement: "active";
@@ -104,34 +104,34 @@ export type LiveRuleset = {
   rules?: RulesetRule[];
 };
 
-export type PullSummary = {
+type PullSummary = {
   number: number;
   title: string;
   base: { ref: string };
   head: { ref: string };
 };
 
-export type LegacyBranchStatus = {
+type LegacyBranchStatus = {
   exists: boolean;
   aheadBy: number | null;
   behindBy: number | null;
 };
 
-export type PlannedCall = {
+type PlannedCall = {
   method: "PATCH" | "POST" | "PUT" | "DELETE";
   path: string;
   description: string;
   body?: Record<string, unknown>;
 };
 
-export type LocalReference = {
+type LocalReference = {
   file: string;
   line: number;
   text: string;
   active: boolean;
 };
 
-export type AuditReport = {
+type AuditReport = {
   repo: string;
   mode: "check" | "apply";
   workflows: WorkflowAuditResult;
@@ -164,14 +164,14 @@ export type GhApiFn = (
   body?: Record<string, unknown>,
 ) => Promise<unknown>;
 
-export type ProtectDeps = {
+type ProtectDeps = {
   repoRoot?: string;
   ghApi?: GhApiFn;
   findLocalReferences?: (repoRoot: string, branch: string) => Promise<LocalReference[]>;
   log?: (line: string) => void;
 };
 
-export function usageText(): string {
+function usageText(): string {
   return [
     "Usage: bun run protect:develop [-- [options]]",
     "       bun --no-env-file tools/protect-develop.ts [options]",
@@ -558,7 +558,7 @@ async function runSubprocess(
   return { stdout, stderr, exitCode };
 }
 
-export function createGhApi(repo: string): GhApiFn {
+function createGhApi(repo: string): GhApiFn {
   return async (path, method = "GET", body) => {
     const fullPath = path ? `repos/${repo}/${path}` : `repos/${repo}`;
     const args = ["gh", "api", "--method", method, fullPath];
@@ -581,7 +581,7 @@ export function createGhApi(repo: string): GhApiFn {
   };
 }
 
-export async function findLocalBranchReferences(
+async function findLocalBranchReferences(
   repoRoot: string,
   branch: string = LEGACY_BRANCH,
 ): Promise<LocalReference[]> {

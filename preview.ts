@@ -40,6 +40,30 @@ const panel = new Dashboard(
 const now = Date.now(),
   minute = 60000,
   day = 1440 * minute;
+queue.db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
+  repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "spoty-stats",
+  142,
+  "dependabot/npm_and_yarn/vite-6.3.5",
+  "1".repeat(40),
+  "2".repeat(40),
+  "review",
+  now - 2 * minute,
+  now - minute,
+  null,
+]);
+queue.db.run("INSERT OR REPLACE INTO dependency_prs VALUES(?,?,?,?,?,?,?,?,?)", [
+  "nihongo-renshuu",
+  281,
+  "dependabot/docker/alpine-3.21",
+  "3".repeat(40),
+  "4".repeat(40),
+  "blocked",
+  now - 45 * minute,
+  now - 35 * minute,
+  null,
+]);
 panel.deploymentSource = () =>
   JSON.stringify({
     observedAt: Date.now(),
@@ -53,6 +77,48 @@ panel.deploymentSource = () =>
   });
 panel.worker.controls.change(new URLSearchParams("action=save&revision=0&limit=10"), repos);
 const sha = (id: string) => new Bun.CryptoHasher("sha1").update(id).digest("hex");
+panel.postMerge.snapshot = () =>
+  Object.fromEntries(
+    loopRepos.map((repo, i) => {
+      const pc = repo === "asaichi-coffee" || repo === "bookmark-save";
+      const state = (["success", "success", "running", "skipped", "success", "failure"] as const)[
+        i
+      ];
+      const run = {
+        id: 10000 + i,
+        attempt: 1,
+        name: pc ? "Verificación en PC" : "CI",
+        state,
+        jobs: [
+          {
+            name: "Verify",
+            state,
+            runner: state === "skipped" ? null : pc ? ("PC" as const) : ("GitHub" as const),
+          },
+        ],
+      };
+      return [
+        repo,
+        {
+          branch: repos.includes(repo) ? ("main" as const) : ("develop" as const),
+          sha: sha(repo),
+          at: now,
+          runs: [run],
+          original: pc
+            ? [
+                {
+                  id: 9000 + i,
+                  attempt: 1,
+                  name: "CI",
+                  state: "failure" as const,
+                  jobs: [{ name: "Verify", state: "failure" as const, runner: null }],
+                },
+              ]
+            : [],
+        },
+      ];
+    }),
+  );
 panel.worker.client = (repo) => async (path, method) => {
   if (path.includes("/reviews?")) return [];
   const number = Number(path.split("/")[1]);

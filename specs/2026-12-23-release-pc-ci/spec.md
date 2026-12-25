@@ -14,3 +14,9 @@ Fran approved extending the existing PC fallback to Asaichi release PRs after fo
 ## Spec refinement
 
 declined
+
+## Post-merge extension · December 24
+
+Fran authorized the same billing fallback after the merge, including verification of nightly-2026-12-23 (#353). Limit it to the latest failed Asaichi production check, with a current main tip and exact private merged release PR and parents. Verify the two complete main push attempts and their billing annotations. Reject actual failures, skipped jobs, ambiguity, paused projects, stale releases and gated deployment.
+
+Use an isolated verification ref based on the immutable merge. Preserve the four store jobs and run the production readiness and smoke steps last. Pin every checkout to the merge and migration comparison to the original base. Never publish, trigger a backup, roll back or change main. Reserve one ref per pair of source attempts. Before recording success, check the exact run, workflow, jobs, steps and release again. Keep the original failures visible in GitHub and retain the successful evidence in Stitch.

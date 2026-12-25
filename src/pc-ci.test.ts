@@ -65,6 +65,7 @@ function make(manual = false) {
     run_id: 15,
     run_attempt: 1,
     head_sha: head,
+    status: "completed",
     runner_name: "",
     runner_id: 0,
     steps: [],
@@ -74,11 +75,12 @@ function make(manual = false) {
   }));
   let merges = 0;
   const writes: string[] = [];
-  const options = { lost: false, review: false, refused: false };
+  const options = { lost: false, review: false, refused: false, unavailable: false };
   const boot = () =>
     new Worker(
       q,
       () => async (path, method, body) => {
+        if (options.unavailable && path.includes("/jobs?")) throw new GitHubError(503, "GET", path);
         if (manual) {
           if (path.startsWith("contents/.github/workflows/checks.yml?ref=" + base)) {
             const guard =
@@ -523,4 +525,140 @@ test("a stranded queued PC run returns to the original request only after matchi
     expect(s.writes).toEqual([]);
     expect(s.merges()).toBe(0);
   }
+});
+
+test("interrupted integration CI retries once, requires a new run and preserves the review", async () => {
+  for (const conclusion of ["cancelled", "timed_out", "startup_failure"]) {
+    const s = make(true);
+    s.run.conclusion = conclusion;
+    for (const job of s.jobs) job.conclusion = conclusion;
+    await s.worker.step(s.b);
+    expect(s.writes).toHaveLength(1);
+    const w = s.boot();
+    const b = w.all()[0];
+    expect(b).toMatchObject({
+      state: "waiting",
+      message: retryWait,
+      retryAfter: 15,
+      session: "session",
+    });
+    s.run.conclusion = "success";
+    await w.step(b);
+    expect(s.merges()).toBe(0);
+    s.run.id = 16;
+    for (const job of s.jobs)
+      Object.assign(job, {
+        run_id: 16,
+        conclusion: "success",
+        runner_id: 22,
+        steps: [{ name: "Test", conclusion: "success" }],
+      });
+    for (const invalid of [
+      { run_id: 15 },
+      { run_attempt: 2 },
+      { head_sha: base },
+      { runner_id: 0 },
+      { conclusion: "skipped" },
+      {
+        steps: [
+          { name: "Set up job", conclusion: "success" },
+          { name: "Test", conclusion: "skipped" },
+        ],
+      },
+    ]) {
+      const previous = { ...s.jobs[0] };
+      Object.assign(s.jobs[0], invalid);
+      await w.step(b);
+      expect(s.merges()).toBe(0);
+      Object.assign(s.jobs[0], previous);
+    }
+    await w.step(b);
+    expect(s.merges()).toBe(1);
+    expect(s.writes).toHaveLength(1);
+  }
+});
+
+test("lost or refused automatic retry cannot replay the label or start a new review", async () => {
+  for (const outcome of ["lost", "refused"] as const) {
+    const s = make(true);
+    s.run.conclusion = "cancelled";
+    for (const job of s.jobs) job.conclusion = "cancelled";
+    s.options[outcome] = true;
+    await s.worker.step(s.b);
+    const w = s.boot();
+    await w.step(w.all()[0]);
+    s.run.id = 16;
+    await w.step(w.all()[0]);
+    expect(s.writes).toHaveLength(1);
+    expect(s.merges()).toBe(0);
+    expect(w.all()).toHaveLength(1);
+    expect(w.canRetryCI(w.all()[0])).toBeTrue();
+  }
+});
+
+test("automatic CI retry rejects unapproved, stale, opposed, paused or reserved work", async () => {
+  for (const kind of [
+    "review",
+    "stale",
+    "paused",
+    "pc",
+    "manual",
+    "blocked",
+    "skipped",
+    "invalid",
+    "failed job",
+    "failed step",
+  ]) {
+    const s = make(true);
+    s.run.conclusion = kind === "skipped" ? "skipped" : "timed_out";
+    for (const job of s.jobs) job.conclusion = s.run.conclusion;
+    if (kind === "failed job") s.jobs[0].conclusion = "failure";
+    if (kind === "failed step") Object.assign(s.jobs[0], { steps: [{ conclusion: "failure" }] });
+    if (kind === "review") s.options.review = true;
+    if (kind === "stale") s.candidate.base.sha = "d".repeat(40);
+    if (kind === "invalid") s.run.run_attempt = 0;
+    if (kind === "blocked") s.b.reviewVerdict = "blocked";
+    if (kind === "pc") s.b.pc = { run: 14, attempt: 1, checkIds: [1] };
+    if (kind === "manual") s.worker.requests.enqueue({ repo, num: 1, sha: s.b.items[0].head_sha });
+    if (kind === "paused")
+      s.q.db.run("INSERT INTO pauses(scope,started) VALUES(?,?)", [repo, Date.now()]);
+    s.worker.save(s.b, "checking");
+    await s.worker.step(s.b);
+    expect(s.writes).toEqual([]);
+    expect(s.merges()).toBe(0);
+  }
+});
+
+test("a job read outage defers the candidate without manufacturing a repair or a PC request", async () => {
+  const s = make(true);
+  s.options.unavailable = true;
+  await s.worker.tick([repo]);
+  expect(s.worker.all()[0]).toMatchObject({ state: "checking", session: s.b.session });
+  expect(s.writes).toEqual([]);
+  expect(requests(s.q.db, [repo])).toEqual([]);
+  s.options.unavailable = false;
+  await s.boot().tick([repo]);
+  expect(requests(s.q.db, [repo])).toMatchObject([{ run: 15, pr: 3, base, head }]);
+  expect(s.merges()).toBe(0);
+});
+
+test("automatic retry cannot post after Actions starts a different attempt", async () => {
+  const s = make(true);
+  const api = s.worker.client(repo);
+  s.run.conclusion = "cancelled";
+  for (const job of s.jobs) job.conclusion = "cancelled";
+  const result = await retryRun(
+    s.b,
+    async (path, method, body) => {
+      if (path === "labels/stitch-ci") s.run.run_attempt++;
+      return structuredClone(await api(path, method, body));
+    },
+    () => true,
+    () => {
+      throw Error("unexpected reservation");
+    },
+    true,
+  );
+  expect(result).toBe("stale");
+  expect(s.writes).toEqual([]);
 });

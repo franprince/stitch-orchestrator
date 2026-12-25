@@ -28,6 +28,7 @@ jobs:
     outputs:
       image_archive: ${{ steps.package.outputs.archive }}
       image_id: ${{ steps.package.outputs.image_id }}
+      ui_id: ${{ steps.package.outputs.ui_id }}
     runs-on: "${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'stitch-ci-pc' && github.event.repository.private == true && github.actor == github.repository_owner && github.base_ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository && (startsWith(github.head_ref, 'stitch/') || startsWith(github.head_ref, 'claude/stitch-') || (startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.user.id == 49699333 && github.event.pull_request.user.login == 'dependabot[bot]') || (github.head_ref == 'codex/custom-pc-ci' && github.event.pull_request.user.login == github.repository_owner)) && format('stitch-pc-{0}', github.run_id) || 'ubuntu-latest' }}"
     permissions:
       contents: read
@@ -69,6 +70,19 @@ jobs:
           tags: stitch-orchestrator:smoke
           cache-from: type=gha,scope=container-release
           cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && 'type=gha,mode=max,scope=container-release' || '' }}
+
+      - name: Build dashboard image for smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.ui
+          load: true
+          push: false
+          provenance: false
+          labels: ${{ steps.meta.outputs.labels }}
+          tags: stitch-ui:smoke
+          cache-from: type=gha,scope=dashboard-ui
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/develop' && 'type=gha,mode=max,scope=dashboard-ui' || '' }}
 
       - name: Run container runtime smoke check
         env:
@@ -174,17 +188,26 @@ jobs:
 
           echo "Container smoke check passed."
 
-      # Transfer the tested image. A rebuild could fetch different OS packages.
-      - name: Save the smoke-tested image
+      - name: Replace the dashboard during an active batch
+        env:
+          STITCH_WORKER_ORIGIN: http://worker:3180
+          STITCH_UI_DIGEST: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        run: |
+          docker compose -f deploy/dokploy-ui.yml config --quiet
+          bash tools/smoke-dashboard.sh
+
+      # Transfer the tested images. A rebuild could fetch different OS packages.
+      - name: Save the smoke-tested images
         id: package
         if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
         run: |
           set -euo pipefail
-          docker image save -o "$RUNNER_TEMP/tested.tar" stitch-orchestrator:smoke
+          docker image save -o "$RUNNER_TEMP/tested.tar" stitch-orchestrator:smoke stitch-ui:smoke
           echo "image_id=$(docker image inspect --format '{{.Id}}' stitch-orchestrator:smoke)" >> "$GITHUB_OUTPUT"
+          echo "ui_id=$(docker image inspect --format '{{.Id}}' stitch-ui:smoke)" >> "$GITHUB_OUTPUT"
           echo "archive=tested-image-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
-      - name: Transfer the tested image to the publish job
+      - name: Transfer the tested images to the publish job
         if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -207,7 +230,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Download the smoke-tested image
+      - name: Download the smoke-tested images
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.verify.outputs.image_archive }}
@@ -216,11 +239,14 @@ jobs:
       - name: Verify the loaded image identity
         env:
           EXPECTED_IMAGE: ${{ needs.verify.outputs.image_id }}
+          EXPECTED_UI: ${{ needs.verify.outputs.ui_id }}
         run: |
           set -euo pipefail
           docker image load -i "$RUNNER_TEMP/tested/tested.tar"
           [[ "$EXPECTED_IMAGE" =~ ^sha256:[a-f0-9]{64}$ ]]
           test "$(docker image inspect --format '{{.Id}}' stitch-orchestrator:smoke)" = "$EXPECTED_IMAGE"
+          [[ "$EXPECTED_UI" =~ ^sha256:[a-f0-9]{64}$ ]]
+          test "$(docker image inspect --format '{{.Id}}' stitch-ui:smoke)" = "$EXPECTED_UI"
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -229,23 +255,35 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push the tested image by commit
+      - name: Push the tested images by commit
         id: build
         env:
           FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
         run: |
           set -euo pipefail
-          docker tag stitch-orchestrator:smoke "$FULL_IMAGE:$GITHUB_SHA"
-          docker push "$FULL_IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/push.log"
-          digest="$(awk '{for(i=1;i<NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/push.log" | tail -1)"
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          push_image() {
+            local source="$1" tag="$2" output="$3" digest
+            docker tag "$source" "$FULL_IMAGE:$tag"
+            docker push "$FULL_IMAGE:$tag" | tee "$RUNNER_TEMP/$output.log"
+            digest="$(awk '{for(i=1;i<NF;i++) if($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/$output.log" | tail -1)"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            echo "$output=$digest" >> "$GITHUB_OUTPUT"
+          }
+          push_image stitch-orchestrator:smoke "$GITHUB_SHA" digest
+          push_image stitch-ui:smoke "ui-$GITHUB_SHA" ui_digest
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest dashboard build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.ui_digest }}
           push-to-registry: true
 
       - name: Tag the attested image as develop
@@ -262,6 +300,7 @@ jobs:
         env:
           FULL_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          UI_DIGEST: ${{ steps.build.outputs.ui_digest }}
           COMMIT_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -278,11 +317,13 @@ jobs:
             printf 'digest=%s\n' "$IMAGE_DIGEST"
             printf 'immutable_ref=%s@%s\n' "$FULL_IMAGE" "$IMAGE_DIGEST"
             printf 'tags=%s:develop,%s:%s\n' "$FULL_IMAGE" "$FULL_IMAGE" "$COMMIT_SHA"
+            printf 'ui_immutable_ref=%s@%s\n' "$FULL_IMAGE" "$UI_DIGEST"
+            printf 'ui_tag=%s:ui-%s\n' "$FULL_IMAGE" "$COMMIT_SHA"
             printf 'commit=%s\n' "$COMMIT_SHA"
             printf 'run_id=%s\n' "$RUN_ID"
             printf 'run_attempt=%s\n' "$RUN_ATTEMPT"
             printf '\n# Packaging file SHA-256 checksums\n'
-            sha256sum Dockerfile .dockerignore package.json bun.lock
+            sha256sum Dockerfile Dockerfile.ui deploy/dokploy-ui.yml .dockerignore package.json bun.lock
           } > "$CHECKSUM_FILE"
 
           {
@@ -292,6 +333,8 @@ jobs:
             echo "| --- | --- |"
             printf '| Image | `%s` |\n' "$FULL_IMAGE"
             printf '| Immutable reference | `%s@%s` |\n' "$FULL_IMAGE" "$IMAGE_DIGEST"
+            printf '| UI image | `%s@%s` |\n' "$FULL_IMAGE" "$UI_DIGEST"
+            printf '| UI tag | `%s:ui-%s` |\n' "$FULL_IMAGE" "$COMMIT_SHA"
             printf '| Tags | `%s:develop`, `%s:%s` |\n' "$FULL_IMAGE" "$FULL_IMAGE" "$COMMIT_SHA"
             printf '| Digest | `%s` |\n' "$IMAGE_DIGEST"
             printf '| Run | `%s` (attempt `%s`) |\n' "$RUN_ID" "$RUN_ATTEMPT"
@@ -300,12 +343,13 @@ jobs:
             echo ""
             echo '```sh'
             printf 'gh attestation verify "oci://%s@%s" --owner "%s"\n' "$FULL_IMAGE" "$IMAGE_DIGEST" "$REPO_OWNER"
+            printf 'gh attestation verify "oci://%s@%s" --owner "%s"\n' "$FULL_IMAGE" "$UI_DIGEST" "$REPO_OWNER"
             echo '```'
             echo ""
             echo "### Packaging file SHA-256 checksums"
             echo ""
             echo '```text'
-            sha256sum Dockerfile .dockerignore package.json bun.lock
+            sha256sum Dockerfile Dockerfile.ui deploy/dokploy-ui.yml .dockerignore package.json bun.lock
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 

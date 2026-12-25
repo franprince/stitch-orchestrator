@@ -9,7 +9,7 @@ import {
 import { mapWithConcurrency } from "./concurrency";
 import { dependencyCI } from "./dependency-ci";
 import { GitHubError, type LoopPullAPI } from "./github";
-import { type loopFallback, managedWorkflow } from "./managed-ci";
+import { type loopFallback, managedWorkflow, trustedCI } from "./managed-ci";
 import { fullName } from "./queue";
 import { oid } from "./review-patch";
 
@@ -58,11 +58,42 @@ export async function loopCI(
     (catalog.workflows.some((flow: { path: string }) => flow.path === managedWorkflow) ||
       runs.workflow_runs.some((run: any) => run.head_repository?.private === true))
   ) {
+    // A sibling merge can leave only runs on the old base. Ask for a
+    // hosted check first. Never use that result or refusal on this base.
+    const latest = runs.workflow_runs.reduce(
+      (id: number, r: { id: number }) => Math.max(id, r.id),
+      0,
+    );
+    const last = runs.workflow_runs.find((r: { id: number }) => r.id === latest);
+    if (
+      last?.path === managedWorkflow &&
+      last.event === "pull_request" &&
+      last.status === "completed" &&
+      last.head_sha === head &&
+      last.head_branch === branch &&
+      last.head_repository?.private === true &&
+      last.head_repository.full_name === fullName(repo) &&
+      last.pull_requests?.length === 1 &&
+      oid.test(last.pull_requests[0]?.base?.sha) &&
+      last.pull_requests[0].base.sha !== base &&
+      matchesRunPR(last, num, last.pull_requests[0].base.sha, head) &&
+      (await trustedCI(api, base, head))
+    ) {
+      fallback.confirm({ refresh: latest });
+      return "blocked";
+    }
     const gate = await dependencyCI(api, { repo, pr: num, head, base, branch }, fallback.previous);
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
     if (gate.state === "failed") return "failed";
     if (gate.state !== "passed") return "blocked";
-    return (await api.confirmGreen?.(base, branch)) ? "passed" : "blocked";
+    if (await api.confirmGreen?.(base, branch)) return "passed";
+    if (
+      gate.replacement &&
+      fallback.previous &&
+      fallback.confirm({ original: fallback.previous, ...gate.replacement })
+    )
+      return "passed";
+    return "blocked";
   }
   // A fine-grained token can read the PR rollup but lack one or both
   // REST scopes. Never contradict available evidence or infer a pass.
