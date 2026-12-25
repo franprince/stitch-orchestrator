@@ -156,12 +156,12 @@ def pr_current(get, member, repo, number, base, head, branch=SETUP, count=1, *, 
     path = "/pulls/%d" % number
     pr = get(path)
     return (
-        member(repo)
-        and proposal(pr, repo, base, head, branch, count)
-        and get("/branches/develop")["commit"]["sha"] == base
+        proposal(pr, repo, base, head, branch, count)
         and not get(path + "/reviews")
         and not get(path + "/comments")
         and (not check_issue_comments or not get("/issues/%d/comments" % number))
+        and get("/branches/develop")["commit"]["sha"] == base
+        and member(repo)
     )
 
 

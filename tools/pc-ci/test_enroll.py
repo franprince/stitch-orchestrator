@@ -399,3 +399,35 @@ class Managed(unittest.TestCase):
         self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(self.reconcile())
 
+    def test_merge_aborts_if_base_or_membership_changes_during_comment_read(self):
+        self.assertEqual(self.reconcile(), "pending")
+        lock = pathlib.Path(self.home.name) / "enrollment" / "new-project.merge"
+        for case in ("base", "membership"):
+            with self.subTest(case=case):
+                self.data["/branches/develop"] = dict(commit=dict(sha=self.base))
+                self.active = True
+                reads = 0
+
+                def racing_api(repo, path, data=None, method="GET"):
+                    nonlocal reads
+                    res = self.api(repo, path, data, method)
+                    if method == "GET" and path == "/pulls/13/comments":
+                        reads += 1
+                        if reads == 2:
+                            if case == "base":
+                                self.data["/branches/develop"] = dict(commit=dict(sha="c" * 40))
+                            else:
+                                self.active = False
+                    return res
+
+                result = enroll.reconcile(
+                    self.repo,
+                    pathlib.Path(self.home.name),
+                    racing_api,
+                    lambda repo: self.active and repo == self.repo,
+                    None,
+                )
+                self.assertEqual(reads, 2)
+                self.assertEqual(result, "pending")
+                self.assertFalse(lock.exists())
+                self.assertEqual(len(self.writes), 3)

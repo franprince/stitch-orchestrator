@@ -355,3 +355,46 @@ class Native(unittest.TestCase):
         self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
         self.assertIsNone(native.reconcile(self.repo, self.root, self.api, lambda _: True, None))
 
+    def test_merge_aborts_if_base_or_membership_changes_during_comment_read(self):
+        self.assertEqual(native.reconcile(self.repo, self.root, self.api, lambda _: True, None), "pending")
+        self.retry()
+        for i, r in enumerate(self.rows[2:]):
+            j = self.get("/actions/runs/%d/jobs?per_page=100" % r["id"])["jobs"][0]
+            r.update(status="completed", conclusion="success")
+            j.update(
+                status="completed",
+                conclusion="success",
+                runner_id=i + 1,
+                steps=[dict(name="Lint", conclusion="success")],
+            )
+        lock = self.root / "native" / "future.merge"
+        for trigger in ("/pulls/16/comments", "/issues/16/comments"):
+            for case in ("base", "membership"):
+                with self.subTest(trigger=trigger, case=case):
+                    self.data["/branches/develop"] = dict(commit=dict(sha=self.base))
+                    self.active = True
+                    reads = 0
+
+                    def racing_api(repo, path, data=None, method="GET"):
+                        nonlocal reads
+                        res = self.api(repo, path, data, method)
+                        if method == "GET" and path == trigger:
+                            reads += 1
+                            if reads == 2:
+                                if case == "base":
+                                    self.data["/branches/develop"] = dict(commit=dict(sha="c" * 40))
+                                else:
+                                    self.active = False
+                        return res
+
+                    result = native.reconcile(
+                        self.repo,
+                        self.root,
+                        racing_api,
+                        lambda _: self.active,
+                        None,
+                    )
+                    self.assertEqual(reads, 2)
+                    self.assertEqual(result, "pending")
+                    self.assertFalse(lock.exists())
+                    self.assertEqual(self.writes.count("/pulls/16/merge"), 0)
