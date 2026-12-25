@@ -21,7 +21,13 @@ SELECT json_build_object(
 )
 FROM (VALUES (:'stitch', 'stitch-orchestrator'), (:'bookmark', 'bookmark-save')) target(id, repo)
 JOIN public.application a ON a."applicationId"=target.id AND a.repository=target.repo
-  AND a.owner='franprince' AND a."sourceType"='github'
+  AND a.owner='franprince' AND (
+    a."sourceType"='github' OR (
+      target.repo='stitch-orchestrator' AND a."sourceType"='docker'
+      AND a.branch='develop' AND a."autoDeploy" IS FALSE
+      AND a."dockerImage" ~ '^ghcr[.]io/franprince/stitch-orchestrator@sha256:[0-9a-f]{64}$'
+    )
+  )
 LEFT JOIN LATERAL (
   SELECT status,"createdAt" FROM public.deployment
   WHERE "applicationId"=a."applicationId"

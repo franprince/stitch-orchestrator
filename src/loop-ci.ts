@@ -35,6 +35,7 @@ export async function loopCI(
   base: string,
   branch: string,
   fallback?: ReturnType<typeof loopFallback>,
+  requireReplacement = false,
 ) {
   if (!oid.test(base) || !oid.test(head)) return "blocked";
   const [catalog, runs, checksForHead, statuses] = await Promise.all([
@@ -86,7 +87,7 @@ export async function loopCI(
     fallback.save(gate.state === "waiting" ? gate.pc : undefined);
     if (gate.state === "failed") return "failed";
     if (gate.state !== "passed") return "blocked";
-    if (await api.confirmGreen?.(base, branch)) return "passed";
+    if (!requireReplacement && (await api.confirmGreen?.(base, branch))) return "passed";
     if (
       gate.replacement &&
       fallback.previous &&
@@ -95,6 +96,7 @@ export async function loopCI(
       return "passed";
     return "blocked";
   }
+  if (requireReplacement) return "blocked";
   // A fine-grained token can read the PR rollup but lack one or both
   // REST scopes. Never contradict available evidence or infer a pass.
   if (checksForHead === denied || statuses === denied) {
