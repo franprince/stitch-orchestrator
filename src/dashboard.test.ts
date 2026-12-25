@@ -7391,6 +7391,145 @@ test("Loops display reconciles stale loop filter when loaded board no longer con
   );
 });
 
+test("Loops display preserves active loop filter while project is unsynced (at: 0) and reconciles once synced without it", async () => {
+  const importedRepo = "bookmark-save";
+  const baseSnapshot = {
+    ...sampleSnapshot({ loopRepos: [repo, importedRepo] }),
+    prRepos: [repo, importedRepo],
+  };
+  let phase: "synced" | "restarting" | "recovered" | "goal-missing" = "synced";
+  let revision = 1;
+  const h = createPanelHarness(baseSnapshot, {
+    hash: "#loops",
+    manualTimers: true,
+    fetchImpl: async (url) => {
+      if (url === "/dashboard/loops") {
+        const importedProject =
+          phase === "restarting"
+            ? {
+                repo: importedRepo,
+                at: 0,
+                ready: false,
+                tasks: [],
+                goals: [],
+                solutions: [],
+              }
+            : phase === "goal-missing"
+              ? {
+                  repo: importedRepo,
+                  at: Date.now(),
+                  ready: true,
+                  tasks: [],
+                  goals: [{ id: "g3", title: "Goal 3" }],
+                  solutions: [],
+                }
+              : {
+                  repo: importedRepo,
+                  at: Date.now(),
+                  ready: true,
+                  tasks: [],
+                  goals: [{ id: "g2", title: "Goal 2" }],
+                  solutions: [
+                    {
+                      key: `${importedRepo}:s2`,
+                      title: "Fix imported repo issue",
+                      problem: "Imported problem",
+                      goals: ["g2"],
+                      insights: ["i2"],
+                      risk: "LOW",
+                      scope: "SMALL",
+                      advice: { verdict: "suggest", reason: "Listo" },
+                    },
+                  ],
+                };
+        return Response.json({
+          active: 0,
+          limit: 5,
+          revision,
+          projects: [
+            {
+              repo,
+              at: Date.now(),
+              ready: true,
+              tasks: [],
+              goals: [{ id: "g1", title: "Goal 1" }],
+              solutions: [
+                {
+                  key: `${repo}:s1`,
+                  title: "Fix remaining repo issue",
+                  problem: "Remaining problem",
+                  goals: ["g1"],
+                  insights: ["i1"],
+                  risk: "LOW",
+                  scope: "SMALL",
+                  advice: { verdict: "suggest", reason: "Listo" },
+                },
+              ],
+            },
+            importedProject,
+          ],
+        });
+      }
+      return Response.json(baseSnapshot);
+    },
+  });
+  await h.api.refresh();
+  const get = (id: string) => h.elements.get(id);
+  const allText = (node: unknown): string => {
+    if (typeof node === "string") return node;
+    if (!node || typeof node !== "object") return "";
+    const el = node as { textContent?: string; children?: unknown[] };
+    return [el.textContent ?? "", ...(el.children ?? []).map(allText)].join(" ");
+  };
+  const loopBtn = (focusKey: string) =>
+    get("loop-groups")
+      .querySelectorAll("button")
+      .find((b: { dataset?: { focusKey?: string } }) => b.dataset?.focusKey === focusKey);
+
+  // 1. Filter to importedRepo/g2 while synced.
+  get("notice").hidden = true;
+  const initialBtn = loopBtn(`loop-group:${importedRepo}/g2`);
+  expect(initialBtn).toBeDefined();
+  initialBtn.onclick();
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+  expect(allText(get("loop-list"))).toContain("Imported problem");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 2. Worker restarts: importedRepo arrives with at: 0 and no goals.
+  // The active filter must be preserved without showing a stale-filter notice.
+  phase = "restarting";
+  revision = 2;
+  await h.api.refresh();
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("");
+  expect(loopBtn("loop-group:all")?.getAttribute("aria-pressed")).toBe("false");
+  expect(allText(get("loop-list"))).toContain("Sincronizando los proyectos…");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 3. Project finishes syncing with the loop again: filter recovers automatically with no notice.
+  phase = "recovered";
+  revision = 3;
+  await h.api.refresh();
+  expect(get("notice").hidden).toBeTrue();
+  expect(get("notice").firstElementChild.textContent).toBe("");
+  expect(get("loop-select").value).toBe(`${importedRepo}/g2`);
+  expect(loopBtn(`loop-group:${importedRepo}/g2`)?.getAttribute("aria-pressed")).toBe("true");
+  expect(allText(get("loop-list"))).toContain("Imported problem");
+  expect(allText(get("loop-list"))).not.toContain("Remaining problem");
+
+  // 4. Project has a valid sync (at > 0) that no longer includes g2: filter clears with notice.
+  phase = "goal-missing";
+  revision = 4;
+  await h.api.refresh();
+  expect(loopBtn("loop-group:all")?.getAttribute("aria-pressed")).toBe("true");
+  expect(get("loop-select").value).toBe("");
+  expect(allText(get("loop-list"))).toContain("Remaining problem");
+  expect(get("notice").hidden).toBeFalse();
+  expect(get("notice").firstElementChild.textContent).toBe(
+    "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+  );
+});
+
 test("Gestionar apps collapses confirming row, keeps list locked, and focuses Volver a consultar on HTTP 400 and 409", async () => {
   const importedRepo = "bookmark-save";
   const baseSnapshot = {

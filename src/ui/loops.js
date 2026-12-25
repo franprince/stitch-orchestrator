@@ -1670,13 +1670,23 @@ function createLoopPanel() {
         return;
       }
       const projects = board.projects.filter(selectedRepo);
-      if (
-        loop &&
-        !projects.some((p) => (p.goals || []).some((g) => p.repo + "/" + g.id === loop))
-      ) {
-        loop = "";
-        page = 0;
-        loopNotice("El filtro de loop anterior ya no existe. Mostrando todos los loops.", "info");
+      if (loop) {
+        const hasLoop = projects.some((p) =>
+          (p.goals || []).some((g) => p.repo + "/" + g.id === loop),
+        );
+        if (!hasLoop) {
+          const loopProject = projects.find(
+            (p) => loop === p.repo || loop.startsWith(p.repo + "/"),
+          );
+          if (!loopProject || loopProject.at > 0) {
+            loop = "";
+            page = 0;
+            loopNotice(
+              "El filtro de loop anterior ya no existe. Mostrando todos los loops.",
+              "info",
+            );
+          }
+        }
       }
       const activeProjects = projects.filter((p) => !p.paused);
       const pausedCount = projects.length - activeProjects.length;
