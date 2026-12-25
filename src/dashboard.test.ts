@@ -6269,6 +6269,37 @@ test("mobile filter bottom sheet markup, styles, and Loop search parity controls
   expect(css).toContain("#filters[open] .popover");
 });
 
+test("desktop filter popover renders group headings, two-column PR grid, and pinned footer styles", async () => {
+  const { send, login } = setup();
+  await login();
+  const html = await (await send("")).text();
+  expect(html).toContain(
+    '<div id="pr-filter">\n            <h3 class="filter-group-title">Pull request</h3>',
+  );
+  expect(html).toContain(
+    '<div id="review-filters">\n            <h3 class="filter-group-title">Revisión</h3>',
+  );
+  for (const id of [
+    "stage",
+    "state",
+    "eligibility",
+    "review",
+    "base",
+    "level",
+    "model",
+    "verdict",
+    "reset",
+  ]) {
+    expect(html).toContain(`id="${id}"`);
+  }
+  const css = uiText("panel.css");
+  expect(css).toContain("#filters .popover:has(#pr-filter:not([hidden]))");
+  expect(css).toContain("grid-template-columns: repeat(2, minmax(0, 1fr))");
+  expect(css).toContain(".filter-group-title");
+  expect(css).toContain("scrollbar-width: thin;");
+  expect(css).toContain("border-top: 1px solid var(--border);");
+});
+
 test("#filters-label counts only active visible controls inside #filters, excluding category and processing pills", async () => {
   const initial = sampleSnapshot();
   const h = createPanelHarness(initial, { hash: "#prs" });

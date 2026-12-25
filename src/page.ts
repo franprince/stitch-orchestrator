@@ -140,6 +140,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </select>
           </label>
           <div id="pr-filter">
+            <h3 class="filter-group-title">Pull request</h3>
             <label>Estado del PR
               <select id="state">
                 <option value="">Todos</option><option value="open">Abierto</option>
@@ -166,6 +167,7 @@ const flow = `<section class="card" id="workspace" aria-label="Actividad">
             </label>
           </div>
           <div id="review-filters">
+            <h3 class="filter-group-title">Revisión</h3>
             <label>Clasificación del PR
               <select id="level">
                 <option value="">Todas</option><option value="simple">Simple</option><option value="standard">Estándar</option>
