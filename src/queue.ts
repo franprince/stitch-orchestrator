@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { fullName as formatFullName, slug } from "./config";
+import { ensureQueueSchema } from "./schema";
 
 export { slug };
 export const fullName = (repo: string) => formatFullName(repo);
@@ -71,22 +72,8 @@ export class Queue {
     this.db = openDatabase(path);
     this.db.run(`
       PRAGMA journal_mode=WAL;
-      CREATE TABLE IF NOT EXISTS jobs(
-        repo TEXT, num INTEGER, sha TEXT, title TEXT, created TEXT,
-        draft INTEGER, active INTEGER, state TEXT DEFAULT 'queued', session TEXT,
-        PRIMARY KEY(repo,num,sha)
-      );
-      CREATE INDEX IF NOT EXISTS idx_jobs_active_queue
-        ON jobs(created, repo, num)
-        WHERE active=1 OR state IN ('starting','running','unknown');
-      CREATE INDEX IF NOT EXISTS idx_jobs_in_flight
-        ON jobs(state)
-        WHERE state IN ('starting','running','unknown');
-      CREATE INDEX IF NOT EXISTS idx_jobs_repo_active
-        ON jobs(repo)
-        WHERE active=1;
-      CREATE TABLE IF NOT EXISTS syncs(repo TEXT PRIMARY KEY, synced TEXT);
     `);
+    ensureQueueSchema(this.db);
   }
   replace(repo: Repo, rows: Pull[]) {
     this.db.transaction(() => {

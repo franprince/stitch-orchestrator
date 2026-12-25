@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import ts from "typescript";
 import { Dashboard } from "./dashboard";
 import {
   batchDetailData,
@@ -22,6 +23,7 @@ import { BATCH_REASON_CODES, classifyOnboardingError, RELEASE_REASON_CODES } fro
 import { Releases } from "./releases";
 import { uiText } from "./ui/frame";
 import { symbols } from "./ui/icons";
+import type { DashboardSnapshot } from "./ui/snapshot";
 import { Worker } from "./worker";
 
 const repo = "nihongo-renshuu";
@@ -79,6 +81,35 @@ function setupWithLoops(repos: string[]) {
   );
   return app;
 }
+test("Loop targets follow replacement of the batch repository list", () => {
+  const { panel } = setupWithLoops([repo]);
+  panel.configured = true;
+  panel.loops!.automaticPRs = () => new Set([101]);
+  panel.metrics.openPullRows = () => [
+    {
+      repo,
+      num: 101,
+      title: "Linked",
+      sha: "a".repeat(40),
+      base: "develop",
+      updated: "2026-12-20T00:00:00Z",
+      state: "OPEN",
+      draft: false,
+      conflict: false,
+      rejected: false,
+      reviewed: false,
+      modified: false,
+      scope: { status: "ok" },
+    },
+  ];
+  const targets = panel.worker.loopTargets!;
+  expect(targets(repo)).toHaveLength(1);
+  panel.batchRepos = [];
+  expect(targets(repo)).toEqual([]);
+  panel.batchRepos = [repo];
+  expect(targets(repo)).toHaveLength(1);
+});
+
 test("private deployment cards refresh independently and never grant release access", async () => {
   const bookmark = "bookmark-save";
   const { panel, send, login } = setupWithLoops([ownRepo, bookmark]);
@@ -23224,4 +23255,52 @@ test("dashboard links use the snapshot owner and repository aliases", () => {
   expect(links.githubBase("old-name")).toBe("https://github.com/demo-owner/new-name");
   expect(links.githubPath("another")).toBe("demo-owner/another");
   expect(() => dashboardPage({ ...data, githubOwner: "<unsafe>" }, "nonce")).toThrow();
+});
+
+test("classic scripts read only declared dashboard snapshot fields", () => {
+  const { panel } = setup();
+  const snapshot: DashboardSnapshot = {
+    ...panel.snapshot("test"),
+    canImportLoops: true,
+    batches: [],
+    batchesTotal: 0,
+  };
+  const keys = new Set<string>();
+  function visit(node: ts.Node) {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data"
+    )
+      keys.add(node.name.text);
+    if (
+      ts.isElementAccessExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "data" &&
+      ts.isStringLiteral(node.argumentExpression)
+    )
+      keys.add(node.argumentExpression.text);
+    if (
+      ts.isVariableDeclaration(node) &&
+      node.initializer &&
+      ts.isIdentifier(node.initializer) &&
+      node.initializer.text === "data" &&
+      ts.isObjectBindingPattern(node.name)
+    )
+      for (const field of node.name.elements)
+        keys.add((field.propertyName ?? field.name).getText());
+    ts.forEachChild(node, visit);
+  }
+  for (const file of new Bun.Glob("*.js").scanSync({ cwd: import.meta.dir + "/ui" }))
+    visit(
+      ts.createSourceFile(
+        file,
+        readFileSync(import.meta.dir + "/ui/" + file, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+        ts.ScriptKind.JS,
+      ),
+    );
+  expect(keys.has("csrf")).toBeTrue();
+  expect([...keys].filter((key) => !Object.hasOwn(snapshot, key))).toEqual([]);
 });

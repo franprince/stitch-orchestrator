@@ -116,9 +116,15 @@ En modo `codex`, la CLI revisa el parche corregido. En modo `github`, un fallo d
 
 El panel muestra **Corrigiendo CI** mientras trabaja Opus. El detalle del lote enlaza la ejecución de origen. **Revisión OK** indica el veredicto de código. El resultado de CI figura en el paso de integración.
 
+## Cuenta y origen del panel
+
+El worker usa una cuenta personal de GitHub por instalación. `GITHUB_OWNER` vale `franprince` por defecto. Usá el mismo nombre de usuario que devuelve GitHub en el worker y en el [agente de la PC](tools/pc-ci/README.md). La automatización exige que el propietario sea quien ejecuta los controles reservados al dueño. Las organizaciones no admiten ese modo. Usá datos, credenciales y reservas independientes para cada cuenta. No reasignes una cola existente a otro propietario. El verificador especial de producción de Asaichi y el despliegue de este repositorio conservan su destino original.
+
+`DASHBOARD_ORIGIN` vale `https://stitch.franprince.dev` por defecto. Indicá un origen HTTPS sin ruta, usuario, consulta ni fragmento. Registrá `<origen>/dashboard/callback` en GitHub OAuth y ajustá el dominio y el enrutamiento HTTPS si cambiás el origen. El panel recibe el propietario y los nombres de GitHub en la sesión. El servicio de UI no necesita credenciales. Desplegá primero el worker y después la UI. Recargá las pestañas existentes.
+
 ## Alta de un proyecto
 
-El alta se inicia al incluir un nuevo repo de franprince en ENABLED_REPOS y BATCH_REPOS de stitch-worker en Dokploy y redesplegar. Si se omite BATCH_REPOS se usa ENABLED_REPOS. Un BATCH_REPOS vacío pausa el procesamiento. Dar acceso al token por sí solo no habilita el repo. Los nombres admiten minúsculas, números y guiones. Se aceptan también franprince/nombre y la URL de GitHub. El propio orquestador queda excluido. Para Brave se conserva la clave brave-video-downloader en SQLite y Dokploy y se usa video-downloader-plugin en GitHub.
+El alta se inicia al incluir un nuevo repo del propietario en ENABLED_REPOS y BATCH_REPOS de stitch-worker en Dokploy y redesplegar. Si se omite BATCH_REPOS se usa ENABLED_REPOS. Un BATCH_REPOS vacío pausa el procesamiento. Dar acceso al token por sí solo no habilita el repo. Los nombres admiten minúsculas, números y guiones. También se aceptan `propietario/nombre` y `https://github.com/propietario/nombre` para la cuenta configurada. Una URL de perfil o de otra cuenta se rechaza. El propio orquestador queda excluido. Para Brave se conserva la clave brave-video-downloader en SQLite y Dokploy y se usa video-downloader-plugin en GitHub.
 
 1. Incorporar el repo al alcance de la credencial de GitHub. Configurar sus dos rutinas de Claude Code y su workspace de Loop. Por ejemplo, para mi-proyecto se usan MI_PROYECTO_ROUTINE_ID, MI_PROYECTO_ROUTINE_TOKEN, MI_PROYECTO_OPUS_ROUTINE_ID, MI_PROYECTO_OPUS_ROUTINE_TOKEN y MI_PROYECTO_STITCH_WORKSPACE.
 2. En Stitch Loop, elegir Context → Code → menú del repo → Edit base branch → develop. La selección fija tanto el punto de partida de las tareas como el destino de sus PRs. Si queda en blanco, Loop hereda la rama predeterminada de GitHub. El alta publica además un contexto con las reglas de integración una vez por versión y espacio.

@@ -90,3 +90,5 @@ Local verification for 44 on e955ead passed with Bun 1.4.5, frozen install, Biom
 - [x] 46. Verify CLI timeouts, worker shutdown, pending reviews and refreshes, and run the repository gates.
 
 Local verification for 45–46 passed on Bun 1.4.5 with a frozen install, Biome, typecheck, 1,058 Bun tests and 55 PC CI tests. A clean worker exited successfully on each signal and both temporary databases passed integrity checks. Verify the published image, replica and first tick separately in production.
+
+- [x] 47. Test removal and restoration of the batch list with an already bound selector.

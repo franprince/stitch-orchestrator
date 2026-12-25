@@ -25,6 +25,7 @@ import { githubRetryAt } from "./github";
 import { publicStatus } from "./health";
 import { ownRepo } from "./loop-api";
 import type { LoopApps } from "./loop-apps";
+import { createLoopTargets, type LoopTargetsDeps } from "./loop-targets";
 import { type Loops, validLoopLimit } from "./loops";
 import { batchSummaries, classify, Metrics, type Row } from "./metrics";
 import type { GitHubLogin } from "./oauth";
@@ -153,6 +154,10 @@ function actionResponse(
   return Response.json({ ...body, csrf: session.csrf }, { headers });
 }
 
+export interface DashboardOptions {
+  bindWorker?: boolean;
+}
+
 export class Dashboard {
   sessions = new Map<string, Session>();
   lastTick = 0;
@@ -188,75 +193,15 @@ export class Dashboard {
     public publish: Repo[],
     public login: GitHubLogin,
     public batchRepos: Repo[] = repos,
+    options: DashboardOptions = {},
   ) {
     this.metrics = new Metrics(worker.q.db);
     this.resolutions = new BlockResolutions(worker, this.metrics);
-    worker.loopTargets = (repo, conflictRepair) => {
-      if (!this.configured || !this.batchRepos.includes(repo) || repo === ownRepo) return [];
-      const linked = this.loops?.automaticPRs(repo);
-      if (!linked?.size) return [];
-      if (conflictRepair && !linked.has(conflictRepair.num)) return [];
-      const open = this.metrics
-        .openPullRows(repo, conflictRepair ? [conflictRepair.num] : linked)
-        .filter(
-          (r) =>
-            linked.has(r.num) &&
-            r.state === "OPEN" &&
-            !r.draft &&
-            r.base === "develop" &&
-            !r.rejected &&
-            // An isolated repair needs the Loop link even when the dashboard
-            // already knows about the conflict. Ordinary reviews still wait.
-            (conflictRepair
-              ? conflictRepair.num === r.num &&
-                conflictRepair.sha === r.sha &&
-                r.reviewDecision !== "CHANGES_REQUESTED" &&
-                this.conflicts.status(r).result === "ready"
-              : !r.conflict) &&
-            r.scope?.status === "ok",
-        );
-      if (!open.length) return [];
-      const history = worker.listForPRs(
-        repo,
-        open.map((r) => r.num),
-      );
-      const active = classify(open, history).filter((r) => !r.integrated);
-      if (!active.length) return [];
-      const needsReassessCheck = active.some((r) => !r.conflict);
-      const historyIndex = needsReassessCheck ? indexHistory(history) : undefined;
-      const controlState = needsReassessCheck ? worker.controls.read() : undefined;
-      const stopped = needsReassessCheck ? worker.controls.stopped(repo) : false;
-      const emptyRequests: ReviewRequestMap = new Map();
-      const resolutionContext =
-        historyIndex && controlState
-          ? {
-              historyIndex,
-              requests: emptyRequests,
-              controls: controlState,
-              isStopped: () => stopped,
-            }
-          : undefined;
-      return active.map((row) => {
-        let loopReassess = false;
-        if (!row.conflict && resolutionContext && !worker.requests.get(row)) {
-          const resolution = this.resolutions.action(history, row, resolutionContext);
-          loopReassess =
-            resolution?.status === "manual" &&
-            resolution.reassess === "manual" &&
-            !resolution.error &&
-            !resolution.astra &&
-            !historyIndex?.byId.get(resolution.batch)?.astra;
-        }
-        return {
-          repo,
-          num: row.num,
-          sha: row.sha,
-          astraBatch: loopReassess ? row.batchId : undefined,
-        };
-      });
-    };
     this.codex = new OrchestratorReviews(worker.q.db, worker.controls);
     this.conflicts = new ConflictFixes(worker);
+    if (options.bindWorker !== false) {
+      worker.loopTargets = createLoopTargets(this.loopTargetsDeps());
+    }
     this.dataVersionStmt = worker.q.db.query<{ data_version: number }, []>("PRAGMA data_version");
     this.oldestEligibilityStmt = worker.q.db.query<{ oldest: number | null }, [number]>(
       "SELECT MIN(updated) AS oldest FROM pr_eligibility WHERE updated >= ?",
@@ -264,6 +209,17 @@ export class Dashboard {
     this.totalChangesStmt = worker.q.db.query<{ changes: number }, []>(
       "SELECT total_changes() AS changes",
     );
+  }
+  loopTargetsDeps(): LoopTargetsDeps {
+    return {
+      isConfigured: () => this.configured,
+      acceptsBatches: (repo) => this.batchRepos.includes(repo),
+      automaticPRs: (repo) => this.loops?.automaticPRs(repo),
+      metrics: this.metrics,
+      worker: this.worker,
+      conflicts: this.conflicts,
+      resolutions: this.resolutions,
+    };
   }
   private reviewRows(
     history: Batch[],
