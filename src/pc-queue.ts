@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { checks, workflows } from "./ci";
 import { projects } from "./dependency-review";
 import { ownRepo } from "./loop-api";
+import { pendingChecks } from "./loop-checks";
 import { managedJobs, managedWorkflow } from "./managed-ci";
 import { waitingOnPC } from "./pc-ci";
 import { builtins, fullName } from "./queue";
@@ -18,7 +19,7 @@ export function managedProjects(db: Database, enabled: string[]) {
   );
 }
 
-export function activeProjects(db: Database, enabled: string[]) {
+function activeProjects(db: Database, enabled: string[]) {
   const settings = db
     .query<{ data: string }, []>("SELECT data FROM review_controls WHERE id=1")
     .get();
@@ -240,6 +241,7 @@ if (import.meta.main) {
     JSON.stringify(
       process.argv[2] === "managed"
         ? {
+            loopChecks: pendingChecks(db, managedProjects(db, enabled)),
             projects: managedProjects(db, enabled).map(fullName),
             production: productionRequest(db, enabled, releases),
             fallback: activeProjects(db, enabled).map(fullName),

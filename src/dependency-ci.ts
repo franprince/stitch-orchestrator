@@ -26,7 +26,11 @@ export type FailedJob = {
 };
 export type RetryCursor = Pick<FailedJob, "workflow" | "run" | "attempt"> & { created: number };
 type Gate =
-  | { state: "passed" | "waiting" | "blocked"; pc?: PCRequest }
+  | {
+      state: "passed" | "waiting" | "blocked";
+      pc?: PCRequest;
+      replacement?: { run: number; job: number };
+    }
   | { state: "failed"; failures: FailedJob[] };
 const blocked: Gate = { state: "blocked" };
 // Only the latest run per workflow counts. A successful rollup can be
@@ -42,6 +46,7 @@ export async function dependencyCI(
   if (repo === ownRepo) {
     for (const [path, name] of orchestratorJobs) required.set(".github/workflows/" + path, [name]);
   } else if (workflows[repo]) required.set(".github/workflows/" + workflows[repo], checks[repo]);
+  let replacement: { run: number; job: number } | undefined;
   const failures: FailedJob[] = [];
   const runs = await api(prRunsPath(head));
   if (
@@ -218,6 +223,15 @@ export async function dependencyCI(
           r.actor?.login === "franprince" &&
           r.run_attempt === 1 &&
           store;
+        if (
+          pc &&
+          previous &&
+          !previous.custom &&
+          r.id > previous.run &&
+          Number.isSafeInteger(j.id) &&
+          j.id > 0
+        )
+          replacement = { run: r.id, job: j.id };
         if (!pc && j.labels[0] !== "ubuntu-24.04") return blocked;
         if (
           j.conclusion === "success" &&
@@ -274,5 +288,5 @@ export async function dependencyCI(
   }
   if (failures.length > 5) return blocked;
   if (failures.length) return { state: "failed", failures: failures.sort((a, b) => a.id - b.id) };
-  return { state: "passed" };
+  return { state: "passed", ...(replacement && { replacement }) };
 }

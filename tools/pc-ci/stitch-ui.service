@@ -1,0 +1,11 @@
+[Unit]
+Description=Verify and deploy dashboard-only Stitch merges
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/stitch-ui
+EnvironmentFile=%h/.local/share/stitch-ui/host.env
+ExecStart=/usr/bin/python3 -IBu ui_rollout.py --apply
+TimeoutStartSec=40min
+UMask=0077
+NoNewPrivileges=true
