@@ -1,7 +1,7 @@
 import { apiQuotas } from "./api-quotas";
 import { jobLog } from "./dependency-log";
 import { ownRepo } from "./loop-api";
-import { fullName, type Repo, slug, targets } from "./queue";
+import { builtins, fullName, type Repo, slug, targets } from "./queue";
 export type API = (path: string, method?: string, body?: object) => Promise<any>;
 const repoPath = (repo: Repo, path: string) => "repos/" + fullName(repo) + (path ? "/" + path : "");
 
@@ -174,7 +174,7 @@ function observeQuota(res: Response) {
   }
 }
 
-function repository(repo: Repo, request?: typeof fetch): API {
+function repository(repo: Repo, request?: typeof fetch, cacheReads = false): API {
   return async (path, method = "GET", body) => {
     const token = process.env.GITHUB_TOKEN;
     if (!token) throw Error("Missing GITHUB_TOKEN");
@@ -187,7 +187,8 @@ function repository(repo: Repo, request?: typeof fetch): API {
     const log = method === "GET" && /^actions\/jobs\/[1-9]\d*\/logs$/.test(path);
     const key = repoPath(repo, path);
     const revalidate =
-      method === "GET" && /^(pulls[/?]|branches\/develop$|issues\/\d+\/comments)/.test(path);
+      method === "GET" &&
+      (cacheReads || /^(pulls[/?]|branches\/develop$|issues\/\d+\/comments)/.test(path));
     const cached = revalidate ? validators.get(key) : undefined;
     const res = await (request ?? fetch)("https://api.github.com/" + key, {
       method,
@@ -443,6 +444,13 @@ export function loopPullAPI(repo: string, pr: number, sha: string, request = fet
         /^actions\/runs\/[1-9]\d*\/(?:attempts\/[1-9]\d*\/)?jobs\?per_page=100$/.test(path))
     )
       return api(path);
+    if (
+      method === "PUT" &&
+      path === pull + "/update-branch" &&
+      repo !== ownRepo &&
+      !Object.hasOwn(builtins, repo)
+    )
+      return api(path, method, { expected_head_sha: sha });
     if (method === "PUT" && path === pull + "/merge" && repo !== ownRepo)
       return api(path, method, { sha, merge_method: "merge" });
     if (method === "PATCH" && path === pull) return api(path, method, { state: "closed" });
@@ -539,5 +547,22 @@ export function dependencyAPI(repo: string, request = fetch): API {
         description: "Validar el PR individual revisado por Stitch",
       });
     throw Error("Invalid dependency operation");
+  };
+}
+
+// Dashboard reads include the orchestrator and imported projects without granting a writer.
+export function postMergeAPI(repo: string, request = fetch): API {
+  if (!/^[a-z0-9][a-z0-9-]{0,99}$/.test(repo)) throw Error("Invalid project");
+  const api = repository(repo, request, true);
+  return (path, method = "GET", body) => {
+    if (
+      method !== "GET" ||
+      body ||
+      !/^(branches\/(main|develop)|git\/commits\/[a-f0-9]{40}|actions\/runs(\?event=push&(head_sha=[a-f0-9]{40}|branch=stitch-pc%2F[\w-]+)&per_page=100|\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100))$/.test(
+        path,
+      )
+    )
+      throw Error("Invalid post-merge read");
+    return api(path);
   };
 }

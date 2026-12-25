@@ -38,9 +38,12 @@ import {
 } from "./candidate";
 import {
   actionsGate,
+  batchCIReads,
+  CIReadUnavailable,
   type Corrections,
   checks,
   compareEdits,
+  interruptedCI,
   isOpenDevelopPR,
   latestRun,
   type PreviousPC,
@@ -141,6 +144,7 @@ export type Batch = {
   pc?: PCRequest;
   previousPC?: PreviousPC;
   retryAfter?: number;
+  autoRetryAttempted?: boolean;
   previous_pr?: number;
   message?: string;
   ciUrl?: string;
@@ -605,7 +609,7 @@ export class Worker {
       loopBudget(q.db).meter(request, repo, "repair"),
     );
     this.requests = new ReviewRequests(q.db);
-    this.client = (r) => this.controls.guard(r, client(r));
+    this.client = (r) => this.controls.guard(r, batchCIReads(client(r)));
     q.db.run(`
       CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS open_integrations(repo TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -1935,7 +1939,7 @@ export class Worker {
       }
       return true;
     } catch (error) {
-      if (error === superseded) return false;
+      if (error === superseded || error instanceof CIReadUnavailable) return false;
       // Don't leak CLI output, tokens, or patch contents to logs/dashboard.
       checkpoint("hold", reviewHoldMessage(stopped(), Boolean(b.cloud)));
       return false;
@@ -3238,6 +3242,7 @@ export class Worker {
       return this.save(b, "hold", "CI timeout", { code: "ci_timeout" });
     let verdict: ReturnType<typeof status> | "blocked" | undefined;
     let ciDetail: string | undefined;
+    let interrupted = false;
     if (b.direct) {
       const res = await checkOriginal(api, b, p, () => this.save(b, "checking"), {
         ownerId: this.env.DASHBOARD_OWNER_ID,
@@ -3256,6 +3261,7 @@ export class Worker {
         if (res.runUrl) b.ciUrl = res.runUrl;
         verdict = res.state;
         ciDetail = res.detail;
+        interrupted = !!res.interrupted;
       }
     } else if (this.needsFix(b, inputs.failures)) {
       verdict = "failed";
@@ -3268,13 +3274,17 @@ export class Worker {
       };
       const gate = await actionsGate(
         b.retryAfter
-          ? { ...gateTarget, original: { pr: b.pr, base: b.base_sha, after: b.retryAfter } }
+          ? {
+              ...gateTarget,
+              original: { pr: b.pr, base: b.base_sha, after: b.retryAfter, retry: true },
+            }
           : { ...gateTarget, pr: b.pr, base: "develop" },
         api,
       );
       if (gate.runUrl) b.ciUrl = gate.runUrl;
       verdict = gate.state;
       ciDetail = gate.detail;
+      interrupted = !!gate.interrupted;
     }
     // Additional registered batch projects can have several native PR workflows.
     // Keep the ordinary batch gate and also verify every member of a PC retry.
@@ -3299,8 +3309,8 @@ export class Worker {
       if (gate.state === "blocked" || gate.state === "waiting") verdict = "blocked";
       else if (gate.state === "failed") verdict = "failed";
     }
-    if (verdict === "blocked")
-      return this.save(
+    if (verdict === "blocked") {
+      this.save(
         b,
         "hold",
         ciDetail ? "Required CI unavailable · " + ciDetail : "Required CI unavailable",
@@ -3309,6 +3319,9 @@ export class Worker {
           ...(ciDetail ? { params: { detail: ciDetail } } : {}),
         },
       );
+      if (interrupted) await this.retryInterrupted(b, api);
+      return;
+    }
     if (
       p.base.repo?.private === true &&
       Object.hasOwn(builtins, b.repo) &&
@@ -3368,6 +3381,24 @@ export class Worker {
         return this.save(b, "hold", "Too many checks", {
           code: "too_many_checks",
         });
+      // Nihongo integration PRs normally use the Checks API. Confirm an
+      // interrupted required job against Actions before requesting a retry.
+      if (
+        !verdict &&
+        runs.check_runs.some(
+          (x: any) =>
+            x.app?.id === 15368 && checks[b.repo].includes(x.name) && interruptedCI(x.conclusion),
+        ) &&
+        runs.check_runs.every(
+          (x: any) =>
+            x.status === "completed" &&
+            (interruptedCI(x.conclusion) ||
+              ["success", "skipped", "neutral"].includes(x.conclusion)),
+        )
+      ) {
+        this.save(b, "hold", "External or infrastructure failure", { code: "external_ci_failure" });
+        return this.retryInterrupted(b, api);
+      }
       const checksStatus = status(b.repo, runs.check_runs);
       if (verdict === "failed" && checksStatus !== "failed")
         return this.save(b, "hold", "External or infrastructure failure", {
@@ -3688,36 +3719,52 @@ export class Worker {
       !this.requests.pending(b.repo).some((r) => b.items.some((i) => i.pr === r.num))
     );
   }
+  private async retryInterrupted(b: Batch, api: API) {
+    if (b.pc || b.retryAfter || b.autoRetryAttempted) return;
+    await this.requestRetry(b, api, () => true, true);
+  }
+
+  private async requestRetry(b: Batch, api: API, authorized: () => boolean, automatic: boolean) {
+    const current = () =>
+      authorized() &&
+      this.canRetryCI(b) &&
+      this.hasSlot(b.repo) &&
+      JSON.stringify(this.findById(b.id)) === JSON.stringify(b);
+    if (!current()) return "stale";
+    const inputs = await this.inputs(b, api);
+    if (typeof inputs === "string" || this.needsFix(b, inputs.failures) || !current())
+      return "stale";
+    return retryRun(
+      b,
+      api,
+      current,
+      (after) => {
+        // A definite refusal restores manual retry eligibility, but must
+        // not cause an automatic POST on every subsequent poll.
+        if (automatic) b.autoRetryAttempted = true;
+        const original = structuredClone(b);
+        delete b.pc;
+        delete b.recoveryChecked;
+        if (b.direct) b.direct.ci = { after, start: Date.now() };
+        b.retryAfter = after;
+        this.save(b, "waiting", retryWait);
+        return () => {
+          if (JSON.stringify(this.findById(b.id)) === JSON.stringify(b))
+            this.save(original, original.state, original.message, original.reason);
+        };
+      },
+      automatic,
+    );
+  }
+
   async retryCI(id: string, head: string, enabled: Repo[], authorized: () => boolean) {
     // Serialize with the poller so a stale waiting snapshot can't undo the cursor.
     while (this.running) await this.running.catch(() => {});
     const b = this.findById(id);
     if (!b || b.head !== head || !enabled.includes(b.repo)) return "stale";
-    const current = () =>
-      authorized() &&
-      this.canRetryCI(b) &&
-      this.hasSlot(b.repo) &&
-      JSON.stringify(this.findById(id)) === JSON.stringify(b);
-    if (!current()) return "stale";
-    const run = async () => {
-      const api = this.client(b.repo);
-      const inputs = await this.inputs(b, api);
-      if (typeof inputs === "string" || this.needsFix(b, inputs.failures) || !current())
-        return "stale";
-      return retryRun(b, api, current, (after) => {
-        const original = structuredClone(b);
-        delete b.pc;
-        delete b.recoveryChecked;
-        if (b.direct) b.direct.ci = { after, start: Date.now() };
-        else b.retryAfter = after;
-        this.save(b, "waiting", retryWait);
-        return () => {
-          if (JSON.stringify(this.findById(id)) === JSON.stringify(b))
-            this.save(original, original.state, original.message, original.reason);
-        };
-      });
-    };
-    const ticket = run().catch(() => "unavailable");
+    const ticket = this.requestRetry(b, this.client(b.repo), authorized, false).catch(
+      () => "unavailable",
+    );
     this.running = ticket.then(() => {
       this.running = undefined;
     });
@@ -3747,7 +3794,12 @@ export class Worker {
     // Each project advances at most once per cycle. Even after a limit
     // reduction all existing batches must still reach a terminal state.
     const work = running.map(async (b) => {
-      await this.step(b, false, participants);
+      try {
+        await this.step(b, false, participants);
+      } catch (error) {
+        if (!(error instanceof CIReadUnavailable)) throw error;
+        console.warn("CI check deferred", b.repo, b.id);
+      }
       await this.reconcileHolds([b.repo]);
       await this.continueScope(b.repo, participants);
     });
