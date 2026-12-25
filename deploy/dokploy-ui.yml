@@ -17,7 +17,7 @@ services:
       traefik.http.routers.stitch-dashboard-ui.priority: "1000"
       traefik.http.routers.stitch-dashboard-ui.rule: >-
         Host(`stitch.franprince.dev`) && (Method(`GET`) || Method(`HEAD`)) &&
-        (Path(`/dashboard`) || Path(`/assets/inter.woff2`) || Path(`/assets/observatory.png`))
+        (Path(`/dashboard`) || PathPrefix(`/assets/`))
       traefik.http.routers.stitch-dashboard-ui.service: stitch-dashboard-ui
       traefik.http.services.stitch-dashboard-ui.loadbalancer.server.port: "3181"
 networks:

@@ -929,15 +929,14 @@ const server = Bun.serve({
     }
     const data = panel.snapshot(csrf);
     if (pathname === "/dashboard/data") return Response.json(data);
-    const nonce = crypto.randomUUID();
     const html =
-      pathname === "/dashboard/signed-out" ? loginPage(false) : dashboardPage(data, nonce, true);
+      pathname === "/dashboard/signed-out" ? loginPage(false) : dashboardPage(data, "", true);
     return new Response(html, {
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "Referrer-Policy": "same-origin",
-        "Content-Security-Policy": `default-src 'none'; ${assetPolicy} connect-src 'self'; script-src 'nonce-${nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+        "Content-Security-Policy": `default-src 'none'; ${assetPolicy} connect-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
       },
     });
   },

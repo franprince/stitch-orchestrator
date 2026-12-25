@@ -25,7 +25,7 @@ docker compose -f deploy/dokploy-ui.yml config --quiet
 ```
 
 5. Anotá el identificador de la tarea activa del worker y un lote en curso. Desplegá manualmente **solo** `stitch-ui`. Su control interno `GET /health` en 3181 exige que el worker responda 401 a una consulta anónima del snapshot. Si falla, revisá la resolución de DNS, el puerto, la red y la configuración de OAuth del worker. El estado público `/health` conserva el significado del ciclo del worker.
-6. Confirmá que la regla HTTPS de la UI tenga [prioridad](https://doc.traefik.io/traefik/reference/routing-configuration/http/routing/rules-and-priority/) sobre la regla general. Solo captura GET y HEAD de `/dashboard`, `/assets/inter.woff2` y `/assets/observatory.png`. Todas las demás rutas, incluidas `/dashboard/data`, `/dashboard/login`, `/dashboard/callback`, las acciones POST, `/` y `/health`, siguen en el worker.
+6. Confirmá que la regla HTTPS de la UI tenga [prioridad](https://doc.traefik.io/traefik/reference/routing-configuration/http/routing/rules-and-priority/) sobre la regla general. Solo captura GET y HEAD de `/dashboard` y `/assets/` (incluyendo los paquetes versionados de CSS/JS, `/assets/inter.woff2` y `/assets/observatory.png`). Todas las demás rutas, incluidas `/dashboard/data`, `/dashboard/login`, `/dashboard/callback`, las acciones POST, `/` y `/health`, siguen en el worker.
 
 ```sh
 curl -fsS -D - -o /dev/null https://stitch.franprince.dev/dashboard | grep -i '^x-stitch-ui: standalone'

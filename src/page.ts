@@ -1,21 +1,7 @@
 import type { Dashboard } from "./dashboard";
 import { antenna, avatar, rocket } from "./ui/art";
-import { brand, frame, gatePage, uiText } from "./ui/frame";
+import { brand, dashboardAssets, frame, gatePage } from "./ui/frame";
 import { icon, symbols } from "./ui/icons";
-
-const css =
-  uiText("panel.css") + uiText("batch-map.css") + uiText("loops.css") + uiText("processing.css");
-const client =
-  uiText("classification.js") +
-  uiText("batch-map.js") +
-  uiText("loops.js") +
-  uiText("selector.js") +
-  uiText("processing.js") +
-  uiText("resolution.js") +
-  uiText("conflicts.js") +
-  uiText("unblock.js") +
-  uiText("reasons.js") +
-  uiText("panel.js");
 
 export function loginPage(error: boolean) {
   return gatePage(
@@ -329,7 +315,7 @@ const help = `<dialog id="help" aria-labelledby="guide">
 
 export function dashboardPage(
   data: ReturnType<Dashboard["snapshot"]>,
-  nonce: string,
+  _nonce = "",
   preview = false,
 ) {
   const csrf = '<input type="hidden" name="csrf" value="' + data.csrf + '">';
@@ -446,11 +432,8 @@ ${help}
     </div>
   </form>
 </dialog>
-<script nonce="${nonce}">
-"use strict";
-let data = ${JSON.stringify(data).replaceAll("<", "\\u003c")};
-${client}
-</script>`,
-    css,
+<script id="dashboard-data" type="application/json">${JSON.stringify(data).replaceAll("<", "\\u003c")}</script>
+<script src="${dashboardAssets.dashboardJs.path}" defer></script>`,
+    dashboardAssets.dashboardCss.path,
   );
 }
