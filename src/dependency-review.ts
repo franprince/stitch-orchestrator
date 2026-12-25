@@ -14,8 +14,19 @@ import { rejectionLabel } from "./review-report";
 
 export type Dependency = { repo: string; pr: number; branch: string; base: string; head: string };
 export const subject = (x: Dependency) => x.repo + "/" + x.pr;
-export function projects(_db: Database, enabled: string[]) {
-  return new Set([ownRepo, ...enabled.filter((r) => r && r !== ownRepo).map(projectName)]);
+export function projects(db: Database, enabled: string[]) {
+  const imports = db
+    .query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='loop_imports'")
+    .get()
+    ? db
+        .query<{ repo: string }, []>("SELECT repo FROM loop_imports")
+        .all()
+        .map((x) => x.repo)
+    : [];
+  return new Set([
+    ownRepo,
+    ...[...enabled, ...imports].filter((r) => r && r !== ownRepo).map(projectName),
+  ]);
 }
 export function active(controls: ReviewControls, repo: string) {
   const settings = controls.read();

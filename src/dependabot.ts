@@ -54,25 +54,27 @@ export function dependencyStatus(
   enabled: string[],
   now = Date.now(),
 ): DependencyStatusSnapshot {
-  const allowed = [...projects(db, enabled)];
-  const placeholders = allowed.map(() => "?").join(",");
-  let rows: Array<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated">>;
   try {
-    rows = db
-      .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated">, string[]>(
-        `SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-         WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
-         UNION ALL
-         SELECT repo,pr,branch,status,started,updated FROM (
-           SELECT repo,pr,branch,status,started,updated FROM dependency_prs
-           WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing')
-           ORDER BY updated DESC LIMIT 10
-         )`,
-      )
-      .all(...allowed, ...allowed);
+    if (!db.query("SELECT 1 FROM dependency_prs LIMIT 1").get()) {
+      return { active: [], recent: [], deferredRepos: [] };
+    }
   } catch {
     return { active: [], recent: [], deferredRepos: [] };
   }
+  const allowed = [...projects(db, enabled)];
+  const placeholders = allowed.map(() => "?").join(",");
+  const rows = db
+    .query<Pick<Row, "repo" | "pr" | "branch" | "status" | "started" | "updated">, string[]>(
+      `SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+       WHERE repo IN (${placeholders}) AND status IN ('sync','review','waiting','diagnosing')
+       UNION ALL
+       SELECT repo,pr,branch,status,started,updated FROM (
+         SELECT repo,pr,branch,status,started,updated FROM dependency_prs
+         WHERE repo IN (${placeholders}) AND status NOT IN ('sync','review','waiting','diagnosing')
+         ORDER BY updated DESC LIMIT 10
+       )`,
+    )
+    .all(...allowed, ...allowed);
   const cutoff = now - 3 * minute;
   const enabledSet = new Set(enabled);
   const active: DependencyStatusItem[] = [];
@@ -120,9 +122,6 @@ export class Dependencies {
   ) {
     db.run(`CREATE TABLE IF NOT EXISTS dependency_prs(
     repo TEXT,pr INTEGER,branch TEXT,base TEXT,head TEXT,status TEXT,started INTEGER,updated INTEGER,pc TEXT,PRIMARY KEY(repo,pr))`);
-    const allowed = [...projects(db, enabled)];
-    const placeholders = allowed.map(() => "?").join(",");
-    db.run(`DELETE FROM dependency_prs WHERE repo NOT IN (${placeholders})`, allowed);
     this.effects = new LoopEffects(db);
     this.controls = new ReviewControls(db);
   }

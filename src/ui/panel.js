@@ -4878,7 +4878,7 @@ function dependabotSection(expand = false) {
     el(
       "p",
       "dependabot-note muted",
-      "Alcance estricto: solo repos habilitados en el servidor y stitch-orchestrator. Las apps importadas de Loops no se inscriben.",
+      "Alcance: proyectos habilitados en el servidor, stitch-orchestrator y apps importadas en Loops.",
     ),
     ...(deferredRepos.length
       ? [

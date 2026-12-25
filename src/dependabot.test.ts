@@ -28,7 +28,7 @@ const original =
   '    "binary": ["binary@1.0.0", "", { "os": "linux", "cpu": "arm", "libc": "glibc" }, "sha512-abc="],';
 const missing = original.replace(', "libc": "glibc"', "");
 const platformPatch = "-" + original + "\n+" + missing + "\n-old\n+new";
-function fixture(repo = store, enabledList = repo === store ? [repo] : []) {
+function fixture(repo = store) {
   const db = new Worker(new Queue()).q.db;
   const dest = { full_name: fullName(repo), private: true };
   const pr = {
@@ -95,7 +95,7 @@ function fixture(repo = store, enabledList = repo === store ? [repo] : []) {
   }));
   const writes: unknown[] = [];
   const reviews: unknown[] = [];
-  const enabled = enabledList;
+  const enabled = repo === store ? [repo] : [];
   const branch = { commit: { sha: base } };
   const hooks = { afterJobs: () => {}, loseReply: false, logs: "", workflow: "", dockerfile: "" };
   const content = (data: string) => ({
@@ -264,21 +264,13 @@ test("accepts only same-repo bot updates to develop without human holds", async 
     expect(candidate({ ...pr, ...change }, store)).toBe(false);
   }
 });
-test("loop_imports repos are excluded from Dependabot scope while enabled repos require checks before merging", async () => {
-  const importedOnly = fixture("new-import");
-  importedOnly.db.run("CREATE TABLE loop_imports(repo TEXT)");
-  importedOnly.db.run("INSERT INTO loop_imports VALUES ('new-import')");
-  expect([...projects(importedOnly.db, [])]).toEqual(["stitch-orchestrator"]);
-  expect(projects(importedOnly.db, []).has("new-import")).toBe(false);
-  await importedOnly.worker.tick();
-  expect(await importedOnly.claim()).toBeNull();
-  expect(importedOnly.writes).toEqual([]);
-  expect(
-    importedOnly.db.query("SELECT * FROM dependency_prs WHERE repo='new-import'").all(),
-  ).toEqual([]);
-
-  const { worker, db, vote, writes, runs, expire } = fixture("new-import", ["new-import"]);
-  expect([...projects(db, ["new-import"])]).toEqual(["stitch-orchestrator", "new-import"]);
+test("live imports join without registering unrelated repos or merging absent checks", async () => {
+  const { worker, db, vote, writes, runs, expire } = fixture("new-import");
+  db.run("CREATE TABLE loop_imports(repo TEXT)");
+  await worker.tick();
+  expect(projects(db, []).has("new-import")).toBe(false);
+  db.run("INSERT INTO loop_imports VALUES ('new-import')");
+  expect([...projects(db, [])]).toEqual(["stitch-orchestrator", "new-import"]);
   await vote();
   const run = runs.pop()!;
   await worker.tick();
@@ -1053,8 +1045,8 @@ test("project review slots are shared with second opinions, without another Code
   expect(f.prompts).toHaveLength(1);
 });
 
-async function imported(repo: string, enabled: string[] = [repo]) {
-  const f = fixture(repo, enabled);
+async function imported(repo: string) {
+  const f = fixture(repo);
   f.db.run("CREATE TABLE loop_imports(repo TEXT)");
   f.db.run("INSERT INTO loop_imports VALUES(?)", [repo]);
   f.run.path = managedWorkflow;
@@ -1086,13 +1078,13 @@ function finishPC(f: Case) {
   j.labels = ["stitch-pc-43"];
   j.steps = [{ name: "Run project checks", conclusion: "success" }];
 }
-test("Bookmark and future private enabled repos use one review, billing proof and a fresh job before merging", async () => {
+test("Bookmark and future private imports use one review, billing proof and a fresh job before merging", async () => {
   for (const repo of ["bookmark-save", "next-project"]) {
     const f = await imported(repo);
-    expect(managedProjects(f.db, [repo])).toEqual([repo]);
+    expect(managedProjects(f.db, [])).toEqual([repo]);
     await f.vote();
     await f.worker.tick();
-    const pending = requests(f.db, [], [], [repo]);
+    const pending = requests(f.db, []);
     expect(pending).toEqual([
       {
         repo: fullName(repo),
@@ -1111,16 +1103,16 @@ test("Bookmark and future private enabled repos use one review, billing proof an
     f.run.status = "queued";
     f.run.id = 43;
     await f.restart().tick();
-    expect(requests(f.db, [], [], [repo])).toEqual(pending);
+    expect(requests(f.db, [])).toEqual(pending);
     expect(f.writes).toHaveLength(0);
     f.db.run("INSERT INTO pauses VALUES(?,1,NULL)", [repo]);
-    expect(requests(f.db, [], [], [repo])).toEqual([]);
-    expect(managedProjects(f.db, [repo])).toEqual([]);
+    expect(requests(f.db, [])).toEqual([]);
+    expect(managedProjects(f.db, [])).toEqual([]);
     f.db.run("UPDATE pauses SET ended=2");
     finishPC(f);
     await f.worker.tick();
     expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
-    expect(requests(f.db, [], [], [repo])).toEqual([]);
+    expect(requests(f.db, [])).toEqual([]);
     expect(await f.claim()).toBeNull();
   }
 });
@@ -1160,8 +1152,8 @@ test("imported CI refuses spoofed runners, changed templates, skipped project st
     "removed",
     "pause",
   ]) {
-    const f = await imported("sample-import", mode === "removed" ? [] : ["sample-import"]);
-    if (mode !== "removed") await f.vote();
+    const f = await imported("sample-import");
+    await f.vote();
     finishPC(f);
     if (mode === "actor") f.run.actor.login = "stranger";
     if (mode === "label") f.jobs[0].labels = ["stitch-pc-42"];
@@ -1175,7 +1167,7 @@ test("imported CI refuses spoofed runners, changed templates, skipped project st
     if (mode === "pause") f.db.run("INSERT INTO pauses VALUES('sample-import',1,NULL)");
     await f.worker.tick();
     expect(f.writes).toEqual([]);
-    expect(requests(f.db, [], [], mode === "removed" ? [] : ["sample-import"])).toEqual([]);
+    expect(requests(f.db, [])).toEqual([]);
   }
 });
 test("a real failure in imported CI takes the repair path instead of requesting a runner", async () => {
@@ -1404,8 +1396,8 @@ test("post-prepareLabel PR or CI state changes abort requestCI without re-downlo
   }
 });
 
-async function nativeFixture(repo: string, enabled: string[] = [repo]) {
-  const f = fixture(repo, enabled);
+async function nativeFixture(repo: string) {
+  const f = fixture(repo);
   f.db.run("CREATE TABLE loop_imports(repo TEXT)");
   f.db.run("INSERT INTO loop_imports VALUES(?)", [repo]);
   f.hooks.workflow = (
@@ -1422,7 +1414,7 @@ test("an imported custom workflow keeps its job name across a restart and never 
   const f = await nativeFixture(repo);
   await f.vote();
   await f.worker.tick();
-  const queued = requests(f.db, [], [], [repo]);
+  const queued = requests(f.db, []);
   expect(queued).toHaveLength(1);
   expect(queued[0]).toMatchObject({
     repo: fullName(repo),
@@ -1434,20 +1426,22 @@ test("an imported custom workflow keeps its job name across a restart and never 
   f.run.id = 43;
   f.run.status = "queued";
   await f.restart().tick();
-  expect(requests(f.db, [], [], [repo])).toEqual(queued);
-  expect(requests(f.db, [], [], [])).toEqual([]);
+  expect(requests(f.db, [])).toEqual(queued);
+  f.db.run("DELETE FROM loop_imports");
+  expect(requests(f.db, [])).toEqual([]);
+  f.db.run("INSERT INTO loop_imports VALUES(?)", [repo]);
   finishPC(f);
   f.jobs[0].steps = [{ name: "Run tests", conclusion: "success" }];
   f.pr.mergeable_state = "unstable";
   await f.restart().tick();
-  expect(requests(f.db, [], [], [repo])).toHaveLength(0);
+  expect(requests(f.db, [])).toHaveLength(0);
   expect(f.writes).toEqual([]);
   f.pr.mergeable_state = "clean";
   f.expire();
   await f.restart().tick();
   expect(f.writes).toEqual([["pulls/12/merge", "PUT", { sha: head, merge_method: "merge" }]]);
   expect(await f.claim()).toBeNull();
-  expect(requests(f.db, [], [], [repo])).toHaveLength(0);
+  expect(requests(f.db, [])).toHaveLength(0);
 });
 
 test("a downstream job skipped after billing is still mandatory on the retry", async () => {
@@ -1570,7 +1564,7 @@ test("two workflows share one PC reservation and both latest attempts must run",
   expect((await dependencyCI(client, x)).state).toBe("blocked");
 });
 
-test("Dependencies startup prunes orphaned dependency_prs rows and dependencyStatus reports active holds and last 10 outcomes", () => {
+test("imported non-enabled apps stay in Dependabot scope, preserve dependency_prs on restart, and appear in dependencyStatus", () => {
   const db = new Worker(new Queue()).q.db;
   db.run("CREATE TABLE loop_imports(repo TEXT)");
   db.run("INSERT INTO loop_imports VALUES ('imported-only')");
@@ -1624,12 +1618,17 @@ test("Dependencies startup prunes orphaned dependency_prs rows and dependencySta
     ]);
   }
 
-  // Startup deletes out-of-scope rows (imported-only) while preserving enabled repos and ownRepo.
+  expect(projects(db, ["spoty-stats"]).has("imported-only")).toBe(true);
+
+  // Restarting Dependencies must not delete existing dependency_prs rows for imported apps.
   new Dependencies(db, ["spoty-stats"]);
-  expect(db.query("SELECT * FROM dependency_prs WHERE repo='imported-only'").all()).toEqual([]);
+  expect(db.query("SELECT pr,status FROM dependency_prs WHERE repo='imported-only'").all()).toEqual(
+    [{ pr: 99, status: "review" }],
+  );
 
   const snap = dependencyStatus(db, ["spoty-stats"], now);
   expect(snap.active.map((r) => [r.repo, r.pr, r.status, r.busy])).toEqual([
+    ["imported-only", 99, "review", true],
     ["spoty-stats", 142, "review", true],
     ["stitch-orchestrator", 7, "waiting", false],
   ]);
