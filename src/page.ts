@@ -312,10 +312,10 @@ const help = `<dialog id="help" aria-labelledby="guide">
   <p><strong>Desbloquear en lote</strong> reúne los PRs de todas las páginas que coinciden con los filtros. Si hay conflictos, revisá las propuestas antes de aplicarlas. Para los bloqueos de revisión, podés pedir una corrección a Astra y Opus o confirmar el cierre en GitHub. Consultá los descartados en <strong>Cerrados</strong>.</p>
   <p><strong>Pedir a Codex</strong> publica <code>@codex review</code> en un PR del orquestador. Si Codex aprueba el commit actual o no encuentra hallazgos, podés elegir <strong>Mergear</strong> y confirmar la integración en <code>develop</code>. La revisión por sí sola nunca hace el merge.</p>
   <h3>Cómo se cuentan los PRs</h3>
-  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>, y los PRs de integración abiertos registrados por el worker. Las integraciones se cuentan por separado de sus PRs de origen y son de solo lectura. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
+  <p>Se incluyen las ramas <code>stitch/</code> del mismo repositorio, incluso hacia <code>main</code>, y los PRs de integración abiertos registrados por el worker. Las integraciones son de solo lectura y se cuentan aparte en <strong>Integraciones abiertas</strong> (filtrables por <strong>Estado del PR → Integraciones del worker</strong>): quedan excluidas de <strong>PRs abiertos</strong>, <strong>Sin lote</strong>, la métrica <strong>Abiertos</strong> y los filtros de estado <strong>Abierto</strong> y <strong>Borrador</strong>. En <strong>Integrados</strong> aparecen los PRs con merge en GitHub o incluidos en un lote integrado para el mismo SHA. Los demás, incluso los cerrados sin integrar, quedan en <strong>Sin integrar</strong>.</p>
   <p>Las métricas abarcan ambas listas. Un PR puede aparecer en varias categorías.</p>
   <dl class="guide">
-    <dt>Abiertos</dt><dd>Abiertos en GitHub y sin integrar, incluidos los borradores.</dd>
+    <dt>Abiertos</dt><dd>PRs de origen abiertos en GitHub y sin integrar, incluidos los borradores; excluye los PRs de integración del worker.</dd>
     <dt>Revisados</dt><dd>Con revisión en GitHub o resultado de lote validado.</dd>
     <dt>Modificados</dt><dd>Con varios commits o un cambio de SHA observado.</dd>
     <dt>Rechazados</dt><dd>Con etiqueta de rechazo o cambios solicitados vigentes.</dd>

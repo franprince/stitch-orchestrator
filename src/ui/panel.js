@@ -1075,7 +1075,7 @@ function canShowReviewAction(r) {
   );
 }
 function prRow(r) {
-  const b = byBatch.get(r.batchId);
+  const b = byBatch.get(r.batchId || r.originBatchId);
   const title = link(r.repo, r.num, r.title);
   title.title = r.title;
   const info = div("pr-info", title, span("", r.repo + " · #" + r.num + " → " + r.base));
@@ -1418,7 +1418,8 @@ function reconcileCategory() {
   const state = $("state").value;
   const review = $("review").value;
   if (
-    (category === "open" && (state === "closed" || state === "merged")) ||
+    (category === "open" &&
+      (state === "closed" || state === "merged" || state === "integration")) ||
     ((category === "reviewed" || category === "rejected") && review === "pending")
   ) {
     category = "";
@@ -1505,40 +1506,51 @@ function goalRing(optimal, goals) {
   return ring;
 }
 
+function boardEmpty(area, text, extra = "") {
+  return span(
+    "board-copy board-na" + (extra ? " " + extra : ""),
+    span("board-area", area),
+    span("", text),
+  );
+}
+
 function boardLoops(repo) {
   const progress = data.loopCapacity?.projects?.[repo];
   const go = () => {
     $("repo").value = repo;
     location.hash = "loops";
   };
-  if (!data.loopRepos?.includes(repo)) return span("board-na", "Sin Loops");
-  const warning = stopped(repo)
-    ? "En pausa"
+  if (!data.loopRepos?.includes(repo)) return boardEmpty("Loops", "Sin Loops", "board-loops");
+  const stale = Boolean(progress?.at && Date.now() - progress.at > 6 * 60_000);
+  const [warning, symbol] = stopped(repo)
+    ? ["En pausa", "pause"]
     : progress?.failed
-      ? "Error de Stitch"
+      ? ["Error de Stitch", "warning"]
       : !progress?.at
-        ? "Sin sincronizar"
-        : Date.now() - progress.at > 6 * 60_000
-          ? "Sin actualizar"
-          : "";
-  if (warning)
+        ? ["Sin sincronizar", "clock"]
+        : stale
+          ? ["Sin actualizar", "clock"]
+          : ["", ""];
+  if (!progress?.at)
     return boardButton(
       repo,
       "loops",
       "Loops · " + warning,
       go,
-      icon("clock"),
+      icon(symbol),
       span(
         "board-copy",
         span("board-area", "Loops"),
         el("strong", "board-warning", warning),
-        span("", progress?.at ? ago(progress.at) : "Ver Loops"),
+        span("", "Ver Loops"),
       ),
     );
   const { optimal, goals, blocked, errors, active, pending, readOnly } = progress;
   const label = goals ? "Óptimos " + optimal + "/" + goals : "Sin objetivos";
+  const prefix = warning ? [warning, stale && ago(progress.at)] : [];
   const detail =
     [
+      ...prefix,
       blocked && blocked + plural(blocked, " bloqueado", " bloqueados"),
       errors && errors + " con error",
       active && active + plural(active, " tarea en curso", " tareas en curso"),
@@ -1557,7 +1569,7 @@ function boardLoops(repo) {
       "board-copy",
       span("board-area", "Loops"),
       el("strong", "", label),
-      span(blocked || errors ? "board-warning" : "", detail),
+      span(warning || blocked || errors ? "board-warning" : "", detail),
     ),
   );
 }
@@ -1586,6 +1598,32 @@ function boardStep(repo, key, state, symbol, detail, action, dialog = false) {
 function boardWork(repo, turn, batch, warning) {
   const counts = data.processingCounts?.[repo];
   const status = turn?.status;
+  if (batch) {
+    const paused = stopped(repo);
+    const state = batchStage(batch);
+    const n = batch.totalItems ?? batch.items.length;
+    const sources = n + plural(n, " PR", " PRs");
+    const batchSummary = batch.pr
+      ? (batch.originalBranch ? "PR original " : sources + " → ") + "#" + batch.pr
+      : [modelName(batch), sources].filter(Boolean).join(" · ");
+    const detail = paused
+      ? batchSummary
+      : status === "pc" && turn.pcUntil && batch.pr
+        ? "PR #" + batch.pr + " · hasta " + timeOfDay(turn.pcUntil) + " ART"
+        : turn.reason || batchSummary;
+    const step = !paused && status === "pc" ? ["CI en PC · no ocupa turno", "blue"] : state;
+    const control = boardStep(
+      repo,
+      "work",
+      step,
+      paused ? "pause" : status === "pc" ? "clock" : "pulse",
+      detail,
+      () => batchDetail(batch),
+      true,
+    );
+    control.title = state[2] || detail;
+    return control;
+  }
   if (stopped(repo))
     return boardStep(
       repo,
@@ -1596,30 +1634,6 @@ function boardWork(repo, turn, batch, warning) {
       () => healthDetail({ tab: "pause" }),
       true,
     );
-  if (batch) {
-    const state = batchStage(batch);
-    const n = batch.totalItems ?? batch.items.length;
-    const sources = n + plural(n, " PR", " PRs");
-    const detail =
-      status === "pc" && turn.pcUntil && batch.pr
-        ? "PR #" + batch.pr + " · hasta " + timeOfDay(turn.pcUntil) + " ART"
-        : turn.reason ||
-          (batch.pr
-            ? (batch.originalBranch ? "PR original " : sources + " → ") + "#" + batch.pr
-            : [modelName(batch), sources].filter(Boolean).join(" · "));
-    const step = status === "pc" ? ["CI en PC · no ocupa turno", "blue"] : state;
-    const control = boardStep(
-      repo,
-      "work",
-      step,
-      status === "pc" ? "clock" : "pulse",
-      detail,
-      () => batchDetail(batch),
-      true,
-    );
-    control.title = state[2] || detail;
-    return control;
-  }
   const waits = {
     blocked: ["En espera", "orange"],
     waiting: ["En espera", "blue"],
@@ -1637,7 +1651,10 @@ function boardWork(repo, turn, batch, warning) {
   }
   const queue = ["active", "eligible", "manual", "blocked"].find((key) => counts?.[key]);
   if (!queue)
-    return span("board-na", counts && !warning ? "Sin actividad" : "Sin datos de revisión");
+    return boardEmpty(
+      "Revisión y CI",
+      counts && !warning ? "Sin actividad" : "Sin datos de revisión",
+    );
   const [, label, tone, symbol] = processingStates[queue];
   return boardStep(repo, "work", [label, tone], symbol, "Ver PRs", () => openQueue(repo, queue));
 }
@@ -1727,7 +1744,7 @@ function postMergeDetail(repo, entry) {
 
 function boardPostMerge(repo) {
   const entry = data.postMerge?.[repo];
-  if (!entry) return span("board-na", span("board-area", "Post-merge"), "Sin datos");
+  if (!entry) return boardEmpty("Post-merge", "Sin datos");
   const state = entry.stale ? ["Sin actualizar", "orange"] : postMergeState(entry.runs);
   const runners = new Set(
     entry.runs.flatMap((run) => run.jobs.map((job) => job.runner)).filter(Boolean),
@@ -1783,7 +1800,7 @@ function boardRelease(repo, latest) {
     control.title = formatReleaseReason(latest) || latest.version;
     return control;
   }
-  if (!enabled) return span("board-na", "Sin releases");
+  if (!enabled) return boardEmpty("Última publicación", "Sin releases");
   const next = !stopped(repo) && settings?.nextAt;
   return boardStep(
     repo,
@@ -3589,6 +3606,41 @@ function retryScopeAction(r) {
   btn.dataset.focusKey = "retry-scope:" + r.repo + "#" + r.num;
   return div("scope-retry", btn, feedback);
 }
+function integrationPRFields(r, batch) {
+  const batchId = batch?.id || r.batchId || r.originBatchId;
+  let batchButton = null;
+  if (batchId) {
+    batchButton = button(
+      "text-link",
+      "Ver lote " + batchId.slice(0, 7),
+      () => void batchDetail(batch || batchId),
+      icon("layers"),
+      "Lote " + batchId.slice(0, 7),
+      icon("arrow"),
+    );
+    batchButton.setAttribute("aria-haspopup", "dialog");
+  }
+  const included = batch?.items?.length
+    ? batch.items.length +
+      " " +
+      plural(batch.items.length, "PR", "PRs") +
+      " (" +
+      batch.items.map((x) => "#" + x.pr).join(", ") +
+      ")"
+    : "";
+  return fields(
+    ["Estado", badge(prState(r))],
+    ["Tipo", "Integración del worker · Solo lectura"],
+    ...(batchButton ? [["Lote asociado", batchButton]] : []),
+    ...(included ? [["PRs incluidos", included]] : []),
+    ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
+    ...(batch && !outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
+    ...(r.modified ? [["Cambios", badge(["Modificado", "orange"])]] : []),
+    ["Destino", r.base],
+    ["SHA actual", r.sha.slice(0, 7)],
+    ["Actualizado", date(r.updated)],
+  );
+}
 function renderPRDetail(detail) {
   const r = detail.pr;
   const batch = detail.batch;
@@ -3602,48 +3654,51 @@ function renderPRDetail(detail) {
   const content = [
     link(r.repo, r.num, r.title, icon("external")),
     ...(r.processing ? [processingInfo(r)] : []),
-    fields(
-      ["Estado", badge(prState(r))],
-      ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
-      ...(kind
-        ? [
-            [
-              "Elegibilidad",
-              badge(
-                providerErrorOnly
-                  ? ["Error de Astra", "pink"]
-                  : r.eligibility.status === "excluded"
-                    ? ["Revisión manual", "orange"]
-                    : ["Esperando lote", "blue"],
-              ),
-            ],
-          ]
-        : []),
-      [r.preliminary ? "Clasificación preliminar" : "Clasificación del PR", classification(item)],
-      ...(detailInfo ? [["Criterio del PR", selection(detailInfo)]] : []),
-      ["Revisor principal", modelLabel(batch, item)],
-      ...(item?.primary
-        ? [
-            [
-              batch?.cloud ? "Revisión en la nube" : "Revisión por CLI",
-              cliDescription(item.primary),
-            ],
-          ]
-        : []),
-      ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
-      ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
-      ...(!outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
-      ...(r.integration
-        ? [["Tipo", "Integración del worker · Solo lectura"]]
-        : [["Revisión de GitHub", githubReview(r)]]),
-      ...(r.modified ? [["Cambios", "Modificado"]] : []),
-      ["Destino", r.base],
-      ["SHA actual", r.sha.slice(0, 7)],
-      ["Actualizado", date(r.updated)],
-    ),
+    r.integration
+      ? integrationPRFields(r, batch)
+      : fields(
+          ["Estado", badge(prState(r))],
+          ...(r.conflict && r.draft ? [["Tipo", "Borrador"]] : []),
+          ...(kind
+            ? [
+                [
+                  "Elegibilidad",
+                  badge(
+                    providerErrorOnly
+                      ? ["Error de Astra", "pink"]
+                      : r.eligibility.status === "excluded"
+                        ? ["Revisión manual", "orange"]
+                        : ["Esperando lote", "blue"],
+                  ),
+                ],
+              ]
+            : []),
+          [
+            r.preliminary ? "Clasificación preliminar" : "Clasificación del PR",
+            classification(item),
+          ],
+          ...(detailInfo ? [["Criterio del PR", selection(detailInfo)]] : []),
+          ["Revisor principal", modelLabel(batch, item)],
+          ...(item?.primary
+            ? [
+                [
+                  batch?.cloud ? "Revisión en la nube" : "Revisión por CLI",
+                  cliDescription(item.primary),
+                ],
+              ]
+            : []),
+          ...(r.codexReview ? [["Codex en GitHub", codexStates[r.codexReview]]] : []),
+          ...(batch?.review ? [["Criterio del lote", selection(batch.review)]] : []),
+          ...(!outsideWorker(r.repo) ? [["Veredicto del lote", verdictLabel(batch)]] : []),
+          ["Revisión de GitHub", githubReview(r)],
+          ...(r.modified ? [["Cambios", "Modificado"]] : []),
+          ["Destino", r.base],
+          ["SHA actual", r.sha.slice(0, 7)],
+          ["Actualizado", date(r.updated)],
+        ),
   ];
   const decision = detail.scopeDecision;
-  if (decision) {
+  if (decision && !r.integration) {
     const label =
       decision.verdict === "allow"
         ? "Admite revisión"
@@ -3677,10 +3732,10 @@ function renderPRDetail(detail) {
     (decision?.verdict === "error" ||
       (r.eligibility?.status === "excluded" && r.eligibility.reasons.includes("astra-error")));
   if (canRetryScope && !r.integration) content.push(retryScopeAction(r));
-  if (r.conflictFix) content.push(conflictAction(r));
-  if (r.resolution) content.push(resolutionAction(r));
-  if (canShowReviewAction(r)) content.push(reviewAction(r));
-  if (outsideWorker(r.repo)) {
+  if (!r.integration && r.conflictFix) content.push(conflictAction(r));
+  if (!r.integration && r.resolution) content.push(resolutionAction(r));
+  if (!r.integration && canShowReviewAction(r)) content.push(reviewAction(r));
+  if (!r.integration && outsideWorker(r.repo)) {
     if (r.reviewAction?.previous)
       content.push(
         el("p", "", "La solicitud anterior corresponde a otro commit. ", previousRequest(r)),
@@ -3778,7 +3833,12 @@ async function prDetail(r) {
     "/dashboard/pr?" + new URLSearchParams({ repo: r.repo, num: String(r.num) }),
     renderPRDetail,
     () => {
-      if (r.sha) renderPRDetail({ pr: r, batch: byBatch.get(r.batchId), history: [] });
+      if (r.sha)
+        renderPRDetail({
+          pr: r,
+          batch: byBatch.get(r.batchId || r.originBatchId),
+          history: [],
+        });
       else
         showDetail(
           r.repo + " #" + r.num,
