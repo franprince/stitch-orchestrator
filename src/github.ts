@@ -1,4 +1,5 @@
 import { apiQuotas } from "./api-quotas";
+import { GITHUB_OWNER } from "./config";
 import { jobLog } from "./dependency-log";
 import { reviewable } from "./eligibility";
 import { ownRepo } from "./loop-api";
@@ -393,7 +394,7 @@ export async function changesRequested(
 }
 
 const loopChecks = `query LoopChecks($repo: String!, $pr: Int!) {
-  repository(owner: "franprince", name: $repo) {
+  repository(owner: "${GITHUB_OWNER}", name: $repo) {
     nameWithOwner
     ref(qualifiedName: "refs/heads/develop") { target { oid } }
     pullRequest(number: $pr) {

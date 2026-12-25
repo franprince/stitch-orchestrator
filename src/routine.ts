@@ -1,4 +1,5 @@
 import { apiQuotas } from "./api-quotas";
+import { type LoopBudget, loopBudget } from "./loop-budget";
 import { fullName, type Queue, type Repo, targets } from "./queue";
 
 const triggerIdPattern = /^trig_[\w-]+$/;
@@ -15,7 +16,10 @@ const rejectedStatuses = new Set([400, 401, 403, 404, 429]);
 
 class RoutineError extends Error {
   readonly rejected: boolean;
-  constructor(readonly status: number) {
+  constructor(
+    readonly status: number,
+    readonly retryAt?: number,
+  ) {
     super("Routine HTTP " + status);
     this.rejected = rejectedStatuses.has(status);
   }
@@ -24,16 +28,63 @@ class RoutineError extends Error {
 export const isRejected = (error: unknown): error is RoutineError =>
   error instanceof RoutineError && error.rejected;
 
-export const routineLimited = (error: unknown) =>
-  error instanceof RoutineError && error.status === 429;
+export const routineLimited = (error: unknown) => isRejected(error) && !!error.retryAt;
+
+const hour = 3600_000;
+
+// Read only the provider's error message. Never log or persist the body.
+function refusalMessage(body: string): string {
+  try {
+    const value = JSON.parse(body);
+    const message = value?.error?.message ?? value?.message ?? value?.error ?? value;
+    return typeof message === "string" ? message : "";
+  } catch {
+    return body;
+  }
+}
+
+function retryAfter(value: string | null, now: number) {
+  if (!value) return 0;
+  const at = /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value);
+  return at > now && at <= now + 24 * hour ? at : 0;
+}
+
+function resetTime(message: string, now: number) {
+  const match = /\bresets?\s+(?:at\s+)?(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\s*\(UTC\)/i.exec(
+    message,
+  );
+  if (!match) return 0;
+  const hours = (Number(match[1]) % 12) + (match[3].toLowerCase() === "pm" ? 12 : 0);
+  const reset = new Date(now).setUTCHours(hours, Number(match[2] ?? 0), 0, 0);
+  const next = reset > now ? reset : reset + 24 * hour;
+  return next <= now + 5 * hour ? next : 0;
+}
+
+async function rejection(budget: LoopBudget, id: string, response: Response) {
+  const { status } = response;
+  if (!rejectedStatuses.has(status)) return new RoutineError(status);
+  const message = refusalMessage(await response.text().catch(() => ""));
+  const subscription = /\b5[- ]hour (?:usage )?limit\b/i.test(message);
+  if (status !== 429 && !subscription) return new RoutineError(status);
+  const now = Date.now();
+  const header = retryAfter(response.headers.get("retry-after"), now);
+  const reset = subscription ? resetTime(message, now) : 0;
+  const until = Math.max(header, reset) || now + (subscription ? 5 * hour : 300_000);
+  const account = subscription || /\baccount\b/i.test(message);
+  budget.limitRoutine(account ? undefined : id, until);
+  return new RoutineError(status, until);
+}
 
 export async function fireRoutine(
+  budget: LoopBudget,
   id: string,
   token: string,
   text: string,
   request: typeof fetch = fetch,
 ): Promise<string | undefined> {
   if (!isTriggerId(id) || !token) throw Error("Missing routine credentials");
+  const retryAt = budget.routineRetryAt(id);
+  if (retryAt) throw new RoutineError(429, retryAt);
   const res = await request("https://api.anthropic.com/v1/claude_code/routines/" + id + "/fire", {
     method: "POST",
     redirect: "error",
@@ -47,7 +98,7 @@ export async function fireRoutine(
     body: JSON.stringify({ text }),
   });
   apiQuotas.observe("Claude Code Routines", res);
-  if (!res.ok) throw new RoutineError(res.status);
+  if (!res.ok) throw await rejection(budget, id, res);
   const session = (await res.json())?.claude_code_session_id;
   if (isSessionId(session)) return session;
   // Correlate with the provider without logging an untrusted response field.
@@ -73,6 +124,7 @@ export async function dispatch(
   q.claim(repo, num, sha, maxConcurrent);
   try {
     const session = await fireRoutine(
+      loopBudget(q.db),
       id,
       token,
       JSON.stringify({

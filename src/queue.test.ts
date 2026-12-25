@@ -3,6 +3,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { loopBudget } from "./loop-budget";
 import { collect, openDatabase, type Pull, Queue, SQLITE_BUSY_TIMEOUT_MS } from "./queue";
 import { dispatch, fireRoutine } from "./routine";
 
@@ -88,7 +89,9 @@ test("fireRoutine sends Anthropic beta headers and validates hyphenated IDs", as
     return Response.json({ claude_code_session_id: "cse_abc-123" });
   }) as unknown as typeof fetch;
 
-  expect(await fireRoutine("trig_my-routine", "tok", '{"ok":true}', mock)).toBe("cse_abc-123");
+  expect(
+    await fireRoutine(loopBudget(new Database()), "trig_my-routine", "tok", '{"ok":true}', mock),
+  ).toBe("cse_abc-123");
   expect(seenUrl).toBe("https://api.anthropic.com/v1/claude_code/routines/trig_my-routine/fire");
   expect(seenInit?.method).toBe("POST");
   expect(seenInit?.redirect).toBe("error");
@@ -103,16 +106,20 @@ test("fireRoutine sends Anthropic beta headers and validates hyphenated IDs", as
 
 test("fireRoutine returns undefined on missing or invalid session ID and throws on HTTP error", async () => {
   const missing = (async () => Response.json({ type: "routine_fire" })) as unknown as typeof fetch;
-  expect(await fireRoutine("trig_my-routine", "tok", "payload", missing)).toBeUndefined();
+  expect(
+    await fireRoutine(loopBudget(new Database()), "trig_my-routine", "tok", "payload", missing),
+  ).toBeUndefined();
 
   const invalid = (async () =>
     Response.json({ claude_code_session_id: "bad_123" })) as unknown as typeof fetch;
-  expect(await fireRoutine("trig_my-routine", "tok", "payload", invalid)).toBeUndefined();
+  expect(
+    await fireRoutine(loopBudget(new Database()), "trig_my-routine", "tok", "payload", invalid),
+  ).toBeUndefined();
 
   const failing = (async () => new Response("fail", { status: 502 })) as unknown as typeof fetch;
-  await expect(fireRoutine("trig_my-routine", "tok", "payload", failing)).rejects.toThrow(
-    "Routine HTTP 502",
-  );
+  await expect(
+    fireRoutine(loopBudget(new Database()), "trig_my-routine", "tok", "payload", failing),
+  ).rejects.toThrow("Routine HTTP 502");
 });
 
 test("dispatch accepts hyphenated trigger and session IDs, rejects bad credentials before claim, and marks missing session unknown", async () => {
@@ -163,7 +170,9 @@ test("malformed session fields cannot copy response data or credentials into log
           ),
         { preconnect: fetch.preconnect },
       );
-      expect(await fireRoutine("trig_test", "fake-secret", "test", request)).toBeUndefined();
+      expect(
+        await fireRoutine(loopBudget(new Database()), "trig_test", "fake-secret", "test", request),
+      ).toBeUndefined();
     }
     expect(JSON.stringify(warn.mock.calls)).not.toContain("fake-secret");
     expect(JSON.stringify(warn.mock.calls)).toContain("req_123");
@@ -564,5 +573,72 @@ test("openDatabase configures busy_timeout for memory, readwrite, and readonly c
     readonly.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Claude account limits persist across connections and never shorten a longer wait", async () => {
+  const root = mkdtempSync(join(tmpdir(), "stitch-limit-"));
+  const path = join(root, "queue.sqlite");
+  const first = new Queue(path);
+  const second = new Queue(path);
+  const start = Date.parse("2026-12-25T10:00:00Z");
+  const clock = spyOn(Date, "now").mockReturnValue(start);
+  try {
+    const budget = loopBudget(first.db);
+    const other = loopBudget(second.db);
+    let sent = 0;
+    const request = Object.assign(
+      async () => {
+        sent++;
+        return Response.json(
+          { error: { message: "You've hit your 5-hour limit · resets 12:15pm (UTC)" } },
+          { status: 403, headers: { "Retry-After": "600" } },
+        );
+      },
+      { preconnect: fetch.preconnect },
+    );
+    await expect(fireRoutine(budget, "trig_first", "private", "", request)).rejects.toThrow(
+      "Routine HTTP 403",
+    );
+    const until = Date.parse("2026-12-25T12:15:00Z");
+    other.limitRoutine(undefined, start + 300_000);
+    expect(other.routineRetryAt("trig_second")).toBe(until);
+    await expect(fireRoutine(other, "trig_second", "private", "", request)).rejects.toThrow(
+      "Routine HTTP 429",
+    );
+    expect(sent).toBe(1);
+    expect(other.routineRetryAt("trig_second", until)).toBeUndefined();
+    expect(other.usage().used).toBe(0);
+  } finally {
+    clock.mockRestore();
+    first.db.close();
+    second.db.close();
+    rmSync(root, { recursive: true });
+  }
+});
+
+test("a routine 429 honors seconds and HTTP dates, with a five minute fallback scoped to its trigger", async () => {
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  try {
+    for (const [value, seconds] of [
+      ["7200", 7200],
+      ["Fri, 25 Dec 2026 11:00:00 GMT", 3600],
+      ["invalid", 300],
+      ["0", 300],
+    ] as const) {
+      const budget = loopBudget(new Database());
+      const request = Object.assign(
+        async () => new Response(null, { status: 429, headers: { "Retry-After": value } }),
+        { preconnect: fetch.preconnect },
+      );
+      await expect(fireRoutine(budget, "trig_one", "private", "", request)).rejects.toThrow(
+        "Routine HTTP 429",
+      );
+      expect(budget.routineRetryAt("trig_one")).toBe(now + seconds * 1000);
+      expect(budget.routineRetryAt("trig_two")).toBeUndefined();
+    }
+  } finally {
+    clock.mockRestore();
   }
 });
