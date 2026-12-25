@@ -303,3 +303,55 @@ class Native(unittest.TestCase):
         self.assertIsNone(agent.decide(self.q, self.get))
         agent.NATIVE.clear()
         self.assertIsNone(agent.decide(self.q, self.get))
+
+    def test_shared_helpers_preserve_native_checks_and_issue_comments(self):
+        seen = []
+
+        def tracked_api(repo, path, data=None, method="GET"):
+            if method == "GET":
+                seen.append(path)
+            return self.api(repo, path, data, method)
+
+        with patch.dict(self.info, {"private": False}):
+            self.assertIsNone(native.reconcile(self.repo, self.root, tracked_api, lambda _: True, None))
+        self.assertNotIn("/branches/develop", seen)
+
+        seen.clear()
+        (self.root / "native").mkdir(mode=0o700, exist_ok=True)
+        lock = self.root / "native" / "future.merge"
+        lock.touch(mode=0o600)
+        self.assertIsNone(native.reconcile(self.repo, self.root, tracked_api, lambda _: True, None))
+        self.assertNotIn("/branches/develop", seen)
+        lock.unlink()
+
+        with patch.dict(self.data, {"/branches/develop": dict(commit=dict(sha="bad-sha"))}):
+            with self.assertRaises(ValueError):
+                native.reconcile(self.repo, self.root, self.api, lambda _: True, None)
+
+        self.assertEqual(native.reconcile(self.repo, self.root, self.api, lambda _: True, None), "pending")
+        self.retry()
+        for i, r in enumerate(self.rows[2:]):
+            j = self.get("/actions/runs/%d/jobs?per_page=100" % r["id"])["jobs"][0]
+            r.update(status="completed", conclusion="success")
+            j.update(
+                status="completed",
+                conclusion="success",
+                runner_id=i + 1,
+                steps=[dict(name="Lint", conclusion="success")],
+            )
+
+        with patch.dict(self.data, {"/issues/16/comments": [dict(body="hold")]}):
+            self.assertIsNone(native.reconcile(self.repo, self.root, self.api, lambda _: True, None))
+        self.assertEqual(self.writes.count("/pulls/16/merge"), 0)
+
+        def unconfirmed(repo, path, data=None, method="GET"):
+            if method == "PUT" and path == "/pulls/16/merge":
+                self.writes.append(path)
+                return dict(merged=False)
+            return self.api(repo, path, data, method)
+
+        with self.assertRaises(ValueError):
+            native.reconcile(self.repo, self.root, unconfirmed, lambda _: True, None)
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        self.assertIsNone(native.reconcile(self.repo, self.root, self.api, lambda _: True, None))
+

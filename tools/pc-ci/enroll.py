@@ -86,17 +86,20 @@ def proposal(pr, repo, base, head, branch=SETUP, count=1):
     )
 
 
-def latest_run(runs, pr, repo, base, head):
-    if runs["total_count"] != len(runs["workflow_runs"]) or not runs["total_count"]:
-        return
-    for r in runs["workflow_runs"]:
+def pr_runs(runs, pr, repo, base, head, branch, paths, *, actor=None, require_private=False, min_attempt=None):
+    rows = runs["workflow_runs"]
+    if runs["total_count"] != len(rows):
+        return None
+    for r in rows:
         if (
-            r["event"] != "pull_request"
+            r["path"] not in paths
+            or r["event"] != "pull_request"
             or r["head_sha"] != head
-            or r["head_branch"] != SETUP
-            or r["path"] != WORKFLOW
+            or r["head_branch"] != branch
             or r["head_repository"]["full_name"] != repo
-            or r["actor"]["login"] != OWNER
+            or (require_private and r["head_repository"]["private"] is not True)
+            or (actor is not None and r["actor"]["login"] != actor)
+            or (min_attempt is not None and r["run_attempt"] < min_attempt)
             or not any(
                 p["number"] == pr
                 and p["head"]["sha"] == head
@@ -105,8 +108,13 @@ def latest_run(runs, pr, repo, base, head):
                 for p in r["pull_requests"]
             )
         ):
-            return
-    return max(runs["workflow_runs"], key=lambda r: r["id"])
+            return None
+    return rows
+
+
+def latest_run(runs, pr, repo, base, head):
+    rows = pr_runs(runs, pr, repo, base, head, SETUP, (WORKFLOW,), actor=OWNER)
+    return max(rows, key=lambda r: r["id"]) if rows else None
 
 
 def green(run, job):
@@ -125,37 +133,66 @@ def green(run, job):
     )
 
 
-def reconcile(repo, home, api, member, dispatch):
+def prepare_repo(repo, home, folder, get, member, require_private=False):
     if not re.fullmatch(r"franprince/[a-z0-9][a-z0-9-]{0,99}", repo) or not member(repo):
-        return
+        return None
+    info = get("")
+    if (
+        info["full_name"] != repo or (require_private and not info["private"])
+        or info["fork"] or info["archived"] or info["disabled"]
+        or info["default_branch"] not in ("develop", "main")
+    ):
+        return None
+    root = home / folder
+    root.mkdir(mode=0o700, exist_ok=True)
+    return info, root / (repo.split("/")[1] + ".json")
 
+
+def branch_in_use(get, branch):
+    return bool(get("/git/matching-refs/heads/" + branch) or get("/pulls?state=all&head=" + OWNER + ":" + branch))
+
+
+def pr_current(get, member, repo, number, base, head, branch=SETUP, count=1, *, check_issue_comments=False):
+    path = "/pulls/%d" % number
+    pr = get(path)
+    return (
+        member(repo)
+        and proposal(pr, repo, base, head, branch, count)
+        and get("/branches/develop")["commit"]["sha"] == base
+        and not get(path + "/reviews")
+        and not get(path + "/comments")
+        and (not check_issue_comments or not get("/issues/%d/comments" % number))
+    )
+
+
+def merge_pr(repo, number, head, receipt, api, fresh, current, *, confirm=None):
+    path = "/pulls/%d" % number
+    if api(repo, path)["mergeable_state"] != "clean" or not fresh() or not current():
+        return "pending"
+    receipt.with_suffix(".merge").touch(mode=0o600, exist_ok=False)
+    merged = api(repo, path + "/merge", {"sha": head, "merge_method": "merge"}, "PUT")
+    if confirm is not None:
+        confirm(merged)
+    elif not merged.get("merged"):
+        raise RuntimeError("CI setup merge not confirmed")
+    return "merged"
+
+
+def reconcile(repo, home, api, member, dispatch):
     def get(path):
         return api(repo, path)
 
-    info = get("")
-    if (
-        info["full_name"] != repo
-        or info["fork"]
-        or info["archived"]
-        or info["disabled"]
-        or info["default_branch"] not in ("develop", "main")
-    ):
+    prepared = prepare_repo(repo, home, "enrollment", get, member)
+    if not prepared:
         return
+    info, receipt = prepared
     base = get("/branches/develop")["commit"]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", base):
         return
-    root = home / "enrollment"
-    root.mkdir(mode=0o700, exist_ok=True)
-    receipt = root / (repo.split("/")[1] + ".json")
     if not receipt.exists():
         if not eligible_tree(get("/git/trees/" + base + "?recursive=1"), get, base):
             return
-        if (
-            get("/git/matching-refs/heads/" + SETUP)
-            or get("/pulls?state=all&head=" + OWNER + ":" + SETUP)
-            or not member(repo)
-            or get("/branches/develop")["commit"]["sha"] != base
-        ):
+        if branch_in_use(get, SETUP) or not member(repo) or get("/branches/develop")["commit"]["sha"] != base:
             return
         # Reserve before the first write. Never take over a pre-existing
         # branch or submit a second PR after an ambiguous response.
@@ -204,14 +241,7 @@ def reconcile(repo, home, api, member, dispatch):
     path = "/pulls/%d" % number
 
     def current():
-        p = get(path)
-        return (
-            member(repo)
-            and proposal(p, repo, base, head)
-            and get("/branches/develop")["commit"]["sha"] == base
-            and not get(path + "/reviews")
-            and not get(path + "/comments")
-        )
+        return pr_current(get, member, repo, number, base, head)
 
     if not current():
         return
@@ -233,18 +263,9 @@ def reconcile(repo, home, api, member, dispatch):
         return "pending"
     if latest["conclusion"] == "success":
         jobs = get("/actions/runs/%d/jobs?per_page=100" % latest["id"])
-        if (
-            jobs["total_count"] == len(jobs["jobs"]) == 1
-            and green(latest, jobs["jobs"][0])
-            and get(path)["mergeable_state"] == "clean"
-            and latest_run(runs(), number, repo, base, head) == latest
-            and current()
-        ):
-            receipt.with_suffix(".merge").touch(mode=0o600, exist_ok=False)
-            merged = api(repo, path + "/merge", {"sha": head, "merge_method": "merge"}, "PUT")
-            if not merged.get("merged"):
-                raise RuntimeError("CI setup merge not confirmed")
-            return "merged"
+        if jobs["total_count"] == len(jobs["jobs"]) == 1 and green(latest, jobs["jobs"][0]):
+            fresh = lambda: latest_run(runs(), number, repo, base, head) == latest
+            return merge_pr(repo, number, head, receipt, api, fresh, current)
         return "pending"
     if info["private"] is True:
         original = min(result["workflow_runs"], key=lambda r: r["id"])
