@@ -791,6 +791,169 @@ test("LoopReview surfaces terminal refused receipts for fix, repair-followup, an
   expect(clarifyResult.note).toBe("Stitch rechazó la solicitud.");
 });
 
+test("assessment title lookup 429 aborts remaining fetches, records loop_backoff, and stops next poll", async () => {
+  let titleCalls = 0;
+  const request = (async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path === "/v2alpha/workspaces/ws-1") {
+      return Response.json({
+        name: "workspaces/ws-1",
+        repositories: [
+          {
+            url: "https://github.com/franprince/nihongo-renshuu",
+            config: { baseBranch: "develop" },
+          },
+        ],
+      });
+    }
+    if (path === "/v2alpha/workspaces/ws-1/goals") return Response.json({ goals: [] });
+    if (path === "/v2alpha/workspaces/ws-1/insights") return Response.json({ insights: [] });
+    if (path === "/v2alpha/workspaces/ws-1/tasks") {
+      const tasks = Array.from({ length: 12 }, (_, idx) => ({
+        name: `workspaces/ws-1/tasks/t-${idx}`,
+        assessment: `a-${idx}`,
+        state: "ACTIVE",
+        goals: [],
+        insights: [],
+      }));
+      return Response.json({ tasks });
+    }
+    titleCalls++;
+    return new Response("too many", { status: 429, headers: { "Retry-After": "3600" } });
+  }) as unknown as typeof fetch;
+
+  const db = makeLoopsDb();
+  const api = new StitchLoops(
+    "AQ.key",
+    () => "ws-1",
+    () => false,
+    request,
+  );
+  const loops = new Loops(db, ["nihongo-renshuu"], api, () => false);
+  const before = Date.now();
+  await loops.tick();
+  const firstCycleCalls = titleCalls;
+  await loops.tick();
+
+  expect(firstCycleCalls).toBeGreaterThanOrEqual(1);
+  expect(firstCycleCalls).toBeLessThanOrEqual(ASSESSMENT_TITLE_CONCURRENCY);
+  expect(titleCalls).toBe(firstCycleCalls);
+  expect(stitchBackoffUntil(db, before)).toBeGreaterThanOrEqual(before + 3_599_000);
+});
+
+test("notifyPolicy and syncPolicies recheck cooldown, pause, and import removal after verifyWritable", async () => {
+  let posts = 0;
+  const request = (async () => {
+    posts++;
+    return Response.json({});
+  }) as unknown as typeof fetch;
+
+  // Cooldown activated during verifyWritable
+  const db1 = makeLoopsDb();
+  const t0 = 5_000_000;
+  const r1 = await notifyPolicy(
+    db1,
+    "app-1",
+    "ws-1",
+    "AQ.key",
+    request,
+    t0,
+    async () => {
+      recordStitchBackoff(db1, t0, 600_000);
+      return true;
+    },
+    () => true,
+  );
+  expect(r1).toBe("pending");
+  expect(posts).toBe(0);
+  expect(db1.query("SELECT * FROM policies").all()).toEqual([]);
+
+  // Repo paused during verifyWritable
+  const db2 = makeLoopsDb();
+  let paused = false;
+  await syncPolicies({
+    db: db2,
+    repos: ["app-2"],
+    configuredWorkspace: () => "",
+    importedWorkspace: () => "ws-2",
+    verifyImportedWritable: async () => {
+      paused = true;
+      return true;
+    },
+    token: "AQ.key",
+    stopped: () => paused,
+    request,
+    now: t0,
+  });
+  expect(posts).toBe(0);
+  expect(db2.query("SELECT * FROM policies").all()).toEqual([]);
+
+  // Import removed during verifyWritable
+  const db3 = makeLoopsDb();
+  let importedWs = "ws-3";
+  await syncPolicies({
+    db: db3,
+    repos: ["app-3"],
+    configuredWorkspace: () => "",
+    importedWorkspace: () => importedWs,
+    verifyImportedWritable: async () => {
+      importedWs = "";
+      return true;
+    },
+    token: "AQ.key",
+    stopped: () => false,
+    request,
+    now: t0,
+  });
+  expect(posts).toBe(0);
+  expect(db3.query("SELECT * FROM policies").all()).toEqual([]);
+});
+
+test("HTTP 410 and 415 writes become terminal refused receipts while 408 stays unknown", async () => {
+  const db = makeLoopsDb();
+  const effects = new LoopEffects(db);
+  const statuses = [410, 415, 408];
+  const results: string[] = [];
+  for (const status of statuses) {
+    const api = new StitchLoops(
+      "AQ.key",
+      () => "ws-1",
+      () => false,
+      (async () => new Response("err", { status })) as unknown as typeof fetch,
+    );
+    const receipt = await effects.once("nihongo-renshuu", "assess", `s-${status}`, "r1", () =>
+      api.assess(
+        "nihongo-renshuu",
+        { workspace: "ws-1", goals: [], solutions: [], tasks: [] },
+        "i-1",
+      ),
+    );
+    results.push(receipt.state);
+  }
+  expect(results).toEqual(["refused", "refused", "unknown"]);
+});
+
+test("malformed workspace collection envelopes throw StitchContractError instead of TypeError", async () => {
+  const payloads: Array<{ body: unknown; code: string }> = [
+    { body: { workspaces: "bad" }, code: "invalid_collection" },
+    { body: { workspaces: [null] }, code: "invalid_collection" },
+    { body: null, code: "invalid_response" },
+  ];
+  const codes: string[] = [];
+  for (const item of payloads) {
+    const api = new StitchLoops(
+      "AQ.key",
+      () => "ws-1",
+      () => false,
+      (async () => Response.json(item.body)) as unknown as typeof fetch,
+    );
+    const caught = await api.workspaces().catch((err: unknown) => err);
+    expect(caught).toBeInstanceOf(StitchContractError);
+    codes.push((caught as StitchContractError).code);
+  }
+  expect(codes).toEqual(["invalid_collection", "invalid_collection", "invalid_response"]);
+});
+
 test("LoopApps.workspaceFor prefers configured workspace over imported workspace", () => {
   const db = makeLoopsDb();
   db.run("CREATE TABLE loop_imports(repo TEXT PRIMARY KEY, workspace TEXT NOT NULL UNIQUE)");

@@ -790,3 +790,66 @@ test("sweepFeedback anchors 429 cooldowns to response arrival time rather than s
   expect(row.next_retry).toBeGreaterThanOrEqual(responseAt + 990);
   expect(stitchBackoffUntil(db, responseAt)).toBeGreaterThanOrEqual(responseAt + 990);
 });
+
+test("sweepFeedback skips read-only workspaces and records loop_backoff on verifyWritable 429", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("ro-1", 10, [1]));
+  let requests = 0;
+  const request = (async () => {
+    requests++;
+    return Response.json({ tasks: [] });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws-ro", "tok", {
+    request,
+    verifyWritable: async () => false,
+    now: 1000,
+  });
+  expect(requests).toBe(0);
+  expect(db.query("SELECT id FROM feedback").all()).toEqual([]);
+
+  const rateLimited = Object.assign(Error("Stitch 429"), { status: 429, retryAfterMs: 600_000 });
+  await sweepFeedback(db, ["nihongo-renshuu"], () => "ws-ro", "tok", {
+    request,
+    verifyWritable: async () => {
+      throw rateLimited;
+    },
+    now: 2000,
+  });
+  expect(requests).toBe(0);
+  expect(stitchBackoffUntil(db, 2000)).toBe(602_000);
+});
+
+test("sweepFeedback rechecks stopped() and workspace mapping immediately before POST /contexts", async () => {
+  const db = makeDb();
+  insertBatch(db, makeBatch("recheck-1", 20, [2]));
+  let activeWs = "ws-ok";
+  let isStopped = false;
+  let posts = 0;
+  const request = (async (_url: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      posts++;
+      return Response.json({});
+    }
+    isStopped = true;
+    activeWs = "ws-moved";
+    return Response.json({
+      tasks: [
+        {
+          name: "task-2",
+          artifacts: [
+            { pullRequest: { url: "https://github.com/franprince/nihongo-renshuu/pull/2" } },
+          ],
+        },
+      ],
+    });
+  }) as unknown as typeof fetch;
+
+  await sweepFeedback(db, ["nihongo-renshuu"], () => activeWs, "tok", {
+    request,
+    stopped: () => isStopped,
+    now: 5000,
+  });
+  expect(posts).toBe(0);
+  expect(db.query("SELECT id FROM feedback").all()).toEqual([]);
+});
