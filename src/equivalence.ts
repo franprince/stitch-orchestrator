@@ -85,9 +85,9 @@ export function blobHash(raw: Buffer) {
     .update(raw)
     .digest("hex");
 }
-export async function readBlob(api: API, sha: string) {
+export async function readBlob(api: API, sha: string, maxBytes = blobLimit) {
   const blob = await api("git/blobs/" + sha);
-  if (blob.encoding !== "base64" || blob.sha !== sha || blob.size > blobLimit) return;
+  if (blob.encoding !== "base64" || blob.sha !== sha || blob.size > maxBytes) return;
   const raw = Buffer.from(blob.content, "base64");
   if (raw.length !== blob.size || raw.includes(0) || blobHash(raw) !== sha) return;
   try {

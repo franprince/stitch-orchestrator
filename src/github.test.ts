@@ -347,3 +347,42 @@ test("dependency retries can only reapply stitch-ci and read the correlated rout
     'POST issues/12/labels {"labels":["stitch-ci"]}',
   ]);
 });
+
+test("Loop only follows regular reviewed blobs from a pinned PR comparison", async () => {
+  process.env.GITHUB_TOKEN = "test-only";
+  const [head, base, fork, tree, blob, other, privateFile] = "abcdef0"
+    .split("")
+    .map((x) => x.repeat(40));
+  const entries = ["src/a.ts", "src/b.ts", ".env"].map((path, i) => ({
+    path,
+    mode: "100644",
+    type: "blob",
+    sha: [blob, other, privateFile][i],
+  }));
+  const request = (async (url: string) => {
+    const path = new URL(url).pathname;
+    if (path.includes("/compare/"))
+      return Response.json({
+        base_commit: { sha: base },
+        merge_base_commit: { sha: fork },
+        files: [{ filename: "src/a.ts" }, { filename: ".env" }],
+      });
+    if (path.endsWith("/" + fork)) return Response.json({ sha: fork, tree: { sha: tree } });
+    if (path.endsWith("/" + tree))
+      return Response.json({ sha: tree, truncated: false, tree: entries });
+    return Response.json({ ok: true });
+  }) as typeof fetch;
+  const api = loopPullAPI("imported", 8, head, request);
+  const commit = "git/commits/" + fork;
+  const index = "git/trees/" + tree + "?recursive=1";
+  await api("compare/" + base + "..." + other + "?per_page=1");
+  await expect(api(commit)).rejects.toThrow();
+  await api("compare/" + base + "..." + head + "?per_page=1");
+  await expect(api(index)).rejects.toThrow();
+  await api(commit);
+  await expect(api("git/blobs/" + blob)).rejects.toThrow();
+  await api(index);
+  expect(await api("git/blobs/" + blob)).toEqual({ ok: true });
+  for (const sha of [privateFile, other]) await expect(api("git/blobs/" + sha)).rejects.toThrow();
+  await expect(api("git/blobs/" + blob, "POST")).rejects.toThrow();
+});
