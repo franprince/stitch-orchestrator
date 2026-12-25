@@ -14,7 +14,6 @@ from urllib.parse import urlencode
 import native
 import production
 import postmerge
-import verify
 from enroll import OWNER, SETUP, VERIFY, WORKFLOW, green, reconcile
 
 HOME = pathlib.Path(__file__).resolve().parent
@@ -210,7 +209,11 @@ def rejected(q, run, jobs, get):
         seen.append(job["name"])
         if job["conclusion"] == "success":
             continue
-        if not verify.billing_refusal(job, get, BILLING, (["ubuntu-latest"], ["ubuntu-24.04"])):
+        if (job["conclusion"] != "failure" or job["runner_id"] != 0 or job["runner_name"]
+                or job["steps"] != [] or job["labels"] not in (["ubuntu-latest"], ["ubuntu-24.04"])):
+            return False
+        notes = get("/check-runs/%d/annotations" % job["id"])
+        if len(notes) != 1 or notes[0]["annotation_level"] != "failure" or not notes[0]["message"].startswith(BILLING):
             return False
         ids.append(job["id"])
     return bool(ids) and sorted(ids) == sorted(q["checkIds"]) and sorted(seen) == sorted(q["jobs"])

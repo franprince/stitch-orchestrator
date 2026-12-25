@@ -4,12 +4,12 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from urllib.parse import urlencode
 
 import native
-import verify
 from enroll import OWNER, TEMPLATE, WORKFLOW
 
-SHA = verify.SHA
+SHA = re.compile("[a-f0-9]{40}")
 PROJECT = re.compile(r"franprince/[a-z0-9][a-z0-9-]{0,99}")
 BRANCHES = ("develop", "main")
 SEPARATE = OWNER + "/asaichi-coffee"
@@ -27,7 +27,7 @@ def check(ok):
 
 
 def private(repo, info):
-    return verify.private_repo(repo, info, reject_fork=True)
+    return info["full_name"] == repo and info["private"] is True and not info["fork"]
 
 
 @dataclass(frozen=True)
@@ -224,21 +224,43 @@ def sources(merge, get):
 
 
 def runs(get, sha):
-    return verify.push_runs(get, sha, check)
+    response = get("/actions/runs?" + urlencode({"event": "push", "head_sha": sha, "per_page": 100}))
+    check(len(response["workflow_runs"]) == response["total_count"])
+    return response["workflow_runs"]
 
 
 def create(merge, files, branch, receipt, get, post, fresh):
     if not receipt.exists():
-        def build():
-            fresh()
-            blobs = {path: content for path, (content, _) in files.items()}
-            return verify.create_commit(merge.sha, blobs, "ci: verify " + merge.branch + " merge " + merge.sha, get, post)
-
-        verify.reserve_ref(branch, receipt, get, post, check, build, fresh)
+        check(not get("/git/matching-refs/heads/" + branch))
+        fresh()
+        commit = get("/git/commits/" + merge.sha)
+        tree = post(
+            "/git/trees",
+            {
+                "base_tree": commit["tree"]["sha"],
+                "tree": [
+                    {"path": path, "mode": "100644", "type": "blob", "content": content}
+                    for path, (content, _) in files.items()
+                ],
+            },
+        )
+        head = post(
+            "/git/commits",
+            {
+                "message": "ci: verify " + merge.branch + " merge " + merge.sha,
+                "tree": tree["sha"],
+                "parents": [merge.sha],
+            },
+        )["sha"]
+        check(SHA.fullmatch(head))
+        fresh()
+        with receipt.open("x") as f:
+            f.write(head)
+        post("/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
         return
     head = receipt.read_text()
     check(SHA.fullmatch(head) and get("/git/ref/heads/" + branch)["object"]["sha"] == head)
-    verify.check_parent(head, merge.sha, get, check)
+    check([p["sha"] for p in get("/git/commits/" + head)["parents"]] == [merge.sha])
     for path, (expected, _) in files.items():
         check(native.file_at(get, path, head)[1] == expected.encode())
     return head
@@ -251,14 +273,29 @@ def inspect(merge, files, head, branch, get, billing, pc=False):
     refused, queued, outcomes = [], [], []
     for run in sorted(found, key=lambda r: r["path"]):
         rid, attempt = run["id"], run["run_attempt"]
-        check(verify.push_run_matches(run, merge.repo, branch, head, OWNER, reject_fork=True, first_attempt=pc))
+        check(
+            all(type(n) is int and n > 0 for n in (rid, attempt))
+            and run["head_sha"] == head
+            and run["head_branch"] == branch
+            and run["event"] == "push"
+            and private(merge.repo, run["head_repository"])
+            and run["actor"]["login"] == run["triggering_actor"]["login"] == OWNER
+            and (not pc or attempt == 1)
+        )
         if run["status"] != "completed" and not pc:
             return "waiting", None
+        data = get(f"/actions/runs/{rid}/attempts/{attempt}/jobs?per_page=100")
+        rows = data["jobs"]
         done = run["status"] == "completed"
-        rows = verify.attempt_jobs(run, files[run["path"]][1], get, check, complete=done)
+        expected = files[run["path"]][1]
+        names = {j["name"] for j in rows}
+        check(len(names) == len(rows) == data["total_count"] and names <= set(expected))
+        if done:
+            check(names == set(expected))
         blocked = False
         label = f"stitch-pc-{rid}"
         for job in rows:
+            check(job["run_id"] == rid and job["run_attempt"] == attempt and job["head_sha"] == head)
             if pc:
                 check(job["labels"] == [label])
             if not done and job["status"] in ("queued", "waiting", "in_progress"):
@@ -278,7 +315,20 @@ def inspect(merge, files, head, branch, get, billing, pc=False):
                 else:
                     check(not any(s["conclusion"] != "success" for s in job["steps"]))
                 continue
-            check(not pc and verify.billing_refusal(job, get, billing, (["ubuntu-latest"], ["ubuntu-24.04"])))
+            check(
+                not pc
+                and job["conclusion"] == "failure"
+                and job["runner_id"] == 0
+                and not job["runner_name"]
+                and job["steps"] == []
+                and job["labels"] in (["ubuntu-latest"], ["ubuntu-24.04"])
+            )
+            notes = get(f"/check-runs/{job['id']}/annotations")
+            check(
+                len(notes) == 1
+                and notes[0]["annotation_level"] == "failure"
+                and notes[0]["message"].startswith(billing)
+            )
             blocked = True
             refused.append(job["id"])
         if done:
