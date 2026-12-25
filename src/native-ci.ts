@@ -235,20 +235,19 @@ export async function nativeRequest(
         (error) => ({ ok: false as const, error }),
       ),
   );
-  const results: any[] = [];
-  for (let i = 0; i < runs.length; i++) {
-    const settled = jobResults[i];
-    if (!settled.ok) throw settled.error;
+  let defCount = 0;
+  for (const settled of jobResults) {
+    if (!settled.ok) break;
     const result = settled.value;
     if (
       !Array.isArray(result?.jobs) ||
       result.total_count !== result.jobs.length ||
       !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
     )
-      return;
-    results.push(result);
+      break;
+    defCount++;
   }
-  const specResults = await mapWithConcurrency(runs, ciReadConcurrency, (run) =>
+  const specResults = await mapWithConcurrency(runs.slice(0, defCount), ciReadConcurrency, (run) =>
     Promise.resolve()
       .then(() => definition(api, x, run.path, cache))
       .then(
@@ -259,10 +258,18 @@ export async function nativeRequest(
   const custom: NativeFlow[] = [];
   for (let i = 0; i < runs.length; i++) {
     const run = runs[i];
-    const result = results[i];
-    const settled = specResults[i];
-    if (!settled.ok) throw settled.error;
-    const spec = settled.value;
+    const settledJob = jobResults[i];
+    if (!settledJob.ok) throw settledJob.error;
+    const result = settledJob.value;
+    if (
+      !Array.isArray(result?.jobs) ||
+      result.total_count !== result.jobs.length ||
+      !result.jobs.some((j: any) => j.conclusion === "failure" && j.runner_id === 0)
+    )
+      return;
+    const settledSpec = specResults[i];
+    if (!settledSpec.ok) throw settledSpec.error;
+    const spec = settledSpec.value;
     if (!spec?.routed) return;
     const jobs: string[] = [];
     for (const j of result.jobs) {

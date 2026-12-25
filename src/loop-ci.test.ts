@@ -769,6 +769,86 @@ jobs:
     dependencyCI(precedenceDepApi(true), { repo, pr, head: sha, base, branch }),
   ).rejects.toThrow("later dependencyCI jobs read failed");
 
+  // 3b. nativeRequest precedence: with two failed runs, an earlier unrouted workflow must
+  //     short-circuit to "blocked" even when reading jobs for the second run throws, while a
+  //     routed first run still propagates the second run's jobs error.
+  const unroutedYaml = `name: WF 0
+on:
+  pull_request:
+    branches: [develop]
+jobs:
+  verify:
+    name: Verify 0
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`;
+  const nativePrecedenceApi = (firstRouted: boolean) => async (path: string) => {
+    if (path === "actions/workflows?per_page=100")
+      return {
+        total_count: 2,
+        workflows: [
+          { path: ".github/workflows/ci-0.yml", state: "active" },
+          { path: ".github/workflows/ci-1.yml", state: "active" },
+        ],
+      };
+    if (path.startsWith("actions/runs?"))
+      return {
+        total_count: 2,
+        workflow_runs: [0, 1].map((i) => ({
+          id: 250 + i,
+          run_attempt: 1,
+          path: `.github/workflows/ci-${i}.yml`,
+          event: "pull_request",
+          head_sha: sha,
+          head_branch: branch,
+          head_repository: { full_name: ownerRepo, private: true },
+          actor: { login: "franprince" },
+          status: "completed",
+          conclusion: "failure",
+          pull_requests: [{ number: pr, base: { ref: "develop", sha: base }, head: { sha } }],
+        })),
+      };
+    if (path.includes("/250/attempts/1/jobs?") || path.includes("/250/jobs?")) {
+      await new Promise((r) => setTimeout(r, 10));
+      return {
+        total_count: 1,
+        jobs: [
+          {
+            id: 350,
+            name: "Verify 0",
+            run_id: 250,
+            run_attempt: 1,
+            head_sha: sha,
+            status: "completed",
+            conclusion: "failure",
+            runner_id: 0,
+            runner_name: "",
+            labels: ["ubuntu-latest"],
+            steps: [],
+            check_run_url: `https://api.github.com/repos/${ownerRepo}/check-runs/350`,
+          },
+        ],
+      };
+    }
+    if (path.includes("/251/attempts/1/jobs?") || path.includes("/251/jobs?"))
+      throw Error("second failed run jobs read failed");
+    if (path.startsWith("contents/.github/workflows/ci-0.yml?ref="))
+      return {
+        type: "file",
+        encoding: "base64",
+        sha: "0".repeat(40),
+        content: b64(firstRouted ? workflowYaml(0, 0) : unroutedYaml),
+      };
+    throw Error(`Unexpected path: ${path}`);
+  };
+  expect(
+    await dependencyCI(nativePrecedenceApi(false), { repo, pr, head: sha, base, branch }),
+  ).toEqual({ state: "blocked" });
+  await expect(
+    dependencyCI(nativePrecedenceApi(true), { repo, pr, head: sha, base, branch }),
+  ).rejects.toThrow("second failed run jobs read failed");
+
   // 4. trustedCI fetches base and head in parallel (1 wave) while preserving error precedence.
   const managedFile = await Bun.file(
     new URL("../tools/pc-ci/stitch-ci.yml", import.meta.url),
